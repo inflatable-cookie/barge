@@ -36,7 +36,9 @@ pub use run::{fetch_log, run_remote, run_remote_with_cancel, RunEvent};
 compile_error!("barge-machine requires Unix");
 
 use std::net::Ipv4Addr;
-pub use wol::{magic_packet, parse_mac, wake, DatagramSender, UdpSender};
+pub use wol::{
+    magic_packet, parse_mac, wake, wake_configured, DatagramSender, UdpSender, WakeResult,
+};
 
 /// The schema of `machines.json`.
 pub const REGISTRY_SCHEMA: &str = "barge.machines/1";

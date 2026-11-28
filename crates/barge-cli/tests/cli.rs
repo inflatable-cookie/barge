@@ -370,6 +370,46 @@ fn machine_sleep_sends_at_once_and_status_reports_what_the_daemon_said() {
 }
 
 #[test]
+fn a_machine_without_a_mac_can_use_a_wake_command_and_status_reports_it() {
+    let fixture = Fixture::new();
+    let (port, _) = stub_daemon(
+        200,
+        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"vm-id"}"#,
+    );
+    let port = port.to_string();
+    let added = fixture.json(&[
+        "machine",
+        "add",
+        "--name",
+        "vm",
+        "--hostname",
+        "localhost",
+        "--daemon-port",
+        &port,
+        "--wake-command",
+        "[\"/usr/bin/true\"]",
+    ]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let machine = parse_document(&added);
+    assert_eq!(machine["data"]["machine"]["mac"], Value::Null);
+    assert_eq!(
+        machine["data"]["machine"]["wake_command"],
+        serde_json::json!(["/usr/bin/true"])
+    );
+
+    let wake = fixture.json(&["machine", "wake", "vm"]);
+    assert!(wake.status.success(), "{}", stderr(&wake));
+    assert_eq!(parse_document(&wake)["data"]["method"], "command");
+
+    let status = fixture.json(&["machine", "status", "vm"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(
+        parse_document(&status)["data"]["wake_command"],
+        serde_json::json!(["/usr/bin/true"])
+    );
+}
+
+#[test]
 fn an_unreachable_daemon_is_reported_as_unreachable() {
     let fixture = Fixture::new();
     let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();

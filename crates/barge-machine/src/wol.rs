@@ -3,6 +3,8 @@ use crate::{Error, ErrorKind, Machine, Result};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// Parse colon, hyphen or compact 12-digit MAC addresses.
@@ -68,6 +70,21 @@ pub trait DatagramSender {
     fn send_to(&self, bytes: &[u8], destination: SocketAddr) -> io::Result<usize>;
 }
 
+/// How a machine wake request was delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeResult {
+    /// A Wake-on-LAN magic packet was sent.
+    MagicPacket {
+        /// UDP destination of the packet.
+        destination: SocketAddr,
+        /// Number of packet bytes sent.
+        bytes_sent: usize,
+    },
+    /// The configured command remained running for the startup window, or
+    /// exited successfully within it.
+    Command,
+}
+
 /// The real sender: one UDP socket with broadcast enabled.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UdpSender;
@@ -104,4 +121,77 @@ pub fn wake(machine: &Machine, sender: &impl DatagramSender) -> Result<(SocketAd
         ));
     }
     Ok((destination, sent))
+}
+
+/// Wake using the configured argv when present, otherwise send Wake-on-LAN.
+///
+/// A configured command is run without a shell and with only the caller's
+/// `PATH` and `HOME` variables. If it exits during its first second, its status
+/// is logged and a non-zero exit is returned as an error. A still-running
+/// command is left detached from this caller.
+pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Result<WakeResult> {
+    let Some(argv) = machine.wake_command() else {
+        let (destination, bytes_sent) = wake(machine, sender)?;
+        return Ok(WakeResult::MagicPacket {
+            destination,
+            bytes_sent,
+        });
+    };
+
+    let program = argv
+        .first()
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| {
+            Error::usage("wake command must contain a non-empty program as its first argument")
+        })?;
+    let mut command = Command::new(program);
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command.spawn().map_err(|error| {
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "cannot start wake command for {:?}: {error}",
+                machine.name()
+            ),
+        )
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait().map_err(|error| {
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "cannot read wake command status for {:?}: {error}",
+                    machine.name()
+                ),
+            )
+        })? {
+            Some(status) => {
+                eprintln!(
+                    "barge: wake command for {:?} exited with {status}",
+                    machine.name()
+                );
+                if !status.success() {
+                    return Err(Error::new(
+                        ErrorKind::Io,
+                        format!("wake command for {:?} exited with {status}", machine.name()),
+                    ));
+                }
+                return Ok(WakeResult::Command);
+            }
+            None if Instant::now() >= deadline => return Ok(WakeResult::Command),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }

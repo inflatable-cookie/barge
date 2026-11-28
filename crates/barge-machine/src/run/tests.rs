@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -280,6 +281,55 @@ fn a_woken_machine_is_probed_again_and_reports_wake_time() {
         assert!(sent.get());
         assert!(waking_ms.is_some());
         assert_eq!(events, [RunEvent::Stage(RunStage::Waking)]);
+    }
+}
+
+#[test]
+fn configured_wake_command_runs_in_the_run_waking_stage_without_wol() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("ran");
+    let script = temp.path().join("wake");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let machine = Machine::discovered("vm-id", "vm", "localhost", 9777)
+        .unwrap()
+        .with_wake_command(Some(vec![script.display().to_string()]))
+        .unwrap();
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    connect(
+        "vm",
+        || {
+            if probes.replace(probes.get() + 1) == 0 {
+                Err(Error::unsent("offline"))
+            } else {
+                Ok((PowerState::Awake, ()))
+            }
+        },
+        || wake_configured(&machine, &NoPackets).map(|_| ()),
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+
+    assert!(
+        marker.exists(),
+        "run waking stage did not execute the command"
+    );
+    assert!(waking_ms.is_some());
+}
+
+struct NoPackets;
+
+impl crate::DatagramSender for NoPackets {
+    fn send_to(&self, _bytes: &[u8], _destination: std::net::SocketAddr) -> std::io::Result<usize> {
+        panic!("configured wake command sent Wake-on-LAN")
     }
 }
 
