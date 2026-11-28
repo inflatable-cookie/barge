@@ -202,10 +202,17 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.
 - While a remote run is active, `POST /v1/power` (sleep, restart or shutdown)
   is refused `409 run_active` and no countdown starts. Cancel the run or wait
-  for it to finish, then send the action again. A run is refused
-  `409 power_pending` while a countdown is running, including while its power
-  call is in flight. Cancel the countdown with
-  `barge machine cancel`, then start the run again. Neither refusal ends a run.
+  for it to finish, then send the action again.
+- A run is refused `409 power_pending` from the moment a countdown starts until
+  its action has ended. An action has ended when logind reports that it has
+  begun and, for a sleep, that the machine has resumed. logind can delay an
+  accepted action while another process holds a delay inhibitor, so logind
+  accepting the call is not the end. A restart or shutdown keeps runs refused
+  for the rest of the daemon's life, because the process goes down with it.
+  If logind has not begun the action within 60 seconds, the countdown is
+  reported failed and runs are admitted again. To run during a countdown, cancel
+  it with `barge machine cancel`, then start the run again. Neither refusal ends
+  a run.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from
   outside the LAN is out of scope until a relay exists, for example another
   always-on device.

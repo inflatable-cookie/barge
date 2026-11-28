@@ -34,9 +34,9 @@ use barged::{
 struct RecordingBackend(Mutex<Vec<PowerActionKind>>);
 
 impl PowerBackend for RecordingBackend {
-    fn perform(&self, action: PowerActionKind) -> Result<()> {
+    fn perform(&self, action: PowerActionKind) -> Result<Box<dyn barged::PowerTransition>> {
         self.0.lock().unwrap().push(action);
-        Ok(())
+        Ok(Box::new(barged::Settled))
     }
 
     fn inhibit_idle_sleep(&self, _why: &str) -> Result<barged::IdleInhibitor> {

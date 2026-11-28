@@ -1589,7 +1589,10 @@ mod tests {
     struct NoPower;
 
     impl crate::PowerBackend for NoPower {
-        fn perform(&self, action: barge_machine::PowerActionKind) -> DaemonResult<()> {
+        fn perform(
+            &self,
+            action: barge_machine::PowerActionKind,
+        ) -> DaemonResult<Box<dyn crate::PowerTransition>> {
             Err(Error::new(format!(
                 "no power in this test ({})",
                 action.as_str()

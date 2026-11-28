@@ -50,7 +50,8 @@ pub use power::Logind;
 #[cfg(not(target_os = "linux"))]
 pub use power::Unavailable;
 pub use power::{
-    logind_method, Clock, IdleInhibitor, PowerBackend, PowerController, RequestError, SystemClock,
+    logind_method, Clock, IdleInhibitor, PowerBackend, PowerController, PowerTransition,
+    RequestError, Settled, SystemClock, TransitionEnd,
 };
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};

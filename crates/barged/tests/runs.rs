@@ -27,7 +27,7 @@ use barge_machine::{
 };
 use barged::{
     Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
-    PowerBackend, PowerController, RunManager, RunsConfig,
+    PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
 };
 use sha2::{Digest, Sha256};
 
@@ -46,7 +46,10 @@ impl PeerLookup for FixedPeer {
 struct NoPower;
 
 impl PowerBackend for NoPower {
-    fn perform(&self, _action: barge_machine::PowerActionKind) -> barged::Result<()> {
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
         Err(Error::new("no power in run tests"))
     }
 
@@ -65,7 +68,10 @@ struct SleepLocks {
 }
 
 impl PowerBackend for SleepLocks {
-    fn perform(&self, _action: barge_machine::PowerActionKind) -> barged::Result<()> {
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
         Err(Error::new("no power in run tests"))
     }
 
@@ -313,19 +319,30 @@ impl TestServer {
     }
 }
 
-/// A power backend whose call blocks until the test releases it, so a test can
-/// hold a countdown in the middle of its firing.
+/// A power backend that accepts each action at once, then holds the transition
+/// open until the test ends it. The acceptance and the transition are separate,
+/// as they are for a delayed logind action.
 #[derive(Debug)]
 struct GatedPower {
     entered: Mutex<mpsc::Sender<()>>,
-    release: Mutex<mpsc::Receiver<()>>,
+    end: Mutex<Option<mpsc::Receiver<TransitionEnd>>>,
 }
 
 impl PowerBackend for GatedPower {
-    fn perform(&self, _action: barge_machine::PowerActionKind) -> barged::Result<()> {
-        self.entered.lock().unwrap().send(()).unwrap();
-        self.release.lock().unwrap().recv().unwrap();
-        Ok(())
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
+        let end = self
+            .end
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the test gates one transition");
+        Ok(Box::new(GatedTransition {
+            entered: self.entered.lock().unwrap().clone(),
+            end,
+        }))
     }
 
     fn inhibit_idle_sleep(&self, _why: &str) -> barged::Result<IdleInhibitor> {
@@ -333,13 +350,28 @@ impl PowerBackend for GatedPower {
     }
 }
 
+/// The transition half of [`GatedPower`]. Its wait tells the test it has begun,
+/// then blocks until the test sends how it ended.
+#[derive(Debug)]
+struct GatedTransition {
+    entered: mpsc::Sender<()>,
+    end: mpsc::Receiver<TransitionEnd>,
+}
+
+impl PowerTransition for GatedTransition {
+    fn wait(self: Box<Self>) -> TransitionEnd {
+        self.entered.send(()).unwrap();
+        self.end.recv().unwrap_or(TransitionEnd::Halting)
+    }
+}
+
 #[test]
-fn a_run_is_refused_while_a_firing_power_action_is_in_flight() {
+fn a_run_is_refused_until_a_power_transition_completes() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let power = Arc::new(GatedPower {
         entered: Mutex::new(entered_tx),
-        release: Mutex::new(release_rx),
+        end: Mutex::new(Some(release_rx)),
     });
     let server = TestServer::start_with_power(true, 604_800, None, power);
     let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
@@ -360,7 +392,8 @@ fn a_run_is_refused_while_a_firing_power_action_is_in_flight() {
     );
 
     // A countdown that is already due. It fires on its own thread, as the
-    // runner would, and its backend call stays open until released.
+    // runner would. The backend accepts it at once, but its transition stays
+    // open until the test ends it.
     assert_eq!(
         server
             .post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 0))
@@ -371,9 +404,10 @@ fn a_run_is_refused_while_a_firing_power_action_is_in_flight() {
     let firing = thread::spawn(move || controller.fire_due());
     entered_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("the power call starts");
+        .expect("the power transition begins");
 
-    // The action is mid-call. A run admitted now would overlap it, so it is refused.
+    // The action has been accepted and has not ended. A run admitted now could
+    // be suspended under it, so it is refused.
     let (status, body) = server.post_json(
         "/v1/runs/start",
         &sleep_run("firing-run", repo, &fixture, 0, 150),
@@ -381,8 +415,8 @@ fn a_run_is_refused_while_a_firing_power_action_is_in_flight() {
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("power_pending"), "{body}");
 
-    // Once the call returns, the countdown is spent and runs are admitted again.
-    release_tx.send(()).unwrap();
+    // Once the transition completes, the countdown is spent and runs are admitted again.
+    release_tx.send(TransitionEnd::Completed).unwrap();
     assert_eq!(
         firing.join().unwrap(),
         Some(PowerActionKind::Sleep),

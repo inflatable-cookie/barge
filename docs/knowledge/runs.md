@@ -148,8 +148,9 @@ caller must use a paired identity or an allowlisted tailnet node. See
 
 While a run is active the machine does not idle-suspend, because `barged` holds
 a logind sleep lock for it, and explicit sleep, restart or shutdown is refused
-until the run ends. A run started during a power countdown is refused until
-the countdown is cancelled. No polkit rule is needed for the lock.
+until the run ends. A run is refused while a power countdown runs, and until
+logind has begun and, for a sleep, resumed the action. No polkit rule is needed
+for the lock.
 
 ## Result record
 
