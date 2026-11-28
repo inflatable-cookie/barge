@@ -193,7 +193,7 @@ fn connect<T>(
 ) -> std::result::Result<T, RunOutcome> {
     match probe() {
         Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
-        Err(error) if !error.not_sent() => {
+        Err(error) if error.kind() != ErrorKind::Unreachable || error.response_received() => {
             return Err(prestart_outcome(RunStage::Connecting, error, cancelled));
         }
         _ => {}
