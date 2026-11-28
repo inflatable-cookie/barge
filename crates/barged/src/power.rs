@@ -106,6 +106,9 @@ struct Shared {
     pending: Mutex<Option<Pending>>,
     changed: Condvar,
     stopped: AtomicBool,
+    /// Set while the pending action's backend call is in flight. Written only
+    /// under the `pending` lock, so a reader holding that lock sees it exactly.
+    firing: AtomicBool,
 }
 
 /// One pending power action at a time, with a cancellable countdown.
@@ -131,6 +134,7 @@ impl PowerController {
                 pending: Mutex::new(None),
                 changed: Condvar::new(),
                 stopped: AtomicBool::new(false),
+                firing: AtomicBool::new(false),
             }),
             backend,
             clock,
@@ -165,9 +169,13 @@ impl PowerController {
         Ok(requested)
     }
 
-    /// Stop the countdown. `false` means nothing was counting down.
+    /// Stop the countdown. `false` means nothing was counting down, or the
+    /// pending action is already being performed and can no longer be stopped.
     pub fn cancel(&self) -> bool {
         let mut pending = self.lock();
+        if self.shared.firing.load(Ordering::SeqCst) {
+            return false;
+        }
         let cancelled = pending.take().is_some();
         if cancelled {
             self.shared.changed.notify_all();
@@ -188,24 +196,31 @@ impl PowerController {
     /// fired. The runner calls this every time it wakes; tests call it after
     /// moving a fake clock, so the countdown's real path is exercised without
     /// waiting.
+    ///
+    /// The action stays pending until its backend call returns. While it is
+    /// in flight, [`PowerController::pending`] still reports it, so a run
+    /// admission that checks `pending` is refused for the whole call. The lock
+    /// is released during the call, so `pending`, `cancel` and `request` never
+    /// block on it; `cancel` and `request` refuse instead.
     pub fn fire_due(&self) -> Option<PowerActionKind> {
-        let mut pending = self.lock();
-        if self.shared.stopped.load(Ordering::SeqCst) {
+        let pending = self.lock();
+        if self.shared.stopped.load(Ordering::SeqCst) || self.shared.firing.load(Ordering::SeqCst) {
             return None;
         }
         let now = self.clock.now_unix_ms();
-        let requested = if pending
+        let requested = pending
             .as_ref()
-            .is_some_and(|entry| entry.deadline_unix_ms <= now)
-        {
-            pending.take()
-        } else {
-            None
-        }?;
+            .filter(|entry| entry.deadline_unix_ms <= now)
+            .copied()?;
+        self.shared.firing.store(true, Ordering::SeqCst);
         drop(pending);
         if let Err(error) = self.backend.perform(requested.action) {
             eprintln!("barged: {} failed: {error}", requested.action.as_str());
         }
+        let mut pending = self.lock();
+        *pending = None;
+        self.shared.firing.store(false, Ordering::SeqCst);
+        self.shared.changed.notify_all();
         Some(requested.action)
     }
 
@@ -457,13 +472,25 @@ mod tests {
         let check = controller.clone();
         let (done, result) = std::sync::mpsc::channel();
         let probe = std::thread::spawn(move || {
-            done.send((check.pending(), check.cancel())).unwrap();
+            let pending = check.pending();
+            let cancelled = check.cancel();
+            let refused = check.request(PowerActionKind::Sleep, 0).is_err();
+            done.send((pending, cancelled, refused)).unwrap();
         });
+        // The probe finishes while the backend call is still blocked, so the
+        // call neither holds the lock nor lets the action go unnoticed.
         let observed = result.recv_timeout(Duration::from_secs(1));
         release.send(()).unwrap();
         thread.join().unwrap();
         probe.join().unwrap();
-        assert_eq!(observed.unwrap(), (None, false));
+        let (pending, cancelled, refused) = observed.unwrap();
+        assert_eq!(
+            pending.map(|entry| entry.action),
+            Some(PowerActionKind::Shutdown)
+        );
+        assert!(!cancelled, "a firing action cannot be cancelled");
+        assert!(refused, "a firing action still blocks a new request");
+        assert_eq!(controller.pending(), None, "cleared once the call returns");
     }
 
     #[test]

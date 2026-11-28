@@ -13,7 +13,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,8 @@ struct TestServer {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    /// The daemon's power controller, so a test can fire a countdown itself.
+    controller: PowerController,
 }
 
 impl Drop for TestServer {
@@ -179,7 +181,7 @@ impl TestServer {
         }
         let daemon = Daemon::new(
             &config,
-            controller,
+            controller.clone(),
             Arc::new(FixedPeer(Some(PeerNode::new("n1", "mac.tailnet.ts.net")))),
             clock.clone(),
         )
@@ -201,6 +203,7 @@ impl TestServer {
             addr,
             running,
             handle: Some(handle),
+            controller,
         }
     }
 
@@ -308,6 +311,96 @@ impl TestServer {
         }
         panic!("timed out waiting for run {request_id}");
     }
+}
+
+/// A power backend whose call blocks until the test releases it, so a test can
+/// hold a countdown in the middle of its firing.
+#[derive(Debug)]
+struct GatedPower {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl PowerBackend for GatedPower {
+    fn perform(&self, _action: barge_machine::PowerActionKind) -> barged::Result<()> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        Ok(())
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> barged::Result<IdleInhibitor> {
+        Err(Error::new("no sleep lock in run tests"))
+    }
+}
+
+#[test]
+fn a_run_is_refused_while_a_firing_power_action_is_in_flight() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let power = Arc::new(GatedPower {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let server = TestServer::start_with_power(true, 604_800, None, power);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/firing.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-firing",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    // A countdown that is already due. It fires on its own thread, as the
+    // runner would, and its backend call stays open until released.
+    assert_eq!(
+        server
+            .post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 0))
+            .0,
+        202
+    );
+    let controller = server.controller.clone();
+    let firing = thread::spawn(move || controller.fire_due());
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the power call starts");
+
+    // The action is mid-call. A run admitted now would overlap it, so it is refused.
+    let (status, body) = server.post_json(
+        "/v1/runs/start",
+        &sleep_run("firing-run", repo, &fixture, 0, 150),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("power_pending"), "{body}");
+
+    // Once the call returns, the countdown is spent and runs are admitted again.
+    release_tx.send(()).unwrap();
+    assert_eq!(
+        firing.join().unwrap(),
+        Some(PowerActionKind::Sleep),
+        "the countdown fired once"
+    );
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("firing-run", repo, &fixture, 0, 150),
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        server.wait_for_result("firing-run").outcome,
+        RunOutcome::BudgetExpired
+    );
 }
 
 /// A run that sleeps until cancelled or until its budget expires.

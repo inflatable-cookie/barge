@@ -1062,7 +1062,9 @@ impl Daemon {
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
         }
-        // A countdown already running would sleep the machine under the run.
+        // A countdown still running would sleep the machine under the run. That
+        // includes one whose power call is in flight: it stays pending until the
+        // call returns.
         if let Some(pending) = self.controller.pending() {
             return Err((
                 409,

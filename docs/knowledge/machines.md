@@ -203,7 +203,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 - While a remote run is active, `POST /v1/power` (sleep, restart or shutdown)
   is refused `409 run_active` and no countdown starts. Cancel the run or wait
   for it to finish, then send the action again. A run is refused
-  `409 power_pending` while a countdown is running. Cancel the countdown with
+  `409 power_pending` while a countdown is running, including while its power
+  call is in flight. Cancel the countdown with
   `barge machine cancel`, then start the run again. Neither refusal ends a run.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from
   outside the LAN is out of scope until a relay exists, for example another
