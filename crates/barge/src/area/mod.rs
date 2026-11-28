@@ -503,15 +503,34 @@ impl Area {
     /// that long and does not wait for a return to finish. Callers recheck lease
     /// state under the hold they get.
     pub fn try_hold(&self, id: &str, mode: Mode) -> Result<Option<Hold>> {
+        self.try_hold_with_attempts(id, mode, HOLD_ATTEMPTS)
+    }
+
+    /// Make one attempt to hold a root, returning `None` if it cannot be locked.
+    ///
+    /// `None` may be a transient refusal, such as a listing's brief exclusive
+    /// probe or a child holding an inherited descriptor between fork and exec.
+    /// This suits probes where a false “busy” answer is harmless. Callers that
+    /// need the hold should use [`Area::try_hold`], which retries briefly.
+    pub fn try_hold_once(&self, id: &str, mode: Mode) -> Result<Option<Hold>> {
+        self.try_hold_with_attempts(id, mode, 1)
+    }
+
+    fn try_hold_with_attempts(
+        &self,
+        id: &str,
+        mode: Mode,
+        attempt_count: u32,
+    ) -> Result<Option<Hold>> {
         self.core.ensure_writable()?;
-        for attempt in 1..=HOLD_ATTEMPTS {
+        for attempt in 1..=attempt_count {
             let root = self.resolve(id)?;
             let directory = self.hold_directory(&root)?;
             let lock_path = hold::hold_lock_path(&directory, &root.id);
             if let Some(file) = hold::lock_root_try(&lock_path, mode)? {
                 return self.begin_hold(root, directory, file, mode).map(Some);
             }
-            if attempt < HOLD_ATTEMPTS {
+            if attempt < attempt_count {
                 std::thread::sleep(HOLD_RETRY_STEP);
             }
         }
