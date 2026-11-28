@@ -328,7 +328,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 - `scratch new | scratch sweep`;
 - `worktree lease | lease get | return | run | status | prune` ([worktrees](worktrees.md#on-disk-and-cli));
 - `container status | return <id>` ([containers](containers.md#cli));
-- `run resolve | status` ([runs](runs.md));
+- `run resolve | remote | log | status` ([runs](runs.md));
 - `status`;
 - `layout show | layout set`;
 - `path <class> [--project p]`; `env [--shell zsh|bash|fish]`;

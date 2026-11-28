@@ -112,7 +112,7 @@ impl MachineState {
         &self,
         targets: impl Iterator<Item = &'a RemoteTarget>,
         repo: &str,
-    ) -> std::result::Result<(&'a str, u32), Unavailable> {
+    ) -> std::result::Result<(&'a RemoteTarget, u32), Unavailable> {
         let mut cold = None;
         let mut full = None;
         let mut held = false;
@@ -140,7 +140,7 @@ impl MachineState {
                     .range(..target.max)
                     .find(|(_, slot)| slot.lease.is_none() && slot.repo == repo)
                 {
-                    return Ok((machine, slot));
+                    return Ok((target, slot));
                 }
             }
             if cold.is_none() {
@@ -149,7 +149,7 @@ impl MachineState {
                         .and_then(|record| record.slots.get(slot))
                         .is_none_or(|slot| slot.lease.is_none())
                 });
-                cold = slot.map(|slot| (machine, slot));
+                cold = slot.map(|slot| (target, slot));
             }
         }
         cold.ok_or_else(|| match full {

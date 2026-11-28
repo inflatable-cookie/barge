@@ -6,6 +6,7 @@
 //! absent or sleeping machine is never shown as something it was not observed
 //! to be (docs/knowledge/machines.md, "Behaviour").
 
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -23,6 +24,8 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+const RUNS_PATH: &str = "/v1/runs";
 const STATE_PATH: &str = "/v1/state";
 const POWER_PATH: &str = "/v1/power";
 const CANCEL_PATH: &str = "/v1/power/cancel";
@@ -267,6 +270,103 @@ impl DaemonClient {
         self.decode(status, &body, CLIENT_REVOKED_SCHEMA)
     }
 
+    pub(crate) fn run_post<T: DeserializeOwned>(
+        &self,
+        verb: &str,
+        document: &impl Serialize,
+        schema: &str,
+    ) -> Result<T> {
+        let timeout = if verb == "upload" {
+            UPLOAD_TIMEOUT
+        } else {
+            TIMEOUT
+        };
+        let path = format!("{RUNS_PATH}/{verb}");
+        let request = self
+            .agent
+            .post(&self.url(&path))
+            .config()
+            .timeout_global(Some(timeout))
+            .proxy(None)
+            .max_redirects(0)
+            .build();
+        let (status, body) = self.send_post(request, &path, document, true)?;
+        self.decode(status, &body, schema)
+    }
+
+    pub(crate) fn run_get<T: DeserializeOwned>(&self, path: &str, schema: &str) -> Result<T> {
+        let mut response = self.run_response(path, UPLOAD_TIMEOUT)?;
+        // A retained log can exceed ureq's default 10 MiB convenience limit.
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .read_to_string()
+            .map_err(|error| self.unreachable(error))?;
+        self.decode(status, &body, schema)
+    }
+
+    pub(crate) fn run_stream(
+        &self,
+        path: &str,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(crate::RunStreamEvent) -> Result<bool>,
+    ) -> Result<()> {
+        let response = self.run_response(path, timeout)?;
+        let status = response.status().as_u16();
+        let mut reader = BufReader::new(response.into_body().into_reader());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let count = reader.read_line(&mut line).map_err(|error| {
+                Error::new(
+                    ErrorKind::Unreachable,
+                    format!("cannot read run stream from {}: {error}", self.base),
+                )
+            })?;
+            if count == 0 {
+                return Err(Error::new(
+                    ErrorKind::Unreachable,
+                    "run stream ended before Finished",
+                ));
+            }
+            let event = self.decode(status, &line, crate::RUN_STREAM_EVENT_SCHEMA)?;
+            if on_event(event)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn run_response(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let request = self
+            .agent
+            .get(&self.url(path))
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_recv_response(Some(TIMEOUT))
+            .proxy(None)
+            .max_redirects(0)
+            .build();
+        let mut response = self
+            .apply_auth(request, "GET", path, b"")?
+            .call()
+            .map_err(|error| self.unreachable(error))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|error| self.unreachable(error))?;
+            return Err(self.refusal(status, &body));
+        }
+        Ok(response)
+    }
+
     fn apply_auth<B>(
         &self,
         mut request: ureq::RequestBuilder<B>,
@@ -301,16 +401,23 @@ impl DaemonClient {
     }
 
     fn post(&self, path: &str, document: &impl Serialize, sign: bool) -> Result<(u16, String)> {
+        self.send_post(self.agent.post(&self.url(path)), path, document, sign)
+    }
+
+    fn send_post(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        path: &str,
+        document: &impl Serialize,
+        sign: bool,
+    ) -> Result<(u16, String)> {
         let encoded = serde_json::to_string(document).map_err(|error| {
             Error::new(
                 ErrorKind::UnknownState,
                 format!("cannot encode request: {error}"),
             )
         })?;
-        let mut request = self
-            .agent
-            .post(&self.url(path))
-            .header("content-type", "application/json");
+        let mut request = request.header("content-type", "application/json");
         if sign {
             request = self.apply_auth(request, "POST", path, encoded.as_bytes())?;
         }
@@ -431,7 +538,7 @@ fn connection_stage(error: &ureq::Error) -> bool {
     }
 }
 
-fn validate_path_segment(value: &str, label: &str) -> Result<()> {
+pub(crate) fn validate_path_segment(value: &str, label: &str) -> Result<()> {
     if value.is_empty()
         || !value
             .bytes()

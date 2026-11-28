@@ -139,6 +139,17 @@ fn check_remote_run_documents(
     );
     assert!(!fixture.state.join("lock").exists());
 
+    let remote = run_with_stdin(fixture, &["run", "remote", "--json"], &request.to_string());
+    assert!(remote.status.success(), "{}", stderr(&remote));
+    let document = parse_document(&remote);
+    assert_eq!(document["schema"], "barge.run-result/1");
+    let result = &document["data"]["result"];
+    assert_eq!(result["machine"], "build-pc");
+    assert_eq!(result["outcome"]["kind"], "infrastructure");
+    assert_eq!(result["outcome"]["stage"], "connecting");
+    assert!(result["waking_ms"].is_null());
+    assert_eq!(status()["data"]["machine_leases"], json!([]));
+
     let barge = Barge::open_with(
         &fixture.state,
         Arc::new(FakeOs::new()),
@@ -198,6 +209,25 @@ fn run_resolve_rejects_malformed_stdin_as_usage() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["schema"], "barge.error/1");
     assert_eq!(error["error"]["kind"], "usage");
+}
+
+#[test]
+fn run_log_rejects_bad_references_as_usage() {
+    let fixture = Fixture::new();
+    let invalid_location = json!({
+        "location": "barge://pc/v1/runs/logs/../id",
+        "digest": format!("sha256:{}", "0".repeat(64)),
+    })
+    .to_string();
+    for (reference, message) in [
+        ("not JSON", "invalid log reference JSON"),
+        (&invalid_location, "log ID must be"),
+    ] {
+        let output = fixture.run(&["run", "log", reference]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains(message));
+    }
 }
 
 #[test]

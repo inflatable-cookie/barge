@@ -6,8 +6,8 @@ a fallback policy, and an owner. The owner identifies a worktree lease or an
 absolute checkout path.
 
 Barge resolves the request. The initiator executes local work and records the
-result. A remote resolution reserves capacity for the initiator. Waking the
-machine and executing remote work are later phases.
+result. A remote resolution reserves capacity, and the `barge-machine` client
+executes the request on that machine.
 
 ## Targets
 
@@ -99,6 +99,48 @@ Keep the hold while the stack runs. Stop the stack before returning the
 reservation with `container_return`. If the initiator disappears, the existing
 [container lifecycle](containers.md#lifecycle) makes the stack eligible for
 cleanup.
+
+## Remote execution
+
+Build a `RunRequest` with the exact base commit, expected Git tree ID,
+argument vector, environment and execution budget. For dirty source, supply
+an initiator-local binary patch against the base that reproduces the expected
+tree, including any intended new files. The checkout or worktree named by
+`owner` supplies the local Git objects. A supplied bundle can be used instead.
+
+Call `barge_machine::run_remote(&lease, &request, &mut events)` with the held
+remote lease. The client looks up the machine in that lease's account and
+probes the daemon. Lookup and initial probe failures are `Connecting` when
+they prevent the client from attempting a wake. If the daemon is unreachable
+or reports asleep, the client enters `Waking`, sends Wake-on-LAN, and waits
+for it to answer. It probes the mirror for the base and recent ancestors,
+then uploads a bundle of missing history and any patch. When the mirror has the base,
+only a nonempty patch needs uploading. The client starts the run with the
+lease's slot and streams stages and raw output bytes. Return the lease once
+the call ends. An initiator can use `run_remote_with_cancel` to signal
+cancellation while the run is silent. Unwinding while a run is active
+requests cancellation, and the daemon also cancels when its stream disconnects.
+
+Fetch the complete log with `barge_machine::fetch_log(&result.log)` from the
+same account and parse tool-specific information there, such as test counts.
+The client verifies the bytes against the reference's SHA-256 digest. When
+local fallback is allowed, fall back only on a confirmed `Infrastructure`
+outcome. An unconfirmed result after start is a client error. Treat that as
+an unknown execution outcome and avoid repeating the command automatically.
+
+`barge run remote --json < request.json` resolves a remote slot, forwards
+live output to stderr, prints the result to stdout, and returns the lease.
+Ctrl-C requests cancellation. Pass the result's `log` object as one JSON
+argument to `barge run log <ref>` to retrieve raw log bytes.
+
+The machine needs [`barged` installed](../install-barged.md) with
+`runs.enabled` and `runs.volume` set, and the named Barge volume registered
+and writable by its unprivileged user. Rust repositories also need that user's
+`rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
+access to the Barge account state and the volume's Barge root. Toolchain and
+dependency downloads also need writable Rustup and Cargo directories. The
+caller must use a paired identity or an allowlisted tailnet node. See
+[daemon trust and execution limits](machines.md#remote-runs).
 
 ## Result record
 

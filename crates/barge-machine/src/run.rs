@@ -1,0 +1,584 @@
+//! Initiator-side orchestration for a leased machine.
+
+mod source;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use barge::run::{LogRef, MachineLease, RunOutcome, RunOwner, RunRequest, RunResult, RunStage};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    auth, base64, wake, DaemonClient, Error, ErrorKind, Machine, MachineLink, PowerState, Registry,
+    Result, RunCancelRequest, RunCancelResponse, RunFinishResponse, RunHaveRequest,
+    RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse,
+    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse, UdpSender,
+    RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
+    RUN_LOG_RESPONSE_SCHEMA, RUN_START_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
+};
+
+use self::source::Source;
+
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAKE_POLL: Duration = Duration::from_secs(1);
+const LOG_PATH: &str = "/v1/runs/logs/";
+
+/// Live progress emitted by the remote run client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunEvent {
+    /// The run entered this stage.
+    Stage(RunStage),
+    /// A chunk of raw bytes from a remote output pipe.
+    Output {
+        /// The originating remote pipe.
+        stream: RunOutputStream,
+        /// Bytes exactly as produced by the command.
+        data: Vec<u8>,
+    },
+    /// Source payload acknowledged by the daemon, before base64 encoding.
+    Uploaded {
+        /// Git bundle size, or zero when the base was already present.
+        bundle_bytes: usize,
+        /// Binary patch size, or zero when no patch was sent.
+        patch_bytes: usize,
+    },
+}
+
+/// Run a request on its held machine lease, forwarding progress and raw output.
+///
+/// A pre-execution failure is recorded as an infrastructure outcome. An
+/// unconfirmed outcome after starting is an error. Unwinding after start
+/// requests cancellation. Return the machine lease after this call ends.
+pub fn run_remote(
+    lease: &MachineLease,
+    request: &RunRequest,
+    events: &mut dyn FnMut(RunEvent),
+) -> Result<RunResult> {
+    run(lease, request, events, None)
+}
+
+/// Like [`run_remote`], with a cancellation flag that another thread or a
+/// signal handler can set even while the remote command is silent.
+pub fn run_remote_with_cancel(
+    lease: &MachineLease,
+    request: &RunRequest,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: &AtomicBool,
+) -> Result<RunResult> {
+    run(lease, request, events, Some(cancelled))
+}
+
+fn run(
+    lease: &MachineLease,
+    request: &RunRequest,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> Result<RunResult> {
+    let mut result = initial_result(lease, request);
+    if is_cancelled(cancelled) {
+        return Ok(early_result(result, RunOutcome::Cancelled));
+    }
+
+    let (machine, link) = match Registry::open_read_only(lease.state_dir())
+        .and_then(|registry| machine_link(&registry, lease.machine()))
+    {
+        Ok(target) => target,
+        Err(error) => return Ok(before_start(result, RunStage::Connecting, error, cancelled)),
+    };
+    let client = match connect(
+        machine.name(),
+        || {
+            link.run(|client| client.state().map(|state| (state.power, client.clone())))
+                .map(|reached| reached.value)
+        },
+        || wake(&machine, &UdpSender).map(|_| ()),
+        WAKE_TIMEOUT,
+        &mut result.waking_ms,
+        events,
+        cancelled,
+    ) {
+        Ok(client) => client,
+        Err(outcome) => return Ok(early_result(result, outcome)),
+    };
+    execute(&client, lease, request, result, events, cancelled).map(|mut result| {
+        if !result.log.location.is_empty() {
+            result.log.location = format!("barge://{}{}", lease.machine(), result.log.location);
+        }
+        result
+    })
+}
+
+fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
+    RunResult {
+        machine: lease.machine().to_owned(),
+        platform: lease.platform().clone(),
+        repo: request.source.repo.clone(),
+        base: request.source.base.clone(),
+        patch_digest: None,
+        tree: String::new(),
+        toolchain: None,
+        command: request.command.clone(),
+        started_ms: unix_ms(),
+        finished_ms: 0,
+        waking_ms: None,
+        outcome: RunOutcome::Cancelled,
+        log: LogRef {
+            digest: String::new(),
+            location: String::new(),
+        },
+        area: None,
+    }
+}
+
+fn execute(
+    client: &impl Transport,
+    lease: &MachineLease,
+    request: &RunRequest,
+    mut result: RunResult,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> Result<RunResult> {
+    if is_cancelled(cancelled) {
+        return Ok(early_result(result, RunOutcome::Cancelled));
+    }
+
+    events(RunEvent::Stage(RunStage::Syncing));
+    let start = match sync(client, lease, request, &mut result, events, cancelled) {
+        Ok(Some(start)) => start,
+        Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
+        Err(error) => return Ok(before_start(result, RunStage::Syncing, error, cancelled)),
+    };
+    let mut active = ActiveRun::new(client, &start.request_id);
+    if let Err(error) = client.start(&start) {
+        if error.not_sent() || matches!(error.kind(), ErrorKind::Refused | ErrorKind::NotFound) {
+            active.armed = false;
+            return Ok(before_start(result, RunStage::Syncing, error, cancelled));
+        }
+        // The daemon may have accepted the run before the response was lost.
+        // Attach using the original ID and never send a second start.
+    }
+
+    let timeout = Duration::from_millis(start.budget_ms).saturating_add(Duration::from_secs(120));
+    let mut remote = active.finish(timeout, events, cancelled)?;
+    active.armed = false;
+    let path = format!("{LOG_PATH}{}", start.request_id);
+    if remote.log.location != path {
+        return Err(Error::new(
+            ErrorKind::UnknownState,
+            "daemon returned an unexpected run log location",
+        ));
+    }
+    remote.waking_ms = result.waking_ms;
+    Ok(remote)
+}
+
+fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)> {
+    let machine = registry.get(id)?;
+    let credentials = registry.credentials(machine.name())?;
+    let link = MachineLink::for_machine(&machine, credentials);
+    Ok((machine, link))
+}
+
+fn connect<T>(
+    machine: &str,
+    mut probe: impl FnMut() -> Result<(PowerState, T)>,
+    wake: impl FnOnce() -> Result<()>,
+    wake_timeout: Duration,
+    waking_ms: &mut Option<u64>,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<T, RunOutcome> {
+    match probe() {
+        Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
+        Err(error) if !error.not_sent() => {
+            return Err(prestart_outcome(RunStage::Connecting, error, cancelled));
+        }
+        _ => {}
+    }
+    if is_cancelled(cancelled) {
+        return Err(RunOutcome::Cancelled);
+    }
+    let started = Instant::now();
+    events(RunEvent::Stage(RunStage::Waking));
+    let connected = (|| {
+        if !is_cancelled(cancelled) {
+            wake()?;
+        }
+        while !is_cancelled(cancelled) {
+            match probe() {
+                Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
+                Err(error) if !error.not_sent() => return Err(error),
+                _ => {}
+            }
+            let remaining = wake_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    ErrorKind::Unreachable,
+                    format!("{machine} did not answer after wake"),
+                ));
+            }
+            std::thread::sleep(remaining.min(WAKE_POLL));
+        }
+        Err(Error::refused("wake cancelled"))
+    })();
+    *waking_ms = millis(started.elapsed());
+    connected.map_err(|error| prestart_outcome(RunStage::Waking, error, cancelled))
+}
+
+fn sync(
+    client: &impl Transport,
+    lease: &MachineLease,
+    request: &RunRequest,
+    result: &mut RunResult,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<RunStartRequest>> {
+    let budget_ms = millis(request.budget).filter(|ms| *ms > 0).ok_or_else(|| {
+        Error::usage("run budget must fit in Unix milliseconds and be at least 1 ms")
+    })?;
+    let id =
+        auth::hex(&auth::random(16).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?);
+    let source = Source::prepare(&request.source, || checkout(lease, &request.owner))?;
+    let have = client.have(&RunHaveRequest::new(
+        &request.source.repo,
+        source.commits.clone(),
+    ))?;
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
+    let (bundle, patch) = source.upload(&have.have, request.source.patch.as_deref())?;
+    if is_cancelled(cancelled) {
+        return Ok(None);
+    }
+    if !bundle.is_empty() || !patch.is_empty() {
+        let document =
+            RunUploadRequest::new(&id, &request.source.repo, encode(&bundle), encode(&patch));
+        let receipt = client.upload(&document)?;
+        let patch_digest = (!patch.is_empty()).then(|| digest(&patch));
+        if receipt.request_id != id
+            || receipt.repo != request.source.repo
+            || receipt.bundle_applied == bundle.is_empty()
+            || receipt.patch_digest != patch_digest
+        {
+            return Err(Error::new(
+                ErrorKind::UnknownState,
+                "daemon returned a mismatched source upload receipt",
+            ));
+        }
+        result.patch_digest = patch_digest;
+        events(RunEvent::Uploaded {
+            bundle_bytes: bundle.len(),
+            patch_bytes: patch.len(),
+        });
+    }
+    Ok((!is_cancelled(cancelled)).then(|| {
+        RunStartRequest::new(
+            id,
+            &request.source.repo,
+            &request.source.base,
+            &request.source.tree,
+            request.command.clone(),
+            request.env.clone(),
+            budget_ms,
+            lease.slot(),
+            request.owner.clone(),
+        )
+    }))
+}
+
+fn checkout(lease: &MachineLease, owner: &RunOwner) -> Result<PathBuf> {
+    match owner {
+        RunOwner::Checkout(path) => Ok(path.clone()),
+        RunOwner::Worktree(id) => barge::Barge::open_read_only_with(
+            lease.state_dir().to_owned(),
+            barge::os::platform(),
+            Arc::new(barge::SystemClock::new()),
+        )
+        .and_then(|barge| barge.worktree_lease_by_id(id))
+        .map(|lease| PathBuf::from(lease.path))
+        .map_err(|error| Error::new(ErrorKind::Io, error.to_string())),
+    }
+}
+
+fn encode(bytes: &[u8]) -> Option<String> {
+    (!bytes.is_empty()).then(|| base64::encode(bytes))
+}
+
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn before_start(
+    result: RunResult,
+    stage: RunStage,
+    error: Error,
+    cancelled: Option<&AtomicBool>,
+) -> RunResult {
+    early_result(result, prestart_outcome(stage, error, cancelled))
+}
+
+fn prestart_outcome(stage: RunStage, error: Error, cancelled: Option<&AtomicBool>) -> RunOutcome {
+    if is_cancelled(cancelled) {
+        RunOutcome::Cancelled
+    } else {
+        RunOutcome::Infrastructure {
+            stage,
+            reason: error.to_string(),
+        }
+    }
+}
+
+fn early_result(mut result: RunResult, outcome: RunOutcome) -> RunResult {
+    result.finished_ms = unix_ms();
+    result.outcome = outcome;
+    result
+}
+
+fn millis(duration: Duration) -> Option<u64> {
+    duration.as_millis().try_into().ok()
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(millis)
+        .unwrap_or_default()
+}
+
+/// Fetch and verify the raw bytes identified by a remote run's [`LogRef`].
+/// The machine is resolved in the current Barge account.
+pub fn fetch_log(log: &LogRef) -> Result<Vec<u8>> {
+    Registry::discover()?.fetch_log(log)
+}
+
+impl Registry {
+    /// Fetch and verify a remote log using this account's machine registry.
+    pub fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>> {
+        fetch_verified_log(log, |name, path| {
+            let (_, link) = machine_link(self, name)?;
+            link.run(|client| client.run_get(path, RUN_LOG_RESPONSE_SCHEMA))
+                .map(|reached| reached.value)
+        })
+    }
+}
+
+fn fetch_verified_log(
+    log: &LogRef,
+    fetch: impl FnOnce(&str, &str) -> Result<RunLogResponse>,
+) -> Result<Vec<u8>> {
+    let (name, id) = log
+        .location
+        .strip_prefix("barge://")
+        .and_then(|location| location.split_once(LOG_PATH))
+        .ok_or_else(|| Error::usage("expected a remote run log reference"))?;
+    if !crate::registry::valid_name(name) {
+        return Err(Error::usage(crate::registry::NAME_RULE));
+    }
+    crate::daemon::validate_path_segment(id, "log ID")?;
+    if log
+        .digest
+        .strip_prefix("sha256:")
+        .and_then(|hash| auth::decode(hash, 32))
+        .is_none()
+    {
+        return Err(Error::usage("expected a SHA-256 log digest"));
+    }
+    let path = format!("{LOG_PATH}{id}");
+    let response = fetch(name, &path)?;
+    let bytes = decode_bytes(&response.content_base64)?;
+    if response.log.location != path
+        || response.log.digest != log.digest
+        || digest(&bytes) != log.digest
+    {
+        return Err(Error::new(
+            ErrorKind::UnknownState,
+            "remote log does not match its reference",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", auth::hex(&Sha256::digest(bytes)))
+}
+
+fn decode_bytes(value: &str) -> Result<Vec<u8>> {
+    base64::decode(value)
+        .ok_or_else(|| Error::new(ErrorKind::UnknownState, "daemon returned invalid base64"))
+}
+
+trait Transport: Sync {
+    fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse>;
+    fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse>;
+    fn start(&self, request: &RunStartRequest) -> Result<()>;
+    fn stream(
+        &self,
+        path: &str,
+        timeout: Duration,
+        events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
+    ) -> Result<()>;
+    fn result(&self, path: &str) -> Result<RunFinishResponse>;
+    fn cancel(&self, id: &str);
+}
+
+impl Transport for DaemonClient {
+    fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
+        let response: RunHaveResponse = self.run_post("have", request, RUN_HAVE_RESPONSE_SCHEMA)?;
+        if response.repo != request.repo {
+            return Err(Error::new(
+                ErrorKind::UnknownState,
+                "daemon returned a mismatched commit probe",
+            ));
+        }
+        Ok(response)
+    }
+
+    fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse> {
+        self.run_post("upload", request, RUN_UPLOAD_RESPONSE_SCHEMA)
+    }
+
+    fn start(&self, request: &RunStartRequest) -> Result<()> {
+        let response: RunStartResponse =
+            self.run_post("start", request, RUN_START_RESPONSE_SCHEMA)?;
+        if response != RunStartResponse::new(&request.request_id) {
+            return Err(Error::new(
+                ErrorKind::UnknownState,
+                "daemon returned a mismatched run start receipt",
+            ));
+        }
+        Ok(())
+    }
+
+    fn stream(
+        &self,
+        path: &str,
+        timeout: Duration,
+        events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
+    ) -> Result<()> {
+        self.run_stream(path, timeout, events)
+    }
+
+    fn result(&self, path: &str) -> Result<RunFinishResponse> {
+        self.run_get(path, RUN_FINISH_RESPONSE_SCHEMA)
+    }
+
+    fn cancel(&self, id: &str) {
+        let _: Result<RunCancelResponse> = self.run_post(
+            &format!("{id}/cancel"),
+            &RunCancelRequest::default(),
+            RUN_CANCEL_RESPONSE_SCHEMA,
+        );
+    }
+}
+
+struct ActiveRun<'a, T: Transport> {
+    transport: &'a T,
+    endpoints: RunStartResponse,
+    armed: bool,
+}
+
+impl<'a, T: Transport> ActiveRun<'a, T> {
+    fn new(transport: &'a T, id: &str) -> Self {
+        Self {
+            transport,
+            endpoints: RunStartResponse::new(id),
+            armed: true,
+        }
+    }
+
+    fn finish(
+        &self,
+        timeout: Duration,
+        events: &mut dyn FnMut(RunEvent),
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<RunResult> {
+        let Some(cancelled) = cancelled else {
+            return self.read_result(timeout, events);
+        };
+        std::thread::scope(|scope| {
+            let (done, wait) = mpsc::channel::<()>();
+            scope.spawn(move || loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    self.transport.cancel(&self.endpoints.request_id);
+                    return;
+                }
+                if wait.recv_timeout(Duration::from_millis(100))
+                    != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+            });
+            let result = self.read_result(timeout, events);
+            drop(done);
+            result
+        })
+    }
+
+    fn read_result(
+        &self,
+        timeout: Duration,
+        events: &mut dyn FnMut(RunEvent),
+    ) -> Result<RunResult> {
+        let mut finished = None;
+        let stream = self
+            .transport
+            .stream(&self.endpoints.stream_path, timeout, &mut |event| {
+                match event.event {
+                    RunStreamEventKind::Stage {
+                        stage: RunStage::Syncing,
+                    } => {}
+                    RunStreamEventKind::Stage { stage } => events(RunEvent::Stage(stage)),
+                    RunStreamEventKind::Output {
+                        stream,
+                        data_base64,
+                    } => {
+                        events(RunEvent::Output {
+                            stream,
+                            data: decode_bytes(&data_base64)?,
+                        });
+                    }
+                    RunStreamEventKind::Finished { result } => {
+                        finished = Some(*result);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            });
+        if let Some(result) = finished {
+            return Ok(result);
+        }
+        match self.transport.result(&self.endpoints.result_path) {
+            Ok(response) if response.request_id == self.endpoints.request_id => Ok(response.result),
+            answer => Err(Error::new(
+                ErrorKind::Unreachable,
+                format!(
+                    "outcome of remote run {} is unconfirmed (stream: {}; result: {})",
+                    self.endpoints.request_id,
+                    stream.err().map_or_else(
+                        || "missing Finished event".to_string(),
+                        |error| error.to_string()
+                    ),
+                    answer.err().map_or_else(
+                        || "mismatched run ID".to_string(),
+                        |error| error.to_string()
+                    ),
+                ),
+            )),
+        }
+    }
+}
+
+impl<T: Transport> Drop for ActiveRun<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.transport.cancel(&self.endpoints.request_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
