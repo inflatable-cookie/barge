@@ -4,7 +4,7 @@
 use super::*;
 use crate::hold::{hold_lock_path, push_lock_hook, push_lock_open_hook};
 use crate::{Barge, ManualClock, VolumeRegistration};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -521,6 +521,72 @@ fn a_hold_that_woke_on_an_evicted_lock_file_does_not_hold_a_missing_root() {
 
     assert_eq!(error.kind(), crate::error::ErrorKind::NotFound);
     assert!(!root.path.exists());
+}
+
+#[test]
+fn try_hold_once_returns_none_for_a_held_root() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let _held = area.hold(&root.id, Mode::Exclusive).unwrap();
+    let attempts = Rc::new(Cell::new(0));
+    for _ in 0..HOLD_ATTEMPTS {
+        let attempts = attempts.clone();
+        push_lock_open_hook(move || attempts.set(attempts.get() + 1));
+    }
+
+    assert!(
+        area.try_hold_once(&root.id, Mode::Exclusive)
+            .unwrap()
+            .is_none(),
+        "one failed attempt reports the root as busy"
+    );
+    assert_eq!(attempts.get(), 1, "the probe opens the lock only once");
+}
+
+#[test]
+fn try_hold_once_refuses_a_replaced_lock_without_retrying() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    let folder = directory.join("slot-folder");
+    fs::create_dir_all(&folder).unwrap();
+    area.adopt_root("slot-folder", "slot", "shared-id").unwrap();
+
+    let attempts = Rc::new(Cell::new(0));
+    let replacing = Rc::new(Cell::new(false));
+    for _ in 0..HOLD_ATTEMPTS {
+        let attempts = attempts.clone();
+        let replacing = replacing.clone();
+        push_lock_open_hook(move || {
+            if !replacing.get() {
+                attempts.set(attempts.get() + 1);
+            }
+        });
+    }
+
+    let race_area = area.clone();
+    let race_folder = folder.clone();
+    let attempts_in_race = attempts.clone();
+    let replacing_in_race = replacing.clone();
+    push_lock_open_hook(move || {
+        attempts_in_race.set(attempts_in_race.get() + 1);
+        replacing_in_race.set(true);
+        race_area.evict("shared-id").unwrap();
+        fs::create_dir(&race_folder).unwrap();
+        race_area
+            .adopt_root("slot-folder", "replacement", "shared-id")
+            .unwrap();
+        replacing_in_race.set(false);
+    });
+
+    let error = area
+        .try_hold_once("shared-id", Mode::Exclusive)
+        .unwrap_err();
+
+    assert_eq!(error.kind(), crate::error::ErrorKind::UnknownState);
+    assert_eq!(attempts.get(), 1, "the stale descriptor is not retried");
+    assert_eq!(area.resolve("shared-id").unwrap().path, folder);
 }
 
 #[test]

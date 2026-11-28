@@ -219,9 +219,20 @@ pub(crate) fn lock_root_waiting(lock_path: &Path, mode: Mode) -> Result<File> {
 /// Open a hold lock and take it only if it is free. `None` means another holder
 /// has it.
 pub(crate) fn lock_root_try(lock_path: &Path, mode: Mode) -> Result<Option<File>> {
-    let mut attempt = 0;
-    while attempt < 2 {
-        attempt += 1;
+    lock_root_try_with_attempts(lock_path, mode, 2)
+}
+
+/// Try a root lock once, refusing a descriptor that no longer matches its path.
+pub(crate) fn lock_root_try_once(lock_path: &Path, mode: Mode) -> Result<Option<File>> {
+    lock_root_try_with_attempts(lock_path, mode, 1)
+}
+
+fn lock_root_try_with_attempts(
+    lock_path: &Path,
+    mode: Mode,
+    attempt_count: u32,
+) -> Result<Option<File>> {
+    for _ in 0..attempt_count {
         let file = open_hold_lock(lock_path)?;
         if !crate::os::flock(&file, mode, false)? {
             return Ok(None);

@@ -186,7 +186,7 @@ match area.location()? { Location::Volume(p) | Location::Fallback(p) => .., Loca
 
 let root = area.create_root("slot")?;             // new <label>-<id>
 let root = area.adopt_root("pool-slot", "slot", "oxide-72ea0e6b")?;
-let hold = area.hold(&root.id, Mode::Exclusive)?; // flock; try_hold never waits
+let hold = area.hold(&root.id, Mode::Exclusive)?; // flock; try_hold retries; try_hold_once makes one attempt
 let donor = area.hold(&other.id, Mode::Shared)?;  // seeding: hold a donor too
 hold.set_inheritable(true)?;                      // the child keeps the hold across exec
 area.list_without_bytes()?;                       // roots, holds, pins and stragglers
