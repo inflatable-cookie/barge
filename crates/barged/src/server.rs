@@ -122,6 +122,18 @@ struct AuthContext {
     nonces: Arc<Mutex<HashMap<String, u64>>>,
 }
 
+/// Validated LAN auth headers and paired client key shared between pre-body
+/// screening (`precheck_caller`) and full body HMAC verification (`authorize_lan`).
+struct ValidatedLanHeaders<'a> {
+    client: crate::state::ClientRecord,
+    key: Vec<u8>,
+    timestamp: &'a str,
+    seconds: u64,
+    now: u64,
+    nonce: &'a str,
+    signature: &'a str,
+}
+
 impl AuthContext {
     fn has_lan(&self) -> bool {
         matches!(self.serving, Serving::Lan | Serving::Both)
@@ -155,10 +167,10 @@ impl AuthContext {
         }
     }
 
-    fn precheck_lan_headers(
+    fn validate_lan_headers<'a>(
         &self,
-        headers: &[(String, String)],
-    ) -> std::result::Result<(), Refusal> {
+        headers: &'a [(String, String)],
+    ) -> std::result::Result<ValidatedLanHeaders<'a>, Refusal> {
         let refused = || (401, failure("not_authorized", "authentication failed"));
         let client_id = find_header(headers, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
         let client = self
@@ -169,9 +181,10 @@ impl AuthContext {
                 (500, failure("internal", "cannot read paired clients"))
             })?
             .ok_or_else(refused)?;
-        if client.key_bytes().is_none() {
-            return Err((500, failure("internal", "invalid stored client key")));
-        }
+        let key = client.key_bytes().ok_or_else(|| {
+            eprintln!("barged: stored key for client {:?} is invalid", client.id);
+            (500, failure("internal", "invalid stored client key"))
+        })?;
         let timestamp = find_header(headers, auth::TIMESTAMP).ok_or_else(refused)?;
         let nonce = find_header(headers, auth::NONCE).ok_or_else(refused)?;
         let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
@@ -183,7 +196,22 @@ impl AuthContext {
         {
             return Err(refused());
         }
-        Ok(())
+        Ok(ValidatedLanHeaders {
+            client,
+            key,
+            timestamp,
+            seconds,
+            now,
+            nonce,
+            signature,
+        })
+    }
+
+    fn precheck_lan_headers(
+        &self,
+        headers: &[(String, String)],
+    ) -> std::result::Result<(), Refusal> {
+        self.validate_lan_headers(headers).map(|_| ())
     }
 
     fn authorize_caller(
@@ -238,47 +266,26 @@ impl AuthContext {
         body: &[u8],
     ) -> std::result::Result<PeerNode, Refusal> {
         let refused = || (401, failure("not_authorized", "authentication failed"));
-        let client_id = header_value(request, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
-        let client = self
-            .state
-            .find_client(client_id)
-            .map_err(|error| {
-                eprintln!("barged: cannot read paired clients: {error}");
-                (500, failure("internal", "cannot read paired clients"))
-            })?
-            .ok_or_else(refused)?;
-        let key = client.key_bytes().ok_or_else(|| {
-            eprintln!("barged: stored key for client {:?} is invalid", client.id);
-            (500, failure("internal", "invalid stored client key"))
-        })?;
-
-        let timestamp = header_value(request, auth::TIMESTAMP).ok_or_else(refused)?;
-        let nonce = header_value(request, auth::NONCE).ok_or_else(refused)?;
-        let signature = header_value(request, auth::SIGNATURE).ok_or_else(refused)?;
-        let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
-        let now = self.clock.now_unix_ms() / 1000;
-        if seconds.abs_diff(now) > 60
-            || auth::decode(nonce, 16).is_none()
-            || !auth::verify(
-                &key,
-                request.method.as_str(),
-                &request.url,
-                timestamp,
-                nonce,
-                body,
-                signature,
-            )
-        {
+        let lan = self.validate_lan_headers(&request.headers)?;
+        if !auth::verify(
+            &lan.key,
+            request.method.as_str(),
+            &request.url,
+            lan.timestamp,
+            lan.nonce,
+            body,
+            lan.signature,
+        ) {
             return Err(refused());
         }
-        let replay_key = format!("{}:{nonce}", client.id);
+        let replay_key = format!("{}:{}", lan.client.id, lan.nonce);
         let mut nonces = self.nonces.lock().map_err(|_| refused())?;
-        nonces.retain(|_, expiry| *expiry >= now);
+        nonces.retain(|_, expiry| *expiry >= lan.now);
         if nonces.contains_key(&replay_key) || nonces.len() >= 10000 {
             return Err(refused());
         }
-        nonces.insert(replay_key, seconds.saturating_add(60));
-        Ok(PeerNode::new(client.id, client.name))
+        nonces.insert(replay_key, lan.seconds.saturating_add(60));
+        Ok(PeerNode::new(lan.client.id, lan.client.name))
     }
 }
 
@@ -1315,10 +1322,6 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, value)| value.as_str())
 }
 
-fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    find_header(&request.headers, name)
-}
-
 fn headers_have_auth(headers: &[(String, String)]) -> bool {
     find_header(headers, auth::SIGNATURE).is_some()
         || find_header(headers, auth::TIMESTAMP).is_some()
@@ -1773,5 +1776,65 @@ mod tests {
                 .0,
             401
         );
+    }
+
+    #[test]
+    fn precheck_and_authorize_lan_agree_on_bad_timestamp_and_nonce() {
+        let temp = barge::testing::TempDir::new("barged-lan-shared-auth").unwrap();
+        let config = lan_config(&temp);
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(None)),
+            clock.clone(),
+        )
+        .unwrap();
+        let key = [0xab_u8; 32];
+        let client = daemon
+            .state_store()
+            .add_client("MacBook", &key, clock.now_unix_ms())
+            .unwrap();
+        let now_s = clock.now_unix_ms() / 1000;
+        let auth_ctx = daemon.auth_context();
+        let valid_nonce = "11".repeat(16);
+        let valid_sig = "22".repeat(32);
+
+        let cases = [
+            // Stale timestamp outside 60s window
+            (
+                (now_s.saturating_sub(120)).to_string(),
+                valid_nonce.clone(),
+                valid_sig.clone(),
+            ),
+            // Malformed nonce (wrong length)
+            (now_s.to_string(), "abcd".to_string(), valid_sig.clone()),
+            // Malformed signature (wrong length)
+            (now_s.to_string(), valid_nonce, "deadbeef".to_string()),
+        ];
+
+        for (ts, nonce, sig) in cases {
+            let headers = vec![
+                (auth::CLIENT_ID.to_string(), client.id.clone()),
+                (auth::TIMESTAMP.to_string(), ts),
+                (auth::NONCE.to_string(), nonce),
+                (auth::SIGNATURE.to_string(), sig),
+            ];
+            let req = Request {
+                method: "POST".to_string(),
+                url: "/v1/runs/upload".to_string(),
+                headers: headers.clone(),
+                body: "{}".to_string(),
+            };
+            let pre = auth_ctx
+                .precheck_caller(&headers, None, Surface::Lan)
+                .unwrap_err();
+            let full = auth_ctx
+                .authorize_caller(&req, None, Surface::Lan)
+                .unwrap_err();
+            assert_eq!(pre.0, 401);
+            assert_eq!(pre, full);
+        }
     }
 }
