@@ -204,13 +204,15 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   is refused `409 run_active` and no countdown starts. Cancel the run or wait
   for it to finish, then send the action again.
 - A run is refused `409 power_pending` from the moment a countdown starts until
-  its action has ended. An action has ended when logind reports that it has
-  begun and, for a sleep, that the machine has resumed. logind can delay an
-  accepted action while another process holds a delay inhibitor, so logind
-  accepting the call is not the end. A restart or shutdown keeps runs refused
-  for the rest of the daemon's life, because the process goes down with it.
-  If logind has not begun the action within 60 seconds, the countdown is
-  reported failed and runs are admitted again. To run during a countdown, cancel
+  its action has ended. logind can delay an accepted action while another
+  process holds a delay inhibitor, so logind accepting the call is not the end.
+  The daemon reads logind's `PreparingForSleep` or `PreparingForShutdown`
+  property every 100 ms. A sleep ends when the machine resumes. A restart or
+  shutdown that logind ends without stopping the daemon ends in failure. A
+  restart or shutdown that succeeds takes the daemon down with it. If logind
+  has not begun the action within 60 seconds, the countdown is reported failed.
+  Each ending reopens runs. A stop of the daemon also ends the wait, within
+  one poll. To run during a countdown, cancel
   it with `barge machine cancel`, then start the run again. Neither refusal ends
   a run.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from

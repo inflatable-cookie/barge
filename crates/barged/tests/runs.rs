@@ -359,9 +359,21 @@ struct GatedTransition {
 }
 
 impl PowerTransition for GatedTransition {
-    fn wait(self: Box<Self>) -> TransitionEnd {
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
         self.entered.send(()).unwrap();
-        self.end.recv().unwrap_or(TransitionEnd::Halting)
+        loop {
+            match self.end.recv_timeout(Duration::from_millis(10)) {
+                Ok(end) => return end,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stopping.load(Ordering::SeqCst) {
+                        return TransitionEnd::Interrupted;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return TransitionEnd::Failed("the test dropped the gate".to_string());
+                }
+            }
+        }
     }
 }
 

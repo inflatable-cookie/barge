@@ -9,13 +9,9 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barge_machine::{Pending, PowerActionKind, MAX_POWER_DELAY_S};
 
@@ -24,12 +20,9 @@ use crate::{Error, Result};
 /// What the daemon performs when a countdown fires, and the idle-sleep lock it
 /// can hold while a run is active.
 pub trait PowerBackend: Send + Sync + 'static {
-    /// Ask for `action`. Returns once the backend has accepted it, with a watch
-    /// on the transition. Acceptance is not the end: a backend may delay the
-    /// action, so the watch is what says when it has happened.
-    ///
-    /// The watch must be set up before the request is sent, so the backend
-    /// cannot start the action in a window nobody is observing.
+    /// Ask for `action`. Returns once the backend has accepted it, with the
+    /// transition to wait on. Acceptance is not the end: a backend may delay the
+    /// action, so the transition is what says when it has happened.
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>>;
 
     /// Take a `sleep:idle` block inhibitor. It stops automatic idle suspend for
@@ -40,21 +33,25 @@ pub trait PowerBackend: Send + Sync + 'static {
 
 /// An accepted power action, watched until it ends.
 pub trait PowerTransition: Send {
-    /// Block until the transition has ended, and say how.
-    fn wait(self: Box<Self>) -> TransitionEnd;
+    /// Block until the transition has ended, and say how. `stopping` is set when
+    /// the daemon is stopping; a wait that sees it returns
+    /// [`TransitionEnd::Interrupted`] rather than blocking the daemon's shutdown.
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd;
 }
 
 /// How a power transition ended, as far as the daemon can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionEnd {
-    /// The action happened and the daemon is running again. For a sleep that
+    /// The action happened and the daemon is running again. For a sleep, that
     /// is the resume.
     Completed,
-    /// The action did not start, so the daemon can accept runs again.
+    /// The action did not happen, so the daemon can accept runs again. This
+    /// covers a refused call, an action logind never started, and a restart or
+    /// shutdown that logind ended without stopping the daemon.
     Failed(String),
-    /// The action has begun and will take this process down. Runs stay refused
-    /// for the rest of the daemon's life.
-    Halting,
+    /// The daemon stopped while the transition was still open. Nothing is left
+    /// to count down.
+    Interrupted,
 }
 
 /// A transition that had already ended when it was accepted.
@@ -62,8 +59,72 @@ pub enum TransitionEnd {
 pub struct Settled;
 
 impl PowerTransition for Settled {
-    fn wait(self: Box<Self>) -> TransitionEnd {
+    fn wait(self: Box<Self>, _stopping: &AtomicBool) -> TransitionEnd {
         TransitionEnd::Completed
+    }
+}
+
+/// How often a transition re-reads its state. `stop` ends a wait within one
+/// interval.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long logind may take to start an accepted action. Its own limit on a
+/// delay held by another process is five seconds by default, so this is slack.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Follow an accepted action through logind's `Preparing…` flag. The flag reads
+/// false, turns true when the action starts, and turns false again when a sleep
+/// resumes or a restart or shutdown ends without stopping the daemon. A restart
+/// or shutdown that succeeds never reads false, because the daemon goes down
+/// first.
+///
+/// `preparing` reads the flag. Taking it as a closure keeps this logic testable
+/// without a bus.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn settle(
+    action: PowerActionKind,
+    preparing: &mut dyn FnMut() -> std::result::Result<bool, String>,
+    stopping: &AtomicBool,
+    start_timeout: Duration,
+    poll: Duration,
+) -> TransitionEnd {
+    let deadline = Instant::now() + start_timeout;
+    let mut started = false;
+    loop {
+        if stopping.load(Ordering::SeqCst) {
+            return TransitionEnd::Interrupted;
+        }
+        match preparing() {
+            Err(reason) => {
+                return TransitionEnd::Failed(format!(
+                    "cannot read logind's state for the {}: {reason}",
+                    action.as_str()
+                ));
+            }
+            Ok(true) => started = true,
+            Ok(false) if started => {
+                return match action {
+                    PowerActionKind::Sleep => TransitionEnd::Completed,
+                    PowerActionKind::Restart | PowerActionKind::Shutdown => {
+                        TransitionEnd::Failed(format!(
+                            "logind ended the {} without stopping the daemon",
+                            action.as_str()
+                        ))
+                    }
+                };
+            }
+            Ok(false) if Instant::now() >= deadline => {
+                return TransitionEnd::Failed(format!(
+                    "logind did not start the {} within {}s",
+                    action.as_str(),
+                    start_timeout.as_secs()
+                ));
+            }
+            Ok(false) => {}
+        }
+        std::thread::sleep(poll);
     }
 }
 
@@ -242,9 +303,6 @@ impl PowerController {
     /// admission that checks `pending` is refused for the whole transition. The
     /// lock is released while waiting, so `pending`, `cancel` and `request`
     /// never block on it; `cancel` and `request` refuse instead.
-    ///
-    /// A halting transition keeps the action pending for the rest of the
-    /// daemon's life, since the process is going down with it.
     pub fn fire_due(&self) -> Option<PowerActionKind> {
         let pending = self.lock();
         if self.shared.stopped.load(Ordering::SeqCst) || self.shared.firing.load(Ordering::SeqCst) {
@@ -258,7 +316,7 @@ impl PowerController {
         self.shared.firing.store(true, Ordering::SeqCst);
         drop(pending);
         let end = match self.backend.perform(requested.action) {
-            Ok(transition) => transition.wait(),
+            Ok(transition) => transition.wait(&self.shared.stopped),
             Err(error) => TransitionEnd::Failed(error.to_string()),
         };
         if let TransitionEnd::Failed(reason) = &end {
@@ -267,9 +325,8 @@ impl PowerController {
                 requested.action.as_str()
             );
         }
-        if end == TransitionEnd::Halting {
-            return Some(requested.action);
-        }
+        // Every ending clears the action, so admission reopens. A restart or
+        // shutdown that does take effect ends the process before it matters.
         let mut pending = self.lock();
         *pending = None;
         self.shared.firing.store(false, Ordering::SeqCst);
@@ -333,94 +390,34 @@ impl PowerController {
     }
 }
 
-/// How long logind may take to start an accepted action. Its own limit on a
-/// delay held by another process is five seconds by default, so this is slack.
+/// An accepted logind action. logind publishes `PreparingForSleep` and
+/// `PreparingForShutdown` as properties, so the transition reads one of them
+/// and needs no signal subscription, thread or connection of its own to close.
 #[cfg(target_os = "linux")]
-const START_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Watch logind for the signal that marks an action starting: `PrepareForSleep`
-/// for a sleep, `PrepareForShutdown` for a restart or shutdown. Each value sent
-/// is `true` at the start and `false` at the resume.
-#[cfg(target_os = "linux")]
-fn watch_start(
-    connection: &zbus::blocking::Connection,
-    action: PowerActionKind,
-) -> Result<mpsc::Receiver<bool>> {
-    let signal = match action {
-        PowerActionKind::Sleep => "PrepareForSleep",
-        PowerActionKind::Restart | PowerActionKind::Shutdown => "PrepareForShutdown",
-    };
-    let watch_error =
-        |error: zbus::Error| Error::new(format!("cannot watch logind for {signal}: {error}"));
-    let proxy = zbus::blocking::Proxy::new(
-        connection,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .map_err(watch_error)?;
-    let signals = proxy.receive_signal(signal).map_err(watch_error)?;
-    let (sender, receiver) = mpsc::channel();
-    // The thread ends when the watch is dropped and the next signal arrives, or
-    // when the bus connection closes.
-    std::thread::Builder::new()
-        .name("barged-logind-watch".to_string())
-        .spawn(move || {
-            for message in signals {
-                let Ok(value) = message.body().deserialize::<bool>() else {
-                    continue;
-                };
-                if sender.send(value).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|error| Error::new(format!("cannot start the logind watch: {error}")))?;
-    Ok(receiver)
-}
-
-/// An accepted logind action, watched until it has started and, for a sleep,
-/// resumed.
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
 struct LogindTransition {
     action: PowerActionKind,
-    started: mpsc::Receiver<bool>,
+    logind: zbus::blocking::Proxy<'static>,
 }
 
 #[cfg(target_os = "linux")]
 impl PowerTransition for LogindTransition {
-    fn wait(self: Box<Self>) -> TransitionEnd {
-        let deadline = Instant::now() + START_TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.started.recv_timeout(remaining) {
-                Ok(true) => break,
-                // A resume is not a start. Keep waiting for this action's start.
-                Ok(false) => {}
-                Err(_) => {
-                    return TransitionEnd::Failed(format!(
-                        "logind did not start the {} within {}s",
-                        self.action.as_str(),
-                        START_TIMEOUT.as_secs()
-                    ));
-                }
-            }
-        }
-        match self.action {
-            // The daemon is frozen while the machine sleeps, so admission stays
-            // closed until the resume is seen.
-            PowerActionKind::Sleep => loop {
-                match self.started.recv() {
-                    Ok(false) => return TransitionEnd::Completed,
-                    Ok(true) => {}
-                    // The watch ended. The state is unknown, so stay closed.
-                    Err(_) => return TransitionEnd::Halting,
-                }
-            },
-            // A restart or shutdown takes this process down with it.
-            PowerActionKind::Restart | PowerActionKind::Shutdown => TransitionEnd::Halting,
-        }
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
+        let property = match self.action {
+            PowerActionKind::Sleep => "PreparingForSleep",
+            PowerActionKind::Restart | PowerActionKind::Shutdown => "PreparingForShutdown",
+        };
+        let mut preparing = || {
+            self.logind
+                .get_property::<bool>(property)
+                .map_err(|error| error.to_string())
+        };
+        settle(
+            self.action,
+            &mut preparing,
+            stopping,
+            START_TIMEOUT,
+            POLL_INTERVAL,
+        )
     }
 }
 
@@ -434,8 +431,13 @@ impl PowerBackend for Logind {
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
         let connection = zbus::blocking::Connection::system()
             .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
-        // Watch before asking: logind may start the action as soon as it accepts.
-        let started = watch_start(&connection, action)?;
+        let logind = zbus::blocking::Proxy::new_owned(
+            connection.clone(),
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .map_err(|error| Error::new(format!("cannot reach logind's manager: {error}")))?;
         let method = logind_method(action);
         connection
             .call_method(
@@ -453,7 +455,7 @@ impl PowerBackend for Logind {
                     action.as_str()
                 ))
             })?;
-        Ok(Box::new(LogindTransition { action, started }))
+        Ok(Box::new(LogindTransition { action, logind }))
     }
 
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
@@ -561,27 +563,32 @@ mod tests {
     struct Ended(TransitionEnd);
 
     impl PowerTransition for Ended {
-        fn wait(self: Box<Self>) -> TransitionEnd {
+        fn wait(self: Box<Self>, _stopping: &AtomicBool) -> TransitionEnd {
             self.0
         }
     }
 
+    /// Refuses every call.
+    #[derive(Debug)]
+    struct Refusing;
+
+    impl PowerBackend for Refusing {
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            Err(Error::new("logind refused the call"))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
+    }
+
     #[test]
-    fn a_halting_transition_keeps_admission_closed_for_good() {
-        let controller = PowerController::new(
-            Arc::new(Scripted(TransitionEnd::Halting)),
-            Arc::new(SystemClock),
-        );
+    fn a_refused_call_reopens_admission() {
+        let controller = PowerController::new(Arc::new(Refusing), Arc::new(SystemClock));
         controller.request(PowerActionKind::Shutdown, 0).unwrap();
         assert_eq!(controller.fire_due(), Some(PowerActionKind::Shutdown));
-        assert_eq!(
-            controller.pending().map(|entry| entry.action),
-            Some(PowerActionKind::Shutdown),
-            "the action stays pending while the daemon goes down"
-        );
-        assert!(!controller.cancel());
-        assert!(controller.request(PowerActionKind::Sleep, 0).is_err());
-        assert_eq!(controller.fire_due(), None, "and it does not fire again");
+        assert_eq!(controller.pending(), None);
+        assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
     }
 
     #[test]
@@ -594,6 +601,151 @@ mod tests {
         assert_eq!(controller.fire_due(), Some(PowerActionKind::Sleep));
         assert_eq!(controller.pending(), None);
         assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
+    }
+
+    /// Reads `readings` in turn, then keeps reading `false`.
+    fn scripted_reads(readings: &[bool]) -> impl FnMut() -> std::result::Result<bool, String> + '_ {
+        let mut readings = readings.iter().copied();
+        move || Ok(readings.next().unwrap_or(false))
+    }
+
+    fn settle_script(
+        action: PowerActionKind,
+        readings: &[bool],
+        stopping: bool,
+        start_timeout: Duration,
+    ) -> TransitionEnd {
+        let flag = AtomicBool::new(stopping);
+        let mut read = scripted_reads(readings);
+        settle(
+            action,
+            &mut read,
+            &flag,
+            start_timeout,
+            Duration::from_millis(1),
+        )
+    }
+
+    #[test]
+    fn a_sleep_completes_when_it_resumes_after_a_delayed_start() {
+        let end = settle_script(
+            PowerActionKind::Sleep,
+            &[false, false, true, true, false],
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+    }
+
+    #[test]
+    fn a_shutdown_that_starts_and_then_ends_while_the_daemon_lives_fails() {
+        // logind raises the start, then drops it when the job fails. The
+        // process is still here, so admission must reopen.
+        let end = settle_script(
+            PowerActionKind::Shutdown,
+            &[false, true, false],
+            false,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("without stopping")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn an_action_that_never_starts_times_out_and_reopens() {
+        let end = settle_script(
+            PowerActionKind::Restart,
+            &[],
+            false,
+            Duration::from_millis(20),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("within")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_state_fails_the_transition() {
+        let flag = AtomicBool::new(false);
+        let mut read = || Err("no bus".to_string());
+        let end = settle(
+            PowerActionKind::Sleep,
+            &mut read,
+            &flag,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(end, TransitionEnd::Failed(_)), "{end:?}");
+    }
+
+    #[test]
+    fn stopping_interrupts_a_transition_at_once() {
+        let end = settle_script(
+            PowerActionKind::Sleep,
+            &[true],
+            true,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Interrupted);
+    }
+
+    /// Accepts every action, and announces it so a test can see the transition
+    /// is open.
+    #[derive(Debug)]
+    struct Unresolved(Mutex<std::sync::mpsc::Sender<()>>);
+
+    impl PowerBackend for Unresolved {
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            self.0.lock().unwrap().send(()).unwrap();
+            Ok(Box::new(Stuck))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
+    }
+
+    /// A sleep that starts and never resumes.
+    #[derive(Debug)]
+    struct Stuck;
+
+    impl PowerTransition for Stuck {
+        fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
+            let mut started = || -> std::result::Result<bool, String> { Ok(true) };
+            settle(
+                PowerActionKind::Sleep,
+                &mut started,
+                stopping,
+                Duration::from_secs(60),
+                Duration::from_millis(1),
+            )
+        }
+    }
+
+    #[test]
+    fn stopping_wakes_a_transition_that_never_resolves() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let controller = PowerController::new(
+            Arc::new(Unresolved(Mutex::new(entered_tx))),
+            Arc::new(SystemClock),
+        );
+        controller.request(PowerActionKind::Sleep, 0).unwrap();
+        let runner = controller.start().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the transition begins");
+        controller.stop();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runner.join().unwrap();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop ends the wait and the runner exits");
     }
 
     #[derive(Debug, Default)]
