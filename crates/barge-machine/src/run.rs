@@ -207,17 +207,24 @@ fn connect<T>(
         if !is_cancelled(cancelled) {
             wake()?;
         }
+        let mut last_probe_error = None;
         while !is_cancelled(cancelled) {
             match probe() {
                 Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
-                Err(error) if !error.not_sent() => return Err(error),
+                Err(error) if error.kind() == ErrorKind::Unreachable => {
+                    last_probe_error = Some(error.message().to_owned());
+                }
+                Err(error) => return Err(error),
                 _ => {}
             }
             let remaining = wake_timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(Error::new(
                     ErrorKind::Unreachable,
-                    format!("{machine} did not answer after wake"),
+                    match last_probe_error {
+                        Some(error) => format!("{machine} did not answer after wake: {error}"),
+                        None => format!("{machine} did not answer after wake"),
+                    },
                 ));
             }
             std::thread::sleep(remaining.min(WAKE_POLL));
