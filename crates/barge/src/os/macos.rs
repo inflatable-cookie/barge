@@ -119,6 +119,60 @@ pub fn volume_uuid(mount: &Path) -> Result<Option<String>> {
     Ok(canonical_uuid(&text).ok())
 }
 
+/// Read the current console session's lock flag. No session or malformed flag
+/// is unknown; the WindowServer omits the flag when the session is unlocked.
+pub(super) fn console_lock_state() -> crate::run::LockState {
+    use crate::run::LockState;
+    use std::ffi::{c_char, c_void};
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            text: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(value: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(value: *const c_void) -> u8;
+        fn CFRelease(value: *const c_void);
+    }
+    // SAFETY: Core Foundation owns the returned objects; the dictionary value
+    // is borrowed until the dictionary is released and checked before reading.
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return LockState::Unknown;
+        }
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"CGSSessionScreenIsLocked".as_ptr(),
+            0x0800_0100,
+        );
+        if key.is_null() {
+            CFRelease(dict);
+            return LockState::Unknown;
+        }
+        let value = CFDictionaryGetValue(dict, key);
+        let state = if value.is_null() {
+            LockState::Unlocked
+        } else if CFGetTypeID(value) != CFBooleanGetTypeID() {
+            LockState::Unknown
+        } else if CFBooleanGetValue(value) != 0 {
+            LockState::Locked
+        } else {
+            LockState::Unlocked
+        };
+        CFRelease(key);
+        CFRelease(dict);
+        state
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

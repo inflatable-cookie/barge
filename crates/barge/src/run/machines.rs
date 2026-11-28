@@ -128,6 +128,17 @@ impl Barge {
         let _lock = self.core.state.lock()?;
         let state = self.state_dir();
         let mut records = MachineState::read(state)?;
+        if records
+            .host_display
+            .as_ref()
+            .and_then(|slot| slot.lease.as_ref())
+            .is_some_and(|lease| lease.id == id)
+        {
+            records.host_display = None;
+            records.write(state)?;
+            machine_state::remove_hold(state, id);
+            return Ok(());
+        }
         let slot = records
             .machines
             .values_mut()
@@ -150,7 +161,23 @@ impl Barge {
         }
         let _lock = self.core.state.read_lock()?;
         let mut status = MachineStatus::default();
-        for (machine, record) in MachineState::read(state)?.machines {
+        let records = MachineState::read(state)?;
+        if let Some(super::machine_state::SlotRecord {
+            repo,
+            lease: Some(lease),
+        }) = records.host_display
+        {
+            let ended = ending(self, &lease);
+            status.leases.push(MachineLeaseStatus {
+                id: lease.id,
+                machine: "host display".to_owned(),
+                slot: 0,
+                repo,
+                owner: lease.owner,
+                ended,
+            });
+        }
+        for (machine, record) in records.machines {
             if let Some(hold) = record.hold {
                 status.holds.push(MachineHold {
                     machine: machine.clone(),
@@ -184,7 +211,7 @@ impl Barge {
             return Ok(Err(Unavailable::NoMatch));
         }
         Ok(MachineState::read(self.state_dir())?
-            .select(matching, &request.source.repo)
+            .select(matching, &request.source.repo, request.needs.display)
             .map(|(target, _)| target.machine.as_str()))
     }
 
@@ -238,11 +265,14 @@ impl Barge {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
-        let (target, slot) =
-            match records.select(targets.matching_remote(request), &request.source.repo) {
-                Ok(choice) => choice,
-                Err(unavailable) => return Ok(Err(unavailable)),
-            };
+        let (target, slot) = match records.select(
+            targets.matching_remote(request),
+            &request.source.repo,
+            request.needs.display,
+        ) {
+            Ok(choice) => choice,
+            Err(unavailable) => return Ok(Err(unavailable)),
+        };
         let machine = &target.machine;
         request.owner.validate()?;
         match request.owner.state(self, None)? {
@@ -254,6 +284,7 @@ impl Barge {
             id: root::mint_id()?,
             owner: request.owner.clone(),
             checkout_location: CheckoutLocation::capture(&request.owner)?,
+            display: request.needs.display,
         };
         let hold = lease.take_hold(state)?;
         let id = lease.id.clone();

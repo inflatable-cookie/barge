@@ -19,6 +19,8 @@ const SCHEMA: &str = "barge.machine-leases/1";
 pub(super) struct MachineState {
     schema: String,
     pub(super) machines: BTreeMap<String, MachineRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) host_display: Option<SlotRecord>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -47,6 +49,8 @@ pub(super) struct LeaseRecord {
     pub(super) id: String,
     pub(super) owner: RunOwner,
     pub(super) checkout_location: Option<CheckoutLocation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) display: bool,
 }
 
 pub(super) enum Unavailable {
@@ -70,6 +74,7 @@ impl MachineState {
                 return Ok(Self {
                     schema: SCHEMA.to_owned(),
                     machines: BTreeMap::new(),
+                    host_display: None,
                 });
             }
             Err(error) => return Err(Error::io("cannot read", &path, &error)),
@@ -97,6 +102,28 @@ impl MachineState {
                     .map_err(|error| invalid(error.to_string()))?;
             }
         }
+        if records
+            .host_display
+            .as_ref()
+            .is_some_and(|slot| slot.lease.is_none())
+        {
+            return Err(invalid("host display slot has no lease".to_owned()));
+        }
+        if let Some(lease) = records
+            .host_display
+            .as_ref()
+            .and_then(|slot| slot.lease.as_ref())
+        {
+            if !root::valid_id(&lease.id) || !ids.insert(&lease.id) {
+                return Err(invalid(
+                    "invalid or duplicate host display lease ID".to_owned(),
+                ));
+            }
+            lease
+                .owner
+                .validate()
+                .map_err(|error| invalid(error.to_string()))?;
+        }
         Ok(records)
     }
 
@@ -112,6 +139,7 @@ impl MachineState {
         &self,
         targets: impl Iterator<Item = &'a RemoteTarget>,
         repo: &str,
+        display: bool,
     ) -> std::result::Result<(&'a RemoteTarget, u32), Unavailable> {
         let mut cold = None;
         let mut full = None;
@@ -119,6 +147,17 @@ impl MachineState {
         for target in targets {
             let machine = target.machine.as_str();
             let record = self.machines.get(machine);
+            if display
+                && record.is_some_and(|record| {
+                    record
+                        .slots
+                        .values()
+                        .any(|slot| slot.lease.as_ref().is_some_and(|lease| lease.display))
+                })
+            {
+                full.get_or_insert(machine);
+                continue;
+            }
             if record.is_some_and(|record| record.hold.is_some()) {
                 held = true;
                 continue;

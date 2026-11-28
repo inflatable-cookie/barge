@@ -1,6 +1,7 @@
 //! Platform requests, placement and execution evidence. The initiator
 //! executes a local resolution and records its result.
 
+mod display;
 mod machine_state;
 mod machines;
 mod targets;
@@ -22,6 +23,10 @@ use self::targets::Targets;
 use self::wait::{Queue, Waiter};
 
 pub use crate::container::ContainerOwner as RunOwner;
+pub use display::{
+    DefaultDisplay, DisplayChoice, DisplayLease, DisplayLock, DisplayUnavailable, LockState,
+    OperatorChoice,
+};
 pub use machines::{
     MachineEndReason, MachineHold, MachineLease, MachineLeaseStatus, MachineStatus,
 };
@@ -88,6 +93,7 @@ pub struct Capabilities {
     pub min_cores: Option<u32>,
     pub min_memory_bytes: Option<u64>,
     pub gpu: bool,
+    pub display: bool,
     pub min_vram_bytes: Option<u64>,
 }
 
@@ -134,6 +140,7 @@ pub enum Fallback {
 #[non_exhaustive]
 pub enum Resolution {
     LocalNative,
+    LocalDisplay { lease: DisplayLease },
     LocalContainer { lease: ContainerLease },
     Remote { lease: MachineLease },
     Denied { reason: DenyReason },
@@ -142,6 +149,9 @@ pub enum Resolution {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DenyReason {
+    NoDisplayAvailable {
+        detail: DisplayUnavailable,
+    },
     NoMatchingPlatform,
     UnmetCapability,
     FallbackForbidden,
@@ -161,6 +171,7 @@ pub enum DenyReason {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunPreview {
     LocalNative,
+    LocalDisplay,
     LocalContainer { profile: String },
     Remote { machine: String },
     Denied { reason: DenyReason },
@@ -240,7 +251,22 @@ impl Barge {
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
     ) -> Result<Resolution> {
+        self.run_resolve_with_display(request, wait, progress, &DefaultDisplay, &DefaultDisplay)
+    }
+
+    /// Resolve using an injected console probe and operator choice provider.
+    pub fn run_resolve_with_display(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+    ) -> Result<Resolution> {
         let mut targets = Targets::read(self.state_dir())?;
+        if request.needs.display {
+            return self.resolve_display(request, targets, wait, progress, lock, choice);
+        }
         let (remote, waited) =
             self.resolve_remote(request, &mut targets, wait.unwrap_or_default(), progress)?;
         let unavailable = match remote {
@@ -291,7 +317,20 @@ impl Barge {
 
     /// Preview placement without taking a lease or opening the source files.
     pub fn run_preview(&self, request: &RunRequest) -> Result<RunPreview> {
+        self.run_preview_with_display(request, &DefaultDisplay, &DefaultDisplay)
+    }
+
+    /// Preview using an injected console probe and operator choice provider.
+    pub fn run_preview_with_display(
+        &self,
+        request: &RunRequest,
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+    ) -> Result<RunPreview> {
         let targets = Targets::read(self.state_dir())?;
+        if request.needs.display {
+            return self.preview_display(request, &targets, lock, choice);
+        }
         let unavailable = match self.preview_remote(request, &targets)? {
             Ok(machine) => {
                 return Ok(RunPreview::Remote {

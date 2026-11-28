@@ -34,6 +34,18 @@ use crate::hold::Mode;
 pub use fake::FakeOs;
 pub(crate) use tree::{measure_tree, Reaped, Removed, Tree, TreeSize};
 
+/// Console session lock state; an unsupported platform is unknown.
+pub fn console_lock_state() -> crate::run::LockState {
+    #[cfg(target_os = "macos")]
+    {
+        macos::console_lock_state()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::run::LockState::Unknown
+    }
+}
+
 /// Total physical memory, if the host can report it.
 pub(crate) fn memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]

@@ -14,8 +14,15 @@ use crate::{Error, Result};
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Targets {
+    host: HostTarget,
     local_container: Vec<ContainerTarget>,
     remote: Vec<RemoteTarget>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct HostTarget {
+    display: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,12 +50,14 @@ struct RemoteCapabilities {
     memory_gib: u64,
     gpu: bool,
     vram_gib: u64,
+    display: bool,
 }
 
 impl RemoteCapabilities {
     fn meets(&self, needs: &Capabilities) -> bool {
         const GIB: u64 = 1024 * 1024 * 1024;
-        self.cores >= needs.min_cores.unwrap_or_default()
+        (!needs.display || self.display)
+            && self.cores >= needs.min_cores.unwrap_or_default()
             && self.memory_gib >= needs.min_memory_bytes.unwrap_or_default().div_ceil(GIB)
             && (!needs.needs_gpu() || self.gpu)
             && self.vram_gib >= needs.min_vram_bytes.unwrap_or_default().div_ceil(GIB)
@@ -78,6 +87,10 @@ impl Targets {
             }
         }
         Ok(targets)
+    }
+
+    pub(super) fn host_display(&self) -> bool {
+        self.host.display
     }
 
     pub(super) fn matching_remote<'a>(

@@ -110,7 +110,7 @@ have `bytes: null`.
 - `platform` is `{"exact":{"os":"linux","arch":"aarch64"}}`,
   `{"os":"linux"}` or `"any"`.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`, and
-  `min_vram_bytes`. Omitted minimums and an omitted or false `gpu` add no
+  `min_vram_bytes`, and `display`. Omitted minimums and omitted or false booleans add no
   requirements. An omitted `needs` is equivalent to `{}`.
 - `source` has string fields `repo` (URL), `base` (commit), and `tree`
   (expected tree ID). The optional `bundle` and `patch` are initiator-local
@@ -122,15 +122,17 @@ have `bytes: null`.
   [container-owner shape](#shapes).
 
 The preview uses `kind: "remote"` with `machine`, `kind: "local_native"`,
-`kind: "local_container"` with `profile`, or `kind: "denied"` with `reason`.
+`kind: "local_display"`, `kind: "local_container"` with `profile`, or `kind: "denied"` with `reason`.
 Denial is a successful preview. Its reason has a `kind` of
 `"no_matching_platform"`, `"unmet_capability"`, `"fallback_forbidden"`,
 `"machines_full"` or `"machines_held"`. The library's leased resolution can
-also report `"profile_full"` with `profile`, `max`, and `active`.
+also report `"profile_full"` with `profile`, `max`, and `active`. Display
+denials use `"no_display_available"` with `detail` equal to `"host_locked"`,
+`"host_busy"`, or `"no_display_target"`.
 
 In run status, `slot` starts at zero. A lease's `ended` is `"owner_ended"`,
 `"hold_released"`, or null when an ending has not been established. A hold's
-`reason` is null when omitted. Machine identifiers match the strings in
+`reason` is null when omitted. The host display reservation uses machine `"host display"`, slot 0. Other machine identifiers match the strings in
 [`run-targets.json`](../runs.md#targets).
 
 Initiators store the [result record](../runs.md#result-record) as a bare object
@@ -221,7 +223,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine-lease-status` | `id: string`, `machine: string`, `slot: int`, `repo: string`, `owner: container-owner`, `ended: string?` |
 | `machine-hold` | `machine: string`, `reason: string?` |
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial` |
-| `run-denial` | `kind: string` |
+| `run-denial` | `kind: string`, `detail?: string` |
 | `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |
