@@ -527,15 +527,28 @@ fn connection_stage(error: &ureq::Error) -> bool {
         ureq::Error::Timeout(Timeout::Connect | Timeout::Resolve)
         | ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed => true,
-        ureq::Error::Io(io) => matches!(
-            io.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
-                | std::io::ErrorKind::AddrNotAvailable
-        ),
+        ureq::Error::Io(io) => {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+            ) || is_host_down(io)
+        }
         _ => false,
     }
+}
+
+/// `EHOSTDOWN` has no `std::io::ErrorKind` on Unix and remains `Uncategorized`.
+#[cfg(unix)]
+fn is_host_down(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EHOSTDOWN)
+}
+
+#[cfg(not(unix))]
+fn is_host_down(_error: &std::io::Error) -> bool {
+    false
 }
 
 pub(crate) fn validate_path_segment(value: &str, label: &str) -> Result<()> {
@@ -635,6 +648,13 @@ mod tests {
     use std::thread;
 
     use crate::{POWER_REQUEST_SCHEMA, STATE_SCHEMA};
+
+    #[cfg(unix)]
+    #[test]
+    fn host_down_errno_is_a_connection_failure() {
+        let error = ureq::Error::Io(std::io::Error::from_raw_os_error(libc::EHOSTDOWN));
+        assert!(connection_stage(&error));
+    }
 
     fn read_http_request(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
         let mut request = Vec::new();
