@@ -29,7 +29,7 @@ use crate::config::RunsConfig;
 use crate::runs::exec::{HostEnv, ToolchainFailure};
 use crate::runs::logs::{LogStore, LogWriter};
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedPatch, StreamAttach};
-use crate::Clock;
+use crate::{Clock, IdleInhibitor, PowerController};
 
 const AREA_NAMESPACE: &str = "barged";
 const MIRRORS_AREA: &str = "mirrors";
@@ -106,6 +106,7 @@ pub struct RunManager {
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
     registry: Arc<RunRegistry>,
+    power: Option<PowerController>,
 }
 
 impl fmt::Debug for RunManager {
@@ -131,7 +132,20 @@ impl RunManager {
             clock,
             host_env: HostEnv::from_process(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
+            power: None,
         }
+    }
+
+    /// Use `power` to keep the machine awake while each run is active.
+    pub fn with_power(mut self, power: PowerController) -> Self {
+        self.power = Some(power);
+        self
+    }
+
+    /// Runs accepted and not yet finished. A power action is refused while
+    /// this is nonzero.
+    pub fn active_runs(&self) -> usize {
+        self.registry.active_count()
     }
 
     /// Inject a [`Barge`] instance (e.g. with `FakeOs` and `TempDir`) for tests.
@@ -416,6 +430,19 @@ impl RunManager {
             .ok_or_else(|| RunError::NotFound(format!("no log retained for run {request_id:?}")))
     }
 
+    /// Hold the machine awake for one run. If the lock is refused, the run is
+    /// logged once and goes ahead without it.
+    fn keep_awake(&self, request_id: &str) -> Option<IdleInhibitor> {
+        let power = self.power.as_ref()?;
+        match power.inhibit_idle_sleep(&format!("remote run {request_id}")) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!("barged: run {request_id} continues without a sleep lock: {error}");
+                None
+            }
+        }
+    }
+
     fn execute_run(
         &self,
         volume: &str,
@@ -425,6 +452,9 @@ impl RunManager {
         handle: Arc<RunHandle>,
         slot_guard: &mut SlotGuard,
     ) {
+        // Held from the first stage, so a long sync counts too. It lives on this
+        // stack frame, so a panic or an early return releases it.
+        let keep_awake = self.keep_awake(&request.request_id);
         let started_ms = self.clock.now_unix_ms();
         let patch_digest = staged_patch.as_ref().map(|p| p.digest.clone());
         let platform = Platform {
@@ -477,8 +507,11 @@ impl RunManager {
         };
 
         // Release the slot before publishing the terminal result so a caller
-        // reacting to `Finished` never hits a spurious `409 slot_busy`.
+        // reacting to `Finished` never hits a spurious `409 slot_busy`. The same
+        // goes for the sleep lock: once `Finished` is visible, the machine can
+        // sleep again.
         slot_guard.release();
+        drop(keep_awake);
 
         let result = RunResult {
             machine: self.machine_name.clone(),

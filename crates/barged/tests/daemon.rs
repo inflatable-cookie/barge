@@ -38,6 +38,10 @@ impl PowerBackend for RecordingBackend {
         self.0.lock().unwrap().push(action);
         Ok(())
     }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> Result<barged::IdleInhibitor> {
+        Err(barged::Error::new("this fake takes no sleep lock"))
+    }
 }
 
 impl RecordingBackend {

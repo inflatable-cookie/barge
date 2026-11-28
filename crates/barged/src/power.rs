@@ -17,9 +17,36 @@ use barge_machine::{Pending, PowerActionKind, MAX_POWER_DELAY_S};
 
 use crate::{Error, Result};
 
-/// What the daemon performs when a countdown fires.
+/// What the daemon performs when a countdown fires, and the idle-sleep lock it
+/// can hold while a run is active.
 pub trait PowerBackend: Send + Sync + 'static {
     fn perform(&self, action: PowerActionKind) -> Result<()>;
+
+    /// Take a `sleep:idle` block inhibitor. It stops automatic idle suspend for
+    /// as long as the returned value lives. Explicit power actions are refused by
+    /// the daemon itself while a run is active, so they never rely on this lock.
+    fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor>;
+}
+
+/// A held logind inhibitor. logind releases it when its file descriptor closes,
+/// so dropping this value releases the lock, and a crashed daemon releases it
+/// too.
+pub struct IdleInhibitor {
+    _lock: Box<dyn Send>,
+}
+
+impl IdleInhibitor {
+    pub fn new(lock: impl Send + 'static) -> Self {
+        Self {
+            _lock: Box::new(lock),
+        }
+    }
+}
+
+impl fmt::Debug for IdleInhibitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdleInhibitor").finish_non_exhaustive()
+    }
 }
 
 /// The deadline's source of truth.
@@ -152,6 +179,11 @@ impl PowerController {
         self.lock().to_owned()
     }
 
+    /// Ask the backend for an idle-sleep lock, held while the value lives.
+    pub fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
+        self.backend.inhibit_idle_sleep(why)
+    }
+
     /// Fire the pending action if its deadline has passed, and say which one
     /// fired. The runner calls this every time it wakes; tests call it after
     /// moving a fake clock, so the countdown's real path is exercised without
@@ -260,6 +292,27 @@ impl PowerBackend for Logind {
             })?;
         Ok(())
     }
+
+    fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
+        let connection = zbus::blocking::Connection::system()
+            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &("sleep:idle", "barged", why, "block"),
+            )
+            .map_err(|error| Error::new(format!("logind refused an idle-sleep lock: {error}")))?;
+        // The reply carries the lock as a file descriptor. Keeping it open keeps
+        // the lock; closing it is how logind learns the run is over.
+        let lock: zbus::zvariant::OwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
+        Ok(IdleInhibitor::new(lock))
+    }
 }
 
 /// Every non-Linux build: state works, power does not.
@@ -274,6 +327,13 @@ impl PowerBackend for Unavailable {
             "this build has no power backend for {}; {} needs Linux and logind",
             std::env::consts::OS,
             action.as_str()
+        )))
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+        Err(Error::new(format!(
+            "this build has no sleep lock on {}; runs cannot keep the machine awake",
+            std::env::consts::OS
         )))
     }
 }
@@ -328,6 +388,10 @@ mod tests {
             self.0.lock().unwrap().push(action);
             Ok(())
         }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
     }
 
     impl RecordingBackend {
@@ -374,6 +438,10 @@ mod tests {
                 self.0.send(()).unwrap();
                 self.1.lock().unwrap().recv().unwrap();
                 Ok(())
+            }
+
+            fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+                Err(Error::new("this fake takes no sleep lock"))
             }
         }
         let (entered, wait) = std::sync::mpsc::channel();

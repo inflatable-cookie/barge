@@ -169,7 +169,8 @@ sudo sed -i "s/USER/$USER/" /etc/polkit-1/rules.d/50-barged-power.rules
 
 The rule grants `org.freedesktop.login1.suspend`, `…reboot` and `…power-off` to
 every process running as that account, not just `barged`, and leaves every
-other action alone. The daemon never runs a shell command; opt-in remote runs
+other action alone. The run sleep lock (`sleep:idle`, block) needs no rule: on
+systemd 262 a sessionless user unit took it without one (2026-11-28). The daemon never runs a shell command; opt-in remote runs
 ([machines](knowledge/machines.md#remote-runs)) execute explicit argv directly
 as that unprivileged user inside Barge areas on a registered volume. If you
 enable `runs.enabled` for Rust repositories, install user `rustup` in
@@ -227,6 +228,10 @@ curl http://pc.example.ts.net:9777/v1/state
   whether a second active session needs the `-multiple-sessions` variant, or an
   inhibitor requires the `-ignore-inhibit` variant. Grant those variants only
   if needed; they also apply to every process of the account.
+- **`sleep` refused with `run_active`.** A remote run is active, so barged
+  refuses the power action before it starts a countdown. Cancel the run or wait
+  for it to finish. `systemd-inhibit --list` shows the `barged` sleep lock while
+  a run holds it.
 - **`barge machine status pc` says unreachable.** The Mac cannot reach the
   daemon. It is never reported as asleep: asleep has to be observed, and an
   absent daemon has not been.

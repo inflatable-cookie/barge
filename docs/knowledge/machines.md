@@ -200,6 +200,11 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.
+- While a remote run is active, `POST /v1/power` (sleep, restart or shutdown)
+  is refused `409 run_active` and no countdown starts. Cancel the run or wait
+  for it to finish, then send the action again. A run is refused
+  `409 power_pending` while a countdown is running. Cancel the countdown with
+  `barge machine cancel`, then start the run again. Neither refusal ends a run.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from
   outside the LAN is out of scope until a relay exists, for example another
   always-on device.
@@ -265,6 +270,20 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
    finished run records are retained for `runs.log_retention_s` (default 7 days)
    and pruned automatically. An `Infrastructure` failure before a log file is
    created carries an empty-digest `LogRef` whose fetch returns `404`.
+
+**Keeping awake:** `barged` takes one logind `sleep:idle` block lock per
+active run (`Inhibit`, who `barged`, why `remote run <id>`). The lock is
+released in the executor just before the run's `Finished` result is published,
+so a caller that sees the result can sleep the machine at once. It is held from
+the first stage of the run, covering sync and toolchain probes as well as the
+command, and it is released on every ending: finishing, cancellation, budget
+expiry, and a stream disconnect (which cancels the run). A daemon crash releases
+it, since logind drops a lock with its descriptor. A refused lock is logged once
+for the run, and the run goes ahead without it. The lock stops idle suspend
+only; explicit power actions are refused by the daemon, as the protocol
+section above describes. The packaged user unit needs no polkit rule for this:
+logind granted the `sleep:idle` block lock to a sessionless user unit on the
+PC (systemd 262, 2026-11-28).
 
 **Machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
 commands require a user `rustup` install in `~/.cargo/bin`. Provisioning

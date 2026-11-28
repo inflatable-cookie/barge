@@ -1,0 +1,1 @@
+Remote runs keep the machine awake. `barged` holds a logind `sleep:idle` lock while each run is active, so idle suspend no longer interrupts a build. Explicit sleep, restart and shutdown are refused with `409 run_active` while a run is active, and a run is refused with `409 power_pending` while a countdown is running.

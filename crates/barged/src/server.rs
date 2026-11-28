@@ -326,11 +326,10 @@ impl Daemon {
             clock.now_unix_ms(),
         )?;
         let display_name = config.display_name();
-        let runs = Arc::new(RunManager::new(
-            &config.runs,
-            display_name.clone(),
-            Arc::clone(&clock),
-        ));
+        let runs = Arc::new(
+            RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
+                .with_power(controller.clone()),
+        );
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
             listen: config.listen,
@@ -899,6 +898,17 @@ impl Daemon {
         if document.schema != POWER_REQUEST_SCHEMA {
             return Err(schema_mismatch(POWER_REQUEST_SCHEMA, &document.schema));
         }
+        // A run in progress must not be cut off by a power action. Refuse rather
+        // than count down: the operator cancels the run or waits for it.
+        if self.runs.active_runs() > 0 {
+            return Err((
+                409,
+                failure(
+                    "run_active",
+                    "a remote run is active on this machine; cancel it or wait for it to finish",
+                ),
+            ));
+        }
         match self.controller.request(document.action, document.delay_s) {
             Ok(pending) => {
                 eprintln!(
@@ -1051,6 +1061,20 @@ impl Daemon {
         let document: RunStartRequest = self.document(body)?;
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
+        }
+        // A countdown already running would sleep the machine under the run.
+        if let Some(pending) = self.controller.pending() {
+            return Err((
+                409,
+                failure(
+                    "power_pending",
+                    format!(
+                        "a {} is counting down until {}; cancel it or try again after it",
+                        pending.action.as_str(),
+                        pending.deadline_unix_ms
+                    ),
+                ),
+            ));
         }
         let response = self.runs.start(document).map_err(run_refusal)?;
         Ok((202, encode(&response)?))
@@ -1568,6 +1592,10 @@ mod tests {
                 "no power in this test ({})",
                 action.as_str()
             )))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> DaemonResult<crate::IdleInhibitor> {
+            Err(Error::new("no sleep lock in this test"))
         }
     }
 
