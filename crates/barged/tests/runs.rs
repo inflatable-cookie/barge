@@ -1231,3 +1231,117 @@ fn finished_stream_replays_from_log_and_wrong_repo_patch_is_refused() {
     );
     assert_eq!(status, 409, "{body}");
 }
+
+#[test]
+fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped() {
+    // 1. On LAN mode, unpaired upload connections are rejected with 401 before
+    // buffering the body, so many concurrent stalled unpaired connections
+    // neither buffer nor consume off-loop concurrency slots.
+    let temp = TempDir::new("barged-lan-upload-cap").unwrap();
+    let state_dir = temp.child("barged-state");
+    let barge_state = temp.child("barge-state");
+    let volume_mount = temp.child("volume");
+    fs::create_dir_all(&volume_mount).unwrap();
+
+    let fake_os = Arc::new(FakeOs::with_volume(
+        &volume_mount,
+        "11111111-2222-3333-4444-555555555555",
+        50 << 30,
+    ));
+    let barge = Barge::open_with(&barge_state, fake_os, Arc::new(BargeClock::new(1_000))).unwrap();
+    barge
+        .register_volume(
+            VolumeRegistration::new("Builds", &volume_mount)
+                .reserve_bytes(1 << 30)
+                .floor_bytes(64 << 20),
+        )
+        .unwrap();
+    let config_json = serde_json::json!({
+        "listen": "127.0.0.1:0",
+        "mode": "lan",
+        "state_dir": state_dir,
+        "runs": {
+            "enabled": true,
+            "volume": "Builds",
+            "barge_state_dir": barge_state,
+        }
+    });
+    let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
+    let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
+    let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+    let run_manager =
+        RunManager::new(&config.runs, "lan-pc".to_string(), clock.clone()).with_barge(barge);
+    let daemon = Daemon::new(&config, controller, Arc::new(FixedPeer(None)), clock)
+        .unwrap()
+        .with_runs(Arc::new(run_manager));
+    let listener = daemon.bind().unwrap();
+    let lan_addr = listener.local_addr().unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&running);
+    let handle = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
+
+    for _ in 0..8 {
+        let mut conn = TcpStream::connect(lan_addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Send headers claiming a large body, without sending the body.
+        conn.write_all(
+            b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 401 "),
+            "expected immediate 401 before buffering body, got: {resp}"
+        );
+    }
+
+    running.store(false, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    // 2. Authorized concurrent uploads are capped at 4; the 5th gets 503 immediately
+    // while /v1/state still answers 200.
+    let server = TestServer::start(true, 604_800, None);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(server.addr).unwrap();
+        s.write_all(
+            b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n{\"p\":",
+        )
+        .unwrap();
+        s.flush().unwrap();
+        held.push(s);
+    }
+
+    // Wait briefly until all 4 are accepted into off-loop threads by polling a 5th.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_503 = false;
+    while Instant::now() < deadline {
+        let mut extra = TcpStream::connect(server.addr).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        extra
+            .write_all(
+                b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .unwrap();
+        extra.flush().unwrap();
+        let mut resp = String::new();
+        extra.read_to_string(&mut resp).unwrap();
+        if resp.starts_with("HTTP/1.1 503 ") {
+            saw_503 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        saw_503,
+        "expected 503 service_unavailable above concurrent upload cap"
+    );
+
+    let (status, body) = server.request("GET", "/v1/state", None);
+    assert_eq!(status, 200, "{body}");
+    drop(held);
+}

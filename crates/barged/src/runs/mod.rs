@@ -6,6 +6,7 @@ mod git;
 mod logs;
 pub(crate) mod registry;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{AreaUse, LogRef, Platform, RunOutcome, RunResult, RunStage};
-use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Mode};
+use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
     auth, base64, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse,
     RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind,
@@ -58,6 +59,39 @@ struct PipelineOutput {
     tree: String,
     toolchain: Option<String>,
     area: Option<AreaUse>,
+}
+
+struct PreparedRun {
+    builds_area: Area,
+    build_root_id: String,
+    build_hold: Hold,
+    checkout_dir: PathBuf,
+    verified_tree: String,
+    run_env: BTreeMap<String, String>,
+}
+
+impl StageFailure {
+    fn sync(reason: impl Into<String>) -> Self {
+        Self {
+            stage: RunStage::Syncing,
+            reason: reason.into(),
+            tree: String::new(),
+            area: None,
+        }
+    }
+
+    fn sync_from_run_error(error: RunError) -> Self {
+        Self::sync(run_error_message(error))
+    }
+
+    fn toolchain(reason: impl Into<String>, tree: String, area: Option<AreaUse>) -> Self {
+        Self {
+            stage: RunStage::Toolchain,
+            reason: reason.into(),
+            tree,
+            area,
+        }
+    }
 }
 
 /// Manages remote runs, Barge storage areas, mirror locking, slot exclusivity
@@ -400,14 +434,15 @@ impl RunManager {
         let log_writer: Arc<Mutex<Option<LogWriter>>> = Arc::new(Mutex::new(None));
 
         let pipeline = catch_unwind(AssertUnwindSafe(|| {
-            self.run_pipeline(
+            let prepared = self.prepare_sync_stage(
                 volume,
                 &request,
                 &repo_hash,
                 staged_patch.as_ref(),
                 &handle,
                 &log_writer,
-            )
+            )?;
+            self.execute_prepared_run(&request, prepared, &handle, &log_writer)
         }));
 
         let output = match pipeline {
@@ -464,7 +499,7 @@ impl RunManager {
         handle.finish(finished_ms, result);
     }
 
-    fn run_pipeline(
+    fn prepare_sync_stage(
         &self,
         volume: &str,
         request: &RunStartRequest,
@@ -472,24 +507,13 @@ impl RunManager {
         staged_patch: Option<&StagedPatch>,
         handle: &Arc<RunHandle>,
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
-    ) -> std::result::Result<PipelineOutput, StageFailure> {
-        let sync_fail = |reason: String, tree: String, area: Option<AreaUse>| StageFailure {
-            stage: RunStage::Syncing,
-            reason,
-            tree,
-            area,
-        };
-
+    ) -> std::result::Result<PreparedRun, StageFailure> {
         let barge = self
             .open_barge()
-            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
-        barge.admit(volume).map_err(|e| {
-            sync_fail(
-                format!("volume {volume:?} cannot admit run: {e}"),
-                String::new(),
-                None,
-            )
-        })?;
+            .map_err(StageFailure::sync_from_run_error)?;
+        barge
+            .admit(volume)
+            .map_err(|e| StageFailure::sync(format!("volume {volume:?} cannot admit run: {e}")))?;
 
         let writer = declare_area(&barge, volume, LOGS_AREA)
             .and_then(|area| ensure_adopted_root(&area, LOGS_ROOT_ID, "logs"))
@@ -498,10 +522,9 @@ impl RunManager {
                     .create_writer(&request.request_id, self.clock.now_unix_ms())
                     .map_err(|e| RunError::Internal(e.to_string()))
             })
-            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+            .map_err(StageFailure::sync_from_run_error)?;
         *lock(log_writer) = Some(writer);
 
-        // Stage 1: Syncing
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
@@ -509,37 +532,34 @@ impl RunManager {
             },
         );
         let mirrors_area = declare_area(&barge, volume, MIRRORS_AREA)
-            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
-        let builds_area = declare_area(&barge, volume, BUILDS_AREA)
-            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+            .map_err(StageFailure::sync_from_run_error)?;
+        let builds_area =
+            declare_area(&barge, volume, BUILDS_AREA).map_err(StageFailure::sync_from_run_error)?;
         let build_root_id = format!("slot-{repo_hash}-{}", request.slot);
         let build_root = ensure_adopted_root(&builds_area, &build_root_id, "slot")
-            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+            .map_err(StageFailure::sync_from_run_error)?;
 
         let build_hold = builds_area
             .try_hold(&build_root.id, Mode::Exclusive)
             .map_err(|e| {
-                sync_fail(
-                    format!("cannot hold build area root {}: {e}", build_root.id),
-                    String::new(),
-                    None,
-                )
+                StageFailure::sync(format!(
+                    "cannot hold build area root {}: {e}",
+                    build_root.id
+                ))
             })?
             .ok_or_else(|| {
-                sync_fail(
-                    format!("build area root {} is currently held", build_root.id),
-                    String::new(),
-                    None,
-                )
+                StageFailure::sync(format!(
+                    "build area root {} is currently held",
+                    build_root.id
+                ))
             })?;
 
         let mirror_root_id = format!("mirror-{repo_hash}");
         let mirror_root = mirrors_area.resolve(&mirror_root_id).map_err(|e| {
-            sync_fail(
-                format!("mirror for repo {:?} is unavailable: {e}", request.repo),
-                String::new(),
-                None,
-            )
+            StageFailure::sync(format!(
+                "mirror for repo {:?} is unavailable: {e}",
+                request.repo
+            ))
         })?;
 
         let checkout_dir = build_root.path.join("checkout");
@@ -555,22 +575,48 @@ impl RunManager {
                 &request.expected_tree,
             )
         }
-        .map_err(|e| {
-            sync_fail(
-                e.to_string(),
-                String::new(),
-                area_use(&builds_area, &build_root.id),
-            )
+        .map_err(|e| StageFailure {
+            stage: RunStage::Syncing,
+            reason: e.to_string(),
+            tree: String::new(),
+            area: area_use(&builds_area, &build_root.id),
         })?;
 
         let run_env =
             exec::build_run_env(&self.host_env, &request.env, &build_root.path).map_err(|e| {
-                sync_fail(
-                    e.to_string(),
-                    verified_tree.clone(),
-                    area_use(&builds_area, &build_root.id),
-                )
+                StageFailure {
+                    stage: RunStage::Syncing,
+                    reason: e.to_string(),
+                    tree: verified_tree.clone(),
+                    area: area_use(&builds_area, &build_root.id),
+                }
             })?;
+
+        Ok(PreparedRun {
+            builds_area,
+            build_root_id: build_root.id,
+            build_hold,
+            checkout_dir,
+            verified_tree,
+            run_env,
+        })
+    }
+
+    fn execute_prepared_run(
+        &self,
+        request: &RunStartRequest,
+        prepared: PreparedRun,
+        handle: &Arc<RunHandle>,
+        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    ) -> std::result::Result<PipelineOutput, StageFailure> {
+        let PreparedRun {
+            builds_area,
+            build_root_id,
+            build_hold,
+            checkout_dir,
+            verified_tree,
+            run_env,
+        } = prepared;
 
         if handle.cancel_flag().load(Ordering::SeqCst) {
             drop(build_hold);
@@ -578,11 +624,10 @@ impl RunManager {
                 outcome: RunOutcome::Cancelled,
                 tree: verified_tree,
                 toolchain: None,
-                area: area_use(&builds_area, &build_root.id),
+                area: area_use(&builds_area, &build_root_id),
             });
         }
 
-        // Stage 2: Toolchain (bounded by budget and cancellable)
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
@@ -605,23 +650,20 @@ impl RunManager {
                     outcome: RunOutcome::Cancelled,
                     tree: verified_tree,
                     toolchain: None,
-                    area: area_use(&builds_area, &build_root.id),
+                    area: area_use(&builds_area, &build_root_id),
                 });
             }
             Err(ToolchainFailure::Infrastructure(reason)) => {
                 drop(build_hold);
-                return Err(StageFailure {
-                    stage: RunStage::Toolchain,
+                return Err(StageFailure::toolchain(
                     reason,
-                    tree: verified_tree,
-                    area: area_use(&builds_area, &build_root.id),
-                });
+                    verified_tree,
+                    area_use(&builds_area, &build_root_id),
+                ));
             }
         };
 
         let remaining_budget = total_budget.saturating_sub(budget_started.elapsed());
-
-        // Stage 3: Running
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
@@ -652,7 +694,7 @@ impl RunManager {
         );
 
         drop(build_hold);
-        let area = area_use(&builds_area, &build_root.id);
+        let area = area_use(&builds_area, &build_root_id);
         Ok(PipelineOutput {
             outcome,
             tree: verified_tree,

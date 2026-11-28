@@ -392,3 +392,45 @@ fn git_stdout(cmd: &mut Command, label: &str) -> Result<String> {
     let output = run_git(cmd, label)?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn git_command_clears_environment_and_sets_only_allowed_vars() {
+        let host = HostEnv {
+            home: PathBuf::from("/home/unprivileged"),
+            path: "/usr/bin:/bin".to_string(),
+            user: "unprivileged".to_string(),
+        };
+        let cmd = git_command(&host);
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.len(), 4, "{envs:?}");
+        assert_eq!(
+            envs.get("HOME").and_then(|v| v.as_deref()),
+            Some("/home/unprivileged")
+        );
+        assert_eq!(
+            envs.get("PATH").and_then(|v| v.as_deref()),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(
+            envs.get("USER").and_then(|v| v.as_deref()),
+            Some("unprivileged")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").and_then(|v| v.as_deref()),
+            Some("0")
+        );
+    }
+}

@@ -9,16 +9,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge_machine::{
-    auth, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved, PairDecision,
-    PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult, PowerState, RunCancelRequest,
-    RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent, RunStreamEventKind,
-    RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA,
-    POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
+    auth, base64, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved,
+    PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult, PowerState,
+    RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
+    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
+    PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
     RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
@@ -37,6 +37,10 @@ use crate::{Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerControll
 const MAX_BODY: u64 = 16 * 1024;
 /// The largest request body accepted on `POST /v1/runs/upload` (64 MiB).
 const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024;
+/// Maximum concurrent off-loop `/v1/runs/upload` and `/v1/runs/have` handlers.
+const MAX_CONCURRENT_OFFLOOP: usize = 4;
+/// Chunk size for replaying a retained on-disk log over `/v1/runs/<id>/stream`.
+const REPLAY_CHUNK_BYTES: usize = 4096;
 /// How long a blocked accept waits before the stop flag is checked again.
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -74,6 +78,36 @@ pub struct Daemon {
     tailnet: Option<Mutex<TailnetSide>>,
     nonces: Arc<Mutex<HashMap<String, u64>>>,
     runs: Arc<RunManager>,
+    offloop_in_flight: Arc<AtomicUsize>,
+}
+
+/// RAII counter guard for concurrent off-loop upload/have handlers.
+struct OffloopGuard(Arc<AtomicUsize>);
+
+impl OffloopGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_CONCURRENT_OFFLOOP {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for OffloopGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Shared caller-authorization state cloned into worker threads for
@@ -91,6 +125,65 @@ struct AuthContext {
 impl AuthContext {
     fn has_lan(&self) -> bool {
         matches!(self.serving, Serving::Lan | Serving::Both)
+    }
+
+    /// Lightweight caller gate run BEFORE reading a large request body:
+    /// - On the tailnet (without LAN auth headers), verifies the peer against
+    ///   Tailscale `whois` and the allowlist immediately.
+    /// - On the LAN (or tailnet with LAN auth headers), requires the headers
+    ///   to name an existing paired client with a valid timestamp window,
+    ///   16-byte hex nonce, and 32-byte hex signature format.
+    ///
+    /// Full HMAC verification still runs over the complete body afterwards.
+    fn precheck_caller(
+        &self,
+        headers: &[(String, String)],
+        peer: Option<SocketAddr>,
+        surface: Surface,
+    ) -> std::result::Result<(), Refusal> {
+        match surface {
+            Surface::Lan => self.precheck_lan_headers(headers),
+            Surface::Tailnet if self.has_lan() => {
+                if headers_have_auth(headers) {
+                    self.precheck_lan_headers(headers)
+                        .or_else(|_| self.authorize(peer).map(|_| ()))
+                } else {
+                    self.authorize(peer).map(|_| ())
+                }
+            }
+            Surface::Tailnet => self.authorize(peer).map(|_| ()),
+        }
+    }
+
+    fn precheck_lan_headers(
+        &self,
+        headers: &[(String, String)],
+    ) -> std::result::Result<(), Refusal> {
+        let refused = || (401, failure("not_authorized", "authentication failed"));
+        let client_id = find_header(headers, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
+        let client = self
+            .state
+            .find_client(client_id)
+            .map_err(|error| {
+                eprintln!("barged: cannot read paired clients: {error}");
+                (500, failure("internal", "cannot read paired clients"))
+            })?
+            .ok_or_else(refused)?;
+        if client.key_bytes().is_none() {
+            return Err((500, failure("internal", "invalid stored client key")));
+        }
+        let timestamp = find_header(headers, auth::TIMESTAMP).ok_or_else(refused)?;
+        let nonce = find_header(headers, auth::NONCE).ok_or_else(refused)?;
+        let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
+        let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
+        let now = self.clock.now_unix_ms() / 1000;
+        if seconds.abs_diff(now) > 60
+            || auth::decode(nonce, 16).is_none()
+            || auth::decode(signature, 32).is_none()
+        {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     fn authorize_caller(
@@ -249,6 +342,7 @@ impl Daemon {
             tailnet: None,
             nonces: Arc::new(Mutex::new(HashMap::new())),
             runs,
+            offloop_in_flight: Arc::new(AtomicUsize::new(0)),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -508,27 +602,8 @@ impl Daemon {
         // power actions, cancel requests or pairing approvals.
         let path = head.url.split(['?', '#']).next().unwrap_or("");
         if head.method == "POST" && matches!(path, "/v1/runs/upload" | "/v1/runs/have") {
-            let auth = self.auth_context();
-            let runs = Arc::clone(&self.runs);
             let is_upload = path == "/v1/runs/upload";
-            std::thread::spawn(move || {
-                let (max_body, deadline) = if is_upload {
-                    (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
-                } else {
-                    (MAX_BODY, head.deadline)
-                };
-                let answer =
-                    read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
-                        let _caller = auth.authorize_caller(&request, Some(peer), surface)?;
-                        if is_upload {
-                            handle_runs_upload(&runs, &request.body)
-                        } else {
-                            handle_runs_have(&runs, &request.body)
-                        }
-                    });
-                let (status, body) = answer.unwrap_or_else(|refusal| refusal);
-                write_json_response(&mut stream, status, &body);
-            });
+            self.handle_offloop_run(stream, head, peer, surface, is_upload);
             return;
         }
 
@@ -546,6 +621,54 @@ impl Daemon {
                 write_json_response(&mut stream, status, &body);
             }
         }
+    }
+
+    fn handle_offloop_run(
+        &self,
+        mut stream: TcpStream,
+        head: RequestHead,
+        peer: SocketAddr,
+        surface: Surface,
+        is_upload: bool,
+    ) {
+        let auth = self.auth_context();
+        if let Err((status, body)) = auth.precheck_caller(&head.headers, Some(peer), surface) {
+            write_json_response(&mut stream, status, &body);
+            return;
+        }
+        if !self.runs.is_enabled() {
+            let (status, body) = run_refusal(RunError::Disabled);
+            write_json_response(&mut stream, status, &body);
+            return;
+        }
+        let Some(guard) = OffloopGuard::try_acquire(&self.offloop_in_flight) else {
+            let body = failure(
+                "service_unavailable",
+                "too many concurrent upload or have requests",
+            );
+            write_json_response(&mut stream, 503, &body);
+            return;
+        };
+        let runs = Arc::clone(&self.runs);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let (max_body, deadline) = if is_upload {
+                (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
+            } else {
+                (MAX_BODY, head.deadline)
+            };
+            let answer =
+                read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
+                    let _caller = auth.authorize_caller(&request, Some(peer), surface)?;
+                    if is_upload {
+                        handle_runs_upload(&runs, &request.body)
+                    } else {
+                        handle_runs_have(&runs, &request.body)
+                    }
+                });
+            let (status, body) = answer.unwrap_or_else(|refusal| refusal);
+            write_json_response(&mut stream, status, &body);
+        });
     }
 
     #[cfg(test)]
@@ -664,17 +787,10 @@ impl Daemon {
     }
 
     fn dispatch_runs(&self, method: &str, path: &str, body: &str) -> Option<RouteOutcome> {
-        if path == "/v1/runs/have" {
-            return Some(match method {
-                "POST" => self.runs_have(body).map(|(s, b)| Handled::Json(s, b)),
-                _ => Err(method_not_allowed(path.to_string(), method)),
-            });
-        }
-        if path == "/v1/runs/upload" {
-            return Some(match method {
-                "POST" => self.runs_upload(body).map(|(s, b)| Handled::Json(s, b)),
-                _ => Err(method_not_allowed(path.to_string(), method)),
-            });
+        // `POST /v1/runs/have` and `POST /v1/runs/upload` are handled off-loop
+        // in `handle_offloop_run`; other methods on those paths return 405 here.
+        if matches!(path, "/v1/runs/have" | "/v1/runs/upload") {
+            return Some(Err(method_not_allowed(path.to_string(), method)));
         }
         if path == "/v1/runs/start" {
             return Some(match method {
@@ -924,14 +1040,6 @@ impl Daemon {
         Ok((200, encode(&ClientRevoked::new(client_id))?))
     }
 
-    fn runs_have(&self, body: &str) -> Answer {
-        handle_runs_have(&self.runs, body)
-    }
-
-    fn runs_upload(&self, body: &str) -> Answer {
-        handle_runs_upload(&self.runs, body)
-    }
-
     fn runs_start(&self, body: &str) -> Answer {
         let document: RunStartRequest = self.document(body)?;
         if document.schema != RUN_START_REQUEST_SCHEMA {
@@ -1088,19 +1196,21 @@ fn stream_run_response(
             let mut seq = 1u64;
             let now = runs.now_unix_ms();
             if let Ok(log) = runs.fetch_log(&request_id) {
-                if !log.content_base64.is_empty() {
-                    let event = RunStreamEvent::new(
-                        seq,
-                        now,
-                        RunStreamEventKind::Output {
-                            stream: RunOutputStream::Stdout,
-                            data_base64: log.content_base64,
-                        },
-                    );
-                    if !write_stream_event(&mut stream, &event) {
-                        return;
+                if let Some(raw) = base64::decode(&log.content_base64) {
+                    for chunk in raw.chunks(REPLAY_CHUNK_BYTES) {
+                        let event = RunStreamEvent::new(
+                            seq,
+                            now,
+                            RunStreamEventKind::Output {
+                                stream: RunOutputStream::Stdout,
+                                data_base64: base64::encode(chunk),
+                            },
+                        );
+                        if !write_stream_event(&mut stream, &event) {
+                            return;
+                        }
+                        seq += 1;
                     }
-                    seq += 1;
                 }
             }
             let finished = RunStreamEvent::new(
@@ -1198,19 +1308,26 @@ fn valid_segment(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }
 
+fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    find_header(&request.headers, name)
+}
+
+fn headers_have_auth(headers: &[(String, String)]) -> bool {
+    find_header(headers, auth::SIGNATURE).is_some()
+        || find_header(headers, auth::TIMESTAMP).is_some()
+        || find_header(headers, auth::NONCE).is_some()
+        || find_header(headers, auth::CLIENT_ID).is_some()
+}
+
 fn has_auth_headers(request: &Request) -> bool {
-    header_value(request, auth::SIGNATURE).is_some()
-        || header_value(request, auth::TIMESTAMP).is_some()
-        || header_value(request, auth::NONCE).is_some()
-        || header_value(request, auth::CLIENT_ID).is_some()
+    headers_have_auth(&request.headers)
 }
 
 #[cfg(target_os = "linux")]
@@ -1389,6 +1506,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

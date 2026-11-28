@@ -239,7 +239,10 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
 2. `POST /v1/runs/upload` ingests a base64-encoded git bundle into the bare
    mirror and stages an optional binary patch for the request ID, also running
    off the main accept loop so large or slow uploads never stall `/v1/state`,
-   power actions, cancel requests or pairing approvals.
+   power actions, cancel requests or pairing approvals. Both off-loop endpoints
+   verify caller identity from peer/headers before reading the body and cap
+   concurrent in-flight handlers (returning `503 service_unavailable` above the
+   limit).
 3. `POST /v1/runs/start` enforces slot exclusivity (refusing a second concurrent
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
    area root exclusively, checks out `base`, applies any staged patch with
@@ -254,8 +257,8 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
    during the `Toolchain` probe or while a background descendant holds
    stdout/stderr open) kills the group and reports `BudgetExpired` (or
    `Infrastructure` at `Toolchain` if the probe expired). Once finished, the
-   in-memory event buffer is released and late stream requests are served from
-   the retained on-disk log plus the stored `RunResult`.
+   in-memory event buffer is released and late stream requests replay the
+   retained merged on-disk log in 4 KiB stdout chunks followed by `Finished`.
 5. `GET /v1/runs/<id>/result` returns the final `RunResult`, and
    `GET /v1/runs/logs/<id>` fetches the retained full log by `LogRef`. Logs and
    finished run records are retained for `runs.log_retention_s` (default 7 days)

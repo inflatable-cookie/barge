@@ -364,3 +364,57 @@ impl Drop for SlotGuard {
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barge::run::{LogRef, Platform, RunOutcome, RunStage};
+
+    fn dummy_result() -> RunResult {
+        RunResult {
+            machine: "pc".to_string(),
+            platform: Platform {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+            },
+            repo: "https://example.invalid/r.git".to_string(),
+            base: "a".repeat(40),
+            patch_digest: None,
+            tree: "b".repeat(40),
+            toolchain: None,
+            command: vec!["/bin/true".to_string()],
+            started_ms: 1,
+            finished_ms: 2,
+            waking_ms: None,
+            outcome: RunOutcome::Exited { code: 0 },
+            log: LogRef {
+                digest: "sha256:00".to_string(),
+                location: "/v1/runs/logs/r1".to_string(),
+            },
+            area: None,
+        }
+    }
+
+    #[test]
+    fn finishing_releases_event_buffer_immediately_or_after_last_stream_drops() {
+        let handle = Arc::new(RunHandle::new());
+        handle.push_event(
+            1,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Syncing,
+            },
+        );
+        assert_eq!(lock(&handle.state).events.len(), 1);
+
+        // With an attached stream, events stay until the StreamGuard drops.
+        let StreamAttach::Live(guard) = handle.attach_stream() else {
+            panic!("expected live stream");
+        };
+        handle.finish(2, dummy_result());
+        assert!(!lock(&handle.state).events.is_empty());
+        drop(guard);
+        assert!(lock(&handle.state).events.is_empty());
+        assert!(lock(&handle.state).events_dropped);
+        assert!(matches!(handle.attach_stream(), StreamAttach::Finished(_)));
+    }
+}
