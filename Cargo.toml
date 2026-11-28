@@ -40,6 +40,9 @@ libc = "0.2.190"
 # tailnet (docs/knowledge/machines.md, "Protocol and trust").
 ureq = { version = "3.4.2", default-features = false }
 
+# Private scratch repositories for Git bundle generation.
+tempfile = "3.27"
+
 # The daemon parses its small HTTP/1.1 request headers with this library; the
 # server itself stays blocking, one thread, with no async runtime.
 httparse = "1.10.1"

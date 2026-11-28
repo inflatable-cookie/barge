@@ -16,7 +16,7 @@ hmac.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3.27"
+tempfile.workspace = true
 x25519-dalek.workspace = true
 # The client for `barged` (see the workspace manifest for why it carries no TLS
 # stack).

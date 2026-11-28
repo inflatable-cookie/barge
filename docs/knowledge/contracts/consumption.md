@@ -140,8 +140,8 @@ with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
 `bytes`). `patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable.
 The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
-or `"budget_expired"`. The infrastructure stage is `"waking"`, `"syncing"`,
-`"toolchain"`, or `"running"`.
+or `"budget_expired"`. The infrastructure stage is `"connecting"`,
+`"waking"`, `"syncing"`, `"toolchain"`, or `"running"`.
 
 `run remote` returns the result envelope for any confirmed outcome, including
 a nonzero command exit. Its retrievable log locations have the form

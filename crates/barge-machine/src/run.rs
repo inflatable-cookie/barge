@@ -2,7 +2,7 @@
 
 mod source;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -82,13 +82,26 @@ fn run(
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
 
-    let connection =
-        machine_link(lease.state_dir(), lease.machine()).and_then(|(machine, link)| {
-            connect(&machine, &link, &mut result.waking_ms, events, cancelled)
-        });
-    let client = match connection {
+    let (machine, link) = match Registry::open_read_only(lease.state_dir())
+        .and_then(|registry| machine_link(&registry, lease.machine()))
+    {
+        Ok(target) => target,
+        Err(error) => return Ok(before_start(result, RunStage::Connecting, error, cancelled)),
+    };
+    let client = match connect(
+        machine.name(),
+        || {
+            link.run(|client| client.state().map(|state| (state.power, client.clone())))
+                .map(|reached| reached.value)
+        },
+        || wake(&machine, &UdpSender).map(|_| ()),
+        WAKE_TIMEOUT,
+        &mut result.waking_ms,
+        events,
+        cancelled,
+    ) {
         Ok(client) => client,
-        Err(error) => return Ok(before_start(result, RunStage::Waking, error, cancelled)),
+        Err(outcome) => return Ok(early_result(result, outcome)),
     };
     execute(&client, lease, request, result, events, cancelled).map(|mut result| {
         if !result.log.location.is_empty() {
@@ -162,48 +175,49 @@ fn execute(
     Ok(remote)
 }
 
-fn machine_link(state_dir: &Path, id: &str) -> Result<(Machine, MachineLink)> {
-    let registry = Registry::open_read_only(state_dir)?;
+fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)> {
     let machine = registry.get(id)?;
     let credentials = registry.credentials(machine.name())?;
     let link = MachineLink::for_machine(&machine, credentials);
     Ok((machine, link))
 }
 
-fn connect(
-    machine: &Machine,
-    link: &MachineLink,
+fn connect<T>(
+    machine: &str,
+    mut probe: impl FnMut() -> Result<(PowerState, T)>,
+    wake: impl FnOnce() -> Result<()>,
+    wake_timeout: Duration,
     waking_ms: &mut Option<u64>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
-) -> Result<DaemonClient> {
-    let probe = || link.run(|client| client.state().map(|state| (state.power, client.clone())));
+) -> std::result::Result<T, RunOutcome> {
     match probe() {
-        Ok(reached) if reached.value.0 != PowerState::Asleep => {
-            return Ok(reached.value.1);
+        Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
+        Err(error) if !error.not_sent() => {
+            return Err(prestart_outcome(RunStage::Connecting, error, cancelled));
         }
-        Err(error) if !error.not_sent() => return Err(error),
         _ => {}
+    }
+    if is_cancelled(cancelled) {
+        return Err(RunOutcome::Cancelled);
     }
     let started = Instant::now();
     events(RunEvent::Stage(RunStage::Waking));
     let connected = (|| {
         if !is_cancelled(cancelled) {
-            wake(machine, &UdpSender)?;
+            wake()?;
         }
         while !is_cancelled(cancelled) {
             match probe() {
-                Ok(reached) if reached.value.0 != PowerState::Asleep => {
-                    return Ok(reached.value.1);
-                }
+                Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
                 Err(error) if !error.not_sent() => return Err(error),
                 _ => {}
             }
-            let remaining = WAKE_TIMEOUT.saturating_sub(started.elapsed());
+            let remaining = wake_timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(Error::new(
                     ErrorKind::Unreachable,
-                    format!("{} did not answer after wake", machine.name()),
+                    format!("{machine} did not answer after wake"),
                 ));
             }
             std::thread::sleep(remaining.min(WAKE_POLL));
@@ -211,7 +225,7 @@ fn connect(
         Err(Error::refused("wake cancelled"))
     })();
     *waking_ms = millis(started.elapsed());
-    connected
+    connected.map_err(|error| prestart_outcome(RunStage::Waking, error, cancelled))
 }
 
 fn sync(
@@ -303,15 +317,18 @@ fn before_start(
     error: Error,
     cancelled: Option<&AtomicBool>,
 ) -> RunResult {
-    let outcome = if is_cancelled(cancelled) {
+    early_result(result, prestart_outcome(stage, error, cancelled))
+}
+
+fn prestart_outcome(stage: RunStage, error: Error, cancelled: Option<&AtomicBool>) -> RunOutcome {
+    if is_cancelled(cancelled) {
         RunOutcome::Cancelled
     } else {
         RunOutcome::Infrastructure {
             stage,
             reason: error.to_string(),
         }
-    };
-    early_result(result, outcome)
+    }
 }
 
 fn early_result(mut result: RunResult, outcome: RunOutcome) -> RunResult {
@@ -341,30 +358,48 @@ pub fn fetch_log(log: &LogRef) -> Result<Vec<u8>> {
 impl Registry {
     /// Fetch and verify a remote log using this account's machine registry.
     pub fn fetch_log(&self, log: &LogRef) -> Result<Vec<u8>> {
-        let (name, id) = log
-            .location
-            .strip_prefix("barge://")
-            .and_then(|location| location.split_once(LOG_PATH))
-            .ok_or_else(|| Error::usage("expected a remote run log reference"))?;
-        crate::daemon::validate_path_segment(id, "log ID")?;
-        let machine = self.get(name)?;
-        let link = MachineLink::for_machine(&machine, self.credentials(machine.name())?);
-        let path = format!("{LOG_PATH}{id}");
-        let response = link
-            .run(|client| client.run_get::<RunLogResponse>(&path, RUN_LOG_RESPONSE_SCHEMA))?
-            .value;
-        let bytes = decode_bytes(&response.content_base64)?;
-        if response.log.location != path
-            || response.log.digest != log.digest
-            || digest(&bytes) != log.digest
-        {
-            return Err(Error::new(
-                ErrorKind::UnknownState,
-                "remote log does not match its reference",
-            ));
-        }
-        Ok(bytes)
+        fetch_verified_log(log, |name, path| {
+            let (_, link) = machine_link(self, name)?;
+            link.run(|client| client.run_get(path, RUN_LOG_RESPONSE_SCHEMA))
+                .map(|reached| reached.value)
+        })
     }
+}
+
+fn fetch_verified_log(
+    log: &LogRef,
+    fetch: impl FnOnce(&str, &str) -> Result<RunLogResponse>,
+) -> Result<Vec<u8>> {
+    let (name, id) = log
+        .location
+        .strip_prefix("barge://")
+        .and_then(|location| location.split_once(LOG_PATH))
+        .ok_or_else(|| Error::usage("expected a remote run log reference"))?;
+    if !crate::registry::valid_name(name) {
+        return Err(Error::usage(crate::registry::NAME_RULE));
+    }
+    crate::daemon::validate_path_segment(id, "log ID")?;
+    if log
+        .digest
+        .strip_prefix("sha256:")
+        .and_then(|hash| auth::decode(hash, 32))
+        .is_none()
+    {
+        return Err(Error::usage("expected a SHA-256 log digest"));
+    }
+    let path = format!("{LOG_PATH}{id}");
+    let response = fetch(name, &path)?;
+    let bytes = decode_bytes(&response.content_base64)?;
+    if response.log.location != path
+        || response.log.digest != log.digest
+        || digest(&bytes) != log.digest
+    {
+        return Err(Error::new(
+            ErrorKind::UnknownState,
+            "remote log does not match its reference",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn digest(bytes: &[u8]) -> String {

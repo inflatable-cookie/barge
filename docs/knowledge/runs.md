@@ -109,10 +109,12 @@ tree, including any intended new files. The checkout or worktree named by
 `owner` supplies the local Git objects. A supplied bundle can be used instead.
 
 Call `barge_machine::run_remote(&lease, &request, &mut events)` with the held
-remote lease. The client looks up the machine in that lease's account, wakes
-it if the daemon is unreachable or reports asleep, and waits for it to
-answer. It probes the mirror for the base and recent ancestors, then uploads
-a bundle of missing history and any patch. When the mirror has the base,
+remote lease. The client looks up the machine in that lease's account and
+probes the daemon. Lookup and initial probe failures are `Connecting` when
+they prevent the client from attempting a wake. If the daemon is unreachable
+or reports asleep, the client enters `Waking`, sends Wake-on-LAN, and waits
+for it to answer. It probes the mirror for the base and recent ancestors,
+then uploads a bundle of missing history and any patch. When the mirror has the base,
 only a nonempty patch needs uploading. The client starts the run with the
 lease's slot and streams stages and raw output bytes. Return the lease once
 the call ends. An initiator can use `run_remote_with_cancel` to signal
