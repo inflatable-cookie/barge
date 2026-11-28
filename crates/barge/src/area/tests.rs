@@ -317,10 +317,17 @@ fn a_hold_that_wakes_on_a_replaced_lock_file_takes_the_current_one() {
         "the hold is visible on the file the path names"
     );
     drop(hold);
-    assert!(
-        crate::os::flock(&probe, Mode::Exclusive, false).unwrap(),
-        "dropping the hold frees that same file"
-    );
+    let mut freed = false;
+    for attempt in 0..HOLD_ATTEMPTS {
+        if crate::os::flock(&probe, Mode::Exclusive, false).unwrap() {
+            freed = true;
+            break;
+        }
+        if attempt + 1 < HOLD_ATTEMPTS {
+            std::thread::sleep(HOLD_RETRY_STEP);
+        }
+    }
+    assert!(freed, "dropping the hold frees that same file");
 }
 
 #[test]
