@@ -283,6 +283,46 @@ fn a_woken_machine_is_probed_again_and_reports_wake_time() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unsent_host_down_probe_wakes_the_machine() {
+    let sent = Cell::new(false);
+    let mut probes = 0;
+    let mut waking_ms = None;
+    let mut events = Vec::new();
+    let mut host_down = Some(Error::unsent(format!(
+        "io: {} (os error {})",
+        std::io::Error::from_raw_os_error(libc::EHOSTDOWN),
+        libc::EHOSTDOWN
+    )));
+    connect(
+        "pc",
+        || {
+            probes += 1;
+            if let Some(error) = host_down.take() {
+                Err(error)
+            } else {
+                assert!(sent.get(), "probe retried before wake");
+                Ok((PowerState::Awake, ()))
+            }
+        },
+        || {
+            assert!(!sent.replace(true), "wake was sent more than once");
+            Ok(())
+        },
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |event| events.push(event),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(probes, 2);
+    assert!(sent.get());
+    assert!(waking_ms.is_some());
+    assert_eq!(events, [RunEvent::Stage(RunStage::Waking)]);
+}
+
 #[test]
 fn a_wake_deadline_returns_infrastructure_at_waking() {
     let probes = Cell::new(0);
