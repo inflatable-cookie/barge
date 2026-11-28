@@ -9,6 +9,8 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,8 +66,8 @@ impl PowerTransition for Settled {
     }
 }
 
-/// How often a transition re-reads its state. `stop` ends a wait within one
-/// interval.
+/// How often a transition re-checks what logind has reported, and so how
+/// quickly `stop` ends a wait.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -74,55 +76,63 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Follow an accepted action through logind's `Preparing…` flag. The flag reads
-/// false, turns true when the action starts, and turns false again when a sleep
-/// resumes or a restart or shutdown ends without stopping the daemon. A restart
-/// or shutdown that succeeds never reads false, because the daemon goes down
-/// first.
-///
-/// `preparing` reads the flag. Taking it as a closure keeps this logic testable
-/// without a bus.
+/// How many start and end notices logind has sent for one kind of action.
+/// logind sends a start when a sleep or a restart or shutdown begins, and an end
+/// when a sleep resumes or a restart or shutdown ends without stopping the
+/// daemon. The count only grows, so a notice sent while nothing is looking is
+/// still counted against the action that caused it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) starts: u64,
+    pub(crate) ends: u64,
+}
+
+/// Follow an accepted action through the notices logind sends for it. `base` is
+/// the count taken before the call, so only notices after it are this action's.
+/// The transition settles once a start and an end have both arrived since
+/// `base`, however long ago they arrived. `counts` reads the current count.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn settle(
     action: PowerActionKind,
-    preparing: &mut dyn FnMut() -> std::result::Result<bool, String>,
+    base: Counts,
+    counts: &mut dyn FnMut() -> std::result::Result<Counts, String>,
     stopping: &AtomicBool,
     start_timeout: Duration,
     poll: Duration,
 ) -> TransitionEnd {
     let deadline = Instant::now() + start_timeout;
-    let mut started = false;
     loop {
         if stopping.load(Ordering::SeqCst) {
             return TransitionEnd::Interrupted;
         }
-        match preparing() {
+        let now = match counts() {
+            Ok(now) => now,
             Err(reason) => {
                 return TransitionEnd::Failed(format!(
-                    "cannot read logind's state for the {}: {reason}",
+                    "cannot follow logind's notices for the {}: {reason}",
                     action.as_str()
                 ));
             }
-            Ok(true) => started = true,
-            Ok(false) if started => {
-                return match action {
-                    PowerActionKind::Sleep => TransitionEnd::Completed,
-                    PowerActionKind::Restart | PowerActionKind::Shutdown => {
-                        TransitionEnd::Failed(format!(
-                            "logind ended the {} without stopping the daemon",
-                            action.as_str()
-                        ))
-                    }
-                };
-            }
-            Ok(false) if Instant::now() >= deadline => {
-                return TransitionEnd::Failed(format!(
-                    "logind did not start the {} within {}s",
-                    action.as_str(),
-                    start_timeout.as_secs()
-                ));
-            }
-            Ok(false) => {}
+        };
+        let started = now.starts > base.starts;
+        let ended = now.ends > base.ends;
+        if started && ended {
+            return match action {
+                PowerActionKind::Sleep => TransitionEnd::Completed,
+                PowerActionKind::Restart | PowerActionKind::Shutdown => {
+                    TransitionEnd::Failed(format!(
+                        "logind ended the {} without stopping the daemon",
+                        action.as_str()
+                    ))
+                }
+            };
+        }
+        if !started && Instant::now() >= deadline {
+            return TransitionEnd::Failed(format!(
+                "logind did not start the {} within {}s",
+                action.as_str(),
+                start_timeout.as_secs()
+            ));
         }
         std::thread::sleep(poll);
     }
@@ -390,30 +400,130 @@ impl PowerController {
     }
 }
 
-/// An accepted logind action. logind publishes `PreparingForSleep` and
-/// `PreparingForShutdown` as properties, so the transition reads one of them
-/// and needs no signal subscription, thread or connection of its own to close.
+/// Logind's notices, counted for each kind of action. One subscription per
+/// signal is made the first time a power action is attempted, before any call is
+/// sent, and lives for the rest of the process. Nothing is set up per action, so a
+/// refused call leaves nothing behind.
+#[cfg(target_os = "linux")]
+struct Notices {
+    sleep: Mutex<Counts>,
+    shutdown: Mutex<Counts>,
+    /// Set if a subscription ends. A daemon whose notices have stopped cannot
+    /// tell when an action ends, so it refuses power actions.
+    lost: AtomicBool,
+    /// Keeps the bus connection the subscriptions use open.
+    connection: zbus::blocking::Connection,
+}
+
+#[cfg(target_os = "linux")]
+impl Notices {
+    fn slot(&self, action: PowerActionKind) -> &Mutex<Counts> {
+        match action {
+            PowerActionKind::Sleep => &self.sleep,
+            PowerActionKind::Restart | PowerActionKind::Shutdown => &self.shutdown,
+        }
+    }
+
+    fn counts(&self, action: PowerActionKind) -> Counts {
+        *self
+            .slot(action)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record(&self, action: PowerActionKind, starting: bool) {
+        let mut counts = self
+            .slot(action)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if starting {
+            counts.starts += 1;
+        } else {
+            counts.ends += 1;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static NOTICES: OnceLock<std::result::Result<Arc<Notices>, String>> = OnceLock::new();
+
+/// The notices, subscribing on first use. A failed subscription is remembered,
+/// so every later power action is refused with the same reason.
+#[cfg(target_os = "linux")]
+fn notices() -> std::result::Result<Arc<Notices>, String> {
+    NOTICES
+        .get_or_init(|| subscribe().map_err(|error| error.to_string()))
+        .clone()
+}
+
+#[cfg(target_os = "linux")]
+fn subscribe() -> Result<Arc<Notices>> {
+    let connection = zbus::blocking::Connection::system()
+        .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+    let proxy = zbus::blocking::Proxy::new_owned(
+        connection.clone(),
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .map_err(|error| Error::new(format!("cannot reach logind's manager: {error}")))?;
+    let notices = Arc::new(Notices {
+        sleep: Mutex::new(Counts::default()),
+        shutdown: Mutex::new(Counts::default()),
+        lost: AtomicBool::new(false),
+        connection,
+    });
+    for (signal, action) in [
+        ("PrepareForSleep", PowerActionKind::Sleep),
+        ("PrepareForShutdown", PowerActionKind::Shutdown),
+    ] {
+        let signals = proxy
+            .receive_signal(signal)
+            .map_err(|error| Error::new(format!("cannot watch logind's {signal}: {error}")))?;
+        let watcher = Arc::clone(&notices);
+        std::thread::Builder::new()
+            .name(format!("barged-{signal}"))
+            .spawn(move || {
+                for message in signals {
+                    if let Ok(starting) = message.body().deserialize::<bool>() {
+                        watcher.record(action, starting);
+                    }
+                }
+                watcher.lost.store(true, Ordering::SeqCst);
+                eprintln!(
+                    "barged: the logind {signal} notices have stopped; power actions are refused"
+                );
+            })
+            .map_err(|error| {
+                Error::new(format!("cannot start the logind {signal} watch: {error}"))
+            })?;
+    }
+    Ok(notices)
+}
+
+/// An accepted logind action, followed through the notices counted since before
+/// its call.
 #[cfg(target_os = "linux")]
 struct LogindTransition {
     action: PowerActionKind,
-    logind: zbus::blocking::Proxy<'static>,
+    base: Counts,
+    notices: Arc<Notices>,
 }
 
 #[cfg(target_os = "linux")]
 impl PowerTransition for LogindTransition {
     fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
-        let property = match self.action {
-            PowerActionKind::Sleep => "PreparingForSleep",
-            PowerActionKind::Restart | PowerActionKind::Shutdown => "PreparingForShutdown",
-        };
-        let mut preparing = || {
-            self.logind
-                .get_property::<bool>(property)
-                .map_err(|error| error.to_string())
+        let mut counts = || {
+            if self.notices.lost.load(Ordering::SeqCst) {
+                Err("the logind notices have stopped".to_string())
+            } else {
+                Ok(self.notices.counts(self.action))
+            }
         };
         settle(
             self.action,
-            &mut preparing,
+            self.base,
+            &mut counts,
             stopping,
             START_TIMEOUT,
             POLL_INTERVAL,
@@ -429,17 +539,24 @@ pub struct Logind;
 #[cfg(target_os = "linux")]
 impl PowerBackend for Logind {
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
-        let connection = zbus::blocking::Connection::system()
-            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
-        let logind = zbus::blocking::Proxy::new_owned(
-            connection.clone(),
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .map_err(|error| Error::new(format!("cannot reach logind's manager: {error}")))?;
+        let notices = notices().map_err(|reason| {
+            Error::new(format!(
+                "cannot follow logind for {}: {reason}",
+                action.as_str()
+            ))
+        })?;
+        if notices.lost.load(Ordering::SeqCst) {
+            return Err(Error::new(format!(
+                "cannot follow logind for {}: its notices have stopped",
+                action.as_str()
+            )));
+        }
+        // Count from before the call, so a notice that the call causes is this
+        // action's, however quickly it arrives.
+        let base = notices.counts(action);
         let method = logind_method(action);
-        connection
+        notices
+            .connection
             .call_method(
                 Some("org.freedesktop.login1"),
                 "/org/freedesktop/login1",
@@ -455,7 +572,11 @@ impl PowerBackend for Logind {
                     action.as_str()
                 ))
             })?;
-        Ok(Box::new(LogindTransition { action, logind }))
+        Ok(Box::new(LogindTransition {
+            action,
+            base,
+            notices,
+        }))
     }
 
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
@@ -603,22 +724,30 @@ mod tests {
         assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
     }
 
-    /// Reads `readings` in turn, then keeps reading `false`.
-    fn scripted_reads(readings: &[bool]) -> impl FnMut() -> std::result::Result<bool, String> + '_ {
-        let mut readings = readings.iter().copied();
-        move || Ok(readings.next().unwrap_or(false))
+    /// Reads `counts` in turn, then keeps reading the last one.
+    fn scripted_counts(
+        counts: &[Counts],
+    ) -> impl FnMut() -> std::result::Result<Counts, String> + '_ {
+        let mut next = 0;
+        move || {
+            let value = counts[next.min(counts.len() - 1)];
+            next += 1;
+            Ok(value)
+        }
     }
 
     fn settle_script(
         action: PowerActionKind,
-        readings: &[bool],
+        base: Counts,
+        counts: &[Counts],
         stopping: bool,
         start_timeout: Duration,
     ) -> TransitionEnd {
         let flag = AtomicBool::new(stopping);
-        let mut read = scripted_reads(readings);
+        let mut read = scripted_counts(counts);
         settle(
             action,
+            base,
             &mut read,
             &flag,
             start_timeout,
@@ -627,10 +756,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_completes_when_it_resumes_after_a_delayed_start() {
+    fn a_transition_that_begins_and_ends_before_the_first_check_completes() {
+        // A sleep freezes the daemon, so both notices can arrive before any check.
         let end = settle_script(
             PowerActionKind::Sleep,
-            &[false, false, true, true, false],
+            Counts::default(),
+            &[Counts { starts: 1, ends: 1 }],
             false,
             Duration::from_secs(5),
         );
@@ -638,12 +769,33 @@ mod tests {
     }
 
     #[test]
-    fn a_shutdown_that_starts_and_then_ends_while_the_daemon_lives_fails() {
-        // logind raises the start, then drops it when the job fails. The
-        // process is still here, so admission must reopen.
+    fn a_sleep_completes_after_a_delayed_start() {
+        let end = settle_script(
+            PowerActionKind::Sleep,
+            Counts::default(),
+            &[
+                Counts::default(),
+                Counts::default(),
+                Counts { starts: 1, ends: 0 },
+                Counts { starts: 1, ends: 1 },
+            ],
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+    }
+
+    #[test]
+    fn a_shutdown_that_starts_and_ends_while_the_daemon_lives_fails() {
+        // logind raises the start, then ends the job without stopping the daemon.
         let end = settle_script(
             PowerActionKind::Shutdown,
-            &[false, true, false],
+            Counts::default(),
+            &[
+                Counts::default(),
+                Counts { starts: 1, ends: 0 },
+                Counts { starts: 1, ends: 1 },
+            ],
             false,
             Duration::from_secs(5),
         );
@@ -654,10 +806,40 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_that_begins_and_ends_before_the_first_check_fails() {
+        let end = settle_script(
+            PowerActionKind::Restart,
+            Counts::default(),
+            &[Counts { starts: 1, ends: 1 }],
+            false,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(end, TransitionEnd::Failed(_)), "{end:?}");
+    }
+
+    #[test]
+    fn notices_from_before_the_call_do_not_count_as_this_action() {
+        // The base already includes an earlier sleep, so nothing new has happened.
+        let base = Counts { starts: 1, ends: 1 };
+        let end = settle_script(
+            PowerActionKind::Sleep,
+            base,
+            &[base],
+            false,
+            Duration::from_millis(20),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("within")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
     fn an_action_that_never_starts_times_out_and_reopens() {
         let end = settle_script(
             PowerActionKind::Restart,
-            &[],
+            Counts::default(),
+            &[Counts::default()],
             false,
             Duration::from_millis(20),
         );
@@ -670,9 +852,10 @@ mod tests {
     #[test]
     fn an_unreadable_state_fails_the_transition() {
         let flag = AtomicBool::new(false);
-        let mut read = || Err("no bus".to_string());
+        let mut read = || Err("the notices have stopped".to_string());
         let end = settle(
             PowerActionKind::Sleep,
+            Counts::default(),
             &mut read,
             &flag,
             Duration::from_secs(5),
@@ -685,7 +868,8 @@ mod tests {
     fn stopping_interrupts_a_transition_at_once() {
         let end = settle_script(
             PowerActionKind::Sleep,
-            &[true],
+            Counts::default(),
+            &[Counts { starts: 1, ends: 0 }],
             true,
             Duration::from_secs(5),
         );
@@ -714,10 +898,12 @@ mod tests {
 
     impl PowerTransition for Stuck {
         fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
-            let mut started = || -> std::result::Result<bool, String> { Ok(true) };
+            let mut counts =
+                || -> std::result::Result<Counts, String> { Ok(Counts { starts: 1, ends: 0 }) };
             settle(
                 PowerActionKind::Sleep,
-                &mut started,
+                Counts::default(),
+                &mut counts,
                 stopping,
                 Duration::from_secs(60),
                 Duration::from_millis(1),
