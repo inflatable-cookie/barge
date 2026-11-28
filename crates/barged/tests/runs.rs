@@ -193,6 +193,14 @@ impl TestServer {
     }
 
     fn stream_events(&self, path: &str) -> (u16, Vec<RunStreamEvent>) {
+        self.stream_events_after_attach(path, || {})
+    }
+
+    fn stream_events_after_attach(
+        &self,
+        path: &str,
+        attached: impl FnOnce(),
+    ) -> (u16, Vec<RunStreamEvent>) {
         let mut stream = TcpStream::connect(self.addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -217,6 +225,7 @@ impl TestServer {
                 break;
             }
         }
+        attached();
         let mut events = Vec::new();
         loop {
             let mut size_line = String::new();
@@ -425,6 +434,11 @@ fn have_upload_patch_apply_stream_log_and_retention() {
     // Start run verifying patched file, allowlisted env, and CARGO_TARGET_DIR placement.
     let mut env = BTreeMap::new();
     env.insert("CUSTOM_ALLOW".to_string(), "allowed-value".to_string());
+    let stream_attached = server._temp.child("stream-attached");
+    env.insert(
+        "STREAM_ATTACHED".to_string(),
+        stream_attached.to_str().unwrap().to_string(),
+    );
     let (status, body) = server.post_json(
         "/v1/runs/start",
         &RunStartRequest::new(
@@ -435,7 +449,12 @@ fn have_upload_patch_apply_stream_log_and_retention() {
             vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                "cat hello.txt; printf 'ALLOW=%s\\nTARGET=%s\\nPATH=%s\\n' \"$CUSTOM_ALLOW\" \"$CARGO_TARGET_DIR\" \"$PATH\"".to_string(),
+                concat!(
+                    "while [ ! -f \"$STREAM_ATTACHED\" ]; do sleep 0.01; done; ",
+                    "cat hello.txt; printf 'ALLOW=%s\\nTARGET=%s\\nPATH=%s\\n' ",
+                    "\"$CUSTOM_ALLOW\" \"$CARGO_TARGET_DIR\" \"$PATH\"",
+                )
+                .to_string(),
             ],
             env,
             10_000,
@@ -446,8 +465,10 @@ fn have_upload_patch_apply_stream_log_and_retention() {
     assert_eq!(status, 202, "{body}");
     let started: RunStartResponse = serde_json::from_str(&body).unwrap();
 
-    // Stream live events over chunked HTTP.
-    let (status, events) = server.stream_events(&started.stream_path);
+    // Let the command finish only once the server has attached a live reader.
+    let (status, events) = server.stream_events_after_attach(&started.stream_path, || {
+        fs::write(stream_attached, []).unwrap();
+    });
     assert_eq!(status, 200);
     let stages: Vec<RunStage> = events
         .iter()
