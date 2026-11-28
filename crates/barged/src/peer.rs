@@ -332,6 +332,33 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr};
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    struct SocketPathAlias(std::path::PathBuf);
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    impl Drop for SocketPathAlias {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn short_socket_path(
+        fixture: &barge::testing::TempDir,
+    ) -> (std::path::PathBuf, SocketPathAlias) {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let alias =
+            std::path::PathBuf::from(format!("/tmp/barge-wl-{}-{nanos}", std::process::id()));
+        symlink(fixture.path(), &alias).expect("create short alias for the socket fixture");
+        (alias.join("s"), SocketPathAlias(alias))
+    }
+
     fn read_http_request(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
         let mut request = Vec::new();
         let mut byte = [0_u8; 1];
@@ -503,8 +530,8 @@ mod tests {
         use barge::testing::TempDir;
         use std::os::unix::net::UnixListener;
 
-        // Remote runs can place TMPDIR deep inside a build area. On Linux,
-        // address the socket through the open directory to fit in sun_path.
+        // Remote runs can place TMPDIR deep inside a build area. Linux uses an
+        // open-directory path; other Unix targets use a short alias in /tmp.
         let fixture = TempDir::new("wl").unwrap();
         #[cfg(target_os = "linux")]
         let (socket, _fixture_dir) = {
@@ -514,7 +541,7 @@ mod tests {
             (socket, dir)
         };
         #[cfg(not(target_os = "linux"))]
-        let socket = fixture.child("s");
+        let (socket, _socket_alias) = short_socket_path(&fixture);
         let listener = UnixListener::bind(&socket).unwrap();
 
         let answers = [
