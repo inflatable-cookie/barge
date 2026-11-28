@@ -1,8 +1,9 @@
 //! Git bare-mirror management, bundle ingestion, patch application, submodule
 //! and LFS refusal, and exact tree verification.
 //!
-//! Every `git` invocation passes an explicit argv with no shell and disables
-//! interactive credential prompts (`GIT_TERMINAL_PROMPT=0`).
+//! Every `git` invocation passes an explicit argv with no shell, clears the
+//! inherited environment (`env_clear`), and supplies only `HOME`, `PATH`,
+//! `USER` and `GIT_TERMINAL_PROMPT=0`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::process::{Command, Output};
 use barge_machine::auth;
 use sha2::{Digest, Sha256};
 
+use crate::runs::exec::HostEnv;
 use crate::{Error, Result};
 
 const LFS_POINTER_HEADER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
@@ -39,7 +41,11 @@ pub(crate) fn mirror_dir(mirror_root: &Path) -> PathBuf {
 }
 
 /// Query which of `commits` exist as commit objects in the bare mirror.
-pub(crate) fn commits_present(mirror_root: &Path, commits: &[String]) -> Result<Vec<String>> {
+pub(crate) fn commits_present(
+    host: &HostEnv,
+    mirror_root: &Path,
+    commits: &[String],
+) -> Result<Vec<String>> {
     let mirror = mirror_dir(mirror_root);
     if !mirror.exists() {
         return Ok(Vec::new());
@@ -47,7 +53,7 @@ pub(crate) fn commits_present(mirror_root: &Path, commits: &[String]) -> Result<
     let mut have = Vec::new();
     for commit in commits {
         validate_commit_sha(commit)?;
-        let status = git_command()
+        let status = git_command(host)
             .arg("--git-dir")
             .arg(&mirror)
             .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
@@ -63,11 +69,12 @@ pub(crate) fn commits_present(mirror_root: &Path, commits: &[String]) -> Result<
 /// Apply a git bundle into the repo's bare mirror, creating the mirror if
 /// needed, and pin every unbundled head ref so `git gc` never drops it.
 pub(crate) fn apply_bundle(
+    host: &HostEnv,
     mirror_root: &Path,
     request_id: &str,
     bundle_bytes: &[u8],
 ) -> Result<()> {
-    let mirror = ensure_bare_mirror(mirror_root)?;
+    let mirror = ensure_bare_mirror(host, mirror_root)?;
     let bundle_path = mirror_root.join(format!(".upload-{request_id}.bundle"));
     fs::write(&bundle_path, bundle_bytes).map_err(|error| {
         Error::new(format!(
@@ -75,12 +82,12 @@ pub(crate) fn apply_bundle(
             bundle_path.display()
         ))
     })?;
-    let outcome = unbundle_and_pin(&mirror, &bundle_path);
+    let outcome = unbundle_and_pin(host, &mirror, &bundle_path);
     let _ = fs::remove_file(&bundle_path);
     outcome
 }
 
-fn ensure_bare_mirror(mirror_root: &Path) -> Result<PathBuf> {
+fn ensure_bare_mirror(host: &HostEnv, mirror_root: &Path) -> Result<PathBuf> {
     let mirror = mirror_dir(mirror_root);
     if mirror.join("HEAD").exists() {
         return Ok(mirror);
@@ -92,7 +99,7 @@ fn ensure_bare_mirror(mirror_root: &Path) -> Result<PathBuf> {
         ))
     })?;
     run_git(
-        git_command()
+        git_command(host)
             .arg("init")
             .arg("--bare")
             .arg("--quiet")
@@ -102,9 +109,9 @@ fn ensure_bare_mirror(mirror_root: &Path) -> Result<PathBuf> {
     Ok(mirror)
 }
 
-fn unbundle_and_pin(mirror: &Path, bundle_path: &Path) -> Result<()> {
+fn unbundle_and_pin(host: &HostEnv, mirror: &Path, bundle_path: &Path) -> Result<()> {
     let output = run_git(
-        git_command()
+        git_command(host)
             .arg("--git-dir")
             .arg(mirror)
             .arg("bundle")
@@ -120,7 +127,7 @@ fn unbundle_and_pin(mirror: &Path, bundle_path: &Path) -> Result<()> {
         if validate_commit_sha(sha).is_ok() {
             let ref_name = format!("refs/barge-uploads/{sha}");
             run_git(
-                git_command()
+                git_command(host)
                     .arg("--git-dir")
                     .arg(mirror)
                     .args(["update-ref", &ref_name, sha]),
@@ -135,6 +142,7 @@ fn unbundle_and_pin(mirror: &Path, bundle_path: &Path) -> Result<()> {
 /// submodules and Git LFS, and verify `HEAD` plus `git write-tree` matches
 /// `expected_tree`. Returns the verified tree SHA.
 pub(crate) fn sync_checkout(
+    host: &HostEnv,
     mirror_root: &Path,
     checkout_dir: &Path,
     base: &str,
@@ -149,26 +157,26 @@ pub(crate) fn sync_checkout(
         ));
     }
 
-    prepare_slot_repo(&mirror, checkout_dir, base)?;
+    prepare_slot_repo(host, &mirror, checkout_dir, base)?;
 
     if let Some(patch_bytes) = patch {
         if !patch_bytes.is_empty() {
-            apply_patch(checkout_dir, patch_bytes)?;
+            apply_patch(host, checkout_dir, patch_bytes)?;
         }
     }
 
-    reject_submodules(checkout_dir)?;
-    reject_lfs(checkout_dir)?;
+    reject_submodules(host, checkout_dir)?;
+    reject_lfs(host, checkout_dir)?;
 
     let head = git_stdout(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["rev-parse", "HEAD"]),
         "git rev-parse HEAD",
     )?;
     let resolved_base = git_stdout(
-        git_command().arg("-C").arg(checkout_dir).args([
+        git_command(host).arg("-C").arg(checkout_dir).args([
             "rev-parse",
             "--verify",
             &format!("{base}^{{commit}}"),
@@ -182,7 +190,10 @@ pub(crate) fn sync_checkout(
     }
 
     let actual_tree = git_stdout(
-        git_command().arg("-C").arg(checkout_dir).arg("write-tree"),
+        git_command(host)
+            .arg("-C")
+            .arg(checkout_dir)
+            .arg("write-tree"),
         "git write-tree",
     )?;
     let combined = format!("{head}+{actual_tree}");
@@ -194,17 +205,16 @@ pub(crate) fn sync_checkout(
     Ok(actual_tree)
 }
 
-fn prepare_slot_repo(mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
+fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
     let needs_clone = if checkout_dir.join(".git").exists() {
-        // Ensure the existing slot checkout still sees `base` and is clean.
-        let has_base = git_command()
+        let has_base = git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
             .status()
             .is_ok_and(|s| s.success());
         if !has_base {
-            let _ = git_command()
+            let _ = git_command(host)
                 .arg("-C")
                 .arg(checkout_dir)
                 .args(["fetch", "--no-tags"])
@@ -212,7 +222,7 @@ fn prepare_slot_repo(mirror: &Path, checkout_dir: &Path, base: &str) -> Result<(
                 .arg(base)
                 .status();
         }
-        reset_and_checkout(checkout_dir, base).is_err()
+        reset_and_checkout(host, checkout_dir, base).is_err()
     } else {
         true
     };
@@ -227,14 +237,14 @@ fn prepare_slot_repo(mirror: &Path, checkout_dir: &Path, base: &str) -> Result<(
             })?;
         }
         run_git(
-            git_command()
+            git_command(host)
                 .args(["clone", "--shared", "--no-checkout", "--quiet"])
                 .arg(mirror)
                 .arg(checkout_dir),
             "git clone --shared",
         )?;
         run_git(
-            git_command()
+            git_command(host)
                 .arg("-C")
                 .arg(checkout_dir)
                 .args(["checkout", "--force", "--detach", "--quiet", base]),
@@ -244,22 +254,21 @@ fn prepare_slot_repo(mirror: &Path, checkout_dir: &Path, base: &str) -> Result<(
     Ok(())
 }
 
-fn reset_and_checkout(checkout_dir: &Path, base: &str) -> Result<()> {
-    // Discard any staged/unstaged changes from a previous run.
-    let _ = git_command()
+fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result<()> {
+    let _ = git_command(host)
         .arg("-C")
         .arg(checkout_dir)
         .args(["reset", "--hard", "--quiet"])
         .status();
     run_git(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["clean", "-fdx", "--quiet"]),
         "git clean",
     )?;
     run_git(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["checkout", "--force", "--detach", "--quiet", base]),
@@ -268,7 +277,7 @@ fn reset_and_checkout(checkout_dir: &Path, base: &str) -> Result<()> {
     Ok(())
 }
 
-fn apply_patch(checkout_dir: &Path, patch_bytes: &[u8]) -> Result<()> {
+fn apply_patch(host: &HostEnv, checkout_dir: &Path, patch_bytes: &[u8]) -> Result<()> {
     let patch_path = checkout_dir.join(".git").join("barge-run.patch");
     fs::write(&patch_path, patch_bytes).map_err(|error| {
         Error::new(format!(
@@ -277,7 +286,7 @@ fn apply_patch(checkout_dir: &Path, patch_bytes: &[u8]) -> Result<()> {
         ))
     })?;
     let outcome = run_git(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["apply", "--index"])
@@ -288,14 +297,14 @@ fn apply_patch(checkout_dir: &Path, patch_bytes: &[u8]) -> Result<()> {
     outcome.map(|_| ())
 }
 
-fn reject_submodules(checkout_dir: &Path) -> Result<()> {
+fn reject_submodules(host: &HostEnv, checkout_dir: &Path) -> Result<()> {
     if checkout_dir.join(".gitmodules").exists() {
         return Err(Error::new(
             "submodules (.gitmodules) are not supported for remote runs",
         ));
     }
     let output = run_git(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["ls-files", "--stage"]),
@@ -310,7 +319,7 @@ fn reject_submodules(checkout_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reject_lfs(checkout_dir: &Path) -> Result<()> {
+fn reject_lfs(host: &HostEnv, checkout_dir: &Path) -> Result<()> {
     let gitattributes = checkout_dir.join(".gitattributes");
     if let Ok(contents) = fs::read_to_string(&gitattributes) {
         if contents.contains("filter=lfs") {
@@ -320,7 +329,7 @@ fn reject_lfs(checkout_dir: &Path) -> Result<()> {
         }
     }
     let output = run_git(
-        git_command()
+        git_command(host)
             .arg("-C")
             .arg(checkout_dir)
             .args(["ls-files", "-z"]),
@@ -351,9 +360,15 @@ fn reject_lfs(checkout_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_command() -> Command {
+/// Construct a `git` command with a cleared environment carrying only `HOME`,
+/// `PATH`, `USER` and `GIT_TERMINAL_PROMPT=0` (Tom's environment limit).
+fn git_command(host: &HostEnv) -> Command {
     let mut cmd = Command::new("git");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env_clear()
+        .env("HOME", &host.home)
+        .env("PATH", &host.path)
+        .env("USER", &host.user)
+        .env("GIT_TERMINAL_PROMPT", "0");
     cmd
 }
 

@@ -4,28 +4,30 @@
 pub mod exec;
 mod git;
 mod logs;
+pub(crate) mod registry;
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use barge::run::{AreaUse, LogRef, Platform, RunOutcome, RunResult, RunStage};
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Mode};
 use barge_machine::{
     auth, base64, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse,
-    RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind,
+    RunUploadRequest, RunUploadResponse,
 };
 use sha2::{Digest, Sha256};
 
 use crate::config::RunsConfig;
-use crate::runs::exec::HostEnv;
+use crate::runs::exec::{HostEnv, ToolchainFailure};
 use crate::runs::logs::{LogStore, LogWriter};
+use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedPatch, StreamAttach};
 use crate::Clock;
 
 const AREA_NAMESPACE: &str = "barged";
@@ -34,170 +36,28 @@ const BUILDS_AREA: &str = "builds";
 const LOGS_AREA: &str = "logs";
 const LOGS_ROOT_ID: &str = "run-logs";
 
-/// Error returned by [`RunManager`] methods, mapped directly to HTTP status codes.
+/// Domain errors returned by [`RunManager`]; HTTP status mapping lives in `server.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunError {
-    pub status: u16,
-    pub code: &'static str,
-    pub message: String,
+pub enum RunError {
+    Disabled,
+    BadRequest(String),
+    NotFound(String),
+    Conflict { code: &'static str, message: String },
+    Internal(String),
 }
 
-impl RunError {
-    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: 400,
-            code: "bad_request",
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status: 403,
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: 404,
-            code: "not_found",
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn conflict(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status: 409,
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub(crate) fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: 500,
-            code: "internal",
-            message: message.into(),
-        }
-    }
+struct StageFailure {
+    stage: RunStage,
+    reason: String,
+    tree: String,
+    area: Option<AreaUse>,
 }
 
-/// Live state and event stream of one run.
-pub(crate) struct RunHandle {
-    state: Mutex<RunStreamState>,
-    notify: Condvar,
-    cancelled: Arc<AtomicBool>,
-}
-
-struct RunStreamState {
-    events: Vec<RunStreamEvent>,
-    result: Option<RunResult>,
-}
-
-impl fmt::Debug for RunHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = lock(&self.state);
-        f.debug_struct("RunHandle")
-            .field("events", &state.events.len())
-            .field("finished", &state.result.is_some())
-            .field("cancelled", &self.cancelled.load(Ordering::SeqCst))
-            .finish()
-    }
-}
-
-impl RunHandle {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(RunStreamState {
-                events: Vec::new(),
-                result: None,
-            }),
-            notify: Condvar::new(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Signal cancellation to the running command's process group.
-    /// Returns true if the run was still active when cancelled.
-    pub(crate) fn cancel(&self) -> bool {
-        let finished = lock(&self.state).result.is_some();
-        if finished {
-            return false;
-        }
-        self.cancelled.store(true, Ordering::SeqCst);
-        true
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        lock(&self.state).result.is_some()
-    }
-
-    pub(crate) fn result(&self) -> Option<RunResult> {
-        lock(&self.state).result.clone()
-    }
-
-    /// Wait up to `timeout` for events starting at `cursor`.
-    /// Returns `(new_events, finished)`.
-    pub(crate) fn read_events_from(
-        &self,
-        cursor: usize,
-        timeout: Duration,
-    ) -> (Vec<RunStreamEvent>, bool) {
-        let mut guard = lock(&self.state);
-        if cursor >= guard.events.len() && guard.result.is_none() {
-            let (next_guard, _) = self
-                .notify
-                .wait_timeout(guard, timeout)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-        }
-        let slice = if cursor < guard.events.len() {
-            guard.events[cursor..].to_vec()
-        } else {
-            Vec::new()
-        };
-        let finished = guard.result.is_some() && cursor + slice.len() >= guard.events.len();
-        (slice, finished)
-    }
-
-    fn push_event(&self, timestamp_unix_ms: u64, kind: RunStreamEventKind) {
-        let mut guard = lock(&self.state);
-        let seq = (guard.events.len() as u64) + 1;
-        guard
-            .events
-            .push(RunStreamEvent::new(seq, timestamp_unix_ms, kind));
-        self.notify.notify_all();
-    }
-
-    fn finish(&self, timestamp_unix_ms: u64, result: RunResult) {
-        let mut guard = lock(&self.state);
-        guard.result = Some(result.clone());
-        let seq = (guard.events.len() as u64) + 1;
-        guard.events.push(RunStreamEvent::new(
-            seq,
-            timestamp_unix_ms,
-            RunStreamEventKind::Finished {
-                result: Box::new(result),
-            },
-        ));
-        self.notify.notify_all();
-    }
-}
-
-#[derive(Debug, Clone)]
-struct StagedPatch {
-    repo_hash: String,
-    digest: String,
-    bytes: Vec<u8>,
-}
-
-#[derive(Debug, Default)]
-struct Registry {
-    active_slots: HashSet<(String, u32)>,
-    runs: HashMap<String, Arc<RunHandle>>,
-    staged_patches: HashMap<String, StagedPatch>,
+struct PipelineOutput {
+    outcome: RunOutcome,
+    tree: String,
+    toolchain: Option<String>,
+    area: Option<AreaUse>,
 }
 
 /// Manages remote runs, Barge storage areas, mirror locking, slot exclusivity
@@ -211,8 +71,7 @@ pub struct RunManager {
     log_retention_s: u64,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
-    registry: Arc<Mutex<Registry>>,
-    mirror_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    registry: Arc<RunRegistry>,
 }
 
 impl fmt::Debug for RunManager {
@@ -237,8 +96,7 @@ impl RunManager {
             log_retention_s: config.log_retention_s,
             clock,
             host_env: HostEnv::from_process(),
-            registry: Arc::new(Mutex::new(Registry::default())),
-            mirror_locks: Mutex::new(HashMap::new()),
+            registry: Arc::new(RunRegistry::new(config.log_retention_s)),
         }
     }
 
@@ -258,15 +116,16 @@ impl RunManager {
         self.enabled
     }
 
+    pub(crate) fn now_unix_ms(&self) -> u64 {
+        self.clock.now_unix_ms()
+    }
+
     fn require_enabled(&self) -> std::result::Result<&str, RunError> {
         if !self.enabled {
-            return Err(RunError::forbidden(
-                "runs_disabled",
-                "remote runs are disabled in barged configuration",
-            ));
+            return Err(RunError::Disabled);
         }
         self.volume.as_deref().ok_or_else(|| {
-            RunError::internal("runs.enabled is true but runs.volume is not configured")
+            RunError::Internal("runs.enabled is true but runs.volume is not configured".to_string())
         })
     }
 
@@ -280,19 +139,10 @@ impl RunManager {
                 barge::os::platform(),
                 Arc::new(barge::SystemClock::new()),
             )
-            .map_err(|error| RunError::internal(format!("cannot open Barge state: {error}"))),
+            .map_err(|error| RunError::Internal(format!("cannot open Barge state: {error}"))),
             None => Barge::open()
-                .map_err(|error| RunError::internal(format!("cannot open Barge state: {error}"))),
+                .map_err(|error| RunError::Internal(format!("cannot open Barge state: {error}"))),
         }
-    }
-
-    fn mirror_lock(&self, repo_hash: &str) -> Arc<Mutex<()>> {
-        let mut locks = lock(&self.mirror_locks);
-        Arc::clone(
-            locks
-                .entry(repo_hash.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
     }
 
     /// Handle `POST /v1/runs/have`.
@@ -300,21 +150,21 @@ impl RunManager {
         let volume = self.require_enabled()?;
         validate_repo(&request.repo)?;
         for commit in &request.commits {
-            git::validate_commit_sha(commit).map_err(|e| RunError::bad_request(e.to_string()))?;
+            git::validate_commit_sha(commit).map_err(|e| RunError::BadRequest(e.to_string()))?;
         }
         let barge = self.open_barge()?;
         let area = declare_area(&barge, volume, MIRRORS_AREA)?;
         let repo_hash = git::repo_hash(&request.repo);
         let root_id = format!("mirror-{repo_hash}");
-        let mirror_mutex = self.mirror_lock(&repo_hash);
+        let mirror_mutex = self.registry.mirror_lock(&repo_hash);
         let _guard = lock(&mirror_mutex);
 
         let have = match area.resolve(&root_id) {
-            Ok(root) => git::commits_present(&root.path, &request.commits)
-                .map_err(|e| RunError::internal(e.to_string()))?,
+            Ok(root) => git::commits_present(&self.host_env, &root.path, &request.commits)
+                .map_err(|e| RunError::Internal(e.to_string()))?,
             Err(error) if error.kind() == BargeErrorKind::NotFound => Vec::new(),
             Err(error) => {
-                return Err(RunError::internal(format!(
+                return Err(RunError::Internal(format!(
                     "cannot inspect mirror: {error}"
                 )))
             }
@@ -331,20 +181,20 @@ impl RunManager {
         validate_request_id(&request.request_id)?;
         validate_repo(&request.repo)?;
 
-        let bundle_bytes = match &request.bundle_base64 {
-            Some(encoded) => Some(
-                base64::decode(encoded)
-                    .ok_or_else(|| RunError::bad_request("bundle_base64 is not valid base64"))?,
-            ),
-            None => None,
-        };
-        let patch_bytes = match &request.patch_base64 {
-            Some(encoded) => Some(
-                base64::decode(encoded)
-                    .ok_or_else(|| RunError::bad_request("patch_base64 is not valid base64"))?,
-            ),
-            None => None,
-        };
+        let bundle_bytes =
+            match &request.bundle_base64 {
+                Some(encoded) => Some(base64::decode(encoded).ok_or_else(|| {
+                    RunError::BadRequest("bundle_base64 is not valid base64".into())
+                })?),
+                None => None,
+            };
+        let patch_bytes =
+            match &request.patch_base64 {
+                Some(encoded) => Some(base64::decode(encoded).ok_or_else(|| {
+                    RunError::BadRequest("patch_base64 is not valid base64".into())
+                })?),
+                None => None,
+            };
 
         let repo_hash = git::repo_hash(&request.repo);
         let mut bundle_applied = false;
@@ -352,27 +202,25 @@ impl RunManager {
             let barge = self.open_barge()?;
             let area = declare_area(&barge, volume, MIRRORS_AREA)?;
             let root_id = format!("mirror-{repo_hash}");
-            let mirror_mutex = self.mirror_lock(&repo_hash);
+            let mirror_mutex = self.registry.mirror_lock(&repo_hash);
             let _guard = lock(&mirror_mutex);
             let root = ensure_adopted_root(&area, &root_id, "mirror")?;
             let _hold = area
                 .hold(&root.id, Mode::Exclusive)
-                .map_err(|e| RunError::internal(format!("cannot hold mirror root: {e}")))?;
-            git::apply_bundle(&root.path, &request.request_id, &bytes)
-                .map_err(|e| RunError::bad_request(format!("cannot apply git bundle: {e}")))?;
+                .map_err(|e| RunError::Internal(format!("cannot hold mirror root: {e}")))?;
+            git::apply_bundle(&self.host_env, &root.path, &request.request_id, &bytes)
+                .map_err(|e| RunError::BadRequest(format!("cannot apply git bundle: {e}")))?;
             bundle_applied = true;
         }
 
         let patch_digest = if let Some(bytes) = patch_bytes {
             let digest = format!("sha256:{}", auth::hex(&Sha256::digest(&bytes)));
-            let mut reg = lock(&self.registry);
-            reg.staged_patches.insert(
+            self.registry.stage_patch(
                 request.request_id.clone(),
-                StagedPatch {
-                    repo_hash,
-                    digest: digest.clone(),
-                    bytes,
-                },
+                repo_hash,
+                digest.clone(),
+                bytes,
+                self.clock.now_unix_ms(),
             );
             Some(digest)
         } else {
@@ -396,89 +244,96 @@ impl RunManager {
         let volume = self.require_enabled()?.to_string();
         validate_request_id(&request.request_id)?;
         validate_repo(&request.repo)?;
-        git::validate_commit_sha(&request.base)
-            .map_err(|e| RunError::bad_request(e.to_string()))?;
+        git::validate_commit_sha(&request.base).map_err(|e| RunError::BadRequest(e.to_string()))?;
         if request.expected_tree.trim().is_empty() {
-            return Err(RunError::bad_request("expected_tree must not be empty"));
+            return Err(RunError::BadRequest(
+                "expected_tree must not be empty".to_string(),
+            ));
         }
         if request.command.is_empty() || request.command[0].trim().is_empty() {
-            return Err(RunError::bad_request("command argv must not be empty"));
+            return Err(RunError::BadRequest(
+                "command argv must not be empty".to_string(),
+            ));
         }
         if request.budget_ms == 0 {
-            return Err(RunError::bad_request("budget_ms must be greater than zero"));
+            return Err(RunError::BadRequest(
+                "budget_ms must be greater than zero".to_string(),
+            ));
         }
-        exec::validate_caller_env(&request.env)
-            .map_err(|e| RunError::bad_request(e.to_string()))?;
+        exec::validate_caller_env(&request.env).map_err(|e| RunError::BadRequest(e.to_string()))?;
+
+        let now = self.clock.now_unix_ms();
+        // Refuse a reused request_id whose on-disk log metadata already exists.
+        if let Ok(barge) = self.open_barge() {
+            if let Ok(logs_area) = declare_area(&barge, &volume, LOGS_AREA) {
+                if let Ok(root) = logs_area.resolve(LOGS_ROOT_ID) {
+                    if LogStore::new(root.path, self.log_retention_s)
+                        .exists(&request.request_id, now)
+                    {
+                        return Err(RunError::Conflict {
+                            code: "duplicate_run",
+                            message: format!(
+                                "run {:?} already has a retained log",
+                                request.request_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
 
         let repo_hash = git::repo_hash(&request.repo);
-        let slot_key = (repo_hash.clone(), request.slot);
-
-        let (handle, staged_patch) = {
-            let mut reg = lock(&self.registry);
-            if reg.runs.contains_key(&request.request_id) {
-                return Err(RunError::conflict(
-                    "duplicate_run",
-                    format!("run {:?} already exists", request.request_id),
-                ));
-            }
-            if reg.active_slots.contains(&slot_key) {
-                return Err(RunError::conflict(
-                    "slot_busy",
-                    format!(
-                        "repo {:?} slot {} already has an active run",
-                        request.repo, request.slot
-                    ),
-                ));
-            }
-            let staged_patch = reg
-                .staged_patches
-                .remove(&request.request_id)
-                .filter(|patch| patch.repo_hash == repo_hash);
-            let handle = Arc::new(RunHandle::new());
-            reg.active_slots.insert(slot_key.clone());
-            reg.runs
-                .insert(request.request_id.clone(), Arc::clone(&handle));
-            (handle, staged_patch)
-        };
+        let (handle, staged_patch) = self.registry.register_run(
+            &request.request_id,
+            &request.repo,
+            &repo_hash,
+            request.slot,
+            now,
+        )?;
 
         let response = RunStartResponse::new(request.request_id.clone());
         let manager = Arc::clone(self);
         thread::spawn(move || {
-            let _slot_guard = SlotGuard {
-                registry: Arc::clone(&manager.registry),
-                slot_key,
-            };
-            manager.execute_run(&volume, request, repo_hash, staged_patch, handle);
+            let mut slot_guard = SlotGuard::new(
+                Arc::clone(&manager.registry),
+                repo_hash.clone(),
+                request.slot,
+            );
+            manager.execute_run(
+                &volume,
+                request,
+                repo_hash,
+                staged_patch,
+                handle,
+                &mut slot_guard,
+            );
         });
 
         Ok(response)
     }
 
-    /// Look up a run handle for streaming (`GET /v1/runs/<id>/stream`).
-    pub(crate) fn stream_handle(
+    /// Attach to `GET /v1/runs/<id>/stream`.
+    pub(crate) fn attach_stream(
         &self,
         request_id: &str,
-    ) -> std::result::Result<Arc<RunHandle>, RunError> {
+    ) -> std::result::Result<StreamAttach, RunError> {
         let _ = self.require_enabled()?;
         validate_request_id(request_id)?;
-        let reg = lock(&self.registry);
-        reg.runs
-            .get(request_id)
-            .cloned()
-            .ok_or_else(|| RunError::not_found(format!("unknown run {request_id:?}")))
+        let handle = self
+            .registry
+            .get(request_id, self.clock.now_unix_ms())
+            .ok_or_else(|| RunError::NotFound(format!("unknown run {request_id:?}")))?;
+        Ok(handle.attach_stream())
     }
 
     /// Handle `POST /v1/runs/<id>/cancel`.
     pub fn cancel(&self, request_id: &str) -> std::result::Result<RunCancelResponse, RunError> {
         let _ = self.require_enabled()?;
         validate_request_id(request_id)?;
-        let handle = {
-            let reg = lock(&self.registry);
-            reg.runs
-                .get(request_id)
-                .cloned()
-                .ok_or_else(|| RunError::not_found(format!("unknown run {request_id:?}")))?
-        };
+        let handle = self
+            .registry
+            .get(request_id, self.clock.now_unix_ms())
+            .ok_or_else(|| RunError::NotFound(format!("unknown run {request_id:?}")))?;
         let cancelled = handle.cancel();
         Ok(RunCancelResponse::new(request_id, cancelled))
     }
@@ -487,19 +342,16 @@ impl RunManager {
     pub fn result(&self, request_id: &str) -> std::result::Result<RunFinishResponse, RunError> {
         let _ = self.require_enabled()?;
         validate_request_id(request_id)?;
-        let handle = {
-            let reg = lock(&self.registry);
-            reg.runs
-                .get(request_id)
-                .cloned()
-                .ok_or_else(|| RunError::not_found(format!("unknown run {request_id:?}")))?
-        };
+        let handle = self
+            .registry
+            .get(request_id, self.clock.now_unix_ms())
+            .ok_or_else(|| RunError::NotFound(format!("unknown run {request_id:?}")))?;
         match handle.result() {
             Some(result) => Ok(RunFinishResponse::new(request_id, result)),
-            None => Err(RunError::conflict(
-                "run_in_progress",
-                format!("run {request_id:?} has not finished yet"),
-            )),
+            None => Err(RunError::Conflict {
+                code: "run_in_progress",
+                message: format!("run {request_id:?} has not finished yet"),
+            }),
         }
     }
 
@@ -512,12 +364,12 @@ impl RunManager {
         let logs_root = match logs_area.resolve(LOGS_ROOT_ID) {
             Ok(root) => root,
             Err(error) if error.kind() == BargeErrorKind::NotFound => {
-                return Err(RunError::not_found(format!(
+                return Err(RunError::NotFound(format!(
                     "no log retained for run {request_id:?}"
                 )));
             }
             Err(error) => {
-                return Err(RunError::internal(format!(
+                return Err(RunError::Internal(format!(
                     "cannot open logs area: {error}"
                 )))
             }
@@ -526,8 +378,8 @@ impl RunManager {
         let now = self.clock.now_unix_ms();
         store
             .fetch(request_id, now)
-            .map_err(|e| RunError::internal(e.to_string()))?
-            .ok_or_else(|| RunError::not_found(format!("no log retained for run {request_id:?}")))
+            .map_err(|e| RunError::Internal(e.to_string()))?
+            .ok_or_else(|| RunError::NotFound(format!("no log retained for run {request_id:?}")))
     }
 
     fn execute_run(
@@ -537,6 +389,7 @@ impl RunManager {
         repo_hash: String,
         staged_patch: Option<StagedPatch>,
         handle: Arc<RunHandle>,
+        slot_guard: &mut SlotGuard,
     ) {
         let started_ms = self.clock.now_unix_ms();
         let patch_digest = staged_patch.as_ref().map(|p| p.digest.clone());
@@ -544,99 +397,109 @@ impl RunManager {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
         };
+        let log_writer: Arc<Mutex<Option<LogWriter>>> = Arc::new(Mutex::new(None));
 
-        let finish_with = |outcome: RunOutcome,
-                           tree: String,
-                           toolchain: Option<String>,
-                           log: LogRef,
-                           area: Option<AreaUse>| {
-            let finished_ms = self.clock.now_unix_ms();
-            let result = RunResult {
-                machine: self.machine_name.clone(),
-                platform: platform.clone(),
-                repo: request.repo.clone(),
-                base: request.base.clone(),
-                patch_digest: patch_digest.clone(),
-                tree,
-                toolchain,
-                command: request.command.clone(),
-                started_ms,
-                finished_ms,
-                waking_ms: None,
-                outcome,
-                log,
-                area,
-            };
-            handle.finish(finished_ms, result);
-        };
+        let pipeline = catch_unwind(AssertUnwindSafe(|| {
+            self.run_pipeline(
+                volume,
+                &request,
+                &repo_hash,
+                staged_patch.as_ref(),
+                &handle,
+                &log_writer,
+            )
+        }));
 
-        let empty_log_ref = || LogRef {
-            digest: format!("sha256:{}", auth::hex(&Sha256::digest([]))),
-            location: LogStore::location_for(&request.request_id),
-        };
-
-        // Open Barge areas and admit work against the registered volume's budget.
-        let barge = match self.open_barge() {
-            Ok(barge) => barge,
-            Err(error) => {
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.message,
-                    },
-                    String::new(),
-                    None,
-                    empty_log_ref(),
-                    None,
-                );
-                return;
-            }
-        };
-
-        if let Err(error) = barge.admit(volume) {
-            finish_with(
-                RunOutcome::Infrastructure {
-                    stage: RunStage::Syncing,
-                    reason: format!("volume {volume:?} cannot admit run: {error}"),
+        let output = match pipeline {
+            Ok(Ok(out)) => out,
+            Ok(Err(failure)) => PipelineOutput {
+                outcome: RunOutcome::Infrastructure {
+                    stage: failure.stage,
+                    reason: failure.reason,
                 },
+                tree: failure.tree,
+                toolchain: None,
+                area: failure.area,
+            },
+            Err(_) => PipelineOutput {
+                outcome: RunOutcome::Infrastructure {
+                    stage: RunStage::Running,
+                    reason: "internal executor panic".to_string(),
+                },
+                tree: String::new(),
+                toolchain: None,
+                area: None,
+            },
+        };
+
+        let finished_ms = self.clock.now_unix_ms();
+        let log = match lock(&log_writer).take() {
+            Some(writer) => writer.finish(finished_ms),
+            None => LogRef {
+                digest: format!("sha256:{}", auth::hex(&Sha256::digest([]))),
+                location: LogStore::location_for(&request.request_id),
+            },
+        };
+
+        // Release the slot before publishing the terminal result so a caller
+        // reacting to `Finished` never hits a spurious `409 slot_busy`.
+        slot_guard.release();
+
+        let result = RunResult {
+            machine: self.machine_name.clone(),
+            platform,
+            repo: request.repo,
+            base: request.base,
+            patch_digest,
+            tree: output.tree,
+            toolchain: output.toolchain,
+            command: request.command,
+            started_ms,
+            finished_ms,
+            waking_ms: None,
+            outcome: output.outcome,
+            log,
+            area: output.area,
+        };
+        handle.finish(finished_ms, result);
+    }
+
+    fn run_pipeline(
+        &self,
+        volume: &str,
+        request: &RunStartRequest,
+        repo_hash: &str,
+        staged_patch: Option<&StagedPatch>,
+        handle: &Arc<RunHandle>,
+        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    ) -> std::result::Result<PipelineOutput, StageFailure> {
+        let sync_fail = |reason: String, tree: String, area: Option<AreaUse>| StageFailure {
+            stage: RunStage::Syncing,
+            reason,
+            tree,
+            area,
+        };
+
+        let barge = self
+            .open_barge()
+            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+        barge.admit(volume).map_err(|e| {
+            sync_fail(
+                format!("volume {volume:?} cannot admit run: {e}"),
                 String::new(),
                 None,
-                empty_log_ref(),
-                None,
-            );
-            return;
-        }
+            )
+        })?;
 
-        let log_writer = match declare_area(&barge, volume, LOGS_AREA)
+        let writer = declare_area(&barge, volume, LOGS_AREA)
             .and_then(|area| ensure_adopted_root(&area, LOGS_ROOT_ID, "logs"))
             .and_then(|root| {
                 LogStore::new(root.path, self.log_retention_s)
-                    .create_writer(&request.request_id)
-                    .map_err(|e| RunError::internal(e.to_string()))
-            }) {
-            Ok(writer) => Arc::new(Mutex::new(Some(writer))),
-            Err(error) => {
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.message,
-                    },
-                    String::new(),
-                    None,
-                    empty_log_ref(),
-                    None,
-                );
-                return;
-            }
-        };
-
-        let finalize_log = |writer_slot: &Arc<Mutex<Option<LogWriter>>>, now: u64| -> LogRef {
-            let taken = lock(writer_slot).take();
-            match taken {
-                Some(writer) => writer.finish(now),
-                None => empty_log_ref(),
-            }
-        };
+                    .create_writer(&request.request_id, self.clock.now_unix_ms())
+                    .map_err(|e| RunError::Internal(e.to_string()))
+            })
+            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+        *lock(log_writer) = Some(writer);
 
         // Stage 1: Syncing
         handle.push_event(
@@ -645,204 +508,118 @@ impl RunManager {
                 stage: RunStage::Syncing,
             },
         );
-
-        let mirrors_area = match declare_area(&barge, volume, MIRRORS_AREA) {
-            Ok(area) => area,
-            Err(error) => {
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.message,
-                    },
-                    String::new(),
-                    None,
-                    log,
-                    None,
-                );
-                return;
-            }
-        };
-        let builds_area = match declare_area(&barge, volume, BUILDS_AREA) {
-            Ok(area) => area,
-            Err(error) => {
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.message,
-                    },
-                    String::new(),
-                    None,
-                    log,
-                    None,
-                );
-                return;
-            }
-        };
-
+        let mirrors_area = declare_area(&barge, volume, MIRRORS_AREA)
+            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
+        let builds_area = declare_area(&barge, volume, BUILDS_AREA)
+            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
         let build_root_id = format!("slot-{repo_hash}-{}", request.slot);
-        let build_root = match ensure_adopted_root(&builds_area, &build_root_id, "slot") {
-            Ok(root) => root,
-            Err(error) => {
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.message,
-                    },
-                    String::new(),
-                    None,
-                    log,
-                    None,
-                );
-                return;
-            }
-        };
+        let build_root = ensure_adopted_root(&builds_area, &build_root_id, "slot")
+            .map_err(|e| sync_fail(run_error_message(e), String::new(), None))?;
 
-        let build_hold = match builds_area.try_hold(&build_root.id, Mode::Exclusive) {
-            Ok(Some(hold)) => hold,
-            Ok(None) => {
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: format!("build area root {} is currently held", build_root.id),
-                    },
+        let build_hold = builds_area
+            .try_hold(&build_root.id, Mode::Exclusive)
+            .map_err(|e| {
+                sync_fail(
+                    format!("cannot hold build area root {}: {e}", build_root.id),
                     String::new(),
                     None,
-                    log,
-                    None,
-                );
-                return;
-            }
-            Err(error) => {
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: format!("cannot hold build area root {}: {error}", build_root.id),
-                    },
+                )
+            })?
+            .ok_or_else(|| {
+                sync_fail(
+                    format!("build area root {} is currently held", build_root.id),
                     String::new(),
                     None,
-                    log,
-                    None,
-                );
-                return;
-            }
-        };
+                )
+            })?;
 
         let mirror_root_id = format!("mirror-{repo_hash}");
-        let mirror_root = match mirrors_area.resolve(&mirror_root_id) {
-            Ok(root) => root,
-            Err(error) => {
-                drop(build_hold);
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: format!(
-                            "mirror for repo {:?} is unavailable: {error}",
-                            request.repo
-                        ),
-                    },
-                    String::new(),
-                    None,
-                    log,
-                    None,
-                );
-                return;
-            }
-        };
+        let mirror_root = mirrors_area.resolve(&mirror_root_id).map_err(|e| {
+            sync_fail(
+                format!("mirror for repo {:?} is unavailable: {e}", request.repo),
+                String::new(),
+                None,
+            )
+        })?;
 
         let checkout_dir = build_root.path.join("checkout");
         let verified_tree = {
-            let mirror_mutex = self.mirror_lock(&repo_hash);
+            let mirror_mutex = self.registry.mirror_lock(repo_hash);
             let _mirror_guard = lock(&mirror_mutex);
             git::sync_checkout(
+                &self.host_env,
                 &mirror_root.path,
                 &checkout_dir,
                 &request.base,
-                staged_patch.as_ref().map(|p| p.bytes.as_slice()),
+                staged_patch.map(|p| p.bytes.as_slice()),
                 &request.expected_tree,
             )
-        };
-        let verified_tree = match verified_tree {
-            Ok(tree) => tree,
-            Err(error) => {
-                drop(build_hold);
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.to_string(),
-                    },
-                    String::new(),
-                    None,
-                    log,
-                    area_use(&builds_area, &build_root.id),
-                );
-                return;
-            }
-        };
-
-        let run_env = match exec::build_run_env(&self.host_env, &request.env, &build_root.path) {
-            Ok(env) => env,
-            Err(error) => {
-                drop(build_hold);
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
-                        reason: error.to_string(),
-                    },
-                    verified_tree,
-                    None,
-                    log,
-                    area_use(&builds_area, &build_root.id),
-                );
-                return;
-            }
-        };
-
-        if handle.cancelled.load(Ordering::SeqCst) {
-            drop(build_hold);
-            let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-            finish_with(
-                RunOutcome::Cancelled,
-                verified_tree,
-                None,
-                log,
+        }
+        .map_err(|e| {
+            sync_fail(
+                e.to_string(),
+                String::new(),
                 area_use(&builds_area, &build_root.id),
-            );
-            return;
+            )
+        })?;
+
+        let run_env =
+            exec::build_run_env(&self.host_env, &request.env, &build_root.path).map_err(|e| {
+                sync_fail(
+                    e.to_string(),
+                    verified_tree.clone(),
+                    area_use(&builds_area, &build_root.id),
+                )
+            })?;
+
+        if handle.cancel_flag().load(Ordering::SeqCst) {
+            drop(build_hold);
+            return Ok(PipelineOutput {
+                outcome: RunOutcome::Cancelled,
+                tree: verified_tree,
+                toolchain: None,
+                area: area_use(&builds_area, &build_root.id),
+            });
         }
 
-        // Stage 2: Toolchain
+        // Stage 2: Toolchain (bounded by budget and cancellable)
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
                 stage: RunStage::Toolchain,
             },
         );
-        let toolchain = match exec::check_toolchain(&checkout_dir, &request.command, &run_env) {
+        let total_budget = Duration::from_millis(request.budget_ms);
+        let budget_started = Instant::now();
+        let toolchain = match exec::check_toolchain(
+            &checkout_dir,
+            &request.command,
+            &run_env,
+            total_budget,
+            handle.cancel_flag(),
+        ) {
             Ok(toolchain) => toolchain,
-            Err(error) => {
+            Err(ToolchainFailure::Cancelled) => {
                 drop(build_hold);
-                let log = finalize_log(&log_writer, self.clock.now_unix_ms());
-                finish_with(
-                    RunOutcome::Infrastructure {
-                        stage: RunStage::Toolchain,
-                        reason: error.to_string(),
-                    },
-                    verified_tree,
-                    None,
-                    log,
-                    area_use(&builds_area, &build_root.id),
-                );
-                return;
+                return Ok(PipelineOutput {
+                    outcome: RunOutcome::Cancelled,
+                    tree: verified_tree,
+                    toolchain: None,
+                    area: area_use(&builds_area, &build_root.id),
+                });
+            }
+            Err(ToolchainFailure::Infrastructure(reason)) => {
+                drop(build_hold);
+                return Err(StageFailure {
+                    stage: RunStage::Toolchain,
+                    reason,
+                    tree: verified_tree,
+                    area: area_use(&builds_area, &build_root.id),
+                });
             }
         };
+
+        let remaining_budget = total_budget.saturating_sub(budget_started.elapsed());
 
         // Stage 3: Running
         handle.push_event(
@@ -851,16 +628,15 @@ impl RunManager {
                 stage: RunStage::Running,
             },
         );
-        let budget = Duration::from_millis(request.budget_ms);
         let clock_for_output = Arc::clone(&self.clock);
-        let handle_for_output = Arc::clone(&handle);
-        let writer_for_output = Arc::clone(&log_writer);
+        let handle_for_output = Arc::clone(handle);
+        let writer_for_output = Arc::clone(log_writer);
         let outcome = exec::run_command(
             &checkout_dir,
             &request.command,
             &run_env,
-            budget,
-            &handle.cancelled,
+            remaining_budget,
+            handle.cancel_flag(),
             move |stream: RunOutputStream, bytes: Vec<u8>| {
                 if let Some(writer) = lock(&writer_for_output).as_mut() {
                     writer.append(&bytes);
@@ -875,24 +651,24 @@ impl RunManager {
             },
         );
 
-        // Drop the build hold before measuring/finishing so Barge records the
-        // release activity and size cleanly.
         drop(build_hold);
-        let log = finalize_log(&log_writer, self.clock.now_unix_ms());
         let area = area_use(&builds_area, &build_root.id);
-        finish_with(outcome, verified_tree, toolchain, log, area);
+        Ok(PipelineOutput {
+            outcome,
+            tree: verified_tree,
+            toolchain,
+            area,
+        })
     }
 }
 
-struct SlotGuard {
-    registry: Arc<Mutex<Registry>>,
-    slot_key: (String, u32),
-}
-
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        let mut reg = lock(&self.registry);
-        reg.active_slots.remove(&self.slot_key);
+fn run_error_message(error: RunError) -> String {
+    match error {
+        RunError::Disabled => "remote runs are disabled".to_string(),
+        RunError::BadRequest(msg)
+        | RunError::NotFound(msg)
+        | RunError::Conflict { message: msg, .. }
+        | RunError::Internal(msg) => msg,
     }
 }
 
@@ -904,7 +680,7 @@ fn declare_area(barge: &Barge, volume: &str, name: &str) -> std::result::Result<
                 .counts_toward_reserve(true),
         )
         .map_err(|error| {
-            RunError::internal(format!(
+            RunError::Internal(format!(
                 "cannot declare Barge area {AREA_NAMESPACE}/{name} on volume {volume:?}: {error}"
             ))
         })
@@ -919,33 +695,33 @@ fn ensure_adopted_root(
         Ok(root) => return Ok(root),
         Err(error) if error.kind() == BargeErrorKind::NotFound => {}
         Err(error) => {
-            return Err(RunError::internal(format!(
+            return Err(RunError::Internal(format!(
                 "cannot resolve root {root_id:?} in area {}: {error}",
                 area.key().label()
             )));
         }
     }
     let location = area.location().map_err(|error| {
-        RunError::internal(format!(
+        RunError::Internal(format!(
             "cannot inspect area {}: {error}",
             area.key().label()
         ))
     })?;
     let Some(area_dir) = location.path() else {
-        return Err(RunError::internal(format!(
+        return Err(RunError::Internal(format!(
             "area {} is unavailable: {location:?}",
             area.key().label()
         )));
     };
     let folder_path = area_dir.join(root_id);
     fs::create_dir_all(&folder_path).map_err(|error| {
-        RunError::internal(format!(
+        RunError::Internal(format!(
             "cannot create root folder {}: {error}",
             folder_path.display()
         ))
     })?;
     area.adopt_root(root_id, label, root_id).map_err(|error| {
-        RunError::internal(format!(
+        RunError::Internal(format!(
             "cannot adopt root {root_id:?} in area {}: {error}",
             area.key().label()
         ))
@@ -968,7 +744,7 @@ fn validate_request_id(value: &str) -> std::result::Result<(), RunError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(RunError::bad_request(format!(
+        return Err(RunError::BadRequest(format!(
             "invalid request_id {value:?}: expected 1..=64 ASCII letters, digits, '-' or '_'"
         )));
     }
@@ -977,7 +753,7 @@ fn validate_request_id(value: &str) -> std::result::Result<(), RunError> {
 
 fn validate_repo(value: &str) -> std::result::Result<(), RunError> {
     if value.trim().is_empty() || value.contains('\0') {
-        return Err(RunError::bad_request("repo must not be empty"));
+        return Err(RunError::BadRequest("repo must not be empty".to_string()));
     }
     Ok(())
 }

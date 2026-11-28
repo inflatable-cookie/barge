@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use barge::run::LogRef;
 use barge_machine::{auth, base64, RunLogResponse};
@@ -44,14 +45,27 @@ impl LogStore {
         format!("/v1/runs/logs/{request_id}")
     }
 
-    /// Open a streaming writer for `request_id`'s raw log bytes.
-    pub(crate) fn create_writer(&self, request_id: &str) -> Result<LogWriter> {
+    /// Whether an unexpired log record already exists for `request_id`.
+    pub(crate) fn exists(&self, request_id: &str, now_unix_ms: u64) -> bool {
+        self.prune_expired(now_unix_ms);
+        self.meta_path(request_id).exists()
+    }
+
+    /// Open a streaming writer for `request_id`'s raw log bytes. Refuses to
+    /// overwrite an existing log whose metadata is already recorded.
+    pub(crate) fn create_writer(&self, request_id: &str, now_unix_ms: u64) -> Result<LogWriter> {
+        self.prune_expired(now_unix_ms);
         fs::create_dir_all(&self.dir).map_err(|error| {
             Error::new(format!(
                 "cannot create run log directory {}: {error}",
                 self.dir.display()
             ))
         })?;
+        if self.meta_path(request_id).exists() {
+            return Err(Error::new(format!(
+                "log for run {request_id:?} already exists"
+            )));
+        }
         let path = self.log_path(request_id);
         let file = OpenOptions::new()
             .create(true)
@@ -113,28 +127,40 @@ impl LogStore {
         )))
     }
 
-    /// Remove logs older than `retention_ms` relative to `now_unix_ms`.
+    /// Remove logs older than `retention_ms` relative to `now_unix_ms`,
+    /// including orphan `.log` files that have no `.meta.json`.
     pub(crate) fn prune_expired(&self, now_unix_ms: u64) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
+        let mut orphans = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let Some(request_id) = name.strip_suffix(META_SUFFIX) else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<LogMeta>(&bytes) else {
-                continue;
-            };
-            if now_unix_ms.saturating_sub(meta.created_unix_ms) >= self.retention_ms {
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(self.log_path(request_id));
+            if let Some(request_id) = name.strip_suffix(META_SUFFIX) {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_slice::<LogMeta>(&bytes) else {
+                    continue;
+                };
+                if now_unix_ms.saturating_sub(meta.created_unix_ms) >= self.retention_ms {
+                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(self.log_path(request_id));
+                }
+            } else if let Some(request_id) = name.strip_suffix(LOG_SUFFIX) {
+                if !self.meta_path(request_id).exists() {
+                    orphans.push(path);
+                }
+            }
+        }
+        for path in orphans {
+            if let Some(mtime_ms) = file_mtime_unix_ms(&path) {
+                if now_unix_ms.saturating_sub(mtime_ms) >= self.retention_ms {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }
@@ -180,6 +206,12 @@ impl LogWriter {
         self.store.prune_expired(finished_unix_ms);
         LogRef { digest, location }
     }
+}
+
+fn file_mtime_unix_ms(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = modified.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(elapsed.as_millis()).ok()
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

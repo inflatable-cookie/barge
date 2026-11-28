@@ -900,7 +900,7 @@ fn refuses_env_override_and_concurrent_same_slot() {
 fn missing_rustup_reports_toolchain_infrastructure() {
     let empty_env = HostEnv {
         home: PathBuf::from("/nonexistent/barge-no-rustup"),
-        path: String::new(),
+        path: "/usr/bin:/bin".to_string(),
         user: "nobody".to_string(),
     };
     let server = TestServer::start(true, 604_800, Some(empty_env));
@@ -951,4 +951,283 @@ fn missing_rustup_reports_toolchain_infrastructure() {
         }
         other => panic!("expected Toolchain Infrastructure, got {other:?}"),
     }
+}
+
+#[test]
+fn background_descendant_holding_stdout_expires_within_budget() {
+    let server = TestServer::start(true, 604_800, None);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/bg-descendant.git";
+
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-bg",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    let started = Instant::now();
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &RunStartRequest::new(
+                    "run-bg-stdout",
+                    repo,
+                    fixture.head.clone(),
+                    fixture.tree.clone(),
+                    vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "sleep 30 & echo hi".to_string(),
+                    ],
+                    BTreeMap::new(),
+                    250,
+                    0,
+                    owner(),
+                ),
+            )
+            .0,
+        202
+    );
+
+    let result = server.wait_for_result("run-bg-stdout");
+    let elapsed = started.elapsed();
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "background descendant held run open past budget ({elapsed:?})"
+    );
+}
+
+#[test]
+fn stalled_toolchain_probe_respects_budget_and_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_temp = TempDir::new("barged-fake-rustc").unwrap();
+    let fake_rustc = bin_temp.child("rustc");
+    fs::write(&fake_rustc, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_env = HostEnv {
+        home: bin_temp.child("home"),
+        path: format!("{}:/usr/bin:/bin", bin_temp.path().display()),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start(true, 604_800, Some(host_env));
+    let fixture = GitFixture::new(&[(
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"1.100.0\"\n",
+    )]);
+    let repo = "https://example.invalid/stalled-tc.git";
+
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-tc-stall",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    // 1. Stalled toolchain probe expires on budget as Infrastructure at Toolchain.
+    let started = Instant::now();
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &RunStartRequest::new(
+                    "run-tc-budget",
+                    repo,
+                    fixture.head.clone(),
+                    fixture.tree.clone(),
+                    vec!["/bin/echo".to_string(), "never".to_string()],
+                    BTreeMap::new(),
+                    200,
+                    0,
+                    owner(),
+                ),
+            )
+            .0,
+        202
+    );
+    let result = server.wait_for_result("run-tc-budget");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    match result.outcome {
+        RunOutcome::Infrastructure { stage, reason } => {
+            assert_eq!(stage, RunStage::Toolchain);
+            assert!(reason.contains("budget"), "{reason}");
+        }
+        other => panic!("expected Toolchain Infrastructure on budget expiry, got {other:?}"),
+    }
+
+    // 2. Stalled toolchain probe can be cancelled immediately.
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &RunStartRequest::new(
+                    "run-tc-cancel",
+                    repo,
+                    fixture.head.clone(),
+                    fixture.tree.clone(),
+                    vec!["/bin/echo".to_string(), "never".to_string()],
+                    BTreeMap::new(),
+                    30_000,
+                    0,
+                    owner(),
+                ),
+            )
+            .0,
+        202
+    );
+    let (status, _) = server.post_json(
+        "/v1/runs/run-tc-cancel/cancel",
+        &RunCancelRequest::default(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        server.wait_for_result("run-tc-cancel").outcome,
+        RunOutcome::Cancelled
+    );
+}
+
+#[test]
+fn stalled_upload_mid_body_does_not_block_state_endpoint() {
+    let server = TestServer::start(true, 604_800, None);
+
+    // Open a POST /v1/runs/upload with a large Content-Length and stall mid-body.
+    let mut stalled = TcpStream::connect(server.addr).unwrap();
+    stalled
+        .write_all(
+            b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n{\"partial\":",
+        )
+        .unwrap();
+    stalled.flush().unwrap();
+
+    // Give the accept loop a moment to hand the upload off, then verify /v1/state
+    // responds immediately rather than waiting for the 60s upload body deadline.
+    let started = Instant::now();
+    let (status, body) = server.request("GET", "/v1/state", None);
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "/v1/state was blocked by stalled upload ({elapsed:?})"
+    );
+    drop(stalled);
+}
+
+#[test]
+fn finished_stream_replays_from_log_and_wrong_repo_patch_is_refused() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let (patch, dirty_tree) = fixture.make_patch("hello.txt", "patched\n");
+    let repo_a = "https://example.invalid/repo-a.git";
+    let repo_b = "https://example.invalid/repo-b.git";
+
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "run-replay",
+                    repo_a,
+                    Some(base64::encode(&fixture.bundle)),
+                    Some(base64::encode(&patch)),
+                ),
+            )
+            .0,
+        200
+    );
+
+    // Starting run-replay against repo_b refuses with 400 and preserves the staged patch.
+    let (status, body) = server.post_json(
+        "/v1/runs/start",
+        &RunStartRequest::new(
+            "run-replay",
+            repo_b,
+            fixture.head.clone(),
+            dirty_tree.clone(),
+            vec!["/bin/cat".to_string(), "hello.txt".to_string()],
+            BTreeMap::new(),
+            5_000,
+            0,
+            owner(),
+        ),
+    );
+    assert_eq!(status, 400, "{body}");
+
+    // Starting against repo_a succeeds using the preserved staged patch.
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &RunStartRequest::new(
+                    "run-replay",
+                    repo_a,
+                    fixture.head.clone(),
+                    dirty_tree.clone(),
+                    vec!["/bin/cat".to_string(), "hello.txt".to_string()],
+                    BTreeMap::new(),
+                    5_000,
+                    0,
+                    owner(),
+                ),
+            )
+            .0,
+        202
+    );
+
+    // Wait for completion BEFORE attaching /stream so the in-memory event buffer
+    // has already been dropped; /stream must still replay from the retained log.
+    let result = server.wait_for_result("run-replay");
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+
+    let (status, events) = server.stream_events("/v1/runs/run-replay/stream");
+    assert_eq!(status, 200);
+    let output_text: String = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunStreamEventKind::Output { data_base64, .. } => {
+                Some(String::from_utf8(base64::decode(data_base64).unwrap()).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(output_text.contains("patched"), "{output_text}");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.event, RunStreamEventKind::Finished { .. })));
+
+    // Reusing the same request_id while its log is retained is refused with 409.
+    let (status, body) = server.post_json(
+        "/v1/runs/start",
+        &RunStartRequest::new(
+            "run-replay",
+            repo_a,
+            fixture.head.clone(),
+            fixture.tree.clone(),
+            vec!["/bin/echo".to_string(), "dup".to_string()],
+            BTreeMap::new(),
+            5_000,
+            0,
+            owner(),
+        ),
+    );
+    assert_eq!(status, 409, "{body}");
 }

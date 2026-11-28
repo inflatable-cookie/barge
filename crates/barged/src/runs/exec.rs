@@ -1,5 +1,5 @@
 //! Process-group command execution, strict environment construction,
-//! toolchain verification, budget enforcement and cancellation.
+//! budgeted toolchain verification, budget enforcement and cancellation.
 //!
 //! Tom's limits (docs/knowledge/machines.md):
 //! - Command is argv only, with no shell.
@@ -15,8 +15,8 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,7 @@ pub(crate) const RESERVED_ENV_VARS: &[&str] = &[
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERM_GRACE: Duration = Duration::from_millis(500);
+const POST_KILL_JOIN_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_CHUNK_BYTES: usize = 4096;
 
 /// Minimal host environment passed through to remote runs (`HOME`, `PATH`, `USER`).
@@ -74,6 +75,13 @@ impl HostEnv {
             format!("{cargo_bin_str}:{}", self.path)
         }
     }
+}
+
+/// Failure modes of the budgeted toolchain probe.
+#[derive(Debug)]
+pub(crate) enum ToolchainFailure {
+    Cancelled,
+    Infrastructure(String),
 }
 
 /// Validate the caller's environment allowlist before starting a run.
@@ -134,15 +142,15 @@ pub(crate) fn build_run_env(
 }
 
 /// Verify the Rust toolchain when the repository declares `rust-toolchain.toml`
-/// (or `rust-toolchain`) or the command invokes a Rust tool.
-///
-/// Missing `rustup` or a toolchain installation failure returns an error so the
-/// caller reports `RunOutcome::Infrastructure { stage: RunStage::Toolchain, .. }`.
+/// (or `rust-toolchain`) or the command invokes a Rust tool, bounded by
+/// `budget` and `cancelled`.
 pub(crate) fn check_toolchain(
     checkout_dir: &Path,
     command: &[String],
     env: &BTreeMap<String, String>,
-) -> Result<Option<String>> {
+    budget: Duration,
+    cancelled: &Arc<AtomicBool>,
+) -> std::result::Result<Option<String>, ToolchainFailure> {
     let has_toolchain_file = checkout_dir.join("rust-toolchain.toml").exists()
         || checkout_dir.join("rust-toolchain").exists();
     let is_rust_command = command
@@ -159,32 +167,68 @@ pub(crate) fn check_toolchain(
         return Ok(None);
     }
 
-    let mut cmd = Command::new("rustc");
-    cmd.arg("--version")
-        .current_dir(checkout_dir)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null());
-    let output = cmd.output().map_err(|error| {
-        Error::new(format!(
-            "rust toolchain unavailable (ensure rustup is installed in ~/.cargo/bin): {error}"
-        ))
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(Error::new(if detail.is_empty() {
-            format!("rustc --version failed with status {}", output.status)
-        } else {
-            format!("toolchain setup failed: {detail}")
-        }));
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_capture = Arc::clone(&stdout_buf);
+    let err_capture = Arc::clone(&stderr_buf);
+    let probe_argv = vec!["rustc".to_string(), "--version".to_string()];
+
+    let outcome = run_command(
+        checkout_dir,
+        &probe_argv,
+        env,
+        budget,
+        cancelled,
+        move |stream, bytes| match stream {
+            RunOutputStream::Stdout => {
+                out_capture
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&bytes);
+            }
+            RunOutputStream::Stderr => {
+                err_capture
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&bytes);
+            }
+        },
+    );
+
+    match outcome {
+        RunOutcome::Exited { code: 0 } => {
+            let stdout = stdout_buf.lock().unwrap_or_else(PoisonError::into_inner);
+            let version = String::from_utf8_lossy(&stdout).trim().to_string();
+            Ok((!version.is_empty()).then_some(version))
+        }
+        RunOutcome::Cancelled => Err(ToolchainFailure::Cancelled),
+        RunOutcome::BudgetExpired => Err(ToolchainFailure::Infrastructure(
+            "toolchain probe exceeded run budget".to_string(),
+        )),
+        RunOutcome::Exited { code } => {
+            let stderr = stderr_buf.lock().unwrap_or_else(PoisonError::into_inner);
+            let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+            Err(ToolchainFailure::Infrastructure(if detail.is_empty() {
+                format!("rustc --version failed with exit code {code}")
+            } else {
+                format!("toolchain setup failed: {detail}")
+            }))
+        }
+        RunOutcome::Signalled { signal } => Err(ToolchainFailure::Infrastructure(format!(
+            "toolchain probe terminated by signal {signal}"
+        ))),
+        RunOutcome::Infrastructure { reason, .. } => {
+            Err(ToolchainFailure::Infrastructure(format!(
+                "rust toolchain unavailable (ensure rustup is installed in ~/.cargo/bin): {reason}"
+            )))
+        }
     }
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!version.is_empty()).then_some(version))
 }
 
 /// Spawn `argv` (no shell) in its own process group, stream stdout/stderr via
-/// `on_output`, and enforce `budget` and `cancelled`.
+/// `on_output`, and enforce `budget` and `cancelled` both while the leader is
+/// running and while any descendant in the process group holds stdout/stderr
+/// open.
 pub(crate) fn run_command<F>(
     checkout_dir: &Path,
     argv: &[String],
@@ -235,18 +279,29 @@ where
     };
 
     let pgid = child.id();
+    let remaining_readers = Arc::new(AtomicUsize::new(0));
     let on_output = Arc::new(on_output);
-    let stdout_thread = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, RunOutputStream::Stdout, Arc::clone(&on_output)));
-    let stderr_thread = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_pipe_reader(pipe, RunOutputStream::Stderr, Arc::clone(&on_output)));
+    let stdout_thread = child.stdout.take().map(|pipe| {
+        remaining_readers.fetch_add(1, Ordering::SeqCst);
+        spawn_pipe_reader(
+            pipe,
+            RunOutputStream::Stdout,
+            Arc::clone(&on_output),
+            Arc::clone(&remaining_readers),
+        )
+    });
+    let stderr_thread = child.stderr.take().map(|pipe| {
+        remaining_readers.fetch_add(1, Ordering::SeqCst);
+        spawn_pipe_reader(
+            pipe,
+            RunOutputStream::Stderr,
+            Arc::clone(&on_output),
+            Arc::clone(&remaining_readers),
+        )
+    });
 
     let started = Instant::now();
-    let outcome = loop {
+    let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
             kill_process_group(pgid, &mut child);
             break RunOutcome::Cancelled;
@@ -279,11 +334,44 @@ where
         }
     };
 
-    if let Some(handle) = stdout_thread {
-        let _ = handle.join();
+    // Wait for stdout/stderr readers to reach EOF while continuing to enforce
+    // budget and cancellation. A background descendant in the process group
+    // that inherited stdout/stderr keeps the pipes open until it exits or the
+    // group is killed.
+    if matches!(
+        outcome,
+        RunOutcome::Exited { .. } | RunOutcome::Signalled { .. }
+    ) {
+        while remaining_readers.load(Ordering::SeqCst) > 0 {
+            if cancelled.load(Ordering::SeqCst) {
+                sigkill_process_group(pgid);
+                outcome = RunOutcome::Cancelled;
+                break;
+            }
+            if started.elapsed() >= budget {
+                sigkill_process_group(pgid);
+                outcome = RunOutcome::BudgetExpired;
+                break;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
     }
-    if let Some(handle) = stderr_thread {
-        let _ = handle.join();
+
+    // Ensure no silent straggler in the process group outlives the run.
+    sigkill_process_group(pgid);
+
+    // Wait briefly for the reader threads to observe EOF after SIGKILL.
+    let join_deadline = Instant::now() + POST_KILL_JOIN_GRACE;
+    while remaining_readers.load(Ordering::SeqCst) > 0 && Instant::now() < join_deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
+    if remaining_readers.load(Ordering::SeqCst) == 0 {
+        if let Some(handle) = stdout_thread {
+            let _ = handle.join();
+        }
+        if let Some(handle) = stderr_thread {
+            let _ = handle.join();
+        }
     }
     outcome
 }
@@ -292,6 +380,7 @@ fn spawn_pipe_reader<R, F>(
     mut pipe: R,
     stream: RunOutputStream,
     on_output: Arc<F>,
+    remaining: Arc<AtomicUsize>,
 ) -> thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
@@ -305,7 +394,18 @@ where
                 Ok(n) => on_output(stream, buf[..n].to_vec()),
             }
         }
+        remaining.fetch_sub(1, Ordering::SeqCst);
     })
+}
+
+fn sigkill_process_group(pgid: u32) {
+    if let Ok(pgid_i32) = i32::try_from(pgid) {
+        // SAFETY: `pgid_i32` is the child's own process group created by
+        // `setpgid(0, 0)`. Signalling `-pgid_i32` targets only that group.
+        unsafe {
+            libc::kill(-pgid_i32, libc::SIGKILL);
+        }
+    }
 }
 
 fn kill_process_group(pgid: u32, child: &mut Child) {
@@ -322,13 +422,12 @@ fn kill_process_group(pgid: u32, child: &mut Child) {
     let deadline = Instant::now() + TERM_GRACE;
     while Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
+            // Also clear any descendants that ignored SIGTERM.
+            sigkill_process_group(pgid);
             return;
         }
         thread::sleep(POLL_INTERVAL);
     }
-    // SAFETY: same process group as above; escalate to SIGKILL after grace period.
-    unsafe {
-        libc::kill(-pgid_i32, libc::SIGKILL);
-    }
+    sigkill_process_group(pgid);
     let _ = child.wait();
 }

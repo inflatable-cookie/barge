@@ -218,8 +218,12 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **Environment:** only the explicit allowlist from the request, plus `HOME`,
   `PATH` (with `~/.cargo/bin` prepended so `rustup` honours the repository's own
   `rust-toolchain.toml`) and `USER`, and executor-managed build-area variables
-  (`CARGO_TARGET_DIR`, `TMPDIR`, `TMP`, `TEMP`). Nothing else is inherited, and
-  the request allowlist cannot override any executor-managed variable.
+  (`CARGO_TARGET_DIR`, `TMPDIR`, `TMP`, `TEMP`). `git` operations clear the
+  inherited environment as well, receiving only `HOME`, `PATH`, `USER` and
+  `GIT_TERMINAL_PROMPT=0`. Nothing else is inherited, and the request allowlist
+  cannot override any executor-managed variable. Because `HOME` is allowed by
+  the ruling, commands can still write under `HOME` (for example `~/.cargo`
+  caches) in addition to the Barge build area.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot) and retained logs (`barged/logs`) live only in Barge areas
   on the configured registered volume (`runs.volume`), so they count against the
@@ -230,9 +234,12 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
 `barge.run-stream-event/1`, `barge.run-cancel-request/1`, `barge.run-finish/1`,
 `barge.run-log/1`):
 
-1. `POST /v1/runs/have` checks which commits the repo's bare mirror already has.
+1. `POST /v1/runs/have` checks which commits the repo's bare mirror already has,
+   running on a worker thread off the main accept loop.
 2. `POST /v1/runs/upload` ingests a base64-encoded git bundle into the bare
-   mirror and stages an optional binary patch for the request ID.
+   mirror and stages an optional binary patch for the request ID, also running
+   off the main accept loop so large or slow uploads never stall `/v1/state`,
+   power actions, cancel requests or pairing approvals.
 3. `POST /v1/runs/start` enforces slot exclusivity (refusing a second concurrent
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
    area root exclusively, checks out `base`, applies any staged patch with
@@ -241,13 +248,19 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
    plus `git write-tree` matches `expected_tree`.
 4. `GET /v1/runs/<id>/stream` streams stage changes (`Syncing`, `Toolchain`,
    `Running`), live stdout/stderr chunks and the terminal `Finished` event as
-   chunked HTTP NDJSON on a dedicated connection thread so the main accept loop
-   stays responsive. Caller disconnect or `POST /v1/runs/<id>/cancel` signals
-   the run's own process group (`SIGTERM` then `SIGKILL`) and reports
-   `Cancelled`; exceeding `budget_ms` reports `BudgetExpired`.
+   chunked HTTP NDJSON on a dedicated connection thread. Caller disconnect or
+   `POST /v1/runs/<id>/cancel` signals the run's own process group (`SIGTERM`
+   then `SIGKILL`) and reports `Cancelled`; exceeding `budget_ms` (including
+   during the `Toolchain` probe or while a background descendant holds
+   stdout/stderr open) kills the group and reports `BudgetExpired` (or
+   `Infrastructure` at `Toolchain` if the probe expired). Once finished, the
+   in-memory event buffer is released and late stream requests are served from
+   the retained on-disk log plus the stored `RunResult`.
 5. `GET /v1/runs/<id>/result` returns the final `RunResult`, and
-   `GET /v1/runs/logs/<id>` fetches the retained full log by `LogRef`. Logs are
-   retained for `runs.log_retention_s` (default 7 days) and pruned automatically.
+   `GET /v1/runs/logs/<id>` fetches the retained full log by `LogRef`. Logs and
+   finished run records are retained for `runs.log_retention_s` (default 7 days)
+   and pruned automatically. An `Infrastructure` failure before a log file is
+   created carries an empty-digest `LogRef` whose fetch returns `404`.
 
 **Machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
 commands require a user `rustup` install in `~/.cargo/bin`. Provisioning
