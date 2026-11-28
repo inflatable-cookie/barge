@@ -284,6 +284,39 @@ fn a_woken_machine_is_probed_again_and_reports_wake_time() {
 }
 
 #[test]
+fn a_first_probe_timeout_wakes_the_machine() {
+    let sent = Cell::new(false);
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let mut events = Vec::new();
+    connect(
+        "pc",
+        || {
+            if probes.replace(probes.get() + 1) == 0 {
+                Err(Error::new(ErrorKind::Unreachable, "request timed out"))
+            } else {
+                assert!(sent.get(), "probe retried before wake");
+                Ok((PowerState::Awake, ()))
+            }
+        },
+        || {
+            assert!(!sent.replace(true), "wake was sent more than once");
+            Ok(())
+        },
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |event| events.push(event),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(probes.get(), 2);
+    assert!(sent.get());
+    assert!(waking_ms.is_some());
+    assert_eq!(events, [RunEvent::Stage(RunStage::Waking)]);
+}
+
+#[test]
 fn transport_errors_during_wake_are_retried_until_the_machine_answers() {
     let sent = Cell::new(false);
     let mut probes = 0;

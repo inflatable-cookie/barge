@@ -99,7 +99,14 @@ impl MachineLink {
             match operation(client) {
                 Ok(value) => return Ok(Reached { value, path: *path }),
                 Err(error) if error.not_sent() => unsent.push(error.message().to_owned()),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(if unsent.is_empty() {
+                        error
+                    } else {
+                        unsent.push(error.message().to_owned());
+                        error.with_message(unsent.join("; "))
+                    });
+                }
             }
         }
         Err(Error::unsent(if unsent.is_empty() {
@@ -139,7 +146,7 @@ pub fn remember_path(registry: &Registry, name: &str, path: Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PowerState, State};
+    use crate::{ErrorKind, PowerState, State};
     use barge::testing::TempDir;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -265,6 +272,32 @@ mod tests {
         assert!(error.not_sent(), "{error}");
         assert!(error.message().contains(&lan.to_string()), "{error}");
         assert!(error.message().contains(&tailnet.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_terminal_route_error_keeps_earlier_unsent_route_errors() {
+        let link = MachineLink::new(
+            vec![
+                route(Path::Lan, closed_port()),
+                route(Path::Tailscale, closed_port()),
+            ],
+            None,
+        );
+        let attempts = std::cell::Cell::new(0);
+        let error = link
+            .run(|_| {
+                if attempts.replace(attempts.get() + 1) == 0 {
+                    Err::<(), _>(Error::unsent("LAN host down"))
+                } else {
+                    Err::<(), _>(Error::new(ErrorKind::Unreachable, "tailnet timed out"))
+                }
+            })
+            .unwrap_err();
+
+        assert_eq!(attempts.get(), 2);
+        assert!(!error.not_sent());
+        assert!(error.message().contains("LAN host down"));
+        assert!(error.message().contains("tailnet timed out"));
     }
 
     #[test]

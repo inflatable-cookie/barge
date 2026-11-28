@@ -110,10 +110,11 @@ tree, including any intended new files. The checkout or worktree named by
 
 Call `barge_machine::run_remote(&lease, &request, &mut events)` with the held
 remote lease. The client looks up the machine in that lease's account and
-probes the daemon. Lookup and initial probe failures are `Connecting` when
-they prevent the client from attempting a wake. If the daemon is unreachable
-or reports asleep, the client enters `Waking`, sends Wake-on-LAN, and waits
-for it to answer. Transport failures before response headers arrive are retried
+probes the daemon. Lookup failures and initial probe failures caused by a daemon
+response (such as an authentication refusal or protocol error) are `Connecting`.
+If the initial probe cannot receive a response, or the daemon reports asleep,
+the client enters `Waking`, sends Wake-on-LAN, and waits for it to answer.
+Transport failures before response headers arrive are retried
 until the machine answers or the wake timeout expires; daemon refusals,
 protocol errors and failures after response headers arrive return immediately.
 A wake timeout includes the last probe error.
