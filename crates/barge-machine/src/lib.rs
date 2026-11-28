@@ -110,6 +110,8 @@ pub struct Error {
     /// True when the request never left this machine because the connection
     /// could not be made, so another route to the same daemon may be tried.
     not_sent: bool,
+    /// True when an HTTP response had arrived before this error occurred.
+    response_received: bool,
 }
 
 impl Error {
@@ -118,6 +120,16 @@ impl Error {
             kind,
             message: message.into(),
             not_sent: false,
+            response_received: false,
+        }
+    }
+
+    pub(crate) fn after_response(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            not_sent: false,
+            response_received: true,
         }
     }
 
@@ -127,7 +139,12 @@ impl Error {
             kind: ErrorKind::Unreachable,
             message: message.into(),
             not_sent: true,
+            response_received: false,
         }
+    }
+
+    pub(crate) fn response_received(&self) -> bool {
+        self.response_received
     }
 
     /// Whether the request never reached the daemon, so retrying over another

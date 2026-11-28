@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -346,6 +346,58 @@ fn a_daemon_refusal_during_wake_returns_immediately() {
             reason: "client is not authorized".to_owned(),
         }
     );
+}
+
+#[test]
+fn a_refusal_with_a_truncated_body_is_not_retried_during_wake() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap() == 0 {
+                break;
+            }
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 128\r\nConnection: close\r\n\r\n{\"schema\":\"barge.daemon-error/1\",\"error\":\"not_authorized\",\"message\":\"no\"}",
+            )
+            .unwrap();
+    });
+    let client = DaemonClient::at(format!("http://{address}"));
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let outcome = connect(
+        "pc",
+        || {
+            if probes.replace(probes.get() + 1) == 0 {
+                Ok((PowerState::Asleep, client.clone()))
+            } else {
+                client.state().map(|state| (state.power, client.clone()))
+            }
+        },
+        || Ok(()),
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap_err();
+    server.join().unwrap();
+
+    assert_eq!(probes.get(), 2);
+    assert!(waking_ms.is_some());
+    assert!(matches!(
+        outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason.contains("HTTP 403")
+    ));
 }
 
 #[cfg(unix)]

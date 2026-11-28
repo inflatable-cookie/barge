@@ -211,7 +211,9 @@ fn connect<T>(
         while !is_cancelled(cancelled) {
             match probe() {
                 Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
-                Err(error) if error.kind() == ErrorKind::Unreachable => {
+                Err(error)
+                    if error.kind() == ErrorKind::Unreachable && !error.response_received() =>
+                {
                     last_probe_error = Some(error.message().to_owned());
                 }
                 Err(error) => return Err(error),
