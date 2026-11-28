@@ -9,14 +9,17 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge_machine::{
-    auth, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved, PairDecision,
-    PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult, PowerState, State,
-    CANCEL_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA,
+    auth, base64, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved,
+    PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult, PowerState,
+    RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
+    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
+    PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
+    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use crate::config::{Serving, TailnetListen};
@@ -24,15 +27,26 @@ use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
 use crate::pairing::{PairDecisionError, PairStartError, PairingStore};
+use crate::runs::registry::StreamAttach;
+use crate::runs::{RunError, RunManager};
 use crate::state::{DaemonState, LEGACY_CLIENT_ID};
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
 use crate::{Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerController, RequestError};
 
-/// The largest request body the daemon reads; the documents are a few lines.
+/// The largest request body the daemon reads for control endpoints.
 const MAX_BODY: u64 = 16 * 1024;
+/// The largest request body accepted on `POST /v1/runs/upload` (64 MiB).
+const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024;
+/// Maximum concurrent off-loop `/v1/runs/upload` and `/v1/runs/have` handlers.
+const MAX_CONCURRENT_OFFLOOP: usize = 4;
+/// Chunk size for replaying a retained on-disk log over `/v1/runs/<id>/stream`.
+const REPLAY_CHUNK_BYTES: usize = 4096;
 /// How long a blocked accept waits before the stop flag is checked again.
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
+const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_POLL: Duration = Duration::from_millis(100);
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
 
 /// Which listener a request came in on. Pairing and client management are a
@@ -62,7 +76,217 @@ pub struct Daemon {
     /// combined shape; the side is built from it.
     tailnet_listen: Option<TailnetListen>,
     tailnet: Option<Mutex<TailnetSide>>,
-    nonces: Mutex<HashMap<String, u64>>,
+    nonces: Arc<Mutex<HashMap<String, u64>>>,
+    runs: Arc<RunManager>,
+    offloop_in_flight: Arc<AtomicUsize>,
+}
+
+/// RAII counter guard for concurrent off-loop upload/have handlers.
+struct OffloopGuard(Arc<AtomicUsize>);
+
+impl OffloopGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = counter.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_CONCURRENT_OFFLOOP {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for OffloopGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Shared caller-authorization state cloned into worker threads for
+/// off-accept-loop endpoints (`/v1/runs/upload` and `/v1/runs/have`).
+#[derive(Clone)]
+struct AuthContext {
+    peers: Arc<dyn PeerLookup>,
+    allowlist: Allowlist,
+    clock: Arc<dyn Clock>,
+    state: Arc<DaemonState>,
+    serving: Serving,
+    nonces: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+/// Validated LAN auth headers and paired client key shared between pre-body
+/// screening (`precheck_caller`) and full body HMAC verification (`authorize_lan`).
+struct ValidatedLanHeaders<'a> {
+    client: crate::state::ClientRecord,
+    key: Vec<u8>,
+    timestamp: &'a str,
+    seconds: u64,
+    now: u64,
+    nonce: &'a str,
+    signature: &'a str,
+}
+
+impl AuthContext {
+    fn has_lan(&self) -> bool {
+        matches!(self.serving, Serving::Lan | Serving::Both)
+    }
+
+    /// Lightweight caller gate run BEFORE reading a large request body:
+    /// - On the tailnet (without LAN auth headers), verifies the peer against
+    ///   Tailscale `whois` and the allowlist immediately.
+    /// - On the LAN (or tailnet with LAN auth headers), requires the headers
+    ///   to name an existing paired client with a valid timestamp window,
+    ///   16-byte hex nonce, and 32-byte hex signature format.
+    ///
+    /// Full HMAC verification still runs over the complete body afterwards.
+    fn precheck_caller(
+        &self,
+        headers: &[(String, String)],
+        peer: Option<SocketAddr>,
+        surface: Surface,
+    ) -> std::result::Result<(), Refusal> {
+        match surface {
+            Surface::Lan => self.precheck_lan_headers(headers),
+            Surface::Tailnet if self.has_lan() => {
+                if headers_have_auth(headers) {
+                    self.precheck_lan_headers(headers)
+                        .or_else(|_| self.authorize(peer).map(|_| ()))
+                } else {
+                    self.authorize(peer).map(|_| ())
+                }
+            }
+            Surface::Tailnet => self.authorize(peer).map(|_| ()),
+        }
+    }
+
+    fn validate_lan_headers<'a>(
+        &self,
+        headers: &'a [(String, String)],
+    ) -> std::result::Result<ValidatedLanHeaders<'a>, Refusal> {
+        let refused = || (401, failure("not_authorized", "authentication failed"));
+        let client_id = find_header(headers, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
+        let client = self
+            .state
+            .find_client(client_id)
+            .map_err(|error| {
+                eprintln!("barged: cannot read paired clients: {error}");
+                (500, failure("internal", "cannot read paired clients"))
+            })?
+            .ok_or_else(refused)?;
+        let key = client.key_bytes().ok_or_else(|| {
+            eprintln!("barged: stored key for client {:?} is invalid", client.id);
+            (500, failure("internal", "invalid stored client key"))
+        })?;
+        let timestamp = find_header(headers, auth::TIMESTAMP).ok_or_else(refused)?;
+        let nonce = find_header(headers, auth::NONCE).ok_or_else(refused)?;
+        let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
+        let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
+        let now = self.clock.now_unix_ms() / 1000;
+        if seconds.abs_diff(now) > 60
+            || auth::decode(nonce, 16).is_none()
+            || auth::decode(signature, 32).is_none()
+        {
+            return Err(refused());
+        }
+        Ok(ValidatedLanHeaders {
+            client,
+            key,
+            timestamp,
+            seconds,
+            now,
+            nonce,
+            signature,
+        })
+    }
+
+    fn precheck_lan_headers(
+        &self,
+        headers: &[(String, String)],
+    ) -> std::result::Result<(), Refusal> {
+        self.validate_lan_headers(headers).map(|_| ())
+    }
+
+    fn authorize_caller(
+        &self,
+        request: &Request,
+        peer: Option<SocketAddr>,
+        surface: Surface,
+    ) -> std::result::Result<PeerNode, Refusal> {
+        match surface {
+            Surface::Lan => self.authorize_lan(request, request.body.as_bytes()),
+            Surface::Tailnet if self.has_lan() => self
+                .authorize_lan(request, request.body.as_bytes())
+                .or_else(|_| self.authorize(peer)),
+            Surface::Tailnet => self.authorize(peer),
+        }
+    }
+
+    fn authorize(&self, peer: Option<SocketAddr>) -> std::result::Result<PeerNode, Refusal> {
+        let Some(peer) = peer else {
+            return Err((
+                403,
+                failure("not_authorized", "the request carries no peer address"),
+            ));
+        };
+        let node = self.peers.identify(peer).map_err(|error| {
+            (
+                403,
+                failure(
+                    "not_authorized",
+                    format!("cannot identify the caller at {peer}: {error}"),
+                ),
+            )
+        })?;
+        if !self.allowlist.accepts(&node) {
+            return Err((
+                403,
+                failure(
+                    "not_authorized",
+                    format!(
+                        "node {:?} ({}) is not on the allowlist",
+                        node.name, node.stable_id
+                    ),
+                ),
+            ));
+        }
+        Ok(node)
+    }
+
+    fn authorize_lan(
+        &self,
+        request: &Request,
+        body: &[u8],
+    ) -> std::result::Result<PeerNode, Refusal> {
+        let refused = || (401, failure("not_authorized", "authentication failed"));
+        let lan = self.validate_lan_headers(&request.headers)?;
+        if !auth::verify(
+            &lan.key,
+            request.method.as_str(),
+            &request.url,
+            lan.timestamp,
+            lan.nonce,
+            body,
+            lan.signature,
+        ) {
+            return Err(refused());
+        }
+        let replay_key = format!("{}:{}", lan.client.id, lan.nonce);
+        let mut nonces = self.nonces.lock().map_err(|_| refused())?;
+        nonces.retain(|_, expiry| *expiry >= lan.now);
+        if nonces.contains_key(&replay_key) || nonces.len() >= 10000 {
+            return Err(refused());
+        }
+        nonces.insert(replay_key, lan.seconds.saturating_add(60));
+        Ok(PeerNode::new(lan.client.id, lan.client.name))
+    }
 }
 
 impl fmt::Debug for Daemon {
@@ -73,6 +297,7 @@ impl fmt::Debug for Daemon {
             .field("allowlist", &self.allowlist)
             .field("serving", &self.serving)
             .field("pending", &self.controller.pending())
+            .field("runs_enabled", &self.runs.is_enabled())
             .finish_non_exhaustive()
     }
 }
@@ -80,6 +305,13 @@ impl fmt::Debug for Daemon {
 /// A refusal: the HTTP status and the error document to send.
 type Refusal = (u16, String);
 type Answer = std::result::Result<(u16, String), Refusal>;
+
+enum Handled {
+    Json(u16, String),
+    Stream(String, StreamAttach),
+}
+
+type RouteOutcome = std::result::Result<Handled, Refusal>;
 
 impl Daemon {
     pub fn new(
@@ -93,10 +325,16 @@ impl Daemon {
             config.key_path().as_deref(),
             clock.now_unix_ms(),
         )?;
+        let display_name = config.display_name();
+        let runs = Arc::new(RunManager::new(
+            &config.runs,
+            display_name.clone(),
+            Arc::clone(&clock),
+        ));
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
             listen: config.listen,
-            display_name: config.display_name(),
+            display_name,
             controller,
             peers,
             allowlist: config.allowlist(),
@@ -109,7 +347,9 @@ impl Daemon {
             serving: config.serving(),
             tailnet_listen,
             tailnet: None,
-            nonces: Mutex::new(HashMap::new()),
+            nonces: Arc::new(Mutex::new(HashMap::new())),
+            runs,
+            offloop_in_flight: Arc::new(AtomicUsize::new(0)),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -172,6 +412,13 @@ impl Daemon {
 
     pub fn with_advertiser(mut self, advertiser: Arc<dyn MdnsAdvertiser>) -> Self {
         self.advertiser = advertiser;
+        self
+    }
+
+    /// Replace the remote-run executor. Tests use this to inject a temporary
+    /// Barge account and host environment.
+    pub fn with_runs(mut self, runs: Arc<RunManager>) -> Self {
+        self.runs = runs;
         self
     }
 
@@ -331,22 +578,120 @@ impl Daemon {
         }
     }
 
+    fn auth_context(&self) -> AuthContext {
+        AuthContext {
+            peers: Arc::clone(&self.peers),
+            allowlist: self.allowlist.clone(),
+            clock: Arc::clone(&self.clock),
+            state: Arc::clone(&self.state),
+            serving: self.serving,
+            nonces: Arc::clone(&self.nonces),
+        }
+    }
+
     fn handle(&self, mut stream: TcpStream, peer: SocketAddr, surface: Surface) {
-        let result = stream
+        let head = stream
             .set_nonblocking(false)
             .and_then(|()| stream.set_read_timeout(Some(READ_TIMEOUT)))
             .and_then(|()| stream.set_write_timeout(Some(READ_TIMEOUT)))
             .map_err(|e| (400, failure("bad_request", e.to_string())))
-            .and_then(|()| read_request(&mut stream))
-            .and_then(|request| self.route(&request, Some(peer), surface));
-        let (status, body) = result.unwrap_or_else(|refusal| refusal);
-        let response = format!("HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", reason(status), body.len());
-        if let Err(error) = stream.write_all(response.as_bytes()) {
-            eprintln!("barged: cannot answer the client: {error}");
+            .and_then(|()| read_request_head(&mut stream));
+        let head = match head {
+            Ok(head) => head,
+            Err((status, body)) => {
+                write_json_response(&mut stream, status, &body);
+                return;
+            }
+        };
+
+        // Run potentially large or git-invoking run endpoints off the accept
+        // loop so a slow upload or commit probe never stalls `/v1/state`,
+        // power actions, cancel requests or pairing approvals.
+        let path = head.url.split(['?', '#']).next().unwrap_or("");
+        if head.method == "POST" && matches!(path, "/v1/runs/upload" | "/v1/runs/have") {
+            let is_upload = path == "/v1/runs/upload";
+            self.handle_offloop_run(stream, head, peer, surface, is_upload);
+            return;
+        }
+
+        let deadline = head.deadline;
+        let result = read_request_body(&mut stream, head, MAX_BODY, deadline)
+            .and_then(|request| self.dispatch(&request, Some(peer), surface));
+        match result {
+            Ok(Handled::Stream(request_id, attach)) => {
+                let runs = Arc::clone(&self.runs);
+                std::thread::spawn(move || {
+                    stream_run_response(stream, runs, request_id, attach);
+                });
+            }
+            Ok(Handled::Json(status, body)) | Err((status, body)) => {
+                write_json_response(&mut stream, status, &body);
+            }
         }
     }
 
+    fn handle_offloop_run(
+        &self,
+        mut stream: TcpStream,
+        head: RequestHead,
+        peer: SocketAddr,
+        surface: Surface,
+        is_upload: bool,
+    ) {
+        let auth = self.auth_context();
+        if let Err((status, body)) = auth.precheck_caller(&head.headers, Some(peer), surface) {
+            write_json_response(&mut stream, status, &body);
+            return;
+        }
+        if !self.runs.is_enabled() {
+            let (status, body) = run_refusal(RunError::Disabled);
+            write_json_response(&mut stream, status, &body);
+            return;
+        }
+        let Some(guard) = OffloopGuard::try_acquire(&self.offloop_in_flight) else {
+            let body = failure(
+                "service_unavailable",
+                "too many concurrent upload or have requests",
+            );
+            write_json_response(&mut stream, 503, &body);
+            return;
+        };
+        let runs = Arc::clone(&self.runs);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let (max_body, deadline) = if is_upload {
+                (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
+            } else {
+                (MAX_BODY, head.deadline)
+            };
+            let answer =
+                read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
+                    let _caller = auth.authorize_caller(&request, Some(peer), surface)?;
+                    if is_upload {
+                        handle_runs_upload(&runs, &request.body)
+                    } else {
+                        handle_runs_have(&runs, &request.body)
+                    }
+                });
+            let (status, body) = answer.unwrap_or_else(|refusal| refusal);
+            write_json_response(&mut stream, status, &body);
+        });
+    }
+
+    #[cfg(test)]
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
+        match self.dispatch(request, peer, surface)? {
+            Handled::Json(status, body) => Ok((status, body)),
+            Handled::Stream(_, _) => Ok((200, String::new())),
+        }
+    }
+
+    fn dispatch(
+        &self,
+        request: &Request,
+        peer: Option<SocketAddr>,
+        surface: Surface,
+    ) -> RouteOutcome {
         let body = &request.body;
         let url = request.url.to_string();
         let path = url.split(['?', '#']).next().unwrap_or("").to_string();
@@ -355,7 +700,7 @@ impl Daemon {
         if path == "/v1/pair" {
             require_lan_surface(surface)?;
             return match method {
-                "POST" => self.pair_start(body),
+                "POST" => self.pair_start(body).map(|(s, b)| Handled::Json(s, b)),
                 _ => Err(method_not_allowed(path, method)),
             };
         }
@@ -364,7 +709,7 @@ impl Daemon {
             require_lan_surface(surface)?;
             self.authorize_lan_or_localhost(request, peer)?;
             return match method {
-                "GET" => self.pair_pending(),
+                "GET" => self.pair_pending().map(|(s, b)| Handled::Json(s, b)),
                 _ => Err(method_not_allowed(path, method)),
             };
         }
@@ -380,7 +725,9 @@ impl Daemon {
                 }
                 self.authorize_lan_or_localhost(request, peer)?;
                 return match method {
-                    "POST" => self.pair_approve(id, body),
+                    "POST" => self
+                        .pair_approve(id, body)
+                        .map(|(s, b)| Handled::Json(s, b)),
                     _ => Err(method_not_allowed(path, method)),
                 };
             }
@@ -393,13 +740,13 @@ impl Daemon {
                 }
                 self.authorize_lan_or_localhost(request, peer)?;
                 return match method {
-                    "POST" => self.pair_deny(id, body),
+                    "POST" => self.pair_deny(id, body).map(|(s, b)| Handled::Json(s, b)),
                     _ => Err(method_not_allowed(path, method)),
                 };
             }
             if valid_segment(rest) {
                 return match method {
-                    "GET" => self.pair_status(rest),
+                    "GET" => self.pair_status(rest).map(|(s, b)| Handled::Json(s, b)),
                     _ => Err(method_not_allowed(path, method)),
                 };
             }
@@ -410,7 +757,7 @@ impl Daemon {
         if path == "/v1/clients" {
             require_lan_surface(surface)?;
             return match method {
-                "GET" => self.list_clients(),
+                "GET" => self.list_clients().map(|(s, b)| Handled::Json(s, b)),
                 _ => Err(method_not_allowed(path, method)),
             };
         }
@@ -419,13 +766,19 @@ impl Daemon {
             if valid_segment(client_id) {
                 require_lan_surface(surface)?;
                 return match method {
-                    "DELETE" => self.revoke_client(client_id),
+                    "DELETE" => self
+                        .revoke_client(client_id)
+                        .map(|(s, b)| Handled::Json(s, b)),
                     _ => Err(method_not_allowed(path, method)),
                 };
             }
         }
 
-        match (method, path.as_str()) {
+        if let Some(outcome) = self.dispatch_runs(method, &path, body) {
+            return outcome;
+        }
+
+        let answer = match (method, path.as_str()) {
             ("GET", "/v1/state") => self.state_answer(),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
@@ -436,7 +789,64 @@ impl Daemon {
                 404,
                 failure("not_found", format!("{other} is not an endpoint")),
             )),
+        }?;
+        Ok(Handled::Json(answer.0, answer.1))
+    }
+
+    fn dispatch_runs(&self, method: &str, path: &str, body: &str) -> Option<RouteOutcome> {
+        // `POST /v1/runs/have` and `POST /v1/runs/upload` are handled off-loop
+        // in `handle_offloop_run`; other methods on those paths return 405 here.
+        if matches!(path, "/v1/runs/have" | "/v1/runs/upload") {
+            return Some(Err(method_not_allowed(path.to_string(), method)));
         }
+        if path == "/v1/runs/start" {
+            return Some(match method {
+                "POST" => self.runs_start(body).map(|(s, b)| Handled::Json(s, b)),
+                _ => Err(method_not_allowed(path.to_string(), method)),
+            });
+        }
+        if let Some(log_id) = path.strip_prefix("/v1/runs/logs/") {
+            if valid_segment(log_id) {
+                return Some(match method {
+                    "GET" => self
+                        .runs_fetch_log(log_id)
+                        .map(|(s, b)| Handled::Json(s, b)),
+                    _ => Err(method_not_allowed(path.to_string(), method)),
+                });
+            }
+            return None;
+        }
+        if let Some(rest) = path.strip_prefix("/v1/runs/") {
+            if let Some(id) = rest.strip_suffix("/stream") {
+                if valid_segment(id) {
+                    return Some(match method {
+                        "GET" => self
+                            .runs
+                            .attach_stream(id)
+                            .map(|attach| Handled::Stream(id.to_string(), attach))
+                            .map_err(run_refusal),
+                        _ => Err(method_not_allowed(path.to_string(), method)),
+                    });
+                }
+            }
+            if let Some(id) = rest.strip_suffix("/cancel") {
+                if valid_segment(id) {
+                    return Some(match method {
+                        "POST" => self.runs_cancel(id, body).map(|(s, b)| Handled::Json(s, b)),
+                        _ => Err(method_not_allowed(path.to_string(), method)),
+                    });
+                }
+            }
+            if let Some(id) = rest.strip_suffix("/result") {
+                if valid_segment(id) {
+                    return Some(match method {
+                        "GET" => self.runs_result(id).map(|(s, b)| Handled::Json(s, b)),
+                        _ => Err(method_not_allowed(path.to_string(), method)),
+                    });
+                }
+            }
+        }
+        None
     }
 
     /// Who may call, by the surface the request arrived on. On the LAN a
@@ -449,13 +859,7 @@ impl Daemon {
         peer: Option<SocketAddr>,
         surface: Surface,
     ) -> std::result::Result<PeerNode, Refusal> {
-        match surface {
-            Surface::Lan => self.authorize_lan(request, request.body.as_bytes()),
-            Surface::Tailnet if self.has_lan() => self
-                .authorize_lan(request, request.body.as_bytes())
-                .or_else(|_| self.authorize(peer)),
-            Surface::Tailnet => self.authorize(peer),
-        }
+        self.auth_context().authorize_caller(request, peer, surface)
     }
 
     fn authorize_lan_or_localhost(
@@ -466,88 +870,13 @@ impl Daemon {
         if peer.is_some_and(|addr| addr.ip().is_loopback()) && !has_auth_headers(request) {
             return Ok(PeerNode::new("localhost", "localhost"));
         }
-        self.authorize_lan(request, request.body.as_bytes())
+        self.auth_context()
+            .authorize_lan(request, request.body.as_bytes())
     }
 
-    /// Tailscale identifies the caller; the config decides whether it may call.
+    #[cfg(test)]
     fn authorize(&self, peer: Option<SocketAddr>) -> std::result::Result<PeerNode, Refusal> {
-        let Some(peer) = peer else {
-            return Err((
-                403,
-                failure("not_authorized", "the request carries no peer address"),
-            ));
-        };
-        let node = self.peers.identify(peer).map_err(|error| {
-            (
-                403,
-                failure(
-                    "not_authorized",
-                    format!("cannot identify the caller at {peer}: {error}"),
-                ),
-            )
-        })?;
-        if !self.allowlist.accepts(&node) {
-            return Err((
-                403,
-                failure(
-                    "not_authorized",
-                    format!(
-                        "node {:?} ({}) is not on the allowlist",
-                        node.name, node.stable_id
-                    ),
-                ),
-            ));
-        }
-        Ok(node)
-    }
-
-    fn authorize_lan(
-        &self,
-        request: &Request,
-        body: &[u8],
-    ) -> std::result::Result<PeerNode, Refusal> {
-        let refused = || (401, failure("not_authorized", "authentication failed"));
-        let client_id = header_value(request, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
-        let client = self
-            .state
-            .find_client(client_id)
-            .map_err(|error| {
-                eprintln!("barged: cannot read paired clients: {error}");
-                (500, failure("internal", "cannot read paired clients"))
-            })?
-            .ok_or_else(refused)?;
-        let key = client.key_bytes().ok_or_else(|| {
-            eprintln!("barged: stored key for client {:?} is invalid", client.id);
-            (500, failure("internal", "invalid stored client key"))
-        })?;
-
-        let timestamp = header_value(request, auth::TIMESTAMP).ok_or_else(refused)?;
-        let nonce = header_value(request, auth::NONCE).ok_or_else(refused)?;
-        let signature = header_value(request, auth::SIGNATURE).ok_or_else(refused)?;
-        let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
-        let now = self.clock.now_unix_ms() / 1000;
-        if seconds.abs_diff(now) > 60
-            || auth::decode(nonce, 16).is_none()
-            || !auth::verify(
-                &key,
-                request.method.as_str(),
-                &request.url,
-                timestamp,
-                nonce,
-                body,
-                signature,
-            )
-        {
-            return Err(refused());
-        }
-        let replay_key = format!("{}:{nonce}", client.id);
-        let mut nonces = self.nonces.lock().map_err(|_| refused())?;
-        nonces.retain(|_, expiry| *expiry >= now);
-        if nonces.contains_key(&replay_key) || nonces.len() >= 10000 {
-            return Err(refused());
-        }
-        nonces.insert(replay_key, seconds.saturating_add(60));
-        Ok(PeerNode::new(client.id, client.name))
+        self.auth_context().authorize(peer)
     }
 
     fn state_answer(&self) -> Answer {
@@ -718,6 +1047,36 @@ impl Daemon {
         Ok((200, encode(&ClientRevoked::new(client_id))?))
     }
 
+    fn runs_start(&self, body: &str) -> Answer {
+        let document: RunStartRequest = self.document(body)?;
+        if document.schema != RUN_START_REQUEST_SCHEMA {
+            return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
+        }
+        let response = self.runs.start(document).map_err(run_refusal)?;
+        Ok((202, encode(&response)?))
+    }
+
+    fn runs_cancel(&self, request_id: &str, body: &str) -> Answer {
+        if !body.trim().is_empty() {
+            let document: RunCancelRequest = self.document(body)?;
+            if document.schema != RUN_CANCEL_REQUEST_SCHEMA {
+                return Err(schema_mismatch(RUN_CANCEL_REQUEST_SCHEMA, &document.schema));
+            }
+        }
+        let response = self.runs.cancel(request_id).map_err(run_refusal)?;
+        Ok((200, encode(&response)?))
+    }
+
+    fn runs_result(&self, request_id: &str) -> Answer {
+        let response = self.runs.result(request_id).map_err(run_refusal)?;
+        Ok((200, encode(&response)?))
+    }
+
+    fn runs_fetch_log(&self, request_id: &str) -> Answer {
+        let response = self.runs.fetch_log(request_id).map_err(run_refusal)?;
+        Ok((200, encode(&response)?))
+    }
+
     fn document<T: serde::de::DeserializeOwned>(
         &self,
         body: &str,
@@ -761,6 +1120,168 @@ fn lock<T>(side: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     side.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn handle_runs_have(runs: &RunManager, body: &str) -> Answer {
+    let document: RunHaveRequest = parse_document(body)?;
+    if document.schema != RUN_HAVE_REQUEST_SCHEMA {
+        return Err(schema_mismatch(RUN_HAVE_REQUEST_SCHEMA, &document.schema));
+    }
+    let response = runs.have(&document).map_err(run_refusal)?;
+    Ok((200, encode(&response)?))
+}
+
+fn handle_runs_upload(runs: &RunManager, body: &str) -> Answer {
+    let document: RunUploadRequest = parse_document(body)?;
+    if document.schema != RUN_UPLOAD_REQUEST_SCHEMA {
+        return Err(schema_mismatch(RUN_UPLOAD_REQUEST_SCHEMA, &document.schema));
+    }
+    let response = runs.upload(&document).map_err(run_refusal)?;
+    Ok((200, encode(&response)?))
+}
+
+fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Result<T, Refusal> {
+    if body.trim().is_empty() {
+        return Err((
+            400,
+            failure("bad_request", "the request body must be a JSON document"),
+        ));
+    }
+    serde_json::from_str(body).map_err(|error| {
+        (
+            400,
+            failure(
+                "bad_request",
+                format!("the request body is not a valid document: {error}"),
+            ),
+        )
+    })
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        reason(status),
+        body.len()
+    );
+    if let Err(error) = stream.write_all(response.as_bytes()) {
+        eprintln!("barged: cannot answer the client: {error}");
+    }
+}
+
+fn run_refusal(error: RunError) -> Refusal {
+    match error {
+        RunError::Disabled => (
+            403,
+            failure(
+                "runs_disabled",
+                "remote runs are disabled in barged configuration",
+            ),
+        ),
+        RunError::BadRequest(message) => (400, failure("bad_request", message)),
+        RunError::NotFound(message) => (404, failure("not_found", message)),
+        RunError::Conflict { code, message } => (409, failure(code, message)),
+        RunError::Internal(message) => (500, failure("internal", message)),
+    }
+}
+
+fn stream_run_response(
+    mut stream: TcpStream,
+    runs: Arc<RunManager>,
+    request_id: String,
+    attach: StreamAttach,
+) {
+    let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if stream.write_all(header.as_bytes()).is_err() {
+        if let StreamAttach::Live(guard) = attach {
+            guard.handle().cancel();
+        }
+        return;
+    }
+
+    match attach {
+        StreamAttach::Finished(result) => {
+            let mut seq = 1u64;
+            let now = runs.now_unix_ms();
+            if let Ok(log) = runs.fetch_log(&request_id) {
+                if let Some(raw) = base64::decode(&log.content_base64) {
+                    for chunk in raw.chunks(REPLAY_CHUNK_BYTES) {
+                        let event = RunStreamEvent::new(
+                            seq,
+                            now,
+                            RunStreamEventKind::Output {
+                                stream: RunOutputStream::Stdout,
+                                data_base64: base64::encode(chunk),
+                            },
+                        );
+                        if !write_stream_event(&mut stream, &event) {
+                            return;
+                        }
+                        seq += 1;
+                    }
+                }
+            }
+            let finished = RunStreamEvent::new(
+                seq,
+                result.finished_ms,
+                RunStreamEventKind::Finished { result },
+            );
+            if write_stream_event(&mut stream, &finished) {
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        }
+        StreamAttach::Live(guard) => {
+            let handle = guard.handle();
+            let mut cursor = 0usize;
+            loop {
+                let (events, finished) = handle.read_events_from(cursor, STREAM_POLL);
+                for event in events {
+                    if !write_stream_event(&mut stream, &event) {
+                        if !handle.is_finished() {
+                            handle.cancel();
+                        }
+                        return;
+                    }
+                    cursor += 1;
+                }
+                if finished {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                    let _ = stream.flush();
+                    return;
+                }
+                if peer_disconnected(&stream) {
+                    handle.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn write_stream_event(stream: &mut TcpStream, event: &RunStreamEvent) -> bool {
+    let Ok(mut line) = serde_json::to_string(event) else {
+        return false;
+    };
+    line.push('\n');
+    let chunk = format!("{:x}\r\n{line}\r\n", line.len());
+    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0_u8; 1];
+    let disconnected = match stream.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    disconnected
+}
+
 fn decision_refusal(error: PairDecisionError) -> Refusal {
     match error {
         PairDecisionError::NotFound => (404, failure("not_found", "unknown pairing request")),
@@ -794,19 +1315,22 @@ fn valid_segment(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn header_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
 }
 
+fn headers_have_auth(headers: &[(String, String)]) -> bool {
+    find_header(headers, auth::SIGNATURE).is_some()
+        || find_header(headers, auth::TIMESTAMP).is_some()
+        || find_header(headers, auth::NONCE).is_some()
+        || find_header(headers, auth::CLIENT_ID).is_some()
+}
+
 fn has_auth_headers(request: &Request) -> bool {
-    header_value(request, auth::SIGNATURE).is_some()
-        || header_value(request, auth::TIMESTAMP).is_some()
-        || header_value(request, auth::NONCE).is_some()
-        || header_value(request, auth::CLIENT_ID).is_some()
+    headers_have_auth(&request.headers)
 }
 
 #[cfg(target_os = "linux")]
@@ -836,7 +1360,17 @@ struct Request {
     body: String,
 }
 
-fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Refusal> {
+struct RequestHead {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    content_length: usize,
+    buffered: Vec<u8>,
+    header_end: usize,
+    deadline: Instant,
+}
+
+fn read_request_head(stream: &mut TcpStream) -> std::result::Result<RequestHead, Refusal> {
     let bad = || {
         (
             400,
@@ -901,21 +1435,46 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Refusal>
     if lengths.len() > 1 {
         return Err(bad());
     }
-    let length = match lengths.first() {
+    let content_length = match lengths.first() {
         Some((_, v)) => v.trim().parse::<usize>().map_err(|_| bad())?,
         None => 0,
     };
-    if length as u64 > MAX_BODY {
+    Ok(RequestHead {
+        method,
+        url,
+        headers,
+        content_length,
+        buffered: bytes,
+        header_end,
+        deadline,
+    })
+}
+
+fn read_request_body(
+    stream: &mut TcpStream,
+    head: RequestHead,
+    max_body: u64,
+    body_deadline: Instant,
+) -> std::result::Result<Request, Refusal> {
+    let bad = || {
+        (
+            400,
+            failure("bad_request", "invalid or incomplete HTTP request"),
+        )
+    };
+    if head.content_length as u64 > max_body {
         return Err((
             413,
             failure(
                 "too_large",
-                format!("the request body is larger than {MAX_BODY} bytes"),
+                format!("the request body is larger than {max_body} bytes"),
             ),
         ));
     }
-    while bytes.len() - header_end < length {
-        let remaining = deadline
+    let mut bytes = head.buffered;
+    let mut chunk = [0; 4096];
+    while bytes.len() - head.header_end < head.content_length {
+        let remaining = body_deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(bad)?;
@@ -928,13 +1487,13 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Refusal>
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
-    let body = std::str::from_utf8(&bytes[header_end..header_end + length])
+    let body = std::str::from_utf8(&bytes[head.header_end..head.header_end + head.content_length])
         .map_err(|_| bad())?
         .to_string();
     Ok(Request {
-        method,
-        url,
-        headers,
+        method: head.method,
+        url: head.url,
+        headers: head.headers,
         body,
     })
 }
@@ -950,6 +1509,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -1216,5 +1776,65 @@ mod tests {
                 .0,
             401
         );
+    }
+
+    #[test]
+    fn precheck_and_authorize_lan_agree_on_bad_timestamp_and_nonce() {
+        let temp = barge::testing::TempDir::new("barged-lan-shared-auth").unwrap();
+        let config = lan_config(&temp);
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(None)),
+            clock.clone(),
+        )
+        .unwrap();
+        let key = [0xab_u8; 32];
+        let client = daemon
+            .state_store()
+            .add_client("MacBook", &key, clock.now_unix_ms())
+            .unwrap();
+        let now_s = clock.now_unix_ms() / 1000;
+        let auth_ctx = daemon.auth_context();
+        let valid_nonce = "11".repeat(16);
+        let valid_sig = "22".repeat(32);
+
+        let cases = [
+            // Stale timestamp outside 60s window
+            (
+                (now_s.saturating_sub(120)).to_string(),
+                valid_nonce.clone(),
+                valid_sig.clone(),
+            ),
+            // Malformed nonce (wrong length)
+            (now_s.to_string(), "abcd".to_string(), valid_sig.clone()),
+            // Malformed signature (wrong length)
+            (now_s.to_string(), valid_nonce, "deadbeef".to_string()),
+        ];
+
+        for (ts, nonce, sig) in cases {
+            let headers = vec![
+                (auth::CLIENT_ID.to_string(), client.id.clone()),
+                (auth::TIMESTAMP.to_string(), ts),
+                (auth::NONCE.to_string(), nonce),
+                (auth::SIGNATURE.to_string(), sig),
+            ];
+            let req = Request {
+                method: "POST".to_string(),
+                url: "/v1/runs/upload".to_string(),
+                headers: headers.clone(),
+                body: "{}".to_string(),
+            };
+            let pre = auth_ctx
+                .precheck_caller(&headers, None, Surface::Lan)
+                .unwrap_err();
+            let full = auth_ctx
+                .authorize_caller(&req, None, Surface::Lan)
+                .unwrap_err();
+            assert_eq!(pre.0, 401);
+            assert_eq!(pre, full);
+        }
     }
 }
