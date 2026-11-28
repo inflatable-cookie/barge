@@ -303,7 +303,7 @@ impl DaemonClient {
             .with_config()
             .limit(u64::MAX)
             .read_to_string()
-            .map_err(|error| self.unreachable(error))?;
+            .map_err(|error| self.response_body_error(status, error))?;
         self.decode(status, &body, schema)
     }
 
@@ -320,13 +320,13 @@ impl DaemonClient {
         loop {
             line.clear();
             let count = reader.read_line(&mut line).map_err(|error| {
-                Error::new(
+                Error::after_response(
                     ErrorKind::Unreachable,
                     format!("cannot read run stream from {}: {error}", self.base),
                 )
             })?;
             if count == 0 {
-                return Err(Error::new(
+                return Err(Error::after_response(
                     ErrorKind::Unreachable,
                     "run stream ended before Finished",
                 ));
@@ -361,7 +361,7 @@ impl DaemonClient {
             let body = response
                 .body_mut()
                 .read_to_string()
-                .map_err(|error| self.unreachable(error))?;
+                .map_err(|error| self.response_body_error(status, error))?;
             return Err(self.refusal(status, &body));
         }
         Ok(response)
@@ -396,7 +396,7 @@ impl DaemonClient {
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(|error| self.unreachable(error))?;
+            .map_err(|error| self.response_body_error(status, error))?;
         Ok((status, body))
     }
 
@@ -428,7 +428,7 @@ impl DaemonClient {
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(|error| self.unreachable(error))?;
+            .map_err(|error| self.response_body_error(status, error))?;
         Ok((status, body))
     }
 
@@ -439,12 +439,25 @@ impl DaemonClient {
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(|error| self.unreachable(error))?;
+            .map_err(|error| self.response_body_error(status, error))?;
         Ok((status, body))
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
+    }
+
+    fn response_body_error(&self, status: u16, error: impl std::fmt::Display) -> Error {
+        if !(200..300).contains(&status) {
+            return self.refusal(status, &format!("response body could not be read: {error}"));
+        }
+        Error::after_response(
+            ErrorKind::Unreachable,
+            format!(
+                "cannot read HTTP {status} response from {}: {error}",
+                self.base
+            ),
+        )
     }
 
     /// A successful answer is decoded into its document only when the

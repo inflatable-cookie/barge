@@ -113,7 +113,11 @@ remote lease. The client looks up the machine in that lease's account and
 probes the daemon. Lookup and initial probe failures are `Connecting` when
 they prevent the client from attempting a wake. If the daemon is unreachable
 or reports asleep, the client enters `Waking`, sends Wake-on-LAN, and waits
-for it to answer. It probes the mirror for the base and recent ancestors,
+for it to answer. Transport failures before response headers arrive are retried
+until the machine answers or the wake timeout expires; daemon refusals,
+protocol errors and failures after response headers arrive return immediately.
+A wake timeout includes the last probe error.
+It probes the mirror for the base and recent ancestors,
 then uploads a bundle of missing history and any patch. When the mirror has the base,
 only a nonempty patch needs uploading. The client starts the run with the
 lease's slot and streams stages and raw output bytes. Return the lease once
