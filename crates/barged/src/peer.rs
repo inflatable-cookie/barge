@@ -503,11 +503,17 @@ mod tests {
         use barge::testing::TempDir;
         use std::os::unix::net::UnixListener;
 
-        // A unix socket path is limited to 103 bytes here, and this fixture used
-        // to spend all of them. `TempDir` gives a private folder that removes
-        // itself even when the test panics; the short label and socket name keep
-        // the whole path well inside the limit.
+        // Remote runs can place TMPDIR deep inside a build area. On Linux,
+        // address the socket through the open directory to fit in sun_path.
         let fixture = TempDir::new("wl").unwrap();
+        #[cfg(target_os = "linux")]
+        let (socket, _fixture_dir) = {
+            use std::os::fd::AsRawFd;
+            let dir = std::fs::File::open(fixture.path()).unwrap();
+            let socket = std::path::PathBuf::from(format!("/proc/self/fd/{}/s", dir.as_raw_fd()));
+            (socket, dir)
+        };
+        #[cfg(not(target_os = "linux"))]
         let socket = fixture.child("s");
         let listener = UnixListener::bind(&socket).unwrap();
 

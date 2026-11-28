@@ -9,6 +9,7 @@ pub mod link;
 pub mod pair;
 mod protocol;
 mod registry;
+mod run;
 mod state;
 mod wol;
 pub use daemon::{request_power, AssumeYes, Confirmation, DaemonClient};
@@ -30,6 +31,7 @@ pub use protocol::{
     RunStreamEventKind, RunUploadRequest, RunUploadResponse, State,
 };
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
+pub use run::{fetch_log, run_remote, run_remote_with_cancel, RunEvent};
 #[cfg(not(unix))]
 compile_error!("barge-machine requires Unix");
 

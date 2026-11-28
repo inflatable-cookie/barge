@@ -93,6 +93,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.container-status/1` | `leases: [container-lease-status]` | container status |
 | `barge.container-return/1` | `id: string` | container return |
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
+| `barge.run-result/1` | `result: run-result` | run remote |
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
 
 Survey items use `bytes: null` by default. The CLI measures non-system items
@@ -102,7 +103,7 @@ have `bytes: null`.
 
 ## Run documents
 
-`barge run resolve` reads a bare request object from stdin. The fields are
+`barge run resolve` and `barge run remote` read a bare request object from stdin. The fields are
 `platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback` and
 `owner`.
 
@@ -141,6 +142,12 @@ The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
 or `"budget_expired"`. The infrastructure stage is `"waking"`, `"syncing"`,
 `"toolchain"`, or `"running"`.
+
+`run remote` returns the result envelope for any confirmed outcome, including
+a nonzero command exit. Its retrievable log locations have the form
+`barge://<machine>/v1/runs/logs/<id>`. A client failure before it starts a
+remote run leaves both log fields empty. `run log` takes the JSON `log` object
+as one argument and writes raw bytes to stdout.
 
 ## Error documents
 
@@ -215,6 +222,9 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine-hold` | `machine: string`, `reason: string?` |
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial` |
 | `run-denial` | `kind: string` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?` |
+| `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
+| `run-area` | `id: string`, `bytes: int` |
 
 `doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
 

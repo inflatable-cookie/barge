@@ -2,6 +2,7 @@
 //! returning a slot.
 
 use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -9,7 +10,7 @@ use serde::Serialize;
 use super::machine_state::{self, HoldRecord, LeaseRecord, MachineState, SlotRecord, Unavailable};
 use super::targets::{validate_machine, Targets};
 use super::wait::{Queue, Waiter};
-use super::{DenyReason, RunOwner, RunRequest, Waiting};
+use super::{DenyReason, Platform, RunOwner, RunRequest, Waiting};
 use crate::lease_owner::{CheckoutLocation, OwnerState};
 use crate::{root, Barge, Error, Result};
 
@@ -22,6 +23,8 @@ pub struct MachineLease {
     id: String,
     machine: String,
     slot: u32,
+    platform: Platform,
+    state_dir: PathBuf,
     _hold: File,
 }
 
@@ -36,6 +39,16 @@ impl MachineLease {
 
     pub fn slot(&self) -> u32 {
         self.slot
+    }
+
+    /// The target platform declared when this lease was reserved.
+    pub fn platform(&self) -> &Platform {
+        &self.platform
+    }
+
+    /// The account that owns the lease and its machine registry.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     /// Every live handle carries a hold.
@@ -172,7 +185,7 @@ impl Barge {
         }
         Ok(MachineState::read(self.state_dir())?
             .select(matching, &request.source.repo)
-            .map(|(machine, _)| machine))
+            .map(|(target, _)| target.machine.as_str()))
     }
 
     pub(super) fn resolve_remote(
@@ -225,11 +238,12 @@ impl Barge {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
-        let (machine, slot) =
+        let (target, slot) =
             match records.select(targets.matching_remote(request), &request.source.repo) {
                 Ok(choice) => choice,
                 Err(unavailable) => return Ok(Err(unavailable)),
             };
+        let machine = &target.machine;
         request.owner.validate()?;
         match request.owner.state(self, None)? {
             OwnerState::Live => {}
@@ -263,6 +277,8 @@ impl Barge {
             id,
             machine: machine.to_owned(),
             slot,
+            platform: target.platform.clone(),
+            state_dir: state.to_owned(),
             _hold: hold,
         }))
     }

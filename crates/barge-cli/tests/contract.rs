@@ -139,6 +139,16 @@ fn check_remote_run_documents(
     );
     assert!(!fixture.state.join("lock").exists());
 
+    let remote = run_with_stdin(fixture, &["run", "remote", "--json"], &request.to_string());
+    assert!(remote.status.success(), "{}", stderr(&remote));
+    let document = parse_document(&remote);
+    assert_eq!(document["schema"], "barge.run-result/1");
+    let result = &document["data"]["result"];
+    assert_eq!(result["machine"], "build-pc");
+    assert_eq!(result["outcome"]["kind"], "infrastructure");
+    assert_eq!(result["outcome"]["stage"], "waking");
+    assert_eq!(status()["data"]["machine_leases"], json!([]));
+
     let barge = Barge::open_with(
         &fixture.state,
         Arc::new(FakeOs::new()),

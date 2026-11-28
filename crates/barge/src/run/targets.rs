@@ -31,7 +31,7 @@ pub(super) struct RemoteTarget {
     pub(super) machine: String,
     pub(super) max: u32,
     #[serde(deserialize_with = "remote_platform")]
-    platform: Platform,
+    pub(super) platform: Platform,
     #[serde(default)]
     capabilities: RemoteCapabilities,
 }
