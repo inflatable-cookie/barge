@@ -349,6 +349,8 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::time::{SystemTime, UNIX_EPOCH};
 
+        // macOS has no procfs directory-fd path. `/tmp` stays short even when
+        // TMPDIR is deep; the symlink points into the private fixture directory.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after the Unix epoch")
