@@ -29,8 +29,9 @@ The operator puts `run-targets.json` in the account state directory beside
 
 The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
 Each machine has one entry and a concrete `os-arch` platform. Use its
-registry identifier verbatim for the target and the hold commands. The library
-treats it as an opaque key and uses only the facts in this file. Omitted
+registry identifier verbatim for the target and the hold commands. A macOS guest
+declares `macos-arm64`; `barged` reports `macos` and `aarch64`, which match it.
+The library treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
 GiB. Positive VRAM requirements also require `gpu: true`. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
@@ -162,8 +163,10 @@ argument to `barge run log <ref>` to retrieve raw log bytes.
 
 The machine needs [`barged` installed](../install-barged.md) with
 `runs.enabled` and `runs.volume` set, and the named Barge volume registered
-and writable by its unprivileged user. Rust repositories also need that user's
-`rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
+and writable by its unprivileged user. A macOS guest runs the daemon as a launchd
+user agent; its [install steps](../install-barged.md#macos-guest) cover the
+volume, which must sit at its own mount point. Rust repositories also need that
+user's `rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
 access to the Barge account state and the volume's Barge root. Toolchain and
 dependency downloads also need writable Rustup and Cargo directories. The
 caller must use a paired identity or an allowlisted tailnet node. See

@@ -31,11 +31,18 @@ use barged::{
 };
 
 #[derive(Debug, Default)]
-struct RecordingBackend(Mutex<Vec<PowerActionKind>>);
+struct RecordingBackend {
+    calls: Mutex<Vec<PowerActionKind>>,
+    unsupported: bool,
+}
 
 impl PowerBackend for RecordingBackend {
+    fn supported(&self) -> bool {
+        !self.unsupported
+    }
+
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn barged::PowerTransition>> {
-        self.0.lock().unwrap().push(action);
+        self.calls.lock().unwrap().push(action);
         Ok(Box::new(barged::Settled))
     }
 
@@ -46,7 +53,7 @@ impl PowerBackend for RecordingBackend {
 
 impl RecordingBackend {
     fn called(&self) -> Vec<PowerActionKind> {
-        self.0.lock().unwrap().clone()
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -199,11 +206,11 @@ impl Harness {
             .as_bytes(),
         )
         .unwrap();
-        Self::start(temp, config, identity, false, None)
+        Self::start(temp, config, identity, false, None, Arc::default())
     }
 
     fn lan(temp: barge::testing::TempDir, config: Config, fail_mdns: bool) -> Self {
-        Self::start(temp, config, None, fail_mdns, None)
+        Self::start(temp, config, None, fail_mdns, None, Arc::default())
     }
 
     /// A combined daemon: LAN on loopback, and a tailnet listener on loopback
@@ -224,7 +231,7 @@ impl Harness {
             .as_bytes(),
         )
         .unwrap();
-        Self::start(temp, config, identity, false, Some(tailnet))
+        Self::start(temp, config, identity, false, Some(tailnet), Arc::default())
     }
 
     /// Wait until the tailnet listener is up, and return its address.
@@ -242,14 +249,39 @@ impl Harness {
         }
     }
 
+    /// A daemon, as `new` builds it, on a build whose power backend is unavailable.
+    fn unsupported_power() -> Self {
+        let temp = barge::testing::TempDir::new("barged-unsupported").unwrap();
+        let config = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","allowed_nodes":["macbook.tailnet.ts.net"],"state_dir":{}}}"#,
+                serde_json::to_string(temp.path()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let backend = RecordingBackend {
+            unsupported: true,
+            ..RecordingBackend::default()
+        };
+        Self::start(
+            temp,
+            config,
+            Some(PeerNode::new("n1", "macbook.tailnet.ts.net")),
+            false,
+            None,
+            Arc::new(backend),
+        )
+    }
+
     fn start(
         temp: barge::testing::TempDir,
         config: Config,
         identity: Option<PeerNode>,
         fail_mdns: bool,
         tailnet: Option<FakeTailnet>,
+        backend: Arc<RecordingBackend>,
     ) -> Self {
-        let backend = Arc::new(RecordingBackend::default());
         let clock = Arc::new(FakeClock::default());
         clock.at(1_000_000);
         let performer: Arc<dyn PowerBackend> = backend.clone();
@@ -521,6 +553,27 @@ fn the_backend_is_called_with_only_the_three_allowed_actions() {
             PowerActionKind::Shutdown
         ]
     );
+}
+
+#[test]
+fn power_on_a_build_without_a_backend_is_refused_as_unsupported_before_any_countdown() {
+    let harness = Harness::unsupported_power();
+    let error = harness.client.power(PowerActionKind::Sleep, 0).unwrap_err();
+    assert_eq!(error.kind(), barge_machine::ErrorKind::Refused);
+    assert!(error.message().contains("no power backend"), "{error}");
+    assert!(harness.controller.pending().is_none());
+    assert!(harness.backend.called().is_empty());
+
+    let body = r#"{"schema":"barge.power-request/1","action":"sleep","delay_s":0}"#;
+    let (status, answer) = harness.raw(&format!(
+        "POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    assert_eq!(status, 501, "{answer}");
+    assert!(answer.contains("\"unsupported\""), "{answer}");
+
+    // State still answers: only the power endpoints are unsupported.
+    assert!(harness.client.state().unwrap().pending.is_none());
 }
 
 #[test]
@@ -991,6 +1044,7 @@ fn lan_keeps_serving_while_tailscale_is_down_and_the_tailnet_listener_comes_up_l
         Some(PeerNode::new("n1", "macbook.tailnet.ts.net")),
         false,
         Some(tailnet.clone()),
+        Arc::default(),
     );
 
     // tailscaled has no address yet: the tailnet side is not up, and the LAN

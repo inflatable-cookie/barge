@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  barged as a launchd user agent: the macOS counterpart of barged.service.
+
+  launchd does not expand "~" or $HOME, so the install step substitutes the
+  placeholder (docs/install-barged.md#macos-guest):
+    sed "s|__HOME__|$HOME|g" packaging/barged/com.barge.barged.plist \
+      > ~/Library/LaunchAgents/com.barge.barged.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.barge.barged</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/barged</string>
+    <string>--config</string>
+    <string>__HOME__/.config/barged/config.json</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Restart after any exit, as the systemd unit's Restart=on-failure does. -->
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/barged.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/barged.log</string>
+</dict>
+</plist>

@@ -1,9 +1,10 @@
-# Install `barged` on a Linux PC
+# Install `barged`
 
-`barged` is the small daemon that lets the Mac's `barge` CLI see a Linux PC's
-state and put it to sleep, restart it or shut it down. This guide sets up the
-daemon on the PC and pairs it with the Mac. The test suite does not run these
-steps. The design it installs is in
+`barged` is the small daemon that lets the Mac's `barge` CLI see a machine's
+state and run work there. On Linux it also puts the machine to sleep, restarts
+it or shuts it down. Steps 1 to 6 set it up on a Linux PC and pair it with the
+Mac. The [macOS guest](#macos-guest) section at the end does the same for a
+macOS VM. The test suite does not run these steps. The design it installs is in
 [machines](knowledge/machines.md#protocol-and-trust).
 
 On an rpm-ostree image, do not layer a package for this: a user-installed
@@ -40,8 +41,8 @@ The explicit container build uses `/tmp/build/release/barged` inside the
 container. An `oxide build --release` on the host uses Oxide-managed build
 storage, so do not assume a `target/release/barged` path for that build.
 
-The daemon uses logind over D-Bus on Linux. Its macOS build reports state but
-has no power backend.
+The daemon uses logind over D-Bus on Linux. Its macOS build reports state and
+runs work, but has no power backend; see the [macOS guest](#macos-guest).
 
 ## 3. Configure authentication
 
@@ -235,6 +236,125 @@ curl http://pc.example.ts.net:9777/v1/state
 - **`barge machine status pc` says unreachable.** The Mac cannot reach the
   daemon. It is never reported as asleep: asleep has to be observed, and an
   absent daemon has not been.
+
+## macOS guest
+
+A macOS guest, such as a Tart VM on the host Mac, runs `barged` as a per-user
+launchd agent, the counterpart of the systemd unit above. The host starts and
+stops the guest, so the guest has no power backend: sleep, restart and shutdown
+answer `501 unsupported`. The guest's state, pairing and remote runs work as on
+Linux. Tart appears below as an example only; any logged-in macOS guest on the
+LAN is set up the same way.
+
+A user agent runs only while its user is logged in. Turn on automatic login for
+the guest's account and turn screen locking off, so the agent is always running
+and display runs can use the guest.
+
+### 1. Build and install the binaries
+
+On the guest, install Rust with `rustup` and Xcode's command line tools (for
+`git`). From a checkout, the first build fetches the toolchain pinned in
+`rust-toolchain.toml`:
+
+```sh
+cargo build --release --locked -p barged -p barge-cli
+mkdir -p ~/.local/bin ~/.config/barged
+install -m 0755 target/release/barged target/release/barge ~/.local/bin/
+```
+
+Both binaries sit in `~/.local/bin`. The launch agent does not read your shell
+profile, so `barged` finds `rustup` through `~/.cargo/bin` as the runs executor
+expects.
+
+### 2. Install the launch agent
+
+launchd does not expand `~`, so substitute the home folder into the packaged
+plist:
+
+```sh
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+sed "s|__HOME__|$HOME|g" packaging/barged/com.barge.barged.plist \
+  > ~/Library/LaunchAgents/com.barge.barged.plist
+plutil -lint ~/Library/LaunchAgents/com.barge.barged.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged.plist
+```
+
+The agent starts now and at every login, and launchd restarts it after an exit.
+Logs go to `~/Library/Logs/barged.log`. After changing the binary or the config,
+restart it with `launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`. Stop
+and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
+`rm ~/Library/LaunchAgents/com.barge.barged.plist`.
+
+### 3. Configure, with runs and a registered volume
+
+Use the guest's address on the host's network, found with
+`ipconfig getifaddr en0`. Runs are opt-in and need a Barge volume that is
+registered in the guest.
+
+```json
+{
+  "listen": "192.0.2.30:9777",
+  "mode": "lan",
+  "name": "macOS guest",
+  "runs": {"enabled": true, "volume": "Builds"}
+}
+```
+
+Barge registers a volume only at its own mount point, and refuses a folder
+inside another volume. Add an APFS volume to the guest's container, mount it at
+`/Volumes/Builds`, make it writable by the guest's user, and register it:
+
+```sh
+barge volume register --name Builds --mount /Volumes/Builds
+barge volume status Builds
+```
+
+Barge keeps its volume record under `<mount>/.barge`, so the mount must be
+writable by the user the agent runs as. Repositories that pin a toolchain also
+need the guest's `rustup` in `~/.cargo/bin`.
+
+### 4. Pair from the host
+
+The guest does not advertise over mDNS, so `barge machine discover` will not
+find it. Register it by address, and approve the pairing in the guest's own
+terminal, because the desktop-notification path is not available on macOS:
+
+```sh
+barge machine add "macOS guest" --name guest --hostname 192.0.2.30 \
+  --wake-command '["tart", "run", "--no-graphics", "barge-guest"]'
+barge machine pair guest          # prints the 6-digit code and waits
+```
+
+In the guest:
+
+```sh
+~/.local/bin/barged pair --approve --config ~/.config/barged/config.json
+```
+
+`--wake-command` is the Tart example. It starts the guest when the host needs
+it, as the wake command does for any machine
+([machines](knowledge/machines.md#protocol-and-trust)). Use the command your
+hypervisor provides, or omit `--wake-command` for a guest that is always
+running.
+
+### 5. Declare the guest as a display target
+
+On the host, add the guest to `run-targets.json` in the account state directory
+([runs](knowledge/runs.md#targets)). Its platform is `macos-arm64`, it takes one
+slot, and it declares the display capability, so display runs go there while
+the host is locked:
+
+```json
+{
+  "remote": [
+    {"machine": "guest", "platform": "macos-arm64", "max": 1,
+     "capabilities": {"display": true}}
+  ]
+}
+```
+
+`machine` is the registry name from step 4. Check the result with
+`barge machine status guest`, which should report `lan`.
 
 ## Removing it
 

@@ -360,10 +360,13 @@ the descriptor-relative open, lock and rename helpers. Linux reads mountinfo and
 resolves the source device through `/dev/disk/by-uuid`; free space uses `statvfs`.
 See [volume registration](resources.md#volume-registration) for its mount limits.
 
-`barged` targets Linux: its power backend is logind over D-Bus, so sleep,
-restart and shutdown exist only there. The daemon and its tests still build and
-run on macOS so the workspace checks cover them; state and its HTTP protocol do
-not depend on the platform.
+`barged` runs on Linux and macOS. Its power backend is logind over D-Bus, so
+sleep, restart and shutdown exist only on Linux. On macOS the daemon serves
+state, pairing and [remote runs](runs.md#remote-execution) as a launchd user
+agent ([install guide](../install-barged.md#macos-guest)). Both power endpoints
+answer `501 unsupported`, because a macOS guest is started and stopped from the
+host. mDNS advertisement and desktop notifications are Linux-only, so a macOS
+guest is registered by address. The daemon and its tests build and run on macOS.
 
 ## Testing
 
