@@ -47,7 +47,7 @@ Display requests use a separate order. A matching, enabled host with an unlocked
 console and a free display slot comes first; otherwise a matching remote display
 target is used. When the host is free and a matching remote display target is
 declared, the operator choice seam chooses the host or remote, even if the remote
-is full. The default chooses the host, including on timeout. With no matching
+is full. During resolution, the menu-bar app asks whether to use this Mac or the VM. A third action allows this Mac for an hour without further prompts. The account-local request expires after 30 seconds; no answer, including when the app is absent, selects the host. Preview remains immediate and assumes the host. With no matching
 remote target no choice is requested. `remote_only` excludes the host.
 The macOS probe reads the console session lock flag; a missing flag means
 unlocked, and a missing session or unsupported platform is unavailable. If no

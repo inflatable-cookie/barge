@@ -30,10 +30,10 @@ pub enum DisplayChoice {
 
 /// A choice provider must return within `timeout`; no answer selects the host.
 pub trait OperatorChoice {
-    fn choose(&self, timeout: Duration) -> Option<DisplayChoice>;
+    fn choose(&self, request: &RunRequest, timeout: Duration) -> Option<DisplayChoice>;
 }
 
-/// The system console and phase 1a default choice.
+/// The system console probe and immediate host choice for previews.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultDisplay;
 impl DisplayLock for DefaultDisplay {
@@ -42,7 +42,7 @@ impl DisplayLock for DefaultDisplay {
     }
 }
 impl OperatorChoice for DefaultDisplay {
-    fn choose(&self, _: Duration) -> Option<DisplayChoice> {
+    fn choose(&self, _: &RunRequest, _: Duration) -> Option<DisplayChoice> {
         Some(DisplayChoice::Host)
     }
 }
@@ -146,7 +146,10 @@ impl Barge {
         let prefer_host = if host == HostAvailability::Free
             && targets.matching_remote(request).next().is_some()
         {
-            choice.choose(CHOICE_TIMEOUT).unwrap_or(DisplayChoice::Host) == DisplayChoice::Host
+            choice
+                .choose(request, CHOICE_TIMEOUT)
+                .unwrap_or(DisplayChoice::Host)
+                == DisplayChoice::Host
         } else {
             true
         };
