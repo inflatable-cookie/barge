@@ -203,6 +203,37 @@ fn last_hold_releases_without_releasing_the_reservation() {
 }
 
 #[test]
+fn repeats_promote_held_leases_but_never_demote_persistent_ones() {
+    let fixture = Fixture::new();
+    let barge = &fixture.barge;
+    declare(barge, &[("effigy", 1)]);
+    let held_request = ContainerLeaseRequest {
+        hold: true,
+        ..request("repeat", &fixture.home)
+    };
+    let held = lease(barge, &held_request);
+    let id = held.id().to_owned();
+
+    // An ordinary repeat promotes the reservation. Releasing the original
+    // held handle must not make the now-persistent lease eligible for teardown.
+    let persistent = lease(barge, &request("repeat", &fixture.home));
+    assert_eq!(persistent.id(), id);
+    assert!(!persistent.is_held());
+    drop(held);
+    assert!(barge.container_status().unwrap()[0].ended.is_none());
+
+    // A temporary hold on a persistent lease does not change its lifecycle,
+    // and another ordinary repeat leaves it persistent too.
+    let temporary = lease(barge, &held_request);
+    assert_eq!(temporary.id(), id);
+    assert!(temporary.is_held());
+    drop(temporary);
+    assert!(barge.container_status().unwrap()[0].ended.is_none());
+    assert_eq!(lease(barge, &request("repeat", &fixture.home)).id(), id);
+    assert!(barge.container_status().unwrap()[0].ended.is_none());
+}
+
+#[test]
 fn a_missing_hold_file_leaves_the_lease_reserved() {
     let fixture = Fixture::new();
     let barge = &fixture.barge;
