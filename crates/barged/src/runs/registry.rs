@@ -401,6 +401,7 @@ mod tests {
                 location: "/v1/runs/logs/r1".to_string(),
             },
             area: None,
+            outputs: Vec::new(),
         }
     }
 

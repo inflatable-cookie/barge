@@ -87,6 +87,8 @@ usage: barge run remote [--json]
   run remote                            run a JSON request from stdin on a remote machine
 usage: barge run log <ref>
   run log <ref>                         fetch raw log bytes using the JSON log reference
+usage: barge run output [--json] <ref> <path> <dest>
+  run output <ref> <path> <dest>        copy a collected output, verified, to dest
 usage: barge run status [--json]
   run status                            show machine leases and operator holds
 usage: barge scratch <command>
@@ -401,6 +403,10 @@ mod tests {
             (&["run", "resolve"], "usage: barge run resolve [--json]"),
             (&["run", "remote"], "usage: barge run remote [--json]"),
             (&["run", "log"], "usage: barge run log <ref>"),
+            (
+                &["run", "output"],
+                "usage: barge run output [--json] <ref> <path> <dest>",
+            ),
             (&["run", "status"], "usage: barge run status [--json]"),
             (&["scratch"], "usage: barge scratch <command>"),
             (&["doctor"], "usage: barge doctor [--json]"),

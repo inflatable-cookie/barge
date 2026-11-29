@@ -4,19 +4,25 @@
 pub mod exec;
 mod git;
 mod logs;
+mod outputs;
 pub(crate) mod registry;
+
+pub(crate) use logs::RetainedOutput;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use barge::run::{AreaUse, LogRef, Platform, RunOutcome, RunResult, RunStage};
+use barge::run::{
+    missing_outputs, validate_outputs, AreaUse, LogRef, OutputRecord, Platform, RunOutcome,
+    RunResult, RunStage,
+};
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
     auth, base64, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse,
@@ -59,6 +65,7 @@ struct PipelineOutput {
     tree: String,
     toolchain: Option<String>,
     area: Option<AreaUse>,
+    outputs: Vec<OutputRecord>,
 }
 
 struct PreparedRun {
@@ -103,6 +110,7 @@ pub struct RunManager {
     barge_override: Option<Barge>,
     machine_name: String,
     log_retention_s: u64,
+    outputs_max_bytes: u64,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
     registry: Arc<RunRegistry>,
@@ -129,6 +137,7 @@ impl RunManager {
             barge_override: None,
             machine_name,
             log_retention_s: config.log_retention_s,
+            outputs_max_bytes: config.outputs_max_bytes,
             clock,
             host_env: HostEnv::from_process(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
@@ -309,6 +318,7 @@ impl RunManager {
             ));
         }
         exec::validate_caller_env(&request.env).map_err(|e| RunError::BadRequest(e.to_string()))?;
+        self.validate_outputs(&request)?;
 
         let now = self.clock.now_unix_ms();
         // Refuse a reused request_id whose on-disk log metadata already exists.
@@ -403,31 +413,67 @@ impl RunManager {
         }
     }
 
-    /// Handle `GET /v1/runs/logs/<id>`.
-    pub fn fetch_log(&self, request_id: &str) -> std::result::Result<RunLogResponse, RunError> {
-        let volume = self.require_enabled()?;
-        validate_request_id(request_id)?;
-        let barge = self.open_barge()?;
-        let logs_area = declare_area(&barge, volume, LOGS_AREA)?;
-        let logs_root = match logs_area.resolve(LOGS_ROOT_ID) {
-            Ok(root) => root,
-            Err(error) if error.kind() == BargeErrorKind::NotFound => {
-                return Err(RunError::NotFound(format!(
-                    "no log retained for run {request_id:?}"
-                )));
-            }
-            Err(error) => {
-                return Err(RunError::Internal(format!(
-                    "cannot open logs area: {error}"
+    /// Refuse declared outputs that are malformed or exceed the daemon's cap,
+    /// before the run is registered.
+    fn validate_outputs(&self, request: &RunStartRequest) -> std::result::Result<(), RunError> {
+        validate_outputs(&request.outputs, request.outputs_max_bytes)
+            .map_err(|e| RunError::BadRequest(e.to_string()))?;
+        match request.outputs_max_bytes {
+            Some(total) if !request.outputs.is_empty() && total > self.outputs_max_bytes => {
+                Err(RunError::BadRequest(format!(
+                    "outputs_max_bytes {total} exceeds this daemon's runs.outputs_max_bytes limit of {}",
+                    self.outputs_max_bytes
                 )))
             }
-        };
-        let store = LogStore::new(logs_root.path, self.log_retention_s);
+            _ => Ok(()),
+        }
+    }
+
+    /// The store holding retained logs and outputs for this account's volume.
+    fn retained_logs(&self, request_id: &str) -> std::result::Result<LogStore, RunError> {
+        let volume = self.require_enabled()?;
+        let barge = self.open_barge()?;
+        let logs_area = declare_area(&barge, volume, LOGS_AREA)?;
+        match logs_area.resolve(LOGS_ROOT_ID) {
+            Ok(root) => Ok(LogStore::new(root.path, self.log_retention_s)),
+            Err(error) if error.kind() == BargeErrorKind::NotFound => Err(RunError::NotFound(
+                format!("no log retained for run {request_id:?}"),
+            )),
+            Err(error) => Err(RunError::Internal(format!(
+                "cannot open logs area: {error}"
+            ))),
+        }
+    }
+
+    /// Handle `GET /v1/runs/logs/<id>`.
+    pub fn fetch_log(&self, request_id: &str) -> std::result::Result<RunLogResponse, RunError> {
+        validate_request_id(request_id)?;
+        let store = self.retained_logs(request_id)?;
         let now = self.clock.now_unix_ms();
         store
             .fetch(request_id, now)
             .map_err(|e| RunError::Internal(e.to_string()))?
             .ok_or_else(|| RunError::NotFound(format!("no log retained for run {request_id:?}")))
+    }
+
+    /// Handle `GET /v1/runs/outputs/<id>/<index>`: the collected output, opened
+    /// for streaming.
+    pub(crate) fn fetch_output(
+        &self,
+        request_id: &str,
+        index: usize,
+    ) -> std::result::Result<RetainedOutput, RunError> {
+        validate_request_id(request_id)?;
+        let store = self.retained_logs(request_id)?;
+        let now = self.clock.now_unix_ms();
+        store
+            .fetch_output(request_id, index, now)
+            .map_err(|e| RunError::Internal(e.to_string()))?
+            .ok_or_else(|| {
+                RunError::NotFound(format!(
+                    "no output {index} collected for run {request_id:?}"
+                ))
+            })
     }
 
     /// Hold the machine awake for one run. If the lock is refused, the run is
@@ -485,6 +531,7 @@ impl RunManager {
                 tree: failure.tree,
                 toolchain: None,
                 area: failure.area,
+                outputs: missing_outputs(&request.outputs),
             },
             Err(_) => PipelineOutput {
                 outcome: RunOutcome::Infrastructure {
@@ -494,12 +541,14 @@ impl RunManager {
                 tree: String::new(),
                 toolchain: None,
                 area: None,
+                outputs: missing_outputs(&request.outputs),
             },
         };
 
         let finished_ms = self.clock.now_unix_ms();
+        let outputs = output.outputs;
         let log = match lock(&log_writer).take() {
-            Some(writer) => writer.finish(finished_ms),
+            Some(writer) => writer.finish(finished_ms, outputs.clone()),
             None => LogRef {
                 digest: format!("sha256:{}", auth::hex(&Sha256::digest([]))),
                 location: LogStore::location_for(&request.request_id),
@@ -528,6 +577,7 @@ impl RunManager {
             outcome: output.outcome,
             log,
             area: output.area,
+            outputs,
         };
         handle.finish(finished_ms, result);
     }
@@ -658,6 +708,7 @@ impl RunManager {
                 tree: verified_tree,
                 toolchain: None,
                 area: area_use(&builds_area, &build_root_id),
+                outputs: missing_outputs(&request.outputs),
             });
         }
 
@@ -684,6 +735,7 @@ impl RunManager {
                     tree: verified_tree,
                     toolchain: None,
                     area: area_use(&builds_area, &build_root_id),
+                    outputs: missing_outputs(&request.outputs),
                 });
             }
             Err(ToolchainFailure::Infrastructure(reason)) => {
@@ -726,6 +778,9 @@ impl RunManager {
             },
         );
 
+        // Collected before the build hold is released, so no other run can
+        // reuse the checkout meanwhile.
+        let outputs = collect_outputs(log_writer, &checkout_dir, request);
         drop(build_hold);
         let area = area_use(&builds_area, &build_root_id);
         Ok(PipelineOutput {
@@ -733,7 +788,28 @@ impl RunManager {
             tree: verified_tree,
             toolchain,
             area,
+            outputs,
         })
+    }
+}
+
+/// Collects the request's declared outputs from the finished checkout. Without
+/// a retained record, nothing can be kept, so they are reported missing.
+fn collect_outputs(
+    log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    checkout: &Path,
+    request: &RunStartRequest,
+) -> Vec<OutputRecord> {
+    let guard = lock(log_writer);
+    match (guard.as_ref(), request.outputs_max_bytes) {
+        (Some(writer), Some(total)) => outputs::collect(
+            writer.store(),
+            writer.request_id(),
+            checkout,
+            &request.outputs,
+            total,
+        ),
+        _ => missing_outputs(&request.outputs),
     }
 }
 

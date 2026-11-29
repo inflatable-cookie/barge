@@ -17,13 +17,16 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use barge::run::{RunOutcome, RunOwner, RunResult, RunStage};
+use barge::run::{
+    OutputRecord, OutputSpec, OutputStatus, RunOutcome, RunOwner, RunResult, RunStage,
+};
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::{
     auth, base64, DaemonError, PowerActionKind, PowerRequest, RunCancelRequest, RunCancelResponse,
     RunFinishResponse, RunHaveRequest, RunHaveResponse, RunLogResponse, RunStartRequest,
     RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    RUN_OUTPUT_SHA256_HEADER,
 };
 use barged::{
     Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
@@ -143,6 +146,16 @@ impl TestServer {
         host_env: Option<HostEnv>,
         power: Arc<dyn PowerBackend>,
     ) -> Self {
+        Self::start_configured(runs_enabled, log_retention_s, host_env, power, 1 << 30)
+    }
+
+    fn start_configured(
+        runs_enabled: bool,
+        log_retention_s: u64,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        outputs_max_bytes: u64,
+    ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -169,6 +182,7 @@ impl TestServer {
             volume: runs_enabled.then(|| "Builds".to_string()),
             barge_state_dir: Some(barge_state),
             log_retention_s,
+            outputs_max_bytes,
         };
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
@@ -245,6 +259,39 @@ impl TestServer {
     fn post_json<Req: serde::Serialize>(&self, path: &str, doc: &Req) -> (u16, String) {
         let bytes = serde_json::to_vec(doc).unwrap();
         self.request("POST", path, Some(&bytes))
+    }
+
+    /// A GET whose body is raw bytes, with its headers in lower case.
+    fn get_raw(&self, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        let mut stream = TcpStream::connect(self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap();
+        let head = String::from_utf8_lossy(&response[..split]).into_owned();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let headers = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+            .collect();
+        (status, headers, response[split + 4..].to_vec())
     }
 
     fn stream_events(&self, path: &str) -> (u16, Vec<RunStreamEvent>) {
@@ -1778,4 +1825,343 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
     let (status, body) = server.request("GET", "/v1/state", None);
     assert_eq!(status, 200, "{body}");
     drop(held);
+}
+
+fn output(path: &str, max_bytes: u64) -> OutputSpec {
+    OutputSpec {
+        path: path.to_owned(),
+        max_bytes,
+    }
+}
+
+fn sha_of(bytes: &[u8]) -> String {
+    format!("sha256:{}", auth::hex(&Sha256::digest(bytes)))
+}
+
+fn collected(path: &str, bytes: &[u8]) -> OutputRecord {
+    OutputRecord {
+        path: path.to_owned(),
+        status: OutputStatus::Collected,
+        bytes: Some(bytes.len() as u64),
+        sha256: Some(sha_of(bytes)),
+    }
+}
+
+fn with_status(path: &str, status: OutputStatus) -> OutputRecord {
+    OutputRecord {
+        path: path.to_owned(),
+        status,
+        bytes: None,
+        sha256: None,
+    }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+        .unwrap()
+}
+
+/// A run whose command is `/bin/sh -c <script> <args>`, so a test can write
+/// files into the checkout the command runs in.
+fn shell_run(
+    request_id: &str,
+    repo: &str,
+    fixture: &GitFixture,
+    script: &str,
+    args: &[&str],
+    outputs: Vec<OutputSpec>,
+    total: Option<u64>,
+) -> RunStartRequest {
+    let mut command = vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+    command.extend(args.iter().map(|arg| arg.to_string()));
+    let mut request = RunStartRequest::new(
+        request_id,
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        command,
+        BTreeMap::new(),
+        10_000,
+        0,
+        owner(),
+    );
+    request.outputs = outputs;
+    request.outputs_max_bytes = total;
+    request
+}
+
+fn upload_bundle(server: &TestServer, request_id: &str, repo: &str, fixture: &GitFixture) {
+    let (status, body) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            request_id,
+            repo,
+            Some(base64::encode(&fixture.bundle)),
+            None,
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
+fn run_and_wait(server: &TestServer, request: &RunStartRequest) -> RunResult {
+    let (status, body) = server.post_json("/v1/runs/start", request);
+    assert_eq!(status, 202, "{body}");
+    server.wait_for_result(&request.request_id)
+}
+
+/// Every file under `dir` whose name ends with `suffix`.
+fn files_ending_with(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.to_string_lossy().ends_with(suffix) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn declared_outputs_are_collected_after_a_failed_run_and_served_with_their_digest() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-collected.git";
+    upload_bundle(&server, "upload-collected", repo, &fixture);
+
+    let request = shell_run(
+        "run-collected",
+        repo,
+        &fixture,
+        "printf 'BIN-PAYLOAD' > app.bin; printf '{\"ok\":true}' > receipt.json; exit 3",
+        &[],
+        vec![output("app.bin", 1024), output("receipt.json", 1024)],
+        Some(4096),
+    );
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 3 });
+    let payload: &[u8] = b"BIN-PAYLOAD";
+    let receipt: &[u8] = b"{\"ok\":true}";
+    assert_eq!(
+        result.outputs,
+        vec![
+            collected("app.bin", payload),
+            collected("receipt.json", receipt)
+        ]
+    );
+
+    let (status, headers, body) = server.get_raw("/v1/runs/outputs/run-collected/0");
+    assert_eq!(status, 200);
+    assert_eq!(body, payload);
+    assert_eq!(
+        header(&headers, "content-length"),
+        payload.len().to_string()
+    );
+    assert_eq!(header(&headers, RUN_OUTPUT_SHA256_HEADER), sha_of(payload));
+
+    let (status, _, body) = server.get_raw("/v1/runs/outputs/run-collected/1");
+    assert_eq!(status, 200);
+    assert_eq!(body, receipt);
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-collected/2").0, 404);
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-collected/one").0, 404);
+}
+
+#[test]
+fn each_undeliverable_output_gets_its_own_status_and_the_run_outcome_is_unchanged() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-statuses.git";
+    upload_bundle(&server, "upload-statuses", repo, &fixture);
+
+    // A file outside the work tree, which a symlink in the tree points at.
+    let secret = server._temp.child("secret.txt");
+    fs::write(&secret, "outside the tree").unwrap();
+    let script = concat!(
+        "printf ok > ok.bin;",
+        "head -c 300 /dev/zero > big.bin;",
+        "mkdir dir.d;",
+        "ln -s \"$0\" escape.bin;",
+        "ln -s ok.bin link.bin;",
+    );
+    let request = shell_run(
+        "run-statuses",
+        repo,
+        &fixture,
+        script,
+        &[secret.to_str().unwrap()],
+        vec![
+            output("ok.bin", 100),
+            output("big.bin", 100),
+            output("dir.d", 100),
+            output("escape.bin", 100),
+            output("missing.bin", 100),
+            output("link.bin", 100),
+        ],
+        Some(1000),
+    );
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(
+        result.outputs,
+        vec![
+            collected("ok.bin", b"ok"),
+            with_status("big.bin", OutputStatus::TooLarge),
+            with_status("dir.d", OutputStatus::NotRegular),
+            with_status("escape.bin", OutputStatus::OutsideTree),
+            with_status("missing.bin", OutputStatus::Missing),
+            with_status("link.bin", OutputStatus::NotRegular),
+        ]
+    );
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-statuses/0").0, 200);
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-statuses/1").0, 404);
+}
+
+#[test]
+fn the_total_cap_marks_the_file_that_crosses_it_and_every_later_one_too_large() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-total.git";
+    upload_bundle(&server, "upload-total", repo, &fixture);
+
+    // The third file would fit in what is left, but the cap is already spent.
+    let request = shell_run(
+        "run-total",
+        repo,
+        &fixture,
+        "head -c 60 /dev/zero > a.bin; head -c 60 /dev/zero > b.bin; head -c 10 /dev/zero > c.bin",
+        &[],
+        vec![
+            output("a.bin", 100),
+            output("b.bin", 100),
+            output("c.bin", 100),
+        ],
+        Some(100),
+    );
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(
+        result.outputs,
+        vec![
+            collected("a.bin", &[0_u8; 60]),
+            with_status("b.bin", OutputStatus::TooLarge),
+            with_status("c.bin", OutputStatus::TooLarge),
+        ]
+    );
+}
+
+#[test]
+fn requests_with_bad_outputs_are_refused_before_the_run_starts() {
+    // The daemon's limit is 100 bytes in total.
+    let server = TestServer::start_configured(true, 60, None, Arc::new(NoPower), 100);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-refused.git";
+    upload_bundle(&server, "upload-refused", repo, &fixture);
+
+    let cases = [
+        ("no total cap", vec![output("a.bin", 10)], None),
+        (
+            "total over the daemon limit",
+            vec![output("a.bin", 10)],
+            Some(101),
+        ),
+        ("parent escape", vec![output("../a.bin", 10)], Some(50)),
+        ("absolute path", vec![output("/etc/hosts", 10)], Some(50)),
+        ("dot part", vec![output("./a.bin", 10)], Some(50)),
+        ("trailing slash", vec![output("a.bin/", 10)], Some(50)),
+        (
+            "duplicate path",
+            vec![output("a.bin", 10), output("a.bin", 10)],
+            Some(50),
+        ),
+    ];
+    for (index, (case, outputs, total)) in cases.into_iter().enumerate() {
+        let request_id = format!("refused-{index}");
+        let request = shell_run(
+            &request_id,
+            repo,
+            &fixture,
+            "printf x > a.bin",
+            &[],
+            outputs,
+            total,
+        );
+        let (status, body) = server.post_json("/v1/runs/start", &request);
+        assert_eq!(status, 400, "{case}: {body}");
+        let error: DaemonError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.error, "bad_request", "{case}");
+        let (status, _) = server.request("GET", &format!("/v1/runs/{request_id}/result"), None);
+        assert_eq!(status, 404, "{case} must not register the run");
+    }
+}
+
+#[test]
+fn a_run_that_never_reaches_its_command_reports_its_outputs_missing() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-sync.git";
+    upload_bundle(&server, "upload-sync", repo, &fixture);
+
+    let mut request = shell_run(
+        "run-sync",
+        repo,
+        &fixture,
+        "printf x > a.bin",
+        &[],
+        vec![output("a.bin", 10)],
+        Some(10),
+    );
+    request.expected_tree = "0".repeat(40);
+    let result = run_and_wait(&server, &request);
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ..
+        }
+    ));
+    assert_eq!(
+        result.outputs,
+        vec![with_status("a.bin", OutputStatus::Missing)]
+    );
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-sync/0").0, 404);
+}
+
+#[test]
+fn retained_outputs_are_pruned_with_their_log() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let repo = "https://example.invalid/outputs-prune.git";
+    upload_bundle(&server, "upload-prune", repo, &fixture);
+
+    let request = shell_run(
+        "run-prune",
+        repo,
+        &fixture,
+        "printf kept > kept.bin",
+        &[],
+        vec![output("kept.bin", 100)],
+        Some(100),
+    );
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outputs, vec![collected("kept.bin", b"kept")]);
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-prune/0").0, 200);
+    assert!(!files_ending_with(&server.volume_mount, ".output").is_empty());
+
+    server.clock.advance_ms(61_000);
+    assert_eq!(server.get_raw("/v1/runs/outputs/run-prune/0").0, 404);
+    assert_eq!(server.request("GET", &result.log.location, None).0, 404);
+    assert!(
+        files_ending_with(&server.volume_mount, ".output").is_empty(),
+        "output bytes must go with the log"
+    );
 }

@@ -1,5 +1,6 @@
 {
   "listen": "100.101.102.103:9777",
   "allowed_nodes": ["laptop.example.ts.net"],
-  "tailscale_socket": "/var/run/tailscale/tailscaled.sock"
+  "tailscale_socket": "/var/run/tailscale/tailscaled.sock",
+  "runs": {"enabled": false, "log_retention_s": 604800, "outputs_max_bytes": 1073741824}
 }

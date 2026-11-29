@@ -15,7 +15,10 @@
 mod support;
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
+use std::thread;
 
 use support::{
     parse_document, register_machine, run_with_stdin, stderr, stdout, stub_daemon_routes, Contract,
@@ -54,6 +57,111 @@ fn fixture() -> Fixture {
     std::fs::create_dir_all(fixture.mount.join("caches/cargo/registry")).unwrap();
     std::fs::create_dir_all(fixture.mount.join("archives")).unwrap();
     fixture
+}
+
+/// `barge run output` fetches a collected output from a loopback daemon and
+/// writes it once it matches the size and digest the daemon recorded.
+fn check_run_output_document() {
+    const PAYLOAD: &[u8] = b"collected payload";
+    // The SHA-256 of `PAYLOAD`, computed outside this code.
+    const DIGEST: &str = "sha256:da0592228c0c0233ed8d484aefdc8b64803d2d9a97235dbc7314938b8a50dd77";
+    let fixture = Fixture::new();
+    let result = json!({
+        "schema": "barge.run-finish/1",
+        "request_id": "run-1",
+        "result": {
+            "machine": "pc",
+            "platform": {"os": "linux", "arch": "x86_64"},
+            "repo": "https://example.test/project.git",
+            "base": "base",
+            "patch_digest": null,
+            "tree": "tree",
+            "toolchain": null,
+            "command": ["make"],
+            "started_ms": 1,
+            "finished_ms": 2,
+            "waking_ms": null,
+            "outcome": {"kind": "exited", "code": 0},
+            "log": {"digest": DIGEST, "location": "/v1/runs/logs/run-1"},
+            "area": null,
+            "outputs": [
+                {"path": "app.bin", "status": "collected", "bytes": PAYLOAD.len(), "sha256": DIGEST}
+            ]
+        }
+    })
+    .to_string();
+    let port = serve_run_daemon(vec![
+        (
+            "/v1/runs/run-1/result".to_string(),
+            result.into_bytes(),
+            vec![],
+        ),
+        (
+            "/v1/runs/outputs/run-1/0".to_string(),
+            PAYLOAD.to_vec(),
+            vec![("x-barge-output-sha256".to_string(), DIGEST.to_string())],
+        ),
+    ]);
+    register_machine(&fixture, port);
+
+    let reference = json!({"digest": DIGEST, "location": "barge://pc/v1/runs/logs/run-1"});
+    let dest = fixture.home.join("app.bin");
+    let output = fixture.run(&[
+        "run",
+        "output",
+        "--json",
+        reference.to_string().as_str(),
+        "app.bin",
+        dest.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document = parse_document(&output);
+    assert_eq!(document["schema"], "barge.run-output/1");
+    assert_eq!(document["data"]["path"], "app.bin");
+    assert_eq!(document["data"]["bytes"], PAYLOAD.len());
+    assert_eq!(document["data"]["sha256"], DIGEST);
+    assert_eq!(fs::read(&dest).unwrap(), PAYLOAD);
+}
+
+/// One route of [`serve_run_daemon`]: an exact request target, the body it
+/// answers with, and any extra response headers.
+type Route = (String, Vec<u8>, Vec<(String, String)>);
+
+/// A loopback `barged` that answers each exact request target with a body and
+/// extra headers. Its `Content-Length` is the body's length.
+fn serve_run_daemon(routes: Vec<Route>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body, extra) = match routes.iter().find(|(path, _, _)| path == target) {
+                Some((_, body, extra)) => (200, body.clone(), extra.clone()),
+                None => (404, b"{}".to_vec(), vec![]),
+            };
+            let mut head = format!("HTTP/1.1 {status} X\r\n");
+            for (name, value) in &extra {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str(&format!(
+                "content-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            ));
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    port
 }
 
 fn check_run_resolution_documents() {
@@ -581,6 +689,7 @@ fn every_documented_success_document_matches_its_commands_output() {
 
     check_container_documents(&fixture);
     check_run_resolution_documents();
+    check_run_output_document();
 
     // The other direction: a documented schema no command produced would let a
     // stale row pass unnoticed.

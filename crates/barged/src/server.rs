@@ -19,7 +19,7 @@ use barge_machine::{
     RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
     RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
     PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
+    RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use crate::config::{Serving, TailnetListen};
@@ -28,7 +28,7 @@ use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
 use crate::pairing::{PairDecisionError, PairStartError, PairingStore};
 use crate::runs::registry::StreamAttach;
-use crate::runs::{RunError, RunManager};
+use crate::runs::{RetainedOutput, RunError, RunManager};
 use crate::state::{DaemonState, LEGACY_CLIENT_ID};
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
 use crate::{Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerController, RequestError};
@@ -309,6 +309,8 @@ type Answer = std::result::Result<(u16, String), Refusal>;
 enum Handled {
     Json(u16, String),
     Stream(String, StreamAttach),
+    /// A retained output's bytes, sent as they are read.
+    File(RetainedOutput),
 }
 
 type RouteOutcome = std::result::Result<Handled, Refusal>;
@@ -623,6 +625,11 @@ impl Daemon {
                     stream_run_response(stream, runs, request_id, attach);
                 });
             }
+            Ok(Handled::File(output)) => {
+                // A large output would stall the accept loop, so it streams on
+                // its own thread.
+                std::thread::spawn(move || stream_output_response(stream, output));
+            }
             Ok(Handled::Json(status, body)) | Err((status, body)) => {
                 write_json_response(&mut stream, status, &body);
             }
@@ -681,7 +688,7 @@ impl Daemon {
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
         match self.dispatch(request, peer, surface)? {
             Handled::Json(status, body) => Ok((status, body)),
-            Handled::Stream(_, _) => Ok((200, String::new())),
+            Handled::Stream(_, _) | Handled::File(_) => Ok((200, String::new())),
         }
     }
 
@@ -803,6 +810,17 @@ impl Daemon {
                 "POST" => self.runs_start(body).map(|(s, b)| Handled::Json(s, b)),
                 _ => Err(method_not_allowed(path.to_string(), method)),
             });
+        }
+        if let Some(rest) = path.strip_prefix("/v1/runs/outputs/") {
+            if let Some((run_id, index)) = rest.split_once('/') {
+                if valid_segment(run_id) && valid_segment(index) {
+                    return Some(match method {
+                        "GET" => self.runs_fetch_output(run_id, index),
+                        _ => Err(method_not_allowed(path.to_string(), method)),
+                    });
+                }
+            }
+            return None;
         }
         if let Some(log_id) = path.strip_prefix("/v1/runs/logs/") {
             if valid_segment(log_id) {
@@ -1112,6 +1130,24 @@ impl Daemon {
         Ok((200, encode(&response)?))
     }
 
+    fn runs_fetch_output(&self, request_id: &str, index: &str) -> RouteOutcome {
+        let not_found = || {
+            (
+                404,
+                failure(
+                    "not_found",
+                    format!("no output {index:?} for run {request_id:?}"),
+                ),
+            )
+        };
+        let index: usize = index.parse().map_err(|_| not_found())?;
+        let output = self
+            .runs
+            .fetch_output(request_id, index)
+            .map_err(run_refusal)?;
+        Ok(Handled::File(output))
+    }
+
     fn document<T: serde::de::DeserializeOwned>(
         &self,
         body: &str,
@@ -1291,6 +1327,21 @@ fn stream_run_response(
             }
         }
     }
+}
+
+/// Sends a retained output as a fixed-length body, with its recorded digest.
+fn stream_output_response(mut stream: TcpStream, output: RetainedOutput) {
+    let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{RUN_OUTPUT_SHA256_HEADER}: {}\r\nConnection: close\r\n\r\n",
+        output.bytes, output.sha256
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let mut file = output.file;
+    let _ = std::io::copy(&mut (&mut file).take(output.bytes), &mut stream);
+    let _ = stream.flush();
 }
 
 fn write_stream_event(stream: &mut TcpStream, event: &RunStreamEvent) -> bool {

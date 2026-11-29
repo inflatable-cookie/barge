@@ -210,7 +210,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `DELETE /v1/clients/<id>`), and the opt-in remote-run endpoints
   (`POST /v1/runs/have`, `POST /v1/runs/upload`, `POST /v1/runs/start`,
   `GET /v1/runs/<id>/stream`, `POST /v1/runs/<id>/cancel`,
-  `GET /v1/runs/<id>/result`, `GET /v1/runs/logs/<id>`). Every response carries
+  `GET /v1/runs/<id>/result`, `GET /v1/runs/logs/<id>`,
+  `GET /v1/runs/outputs/<id>/<index>`). Every response carries
   a `schema` field, under the same contract as the CLI's JSON; a non-2xx
   response is a `barge.daemon-error/1` document. State reports the action
   counting down and its deadline when one is pending, and a second action is
@@ -309,6 +310,11 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
    finished run records are retained for `runs.log_retention_s` (default 7 days)
    and pruned automatically. An `Infrastructure` failure before a log file is
    created carries an empty-digest `LogRef` whose fetch returns `404`.
+6. Declared outputs are collected after the command ends, whatever its outcome,
+   and kept with the log. `GET /v1/runs/outputs/<id>/<index>` streams one
+   collected output as raw bytes, with its size and digest in the response. The
+   request's total cap may not exceed `runs.outputs_max_bytes` (default 1 GiB).
+   The rules and statuses are in [declared outputs](runs.md#declared-outputs).
 
 **Keeping awake:** `barged` takes one logind `sleep:idle` block lock per
 active run (`Inhibit`, who `barged`, why `remote run <id>`). The lock is

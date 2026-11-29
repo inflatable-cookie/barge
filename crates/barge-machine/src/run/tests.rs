@@ -5,9 +5,13 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
-use barge::run::{Fallback, PlatformConstraint, Resolution, RunSource};
+use barge::run::{
+    Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunSource,
+};
 
+use super::output::fetch_verified_output;
 use super::*;
+use crate::daemon::RunFile;
 
 const REPO: &str = "fixture";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -42,6 +46,8 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         fallback: Fallback::RemoteOnly,
         container_project: None,
         owner: RunOwner::Checkout(tmp.path().to_owned()),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
     };
     let Resolution::Remote { lease } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
@@ -90,6 +96,7 @@ impl Fake {
                     location: format!("{LOG_PATH}{}", start.request_id),
                 },
                 area: None,
+                outputs: Vec::new(),
             },
         )
     }
@@ -846,4 +853,270 @@ fn bundles_exact_cold_and_incremental_ranges_without_changing_checkout_refs() {
         .0
         .is_empty());
     assert_eq!(git(origin.path(), &["show-ref"]), refs);
+}
+
+#[test]
+fn declared_outputs_reach_the_start_request_and_invalid_ones_stop_before_contact() {
+    let (_tmp, lease, mut request) = fixture();
+    request.outputs = vec![OutputSpec {
+        path: "app.bin".to_owned(),
+        max_bytes: 64,
+    }];
+    request.outputs_max_bytes = Some(64);
+    let fake = Fake::default();
+    execute(
+        &fake,
+        &lease,
+        &request,
+        initial_result(&lease, &request),
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+    let started = fake.started.lock().unwrap().clone().unwrap();
+    assert_eq!(started.outputs, request.outputs);
+    assert_eq!(started.outputs_max_bytes, Some(64));
+
+    // No total cap for declared outputs: refused as usage, before any contact.
+    request.outputs_max_bytes = None;
+    let error = run_remote(&lease, &request, &mut |_| {}).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Usage);
+    assert_eq!(
+        initial_result(&lease, &request).outputs,
+        missing_outputs(&request.outputs)
+    );
+}
+
+fn output_record(bytes: &[u8]) -> OutputRecord {
+    OutputRecord {
+        path: "app.bin".to_owned(),
+        status: OutputStatus::Collected,
+        bytes: Some(bytes.len() as u64),
+        sha256: Some(digest(bytes)),
+    }
+}
+
+fn file(bytes: &[u8], length: u64, sha256: String) -> Result<RunFile> {
+    Ok(RunFile {
+        length,
+        sha256,
+        body: Box::new(std::io::Cursor::new(bytes.to_vec())),
+    })
+}
+
+fn output_ref() -> LogRef {
+    LogRef {
+        digest: digest(b"stdout"),
+        location: format!("barge://pc{LOG_PATH}run-1"),
+    }
+}
+
+#[test]
+fn a_collected_output_is_fetched_by_index_or_path_and_verified() {
+    let bytes = b"binary\0\xff payload".repeat(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("app.bin");
+    let record = output_record(&bytes);
+    let finished = |outputs: Vec<OutputRecord>| {
+        let mut result = final_result_shell();
+        result.outputs = outputs;
+        Ok(RunFinishResponse::new("run-1", result))
+    };
+
+    let fetched = fetch_verified_output(
+        &output_ref(),
+        OutputSelector::Index(0),
+        &dest,
+        |_, _| panic!("an index selection needs no run result"),
+        |machine, path| {
+            assert_eq!(machine, "pc");
+            assert_eq!(path, "/v1/runs/outputs/run-1/0");
+            file(&bytes, bytes.len() as u64, digest(&bytes))
+        },
+    )
+    .unwrap();
+    assert_eq!(fetched.index, 0);
+    assert_eq!(fetched.sha256, digest(&bytes));
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    std::fs::remove_file(&dest).unwrap();
+
+    let by_path = fetch_verified_output(
+        &output_ref(),
+        OutputSelector::Path("app.bin"),
+        &dest,
+        |_, path| {
+            assert_eq!(path, "/v1/runs/run-1/result");
+            finished(vec![record.clone()])
+        },
+        |_, path| {
+            assert_eq!(path, "/v1/runs/outputs/run-1/0");
+            file(&bytes, bytes.len() as u64, digest(&bytes))
+        },
+    )
+    .unwrap();
+    assert_eq!(by_path.index, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+}
+
+#[test]
+fn a_corrupt_or_truncated_output_never_appears_at_dest() {
+    let bytes = b"0123456789".repeat(100);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("app.bin");
+    let good = digest(&bytes);
+    let cases: [(&str, RunFile); 4] = [
+        (
+            "truncated stream",
+            RunFile {
+                length: bytes.len() as u64,
+                sha256: good.clone(),
+                body: Box::new(std::io::Cursor::new(bytes[..500].to_vec())),
+            },
+        ),
+        (
+            "stream past its recorded size",
+            RunFile {
+                length: 500,
+                sha256: good.clone(),
+                body: Box::new(std::io::Cursor::new(bytes.clone())),
+            },
+        ),
+        (
+            "bytes that do not match the digest",
+            RunFile {
+                length: bytes.len() as u64,
+                sha256: digest(b"something else"),
+                body: Box::new(std::io::Cursor::new(
+                    bytes.iter().map(|b| b ^ 1).collect::<Vec<u8>>(),
+                )),
+            },
+        ),
+        (
+            "a read that fails mid-stream",
+            RunFile {
+                length: bytes.len() as u64,
+                sha256: good.clone(),
+                body: Box::new(FailingReader),
+            },
+        ),
+    ];
+    for (case, file) in cases {
+        let error = fetch_verified_output(
+            &output_ref(),
+            OutputSelector::Index(0),
+            &dest,
+            |_, _| unreachable!(),
+            |_, _| Ok(file),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::UnknownState | ErrorKind::Unreachable
+            ),
+            "{case}: {error}"
+        );
+        assert!(!dest.exists(), "{case} left a file at dest");
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 0, "{case} left a temporary file");
+    }
+}
+
+/// A body that fails after its first chunk, as a dropped connection does.
+struct FailingReader;
+
+impl Read for FailingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("connection reset"))
+    }
+}
+
+#[test]
+fn output_records_that_disagree_or_were_not_collected_are_refused() {
+    let bytes = b"payload";
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("app.bin");
+    let mut too_big = output_record(bytes);
+    too_big.bytes = Some(99);
+    let mut missing = output_record(bytes);
+    missing.status = OutputStatus::Missing;
+    missing.bytes = None;
+    missing.sha256 = None;
+
+    for (record, expected) in [
+        (too_big, ErrorKind::UnknownState),
+        (missing, ErrorKind::NotFound),
+    ] {
+        let error = fetch_verified_output(
+            &output_ref(),
+            OutputSelector::Path("app.bin"),
+            &dest,
+            |_, _| {
+                let mut result = final_result_shell();
+                result.outputs = vec![record.clone()];
+                Ok(RunFinishResponse::new("run-1", result))
+            },
+            |_, _| file(bytes, bytes.len() as u64, digest(bytes)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), expected, "{error}");
+    }
+
+    let error = fetch_verified_output(
+        &output_ref(),
+        OutputSelector::Path("other.bin"),
+        &dest,
+        |_, _| {
+            let mut result = final_result_shell();
+            result.outputs = vec![output_record(bytes)];
+            Ok(RunFinishResponse::new("run-1", result))
+        },
+        |_, _| panic!("an undeclared path is never fetched"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Usage);
+    assert!(!dest.exists());
+}
+
+#[test]
+fn malformed_output_references_never_reach_the_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("app.bin");
+    let digest = digest(b"log");
+    let error = fetch_verified_output(
+        &LogRef {
+            location: "barge://pc/v1/runs/logs/../id".to_owned(),
+            digest,
+        },
+        OutputSelector::Index(0),
+        &dest,
+        |_, _| panic!("malformed reference was sent to the transport"),
+        |_, _| panic!("malformed reference was sent to the transport"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Usage);
+}
+
+/// A run result with no outputs, for tests to fill in.
+fn final_result_shell() -> RunResult {
+    RunResult {
+        machine: "pc".to_owned(),
+        platform: barge::run::Platform {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+        },
+        repo: REPO.to_owned(),
+        base: BASE.to_owned(),
+        tree: BASE.to_owned(),
+        patch_digest: None,
+        toolchain: None,
+        command: vec!["test".to_owned()],
+        started_ms: 1,
+        finished_ms: 2,
+        waking_ms: None,
+        outcome: RunOutcome::Exited { code: 0 },
+        log: output_ref(),
+        area: None,
+        outputs: Vec::new(),
+    }
 }

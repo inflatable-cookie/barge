@@ -163,6 +163,7 @@ requests cancellation, and the daemon also cancels when its stream disconnects.
 
 Fetch the complete log with `barge_machine::fetch_log(&result.log)` from the
 same account and parse tool-specific information there, such as test counts.
+Collect declared outputs as described under [declared outputs](#declared-outputs).
 The client verifies the bytes against the reference's SHA-256 digest. When
 local fallback is allowed, fall back only on a confirmed `Infrastructure`
 outcome. An unconfirmed result after start is a client error. Treat that as
@@ -190,6 +191,49 @@ until the run ends. A run is refused while a power countdown runs, and until
 that action has ended: a sleep resumes, or a restart or shutdown fails. No
 polkit rule is needed for the lock.
 
+## Declared outputs
+
+A remote request can declare files to keep from its work tree. Each entry is
+`{"path": "...", "max_bytes": N}`. The path is relative to the work tree and
+names a regular file. It may not start with `/`, have an empty, `.` or `..`
+part, or end with `/`. The request also sets `outputs_max_bytes`, the cap on all
+collected bytes together, which is required when any output is declared. Before
+the run starts, `barged` refuses a malformed or repeated path, a missing total,
+and a total above `runs.outputs_max_bytes` (default 1 GiB).
+
+Once the command ends, whatever the outcome, `barged` tries every declared
+output while the checkout is still held. Each file is opened without following a
+symlink, and must be a regular file that resolves inside the work tree. Its bytes
+are copied into the run's retained record as they are hashed. Each output has
+its own status:
+
+- `collected`, with `bytes` and `sha256`.
+- `missing`, when the file is absent or the command never ran.
+- `too_large`, when the file is over its own `max_bytes`, or would pass what is
+  left of the total. That file and every later one are `too_large`.
+- `not_regular`, for a directory, device, FIFO or socket, or a symlink to one
+  inside the tree.
+- `outside_tree`, when a symlink resolves outside the tree.
+- `unreadable`, when the file exists but cannot be read or stored.
+
+No status changes the run's outcome. The result lists one record per declared
+output, in declaration order.
+
+Collected outputs are kept beside the run's log and pruned with it, under
+`log_retention_s`. They are written to the run's volume and count toward its
+budget. `GET /v1/runs/outputs/<id>/<index>` streams one collected output as
+`application/octet-stream`, with its recorded size as `Content-Length` and its
+digest in `x-barge-output-sha256`. `barge_machine::fetch_output` takes the run's
+log reference and an `OutputSelector` (a position, or a declared path). The
+`barge run output <ref> <path> <dest>` command wraps it. The bytes go to a
+temporary file beside `dest`. A stream that runs past the recorded size or ends
+early, or a digest mismatch, fails and removes the temporary file, so nothing
+appears at `dest`. A path is resolved through the run result, so it works only
+while that result is retained. An index needs only the log reference.
+
+Declared outputs apply to remote runs. A local placement runs in the caller's
+own tree and ignores them.
+
 ## Result record
 
 A `RunResult` ties the outcome to the machine and actual platform, the
@@ -197,7 +241,8 @@ repository URL, base commit, optional patch digest and resulting tree ID.
 It records the argument vector, optional toolchain, start and finish timestamps
 in Unix milliseconds, and any wake time in milliseconds. It points to the log
 with its digest and location, and can identify a Barge area and its byte size
-after the run.
+after the run. It lists one [output record](#declared-outputs) for each declared
+output.
 
 Initiators can construct the record directly with machine `"local"`. Outcomes
 distinguish a process exit, a signal, an infrastructure failure with its stage,

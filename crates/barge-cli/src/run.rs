@@ -1,6 +1,7 @@
 //! Platform placement, remote execution and logs.
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use barge::run::{
@@ -8,7 +9,7 @@ use barge::run::{
     RunRequest,
 };
 use barge::{Barge, Error, ErrorKind, Result};
-use barge_machine::{fetch_log, run_remote_with_cancel, RunEvent};
+use barge_machine::{fetch_log, fetch_output, run_remote_with_cancel, OutputSelector, RunEvent};
 use serde_json::json;
 
 use crate::machine::machine_error;
@@ -19,9 +20,12 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
         [command] if command == "resolve" => resolve(json),
         [command] if command == "remote" => remote(json),
         [command, reference] if command == "log" && !json => log(reference),
+        [command, reference, path, dest] if command == "output" => {
+            output(reference, path, dest, json)
+        }
         [command] if command == "status" => status(json),
         _ => Err(Error::usage(
-            "use run resolve, run remote, run log or run status",
+            "use run resolve, run remote, run log, run output or run status",
         )),
     }
 }
@@ -121,6 +125,9 @@ fn remote(json: bool) -> Result<()> {
         if !result.log.location.is_empty() {
             println!("{}", json!(result.log));
         }
+        for record in &result.outputs {
+            println!("{}", json!(record));
+        }
         Ok(())
     }
 }
@@ -151,6 +158,28 @@ fn log(reference: &str) -> Result<()> {
         .lock()
         .write_all(&bytes)
         .map_err(|error| Error::new(ErrorKind::Io, format!("cannot write run log: {error}")))
+}
+
+/// Copy one collected output of a remote run to `dest`. The file appears there
+/// only once its bytes match the size and digest barged recorded.
+fn output(reference: &str, path: &str, dest: &str, json: bool) -> Result<()> {
+    let reference: LogRef = serde_json::from_str(reference)
+        .map_err(|error| Error::usage(format!("invalid log reference JSON: {error}")))?;
+    let fetched = fetch_output(&reference, OutputSelector::Path(path), Path::new(dest))
+        .map_err(machine_error)?;
+    if json {
+        return document(
+            "barge.run-output/1",
+            vec![
+                ("path", json!(path)),
+                ("dest", json!(dest)),
+                ("bytes", json!(fetched.bytes)),
+                ("sha256", json!(fetched.sha256)),
+            ],
+        );
+    }
+    println!("{dest}: {} bytes, {}", fetched.bytes, fetched.sha256);
+    Ok(())
 }
 
 fn status(json: bool) -> Result<()> {
