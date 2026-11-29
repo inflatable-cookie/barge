@@ -27,7 +27,10 @@ file once the consumer is ready. Missing and undeclared profiles return
 
 A lease is keyed by profile and project. A repeat with the same live owner,
 profile and project gets the same ID and class; a different owner cannot adopt
-that project. If it asks for a hold, the returned
+that project. A repeat can request a held handle without changing whether the
+reservation is configured to end when its last hold is released. A run can
+therefore temporarily hold a detached stack's lease without making it end when
+that run's handle is dropped. The returned
 `ContainerLease` keeps a shared flock until dropped. A lease without a hold
 can be used for a detached stack. Barge keeps each reservation in
 `container-leases/<id>.json` (`barge.container-lease/1`), with the hold alongside

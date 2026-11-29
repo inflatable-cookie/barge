@@ -201,7 +201,7 @@ impl Barge {
     fn repeat_container_lease(
         &self,
         request: &ContainerLeaseRequest,
-        mut record: LeaseRecord,
+        record: LeaseRecord,
     ) -> Result<ContainerLeaseOutcome> {
         if record.owner != request.owner {
             return Err(Error::refused(format!(
@@ -219,10 +219,6 @@ impl Barge {
         }
         let state = self.state_dir();
         let hold = request.hold.then(|| record.take_hold(state)).transpose()?;
-        if record.hold != request.hold {
-            record.hold = request.hold;
-            record.write(state)?;
-        }
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
             record,
             hold,
