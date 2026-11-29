@@ -64,11 +64,39 @@ fn run() -> tauri::Result<()> {
                     }
                 },
             ));
+            #[cfg(target_os = "macos")]
+            {
+                let notifier = Arc::new(notifier);
+                let display_notifier = Arc::clone(&notifier);
+                std::thread::spawn(move || {
+                    let mut seen = std::collections::HashSet::new();
+                    loop {
+                        if let Ok(barge) = barge::Barge::open_read_only() {
+                            if let Ok(pending) = barge.pending_display_choices() {
+                                let active: std::collections::HashSet<_> =
+                                    pending.iter().map(|p| p.id.clone()).collect();
+                                for id in seen.difference(&active) {
+                                    display_notifier.clear_display(id);
+                                }
+                                seen.retain(|id| active.contains(id));
+                                for prompt in pending {
+                                    if seen.insert(prompt.id.clone()) {
+                                        display_notifier.notify_display(&prompt);
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                });
+                app.manage(commands::machines::NotifierState(notifier));
+            }
+            #[cfg(not(target_os = "macos"))]
+            app.manage(commands::machines::NotifierState(Arc::new(notifier)));
             app.manage(store);
             app.manage(commands::machines::MachineState::default());
             app.manage(pending_state);
             app.manage(commands::machines::PairSessionState::default());
-            app.manage(commands::machines::NotifierState(Arc::new(notifier)));
             app.manage(commands::local::DoctorState::default());
             app.manage(longhorn_tauri_settings::TauriSettingsState::new(
                 std::sync::Arc::new(settings),

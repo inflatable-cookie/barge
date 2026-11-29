@@ -634,7 +634,7 @@ fn display_placement_respects_lock_choice_and_leases() {
         calls: Cell<u32>,
     }
     impl OperatorChoice for Choice {
-        fn choose(&self, timeout: Duration) -> Option<DisplayChoice> {
+        fn choose(&self, _: &RunRequest, timeout: Duration) -> Option<DisplayChoice> {
             assert_eq!(timeout, Duration::from_secs(30));
             self.calls.set(self.calls.get() + 1);
             self.answer
@@ -908,4 +908,51 @@ fn concurrent_display_reservations_share_one_host_slot() {
             fixture.barge.machine_return(lease.id()).unwrap();
         }
     }
+}
+
+#[test]
+fn account_display_choices_handle_answers_timeout_and_grants() {
+    use barge::run::{AccountDisplayChoice, DisplayAnswer, DisplayChoice, OperatorChoice};
+    let fixture = Fixture::new();
+    let req = request(&fixture, PlatformConstraint::Any);
+    let answer_once = |answer, expected| {
+        let barge = fixture.barge.clone();
+        let worker_request = req.clone();
+        let worker = std::thread::spawn(move || {
+            AccountDisplayChoice::new(barge).choose(&worker_request, Duration::from_secs(2))
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let pending = loop {
+            if let Some(pending) = fixture.barge.pending_display_choices().unwrap().pop() {
+                break pending;
+            }
+            assert!(Instant::now() < deadline, "choice was not published");
+            std::thread::yield_now();
+        };
+        assert_eq!(pending.repo, "project");
+        assert_eq!(pending.command, "check");
+        assert!(fixture
+            .barge
+            .answer_display_choice(&pending.id, answer)
+            .unwrap());
+        assert!(!fixture
+            .barge
+            .answer_display_choice(&pending.id, answer)
+            .unwrap());
+        assert_eq!(worker.join().unwrap(), Some(expected));
+    };
+    answer_once(DisplayAnswer::Host, DisplayChoice::Host);
+    answer_once(DisplayAnswer::Remote, DisplayChoice::Remote);
+    let choice = AccountDisplayChoice::new(fixture.barge.clone());
+    let started = Instant::now();
+    assert_eq!(choice.choose(&req, Duration::from_millis(50)), None);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(fixture.barge.pending_display_choices().unwrap().is_empty());
+    answer_once(DisplayAnswer::HostForHour, DisplayChoice::Host);
+    assert_eq!(
+        choice.choose(&req, Duration::from_secs(1)),
+        Some(DisplayChoice::Host)
+    );
+    fixture.clock.advance(3_600_000);
+    assert_eq!(choice.choose(&req, Duration::from_millis(20)), None);
 }

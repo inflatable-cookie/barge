@@ -386,3 +386,7 @@ Later: agent control, app updates, Keychain keys, and worktrees.
 Instead of a separate visual design pass, Tom reviews the running app after
 steps 1 and 2: with Poodle supplying the components, the build is the
 quickest honest picture.
+
+## Display run choices
+
+The app presents [display run choices](runs.md#resolution-order) as native notifications, with the repository and command. Unbundled development builds use a dialog because macOS notifications require a bundle identity.

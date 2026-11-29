@@ -2,6 +2,7 @@
 //! executes a local resolution and records its result.
 
 mod display;
+mod display_choice;
 mod machine_state;
 mod machines;
 mod targets;
@@ -27,6 +28,7 @@ pub use display::{
     DefaultDisplay, DisplayChoice, DisplayLease, DisplayLock, DisplayUnavailable, LockState,
     OperatorChoice,
 };
+pub use display_choice::{AccountDisplayChoice, DisplayAnswer, PendingDisplayChoice};
 pub use machines::{
     MachineEndReason, MachineHold, MachineLease, MachineLeaseStatus, MachineStatus,
 };
@@ -251,7 +253,13 @@ impl Barge {
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
     ) -> Result<Resolution> {
-        self.run_resolve_with_display(request, wait, progress, &DefaultDisplay, &DefaultDisplay)
+        self.run_resolve_with_display(
+            request,
+            wait,
+            progress,
+            &DefaultDisplay,
+            &AccountDisplayChoice::new(self.clone()),
+        )
     }
 
     /// Resolve using an injected console probe and operator choice provider.
