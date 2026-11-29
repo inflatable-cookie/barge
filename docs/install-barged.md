@@ -262,11 +262,30 @@ mkdir -p ~/.local/bin ~/.config/barged
 install -m 0755 target/release/barged target/release/barge ~/.local/bin/
 ```
 
-Both binaries sit in `~/.local/bin`. The launch agent does not read your shell
-profile, so `barged` finds `rustup` through `~/.cargo/bin` as the runs executor
-expects.
+The steps below call `~/.local/bin/barged` and `~/.local/bin/barge` by full
+path, so they work whether or not that folder is on your `PATH`. The launch
+agent does not read your shell profile; `barged` finds `rustup` through
+`~/.cargo/bin` as the runs executor expects.
 
-### 2. Install the launch agent
+### 2. Configure the daemon before the agent starts
+
+Find the guest's address on the host's network with `ipconfig getifaddr en0`,
+then save this as `~/.config/barged/config.json`. Write the file before the
+agent starts: without it `barged` exits at startup and cannot serve or pair.
+
+```json
+{
+  "listen": "192.0.2.30:9777",
+  "mode": "lan",
+  "name": "macOS guest",
+  "runs": {"enabled": true, "volume": "Builds"}
+}
+```
+
+Replace `192.0.2.30` with the address you found. The `runs` block is needed for
+remote runs; step 4 registers the volume it names.
+
+### 3. Install the launch agent
 
 launchd does not expand `~`, so substitute the home folder into the packaged
 plist:
@@ -280,64 +299,57 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged.plist
 ```
 
 The agent starts now and at every login, and launchd restarts it after an exit.
-Logs go to `~/Library/Logs/barged.log`. After changing the binary or the config,
-restart it with `launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`. Stop
-and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
+Check that it is serving: `~/Library/Logs/barged.log` should show
+`listening on` and no config error. If you change the config or the binary
+later, restart it with `launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`.
+Stop and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
 `rm ~/Library/LaunchAgents/com.barge.barged.plist`.
 
-### 3. Configure, with runs and a registered volume
-
-Use the guest's address on the host's network, found with
-`ipconfig getifaddr en0`. Runs are opt-in and need a Barge volume that is
-registered in the guest.
-
-```json
-{
-  "listen": "192.0.2.30:9777",
-  "mode": "lan",
-  "name": "macOS guest",
-  "runs": {"enabled": true, "volume": "Builds"}
-}
-```
+### 4. Register a volume for runs
 
 Barge registers a volume only at its own mount point, and refuses a folder
 inside another volume. Add an APFS volume to the guest's container, mount it at
-`/Volumes/Builds`, make it writable by the guest's user, and register it:
+`/Volumes/Builds`, make it writable by the guest's user, and register it under
+the name the config uses:
 
 ```sh
-barge volume register --name Builds --mount /Volumes/Builds
-barge volume status Builds
+~/.local/bin/barge volume register --name Builds --mount /Volumes/Builds
+~/.local/bin/barge volume status Builds
 ```
 
 Barge keeps its volume record under `<mount>/.barge`, so the mount must be
 writable by the user the agent runs as. Repositories that pin a toolchain also
 need the guest's `rustup` in `~/.cargo/bin`.
 
-### 4. Pair from the host
+### 5. Pair and register the guest from the host
 
 The guest does not advertise over mDNS, so `barge machine discover` will not
-find it. Register it by address, and approve the pairing in the guest's own
-terminal, because the desktop-notification path is not available on macOS:
+find it. Register it by address on the host. Give it the guest's MAC, as
+`ifconfig en0 | awk '/ether/ {print $2}'` prints it in the guest. That is
+enough for a guest that is always running:
 
 ```sh
-barge machine add "macOS guest" --name guest --hostname 192.0.2.30 \
-  --wake-command '["tart", "run", "--no-graphics", "barge-guest"]'
+barge machine add --name guest --hostname 192.0.2.30 --mac 00:11:22:33:44:55
 barge machine pair guest          # prints the 6-digit code and waits
 ```
 
-In the guest:
+Then, in the guest, approve the request and wait for the host's confirmation:
 
 ```sh
 ~/.local/bin/barged pair --approve --config ~/.config/barged/config.json
 ```
 
-`--wake-command` is the Tart example. It starts the guest when the host needs
-it, as the wake command does for any machine
-([machines](knowledge/machines.md#protocol-and-trust)). Use the command your
-hypervisor provides, or omit `--wake-command` for a guest that is always
-running.
+A guest that the host should start on demand takes `--wake-command` in place of
+`--mac`. The Tart form below is an example; use the command your hypervisor
+provides. The wake command runs whenever the host needs the guest up, as it does
+for any machine ([machines](knowledge/machines.md#protocol-and-trust)):
 
-### 5. Declare the guest as a display target
+```sh
+barge machine add --name guest --hostname 192.0.2.30 \
+  --wake-command '["tart", "run", "--no-graphics", "barge-guest"]'
+```
+
+### 6. Declare the guest as a display target
 
 On the host, add the guest to `run-targets.json` in the account state directory
 ([runs](knowledge/runs.md#targets)). Its platform is `macos-arm64`, it takes one
@@ -353,7 +365,7 @@ the host is locked:
 }
 ```
 
-`machine` is the registry name from step 4. Check the result with
+`machine` is the registry name from step 5. Check the result with
 `barge machine status guest`, which should report `lan`.
 
 ## Removing it

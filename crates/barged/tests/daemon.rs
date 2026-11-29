@@ -577,6 +577,26 @@ fn power_on_a_build_without_a_backend_is_refused_as_unsupported_before_any_count
 }
 
 #[test]
+fn cancel_on_a_build_without_a_backend_is_refused_as_unsupported_and_runs_nothing() {
+    let harness = Harness::unsupported_power();
+    let error = harness.client.cancel().unwrap_err();
+    assert_eq!(error.kind(), barge_machine::ErrorKind::Refused);
+    assert!(error.message().contains("no power backend"), "{error}");
+
+    let body = r#"{"schema":"barge.power-cancel/1"}"#;
+    let (status, answer) = harness.raw(&format!(
+        "POST /v1/power/cancel HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    assert_eq!(status, 501, "{answer}");
+    assert!(answer.contains("\"unsupported\""), "{answer}");
+
+    // Neither refused request reaches the backend or leaves anything pending.
+    assert!(harness.controller.pending().is_none());
+    assert!(harness.backend.called().is_empty());
+}
+
+#[test]
 fn unknown_paths_and_methods_answer_with_an_error_document() {
     let harness = Harness::new();
     let (status, body) =
