@@ -9,8 +9,6 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,26 +74,33 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How many start and end notices logind has sent for one kind of action.
-/// logind sends a start when a sleep or a restart or shutdown begins, and an end
-/// when a sleep resumes or a restart or shutdown ends without stopping the
-/// daemon. The count only grows, so a notice sent while nothing is looking is
-/// still counted against the action that caused it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Counts {
-    pub(crate) starts: u64,
-    pub(crate) ends: u64,
+/// Pairs logind's notices for one transition, in arrival order. A start opens
+/// the transition, and the end that closes it comes after. An end with nothing
+/// open belongs to an earlier transition, so it is skipped: it cannot settle
+/// this one, even when this one's start has already arrived.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn ended(seen: &[bool]) -> bool {
+    let mut open = 0_u32;
+    for &starting in seen {
+        if starting {
+            open += 1;
+        } else if open > 0 {
+            open -= 1;
+            if open == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Follow an accepted action through the notices logind sends for it. `base` is
-/// the count taken before the call, so only notices after it are this action's.
-/// The transition settles once a start and an end have both arrived since
-/// `base`, however long ago they arrived. `counts` reads the current count.
+/// Follow an accepted action through logind's notices. `since` returns every
+/// notice for this kind of action from the point the call was made, in arrival
+/// order, so a notice that arrived before the first check is still seen.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn settle(
     action: PowerActionKind,
-    base: Counts,
-    counts: &mut dyn FnMut() -> std::result::Result<Counts, String>,
+    since: &mut dyn FnMut() -> std::result::Result<Vec<bool>, String>,
     stopping: &AtomicBool,
     start_timeout: Duration,
     poll: Duration,
@@ -105,8 +110,8 @@ pub(crate) fn settle(
         if stopping.load(Ordering::SeqCst) {
             return TransitionEnd::Interrupted;
         }
-        let now = match counts() {
-            Ok(now) => now,
+        let seen = match since() {
+            Ok(seen) => seen,
             Err(reason) => {
                 return TransitionEnd::Failed(format!(
                     "cannot follow logind's notices for the {}: {reason}",
@@ -114,9 +119,7 @@ pub(crate) fn settle(
                 ));
             }
         };
-        let started = now.starts > base.starts;
-        let ended = now.ends > base.ends;
-        if started && ended {
+        if ended(&seen) {
             return match action {
                 PowerActionKind::Sleep => TransitionEnd::Completed,
                 PowerActionKind::Restart | PowerActionKind::Shutdown => {
@@ -127,7 +130,7 @@ pub(crate) fn settle(
                 }
             };
         }
-        if !started && Instant::now() >= deadline {
+        if !seen.iter().any(|&starting| starting) && Instant::now() >= deadline {
             return TransitionEnd::Failed(format!(
                 "logind did not start the {} within {}s",
                 action.as_str(),
@@ -136,6 +139,25 @@ pub(crate) fn settle(
         }
         std::thread::sleep(poll);
     }
+}
+
+/// The live subscription in `slot`, making one if the slot is empty or the last
+/// one was lost. A failed attempt leaves the slot empty, so the next request
+/// tries again instead of inheriting the failure.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn live_or_subscribe<T>(
+    slot: &mut Option<Arc<T>>,
+    is_lost: impl Fn(&T) -> bool,
+    subscribe: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<Arc<T>> {
+    if let Some(live) = slot.as_ref() {
+        if !is_lost(live) {
+            return Ok(Arc::clone(live));
+        }
+    }
+    let fresh = subscribe()?;
+    *slot = Some(Arc::clone(&fresh));
+    Ok(fresh)
 }
 
 /// A held logind inhibitor. logind releases it when its file descriptor closes,
@@ -400,60 +422,64 @@ impl PowerController {
     }
 }
 
-/// Logind's notices, counted for each kind of action. One subscription per
-/// signal is made the first time a power action is attempted, before any call is
-/// sent, and lives for the rest of the process. Nothing is set up per action, so a
-/// refused call leaves nothing behind.
+/// Logind's notices, in arrival order, for each kind of action. A subscription
+/// makes one of these and stays with it until its streams end, when the next
+/// request makes a fresh one.
 #[cfg(target_os = "linux")]
 struct Notices {
-    sleep: Mutex<Counts>,
-    shutdown: Mutex<Counts>,
-    /// Set if a subscription ends. A daemon whose notices have stopped cannot
-    /// tell when an action ends, so it refuses power actions.
+    sleep: Mutex<Vec<bool>>,
+    shutdown: Mutex<Vec<bool>>,
+    /// Set when a stream ends. Notices from a lost subscription cannot be
+    /// trusted, so transitions following it fail.
     lost: AtomicBool,
-    /// Keeps the bus connection the subscriptions use open.
+    /// Keeps the bus connection the streams use open.
     connection: zbus::blocking::Connection,
 }
 
 #[cfg(target_os = "linux")]
 impl Notices {
-    fn slot(&self, action: PowerActionKind) -> &Mutex<Counts> {
+    fn slot(&self, action: PowerActionKind) -> &Mutex<Vec<bool>> {
         match action {
             PowerActionKind::Sleep => &self.sleep,
             PowerActionKind::Restart | PowerActionKind::Shutdown => &self.shutdown,
         }
     }
 
-    fn counts(&self, action: PowerActionKind) -> Counts {
-        *self
-            .slot(action)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(slot: &Mutex<Vec<bool>>) -> std::sync::MutexGuard<'_, Vec<bool>> {
+        slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn count(&self, action: PowerActionKind) -> usize {
+        Self::lock(self.slot(action)).len()
+    }
+
+    fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
+        Self::lock(self.slot(action))
+            .get(base..)
+            .unwrap_or(&[])
+            .to_vec()
     }
 
     fn record(&self, action: PowerActionKind, starting: bool) {
-        let mut counts = self
-            .slot(action)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if starting {
-            counts.starts += 1;
-        } else {
-            counts.ends += 1;
-        }
+        Self::lock(self.slot(action)).push(starting);
     }
 }
 
+/// The live subscription, if there is one. A lost one is replaced by the next
+/// request.
 #[cfg(target_os = "linux")]
-static NOTICES: OnceLock<std::result::Result<Arc<Notices>, String>> = OnceLock::new();
+static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
 
-/// The notices, subscribing on first use. A failed subscription is remembered,
-/// so every later power action is refused with the same reason.
 #[cfg(target_os = "linux")]
-fn notices() -> std::result::Result<Arc<Notices>, String> {
-    NOTICES
-        .get_or_init(|| subscribe().map_err(|error| error.to_string()))
-        .clone()
+fn notices() -> Result<Arc<Notices>> {
+    let mut slot = NOTICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live_or_subscribe(
+        &mut slot,
+        |notices| notices.lost.load(Ordering::SeqCst),
+        subscribe,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -467,63 +493,65 @@ fn subscribe() -> Result<Arc<Notices>> {
         "org.freedesktop.login1.Manager",
     )
     .map_err(|error| Error::new(format!("cannot reach logind's manager: {error}")))?;
+    let mut streams = Vec::new();
+    for signal in ["PrepareForSleep", "PrepareForShutdown"] {
+        streams.push((
+            signal,
+            proxy
+                .receive_signal(signal)
+                .map_err(|error| Error::new(format!("cannot watch logind's {signal}: {error}")))?,
+        ));
+    }
     let notices = Arc::new(Notices {
-        sleep: Mutex::new(Counts::default()),
-        shutdown: Mutex::new(Counts::default()),
+        sleep: Mutex::new(Vec::new()),
+        shutdown: Mutex::new(Vec::new()),
         lost: AtomicBool::new(false),
         connection,
     });
-    for (signal, action) in [
-        ("PrepareForSleep", PowerActionKind::Sleep),
-        ("PrepareForShutdown", PowerActionKind::Shutdown),
-    ] {
-        let signals = proxy
-            .receive_signal(signal)
-            .map_err(|error| Error::new(format!("cannot watch logind's {signal}: {error}")))?;
+    for (signal, stream) in streams {
+        let action = match signal {
+            "PrepareForSleep" => PowerActionKind::Sleep,
+            _ => PowerActionKind::Shutdown,
+        };
         let watcher = Arc::clone(&notices);
         std::thread::Builder::new()
             .name(format!("barged-{signal}"))
             .spawn(move || {
-                for message in signals {
+                for message in stream {
                     if let Ok(starting) = message.body().deserialize::<bool>() {
                         watcher.record(action, starting);
                     }
                 }
                 watcher.lost.store(true, Ordering::SeqCst);
-                eprintln!(
-                    "barged: the logind {signal} notices have stopped; power actions are refused"
-                );
+                eprintln!("barged: the logind {signal} notices have stopped; the next power action subscribes again");
             })
-            .map_err(|error| {
-                Error::new(format!("cannot start the logind {signal} watch: {error}"))
-            })?;
+            .map_err(|error| Error::new(format!("cannot start the logind {signal} watch: {error}")))?;
     }
     Ok(notices)
 }
 
-/// An accepted logind action, followed through the notices counted since before
-/// its call.
+/// An accepted logind action, followed through the notices sent since before its
+/// call.
 #[cfg(target_os = "linux")]
 struct LogindTransition {
     action: PowerActionKind,
-    base: Counts,
+    base: usize,
     notices: Arc<Notices>,
 }
 
 #[cfg(target_os = "linux")]
 impl PowerTransition for LogindTransition {
     fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
-        let mut counts = || {
+        let mut since = || -> std::result::Result<Vec<bool>, String> {
             if self.notices.lost.load(Ordering::SeqCst) {
                 Err("the logind notices have stopped".to_string())
             } else {
-                Ok(self.notices.counts(self.action))
+                Ok(self.notices.since(self.action, self.base))
             }
         };
         settle(
             self.action,
-            self.base,
-            &mut counts,
+            &mut since,
             stopping,
             START_TIMEOUT,
             POLL_INTERVAL,
@@ -539,21 +567,15 @@ pub struct Logind;
 #[cfg(target_os = "linux")]
 impl PowerBackend for Logind {
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
-        let notices = notices().map_err(|reason| {
+        let notices = notices().map_err(|error| {
             Error::new(format!(
-                "cannot follow logind for {}: {reason}",
+                "cannot follow logind for {}: {error}",
                 action.as_str()
             ))
         })?;
-        if notices.lost.load(Ordering::SeqCst) {
-            return Err(Error::new(format!(
-                "cannot follow logind for {}: its notices have stopped",
-                action.as_str()
-            )));
-        }
-        // Count from before the call, so a notice that the call causes is this
-        // action's, however quickly it arrives.
-        let base = notices.counts(action);
+        // Mark where this action's notices begin before the call is made, so a
+        // notice the call causes is counted against it.
+        let base = notices.count(action);
         let method = logind_method(action);
         notices
             .connection
@@ -724,61 +746,109 @@ mod tests {
         assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
     }
 
-    /// Reads `counts` in turn, then keeps reading the last one.
-    fn scripted_counts(
-        counts: &[Counts],
-    ) -> impl FnMut() -> std::result::Result<Counts, String> + '_ {
-        let mut next = 0;
-        move || {
-            let value = counts[next.min(counts.len() - 1)];
-            next += 1;
-            Ok(value)
-        }
-    }
-
-    fn settle_script(
+    /// Returns the notices in `logs[i]` from `base` on, one log per read. The
+    /// last log repeats. Returns the outcome and how many reads it took.
+    fn settle_logs(
         action: PowerActionKind,
-        base: Counts,
-        counts: &[Counts],
+        base: usize,
+        logs: &[Vec<bool>],
         stopping: bool,
         start_timeout: Duration,
-    ) -> TransitionEnd {
+    ) -> (TransitionEnd, usize) {
         let flag = AtomicBool::new(stopping);
-        let mut read = scripted_counts(counts);
-        settle(
-            action,
-            base,
-            &mut read,
-            &flag,
-            start_timeout,
-            Duration::from_millis(1),
-        )
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                Ok(log.get(base..).unwrap_or(&[]).to_vec())
+            };
+            settle(
+                action,
+                &mut since,
+                &flag,
+                start_timeout,
+                Duration::from_millis(1),
+            )
+        };
+        (end, reads)
     }
 
     #[test]
-    fn a_transition_that_begins_and_ends_before_the_first_check_completes() {
-        // A sleep freezes the daemon, so both notices can arrive before any check.
-        let end = settle_script(
+    fn a_queued_end_from_an_earlier_transition_does_not_settle_the_new_one() {
+        // An earlier sleep's start was counted before this call. Its end is still
+        // queued, so it arrives after the call, ahead of this sleep's start.
+        let logs = [
+            vec![true],
+            vec![true, false, true],
+            vec![true, false, true, false],
+        ];
+        let (end, reads) = settle_logs(
             PowerActionKind::Sleep,
-            Counts::default(),
-            &[Counts { starts: 1, ends: 1 }],
+            1,
+            &logs,
             false,
             Duration::from_secs(5),
         );
         assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(
+            reads, 3,
+            "the queued end must not settle the transition early"
+        );
+    }
+
+    #[test]
+    fn a_queued_end_from_an_earlier_shutdown_does_not_settle_the_new_one() {
+        // A shutdown that has started waits for its end with no timeout, so the
+        // test stops the wait after three reads and checks it never settled.
+        let logs = [vec![true], vec![true, false, true], vec![true, false, true]];
+        let flag = AtomicBool::new(false);
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                if reads == 3 {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(log.get(1..).unwrap_or(&[]).to_vec())
+            };
+            settle(
+                PowerActionKind::Shutdown,
+                &mut since,
+                &flag,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+            )
+        };
+        assert_eq!(
+            end,
+            TransitionEnd::Interrupted,
+            "the new shutdown is still open"
+        );
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn a_transition_that_begins_and_ends_before_the_first_check_completes() {
+        let (end, reads) = settle_logs(
+            PowerActionKind::Sleep,
+            0,
+            &[vec![true, false]],
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(reads, 1);
     }
 
     #[test]
     fn a_sleep_completes_after_a_delayed_start() {
-        let end = settle_script(
+        let logs = [vec![], vec![], vec![true], vec![true, false]];
+        let (end, _) = settle_logs(
             PowerActionKind::Sleep,
-            Counts::default(),
-            &[
-                Counts::default(),
-                Counts::default(),
-                Counts { starts: 1, ends: 0 },
-                Counts { starts: 1, ends: 1 },
-            ],
+            0,
+            &logs,
             false,
             Duration::from_secs(5),
         );
@@ -787,15 +857,11 @@ mod tests {
 
     #[test]
     fn a_shutdown_that_starts_and_ends_while_the_daemon_lives_fails() {
-        // logind raises the start, then ends the job without stopping the daemon.
-        let end = settle_script(
+        let logs = [vec![true], vec![true, false]];
+        let (end, _) = settle_logs(
             PowerActionKind::Shutdown,
-            Counts::default(),
-            &[
-                Counts::default(),
-                Counts { starts: 1, ends: 0 },
-                Counts { starts: 1, ends: 1 },
-            ],
+            0,
+            &logs,
             false,
             Duration::from_secs(5),
         );
@@ -807,10 +873,10 @@ mod tests {
 
     #[test]
     fn a_restart_that_begins_and_ends_before_the_first_check_fails() {
-        let end = settle_script(
+        let (end, _) = settle_logs(
             PowerActionKind::Restart,
-            Counts::default(),
-            &[Counts { starts: 1, ends: 1 }],
+            0,
+            &[vec![true, false]],
             false,
             Duration::from_secs(5),
         );
@@ -819,12 +885,11 @@ mod tests {
 
     #[test]
     fn notices_from_before_the_call_do_not_count_as_this_action() {
-        // The base already includes an earlier sleep, so nothing new has happened.
-        let base = Counts { starts: 1, ends: 1 };
-        let end = settle_script(
+        // The base is past an earlier sleep's start and end, so none is new.
+        let (end, _) = settle_logs(
             PowerActionKind::Sleep,
-            base,
-            &[base],
+            2,
+            &[vec![true, false]],
             false,
             Duration::from_millis(20),
         );
@@ -836,10 +901,10 @@ mod tests {
 
     #[test]
     fn an_action_that_never_starts_times_out_and_reopens() {
-        let end = settle_script(
+        let (end, _) = settle_logs(
             PowerActionKind::Restart,
-            Counts::default(),
-            &[Counts::default()],
+            0,
+            &[vec![]],
             false,
             Duration::from_millis(20),
         );
@@ -852,11 +917,10 @@ mod tests {
     #[test]
     fn an_unreadable_state_fails_the_transition() {
         let flag = AtomicBool::new(false);
-        let mut read = || Err("the notices have stopped".to_string());
+        let mut since = || Err("the notices have stopped".to_string());
         let end = settle(
             PowerActionKind::Sleep,
-            Counts::default(),
-            &mut read,
+            &mut since,
             &flag,
             Duration::from_secs(5),
             Duration::from_millis(1),
@@ -866,14 +930,55 @@ mod tests {
 
     #[test]
     fn stopping_interrupts_a_transition_at_once() {
-        let end = settle_script(
+        let (end, _) = settle_logs(
             PowerActionKind::Sleep,
-            Counts::default(),
-            &[Counts { starts: 1, ends: 0 }],
+            0,
+            &[vec![true]],
             true,
             Duration::from_secs(5),
         );
         assert_eq!(end, TransitionEnd::Interrupted);
+    }
+
+    #[derive(Debug)]
+    struct Live {
+        lost: AtomicBool,
+    }
+
+    fn is_lost(live: &Live) -> bool {
+        live.lost.load(Ordering::SeqCst)
+    }
+
+    fn live() -> Arc<Live> {
+        Arc::new(Live {
+            lost: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn a_failed_subscription_is_tried_again_on_the_next_request() {
+        let mut slot: Option<Arc<Live>> = None;
+        let first = live_or_subscribe(&mut slot, is_lost, || {
+            Err(Error::new("the system bus is unavailable"))
+        });
+        assert!(first.is_err());
+        assert!(slot.is_none(), "a failed attempt leaves nothing behind");
+        let second = live_or_subscribe(&mut slot, is_lost, || Ok(live()));
+        assert!(second.is_ok(), "the next request subscribes");
+    }
+
+    #[test]
+    fn a_live_subscription_is_kept_and_a_lost_one_is_replaced() {
+        let mut slot = None;
+        let first = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
+        let same = live_or_subscribe(&mut slot, is_lost, || {
+            Err(Error::new("a live subscription is not made again"))
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        first.lost.store(true, Ordering::SeqCst);
+        let replaced = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replaced));
     }
 
     /// Accepts every action, and announces it so a test can see the transition
@@ -898,12 +1003,10 @@ mod tests {
 
     impl PowerTransition for Stuck {
         fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
-            let mut counts =
-                || -> std::result::Result<Counts, String> { Ok(Counts { starts: 1, ends: 0 }) };
+            let mut since = || -> std::result::Result<Vec<bool>, String> { Ok(vec![true]) };
             settle(
                 PowerActionKind::Sleep,
-                Counts::default(),
-                &mut counts,
+                &mut since,
                 stopping,
                 Duration::from_secs(60),
                 Duration::from_millis(1),
