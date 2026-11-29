@@ -45,9 +45,10 @@ and `x86_64`.
 
 Display requests use a separate order. A matching, enabled host with an unlocked
 console and a free display slot comes first; otherwise a matching remote display
-target is used. When both are available, the operator choice seam chooses the
-host or remote; the default chooses the host, including on timeout. With no
-matching remote target no choice is requested. `remote_only` excludes the host.
+target is used. When the host is free and a matching remote display target is
+declared, the operator choice seam chooses the host or remote, even if the remote
+is full. The default chooses the host, including on timeout. With no matching
+remote target no choice is requested. `remote_only` excludes the host.
 The macOS probe reads the console session lock flag; a missing flag means
 unlocked, and a missing session or unsupported platform is unavailable. If no
 placement is available, the denial identifies a locked host, a busy host, or

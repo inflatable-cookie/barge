@@ -709,6 +709,35 @@ fn display_placement_respects_lock_choice_and_leases() {
             }
         }
     );
+    let denied = |state, wait| match fixture
+        .barge
+        .run_resolve_with_display(&request, wait, &mut |_| {}, &Probe(state), &host)
+        .unwrap()
+    {
+        Resolution::Denied { reason } => reason,
+        other => panic!("expected denial: {other:?}"),
+    };
+    assert_eq!(
+        denied(LockState::Unlocked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostBusy
+        }
+    );
+    assert_eq!(
+        denied(LockState::Locked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostLocked
+        }
+    );
+    let wait = Duration::from_millis(50);
+    let started = Instant::now();
+    assert_eq!(
+        denied(LockState::Unlocked, Some(wait)),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostBusy
+        }
+    );
+    assert!(started.elapsed() >= wait);
     write(true, true);
     assert!(matches!(
         preview(LockState::Locked, &host),
@@ -776,6 +805,12 @@ fn display_placement_respects_lock_choice_and_leases() {
         Resolution::Remote { lease } => lease,
         other => panic!("expected remote lease: {other:?}"),
     };
+    let calls_before = remote.calls.get();
+    assert_eq!(
+        preview(LockState::Unlocked, &remote),
+        RunPreview::LocalDisplay
+    );
+    assert_eq!(remote.calls.get(), calls_before + 1);
     write(false, true);
     assert!(matches!(
         preview(LockState::Unlocked, &host),
@@ -787,6 +822,12 @@ fn display_placement_respects_lock_choice_and_leases() {
         RunPreview::Remote { .. }
     ));
     write(false, false);
+    assert_eq!(
+        denied(LockState::Unlocked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::NoDisplayTarget
+        }
+    );
     assert_eq!(
         preview(LockState::Unlocked, &host),
         RunPreview::Denied {
@@ -851,7 +892,14 @@ fn concurrent_display_reservations_share_one_host_slot() {
     assert_eq!(
         resolutions
             .iter()
-            .filter(|result| matches!(result, Resolution::Denied { .. }))
+            .filter(|result| matches!(
+                result,
+                Resolution::Denied {
+                    reason: DenyReason::NoDisplayAvailable {
+                        detail: barge::run::DisplayUnavailable::HostBusy
+                    }
+                }
+            ))
             .count(),
         1
     );

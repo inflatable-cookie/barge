@@ -72,43 +72,91 @@ pub enum DisplayUnavailable {
 const CHOICE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostAvailability {
+    Free,
+    Locked,
+    Busy,
+    Unavailable,
+}
+
+impl HostAvailability {
+    fn denial(self) -> DisplayUnavailable {
+        match self {
+            Self::Locked => DisplayUnavailable::HostLocked,
+            Self::Busy => DisplayUnavailable::HostBusy,
+            Self::Free | Self::Unavailable => DisplayUnavailable::NoDisplayTarget,
+        }
+    }
+}
+
+enum DisplayPlacement<'a> {
+    Host,
+    Remote(&'a str),
+    Denied(DisplayUnavailable),
+}
+
 impl Barge {
-    fn host_display_eligible(
-        &self,
-        request: &RunRequest,
-        targets: &super::targets::Targets,
-        lock: &dyn DisplayLock,
-    ) -> bool {
+    fn host_display_capable(request: &RunRequest, targets: &super::targets::Targets) -> bool {
         targets.host_display()
             && request.fallback == super::Fallback::LocalAllowed
             && request
                 .platform
                 .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
             && request.needs.met_by_host()
-            && lock.lock_state() == LockState::Unlocked
     }
 
-    fn display_reason(
+    fn host_display_eligible(
         &self,
         request: &RunRequest,
         targets: &super::targets::Targets,
         lock: &dyn DisplayLock,
-        busy: bool,
-    ) -> DisplayUnavailable {
-        if busy {
-            DisplayUnavailable::HostBusy
-        } else if targets.host_display()
-            && request.fallback == super::Fallback::LocalAllowed
-            && request
-                .platform
-                .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
-            && request.needs.met_by_host()
-            && lock.lock_state() == LockState::Locked
-        {
-            DisplayUnavailable::HostLocked
-        } else {
-            DisplayUnavailable::NoDisplayTarget
+    ) -> bool {
+        Self::host_display_capable(request, targets) && lock.lock_state() == LockState::Unlocked
+    }
+
+    fn host_availability(
+        &self,
+        request: &RunRequest,
+        targets: &super::targets::Targets,
+        lock: &dyn DisplayLock,
+    ) -> Result<HostAvailability> {
+        if !Self::host_display_capable(request, targets) {
+            return Ok(HostAvailability::Unavailable);
         }
+        Ok(match lock.lock_state() {
+            LockState::Locked => HostAvailability::Locked,
+            LockState::Unknown => HostAvailability::Unavailable,
+            LockState::Unlocked if MachineState::read(self.state_dir())?.host_display.is_some() => {
+                HostAvailability::Busy
+            }
+            LockState::Unlocked => HostAvailability::Free,
+        })
+    }
+
+    fn display_placement<'a>(
+        &self,
+        request: &'a RunRequest,
+        targets: &'a super::targets::Targets,
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+    ) -> Result<DisplayPlacement<'a>> {
+        let host = self.host_availability(request, targets, lock)?;
+        let remote = self.preview_remote(request, targets)?;
+        let prefer_host = if host == HostAvailability::Free
+            && targets.matching_remote(request).next().is_some()
+        {
+            choice.choose(CHOICE_TIMEOUT).unwrap_or(DisplayChoice::Host) == DisplayChoice::Host
+        } else {
+            true
+        };
+        if host == HostAvailability::Free && (prefer_host || remote.is_err()) {
+            return Ok(DisplayPlacement::Host);
+        }
+        if let Ok(machine) = remote {
+            return Ok(DisplayPlacement::Remote(machine));
+        }
+        Ok(DisplayPlacement::Denied(host.denial()))
     }
 
     pub(super) fn preview_display(
@@ -118,28 +166,17 @@ impl Barge {
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
     ) -> Result<RunPreview> {
-        let eligible = self.host_display_eligible(request, targets, lock);
-        let busy = eligible && MachineState::read(self.state_dir())?.host_display.is_some();
-        let remote = self.preview_remote(request, targets)?;
-        let prefer_host = if eligible && !busy && targets.matching_remote(request).next().is_some()
-        {
-            choice.choose(CHOICE_TIMEOUT).unwrap_or(DisplayChoice::Host) == DisplayChoice::Host
-        } else {
-            true
-        };
-        if eligible && !busy && (prefer_host || remote.is_err()) {
-            return Ok(RunPreview::LocalDisplay);
-        }
-        if let Ok(machine) = remote {
-            return Ok(RunPreview::Remote {
-                machine: machine.to_owned(),
-            });
-        }
-        Ok(RunPreview::Denied {
-            reason: super::DenyReason::NoDisplayAvailable {
-                detail: self.display_reason(request, targets, lock, busy),
+        Ok(
+            match self.display_placement(request, targets, lock, choice)? {
+                DisplayPlacement::Host => RunPreview::LocalDisplay,
+                DisplayPlacement::Remote(machine) => RunPreview::Remote {
+                    machine: machine.to_owned(),
+                },
+                DisplayPlacement::Denied(detail) => RunPreview::Denied {
+                    reason: super::DenyReason::NoDisplayAvailable { detail },
+                },
             },
-        })
+        )
     }
 
     pub(super) fn resolve_display(
@@ -154,18 +191,9 @@ impl Barge {
         let started = Instant::now();
         let limit = wait.unwrap_or_default();
         loop {
-            // Selection is advisory; the reservation below rechecks under the account lock.
-            let eligible = self.host_display_eligible(request, &targets, lock);
-            let busy = eligible && MachineState::read(self.state_dir())?.host_display.is_some();
-            let remote = self.preview_remote(request, &targets)?;
-            let prefer_host =
-                if eligible && !busy && targets.matching_remote(request).next().is_some() {
-                    choice.choose(CHOICE_TIMEOUT).unwrap_or(DisplayChoice::Host)
-                        == DisplayChoice::Host
-                } else {
-                    true
-                };
-            if eligible && !busy && (prefer_host || remote.is_err()) {
+            // Preview and reservation share a decision; the reservation rechecks under the account lock.
+            let placement = self.display_placement(request, &targets, lock, choice)?;
+            if matches!(placement, DisplayPlacement::Host) {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
                     return Ok(Resolution::LocalDisplay { lease });
                 }
@@ -175,19 +203,17 @@ impl Barge {
             if let Ok(lease) = remote {
                 return Ok(Resolution::Remote { lease });
             }
-            // A remote slot may have been taken after the preview. Use a still-free host.
-            if eligible && !busy {
+            // Another caller may take the chosen remote between preview and reservation.
+            // Retry the host under the account lock before denying or waiting.
+            if self.host_availability(request, &targets, lock)? == HostAvailability::Free {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
                     return Ok(Resolution::LocalDisplay { lease });
                 }
             }
             if started.elapsed() >= limit {
-                let busy = self.host_display_eligible(request, &targets, lock)
-                    && MachineState::read(self.state_dir())?.host_display.is_some();
+                let detail = self.host_availability(request, &targets, lock)?.denial();
                 return Ok(Resolution::Denied {
-                    reason: super::DenyReason::NoDisplayAvailable {
-                        detail: self.display_reason(request, &targets, lock, busy),
-                    },
+                    reason: super::DenyReason::NoDisplayAvailable { detail },
                 });
             }
             std::thread::sleep(POLL.min(limit.saturating_sub(started.elapsed())));
