@@ -16,23 +16,25 @@ The operator puts `run-targets.json` in the account state directory beside
 
 ```json
 {
+  "host": {"display": true},
   "local_container": [
     {"profile": "apple-container", "platforms": ["linux-arm64", "linux-any"]}
   ],
   "remote": [
     {"machine": "bazzite", "platform": "linux-x86_64", "max": 2,
-     "capabilities": {"cores": 16, "memory_gib": 30, "gpu": true, "vram_gib": 8}}
+     "capabilities": {"cores": 16, "memory_gib": 30, "gpu": true, "vram_gib": 8, "display": true}}
   ]
 }
 ```
 
-Both lists are optional. With no targets file, only the native host can match.
+The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
 Each machine has one entry and a concrete `os-arch` platform. Use its
 registry identifier verbatim for the target and the hold commands. The library
 treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
 GiB. Positive VRAM requirements also require `gpu: true`. Each lease uses one
-of the machine's `max` slots.
+of the machine's `max` slots. A display lease also excludes other display leases
+on that machine, even when it has more than one slot.
 
 An `os-arch` entry can serve a matching exact, OS-only, or unrestricted
 request. Local container profiles also accept `os-any` for OS-only and
@@ -40,6 +42,25 @@ unrestricted requests. `arm64` and `aarch64` are equivalent, as are `amd64`
 and `x86_64`.
 
 ## Resolution order
+
+Display requests use a separate order. A matching, enabled host with an unlocked
+console and a free display slot comes first; otherwise a matching remote display
+target is used. When the host is free and a matching remote display target is
+declared, the operator choice seam chooses the host or remote, even if the remote
+is full. The default chooses the host, including on timeout. With no matching
+remote target no choice is requested. `remote_only` excludes the host.
+The macOS probe reads the console session lock flag; a missing flag means
+unlocked, and a missing session or unsupported platform is unavailable. If no
+placement is available, the denial identifies a locked host, a busy host, or
+no display target. A busy display can wait up to the requested capacity wait.
+
+A local display resolution carries a held `DisplayLease`. Stop work and return
+its ID with `machine_return`, as for a remote lease; dropping the handle releases
+the hold but does not return the reservation. Run status includes the host
+display reservation. Lock state can change after placement; the caller owns the
+run once admitted.
+
+For requests without a display, the order is unchanged:
 
 1. A remote machine that matches the platform and capabilities and has a free
    slot. Sleeping machines are eligible. Slots last reserved for the same

@@ -618,3 +618,294 @@ fn local_result_round_trips_as_a_signalled_run() {
     );
     assert_eq!(serde_json::from_value::<RunResult>(json).unwrap(), result);
 }
+
+#[test]
+fn display_placement_respects_lock_choice_and_leases() {
+    use barge::run::{DisplayChoice, DisplayLock, DisplayUnavailable, LockState, OperatorChoice};
+    use std::cell::Cell;
+    struct Probe(LockState);
+    impl DisplayLock for Probe {
+        fn lock_state(&self) -> LockState {
+            self.0
+        }
+    }
+    struct Choice {
+        answer: Option<DisplayChoice>,
+        calls: Cell<u32>,
+    }
+    impl OperatorChoice for Choice {
+        fn choose(&self, timeout: Duration) -> Option<DisplayChoice> {
+            assert_eq!(timeout, Duration::from_secs(30));
+            self.calls.set(self.calls.get() + 1);
+            self.answer
+        }
+    }
+    let fixture = Fixture::new();
+    let target = json!({"machine":"display-vm", "platform":format!("{OS}-{ARCH}"), "max":2, "capabilities":{"display":true}});
+    let write = |host: bool, remote: bool| {
+        fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":host},"remote": if remote { vec![target.clone()] } else { vec![] }}).to_string()).unwrap()
+    };
+    let mut request = request(&fixture, PlatformConstraint::Any);
+    request.needs.display = true;
+    let host = Choice {
+        answer: None,
+        calls: Cell::new(0),
+    };
+    let explicit_host = Choice {
+        answer: Some(DisplayChoice::Host),
+        calls: Cell::new(0),
+    };
+    let remote = Choice {
+        answer: Some(DisplayChoice::Remote),
+        calls: Cell::new(0),
+    };
+    let preview = |lock, choice: &dyn OperatorChoice| {
+        fixture
+            .barge
+            .run_preview_with_display(&request, &Probe(lock), choice)
+            .unwrap()
+    };
+    write(true, false);
+    assert_eq!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::LocalDisplay
+    );
+    assert_eq!(host.calls.get(), 0);
+    assert_eq!(
+        preview(LockState::Locked, &host),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::HostLocked
+            }
+        }
+    );
+    assert_eq!(
+        preview(LockState::Unknown, &host),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::NoDisplayTarget
+            }
+        }
+    );
+    let lease = match fixture
+        .barge
+        .run_resolve_with_display(
+            &request,
+            None,
+            &mut |_| {},
+            &Probe(LockState::Unlocked),
+            &host,
+        )
+        .unwrap()
+    {
+        Resolution::LocalDisplay { lease } => lease,
+        other => panic!("expected display lease: {other:?}"),
+    };
+    assert_eq!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::HostBusy
+            }
+        }
+    );
+    let denied = |state, wait| match fixture
+        .barge
+        .run_resolve_with_display(&request, wait, &mut |_| {}, &Probe(state), &host)
+        .unwrap()
+    {
+        Resolution::Denied { reason } => reason,
+        other => panic!("expected denial: {other:?}"),
+    };
+    assert_eq!(
+        denied(LockState::Unlocked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostBusy
+        }
+    );
+    assert_eq!(
+        denied(LockState::Locked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostLocked
+        }
+    );
+    let wait = Duration::from_millis(50);
+    let started = Instant::now();
+    assert_eq!(
+        denied(LockState::Unlocked, Some(wait)),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::HostBusy
+        }
+    );
+    assert!(started.elapsed() >= wait);
+    write(true, true);
+    assert!(matches!(
+        preview(LockState::Locked, &host),
+        RunPreview::Remote { .. }
+    ));
+    assert!(matches!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::Remote { .. }
+    ));
+    let fallback_lease = match fixture
+        .barge
+        .run_resolve_with_display(
+            &request,
+            None,
+            &mut |_| {},
+            &Probe(LockState::Unlocked),
+            &host,
+        )
+        .unwrap()
+    {
+        Resolution::Remote { lease } => lease,
+        other => panic!("expected remote while host is busy: {other:?}"),
+    };
+    fixture.barge.machine_return(fallback_lease.id()).unwrap();
+    fixture.barge.machine_return(lease.id()).unwrap();
+    assert_eq!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::LocalDisplay
+    );
+    assert!(host.calls.get() > 0);
+    assert_eq!(
+        preview(LockState::Unlocked, &explicit_host),
+        RunPreview::LocalDisplay
+    );
+    let locked_remote = match fixture
+        .barge
+        .run_resolve_with_display(
+            &request,
+            None,
+            &mut |_| {},
+            &Probe(LockState::Locked),
+            &host,
+        )
+        .unwrap()
+    {
+        Resolution::Remote { lease } => lease,
+        other => panic!("expected remote lease for locked host: {other:?}"),
+    };
+    fixture.barge.machine_return(locked_remote.id()).unwrap();
+    assert!(matches!(
+        preview(LockState::Unlocked, &remote),
+        RunPreview::Remote { .. }
+    ));
+    let remote_lease = match fixture
+        .barge
+        .run_resolve_with_display(
+            &request,
+            None,
+            &mut |_| {},
+            &Probe(LockState::Unlocked),
+            &remote,
+        )
+        .unwrap()
+    {
+        Resolution::Remote { lease } => lease,
+        other => panic!("expected remote lease: {other:?}"),
+    };
+    let calls_before = remote.calls.get();
+    assert_eq!(
+        preview(LockState::Unlocked, &remote),
+        RunPreview::LocalDisplay
+    );
+    assert_eq!(remote.calls.get(), calls_before + 1);
+    write(false, true);
+    assert!(matches!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::Denied { .. }
+    ));
+    fixture.barge.machine_return(remote_lease.id()).unwrap();
+    assert!(matches!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::Remote { .. }
+    ));
+    write(false, false);
+    assert_eq!(
+        denied(LockState::Unlocked, None),
+        DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::NoDisplayTarget
+        }
+    );
+    assert_eq!(
+        preview(LockState::Unlocked, &host),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::NoDisplayTarget
+            }
+        }
+    );
+}
+
+#[test]
+fn concurrent_display_reservations_share_one_host_slot() {
+    use barge::run::{DefaultDisplay, DisplayLock, LockState};
+    use std::sync::{Arc, Barrier};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        r#"{"host":{"display":true}}"#,
+    )
+    .unwrap();
+    let mut request = request(&fixture, PlatformConstraint::Any);
+    request.needs.display = true;
+    let barrier = Arc::new(Barrier::new(2));
+    let resolutions = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let barge = fixture.barge.clone();
+                let request = &request;
+                scope.spawn(move || {
+                    barrier.wait();
+                    barge
+                        .run_resolve_with_display(
+                            request,
+                            None,
+                            &mut |_| {},
+                            &Unlocked,
+                            &DefaultDisplay,
+                        )
+                        .unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        resolutions
+            .iter()
+            .filter(|result| matches!(result, Resolution::LocalDisplay { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        resolutions
+            .iter()
+            .filter(|result| matches!(
+                result,
+                Resolution::Denied {
+                    reason: DenyReason::NoDisplayAvailable {
+                        detail: barge::run::DisplayUnavailable::HostBusy
+                    }
+                }
+            ))
+            .count(),
+        1
+    );
+    for result in resolutions {
+        if let Resolution::LocalDisplay { lease } = result {
+            fixture.barge.machine_return(lease.id()).unwrap();
+        }
+    }
+}

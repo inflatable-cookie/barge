@@ -4,7 +4,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use barge::run::{
-    DenyReason, Fallback, LogRef, MachineEndReason, Resolution, RunPreview, RunRequest,
+    DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason, Resolution, RunPreview,
+    RunRequest,
 };
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{fetch_log, run_remote_with_cancel, RunEvent};
@@ -40,10 +41,19 @@ fn resolve(json: bool) -> Result<()> {
         );
     }
     match preview {
+        RunPreview::LocalDisplay => println!("local display"),
         RunPreview::LocalNative => println!("local native"),
         RunPreview::LocalContainer { profile } => println!("local container profile {profile}"),
         RunPreview::Remote { machine } => println!("remote machine {machine}"),
         RunPreview::Denied { reason } => match reason {
+            DenyReason::NoDisplayAvailable { detail } => {
+                let why = match detail {
+                    DisplayUnavailable::HostLocked => "host locked",
+                    DisplayUnavailable::HostBusy => "host busy",
+                    DisplayUnavailable::NoDisplayTarget => "no display target available",
+                };
+                println!("denied: no display available ({why})");
+            }
             DenyReason::NoMatchingPlatform => println!("denied: no matching platform"),
             DenyReason::UnmetCapability => println!("denied: unmet capability"),
             DenyReason::FallbackForbidden => println!("denied: local fallback forbidden"),

@@ -110,6 +110,12 @@ fn check_run_resolution_documents() {
     assert!(!fixture.state.join("lock").exists());
     assert!(!fixture.state.join("container-leases").exists());
 
+    request["needs"] = json!({"display": true});
+    check(
+        &request,
+        json!({"kind":"denied", "reason":{"kind":"no_display_available", "detail":"no_display_target"}}),
+    );
+    request["needs"] = json!({});
     check_remote_run_documents(&fixture, &request, os, &check);
 }
 
