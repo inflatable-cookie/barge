@@ -207,10 +207,13 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   its action has ended. logind can delay an accepted action while another
   process holds a delay inhibitor, so logind accepting the call is not the end.
   The daemon follows logind's `PrepareForSleep` and `PrepareForShutdown`
-  notices in arrival order, from a subscription made before each action's call.
-  A start opens the action and the end that closes it settles it. An end from an
-  earlier action is skipped, so it cannot settle a new one. A notice sent while
-  the daemon is frozen by a sleep is still seen. A sleep ends when its resume
+  notices in the order its bus connection delivers them. Before each action's
+  call, it sends a marker over that connection and waits for it to come back.
+  Notices delivered before the marker belong to earlier actions, so they are
+  never this action's. A start opens the action and the end that closes it
+  settles it. An end from an earlier action is skipped, so it cannot settle a
+  new one. A notice sent while the daemon is frozen by a sleep is still seen. A
+  marker that does not come back within five seconds refuses the action. A sleep ends when its resume
   arrives. A restart or shutdown that logind ends without stopping the daemon
   ends in failure. A restart or shutdown that succeeds takes the daemon down
   with it. If logind has not begun the action within 60 seconds, the countdown

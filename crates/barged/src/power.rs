@@ -8,6 +8,8 @@
 //! sleeping.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -73,6 +75,57 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// delay held by another process is five seconds by default, so this is slack.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One notice, in the order the daemon's single bus stream delivered it. logind's
+/// notices and the daemon's own barrier share that stream, so their order is the
+/// order the bus sent them in.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// logind's start (`true`) or end (`false`) for a sleep, restart or shutdown.
+    Logind {
+        action: PowerActionKind,
+        starting: bool,
+    },
+    /// The daemon's own marker, sent just before a power call.
+    Barrier(u64),
+}
+
+/// The position just after the barrier `serial`, once it has arrived. Every notice
+/// before that position arrived before the call was made, so none of them is the
+/// call's.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn boundary(log: &[Notice], serial: u64) -> Option<usize> {
+    log.iter()
+        .position(|notice| *notice == Notice::Barrier(serial))
+        .map(|index| index + 1)
+}
+
+/// The logind notices for one kind of action from `base` on, in arrival order.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn notices_since(log: &[Notice], base: usize, action: PowerActionKind) -> Vec<bool> {
+    let kind = signal_kind(action);
+    log.get(base..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::Logind {
+                action: seen,
+                starting,
+            } if signal_kind(*seen) == kind => Some(*starting),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Restart and shutdown share logind's `PrepareForShutdown` notice.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn signal_kind(action: PowerActionKind) -> PowerActionKind {
+    match action {
+        PowerActionKind::Sleep => PowerActionKind::Sleep,
+        PowerActionKind::Restart | PowerActionKind::Shutdown => PowerActionKind::Shutdown,
+    }
+}
 
 /// Pairs logind's notices for one transition, in arrival order. A start opens
 /// the transition, and the end that closes it comes after. An end with nothing
@@ -422,46 +475,127 @@ impl PowerController {
     }
 }
 
-/// Logind's notices, in arrival order, for each kind of action. A subscription
-/// makes one of these and stays with it until its streams end, when the next
-/// request makes a fresh one.
+/// logind's notices and the daemon's barrier, in one ordered log per process. The
+/// subscription that fills it is made once and replaced only when its stream
+/// ends.
 #[cfg(target_os = "linux")]
 struct Notices {
-    sleep: Mutex<Vec<bool>>,
-    shutdown: Mutex<Vec<bool>>,
-    /// Set when a stream ends. Notices from a lost subscription cannot be
+    log: Mutex<Vec<Notice>>,
+    /// Signalled when a notice or a barrier is recorded, or the stream ends.
+    changed: Condvar,
+    /// Set when the stream ends. Notices from a lost subscription cannot be
     /// trusted, so transitions following it fail.
     lost: AtomicBool,
-    /// Keeps the bus connection the streams use open.
+    /// Keeps the bus connection the stream and the calls use open.
     connection: zbus::blocking::Connection,
+    /// The serial of the next barrier.
+    barriers: AtomicU64,
 }
+
+/// How long a barrier may take to come back on the bus before the power action is
+/// refused.
+#[cfg(target_os = "linux")]
+const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const BARRIER_PATH: &str = "/org/barge/barrier";
+#[cfg(target_os = "linux")]
+const BARRIER_INTERFACE: &str = "org.barge.Barrier";
+#[cfg(target_os = "linux")]
+const BARRIER_MEMBER: &str = "Mark";
+#[cfg(target_os = "linux")]
+const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
 
 #[cfg(target_os = "linux")]
 impl Notices {
-    fn slot(&self, action: PowerActionKind) -> &Mutex<Vec<bool>> {
-        match action {
-            PowerActionKind::Sleep => &self.sleep,
-            PowerActionKind::Restart | PowerActionKind::Shutdown => &self.shutdown,
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Notice>> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record(&self, notice: Notice) {
+        self.lock().push(notice);
+        self.changed.notify_all();
+    }
+
+    /// Files a message from the stream, if it is one the daemon follows.
+    fn observe(&self, message: &zbus::message::Message) {
+        let header = message.header();
+        let (Some(interface), Some(member)) = (header.interface(), header.member()) else {
+            return;
+        };
+        let notice =
+            match (interface.as_str(), member.as_str()) {
+                (LOGIND_MANAGER, "PrepareForSleep") => message
+                    .body()
+                    .deserialize::<bool>()
+                    .ok()
+                    .map(|starting| Notice::Logind {
+                        action: PowerActionKind::Sleep,
+                        starting,
+                    }),
+                (LOGIND_MANAGER, "PrepareForShutdown") => message
+                    .body()
+                    .deserialize::<bool>()
+                    .ok()
+                    .map(|starting| Notice::Logind {
+                        action: PowerActionKind::Shutdown,
+                        starting,
+                    }),
+                (BARRIER_INTERFACE, BARRIER_MEMBER) => message
+                    .body()
+                    .deserialize::<u64>()
+                    .ok()
+                    .map(Notice::Barrier),
+                _ => None,
+            };
+        if let Some(notice) = notice {
+            self.record(notice);
         }
     }
 
-    fn lock(slot: &Mutex<Vec<bool>>) -> std::sync::MutexGuard<'_, Vec<bool>> {
-        slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Sends a barrier and waits for it to come back on the stream. The notices
+    /// before it are the ones that arrived before the call, and the count of
+    /// them is what the transition starts from.
+    fn boundary_after_barrier(&self) -> Result<usize> {
+        let serial = self.barriers.fetch_add(1, Ordering::SeqCst);
+        self.connection
+            .emit_signal::<&str, _, _, _, _>(
+                None,
+                BARRIER_PATH,
+                BARRIER_INTERFACE,
+                BARRIER_MEMBER,
+                &serial,
+            )
+            .map_err(|error| {
+                Error::new(format!("cannot mark the power call on the bus: {error}"))
+            })?;
+        let deadline = Instant::now() + BARRIER_TIMEOUT;
+        let mut log = self.lock();
+        loop {
+            if let Some(base) = boundary(&log, serial) {
+                return Ok(base);
+            }
+            if self.lost.load(Ordering::SeqCst) {
+                return Err(Error::new("the logind notice stream has ended"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    "the bus did not return the power call's marker in time",
+                ));
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(log, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            log = next;
+        }
     }
 
-    fn count(&self, action: PowerActionKind) -> usize {
-        Self::lock(self.slot(action)).len()
-    }
-
+    /// The notices for `action` from `base` on, in arrival order.
     fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
-        Self::lock(self.slot(action))
-            .get(base..)
-            .unwrap_or(&[])
-            .to_vec()
-    }
-
-    fn record(&self, action: PowerActionKind, starting: bool) {
-        Self::lock(self.slot(action)).push(starting);
+        notices_since(&self.lock(), base, action)
     }
 }
 
@@ -486,48 +620,62 @@ fn notices() -> Result<Arc<Notices>> {
 fn subscribe() -> Result<Arc<Notices>> {
     let connection = zbus::blocking::Connection::system()
         .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
-    let proxy = zbus::blocking::Proxy::new_owned(
-        connection.clone(),
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .map_err(|error| Error::new(format!("cannot reach logind's manager: {error}")))?;
-    let mut streams = Vec::new();
-    for signal in ["PrepareForSleep", "PrepareForShutdown"] {
-        streams.push((
-            signal,
-            proxy
-                .receive_signal(signal)
-                .map_err(|error| Error::new(format!("cannot watch logind's {signal}: {error}")))?,
-        ));
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)
+        .map_err(|error| Error::new(format!("cannot reach the bus's match rules: {error}")))?;
+    let rules = [
+        logind_rule("PrepareForSleep")?,
+        logind_rule("PrepareForShutdown")?,
+        barrier_rule()?,
+    ];
+    for rule in rules {
+        dbus.add_match_rule(rule)
+            .map_err(|error| Error::new(format!("cannot follow logind's notices: {error}")))?;
     }
+    let messages = zbus::blocking::MessageIterator::from(&connection);
     let notices = Arc::new(Notices {
-        sleep: Mutex::new(Vec::new()),
-        shutdown: Mutex::new(Vec::new()),
+        log: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
         lost: AtomicBool::new(false),
         connection,
+        barriers: AtomicU64::new(0),
     });
-    for (signal, stream) in streams {
-        let action = match signal {
-            "PrepareForSleep" => PowerActionKind::Sleep,
-            _ => PowerActionKind::Shutdown,
-        };
-        let watcher = Arc::clone(&notices);
-        std::thread::Builder::new()
-            .name(format!("barged-{signal}"))
-            .spawn(move || {
-                for message in stream {
-                    if let Ok(starting) = message.body().deserialize::<bool>() {
-                        watcher.record(action, starting);
-                    }
+    let watcher = Arc::clone(&notices);
+    std::thread::Builder::new()
+        .name("barged-logind".to_string())
+        .spawn(move || {
+            for message in messages {
+                match message {
+                    Ok(message) => watcher.observe(&message),
+                    Err(_) => break,
                 }
-                watcher.lost.store(true, Ordering::SeqCst);
-                eprintln!("barged: the logind {signal} notices have stopped; the next power action subscribes again");
-            })
-            .map_err(|error| Error::new(format!("cannot start the logind {signal} watch: {error}")))?;
-    }
+            }
+            watcher.lost.store(true, Ordering::SeqCst);
+            watcher.changed.notify_all();
+            eprintln!("barged: the logind notice stream has ended; the next power action subscribes again");
+        })
+        .map_err(|error| Error::new(format!("cannot start the logind notice watch: {error}")))?;
     Ok(notices)
+}
+
+#[cfg(target_os = "linux")]
+fn logind_rule(member: &str) -> Result<zbus::MatchRule<'static>> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.login1")
+        .and_then(|builder| builder.interface(LOGIND_MANAGER))
+        .and_then(|builder| builder.member(member.to_string()))
+        .map(|builder| builder.build())
+        .map_err(|error| Error::new(format!("cannot match logind's {member}: {error}")))
+}
+
+#[cfg(target_os = "linux")]
+fn barrier_rule() -> Result<zbus::MatchRule<'static>> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(BARRIER_INTERFACE)
+        .and_then(|builder| builder.member(BARRIER_MEMBER))
+        .map(|builder| builder.build())
+        .map_err(|error| Error::new(format!("cannot match the barrier: {error}")))
 }
 
 /// An accepted logind action, followed through the notices sent since before its
@@ -573,16 +721,17 @@ impl PowerBackend for Logind {
                 action.as_str()
             ))
         })?;
-        // Mark where this action's notices begin before the call is made, so a
-        // notice the call causes is counted against it.
-        let base = notices.count(action);
+        // The baseline is the position of a marker sent just before the call. A
+        // notice logind sent earlier, even one this daemon has not yet read, is
+        // before the marker, so it cannot be this action's.
+        let base = notices.boundary_after_barrier()?;
         let method = logind_method(action);
         notices
             .connection
             .call_method(
                 Some("org.freedesktop.login1"),
                 "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
+                Some(LOGIND_MANAGER),
                 method,
                 // `interactive = false`: the polkit rule grants exactly these
                 // three actions to the daemon's user, so no prompt is possible.
@@ -979,6 +1128,124 @@ mod tests {
         first.lost.store(true, Ordering::SeqCst);
         let replaced = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
         assert!(!Arc::ptr_eq(&first, &replaced));
+    }
+
+    /// Settles the logs in turn, counting from the barrier `serial`. Once every
+    /// scripted log has been read, the transition is stopped, so a transition that
+    /// never settles ends instead of waiting.
+    fn settle_barrier_logs(
+        action: PowerActionKind,
+        serial: u64,
+        logs: &[Vec<Notice>],
+    ) -> (TransitionEnd, usize) {
+        let base = boundary(&logs[0], serial).expect("the barrier is in the first log");
+        let flag = AtomicBool::new(false);
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                if reads >= logs.len() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(notices_since(log, base, action))
+            };
+            settle(
+                action,
+                &mut since,
+                &flag,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+            )
+        };
+        (end, reads)
+    }
+
+    fn logind(action: PowerActionKind, starting: bool) -> Notice {
+        Notice::Logind { action, starting }
+    }
+
+    #[test]
+    fn an_earlier_pair_delivered_before_the_barrier_does_not_settle_a_new_sleep() {
+        // The earlier sleep's start and end are before the barrier, though this
+        // daemon had not read them yet. Only the sleep after the barrier counts.
+        let before = vec![
+            logind(PowerActionKind::Sleep, true),
+            logind(PowerActionKind::Sleep, false),
+            Notice::Barrier(1),
+        ];
+        let mut started = before.clone();
+        started.push(logind(PowerActionKind::Sleep, true));
+        let mut ended = started.clone();
+        ended.push(logind(PowerActionKind::Sleep, false));
+        let logs = [before, started, ended];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Sleep, 1, &logs);
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(
+            reads, 3,
+            "the earlier pair must not settle the new sleep early"
+        );
+    }
+
+    #[test]
+    fn an_earlier_end_delivered_after_the_barrier_does_not_settle_a_new_sleep() {
+        // The earlier sleep's start was before the barrier and its end was still
+        // queued after it. The end is skipped, so the new sleep settles on its own
+        // end.
+        let before = vec![logind(PowerActionKind::Sleep, true), Notice::Barrier(1)];
+        let mut earlier_end = before.clone();
+        earlier_end.push(logind(PowerActionKind::Sleep, false));
+        let mut started = earlier_end.clone();
+        started.push(logind(PowerActionKind::Sleep, true));
+        let mut ended = started.clone();
+        ended.push(logind(PowerActionKind::Sleep, false));
+        let logs = [before, earlier_end, started, ended];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Sleep, 1, &logs);
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn an_earlier_failed_shutdown_end_does_not_settle_a_new_shutdown() {
+        // A shutdown that failed earlier ends after the barrier. The new shutdown
+        // has started but has not ended, so the transition stays open.
+        let before = vec![logind(PowerActionKind::Shutdown, true), Notice::Barrier(1)];
+        let mut earlier_end = before.clone();
+        earlier_end.push(logind(PowerActionKind::Shutdown, false));
+        let mut started = earlier_end.clone();
+        started.push(logind(PowerActionKind::Shutdown, true));
+        let logs = [before, earlier_end, started];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Shutdown, 1, &logs);
+        assert_eq!(
+            end,
+            TransitionEnd::Interrupted,
+            "the new shutdown has not ended"
+        );
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn a_barrier_that_has_not_arrived_has_no_boundary() {
+        let log = vec![logind(PowerActionKind::Sleep, true)];
+        assert_eq!(boundary(&log, 7), None);
+    }
+
+    #[test]
+    fn restart_and_shutdown_share_loginds_shutdown_notice() {
+        let log = vec![
+            logind(PowerActionKind::Sleep, true),
+            logind(PowerActionKind::Shutdown, true),
+            logind(PowerActionKind::Shutdown, false),
+        ];
+        assert_eq!(notices_since(&log, 0, PowerActionKind::Sleep), vec![true]);
+        assert_eq!(
+            notices_since(&log, 0, PowerActionKind::Restart),
+            vec![true, false]
+        );
+        assert_eq!(
+            notices_since(&log, 0, PowerActionKind::Shutdown),
+            vec![true, false]
+        );
     }
 
     /// Accepts every action, and announces it so a test can see the transition
