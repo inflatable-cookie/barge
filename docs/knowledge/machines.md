@@ -42,8 +42,27 @@ for visual design:
   A registered machine no poll has reported back on yet is Checking…, never
   an empty registry.
 - Wake works while the daemon is down, using the stored MAC and broadcast
-  address.
+  address, or runs an operator-configured wake command when one is set.
 - Launching Moonlight against the PC is a convenience action in the UI.
+
+## Wake commands
+
+An operator may register a machine with an optional `wake_command` JSON argv
+array. In this form the MAC address is optional:
+
+```sh
+barge machine add --name barge-display --hostname localhost \
+  --wake-command '["tart","run","--no-graphics","barge-display"]'
+```
+
+The command runs directly without a shell, with only the caller's `PATH` and
+`HOME` in its environment. Barge returns once the command is still running
+after one second; a command that exits non-zero within that first second is a
+wake error, and its exit status is logged. If there is no wake command, Barge
+sends the existing Wake-on-LAN packet and requires a MAC address. A wake
+command can wake a registered machine that has no MAC. The registry stores it
+as `wake_command: string[]?`, and `machine status --json` includes the same
+field.
 
 ## States
 

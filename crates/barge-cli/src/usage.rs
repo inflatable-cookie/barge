@@ -95,8 +95,9 @@ usage: barge scratch <command>
 usage: barge machine <command>
   machine discover [--timeout SECONDS]
   machine add <id-or-name> [--name N] [--timeout SECONDS]
-  machine add --name N --hostname H --mac MAC [--tailscale-name N]
+  machine add --name N --hostname H [--mac MAC] [--tailscale-name N]
     [--broadcast IPv4] [--port PORT] [--daemon-port PORT]
+    [--wake-command '<json argv>']
   machine list | remove <name> | wake <name>
   machine pair <name> [--client-name N] | unpair <name>
   machine clients <name> | revoke <name> <client-id>

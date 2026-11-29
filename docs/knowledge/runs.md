@@ -134,7 +134,8 @@ remote lease. The client looks up the machine in that lease's account and
 probes the daemon. Lookup failures and initial probe failures caused by a daemon
 response (such as an authentication refusal or protocol error) are `Connecting`.
 If the initial probe cannot receive a response, or the daemon reports asleep,
-the client enters `Waking`, sends Wake-on-LAN, and waits for it to answer.
+the client enters `Waking`, runs the registered wake command when configured or
+sends Wake-on-LAN otherwise, and waits for the daemon to answer.
 Transport failures before response headers arrive are retried
 until the machine answers or the wake timeout expires; daemon refusals,
 protocol errors and failures after response headers arrive return immediately.

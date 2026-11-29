@@ -34,6 +34,9 @@ pub struct Machine {
     /// The route a client last reached this machine by, tried first next time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_path: Option<Path>,
+    /// Optional operator command used instead of Wake-on-LAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_command: Option<Vec<String>>,
 }
 
 /// The route a client reaches a machine's `barged` by: the LAN address, or the
@@ -67,6 +70,12 @@ impl Machine {
     /// The name, hostname and MAC address are operator input, so a bad value is
     /// a usage error.
     pub fn new(name: impl Into<String>, hostname: impl Into<String>, mac: &str) -> Result<Self> {
+        Self::new_without_mac(name, hostname)?.with_mac(mac)
+    }
+
+    /// A machine registered without a MAC address, for machines that use an
+    /// operator-configured wake command.
+    pub fn new_without_mac(name: impl Into<String>, hostname: impl Into<String>) -> Result<Self> {
         let name = name.into();
         let hostname = hostname.into();
         if !valid_name(&name) {
@@ -80,11 +89,12 @@ impl Machine {
             name,
             hostname,
             tailscale_name: None,
-            mac: Some(format_mac(parse_mac(mac)?)),
+            mac: None,
             broadcast: DEFAULT_BROADCAST,
             port: DEFAULT_PORT,
             daemon_port: DEFAULT_DAEMON_PORT,
             last_path: None,
+            wake_command: None,
         })
     }
 
@@ -121,6 +131,7 @@ impl Machine {
             port: DEFAULT_PORT,
             daemon_port,
             last_path: None,
+            wake_command: None,
         })
     }
 
@@ -157,6 +168,19 @@ impl Machine {
     /// The UDP port the Wake-on-LAN packet is sent to.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The operator-configured argv used instead of Wake-on-LAN, when set.
+    pub fn wake_command(&self) -> Option<&[String]> {
+        self.wake_command.as_deref()
+    }
+
+    /// Set the operator-configured wake argv. The first argument must name a
+    /// program; arguments are executed directly without a shell.
+    pub fn with_wake_command(mut self, value: Option<Vec<String>>) -> Result<Self> {
+        validate_wake_command(value.as_deref())?;
+        self.wake_command = value;
+        Ok(self)
     }
 
     /// The port `barged` listens on.
@@ -630,6 +654,9 @@ fn fault(machine: &Machine) -> Option<&'static str> {
     if machine.daemon_port == 0 {
         return Some("daemon port must be 1-65535");
     }
+    if validate_wake_command(machine.wake_command.as_deref()).is_err() {
+        return Some("wake command must contain a non-empty program as its first argument");
+    }
     if let Some(mac) = &machine.mac {
         match parse_mac(mac) {
             Ok(bytes) if format_mac(bytes) == *mac => {}
@@ -638,6 +665,15 @@ fn fault(machine: &Machine) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn validate_wake_command(command: Option<&[String]>) -> Result<()> {
+    if command.is_some_and(|argv| argv.is_empty() || argv[0].is_empty()) {
+        return Err(Error::usage(
+            "wake command must contain a non-empty program as its first argument",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

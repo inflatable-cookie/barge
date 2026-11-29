@@ -76,12 +76,12 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine/1` | `machine: machine` | machine add |
 | `barge.machine-list/1` | `machines: [machine]` | machine list |
 | `barge.machine-removed/1` | `removed: machine` | machine remove |
-| `barge.machine-wake/1` | `machine_name: string`, `destination: string`, `bytes_sent: int` | machine wake |
+| `barge.machine-wake/2` | `machine_name: string`, `method: string`, `destination: string?`, `bytes_sent: int?` | machine wake; destination and bytes are null for a configured command |
 | `barge.machine-paired/1` | `machine_name: string`, `client_id: string` | machine pair |
 | `barge.machine-unpaired/1` | `machine_name: string` | machine unpair |
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
 | `barge.machine-client-revoked/1` | `machine_name: string`, `client_id: string` | machine revoke |
-| `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state` | machine status |
+| `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?` | machine status; null when Wake-on-LAN is used |
 | `barge.machine-held/1` | `machine_id: string`, `reason: string?` | machine hold |
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |
@@ -207,7 +207,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `move-layout` | `class: string`, `before: placement`, `after: placement` |
 | `move-area` | `before: area-record`, `after: area-record` |
 | `area-record` | `schema: string`, `namespace: string`, `name: string`, `volume: string`, `folder?: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool` |
-| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string` |
+| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
 | `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string` |

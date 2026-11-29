@@ -11,11 +11,11 @@ use barge::run::{LogRef, MachineLease, RunOutcome, RunOwner, RunRequest, RunResu
 use sha2::{Digest, Sha256};
 
 use crate::{
-    auth, base64, wake, DaemonClient, Error, ErrorKind, Machine, MachineLink, PowerState, Registry,
-    Result, RunCancelRequest, RunCancelResponse, RunFinishResponse, RunHaveRequest,
-    RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse,
-    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse, UdpSender,
-    RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
+    auth, base64, wake_configured, DaemonClient, Error, ErrorKind, Machine, MachineLink,
+    PowerState, Registry, Result, RunCancelRequest, RunCancelResponse, RunFinishResponse,
+    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    UdpSender, RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
     RUN_LOG_RESPONSE_SCHEMA, RUN_START_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
 };
 
@@ -94,7 +94,7 @@ fn run(
             link.run(|client| client.state().map(|state| (state.power, client.clone())))
                 .map(|reached| reached.value)
         },
-        || wake(&machine, &UdpSender).map(|_| ()),
+        || wake_configured(&machine, &UdpSender).map(|_| ()),
         WAKE_TIMEOUT,
         &mut result.waking_ms,
         events,

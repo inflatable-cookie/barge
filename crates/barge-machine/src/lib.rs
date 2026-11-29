@@ -36,7 +36,9 @@ pub use run::{fetch_log, run_remote, run_remote_with_cancel, RunEvent};
 compile_error!("barge-machine requires Unix");
 
 use std::net::Ipv4Addr;
-pub use wol::{magic_packet, parse_mac, wake, DatagramSender, UdpSender};
+pub use wol::{
+    magic_packet, parse_mac, wake, wake_configured, DatagramSender, UdpSender, WakeResult,
+};
 
 /// The schema of `machines.json`.
 pub const REGISTRY_SCHEMA: &str = "barge.machines/1";
@@ -414,6 +416,30 @@ mod tests {
             "a stored record is not operator input; the CLI must exit 3, not 2"
         );
         assert!(error.message().contains(NAME_RULE), "{error}");
+    }
+
+    #[test]
+    fn invalid_wake_command_on_disk_is_unknown_state() {
+        let (temp, registry) = registry();
+        let bytes = document("pc", "00:11:22:33:44:ff").replace(
+            "\"daemon_port\":9777",
+            "\"daemon_port\":9777,\"wake_command\":[]",
+        );
+        write_document(&temp, &bytes);
+
+        let error = registry.list().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownState);
+        assert!(error.message().contains("wake command"), "{error}");
+    }
+
+    #[test]
+    fn wake_command_builder_rejects_empty_program_argv() {
+        let machine = Machine::new_without_mac("vm", "localhost").unwrap();
+        for argv in [Vec::new(), vec![String::new()]] {
+            let error = machine.clone().with_wake_command(Some(argv)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Usage);
+            assert!(error.message().contains("non-empty program"));
+        }
     }
 
     #[test]

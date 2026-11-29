@@ -7,7 +7,7 @@ use barge_machine::{
     remember_path, sanitize_machine_name, AssumeYes, Confirmation, DaemonClient, DatagramSender,
     DiscoveredMachine, KeyPair, Machine, MachineLink, MatchProbe, MdnsBrowser, NetworkProbe,
     PairRole, PairStatus, Path, PowerActionKind, PowerState, Registry, State, UdpMdnsBrowser,
-    UdpSender, DEFAULT_DISCOVER_TIMEOUT, DEFAULT_POWER_DELAY_S,
+    UdpSender, WakeResult, DEFAULT_DISCOVER_TIMEOUT, DEFAULT_POWER_DELAY_S,
 };
 use serde_json::json;
 
@@ -218,6 +218,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             "daemon-port",
             "id",
             "timeout",
+            "wake-command",
         ],
         &[],
     )?;
@@ -226,13 +227,14 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
         || options.get("tailscale-name").is_some()
         || options.get("broadcast").is_some()
         || options.get("port").is_some()
-        || options.get("daemon-port").is_some();
+        || options.get("daemon-port").is_some()
+        || options.get("wake-command").is_some();
 
     let machine = if manual {
         expect_no_positionals(&options)?;
         if options.get("id").is_some() || options.get("timeout").is_some() {
             return Err(Error::usage(
-                "--id and --timeout cannot be combined with manual --hostname/--mac flags",
+                "--id and --timeout cannot be combined with manual --hostname/--mac/--wake-command flags",
             ));
         }
         machine_from_options(&options)?
@@ -321,8 +323,17 @@ fn record_reported(registry: &Registry, name: &str, state: &State) {
 fn machine_from_options(options: &Options) -> Result<Machine> {
     let name = options.required("name")?;
     let hostname = options.required("hostname")?;
-    let mac = options.required("mac")?;
-    let mut machine = Machine::new(name, hostname, &mac).map_err(machine_error)?;
+    let mut machine = match options.get("mac") {
+        Some(mac) => Machine::new(name, hostname, &mac).map_err(machine_error)?,
+        None if options.get("wake-command").is_some() => {
+            Machine::new_without_mac(name, hostname).map_err(machine_error)?
+        }
+        None => {
+            return Err(Error::usage(
+                "--mac is required unless --wake-command is set",
+            ))
+        }
+    };
     if let Some(name) = options.get("tailscale-name") {
         machine = machine.with_tailscale_name(Some(name));
     }
@@ -344,6 +355,16 @@ fn machine_from_options(options: &Options) -> Result<Machine> {
             .parse::<u16>()
             .map_err(|_| Error::usage("--daemon-port must be between 1 and 65535"))?;
         machine = machine.with_daemon_port(port).map_err(machine_error)?;
+    }
+    if let Some(argv) = options.get("wake-command") {
+        let argv: Vec<String> = serde_json::from_str(&argv).map_err(|error| {
+            Error::usage(format!(
+                "--wake-command must be a JSON string array: {error}"
+            ))
+        })?;
+        machine = machine
+            .with_wake_command(Some(argv))
+            .map_err(machine_error)?;
     }
     Ok(machine)
 }
@@ -367,7 +388,13 @@ fn list<S: DatagramSender, B: MdnsBrowser>(
                 "{}: {} ({})",
                 machine.name(),
                 machine.hostname(),
-                machine.mac().unwrap_or("unpaired")
+                machine
+                    .mac()
+                    .unwrap_or(if machine.wake_command().is_some() {
+                        "wake command"
+                    } else {
+                        "unpaired"
+                    })
             );
         }
     }
@@ -400,22 +427,35 @@ fn wake<S: DatagramSender, B: MdnsBrowser>(
     let name = options.single("machine wake", "name")?;
     let registry = (env.discover)()?;
     let machine = registry.get(&name).map_err(machine_error)?;
-    let (destination, bytes_sent) =
-        barge_machine::wake(&machine, env.sender).map_err(machine_error)?;
+    let outcome = barge_machine::wake_configured(&machine, env.sender).map_err(machine_error)?;
+    let (method, destination, bytes_sent) = match outcome {
+        WakeResult::MagicPacket {
+            destination,
+            bytes_sent,
+        } => (
+            "wake_on_lan",
+            Some(destination.to_string()),
+            Some(bytes_sent),
+        ),
+        WakeResult::Command => ("command", None, None),
+    };
     if json {
         document(
-            "barge.machine-wake/1",
+            "barge.machine-wake/2",
             vec![
                 ("machine_name", json!(machine.name())),
-                ("destination", json!(destination.to_string())),
+                ("method", json!(method)),
+                ("destination", json!(destination)),
                 ("bytes_sent", json!(bytes_sent)),
             ],
         )?;
+    } else if method == "command" {
+        println!("started configured wake command for {}", machine.name());
     } else {
         println!(
             "sent Wake-on-LAN packet for {} to {}",
             machine.name(),
-            destination
+            destination.unwrap_or_default()
         );
     }
     Ok(())
@@ -645,6 +685,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
                 ("machine_name", json!(machine.name())),
                 ("machine_state", json!(state)),
                 ("mode", json!(mode)),
+                ("wake_command", json!(machine.wake_command())),
             ],
         )?;
     } else {
@@ -868,6 +909,7 @@ mod tests {
         Ok(request)
     }
     use std::net::{SocketAddr, TcpListener};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -879,6 +921,79 @@ mod tests {
             self.0.lock().unwrap().push((bytes.to_vec(), destination));
             Ok(bytes.len())
         }
+    }
+
+    #[test]
+    fn machine_wake_runs_the_configured_command_without_sending_wol() {
+        let temp = TempDir::new("machine-wake-command").unwrap();
+        let marker = temp.path().join("ran");
+        let script = temp.path().join("wake");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let registry = Registry::open(temp.path()).unwrap();
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+        let command = serde_json::to_string(&[script.display().to_string()]).unwrap();
+        machine_with(
+            &arguments(&[
+                "add",
+                "--name",
+                "vm",
+                "--hostname",
+                "localhost",
+                "--wake-command",
+                &command,
+            ]),
+            true,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap();
+        machine_with(
+            &["wake".to_owned(), "vm".to_owned()],
+            false,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran");
+        assert!(sender.0.lock().unwrap().is_empty(), "Wake-on-LAN was sent");
+    }
+
+    #[test]
+    fn a_wake_command_that_exits_nonzero_is_a_wake_error() {
+        let temp = TempDir::new("machine-wake-command-error").unwrap();
+        let script = temp.path().join("wake");
+        std::fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let registry = Registry::open(temp.path()).unwrap();
+        let machine = barge_machine::Machine::new_without_mac("vm", "localhost")
+            .unwrap()
+            .with_wake_command(Some(vec![script.display().to_string()]))
+            .unwrap();
+        registry.add(machine).unwrap();
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+        let error = machine_with(
+            &arguments(&["wake", "vm"]),
+            false,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap_err();
+
+        assert!(error.message().contains("exited with exit status: 7"));
+        assert!(sender.0.lock().unwrap().is_empty(), "Wake-on-LAN was sent");
     }
 
     struct FakeBrowser(Vec<DiscoveredMachine>);
