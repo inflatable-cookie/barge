@@ -5,6 +5,7 @@ mod display;
 mod display_choice;
 mod machine_state;
 mod machines;
+mod outputs;
 mod targets;
 mod wait;
 
@@ -32,6 +33,9 @@ pub use display_choice::{AccountDisplayChoice, DisplayAnswer, PendingDisplayChoi
 pub use machines::{
     MachineEndReason, MachineHold, MachineLease, MachineLeaseStatus, MachineStatus,
 };
+pub use outputs::{
+    missing_outputs, validate_output_path, validate_outputs, OutputRecord, OutputSpec, OutputStatus,
+};
 
 /// A request for a platform and its minimum capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +53,14 @@ pub struct RunRequest {
     #[serde(default)]
     pub container_project: Option<String>,
     pub owner: RunOwner,
+    /// Files to collect from a remote run's work tree after the command ends,
+    /// whatever its outcome. Local placements run in the caller's own tree and
+    /// ignore this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
+    /// The cap on all collected output bytes together. Required with `outputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +226,9 @@ pub struct RunResult {
     pub outcome: RunOutcome,
     pub log: LogRef,
     pub area: Option<AreaUse>,
+    /// One record per declared output, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

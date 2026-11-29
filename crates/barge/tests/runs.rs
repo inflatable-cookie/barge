@@ -42,6 +42,8 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
         fallback: Fallback::LocalAllowed,
         container_project: None,
         owner: RunOwner::Checkout(fixture.home.clone()),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
     }
 }
 
@@ -765,6 +767,7 @@ fn local_result_round_trips_as_a_signalled_run() {
             id: "area".to_owned(),
             bytes: 2048,
         }),
+        outputs: Vec::new(),
     };
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(

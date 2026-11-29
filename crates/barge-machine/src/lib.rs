@@ -31,7 +31,10 @@ pub use protocol::{
     RunStreamEventKind, RunUploadRequest, RunUploadResponse, State,
 };
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
-pub use run::{fetch_log, run_remote, run_remote_with_cancel, RunEvent};
+pub use run::{
+    fetch_log, fetch_output, run_remote, run_remote_with_cancel, FetchedOutput, OutputSelector,
+    RunEvent,
+};
 #[cfg(not(unix))]
 compile_error!("barge-machine requires Unix");
 
@@ -94,6 +97,9 @@ pub const RUN_FINISH_RESPONSE_SCHEMA: &str = "barge.run-finish/1";
 pub const RUN_LOG_RESPONSE_SCHEMA: &str = "barge.run-log/1";
 /// The schema of the error document every `barged` refusal carries.
 pub const DAEMON_ERROR_SCHEMA: &str = "barge.daemon-error/1";
+/// The header `barged` puts on `GET /v1/runs/outputs/<id>/<index>`, carrying the
+/// retained output's SHA-256 digest. Its size is the `Content-Length`.
+pub const RUN_OUTPUT_SHA256_HEADER: &str = "x-barge-output-sha256";
 pub(crate) const DEFAULT_BROADCAST: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
 pub(crate) const DEFAULT_PORT: u16 = 9;
 /// `barged`'s default port. The daemon's config names the address it binds; the
@@ -622,6 +628,7 @@ mod tests {
                 id: "slot-0123456789abcdef-2".to_string(),
                 bytes: 4096,
             }),
+            outputs: Vec::new(),
         };
         let stage_ev = RunStreamEvent::new(
             1,

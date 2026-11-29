@@ -95,6 +95,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
 | `barge.run-result/1` | `result: run-result` | run remote |
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
+| `barge.run-output/1` | `path: string`, `dest: string`, `bytes: int`, `sha256: string` | run output |
 
 Survey items use `bytes: null` by default. The CLI measures non-system items
 only when `barge survey <volume> --bytes` is requested; that walks every
@@ -105,7 +106,7 @@ have `bytes: null`.
 
 `barge run resolve` and `barge run remote` read a bare request object from stdin. The fields are
 `platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback`, optional
-`container_project`, and `owner`.
+`container_project`, `owner`, and the optional `outputs` and `outputs_max_bytes`.
 
 - `platform` is `{"exact":{"os":"linux","arch":"aarch64"}}`,
   `{"os":"linux"}` or `"any"`.
@@ -125,6 +126,14 @@ have `bytes: null`.
   and live owner match; another owner cannot adopt it. Omit it to use a generated
   project name. `owner` has the
   [container-owner shape](#shapes).
+- `outputs` is an array of `{"path": string, "max_bytes": int}` objects, which
+  default to none. `outputs_max_bytes` is the integer cap on all collected
+  bytes, required when `outputs` is not empty. Both apply to remote runs. A
+  malformed path, a missing cap, or a cap over the daemon's limit is refused
+  before the run starts. See [declared outputs](../runs.md#declared-outputs).
+  A record's `status` is `collected`, `missing`, `too_large`, `not_regular`,
+  `outside_tree` or `unreadable`. Only a `collected` record has `bytes` and
+  `sha256`.
 
 The preview uses `kind: "remote"` with `machine`, `kind: "local_native"`,
 `kind: "local_display"`, `kind: "local_container"` with `profile`, or `kind: "denied"` with `reason`.
@@ -143,8 +152,10 @@ In run status, `slot` starts at zero. A lease's `ended` is `"owner_ended"`,
 Initiators store the [result record](../runs.md#result-record) as a bare object
 with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
 `patch_digest`, `tree`, `toolchain`, `command`, `started_ms`, `finished_ms`,
-`waking_ms`, `outcome`, `log` (`digest` and `location`), and `area` (`id` and
-`bytes`). `patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable.
+`waking_ms`, `outcome`, `log` (`digest` and `location`), `area` (`id` and
+`bytes`), and `outputs`, one [output record](#shapes) for each declared output.
+`patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable. `outputs` is
+present only when the request declared some.
 The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
 or `"budget_expired"`. The infrastructure stage is `"connecting"`,
@@ -155,6 +166,12 @@ a nonzero command exit. Its retrievable log locations have the form
 `barge://<machine>/v1/runs/logs/<id>`. A client failure before it starts a
 remote run leaves both log fields empty. `run log` takes the JSON `log` object
 as one argument and writes raw bytes to stdout.
+
+`run output <ref> <path> <dest>` takes the same `log` object and the declared
+path. It writes the collected bytes to `dest` only once they match the recorded
+size and digest, and returns a `barge.run-output/1` document with the `path`,
+`dest`, `bytes` and `sha256` of the file it wrote. A failed fetch leaves no file
+at `dest`.
 
 ## Error documents
 
@@ -229,7 +246,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine-hold` | `machine: string`, `reason: string?` |
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial` |
 | `run-denial` | `kind: string`, `detail?: string` |
-| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]` |
+| `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |
 

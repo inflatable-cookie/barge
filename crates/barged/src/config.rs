@@ -28,6 +28,8 @@ use crate::{Error, Result};
 pub const DEFAULT_TAILSCALE_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
 /// Default retention period for completed remote-run logs (7 days).
 pub const DEFAULT_RUN_LOG_RETENTION_S: u64 = 7 * 24 * 60 * 60;
+/// Default cap on the total bytes a run may declare as outputs (1 GiB).
+pub const DEFAULT_RUN_OUTPUTS_MAX_BYTES: u64 = 1 << 30;
 
 /// `barged`'s config document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +85,13 @@ pub struct RunsConfig {
     #[serde(default)]
     pub barge_state_dir: Option<PathBuf>,
     /// How long to retain completed run logs, in seconds (default 7 days).
+    /// Declared outputs are retained and pruned with their run's log.
     #[serde(default = "default_run_log_retention_s")]
     pub log_retention_s: u64,
+    /// The largest total of collected output bytes one run may declare, in
+    /// bytes (default 1 GiB). A request asking for more is refused.
+    #[serde(default = "default_run_outputs_max_bytes")]
+    pub outputs_max_bytes: u64,
 }
 
 impl Default for RunsConfig {
@@ -94,12 +101,17 @@ impl Default for RunsConfig {
             volume: None,
             barge_state_dir: None,
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
+            outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
         }
     }
 }
 
 fn default_run_log_retention_s() -> u64 {
     DEFAULT_RUN_LOG_RETENTION_S
+}
+
+fn default_run_outputs_max_bytes() -> u64 {
+    DEFAULT_RUN_OUTPUTS_MAX_BYTES
 }
 
 /// The tailnet half of a combined config.
@@ -489,6 +501,7 @@ mod tests {
         let config = Config::parse(minimal_lan).unwrap();
         assert!(!config.runs.enabled);
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
+        assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
 
         let missing_volume =
             br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true}}"#;
@@ -499,6 +512,12 @@ mod tests {
         assert!(config.runs.enabled);
         assert_eq!(config.runs.volume.as_deref(), Some("Builds"));
         assert_eq!(config.runs.log_retention_s, 3600);
+    }
+
+    #[test]
+    fn the_packaged_example_config_parses() {
+        let example = include_bytes!("../../../packaging/barged/config.example.json");
+        Config::parse(example).expect("the example config must stay valid");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use barge::run::{LogRef, RunOwner, RunResult, RunStage};
+use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunStage};
 
 use crate::{
     CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA,
@@ -634,6 +634,12 @@ pub struct RunStartRequest {
     pub slot: u32,
     /// Who owns this run.
     pub owner: RunOwner,
+    /// Files to collect from the work tree after the command ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
+    /// The cap on all collected output bytes together. Required with `outputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_max_bytes: Option<u64>,
 }
 
 impl RunStartRequest {
@@ -661,6 +667,8 @@ impl RunStartRequest {
             budget_ms,
             slot,
             owner,
+            outputs: Vec::new(),
+            outputs_max_bytes: None,
         }
     }
 }

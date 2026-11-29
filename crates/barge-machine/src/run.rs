@@ -1,5 +1,6 @@
 //! Initiator-side orchestration for a leased machine.
 
+mod output;
 mod source;
 
 use std::path::PathBuf;
@@ -7,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use barge::run::{LogRef, MachineLease, RunOutcome, RunOwner, RunRequest, RunResult, RunStage};
+use barge::run::{
+    missing_outputs, validate_outputs, LogRef, MachineLease, RunOutcome, RunOwner, RunRequest,
+    RunResult, RunStage,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -19,6 +23,7 @@ use crate::{
     RUN_LOG_RESPONSE_SCHEMA, RUN_START_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
 };
 
+pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
 use self::source::Source;
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,6 +82,9 @@ fn run(
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
+    // A bad declaration is the caller's error: refuse it before any contact.
+    validate_outputs(&request.outputs, request.outputs_max_bytes)
+        .map_err(|error| Error::usage(error.to_string()))?;
     let mut result = initial_result(lease, request);
     if is_cancelled(cancelled) {
         return Ok(early_result(result, RunOutcome::Cancelled));
@@ -130,6 +138,7 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
             location: String::new(),
         },
         area: None,
+        outputs: missing_outputs(&request.outputs),
     }
 }
 
@@ -284,7 +293,7 @@ fn sync(
         });
     }
     Ok((!is_cancelled(cancelled)).then(|| {
-        RunStartRequest::new(
+        let mut start = RunStartRequest::new(
             id,
             &request.source.repo,
             &request.source.base,
@@ -294,7 +303,10 @@ fn sync(
             budget_ms,
             lease.slot(),
             request.owner.clone(),
-        )
+        );
+        start.outputs = request.outputs.clone();
+        start.outputs_max_bytes = request.outputs_max_bytes;
+        start
     }))
 }
 
@@ -375,10 +387,9 @@ impl Registry {
     }
 }
 
-fn fetch_verified_log(
-    log: &LogRef,
-    fetch: impl FnOnce(&str, &str) -> Result<RunLogResponse>,
-) -> Result<Vec<u8>> {
+/// Splits a remote run's log reference into its machine name and run ID, and
+/// checks that its digest is a SHA-256 digest.
+fn run_reference(log: &LogRef) -> Result<(&str, &str)> {
     let (name, id) = log
         .location
         .strip_prefix("barge://")
@@ -396,6 +407,14 @@ fn fetch_verified_log(
     {
         return Err(Error::usage("expected a SHA-256 log digest"));
     }
+    Ok((name, id))
+}
+
+fn fetch_verified_log(
+    log: &LogRef,
+    fetch: impl FnOnce(&str, &str) -> Result<RunLogResponse>,
+) -> Result<Vec<u8>> {
+    let (name, id) = run_reference(log)?;
     let path = format!("{LOG_PATH}{id}");
     let response = fetch(name, &path)?;
     let bytes = decode_bytes(&response.content_base64)?;

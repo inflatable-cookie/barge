@@ -6,7 +6,7 @@
 //! absent or sleeping machine is never shown as something it was not observed
 //! to be (docs/knowledge/machines.md, "Behaviour").
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -20,11 +20,13 @@ use crate::{
     PendingPairList, PowerActionKind, PowerRequest, PowerResult, Result, State,
     CANCEL_RESULT_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA, MAX_POWER_DELAY_S,
     PAIR_APPROVED_SCHEMA, PAIR_DENIED_SCHEMA, PAIR_PENDING_SCHEMA, PAIR_RESPONSE_SCHEMA,
-    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, STATE_SCHEMA,
+    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, RUN_OUTPUT_SHA256_HEADER, STATE_SCHEMA,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+/// A retained output can be a gigabyte, so its whole transfer gets longer.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(900);
 const RUNS_PATH: &str = "/v1/runs";
 const STATE_PATH: &str = "/v1/state";
 const POWER_PATH: &str = "/v1/power";
@@ -338,6 +340,25 @@ impl DaemonClient {
         }
     }
 
+    /// Fetch a retained output as raw bytes. The body is read by the caller, so
+    /// a large file is never held in memory here.
+    pub(crate) fn run_get_file(&self, path: &str) -> Result<RunFile> {
+        let response = self.run_response(path, OUTPUT_TIMEOUT)?;
+        let length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
+        let sha256 = header_text(&response, RUN_OUTPUT_SHA256_HEADER);
+        let (Some(length), Some(sha256)) = (length, sha256) else {
+            return Err(Error::new(
+                ErrorKind::UnknownState,
+                "daemon sent an output without its recorded size and digest",
+            ));
+        };
+        Ok(RunFile {
+            length,
+            sha256,
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+
     fn run_response(
         &self,
         path: &str,
@@ -535,6 +556,23 @@ impl DaemonClient {
 }
 
 /// Whether a transport error happened while opening the connection.
+/// A retained output as `barged` sends it: its recorded size and digest, and
+/// the bytes to read.
+pub(crate) struct RunFile {
+    pub(crate) length: u64,
+    pub(crate) sha256: String,
+    pub(crate) body: Box<dyn Read>,
+}
+
+fn header_text(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
 fn connection_stage(error: &ureq::Error) -> bool {
     match error {
         ureq::Error::Timeout(Timeout::Connect | Timeout::Resolve)
@@ -710,6 +748,51 @@ mod tests {
             }
         });
         (format!("http://{address}"), seen)
+    }
+
+    /// Serve one response with `headers` and `body`, returning its base URL.
+    fn serve_output(headers: String, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&mut stream);
+                let head = format!("HTTP/1.1 200 OK\r\n{headers}connection: close\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn an_output_fetch_reports_its_recorded_size_and_digest_and_streams_the_body() {
+        use sha2::Digest;
+        let body = b"binary bytes\0".repeat(1000);
+        let digest = format!("sha256:{}", crate::auth::hex(&sha2::Sha256::digest(&body)));
+        let headers = format!(
+            "content-length: {}\r\n{RUN_OUTPUT_SHA256_HEADER}: {digest}\r\n",
+            body.len()
+        );
+        let base = serve_output(headers, body.clone());
+        let mut file = DaemonClient::at(base)
+            .run_get_file("/v1/runs/outputs/run-1/0")
+            .unwrap();
+        assert_eq!(file.length, body.len() as u64);
+        assert_eq!(file.sha256, digest);
+        let mut received = Vec::new();
+        file.body.read_to_end(&mut received).unwrap();
+        assert_eq!(received, body);
+    }
+
+    #[test]
+    fn an_output_without_its_recorded_size_or_digest_is_refused() {
+        let base = serve_output("content-length: 3\r\n".to_owned(), b"abc".to_vec());
+        let error = DaemonClient::at(base)
+            .run_get_file("/v1/runs/outputs/run-1/0")
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::UnknownState);
     }
 
     fn read_request(stream: &mut TcpStream) -> String {
