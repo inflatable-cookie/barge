@@ -8,18 +8,230 @@
 //! sleeping.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barge_machine::{Pending, PowerActionKind, MAX_POWER_DELAY_S};
 
 use crate::{Error, Result};
 
-/// What the daemon performs when a countdown fires.
+/// What the daemon performs when a countdown fires, and the idle-sleep lock it
+/// can hold while a run is active.
 pub trait PowerBackend: Send + Sync + 'static {
-    fn perform(&self, action: PowerActionKind) -> Result<()>;
+    /// Ask for `action`. Returns once the backend has accepted it, with the
+    /// transition to wait on. Acceptance is not the end: a backend may delay the
+    /// action, so the transition is what says when it has happened.
+    fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>>;
+
+    /// Take a `sleep:idle` block inhibitor. It stops automatic idle suspend for
+    /// as long as the returned value lives. Explicit power actions are refused by
+    /// the daemon itself while a run is active, so they never rely on this lock.
+    fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor>;
+}
+
+/// An accepted power action, watched until it ends.
+pub trait PowerTransition: Send {
+    /// Block until the transition has ended, and say how. `stopping` is set when
+    /// the daemon is stopping; a wait that sees it returns
+    /// [`TransitionEnd::Interrupted`] rather than blocking the daemon's shutdown.
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd;
+}
+
+/// How a power transition ended, as far as the daemon can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionEnd {
+    /// The action happened and the daemon is running again. For a sleep, that
+    /// is the resume.
+    Completed,
+    /// The action did not happen, so the daemon can accept runs again. This
+    /// covers a refused call, an action logind never started, and a restart or
+    /// shutdown that logind ended without stopping the daemon.
+    Failed(String),
+    /// The daemon stopped while the transition was still open. Nothing is left
+    /// to count down.
+    Interrupted,
+}
+
+/// A transition that had already ended when it was accepted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Settled;
+
+impl PowerTransition for Settled {
+    fn wait(self: Box<Self>, _stopping: &AtomicBool) -> TransitionEnd {
+        TransitionEnd::Completed
+    }
+}
+
+/// How often a transition re-checks what logind has reported, and so how
+/// quickly `stop` ends a wait.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long logind may take to start an accepted action. Its own limit on a
+/// delay held by another process is five seconds by default, so this is slack.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One notice, in the order the daemon's single bus stream delivered it. logind's
+/// notices and the daemon's own barrier share that stream, so their order is the
+/// order the bus sent them in.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// logind's start (`true`) or end (`false`) for a sleep, restart or shutdown.
+    Logind {
+        action: PowerActionKind,
+        starting: bool,
+    },
+    /// The daemon's own marker, sent just before a power call.
+    Barrier(u64),
+}
+
+/// The position just after the barrier `serial`, once it has arrived. Every notice
+/// before that position arrived before the call was made, so none of them is the
+/// call's.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn boundary(log: &[Notice], serial: u64) -> Option<usize> {
+    log.iter()
+        .position(|notice| *notice == Notice::Barrier(serial))
+        .map(|index| index + 1)
+}
+
+/// The logind notices for one kind of action from `base` on, in arrival order.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn notices_since(log: &[Notice], base: usize, action: PowerActionKind) -> Vec<bool> {
+    let kind = signal_kind(action);
+    log.get(base..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::Logind {
+                action: seen,
+                starting,
+            } if signal_kind(*seen) == kind => Some(*starting),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Restart and shutdown share logind's `PrepareForShutdown` notice.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn signal_kind(action: PowerActionKind) -> PowerActionKind {
+    match action {
+        PowerActionKind::Sleep => PowerActionKind::Sleep,
+        PowerActionKind::Restart | PowerActionKind::Shutdown => PowerActionKind::Shutdown,
+    }
+}
+
+/// Pairs logind's notices for one transition, in arrival order. A start opens
+/// the transition, and the end that closes it comes after. An end with nothing
+/// open belongs to an earlier transition, so it is skipped: it cannot settle
+/// this one, even when this one's start has already arrived.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn ended(seen: &[bool]) -> bool {
+    let mut open = 0_u32;
+    for &starting in seen {
+        if starting {
+            open += 1;
+        } else if open > 0 {
+            open -= 1;
+            if open == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Follow an accepted action through logind's notices. `since` returns every
+/// notice for this kind of action from the point the call was made, in arrival
+/// order, so a notice that arrived before the first check is still seen.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn settle(
+    action: PowerActionKind,
+    since: &mut dyn FnMut() -> std::result::Result<Vec<bool>, String>,
+    stopping: &AtomicBool,
+    start_timeout: Duration,
+    poll: Duration,
+) -> TransitionEnd {
+    let deadline = Instant::now() + start_timeout;
+    loop {
+        if stopping.load(Ordering::SeqCst) {
+            return TransitionEnd::Interrupted;
+        }
+        let seen = match since() {
+            Ok(seen) => seen,
+            Err(reason) => {
+                return TransitionEnd::Failed(format!(
+                    "cannot follow logind's notices for the {}: {reason}",
+                    action.as_str()
+                ));
+            }
+        };
+        if ended(&seen) {
+            return match action {
+                PowerActionKind::Sleep => TransitionEnd::Completed,
+                PowerActionKind::Restart | PowerActionKind::Shutdown => {
+                    TransitionEnd::Failed(format!(
+                        "logind ended the {} without stopping the daemon",
+                        action.as_str()
+                    ))
+                }
+            };
+        }
+        if !seen.iter().any(|&starting| starting) && Instant::now() >= deadline {
+            return TransitionEnd::Failed(format!(
+                "logind did not start the {} within {}s",
+                action.as_str(),
+                start_timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// The live subscription in `slot`, making one if the slot is empty or the last
+/// one was lost. A failed attempt leaves the slot empty, so the next request
+/// tries again instead of inheriting the failure.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn live_or_subscribe<T>(
+    slot: &mut Option<Arc<T>>,
+    is_lost: impl Fn(&T) -> bool,
+    subscribe: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<Arc<T>> {
+    if let Some(live) = slot.as_ref() {
+        if !is_lost(live) {
+            return Ok(Arc::clone(live));
+        }
+    }
+    let fresh = subscribe()?;
+    *slot = Some(Arc::clone(&fresh));
+    Ok(fresh)
+}
+
+/// A held logind inhibitor. logind releases it when its file descriptor closes,
+/// so dropping this value releases the lock, and a crashed daemon releases it
+/// too.
+pub struct IdleInhibitor {
+    _lock: Box<dyn Send>,
+}
+
+impl IdleInhibitor {
+    pub fn new(lock: impl Send + 'static) -> Self {
+        Self {
+            _lock: Box::new(lock),
+        }
+    }
+}
+
+impl fmt::Debug for IdleInhibitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdleInhibitor").finish_non_exhaustive()
+    }
 }
 
 /// The deadline's source of truth.
@@ -79,6 +291,9 @@ struct Shared {
     pending: Mutex<Option<Pending>>,
     changed: Condvar,
     stopped: AtomicBool,
+    /// Set while the pending action's backend call is in flight. Written only
+    /// under the `pending` lock, so a reader holding that lock sees it exactly.
+    firing: AtomicBool,
 }
 
 /// One pending power action at a time, with a cancellable countdown.
@@ -104,6 +319,7 @@ impl PowerController {
                 pending: Mutex::new(None),
                 changed: Condvar::new(),
                 stopped: AtomicBool::new(false),
+                firing: AtomicBool::new(false),
             }),
             backend,
             clock,
@@ -138,9 +354,13 @@ impl PowerController {
         Ok(requested)
     }
 
-    /// Stop the countdown. `false` means nothing was counting down.
+    /// Stop the countdown. `false` means nothing was counting down, or the
+    /// pending action is already being performed and can no longer be stopped.
     pub fn cancel(&self) -> bool {
         let mut pending = self.lock();
+        if self.shared.firing.load(Ordering::SeqCst) {
+            return false;
+        }
         let cancelled = pending.take().is_some();
         if cancelled {
             self.shared.changed.notify_all();
@@ -152,28 +372,50 @@ impl PowerController {
         self.lock().to_owned()
     }
 
+    /// Ask the backend for an idle-sleep lock, held while the value lives.
+    pub fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
+        self.backend.inhibit_idle_sleep(why)
+    }
+
     /// Fire the pending action if its deadline has passed, and say which one
     /// fired. The runner calls this every time it wakes; tests call it after
     /// moving a fake clock, so the countdown's real path is exercised without
     /// waiting.
+    ///
+    /// The action stays pending until its transition has ended. Acceptance by
+    /// the backend is not enough, because the backend may delay the action.
+    /// While it is pending, [`PowerController::pending`] reports it, so run
+    /// admission that checks `pending` is refused for the whole transition. The
+    /// lock is released while waiting, so `pending`, `cancel` and `request`
+    /// never block on it; `cancel` and `request` refuse instead.
     pub fn fire_due(&self) -> Option<PowerActionKind> {
-        let mut pending = self.lock();
-        if self.shared.stopped.load(Ordering::SeqCst) {
+        let pending = self.lock();
+        if self.shared.stopped.load(Ordering::SeqCst) || self.shared.firing.load(Ordering::SeqCst) {
             return None;
         }
         let now = self.clock.now_unix_ms();
-        let requested = if pending
+        let requested = pending
             .as_ref()
-            .is_some_and(|entry| entry.deadline_unix_ms <= now)
-        {
-            pending.take()
-        } else {
-            None
-        }?;
+            .filter(|entry| entry.deadline_unix_ms <= now)
+            .copied()?;
+        self.shared.firing.store(true, Ordering::SeqCst);
         drop(pending);
-        if let Err(error) = self.backend.perform(requested.action) {
-            eprintln!("barged: {} failed: {error}", requested.action.as_str());
+        let end = match self.backend.perform(requested.action) {
+            Ok(transition) => transition.wait(&self.shared.stopped),
+            Err(error) => TransitionEnd::Failed(error.to_string()),
+        };
+        if let TransitionEnd::Failed(reason) = &end {
+            eprintln!(
+                "barged: {} did not happen: {reason}",
+                requested.action.as_str()
+            );
         }
+        // Every ending clears the action, so admission reopens. A restart or
+        // shutdown that does take effect ends the process before it matters.
+        let mut pending = self.lock();
+        *pending = None;
+        self.shared.firing.store(false, Ordering::SeqCst);
+        self.shared.changed.notify_all();
         Some(requested.action)
     }
 
@@ -208,8 +450,10 @@ impl PowerController {
         if self.shared.stopped.load(Ordering::SeqCst) {
             return;
         }
+        // A transition that is holding admission closed waits for its own end,
+        // not for a deadline that has already passed, so it must not spin.
         match pending.as_ref() {
-            Some(entry) => {
+            Some(entry) if !self.shared.firing.load(Ordering::SeqCst) => {
                 let wait = Duration::from_millis(
                     entry
                         .deadline_unix_ms
@@ -217,7 +461,7 @@ impl PowerController {
                 );
                 drop(self.shared.changed.wait_timeout(pending, wait));
             }
-            None => {
+            _ => {
                 drop(self.shared.changed.wait(pending));
             }
         }
@@ -231,6 +475,238 @@ impl PowerController {
     }
 }
 
+/// logind's notices and the daemon's barrier, in one ordered log per process. The
+/// subscription that fills it is made once and replaced only when its stream
+/// ends.
+#[cfg(target_os = "linux")]
+struct Notices {
+    log: Mutex<Vec<Notice>>,
+    /// Signalled when a notice or a barrier is recorded, or the stream ends.
+    changed: Condvar,
+    /// Set when the stream ends. Notices from a lost subscription cannot be
+    /// trusted, so transitions following it fail.
+    lost: AtomicBool,
+    /// Keeps the bus connection the stream and the calls use open.
+    connection: zbus::blocking::Connection,
+    /// The serial of the next barrier.
+    barriers: AtomicU64,
+}
+
+/// How long a barrier may take to come back on the bus before the power action is
+/// refused.
+#[cfg(target_os = "linux")]
+const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const BARRIER_PATH: &str = "/org/barge/barrier";
+#[cfg(target_os = "linux")]
+const BARRIER_INTERFACE: &str = "org.barge.Barrier";
+#[cfg(target_os = "linux")]
+const BARRIER_MEMBER: &str = "Mark";
+#[cfg(target_os = "linux")]
+const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
+
+#[cfg(target_os = "linux")]
+impl Notices {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Notice>> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn record(&self, notice: Notice) {
+        self.lock().push(notice);
+        self.changed.notify_all();
+    }
+
+    /// Files a message from the stream, if it is one the daemon follows.
+    fn observe(&self, message: &zbus::message::Message) {
+        let header = message.header();
+        let (Some(interface), Some(member)) = (header.interface(), header.member()) else {
+            return;
+        };
+        let notice =
+            match (interface.as_str(), member.as_str()) {
+                (LOGIND_MANAGER, "PrepareForSleep") => message
+                    .body()
+                    .deserialize::<bool>()
+                    .ok()
+                    .map(|starting| Notice::Logind {
+                        action: PowerActionKind::Sleep,
+                        starting,
+                    }),
+                (LOGIND_MANAGER, "PrepareForShutdown") => message
+                    .body()
+                    .deserialize::<bool>()
+                    .ok()
+                    .map(|starting| Notice::Logind {
+                        action: PowerActionKind::Shutdown,
+                        starting,
+                    }),
+                (BARRIER_INTERFACE, BARRIER_MEMBER) => message
+                    .body()
+                    .deserialize::<u64>()
+                    .ok()
+                    .map(Notice::Barrier),
+                _ => None,
+            };
+        if let Some(notice) = notice {
+            self.record(notice);
+        }
+    }
+
+    /// Sends a barrier and waits for it to come back on the stream. The notices
+    /// before it are the ones that arrived before the call, and the count of
+    /// them is what the transition starts from.
+    fn boundary_after_barrier(&self) -> Result<usize> {
+        let serial = self.barriers.fetch_add(1, Ordering::SeqCst);
+        self.connection
+            .emit_signal::<&str, _, _, _, _>(
+                None,
+                BARRIER_PATH,
+                BARRIER_INTERFACE,
+                BARRIER_MEMBER,
+                &serial,
+            )
+            .map_err(|error| {
+                Error::new(format!("cannot mark the power call on the bus: {error}"))
+            })?;
+        let deadline = Instant::now() + BARRIER_TIMEOUT;
+        let mut log = self.lock();
+        loop {
+            if let Some(base) = boundary(&log, serial) {
+                return Ok(base);
+            }
+            if self.lost.load(Ordering::SeqCst) {
+                return Err(Error::new("the logind notice stream has ended"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::new(
+                    "the bus did not return the power call's marker in time",
+                ));
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(log, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            log = next;
+        }
+    }
+
+    /// The notices for `action` from `base` on, in arrival order.
+    fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
+        notices_since(&self.lock(), base, action)
+    }
+}
+
+/// The live subscription, if there is one. A lost one is replaced by the next
+/// request.
+#[cfg(target_os = "linux")]
+static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn notices() -> Result<Arc<Notices>> {
+    let mut slot = NOTICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live_or_subscribe(
+        &mut slot,
+        |notices| notices.lost.load(Ordering::SeqCst),
+        subscribe,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn subscribe() -> Result<Arc<Notices>> {
+    let connection = zbus::blocking::Connection::system()
+        .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)
+        .map_err(|error| Error::new(format!("cannot reach the bus's match rules: {error}")))?;
+    let rules = [
+        logind_rule("PrepareForSleep")?,
+        logind_rule("PrepareForShutdown")?,
+        barrier_rule()?,
+    ];
+    for rule in rules {
+        dbus.add_match_rule(rule)
+            .map_err(|error| Error::new(format!("cannot follow logind's notices: {error}")))?;
+    }
+    let messages = zbus::blocking::MessageIterator::from(&connection);
+    let notices = Arc::new(Notices {
+        log: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
+        lost: AtomicBool::new(false),
+        connection,
+        barriers: AtomicU64::new(0),
+    });
+    let watcher = Arc::clone(&notices);
+    std::thread::Builder::new()
+        .name("barged-logind".to_string())
+        .spawn(move || {
+            for message in messages {
+                match message {
+                    Ok(message) => watcher.observe(&message),
+                    Err(_) => break,
+                }
+            }
+            watcher.lost.store(true, Ordering::SeqCst);
+            watcher.changed.notify_all();
+            eprintln!("barged: the logind notice stream has ended; the next power action subscribes again");
+        })
+        .map_err(|error| Error::new(format!("cannot start the logind notice watch: {error}")))?;
+    Ok(notices)
+}
+
+#[cfg(target_os = "linux")]
+fn logind_rule(member: &str) -> Result<zbus::MatchRule<'static>> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.login1")
+        .and_then(|builder| builder.interface(LOGIND_MANAGER))
+        .and_then(|builder| builder.member(member.to_string()))
+        .map(|builder| builder.build())
+        .map_err(|error| Error::new(format!("cannot match logind's {member}: {error}")))
+}
+
+#[cfg(target_os = "linux")]
+fn barrier_rule() -> Result<zbus::MatchRule<'static>> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(BARRIER_INTERFACE)
+        .and_then(|builder| builder.member(BARRIER_MEMBER))
+        .map(|builder| builder.build())
+        .map_err(|error| Error::new(format!("cannot match the barrier: {error}")))
+}
+
+/// An accepted logind action, followed through the notices sent since before its
+/// call.
+#[cfg(target_os = "linux")]
+struct LogindTransition {
+    action: PowerActionKind,
+    base: usize,
+    notices: Arc<Notices>,
+}
+
+#[cfg(target_os = "linux")]
+impl PowerTransition for LogindTransition {
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
+        let mut since = || -> std::result::Result<Vec<bool>, String> {
+            if self.notices.lost.load(Ordering::SeqCst) {
+                Err("the logind notices have stopped".to_string())
+            } else {
+                Ok(self.notices.since(self.action, self.base))
+            }
+        };
+        settle(
+            self.action,
+            &mut since,
+            stopping,
+            START_TIMEOUT,
+            POLL_INTERVAL,
+        )
+    }
+}
+
 /// Linux's power backend: logind over the system bus.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -238,15 +714,24 @@ pub struct Logind;
 
 #[cfg(target_os = "linux")]
 impl PowerBackend for Logind {
-    fn perform(&self, action: PowerActionKind) -> Result<()> {
-        let connection = zbus::blocking::Connection::system()
-            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+    fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+        let notices = notices().map_err(|error| {
+            Error::new(format!(
+                "cannot follow logind for {}: {error}",
+                action.as_str()
+            ))
+        })?;
+        // The baseline is the position of a marker sent just before the call. A
+        // notice logind sent earlier, even one this daemon has not yet read, is
+        // before the marker, so it cannot be this action's.
+        let base = notices.boundary_after_barrier()?;
         let method = logind_method(action);
-        connection
+        notices
+            .connection
             .call_method(
                 Some("org.freedesktop.login1"),
                 "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
+                Some(LOGIND_MANAGER),
                 method,
                 // `interactive = false`: the polkit rule grants exactly these
                 // three actions to the daemon's user, so no prompt is possible.
@@ -258,7 +743,32 @@ impl PowerBackend for Logind {
                     action.as_str()
                 ))
             })?;
-        Ok(())
+        Ok(Box::new(LogindTransition {
+            action,
+            base,
+            notices,
+        }))
+    }
+
+    fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
+        let connection = zbus::blocking::Connection::system()
+            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &("sleep:idle", "barged", why, "block"),
+            )
+            .map_err(|error| Error::new(format!("logind refused an idle-sleep lock: {error}")))?;
+        // The reply carries the lock as a file descriptor. Keeping it open keeps
+        // the lock; closing it is how logind learns the run is over.
+        let lock: zbus::zvariant::OwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
+        Ok(IdleInhibitor::new(lock))
     }
 }
 
@@ -269,11 +779,18 @@ pub struct Unavailable;
 
 #[cfg(not(target_os = "linux"))]
 impl PowerBackend for Unavailable {
-    fn perform(&self, action: PowerActionKind) -> Result<()> {
+    fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
         Err(Error::new(format!(
             "this build has no power backend for {}; {} needs Linux and logind",
             std::env::consts::OS,
             action.as_str()
+        )))
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+        Err(Error::new(format!(
+            "this build has no sleep lock on {}; runs cannot keep the machine awake",
+            std::env::consts::OS
         )))
     }
 }
@@ -320,13 +837,484 @@ mod tests {
         assert!(backend.called().is_empty());
     }
 
+    /// Accepts every action, and reports the same end for each one.
+    #[derive(Debug)]
+    struct Scripted(TransitionEnd);
+
+    impl PowerBackend for Scripted {
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            Ok(Box::new(Ended(self.0.clone())))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Ended(TransitionEnd);
+
+    impl PowerTransition for Ended {
+        fn wait(self: Box<Self>, _stopping: &AtomicBool) -> TransitionEnd {
+            self.0
+        }
+    }
+
+    /// Refuses every call.
+    #[derive(Debug)]
+    struct Refusing;
+
+    impl PowerBackend for Refusing {
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            Err(Error::new("logind refused the call"))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
+    }
+
+    #[test]
+    fn a_refused_call_reopens_admission() {
+        let controller = PowerController::new(Arc::new(Refusing), Arc::new(SystemClock));
+        controller.request(PowerActionKind::Shutdown, 0).unwrap();
+        assert_eq!(controller.fire_due(), Some(PowerActionKind::Shutdown));
+        assert_eq!(controller.pending(), None);
+        assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
+    }
+
+    #[test]
+    fn a_failed_transition_reopens_admission() {
+        let controller = PowerController::new(
+            Arc::new(Scripted(TransitionEnd::Failed("not started".to_string()))),
+            Arc::new(SystemClock),
+        );
+        controller.request(PowerActionKind::Sleep, 0).unwrap();
+        assert_eq!(controller.fire_due(), Some(PowerActionKind::Sleep));
+        assert_eq!(controller.pending(), None);
+        assert!(controller.request(PowerActionKind::Sleep, 0).is_ok());
+    }
+
+    /// Returns the notices in `logs[i]` from `base` on, one log per read. The
+    /// last log repeats. Returns the outcome and how many reads it took.
+    fn settle_logs(
+        action: PowerActionKind,
+        base: usize,
+        logs: &[Vec<bool>],
+        stopping: bool,
+        start_timeout: Duration,
+    ) -> (TransitionEnd, usize) {
+        let flag = AtomicBool::new(stopping);
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                Ok(log.get(base..).unwrap_or(&[]).to_vec())
+            };
+            settle(
+                action,
+                &mut since,
+                &flag,
+                start_timeout,
+                Duration::from_millis(1),
+            )
+        };
+        (end, reads)
+    }
+
+    #[test]
+    fn a_queued_end_from_an_earlier_transition_does_not_settle_the_new_one() {
+        // An earlier sleep's start was counted before this call. Its end is still
+        // queued, so it arrives after the call, ahead of this sleep's start.
+        let logs = [
+            vec![true],
+            vec![true, false, true],
+            vec![true, false, true, false],
+        ];
+        let (end, reads) = settle_logs(
+            PowerActionKind::Sleep,
+            1,
+            &logs,
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(
+            reads, 3,
+            "the queued end must not settle the transition early"
+        );
+    }
+
+    #[test]
+    fn a_queued_end_from_an_earlier_shutdown_does_not_settle_the_new_one() {
+        // A shutdown that has started waits for its end with no timeout, so the
+        // test stops the wait after three reads and checks it never settled.
+        let logs = [vec![true], vec![true, false, true], vec![true, false, true]];
+        let flag = AtomicBool::new(false);
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                if reads == 3 {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(log.get(1..).unwrap_or(&[]).to_vec())
+            };
+            settle(
+                PowerActionKind::Shutdown,
+                &mut since,
+                &flag,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+            )
+        };
+        assert_eq!(
+            end,
+            TransitionEnd::Interrupted,
+            "the new shutdown is still open"
+        );
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn a_transition_that_begins_and_ends_before_the_first_check_completes() {
+        let (end, reads) = settle_logs(
+            PowerActionKind::Sleep,
+            0,
+            &[vec![true, false]],
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_sleep_completes_after_a_delayed_start() {
+        let logs = [vec![], vec![], vec![true], vec![true, false]];
+        let (end, _) = settle_logs(
+            PowerActionKind::Sleep,
+            0,
+            &logs,
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Completed);
+    }
+
+    #[test]
+    fn a_shutdown_that_starts_and_ends_while_the_daemon_lives_fails() {
+        let logs = [vec![true], vec![true, false]];
+        let (end, _) = settle_logs(
+            PowerActionKind::Shutdown,
+            0,
+            &logs,
+            false,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("without stopping")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn a_restart_that_begins_and_ends_before_the_first_check_fails() {
+        let (end, _) = settle_logs(
+            PowerActionKind::Restart,
+            0,
+            &[vec![true, false]],
+            false,
+            Duration::from_secs(5),
+        );
+        assert!(matches!(end, TransitionEnd::Failed(_)), "{end:?}");
+    }
+
+    #[test]
+    fn notices_from_before_the_call_do_not_count_as_this_action() {
+        // The base is past an earlier sleep's start and end, so none is new.
+        let (end, _) = settle_logs(
+            PowerActionKind::Sleep,
+            2,
+            &[vec![true, false]],
+            false,
+            Duration::from_millis(20),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("within")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn an_action_that_never_starts_times_out_and_reopens() {
+        let (end, _) = settle_logs(
+            PowerActionKind::Restart,
+            0,
+            &[vec![]],
+            false,
+            Duration::from_millis(20),
+        );
+        assert!(
+            matches!(&end, TransitionEnd::Failed(reason) if reason.contains("within")),
+            "{end:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_state_fails_the_transition() {
+        let flag = AtomicBool::new(false);
+        let mut since = || Err("the notices have stopped".to_string());
+        let end = settle(
+            PowerActionKind::Sleep,
+            &mut since,
+            &flag,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert!(matches!(end, TransitionEnd::Failed(_)), "{end:?}");
+    }
+
+    #[test]
+    fn stopping_interrupts_a_transition_at_once() {
+        let (end, _) = settle_logs(
+            PowerActionKind::Sleep,
+            0,
+            &[vec![true]],
+            true,
+            Duration::from_secs(5),
+        );
+        assert_eq!(end, TransitionEnd::Interrupted);
+    }
+
+    #[derive(Debug)]
+    struct Live {
+        lost: AtomicBool,
+    }
+
+    fn is_lost(live: &Live) -> bool {
+        live.lost.load(Ordering::SeqCst)
+    }
+
+    fn live() -> Arc<Live> {
+        Arc::new(Live {
+            lost: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn a_failed_subscription_is_tried_again_on_the_next_request() {
+        let mut slot: Option<Arc<Live>> = None;
+        let first = live_or_subscribe(&mut slot, is_lost, || {
+            Err(Error::new("the system bus is unavailable"))
+        });
+        assert!(first.is_err());
+        assert!(slot.is_none(), "a failed attempt leaves nothing behind");
+        let second = live_or_subscribe(&mut slot, is_lost, || Ok(live()));
+        assert!(second.is_ok(), "the next request subscribes");
+    }
+
+    #[test]
+    fn a_live_subscription_is_kept_and_a_lost_one_is_replaced() {
+        let mut slot = None;
+        let first = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
+        let same = live_or_subscribe(&mut slot, is_lost, || {
+            Err(Error::new("a live subscription is not made again"))
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        first.lost.store(true, Ordering::SeqCst);
+        let replaced = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
+        assert!(!Arc::ptr_eq(&first, &replaced));
+    }
+
+    /// Settles the logs in turn, counting from the barrier `serial`. Once every
+    /// scripted log has been read, the transition is stopped, so a transition that
+    /// never settles ends instead of waiting.
+    fn settle_barrier_logs(
+        action: PowerActionKind,
+        serial: u64,
+        logs: &[Vec<Notice>],
+    ) -> (TransitionEnd, usize) {
+        let base = boundary(&logs[0], serial).expect("the barrier is in the first log");
+        let flag = AtomicBool::new(false);
+        let mut reads = 0;
+        let end = {
+            let mut since = || -> std::result::Result<Vec<bool>, String> {
+                let log = &logs[reads.min(logs.len() - 1)];
+                reads += 1;
+                if reads >= logs.len() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(notices_since(log, base, action))
+            };
+            settle(
+                action,
+                &mut since,
+                &flag,
+                Duration::from_secs(5),
+                Duration::from_millis(1),
+            )
+        };
+        (end, reads)
+    }
+
+    fn logind(action: PowerActionKind, starting: bool) -> Notice {
+        Notice::Logind { action, starting }
+    }
+
+    #[test]
+    fn an_earlier_pair_delivered_before_the_barrier_does_not_settle_a_new_sleep() {
+        // The earlier sleep's start and end are before the barrier, though this
+        // daemon had not read them yet. Only the sleep after the barrier counts.
+        let before = vec![
+            logind(PowerActionKind::Sleep, true),
+            logind(PowerActionKind::Sleep, false),
+            Notice::Barrier(1),
+        ];
+        let mut started = before.clone();
+        started.push(logind(PowerActionKind::Sleep, true));
+        let mut ended = started.clone();
+        ended.push(logind(PowerActionKind::Sleep, false));
+        let logs = [before, started, ended];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Sleep, 1, &logs);
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(
+            reads, 3,
+            "the earlier pair must not settle the new sleep early"
+        );
+    }
+
+    #[test]
+    fn an_earlier_end_delivered_after_the_barrier_does_not_settle_a_new_sleep() {
+        // The earlier sleep's start was before the barrier and its end was still
+        // queued after it. The end is skipped, so the new sleep settles on its own
+        // end.
+        let before = vec![logind(PowerActionKind::Sleep, true), Notice::Barrier(1)];
+        let mut earlier_end = before.clone();
+        earlier_end.push(logind(PowerActionKind::Sleep, false));
+        let mut started = earlier_end.clone();
+        started.push(logind(PowerActionKind::Sleep, true));
+        let mut ended = started.clone();
+        ended.push(logind(PowerActionKind::Sleep, false));
+        let logs = [before, earlier_end, started, ended];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Sleep, 1, &logs);
+        assert_eq!(end, TransitionEnd::Completed);
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn an_earlier_failed_shutdown_end_does_not_settle_a_new_shutdown() {
+        // A shutdown that failed earlier ends after the barrier. The new shutdown
+        // has started but has not ended, so the transition stays open.
+        let before = vec![logind(PowerActionKind::Shutdown, true), Notice::Barrier(1)];
+        let mut earlier_end = before.clone();
+        earlier_end.push(logind(PowerActionKind::Shutdown, false));
+        let mut started = earlier_end.clone();
+        started.push(logind(PowerActionKind::Shutdown, true));
+        let logs = [before, earlier_end, started];
+        let (end, reads) = settle_barrier_logs(PowerActionKind::Shutdown, 1, &logs);
+        assert_eq!(
+            end,
+            TransitionEnd::Interrupted,
+            "the new shutdown has not ended"
+        );
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn a_barrier_that_has_not_arrived_has_no_boundary() {
+        let log = vec![logind(PowerActionKind::Sleep, true)];
+        assert_eq!(boundary(&log, 7), None);
+    }
+
+    #[test]
+    fn restart_and_shutdown_share_loginds_shutdown_notice() {
+        let log = vec![
+            logind(PowerActionKind::Sleep, true),
+            logind(PowerActionKind::Shutdown, true),
+            logind(PowerActionKind::Shutdown, false),
+        ];
+        assert_eq!(notices_since(&log, 0, PowerActionKind::Sleep), vec![true]);
+        assert_eq!(
+            notices_since(&log, 0, PowerActionKind::Restart),
+            vec![true, false]
+        );
+        assert_eq!(
+            notices_since(&log, 0, PowerActionKind::Shutdown),
+            vec![true, false]
+        );
+    }
+
+    /// Accepts every action, and announces it so a test can see the transition
+    /// is open.
+    #[derive(Debug)]
+    struct Unresolved(Mutex<std::sync::mpsc::Sender<()>>);
+
+    impl PowerBackend for Unresolved {
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            self.0.lock().unwrap().send(()).unwrap();
+            Ok(Box::new(Stuck))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
+        }
+    }
+
+    /// A sleep that starts and never resumes.
+    #[derive(Debug)]
+    struct Stuck;
+
+    impl PowerTransition for Stuck {
+        fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
+            let mut since = || -> std::result::Result<Vec<bool>, String> { Ok(vec![true]) };
+            settle(
+                PowerActionKind::Sleep,
+                &mut since,
+                stopping,
+                Duration::from_secs(60),
+                Duration::from_millis(1),
+            )
+        }
+    }
+
+    #[test]
+    fn stopping_wakes_a_transition_that_never_resolves() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let controller = PowerController::new(
+            Arc::new(Unresolved(Mutex::new(entered_tx))),
+            Arc::new(SystemClock),
+        );
+        controller.request(PowerActionKind::Sleep, 0).unwrap();
+        let runner = controller.start().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the transition begins");
+        controller.stop();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runner.join().unwrap();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop ends the wait and the runner exits");
+    }
+
     #[derive(Debug, Default)]
     struct RecordingBackend(Mutex<Vec<PowerActionKind>>);
 
     impl PowerBackend for RecordingBackend {
-        fn perform(&self, action: PowerActionKind) -> Result<()> {
+        fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
             self.0.lock().unwrap().push(action);
-            Ok(())
+            Ok(Box::new(Settled))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("this fake takes no sleep lock"))
         }
     }
 
@@ -370,10 +1358,14 @@ mod tests {
             Mutex<std::sync::mpsc::Receiver<()>>,
         );
         impl PowerBackend for Blocking {
-            fn perform(&self, _: PowerActionKind) -> Result<()> {
+            fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
                 self.0.send(()).unwrap();
                 self.1.lock().unwrap().recv().unwrap();
-                Ok(())
+                Ok(Box::new(Settled))
+            }
+
+            fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+                Err(Error::new("this fake takes no sleep lock"))
             }
         }
         let (entered, wait) = std::sync::mpsc::channel();
@@ -389,13 +1381,25 @@ mod tests {
         let check = controller.clone();
         let (done, result) = std::sync::mpsc::channel();
         let probe = std::thread::spawn(move || {
-            done.send((check.pending(), check.cancel())).unwrap();
+            let pending = check.pending();
+            let cancelled = check.cancel();
+            let refused = check.request(PowerActionKind::Sleep, 0).is_err();
+            done.send((pending, cancelled, refused)).unwrap();
         });
+        // The probe finishes while the backend call is still blocked, so the
+        // call neither holds the lock nor lets the action go unnoticed.
         let observed = result.recv_timeout(Duration::from_secs(1));
         release.send(()).unwrap();
         thread.join().unwrap();
         probe.join().unwrap();
-        assert_eq!(observed.unwrap(), (None, false));
+        let (pending, cancelled, refused) = observed.unwrap();
+        assert_eq!(
+            pending.map(|entry| entry.action),
+            Some(PowerActionKind::Shutdown)
+        );
+        assert!(!cancelled, "a firing action cannot be cancelled");
+        assert!(refused, "a firing action still blocks a new request");
+        assert_eq!(controller.pending(), None, "cleared once the call returns");
     }
 
     #[test]

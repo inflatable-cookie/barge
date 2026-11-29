@@ -169,6 +169,12 @@ dependency downloads also need writable Rustup and Cargo directories. The
 caller must use a paired identity or an allowlisted tailnet node. See
 [daemon trust and execution limits](machines.md#remote-runs).
 
+While a run is active the machine does not idle-suspend, because `barged` holds
+a logind sleep lock for it, and explicit sleep, restart or shutdown is refused
+until the run ends. A run is refused while a power countdown runs, and until
+that action has ended: a sleep resumes, or a restart or shutdown fails. No
+polkit rule is needed for the lock.
+
 ## Result record
 
 A `RunResult` ties the outcome to the machine and actual platform, the

@@ -12,8 +12,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +21,13 @@ use barge::run::{RunOutcome, RunOwner, RunResult, RunStage};
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::{
-    auth, base64, DaemonError, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunHaveRequest, RunHaveResponse, RunLogResponse, RunStartRequest, RunStartResponse,
-    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    auth, base64, DaemonError, PowerActionKind, PowerRequest, RunCancelRequest, RunCancelResponse,
+    RunFinishResponse, RunHaveRequest, RunHaveResponse, RunLogResponse, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
 };
 use barged::{
-    Clock, Config, Daemon, Error, HostEnv, PeerError, PeerLookup, PeerNode, PowerBackend,
-    PowerController, RunManager, RunsConfig,
+    Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
+    PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
 };
 use sha2::{Digest, Sha256};
 
@@ -46,8 +46,50 @@ impl PeerLookup for FixedPeer {
 struct NoPower;
 
 impl PowerBackend for NoPower {
-    fn perform(&self, _action: barge_machine::PowerActionKind) -> barged::Result<()> {
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
         Err(Error::new("no power in run tests"))
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> barged::Result<IdleInhibitor> {
+        Err(Error::new("no sleep lock in run tests"))
+    }
+}
+
+/// A power backend that counts the idle-sleep locks held at once, and can be
+/// told to refuse them. Each lock's drop is the release, as a logind
+/// descriptor close is.
+#[derive(Debug)]
+struct SleepLocks {
+    held: Arc<AtomicUsize>,
+    refuse: bool,
+}
+
+impl PowerBackend for SleepLocks {
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
+        Err(Error::new("no power in run tests"))
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> barged::Result<IdleInhibitor> {
+        if self.refuse {
+            return Err(Error::new("logind refused the sleep lock"));
+        }
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Ok(IdleInhibitor::new(HeldLock(Arc::clone(&self.held))))
+    }
+}
+
+#[derive(Debug)]
+struct HeldLock(Arc<AtomicUsize>);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -77,6 +119,8 @@ struct TestServer {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
+    /// The daemon's power controller, so a test can fire a countdown itself.
+    controller: PowerController,
 }
 
 impl Drop for TestServer {
@@ -90,6 +134,15 @@ impl Drop for TestServer {
 
 impl TestServer {
     fn start(runs_enabled: bool, log_retention_s: u64, host_env: Option<HostEnv>) -> Self {
+        Self::start_with_power(runs_enabled, log_retention_s, host_env, Arc::new(NoPower))
+    }
+
+    fn start_with_power(
+        runs_enabled: bool,
+        log_retention_s: u64,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+    ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -125,15 +178,16 @@ impl TestServer {
         });
         let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
         let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
-        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
-        let mut run_manager =
-            RunManager::new(&config.runs, "test-pc".to_string(), clock.clone()).with_barge(barge);
+        let controller = PowerController::new(power, clock.clone());
+        let mut run_manager = RunManager::new(&config.runs, "test-pc".to_string(), clock.clone())
+            .with_barge(barge)
+            .with_power(controller.clone());
         if let Some(env) = host_env {
             run_manager = run_manager.with_host_env(env);
         }
         let daemon = Daemon::new(
             &config,
-            controller,
+            controller.clone(),
             Arc::new(FixedPeer(Some(PeerNode::new("n1", "mac.tailnet.ts.net")))),
             clock.clone(),
         )
@@ -155,6 +209,7 @@ impl TestServer {
             addr,
             running,
             handle: Some(handle),
+            controller,
         }
     }
 
@@ -262,6 +317,364 @@ impl TestServer {
         }
         panic!("timed out waiting for run {request_id}");
     }
+}
+
+/// A power backend that accepts each action at once, then holds the transition
+/// open until the test ends it. The acceptance and the transition are separate,
+/// as they are for a delayed logind action.
+#[derive(Debug)]
+struct GatedPower {
+    entered: Mutex<mpsc::Sender<()>>,
+    end: Mutex<Option<mpsc::Receiver<TransitionEnd>>>,
+}
+
+impl PowerBackend for GatedPower {
+    fn perform(
+        &self,
+        _action: barge_machine::PowerActionKind,
+    ) -> barged::Result<Box<dyn PowerTransition>> {
+        let end = self
+            .end
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the test gates one transition");
+        Ok(Box::new(GatedTransition {
+            entered: self.entered.lock().unwrap().clone(),
+            end,
+        }))
+    }
+
+    fn inhibit_idle_sleep(&self, _why: &str) -> barged::Result<IdleInhibitor> {
+        Err(Error::new("no sleep lock in run tests"))
+    }
+}
+
+/// The transition half of [`GatedPower`]. Its wait tells the test it has begun,
+/// then blocks until the test sends how it ended.
+#[derive(Debug)]
+struct GatedTransition {
+    entered: mpsc::Sender<()>,
+    end: mpsc::Receiver<TransitionEnd>,
+}
+
+impl PowerTransition for GatedTransition {
+    fn wait(self: Box<Self>, stopping: &AtomicBool) -> TransitionEnd {
+        self.entered.send(()).unwrap();
+        loop {
+            match self.end.recv_timeout(Duration::from_millis(10)) {
+                Ok(end) => return end,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stopping.load(Ordering::SeqCst) {
+                        return TransitionEnd::Interrupted;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return TransitionEnd::Failed("the test dropped the gate".to_string());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_is_refused_until_a_power_transition_completes() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let power = Arc::new(GatedPower {
+        entered: Mutex::new(entered_tx),
+        end: Mutex::new(Some(release_rx)),
+    });
+    let server = TestServer::start_with_power(true, 604_800, None, power);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/firing.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-firing",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    // A countdown that is already due. It fires on its own thread, as the
+    // runner would. The backend accepts it at once, but its transition stays
+    // open until the test ends it.
+    assert_eq!(
+        server
+            .post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 0))
+            .0,
+        202
+    );
+    let controller = server.controller.clone();
+    let firing = thread::spawn(move || controller.fire_due());
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the power transition begins");
+
+    // The action has been accepted and has not ended. A run admitted now could
+    // be suspended under it, so it is refused.
+    let (status, body) = server.post_json(
+        "/v1/runs/start",
+        &sleep_run("firing-run", repo, &fixture, 0, 150),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("power_pending"), "{body}");
+
+    // Once the transition completes, the countdown is spent and runs are admitted again.
+    release_tx.send(TransitionEnd::Completed).unwrap();
+    assert_eq!(
+        firing.join().unwrap(),
+        Some(PowerActionKind::Sleep),
+        "the countdown fired once"
+    );
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("firing-run", repo, &fixture, 0, 150),
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        server.wait_for_result("firing-run").outcome,
+        RunOutcome::BudgetExpired
+    );
+}
+
+/// A run that sleeps until cancelled or until its budget expires.
+fn sleep_run(
+    request_id: &str,
+    repo: &str,
+    fixture: &GitFixture,
+    slot: u32,
+    budget_ms: u64,
+) -> RunStartRequest {
+    RunStartRequest::new(
+        request_id,
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        vec!["/bin/sleep".to_string(), "30".to_string()],
+        BTreeMap::new(),
+        budget_ms,
+        slot,
+        owner(),
+    )
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
+    let held = Arc::new(AtomicUsize::new(0));
+    let power = Arc::new(SleepLocks {
+        held: Arc::clone(&held),
+        refuse: false,
+    });
+    let server = TestServer::start_with_power(true, 604_800, None, power);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/keep-awake.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-awake",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    // Two overlapping runs, one lock each.
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("awake-a", repo, &fixture, 0, 60_000)
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("awake-b", repo, &fixture, 1, 60_000)
+            )
+            .0,
+        202
+    );
+    wait_until("two sleep locks", || held.load(Ordering::SeqCst) == 2);
+
+    // While runs are active, an explicit power action is refused, not counted down.
+    let (status, body) =
+        server.post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 0));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("run_active"), "{body}");
+
+    // Cancelling one run releases only its own lock.
+    assert_eq!(
+        server.request("POST", "/v1/runs/awake-a/cancel", None).0,
+        200
+    );
+    assert_eq!(
+        server.wait_for_result("awake-a").outcome,
+        RunOutcome::Cancelled
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+
+    // A run that expires on its budget releases its lock too.
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("awake-c", repo, &fixture, 0, 150)
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        server.wait_for_result("awake-c").outcome,
+        RunOutcome::BudgetExpired
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+
+    // The last run to end leaves nothing held.
+    assert_eq!(
+        server.request("POST", "/v1/runs/awake-b/cancel", None).0,
+        200
+    );
+    assert_eq!(
+        server.wait_for_result("awake-b").outcome,
+        RunOutcome::Cancelled
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_run_goes_ahead_when_the_sleep_lock_is_refused() {
+    let held = Arc::new(AtomicUsize::new(0));
+    let power = Arc::new(SleepLocks {
+        held: Arc::clone(&held),
+        refuse: true,
+    });
+    let server = TestServer::start_with_power(true, 604_800, None, power);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/unlocked.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-unlocked",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+    let request = RunStartRequest::new(
+        "unlocked",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 0".to_string(),
+        ],
+        BTreeMap::new(),
+        60_000,
+        0,
+        owner(),
+    );
+    assert_eq!(server.post_json("/v1/runs/start", &request).0, 202);
+    assert_eq!(
+        server.wait_for_result("unlocked").outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_pending_power_action_refuses_a_run_until_it_is_cancelled() {
+    let server = TestServer::start(true, 604_800, None);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/countdown.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-countdown",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                ),
+            )
+            .0,
+        200
+    );
+
+    assert_eq!(
+        server
+            .post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 60))
+            .0,
+        202
+    );
+    let (status, body) = server.post_json(
+        "/v1/runs/start",
+        &sleep_run("countdown-run", repo, &fixture, 0, 150),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("power_pending"), "{body}");
+
+    assert_eq!(
+        server
+            .request(
+                "POST",
+                "/v1/power/cancel",
+                Some(br#"{"schema":"barge.power-cancel/1"}"#)
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/start",
+                &sleep_run("countdown-run", repo, &fixture, 0, 150),
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        server.wait_for_result("countdown-run").outcome,
+        RunOutcome::BudgetExpired
+    );
 }
 
 struct GitFixture {

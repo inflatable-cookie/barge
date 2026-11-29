@@ -49,7 +49,10 @@ pub use peer::{Allowlist, PeerError, PeerLookup, PeerNode};
 pub use power::Logind;
 #[cfg(not(target_os = "linux"))]
 pub use power::Unavailable;
-pub use power::{logind_method, Clock, PowerBackend, PowerController, RequestError, SystemClock};
+pub use power::{
+    logind_method, Clock, IdleInhibitor, PowerBackend, PowerController, PowerTransition,
+    RequestError, Settled, SystemClock, TransitionEnd,
+};
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};
 pub use server::Daemon;

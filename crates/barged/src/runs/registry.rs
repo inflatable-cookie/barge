@@ -304,6 +304,15 @@ impl RunRegistry {
         Ok((handle, staged_patch))
     }
 
+    /// Runs accepted and not yet published as finished.
+    pub(crate) fn active_count(&self) -> usize {
+        lock(&self.state)
+            .runs
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count()
+    }
+
     pub(crate) fn release_slot(&self, repo_hash: &str, slot: u32) {
         let mut state = lock(&self.state);
         state.active_slots.remove(&(repo_hash.to_string(), slot));
