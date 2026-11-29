@@ -2,8 +2,8 @@
 
 An initiator supplies a platform constraint, minimum capabilities, source
 identity, an argument vector, explicit environment entries, a wall-clock budget,
-a fallback policy, and an owner. The owner identifies a worktree lease or an
-absolute checkout path.
+a fallback policy, an optional local container project name, and an owner. The
+owner identifies a worktree lease or an absolute checkout path.
 
 Barge resolves the request. The initiator executes local work and records the
 result. A remote resolution reserves capacity, and the `barge-machine` client
@@ -50,6 +50,7 @@ target is used. When the host is free and a matching remote display target is
 declared, the operator choice seam chooses the host or remote, even if the remote
 is full. During resolution, the menu-bar app asks whether to use this Mac or the VM. A third action allows this Mac for an hour without further prompts. The account-local request expires after 30 seconds; no answer, including when the app is absent, selects the host. Preview remains immediate and assumes the host. With no matching
 remote target no choice is requested. `remote_only` excludes the host.
+`local_only` considers only the host display.
 The macOS probe reads the console session lock flag; a missing flag means
 unlocked, and a missing session or unsupported platform is unavailable. If no
 placement is available, the denial identifies a locked host, a busy host, or
@@ -61,7 +62,7 @@ the hold but does not return the reservation. Run status includes the host
 display reservation. Lock state can change after placement; the caller owns the
 run once admitted.
 
-For requests without a display, the order is unchanged:
+For requests without a display, `local_allowed` uses this order:
 
 1. A remote machine that matches the platform and capabilities and has a free
    slot. Sleeping machines are eligible. Slots last reserved for the same
@@ -73,8 +74,12 @@ For requests without a display, the order is unchanged:
    host memory. An unavailable measurement cannot meet a positive minimum.
 3. The first matching managed local container profile in file order.
    Container placement uses the declared platform and worker capacity.
-4. Denied. A remote-only request stops after the remote attempt. Both local
-   paths leave GPU and positive VRAM requirements unmet.
+4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
+
+`remote_only` stops after the remote attempt. `local_only` skips directly to
+the native host and then the first matching managed local container profile;
+its denial reflects local placement only. Both local paths leave GPU and
+positive VRAM requirements unmet.
 
 When all eligible unheld machines are full, `run_resolve` waits up to the
 requested capacity wait before trying local fallback. If all matching
@@ -114,13 +119,20 @@ hold. `barge run status [--json]` shows the account's leases and holds.
 ## Local container leases
 
 `Barge::run_resolve` takes a held worker lease for a container, with the
-request's owner and a project name unique to the run. A full profile is
-denied when the capacity wait expires, or immediately with no wait.
+request's owner and either its `container_project` or a generated project name.
+The supplied name is validated by the container lease API. A repeated request
+for the same profile, project and live owner returns the existing lease ID and
+class without taking another capacity slot. A different owner cannot adopt that
+project. A full profile is denied when the capacity wait expires, or immediately
+with no wait.
 
 Keep the hold while the stack runs. Stop the stack before returning the
-reservation with `container_return`. If the initiator disappears, the existing
-[container lifecycle](containers.md#lifecycle) makes the stack eligible for
-cleanup.
+reservation with `container_return`. When `container_project` adopts a lease
+that the caller already owns, that existing reservation remains the caller's:
+drop the returned handle after the run, and return the lease only when the
+caller stops the stack. Do not return it merely because one `run_resolve` call
+finished. If the initiator disappears, the existing
+[container lifecycle](containers.md#lifecycle) makes the stack eligible for cleanup.
 
 ## Remote execution
 

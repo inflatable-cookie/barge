@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use barge::container::{ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest};
 use barge::run::{
     AreaUse, Capabilities, DenyReason, Fallback, LogRef, MachineEndReason, MachineLease, Platform,
     PlatformConstraint, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult,
@@ -39,6 +40,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
         env: Default::default(),
         budget: Duration::from_secs(30),
         fallback: Fallback::LocalAllowed,
+        container_project: None,
         owner: RunOwner::Checkout(fixture.home.clone()),
     }
 }
@@ -119,6 +121,52 @@ fn remote_precedes_native_and_container() {
         fixture.barge.machine_return(lease.id()).unwrap();
     }
     assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn local_only_uses_native_even_when_a_remote_machine_is_free() {
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("build-pc", 1)]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.fallback = Fallback::LocalOnly;
+
+    assert_eq!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::LocalNative
+    );
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::LocalNative
+    ));
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
+}
+
+#[test]
+fn local_only_denies_without_reserving_a_matching_remote_machine() {
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("build-pc", 1)]);
+    let mut requested = request(
+        &fixture,
+        PlatformConstraint::Exact {
+            os: CONTAINER_OS.to_owned(),
+            arch: "x86_64".to_owned(),
+        },
+    );
+    requested.fallback = Fallback::LocalOnly;
+
+    assert_eq!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::Denied {
+            reason: DenyReason::NoMatchingPlatform
+        }
+    );
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::Denied {
+            reason: DenyReason::NoMatchingPlatform
+        }
+    ));
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
 }
 
 #[test]
@@ -504,6 +552,113 @@ fn container_takes_a_worker_lease_for_each_run_and_reports_a_full_profile() {
 }
 
 #[test]
+fn container_project_reuses_the_callers_existing_lease() {
+    let fixture = Fixture::new();
+    declare_target(&fixture, &[format!("{CONTAINER_OS}-x86_64")]);
+    declare_profile(&fixture);
+    let mut requested = request(
+        &fixture,
+        PlatformConstraint::Exact {
+            os: CONTAINER_OS.to_owned(),
+            arch: "x86_64".to_owned(),
+        },
+    );
+    requested.container_project = Some("effigy-checkout".to_owned());
+
+    let Resolution::LocalContainer { lease: first } = resolve(&fixture, &requested) else {
+        panic!("expected a container lease");
+    };
+    let Resolution::LocalContainer { lease: adopted } = resolve(&fixture, &requested) else {
+        panic!("expected the matching lease to be adopted");
+    };
+    assert_eq!(adopted.id(), first.id());
+    assert_eq!(adopted.project(), "effigy-checkout");
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+
+    let other_owner = fixture.temp.folder("other-owner").unwrap();
+    let mut other = requested.clone();
+    other.owner = RunOwner::Checkout(other_owner);
+    assert_eq!(
+        fixture
+            .barge
+            .run_resolve(&other, None, &mut |_| {})
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Refused
+    );
+    drop(adopted);
+    drop(first);
+    fixture
+        .barge
+        .container_return(&fixture.barge.container_status().unwrap()[0].id)
+        .unwrap();
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn adopting_a_detached_container_lease_preserves_its_lifecycle() {
+    let fixture = Fixture::new();
+    declare_target(&fixture, &[format!("{CONTAINER_OS}-x86_64")]);
+    declare_profile(&fixture);
+    let project = "effigy-checkout";
+    let mut requested = request(
+        &fixture,
+        PlatformConstraint::Exact {
+            os: CONTAINER_OS.to_owned(),
+            arch: "x86_64".to_owned(),
+        },
+    );
+    requested.container_project = Some(project.to_owned());
+
+    let ContainerLeaseOutcome::Leased(detached) = fixture
+        .barge
+        .container_lease(&ContainerLeaseRequest {
+            profile: PROFILE.to_owned(),
+            project: project.to_owned(),
+            owner: requested.owner.clone(),
+            class: ContainerClass::Worker,
+            hold: false,
+            wait: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a detached worker lease");
+    };
+    let id = detached.id().to_owned();
+    assert!(!detached.is_held());
+    assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
+
+    let Resolution::LocalContainer { lease: adopted } = resolve(&fixture, &requested) else {
+        panic!("expected the detached lease to be adopted");
+    };
+    assert_eq!(adopted.id(), id);
+    assert!(adopted.is_held());
+    assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
+    drop(adopted);
+    assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
+
+    let Resolution::LocalContainer { lease: repeated } = resolve(&fixture, &requested) else {
+        panic!("expected the retained lease to remain reusable");
+    };
+    assert_eq!(repeated.id(), id);
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+    assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
+    drop(repeated);
+    drop(detached);
+    fixture.barge.container_return(&id).unwrap();
+
+    requested.container_project = Some(String::new());
+    assert_eq!(
+        fixture
+            .barge
+            .run_resolve(&requested, None, &mut |_| {})
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Usage
+    );
+}
+
+#[test]
 fn container_leases_accept_cpu_and_memory_minimums() {
     let fixture = Fixture::new();
     declare_target(&fixture, &[format!("{CONTAINER_OS}-any")]);
@@ -665,6 +820,38 @@ fn display_placement_respects_lock_choice_and_leases() {
             .run_preview_with_display(&request, &Probe(lock), choice)
             .unwrap()
     };
+    write(true, true);
+    let mut local_only_request = request.clone();
+    local_only_request.fallback = Fallback::LocalOnly;
+    let remote_choice_calls = remote.calls.get();
+    assert_eq!(
+        fixture
+            .barge
+            .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
+            .unwrap(),
+        RunPreview::LocalDisplay
+    );
+    assert_eq!(remote.calls.get(), remote_choice_calls);
+    let local_only_display = match fixture
+        .barge
+        .run_resolve_with_display(
+            &local_only_request,
+            None,
+            &mut |_| {},
+            &Probe(LockState::Unlocked),
+            &remote,
+        )
+        .unwrap()
+    {
+        Resolution::LocalDisplay { lease } => lease,
+        other => panic!("expected local-only display lease: {other:?}"),
+    };
+    assert_eq!(remote.calls.get(), remote_choice_calls);
+    fixture
+        .barge
+        .machine_return(local_only_display.id())
+        .unwrap();
+
     write(true, false);
     assert_eq!(
         preview(LockState::Unlocked, &host),
@@ -739,6 +926,41 @@ fn display_placement_respects_lock_choice_and_leases() {
     );
     assert!(started.elapsed() >= wait);
     write(true, true);
+    assert_eq!(
+        fixture
+            .barge
+            .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
+            .unwrap(),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::HostBusy
+            }
+        }
+    );
+    assert!(matches!(
+        fixture
+            .barge
+            .run_resolve_with_display(
+                &local_only_request,
+                None,
+                &mut |_| {},
+                &Probe(LockState::Unlocked),
+                &remote,
+            )
+            .unwrap(),
+        Resolution::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::HostBusy
+            }
+        }
+    ));
+    assert!(fixture
+        .barge
+        .machine_status()
+        .unwrap()
+        .leases
+        .iter()
+        .all(|lease| lease.machine == "host display"));
     assert!(matches!(
         preview(LockState::Locked, &host),
         RunPreview::Remote { .. }

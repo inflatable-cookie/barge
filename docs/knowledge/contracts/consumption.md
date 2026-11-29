@@ -104,8 +104,8 @@ have `bytes: null`.
 ## Run documents
 
 `barge run resolve` and `barge run remote` read a bare request object from stdin. The fields are
-`platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback` and
-`owner`.
+`platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback`, optional
+`container_project`, and `owner`.
 
 - `platform` is `{"exact":{"os":"linux","arch":"aarch64"}}`,
   `{"os":"linux"}` or `"any"`.
@@ -118,7 +118,12 @@ have `bytes: null`.
 - `command` is an array of argument strings. `env` maps names to string
   values and defaults to `{}`. `budget` is an object with integer `secs`
   and `nanos`.
-- `fallback` is `"local_allowed"` or `"remote_only"`. `owner` has the
+- `fallback` is `"local_allowed"`, `"remote_only"` or `"local_only"`.
+  `local_only` skips remote placement; display requests consider only the host.
+- `container_project`, when supplied, names the project to use for local
+  container placement. It adopts the same reservation when profile, project
+  and live owner match; another owner cannot adopt it. Omit it to use a generated
+  project name. `owner` has the
   [container-owner shape](#shapes).
 
 The preview uses `kind: "remote"` with `machine`, `kind: "local_native"`,

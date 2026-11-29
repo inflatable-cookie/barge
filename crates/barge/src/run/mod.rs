@@ -45,6 +45,9 @@ pub struct RunRequest {
     pub env: BTreeMap<String, String>,
     pub budget: Duration,
     pub fallback: Fallback,
+    /// Project name to adopt for a local container placement.
+    #[serde(default)]
+    pub container_project: Option<String>,
     pub owner: RunOwner,
 }
 
@@ -133,6 +136,7 @@ pub struct RunSource {
 pub enum Fallback {
     LocalAllowed,
     RemoteOnly,
+    LocalOnly,
 }
 
 /// The result of an attempted resolution. A container or machine lease
@@ -275,11 +279,16 @@ impl Barge {
         if request.needs.display {
             return self.resolve_display(request, targets, wait, progress, lock, choice);
         }
-        let (remote, waited) =
-            self.resolve_remote(request, &mut targets, wait.unwrap_or_default(), progress)?;
-        let unavailable = match remote {
-            Ok(lease) => return Ok(Resolution::Remote { lease }),
-            Err(unavailable) => unavailable,
+        let (unavailable, waited) = if request.fallback == Fallback::LocalOnly {
+            (Unavailable::NoMatch, Duration::ZERO)
+        } else {
+            let (remote, waited) =
+                self.resolve_remote(request, &mut targets, wait.unwrap_or_default(), progress)?;
+            let unavailable = match remote {
+                Ok(lease) => return Ok(Resolution::Remote { lease }),
+                Err(unavailable) => unavailable,
+            };
+            (unavailable, waited)
         };
         let profile = match self.fallback_placement(request, &targets, unavailable)? {
             FallbackPlacement::Native => return Ok(Resolution::LocalNative),
@@ -288,7 +297,10 @@ impl Barge {
         };
         let lease_request = ContainerLeaseRequest {
             profile,
-            project: format!("run-{}", root::mint_id()?),
+            project: match &request.container_project {
+                Some(project) => project.clone(),
+                None => format!("run-{}", root::mint_id()?),
+            },
             owner: request.owner.clone(),
             class: ContainerClass::Worker,
             hold: true,
@@ -339,13 +351,17 @@ impl Barge {
         if request.needs.display {
             return self.preview_display(request, &targets, lock, choice);
         }
-        let unavailable = match self.preview_remote(request, &targets)? {
-            Ok(machine) => {
-                return Ok(RunPreview::Remote {
-                    machine: machine.to_owned(),
-                })
+        let unavailable = if request.fallback == Fallback::LocalOnly {
+            Unavailable::NoMatch
+        } else {
+            match self.preview_remote(request, &targets)? {
+                Ok(machine) => {
+                    return Ok(RunPreview::Remote {
+                        machine: machine.to_owned(),
+                    })
+                }
+                Err(unavailable) => unavailable,
             }
-            Err(unavailable) => unavailable,
         };
         Ok(
             match self.fallback_placement(request, &targets, unavailable)? {
@@ -362,11 +378,15 @@ impl Barge {
         targets: &Targets,
         unavailable: Unavailable,
     ) -> Result<FallbackPlacement> {
-        let remote_denial = unavailable.denial().or_else(|| {
-            targets
-                .remote_platform_matches(&request.platform)
-                .then_some(DenyReason::UnmetCapability)
-        });
+        let remote_denial = if request.fallback == Fallback::LocalOnly {
+            None
+        } else {
+            unavailable.denial().or_else(|| {
+                targets
+                    .remote_platform_matches(&request.platform)
+                    .then_some(DenyReason::UnmetCapability)
+            })
+        };
         if request.fallback == Fallback::RemoteOnly {
             return Ok(FallbackPlacement::Denied(
                 remote_denial.unwrap_or(DenyReason::FallbackForbidden),
