@@ -241,6 +241,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   subscribes again. To run during a countdown, cancel it with
   `barge machine cancel`, then start the run again. Neither refusal ends
   a run.
+- A build with no power backend, such as macOS, answers `POST /v1/power` and
+  `POST /v1/power/cancel` with `501 unsupported` before any countdown starts.
+  The client reports that as a refusal. State still answers.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from
   outside the LAN is out of scope until a relay exists, for example another
   always-on device.

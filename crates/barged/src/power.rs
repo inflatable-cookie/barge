@@ -22,6 +22,12 @@ use crate::{Error, Result};
 /// What the daemon performs when a countdown fires, and the idle-sleep lock it
 /// can hold while a run is active.
 pub trait PowerBackend: Send + Sync + 'static {
+    /// Whether this build can perform power actions at all. A build that
+    /// cannot refuses requests up front instead of counting down to a failure.
+    fn supported(&self) -> bool {
+        true
+    }
+
     /// Ask for `action`. Returns once the backend has accepted it, with the
     /// transition to wait on. Acceptance is not the end: a backend may delay the
     /// action, so the transition is what says when it has happened.
@@ -258,6 +264,8 @@ pub enum RequestError {
     Pending(Pending),
     /// The delay is longer than the daemon accepts.
     DelayTooLong { limit: u32 },
+    /// This build has no power backend (for example, macOS).
+    Unsupported,
 }
 
 impl fmt::Display for RequestError {
@@ -272,6 +280,11 @@ impl fmt::Display for RequestError {
             Self::DelayTooLong { limit } => {
                 write!(f, "delay must be 0-{limit} seconds")
             }
+            Self::Unsupported => write!(
+                f,
+                "this build has no power backend for {}; power needs Linux and logind",
+                std::env::consts::OS
+            ),
         }
     }
 }
@@ -326,12 +339,20 @@ impl PowerController {
         }
     }
 
+    /// Whether this build's backend can perform power actions.
+    pub fn supported(&self) -> bool {
+        self.backend.supported()
+    }
+
     /// Accept a countdown, or refuse because one is already running.
     pub fn request(
         &self,
         action: PowerActionKind,
         delay_s: u32,
     ) -> std::result::Result<Pending, RequestError> {
+        if !self.supported() {
+            return Err(RequestError::Unsupported);
+        }
         if delay_s > MAX_POWER_DELAY_S {
             return Err(RequestError::DelayTooLong {
                 limit: MAX_POWER_DELAY_S,
@@ -772,13 +793,18 @@ impl PowerBackend for Logind {
     }
 }
 
-/// Every non-Linux build: state works, power does not.
+/// Every non-Linux build: state works, power does not. Requests are refused
+/// as unsupported, so `perform` is only a guard for a caller that skips that.
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Unavailable;
 
 #[cfg(not(target_os = "linux"))]
 impl PowerBackend for Unavailable {
+    fn supported(&self) -> bool {
+        false
+    }
+
     fn perform(&self, action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
         Err(Error::new(format!(
             "this build has no power backend for {}; {} needs Linux and logind",
@@ -872,6 +898,35 @@ mod tests {
         fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
             Err(Error::new("this fake takes no sleep lock"))
         }
+    }
+
+    #[derive(Debug)]
+    struct NoBackend;
+
+    impl PowerBackend for NoBackend {
+        fn supported(&self) -> bool {
+            false
+        }
+
+        fn perform(&self, _: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            Err(Error::new("an unsupported build must not perform"))
+        }
+
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
+            Err(Error::new("an unsupported build takes no sleep lock"))
+        }
+    }
+
+    #[test]
+    fn an_unsupported_backend_refuses_before_any_countdown() {
+        let controller = PowerController::new(Arc::new(NoBackend), Arc::new(SystemClock));
+        assert!(!controller.supported());
+        assert_eq!(
+            controller.request(PowerActionKind::Sleep, 0),
+            Err(RequestError::Unsupported)
+        );
+        assert_eq!(controller.pending(), None);
+        assert!(!controller.cancel());
     }
 
     #[test]

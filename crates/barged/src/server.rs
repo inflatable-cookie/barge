@@ -929,6 +929,9 @@ impl Daemon {
             Err(error @ RequestError::DelayTooLong { .. }) => {
                 Err((400, failure("bad_request", error.to_string())))
             }
+            Err(error @ RequestError::Unsupported) => {
+                Err((501, failure("unsupported", error.to_string())))
+            }
         }
     }
 
@@ -936,6 +939,12 @@ impl Daemon {
         let document: Cancel = self.document(body)?;
         if document.schema != CANCEL_SCHEMA {
             return Err(schema_mismatch(CANCEL_SCHEMA, &document.schema));
+        }
+        if !self.controller.supported() {
+            return Err((
+                501,
+                failure("unsupported", RequestError::Unsupported.to_string()),
+            ));
         }
         let cancelled = self.controller.cancel();
         Ok((200, encode(&CancelResult::new(cancelled))?))

@@ -512,7 +512,7 @@ impl DaemonClient {
             detail
         };
         let kind = match status {
-            400 | 401 | 403 | 405 | 409 | 413 => ErrorKind::Refused,
+            400 | 401 | 403 | 405 | 409 | 413 | 501 => ErrorKind::Refused,
             404 => ErrorKind::NotFound,
             _ => ErrorKind::Io,
         };
@@ -803,6 +803,19 @@ mod tests {
             DaemonClient::at(base).state().unwrap_err().kind(),
             ErrorKind::Refused
         );
+    }
+
+    #[test]
+    fn power_on_a_build_without_a_backend_is_refused_as_unsupported() {
+        let (base, _) = stub(
+            501,
+            r#"{"schema":"barge.daemon-error/1","error":"unsupported","message":"this build has no power backend for macos"}"#,
+        );
+        let error = DaemonClient::at(base)
+            .power(PowerActionKind::Sleep, 0)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused);
+        assert!(error.message().contains("no power backend"), "{error}");
     }
 
     #[test]
