@@ -40,6 +40,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         env: Default::default(),
         budget: Duration::from_secs(10),
         fallback: Fallback::RemoteOnly,
+        container_project: None,
         owner: RunOwner::Checkout(tmp.path().to_owned()),
     };
     let Resolution::Remote { lease } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()

@@ -99,7 +99,7 @@ enum DisplayPlacement<'a> {
 impl Barge {
     fn host_display_capable(request: &RunRequest, targets: &super::targets::Targets) -> bool {
         targets.host_display()
-            && request.fallback == super::Fallback::LocalAllowed
+            && request.fallback != super::Fallback::RemoteOnly
             && request
                 .platform
                 .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
@@ -142,8 +142,13 @@ impl Barge {
         choice: &dyn OperatorChoice,
     ) -> Result<DisplayPlacement<'a>> {
         let host = self.host_availability(request, targets, lock)?;
-        let remote = self.preview_remote(request, targets)?;
-        let prefer_host = if host == HostAvailability::Free
+        let remote = if request.fallback == super::Fallback::LocalOnly {
+            Err(super::machine_state::Unavailable::NoMatch)
+        } else {
+            self.preview_remote(request, targets)?
+        };
+        let prefer_host = if request.fallback != super::Fallback::LocalOnly
+            && host == HostAvailability::Free
             && targets.matching_remote(request).next().is_some()
         {
             choice
@@ -201,8 +206,12 @@ impl Barge {
                     return Ok(Resolution::LocalDisplay { lease });
                 }
             }
-            let (remote, _) =
-                self.resolve_remote(request, &mut targets, Duration::ZERO, progress)?;
+            let remote = if request.fallback == super::Fallback::LocalOnly {
+                Err(super::machine_state::Unavailable::NoMatch)
+            } else {
+                self.resolve_remote(request, &mut targets, Duration::ZERO, progress)?
+                    .0
+            };
             if let Ok(lease) = remote {
                 return Ok(Resolution::Remote { lease });
             }
