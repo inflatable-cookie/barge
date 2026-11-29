@@ -218,6 +218,13 @@ impl Barge {
             )));
         }
         let state = self.state_dir();
+        // Repeating a lease may promote a held reservation to persistent,
+        // but a temporary hold must never demote a persistent reservation.
+        let mut record = record;
+        if record.hold && !request.hold {
+            record.hold = false;
+            record.write(state)?;
+        }
         let hold = request.hold.then(|| record.take_hold(state)).transpose()?;
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
             record,
