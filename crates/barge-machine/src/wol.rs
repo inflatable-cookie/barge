@@ -195,3 +195,115 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UnexpectedSender;
+
+    impl DatagramSender for UnexpectedSender {
+        fn send_to(&self, _bytes: &[u8], _destination: SocketAddr) -> io::Result<usize> {
+            panic!("configured wake command sent Wake-on-LAN")
+        }
+    }
+
+    fn script(path: &std::path::Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn configured_machine(argv: Vec<String>) -> Machine {
+        Machine::new_without_mac("vm", "localhost")
+            .unwrap()
+            .with_wake_command(Some(argv))
+            .unwrap()
+    }
+
+    #[test]
+    fn wake_command_inherits_only_path_and_home() {
+        const CHILD: &str = "BARGE_WAKE_ENV_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let script = std::env::var("BARGE_WAKE_ENV_PROBE_SCRIPT").unwrap();
+            let output = std::env::var("BARGE_WAKE_ENV_PROBE_OUTPUT").unwrap();
+            let machine = configured_machine(vec![script, output]);
+            assert_eq!(
+                wake_configured(&machine, &UnexpectedSender).unwrap(),
+                WakeResult::Command
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("environment");
+        let output_path = temp.path().join("environment.txt");
+        script(&script_path, "/usr/bin/env > \"$1\"");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wol::tests::wake_command_inherits_only_path_and_home",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BARGE_WAKE_ENV_PROBE_SCRIPT", &script_path)
+            .env("BARGE_WAKE_ENV_PROBE_OUTPUT", &output_path)
+            .env("BARGE_WAKE_ENV_SENTINEL", "must-not-be-inherited")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let environment = std::fs::read_to_string(output_path).unwrap();
+        assert!(environment.lines().any(|line| line.starts_with("PATH=")));
+        assert!(environment.lines().any(|line| line.starts_with("HOME=")));
+        for variable in [
+            CHILD,
+            "BARGE_WAKE_ENV_PROBE_SCRIPT",
+            "BARGE_WAKE_ENV_PROBE_OUTPUT",
+            "BARGE_WAKE_ENV_SENTINEL",
+        ] {
+            assert!(
+                !environment
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{variable}="))),
+                "unexpected inherited variable {variable}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_command_keeps_running_after_the_startup_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("long-running");
+        let started = temp.path().join("started");
+        let completed = temp.path().join("completed");
+        script(
+            &script_path,
+            "printf started > \"$1\"\nsleep 2\nprintf completed > \"$2\"",
+        );
+        let machine = configured_machine(vec![
+            script_path.display().to_string(),
+            started.display().to_string(),
+            completed.display().to_string(),
+        ]);
+
+        assert_eq!(
+            wake_configured(&machine, &UnexpectedSender).unwrap(),
+            WakeResult::Command
+        );
+        assert_eq!(std::fs::read_to_string(&started).unwrap(), "started");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !completed.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(completed).unwrap(), "completed");
+    }
+
+    #[test]
+    fn a_missing_wake_program_is_an_io_error() {
+        let machine = configured_machine(vec!["/path/that/does/not/exist/barge-wake".to_owned()]);
+        let error = wake_configured(&machine, &UnexpectedSender).unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Io);
+        assert!(error.message().contains("cannot start wake command"));
+    }
+}

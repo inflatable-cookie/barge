@@ -419,6 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn invalid_wake_command_on_disk_is_unknown_state() {
+        let (temp, registry) = registry();
+        let bytes = document("pc", "00:11:22:33:44:ff").replace(
+            "\"daemon_port\":9777",
+            "\"daemon_port\":9777,\"wake_command\":[]",
+        );
+        write_document(&temp, &bytes);
+
+        let error = registry.list().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownState);
+        assert!(error.message().contains("wake command"), "{error}");
+    }
+
+    #[test]
+    fn wake_command_builder_rejects_empty_program_argv() {
+        let machine = Machine::new_without_mac("vm", "localhost").unwrap();
+        for argv in [Vec::new(), vec![String::new()]] {
+            let error = machine.clone().with_wake_command(Some(argv)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Usage);
+            assert!(error.message().contains("non-empty program"));
+        }
+    }
+
+    #[test]
     fn a_port_is_validated_where_the_machine_is_built() {
         let machine = Machine::new("pc", "pc.local", "00:11:22:33:44:ff").unwrap();
         assert_eq!(

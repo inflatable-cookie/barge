@@ -234,7 +234,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
         expect_no_positionals(&options)?;
         if options.get("id").is_some() || options.get("timeout").is_some() {
             return Err(Error::usage(
-                "--id and --timeout cannot be combined with manual --hostname/--mac flags",
+                "--id and --timeout cannot be combined with manual --hostname/--mac/--wake-command flags",
             ));
         }
         machine_from_options(&options)?
@@ -388,7 +388,13 @@ fn list<S: DatagramSender, B: MdnsBrowser>(
                 "{}: {} ({})",
                 machine.name(),
                 machine.hostname(),
-                machine.mac().unwrap_or("unpaired")
+                machine
+                    .mac()
+                    .unwrap_or(if machine.wake_command().is_some() {
+                        "wake command"
+                    } else {
+                        "unpaired"
+                    })
             );
         }
     }
@@ -435,7 +441,7 @@ fn wake<S: DatagramSender, B: MdnsBrowser>(
     };
     if json {
         document(
-            "barge.machine-wake/1",
+            "barge.machine-wake/2",
             vec![
                 ("machine_name", json!(machine.name())),
                 ("method", json!(method)),

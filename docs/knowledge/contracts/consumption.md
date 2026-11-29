@@ -76,7 +76,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine/1` | `machine: machine` | machine add |
 | `barge.machine-list/1` | `machines: [machine]` | machine list |
 | `barge.machine-removed/1` | `removed: machine` | machine remove |
-| `barge.machine-wake/1` | `machine_name: string`, `method: string`, `destination: string?`, `bytes_sent: int?` | machine wake; destination and bytes are null for a configured command |
+| `barge.machine-wake/2` | `machine_name: string`, `method: string`, `destination: string?`, `bytes_sent: int?` | machine wake; destination and bytes are null for a configured command |
 | `barge.machine-paired/1` | `machine_name: string`, `client_id: string` | machine pair |
 | `barge.machine-unpaired/1` | `machine_name: string` | machine unpair |
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
