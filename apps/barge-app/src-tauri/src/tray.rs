@@ -61,8 +61,7 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
     let shared: SharedState = SharedState::default();
     let click_shared = shared.clone();
     let tray = tauri::tray::TrayIconBuilder::new()
-        .icon(icon)
-        .icon_as_template(true)
+        .icon_templated(icon)
         .tooltip("Barge")
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| {

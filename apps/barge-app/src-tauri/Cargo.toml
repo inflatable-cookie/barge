@@ -22,7 +22,6 @@ longhorn-core.workspace = true
 longhorn-config.workspace = true
 longhorn-settings.workspace = true
 longhorn-settings-config.workspace = true
-longhorn-tauri-config.workspace = true
 longhorn-tauri-settings.workspace = true
 longhorn-storage-layout.workspace = true
 

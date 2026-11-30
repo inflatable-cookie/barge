@@ -241,6 +241,7 @@ impl PersistedPreferences for Inner {
         let load = SettingsLoadCommand {
             protocol_version: SettingsProtocolVersion::CURRENT,
             request_id: SettingsRequestId::new("barge:load").map_err(|e| e.to_string())?,
+            page_id: SettingsPageId::new("barge:settings").map_err(|e| e.to_string())?,
             registry_generation: SettingsRegistryGeneration::new(1),
             scope_id: scope_id.clone(),
             known_authority: None,
@@ -344,7 +345,7 @@ impl Store {
     }
 }
 
-impl longhorn_tauri_settings::SettingsAuthority for Store {
+impl longhorn_tauri_settings::SettingsHostAuthority for Store {
     fn registry(
         &mut self,
         caller: &str,
@@ -422,7 +423,7 @@ mod tests {
     use std::sync::Mutex;
 
     use barge::testing::TempDir;
-    use longhorn_tauri_settings::SettingsAuthority;
+    use longhorn_tauri_settings::SettingsHostAuthority;
 
     use super::*;
 
@@ -604,6 +605,7 @@ mod tests {
         SettingsLoadCommand {
             protocol_version: SettingsProtocolVersion::CURRENT,
             request_id: SettingsRequestId::new("barge:test-load").unwrap(),
+            page_id: SettingsPageId::new("barge:settings").unwrap(),
             registry_generation: SettingsRegistryGeneration::new(1),
             scope_id: SettingsScopeId::new("barge:preferences").unwrap(),
             known_authority: None,

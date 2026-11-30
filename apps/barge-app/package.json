@@ -11,20 +11,20 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@inflatable-cookie/poodle-core": "0.4.15",
-    "@inflatable-cookie/poodle-svelte": "0.4.15",
-    "@tauri-apps/api": "2.12.5",
-    "svelte": "5.56.8"
+    "@inflatable-cookie/poodle-core": "0.5.1",
+    "@inflatable-cookie/poodle-svelte": "0.5.1",
+    "@tauri-apps/api": "2.13.0",
+    "svelte": "5.59.2"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "6.2.4",
-    "@tauri-apps/cli": "2.12.6",
-    "@testing-library/jest-dom": "6.9.1",
+    "@sveltejs/vite-plugin-svelte": "7.3.2",
+    "@tauri-apps/cli": "2.13.0",
+    "@testing-library/jest-dom": "8.0.0",
     "@testing-library/svelte": "5.4.2",
-    "happy-dom": "20.11.1",
-    "svelte-check": "4.7.4",
-    "typescript": "5.9.3",
-    "vite": "7.3.6",
-    "vitest": "3.2.4"
+    "happy-dom": "21.0.4",
+    "svelte-check": "4.7.8",
+    "typescript": "6.0.3",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
   }
 }
