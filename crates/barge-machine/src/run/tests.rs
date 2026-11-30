@@ -63,10 +63,13 @@ struct Fake {
     lose_start: bool,
     lose_stream: bool,
     lose_result: bool,
+    require_cancel_before_result: bool,
     toolchain_failure: bool,
     started: Mutex<Option<RunStartRequest>>,
     cancelled: AtomicBool,
+    cancel_calls: std::sync::atomic::AtomicUsize,
     silent: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
+    stream_started: Option<mpsc::SyncSender<()>>,
 }
 
 impl Fake {
@@ -114,7 +117,7 @@ impl Transport for Fake {
         panic!("the fake mirror already has the base and no patch was requested");
     }
 
-    fn start(&self, request: &RunStartRequest) -> Result<()> {
+    fn start(&self, request: &RunStartRequest) -> Result<bool> {
         if self.reject_start {
             return Err(Error::refused("slot busy"));
         }
@@ -127,19 +130,23 @@ impl Transport for Fake {
         if self.lose_start {
             return Err(Error::new(ErrorKind::Unreachable, "start response lost"));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn stream(
         &self,
         _: &str,
         _: Duration,
+        _: Option<Duration>,
         events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
     ) -> Result<()> {
         if self.lose_stream {
             return Err(Error::new(ErrorKind::Unreachable, "stream lost"));
         }
         let outcome = if let Some((_, wait)) = &self.silent {
+            if let Some(started) = &self.stream_started {
+                started.send(()).unwrap();
+            }
             wait.lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(5))
@@ -190,6 +197,9 @@ impl Transport for Fake {
     }
 
     fn result(&self, _: &str) -> Result<RunFinishResponse> {
+        if self.require_cancel_before_result {
+            assert_eq!(self.cancel_calls.load(Ordering::Relaxed), 1);
+        }
         if self.lose_result {
             return Err(Error::new(ErrorKind::Unreachable, "result lost"));
         }
@@ -197,6 +207,7 @@ impl Transport for Fake {
     }
 
     fn cancel(&self, _: &str) {
+        self.cancel_calls.fetch_add(1, Ordering::Relaxed);
         self.cancelled.store(true, Ordering::Relaxed);
         if let Some((sent, _)) = &self.silent {
             sent.try_send(()).unwrap();
@@ -752,11 +763,13 @@ fn cancels_on_unwind_or_a_flag_after_start() {
     assert!(fake.cancelled.load(Ordering::Relaxed));
 
     let (sent, wait) = mpsc::sync_channel(1);
+    let (started, stream_started) = mpsc::sync_channel(1);
     let quiet = Fake {
         silent: Some((sent, Mutex::new(wait))),
+        stream_started: Some(started),
         ..Fake::default()
     };
-    let flag = AtomicBool::new(true);
+    let flag = AtomicBool::new(false);
     let active = ActiveRun {
         transport: &quiet,
         endpoints: RunStartResponse::new("quiet"),
@@ -773,13 +786,41 @@ fn cancels_on_unwind_or_a_flag_after_start() {
         0,
         RunOwner::Checkout(PathBuf::from("/")),
     ));
-    assert_eq!(
-        active
-            .finish(Duration::from_secs(5), &mut |_| {}, Some(&flag))
-            .unwrap()
-            .outcome,
-        RunOutcome::Cancelled
-    );
+    std::thread::scope(|scope| {
+        let flag = &flag;
+        scope.spawn(move || {
+            stream_started.recv_timeout(Duration::from_secs(5)).unwrap();
+            flag.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(
+            active
+                .finish(Duration::from_secs(5), true, &mut |_| {}, Some(flag))
+                .unwrap()
+                .outcome,
+            RunOutcome::Cancelled
+        );
+    });
+}
+
+#[test]
+fn cancelled_lost_stream_attempts_cancel_once_before_result() {
+    let fake = Fake {
+        lose_stream: true,
+        lose_result: true,
+        require_cancel_before_result: true,
+        ..Fake::default()
+    };
+    let flag = AtomicBool::new(true);
+    let active = ActiveRun {
+        transport: &fake,
+        endpoints: RunStartResponse::new("quiet"),
+        armed: false,
+    };
+    let error = active
+        .finish(Duration::from_secs(1), true, &mut |_| {}, Some(&flag))
+        .unwrap_err();
+    assert!(error.message().contains("unconfirmed"));
+    assert_eq!(fake.cancel_calls.load(Ordering::Relaxed), 1);
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -1118,5 +1159,134 @@ fn final_result_shell() -> RunResult {
         log: output_ref(),
         area: None,
         outputs: Vec::new(),
+    }
+}
+
+// Exercise the real HTTP reader with a short idle limit. The fake supplies the
+// final-result endpoint so these cases isolate stream loss and recovery.
+struct StreamTransport {
+    client: DaemonClient,
+    fake: Fake,
+    idle: Duration,
+}
+
+impl Transport for StreamTransport {
+    fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
+        self.fake.have(request)
+    }
+    fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse> {
+        self.fake.upload(request)
+    }
+    fn start(&self, request: &RunStartRequest) -> Result<bool> {
+        self.fake.start(request)
+    }
+    fn stream(
+        &self,
+        path: &str,
+        timeout: Duration,
+        idle: Option<Duration>,
+        events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
+    ) -> Result<()> {
+        self.client
+            .run_stream(path, timeout, idle.map(|_| self.idle), events)
+    }
+    fn result(&self, path: &str) -> Result<RunFinishResponse> {
+        self.fake.result(path)
+    }
+    fn cancel(&self, id: &str) {
+        self.fake.cancel(id);
+    }
+}
+
+#[test]
+fn http_stream_idle_recovery_and_compatibility() {
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    for (keepalive, pulses, lose_result) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let (_tmp, lease, request) = fixture();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let fake = Fake {
+            lose_result,
+            ..Fake::default()
+        };
+        let start = RunStartRequest::new(
+            "quiet",
+            REPO,
+            BASE,
+            BASE,
+            request.command.clone(),
+            request.env.clone(),
+            1000,
+            lease.slot(),
+            request.owner.clone(),
+        );
+        fake.start(&start).unwrap();
+        let final_event = RunStreamEvent::new(
+            9,
+            2,
+            RunStreamEventKind::Finished {
+                result: Box::new(fake.final_result(RunOutcome::Exited { code: 0 }).result),
+            },
+        );
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0; 2048];
+            let _ = socket.read(&mut buffer).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n").unwrap();
+            for seq in 1..=5 {
+                std::thread::sleep(Duration::from_millis(60));
+                if pulses {
+                    let event = RunStreamEvent::new(
+                        seq,
+                        1,
+                        RunStreamEventKind::Stage {
+                            stage: RunStage::Syncing,
+                        },
+                    );
+                    if writeln!(socket, "{}", serde_json::to_string(&event).unwrap()).is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = writeln!(socket, "{}", serde_json::to_string(&final_event).unwrap());
+        });
+        let transport = StreamTransport {
+            client: DaemonClient::at(format!("http://{address}")),
+            fake,
+            idle: Duration::from_millis(150),
+        };
+        let mut active = ActiveRun::new(&transport, "quiet");
+        let before = Instant::now();
+        let result = active.finish(Duration::from_secs(3), keepalive, &mut |_| {}, None);
+        let elapsed = before.elapsed();
+        active.armed = false;
+        if lose_result {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("outcome of remote run quiet is unconfirmed"),
+                "{error}"
+            );
+            assert!(error.contains("connection lost"), "{error}");
+        } else {
+            let expected = if keepalive && !pulses { 42 } else { 0 };
+            assert_eq!(
+                result.unwrap().outcome,
+                RunOutcome::Exited { code: expected }
+            );
+        }
+        if keepalive && !pulses {
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        }
+        server.join().unwrap();
     }
 }

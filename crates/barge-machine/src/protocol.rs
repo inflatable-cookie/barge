@@ -719,7 +719,7 @@ pub enum RunOutputStream {
 pub struct RunStreamEvent {
     /// The document's schema, [`RUN_STREAM_EVENT_SCHEMA`].
     pub schema: String,
-    /// Monotonic per-run sequence number starting at 1.
+    /// Monotonic sequence number within this stream, starting at 1.
     pub seq: u64,
     /// Event timestamp in Unix milliseconds.
     pub timestamp_unix_ms: u64,

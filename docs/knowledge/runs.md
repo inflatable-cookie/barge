@@ -160,6 +160,18 @@ lease's slot and streams stages and raw output bytes. Return the lease once
 the call ends. An initiator can use `run_remote_with_cancel` to signal
 cancellation while the run is silent. Unwinding while a run is active
 requests cancellation, and the daemon also cancels when its stream disconnects.
+The start response advertises stream keepalives with `x-barge-run-keepalive: 15`.
+While a stream is quiet, the daemon sends a `syncing` stage event every 15 seconds;
+clients ignore that stage after starting. These events have normal stream sequence
+numbers. A client receiving the header treats 60 seconds without stream traffic as
+connection loss. Older daemons without the header retain the run-budget timeout,
+so a quiet command is not mistaken for a lost connection. If the start response
+was lost, the capability is unknown and the client retains that older behavior.
+
+On stream loss the client requests cancellation if signalled, then attempts a
+short result fetch. If no matching final result is available, it reports an
+unconfirmed outcome with the stream and result errors. It never starts the run
+again automatically. Cancellation is sent independently of a quiet stream read.
 
 Fetch the complete log with `barge_machine::fetch_log(&result.log)` from the
 same account and parse tool-specific information there, such as test counts.

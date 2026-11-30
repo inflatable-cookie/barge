@@ -265,7 +265,7 @@ impl TestServer {
     fn get_raw(&self, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         let mut stream = TcpStream::connect(self.addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
+            .set_read_timeout(Some(Duration::from_secs(25)))
             .unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
@@ -305,7 +305,7 @@ impl TestServer {
     ) -> (u16, Vec<RunStreamEvent>) {
         let mut stream = TcpStream::connect(self.addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
+            .set_read_timeout(Some(Duration::from_secs(25)))
             .unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
@@ -1930,6 +1930,38 @@ fn files_ending_with(dir: &Path, suffix: &str) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[test]
+fn quiet_run_stream_sends_keepalive() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/keepalive.git";
+    upload_bundle(&server, "quiet", repo, &fixture);
+    let mut request = shell_run("quiet", repo, &fixture, "sleep 17", &[], vec![], None);
+    request.budget_ms = 30_000;
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 202, "{body}");
+    let start: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (status, events) = server.stream_events(&start.stream_path);
+    assert_eq!(status, 200);
+    assert!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.event,
+                RunStreamEventKind::Stage {
+                    stage: RunStage::Syncing
+                }
+            ))
+            .count()
+            >= 2
+    );
+    assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+    assert!(matches!(
+        events.last().unwrap().event,
+        RunStreamEventKind::Finished { .. }
+    ));
 }
 
 #[test]

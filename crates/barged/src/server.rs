@@ -19,7 +19,8 @@ use barge_machine::{
     RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
     RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
     PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
+    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
+    RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use crate::config::{Serving, TailnetListen};
@@ -45,6 +46,7 @@ const REPLAY_CHUNK_BYTES: usize = 4096;
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_KEEPALIVE: Duration = Duration::from_secs(15);
 const STREAM_POLL: Duration = Duration::from_millis(100);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
@@ -1229,7 +1231,7 @@ fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Re
 
 fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{RUN_KEEPALIVE_HEADER}: 15\r\nConnection: close\r\n\r\n{body}",
         reason(status),
         body.len()
     );
@@ -1304,9 +1306,13 @@ fn stream_run_response(
         StreamAttach::Live(guard) => {
             let handle = guard.handle();
             let mut cursor = 0usize;
+            let mut seq = 0u64;
+            let mut last_sent = Instant::now();
             loop {
                 let (events, finished) = handle.read_events_from(cursor, STREAM_POLL);
-                for event in events {
+                for mut event in events {
+                    seq += 1;
+                    event.seq = seq;
                     if !write_stream_event(&mut stream, &event) {
                         if !handle.is_finished() {
                             handle.cancel();
@@ -1314,11 +1320,27 @@ fn stream_run_response(
                         return;
                     }
                     cursor += 1;
+                    last_sent = Instant::now();
                 }
                 if finished {
                     let _ = stream.write_all(b"0\r\n\r\n");
                     let _ = stream.flush();
                     return;
+                }
+                if last_sent.elapsed() >= STREAM_KEEPALIVE {
+                    seq += 1;
+                    let keepalive = RunStreamEvent::new(
+                        seq,
+                        runs.now_unix_ms(),
+                        RunStreamEventKind::Stage {
+                            stage: barge::run::RunStage::Syncing,
+                        },
+                    );
+                    if !write_stream_event(&mut stream, &keepalive) {
+                        handle.cancel();
+                        return;
+                    }
+                    last_sent = Instant::now();
                 }
                 if peer_disconnected(&stream) {
                     handle.cancel();
