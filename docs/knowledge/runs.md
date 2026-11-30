@@ -162,7 +162,7 @@ cancellation while the run is silent. Unwinding while a run is active
 requests cancellation, and the daemon also cancels when its stream disconnects.
 The start response advertises stream keepalives with `x-barge-run-keepalive: 15`.
 While a stream is quiet, the daemon sends a `syncing` stage event every 15 seconds;
-clients ignore that stage after starting. These events have normal stream sequence
+the client ignores those events. These events have normal stream sequence
 numbers. A client receiving the header treats 60 seconds without stream traffic as
 connection loss. Older daemons without the header retain the run-budget timeout,
 so a quiet command is not mistaken for a lost connection. If the start response

@@ -294,11 +294,14 @@ Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
    area root exclusively, checks out `base`, applies any staged patch with
    `git apply --index`, rejects submodules (`.gitmodules` or gitlink entries)
    and Git LFS pointers as `Infrastructure` at `Syncing`, and verifies `HEAD`
-   plus `git write-tree` matches `expected_tree`.
+   plus `git write-tree` matches `expected_tree`. The start response advertises
+   stream keepalives with `x-barge-run-keepalive: 15`.
 4. `GET /v1/runs/<id>/stream` streams stage changes (`Syncing`, `Toolchain`,
    `Running`), live stdout/stderr chunks and the terminal `Finished` event as
-   chunked HTTP NDJSON on a dedicated connection thread. Caller disconnect or
-   `POST /v1/runs/<id>/cancel` signals the run's own process group (`SIGTERM`
+   chunked HTTP NDJSON on a dedicated connection thread. Each stream numbers
+   its events from 1. When no event is sent for 15 seconds, a `Syncing` stage
+   event keeps the stream alive; the client ignores `Syncing` events. Caller
+   disconnect or `POST /v1/runs/<id>/cancel` signals the run's own process group (`SIGTERM`
    then `SIGKILL`) and reports `Cancelled`; exceeding `budget_ms` (including
    during the `Toolchain` probe or while a background descendant holds
    stdout/stderr open) kills the group and reports `BudgetExpired` (or

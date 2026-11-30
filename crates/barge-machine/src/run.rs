@@ -565,7 +565,7 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
         match self.transport.result(&self.endpoints.result_path) {
             Ok(response) if response.request_id == self.endpoints.request_id => Ok(response.result),
             answer => {
-                if !cancel_sent.load(Ordering::Relaxed) {
+                if is_cancelled(cancelled) && !cancel_sent.load(Ordering::Relaxed) {
                     self.transport.cancel(&self.endpoints.request_id);
                 }
                 let stream_reason = stream.err().map_or_else(

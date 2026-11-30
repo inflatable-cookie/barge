@@ -735,14 +735,17 @@ fn reconciles_lost_start_and_stream_without_starting_twice() {
     );
     assert!(!fake.cancelled.load(Ordering::Relaxed));
 
-    let unknown = Fake {
-        lose_stream: true,
-        lose_result: true,
-        ..Fake::default()
-    };
-    let error = execute_fake(&unknown, &mut |_| {}, None).unwrap_err();
-    assert!(error.message().contains("outcome of remote run"));
-    assert!(unknown.cancelled.load(Ordering::Relaxed));
+    let flag = AtomicBool::new(false);
+    for cancelled in [None, Some(&flag)] {
+        let unknown = Fake {
+            lose_stream: true,
+            lose_result: true,
+            ..Fake::default()
+        };
+        let error = execute_fake(&unknown, &mut |_| {}, cancelled).unwrap_err();
+        assert!(error.message().contains("outcome of remote run"));
+        assert_eq!(unknown.cancel_calls.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]
