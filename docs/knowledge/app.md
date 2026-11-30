@@ -283,8 +283,7 @@ Tauri Rust host (apps/barge-app/src-tauri)
     Refresh item.
 - **Longhorn crates** (the "minimal" shape plus services):
   - `longhorn-core`, `longhorn-config`, `longhorn-settings`,
-    `longhorn-settings-config`, `longhorn-tauri-config` and
-    `longhorn-tauri-settings` for app preferences;
+    `longhorn-settings-config` and `longhorn-tauri-settings` for app preferences;
   - `longhorn-notifications` and `longhorn-tauri-notifications` for results:
     a countdown fired, a move finished, doctor found drift;
   - `longhorn-operation` and `longhorn-tauri-operation` for a running move
