@@ -308,14 +308,17 @@ Stop and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
 ### 4. Register a volume for runs
 
 Barge registers a volume only at its own mount point, and refuses a folder
-inside another volume. Add an APFS volume to the guest's container, mount it at
-a mount point of your choice, make it writable by the guest's user, and register it under
-the name the config uses. Set `BARGE_VOLUME_MOUNT` to that mount point first:
+inside another volume. Add an APFS volume to the guest's container, mount it
+under `/Volumes` using its name as the directory name, make it writable by the
+guest's user, and register it under the name the config uses. Substitute your
+volume's name for `<name>`:
 
 ```sh
-~/.local/bin/barge volume register --name Builds --mount "$BARGE_VOLUME_MOUNT"
-~/.local/bin/barge volume status Builds
+~/.local/bin/barge volume register --name '<name>' --mount '<volume mount>'
+~/.local/bin/barge volume status '<name>'
 ```
+
+On macOS, use `/Volumes` as the parent directory for `<name>`.
 
 Barge keeps its volume record under `<mount>/.barge`, so the mount must be
 writable by the user the agent runs as. Repositories that pin a toolchain also
