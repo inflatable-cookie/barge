@@ -309,11 +309,11 @@ Stop and remove it with `launchctl bootout "gui/$(id -u)/com.barge.barged"` and
 
 Barge registers a volume only at its own mount point, and refuses a folder
 inside another volume. Add an APFS volume to the guest's container, mount it at
-`/Volumes/Builds`, make it writable by the guest's user, and register it under
-the name the config uses:
+a mount point of your choice, make it writable by the guest's user, and register it under
+the name the config uses. Set `BARGE_VOLUME_MOUNT` to that mount point first:
 
 ```sh
-~/.local/bin/barge volume register --name Builds --mount /Volumes/Builds
+~/.local/bin/barge volume register --name Builds --mount "$BARGE_VOLUME_MOUNT"
 ~/.local/bin/barge volume status Builds
 ```
 

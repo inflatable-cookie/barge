@@ -30,10 +30,12 @@ Linux. The platform limits are in
 
 ## Using the CLI
 
+Set `BARGE_VOLUME_MOUNT` to your volume mount point before running these examples.
+
 ```sh
-barge volume register --name Builds --mount /Volumes/Builds --reserve 20GiB
+barge volume register --name Builds --mount "$BARGE_VOLUME_MOUNT" --reserve 20GiB
 barge area declare --namespace oxide --name pool --volume Builds \
-  --absent fallback:/Users/me/Library/Caches/oxide-pool
+  --absent "fallback:$HOME/Library/Caches/oxide-pool"
 barge root list oxide/pool
 barge prune --volume Builds --dry-run
 barge scratch new --volume Builds --project effigy --label test-run --ttl 3600
