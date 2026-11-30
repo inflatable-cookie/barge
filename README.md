@@ -31,14 +31,18 @@ Linux. The platform limits are in
 ## Using the CLI
 
 ```sh
-barge volume register --name Builds --mount /Volumes/Builds --reserve 20GiB
-barge area declare --namespace oxide --name pool --volume Builds \
+barge volume register --name '<name>' --mount '<volume mount>' --reserve 20GiB
+barge area declare --namespace oxide --name pool --volume '<name>' \
   --absent fallback:/Users/me/Library/Caches/oxide-pool
 barge root list oxide/pool
-barge prune --volume Builds --dry-run
-barge scratch new --volume Builds --project effigy --label test-run --ttl 3600
+barge prune --volume '<name>' --dry-run
+barge scratch new --volume '<name>' --project effigy --label test-run --ttl 3600
 barge --json status
 ```
+
+Replace `<name>` and `<volume mount>` with your volume's name and mount path;
+on macOS, use `/Volumes` as the parent directory and `<name>` as the directory
+name.
 
 `area declare` records the declaration that the library and later callers must
 match. Run `barge --help` for every command. Exit codes: 0 success, 1 refused
