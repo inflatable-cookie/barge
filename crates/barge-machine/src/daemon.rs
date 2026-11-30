@@ -296,8 +296,38 @@ impl DaemonClient {
         self.decode(status, &body, schema)
     }
 
+    pub(crate) fn run_start(
+        &self,
+        document: &impl Serialize,
+    ) -> Result<(crate::RunStartResponse, bool)> {
+        let path = format!("{RUNS_PATH}/start");
+        let request = self
+            .agent
+            .post(&self.url(&path))
+            .config()
+            .timeout_global(Some(TIMEOUT))
+            .proxy(None)
+            .max_redirects(0)
+            .build();
+        let (status, body, keepalive) =
+            self.send_post_with_keepalive(request, &path, document, true)?;
+        Ok((
+            self.decode(status, &body, crate::RUN_START_RESPONSE_SCHEMA)?,
+            keepalive,
+        ))
+    }
+
     pub(crate) fn run_get<T: DeserializeOwned>(&self, path: &str, schema: &str) -> Result<T> {
-        let mut response = self.run_response(path, UPLOAD_TIMEOUT)?;
+        self.run_get_with_timeout(path, schema, UPLOAD_TIMEOUT)
+    }
+
+    pub(crate) fn run_get_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        schema: &str,
+        timeout: Duration,
+    ) -> Result<T> {
+        let mut response = self.run_response(path, timeout, None)?;
         // A retained log can exceed ureq's default 10 MiB convenience limit.
         let status = response.status().as_u16();
         let body = response
@@ -313,9 +343,10 @@ impl DaemonClient {
         &self,
         path: &str,
         timeout: Duration,
+        idle_timeout: Option<Duration>,
         on_event: &mut dyn FnMut(crate::RunStreamEvent) -> Result<bool>,
     ) -> Result<()> {
-        let response = self.run_response(path, timeout)?;
+        let response = self.run_response(path, timeout, idle_timeout)?;
         let status = response.status().as_u16();
         let mut reader = BufReader::new(response.into_body().into_reader());
         let mut line = String::new();
@@ -343,7 +374,7 @@ impl DaemonClient {
     /// Fetch a retained output as raw bytes. The body is read by the caller, so
     /// a large file is never held in memory here.
     pub(crate) fn run_get_file(&self, path: &str) -> Result<RunFile> {
-        let response = self.run_response(path, OUTPUT_TIMEOUT)?;
+        let response = self.run_response(path, OUTPUT_TIMEOUT, None)?;
         let length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
         let sha256 = header_text(&response, RUN_OUTPUT_SHA256_HEADER);
         let (Some(length), Some(sha256)) = (length, sha256) else {
@@ -363,6 +394,7 @@ impl DaemonClient {
         &self,
         path: &str,
         timeout: Duration,
+        idle_timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let request = self
             .agent
@@ -370,6 +402,7 @@ impl DaemonClient {
             .config()
             .timeout_global(Some(timeout))
             .timeout_recv_response(Some(TIMEOUT))
+            .timeout_per_read(idle_timeout)
             .proxy(None)
             .max_redirects(0)
             .build();
@@ -432,6 +465,17 @@ impl DaemonClient {
         document: &impl Serialize,
         sign: bool,
     ) -> Result<(u16, String)> {
+        let (status, body, _) = self.send_post_with_keepalive(request, path, document, sign)?;
+        Ok((status, body))
+    }
+
+    fn send_post_with_keepalive(
+        &self,
+        request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        path: &str,
+        document: &impl Serialize,
+        sign: bool,
+    ) -> Result<(u16, String, bool)> {
         let encoded = serde_json::to_string(document).map_err(|error| {
             Error::new(
                 ErrorKind::UnknownState,
@@ -446,11 +490,15 @@ impl DaemonClient {
             .send(encoded.as_str())
             .map_err(|error| self.unreachable(error))?;
         let status = response.status().as_u16();
+        let keepalive = response
+            .headers()
+            .get(crate::RUN_KEEPALIVE_HEADER)
+            .is_some_and(|value| value == "15");
         let body = response
             .body_mut()
             .read_to_string()
             .map_err(|error| self.response_body_error(status, error))?;
-        Ok((status, body))
+        Ok((status, body, keepalive))
     }
 
     fn delete(&self, path: &str) -> Result<(u16, String)> {
@@ -699,6 +747,31 @@ mod tests {
     use std::thread;
 
     use crate::{POWER_REQUEST_SCHEMA, STATE_SCHEMA};
+
+    #[test]
+    fn start_receipt_advertises_keepalive_only_when_header_is_present() {
+        for advertised in [true, false] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_http_request(&mut stream).unwrap();
+                let body = serde_json::to_string(&crate::RunStartResponse::new("run-1")).unwrap();
+                let header = if advertised {
+                    "x-barge-run-keepalive: 15\r\n"
+                } else {
+                    ""
+                };
+                write!(stream, "HTTP/1.1 202 Accepted\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let (response, keepalive) = DaemonClient::at(format!("http://{address}"))
+                .run_start(&serde_json::json!({}))
+                .unwrap();
+            assert_eq!(response, crate::RunStartResponse::new("run-1"));
+            assert_eq!(keepalive, advertised);
+            server.join().unwrap();
+        }
+    }
 
     #[cfg(unix)]
     #[test]

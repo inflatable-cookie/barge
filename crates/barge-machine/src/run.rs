@@ -20,7 +20,7 @@ use crate::{
     RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest,
     RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
     UdpSender, RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
-    RUN_LOG_RESPONSE_SCHEMA, RUN_START_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
+    RUN_LOG_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
 };
 
 pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
@@ -28,6 +28,8 @@ use self::source::Source;
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAKE_POLL: Duration = Duration::from_secs(1);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_PATH: &str = "/v1/runs/logs/";
 
 /// Live progress emitted by the remote run client.
@@ -161,18 +163,23 @@ fn execute(
         Err(error) => return Ok(before_start(result, RunStage::Syncing, error, cancelled)),
     };
     let mut active = ActiveRun::new(client, &start.request_id);
-    if let Err(error) = client.start(&start) {
-        if error.not_sent() || matches!(error.kind(), ErrorKind::Refused | ErrorKind::NotFound) {
+    let keepalive = match client.start(&start) {
+        Ok(keepalive) => keepalive,
+        Err(error)
+            if error.not_sent()
+                || matches!(error.kind(), ErrorKind::Refused | ErrorKind::NotFound) =>
+        {
             active.armed = false;
             return Ok(before_start(result, RunStage::Syncing, error, cancelled));
         }
-        // The daemon may have accepted the run before the response was lost.
-        // Attach using the original ID and never send a second start.
-    }
+        // A lost receipt may still mean acceptance. Attach to the original ID.
+        Err(_) => false,
+    };
 
     let timeout = Duration::from_millis(start.budget_ms).saturating_add(Duration::from_secs(120));
-    let mut remote = active.finish(timeout, events, cancelled)?;
+    let remote = active.finish(timeout, keepalive, events, cancelled);
     active.armed = false;
+    let mut remote = remote?;
     let path = format!("{LOG_PATH}{}", start.request_id);
     if remote.log.location != path {
         return Err(Error::new(
@@ -442,11 +449,12 @@ fn decode_bytes(value: &str) -> Result<Vec<u8>> {
 trait Transport: Sync {
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse>;
     fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse>;
-    fn start(&self, request: &RunStartRequest) -> Result<()>;
+    fn start(&self, request: &RunStartRequest) -> Result<bool>;
     fn stream(
         &self,
         path: &str,
         timeout: Duration,
+        idle_timeout: Option<Duration>,
         events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
     ) -> Result<()>;
     fn result(&self, path: &str) -> Result<RunFinishResponse>;
@@ -469,29 +477,29 @@ impl Transport for DaemonClient {
         self.run_post("upload", request, RUN_UPLOAD_RESPONSE_SCHEMA)
     }
 
-    fn start(&self, request: &RunStartRequest) -> Result<()> {
-        let response: RunStartResponse =
-            self.run_post("start", request, RUN_START_RESPONSE_SCHEMA)?;
+    fn start(&self, request: &RunStartRequest) -> Result<bool> {
+        let (response, keepalive) = self.run_start(request)?;
         if response != RunStartResponse::new(&request.request_id) {
             return Err(Error::new(
                 ErrorKind::UnknownState,
                 "daemon returned a mismatched run start receipt",
             ));
         }
-        Ok(())
+        Ok(keepalive)
     }
 
     fn stream(
         &self,
         path: &str,
         timeout: Duration,
+        idle_timeout: Option<Duration>,
         events: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
     ) -> Result<()> {
-        self.run_stream(path, timeout, events)
+        self.run_stream(path, timeout, idle_timeout, events)
     }
 
     fn result(&self, path: &str) -> Result<RunFinishResponse> {
-        self.run_get(path, RUN_FINISH_RESPONSE_SCHEMA)
+        self.run_get_with_timeout(path, RUN_FINISH_RESPONSE_SCHEMA, RECOVERY_TIMEOUT)
     }
 
     fn cancel(&self, id: &str) {
@@ -521,40 +529,79 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
     fn finish(
         &self,
         timeout: Duration,
+        keepalive: bool,
         events: &mut dyn FnMut(RunEvent),
         cancelled: Option<&AtomicBool>,
     ) -> Result<RunResult> {
-        let Some(cancelled) = cancelled else {
-            return self.read_result(timeout, events);
-        };
-        std::thread::scope(|scope| {
+        let cancel_sent = AtomicBool::new(false);
+        let (stream, finished) = std::thread::scope(|scope| {
             let (done, wait) = mpsc::channel::<()>();
-            scope.spawn(move || loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    self.transport.cancel(&self.endpoints.request_id);
-                    return;
-                }
-                if wait.recv_timeout(Duration::from_millis(100))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    return;
-                }
-            });
-            let result = self.read_result(timeout, events);
+            if let Some(cancelled) = cancelled {
+                let cancel_sent = &cancel_sent;
+                scope.spawn(move || loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        cancel_sent.store(true, Ordering::Relaxed);
+                        self.transport.cancel(&self.endpoints.request_id);
+                        return;
+                    }
+                    if wait.recv_timeout(Duration::from_millis(100))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
+                });
+            }
+            let result = self.read_stream(timeout, keepalive, events);
             drop(done);
             result
-        })
+        });
+        if let Some(result) = finished {
+            return Ok(result);
+        }
+        if is_cancelled(cancelled) && !cancel_sent.load(Ordering::Relaxed) {
+            self.transport.cancel(&self.endpoints.request_id);
+            cancel_sent.store(true, Ordering::Relaxed);
+        }
+        match self.transport.result(&self.endpoints.result_path) {
+            Ok(response) if response.request_id == self.endpoints.request_id => Ok(response.result),
+            answer => {
+                if is_cancelled(cancelled) && !cancel_sent.load(Ordering::Relaxed) {
+                    self.transport.cancel(&self.endpoints.request_id);
+                }
+                let stream_reason = stream.err().map_or_else(
+                    || "connection lost: missing Finished event".to_string(),
+                    |error| {
+                        if error.kind() == ErrorKind::Unreachable {
+                            format!("connection lost: {error}")
+                        } else {
+                            error.to_string()
+                        }
+                    },
+                );
+                let result_reason = answer.err().map_or_else(
+                    || "mismatched run ID".to_string(),
+                    |error| error.to_string(),
+                );
+                Err(Error::new(
+                    ErrorKind::Unreachable,
+                    format!("outcome of remote run {} is unconfirmed (stream: {stream_reason}; result: {result_reason})", self.endpoints.request_id),
+                ))
+            }
+        }
     }
 
-    fn read_result(
+    fn read_stream(
         &self,
         timeout: Duration,
+        keepalive: bool,
         events: &mut dyn FnMut(RunEvent),
-    ) -> Result<RunResult> {
+    ) -> (Result<()>, Option<RunResult>) {
         let mut finished = None;
-        let stream = self
-            .transport
-            .stream(&self.endpoints.stream_path, timeout, &mut |event| {
+        let stream = self.transport.stream(
+            &self.endpoints.stream_path,
+            timeout,
+            keepalive.then_some(STREAM_IDLE_TIMEOUT),
+            &mut |event| {
                 match event.event {
                     RunStreamEventKind::Stage {
                         stage: RunStage::Syncing,
@@ -575,28 +622,9 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
                     }
                 }
                 Ok(false)
-            });
-        if let Some(result) = finished {
-            return Ok(result);
-        }
-        match self.transport.result(&self.endpoints.result_path) {
-            Ok(response) if response.request_id == self.endpoints.request_id => Ok(response.result),
-            answer => Err(Error::new(
-                ErrorKind::Unreachable,
-                format!(
-                    "outcome of remote run {} is unconfirmed (stream: {}; result: {})",
-                    self.endpoints.request_id,
-                    stream.err().map_or_else(
-                        || "missing Finished event".to_string(),
-                        |error| error.to_string()
-                    ),
-                    answer.err().map_or_else(
-                        || "mismatched run ID".to_string(),
-                        |error| error.to_string()
-                    ),
-                ),
-            )),
-        }
+            },
+        );
+        (stream, finished)
     }
 }
 

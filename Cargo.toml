@@ -38,7 +38,7 @@ libc = "0.2.190"
 # The `barged` client: default features are off, so this is plain blocking
 # HTTP/1.1 with no TLS stack, because the daemon speaks plain HTTP over the
 # tailnet (docs/knowledge/machines.md, "Protocol and trust").
-ureq = { version = "3.4.2", default-features = false }
+ureq = { version = "3.5.2", default-features = false }
 
 # Private scratch repositories for Git bundle generation.
 tempfile = "3.27"

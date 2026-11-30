@@ -85,6 +85,8 @@ pub const RUN_UPLOAD_RESPONSE_SCHEMA: &str = "barge.run-upload-response/1";
 pub const RUN_START_REQUEST_SCHEMA: &str = "barge.run-start-request/1";
 /// The schema of `barged`'s response to `POST /v1/runs/start`.
 pub const RUN_START_RESPONSE_SCHEMA: &str = "barge.run-start-response/1";
+/// Header advertising periodic keepalives on remote run streams.
+pub const RUN_KEEPALIVE_HEADER: &str = "x-barge-run-keepalive";
 /// The schema of one event line on `GET /v1/runs/<id>/stream`.
 pub const RUN_STREAM_EVENT_SCHEMA: &str = "barge.run-stream-event/1";
 /// The schema of a `POST /v1/runs/<id>/cancel` request.
