@@ -1,0 +1,1 @@
+Support remote runs from shallow Git checkouts by bundling against mirror-known shallow boundaries or falling back to a validated `git archive` tar stream, with `source_mode` on `RunResult` and a run-log notice when no `.git` directory is present.

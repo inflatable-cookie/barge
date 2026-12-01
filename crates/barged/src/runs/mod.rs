@@ -1,6 +1,7 @@
 //! Remote run executor: source mirror/patch sync, Barge build areas, slot
 //! exclusivity, live event streaming, cancellation and bounded log retention.
 
+mod archive;
 pub mod exec;
 mod git;
 mod logs;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use barge::run::{
     missing_outputs, validate_outputs, AreaUse, LogRef, OutputRecord, Platform, RunOutcome,
-    RunResult, RunStage,
+    RunResult, RunSourceMode, RunStage,
 };
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
@@ -34,8 +35,10 @@ use sha2::{Digest, Sha256};
 use crate::config::RunsConfig;
 use crate::runs::exec::{HostEnv, ToolchainFailure};
 use crate::runs::logs::{LogStore, LogWriter};
-use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedPatch, StreamAttach};
+use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
 use crate::{Clock, IdleInhibitor, PowerController};
+
+const ARCHIVE_LOG_NOTICE: &str = "barge: source sent as a tree archive (shallow checkout); the work tree has no .git, so build scripts that call git will fail\n";
 
 const AREA_NAMESPACE: &str = "barged";
 const MIRRORS_AREA: &str = "mirrors";
@@ -75,6 +78,16 @@ struct PreparedRun {
     checkout_dir: PathBuf,
     verified_tree: String,
     run_env: BTreeMap<String, String>,
+}
+
+struct SyncInput<'a> {
+    volume: &'a str,
+    request: &'a RunStartRequest,
+    repo_hash: &'a str,
+    staged_upload: &'a StagedUpload,
+    source_mode: RunSourceMode,
+    handle: &'a Arc<RunHandle>,
+    log_writer: &'a Arc<Mutex<Option<LogWriter>>>,
 }
 
 impl StageFailure {
@@ -238,6 +251,12 @@ impl RunManager {
         validate_request_id(&request.request_id)?;
         validate_repo(&request.repo)?;
 
+        if request.bundle_base64.is_some() && request.archive_base64.is_some() {
+            return Err(RunError::BadRequest(
+                "cannot supply both bundle_base64 and archive_base64".into(),
+            ));
+        }
+
         let bundle_bytes =
             match &request.bundle_base64 {
                 Some(encoded) => Some(base64::decode(encoded).ok_or_else(|| {
@@ -245,6 +264,12 @@ impl RunManager {
                 })?),
                 None => None,
             };
+        let archive_bytes = match &request.archive_base64 {
+            Some(encoded) => Some(base64::decode(encoded).ok_or_else(|| {
+                RunError::BadRequest("archive_base64 is not valid base64".into())
+            })?),
+            None => None,
+        };
         let patch_bytes =
             match &request.patch_base64 {
                 Some(encoded) => Some(base64::decode(encoded).ok_or_else(|| {
@@ -270,6 +295,22 @@ impl RunManager {
             bundle_applied = true;
         }
 
+        let archive_digest = if let Some(bytes) = archive_bytes {
+            archive::validate_archive(&bytes)
+                .map_err(|e| RunError::BadRequest(format!("invalid tree archive: {e}")))?;
+            let digest = format!("sha256:{}", auth::hex(&Sha256::digest(&bytes)));
+            self.registry.stage_archive(
+                request.request_id.clone(),
+                repo_hash.clone(),
+                digest.clone(),
+                bytes,
+                self.clock.now_unix_ms(),
+            );
+            Some(digest)
+        } else {
+            None
+        };
+
         let patch_digest = if let Some(bytes) = patch_bytes {
             let digest = format!("sha256:{}", auth::hex(&Sha256::digest(&bytes)));
             self.registry.stage_patch(
@@ -289,7 +330,8 @@ impl RunManager {
             request.repo.clone(),
             bundle_applied,
             patch_digest,
-        ))
+        )
+        .with_archive_digest(archive_digest))
     }
 
     /// Handle `POST /v1/runs/start`. Validates inputs, enforces slot
@@ -341,7 +383,7 @@ impl RunManager {
         }
 
         let repo_hash = git::repo_hash(&request.repo);
-        let (handle, staged_patch) = self.registry.register_run(
+        let (handle, staged_upload) = self.registry.register_run(
             &request.request_id,
             &request.repo,
             &repo_hash,
@@ -361,7 +403,7 @@ impl RunManager {
                 &volume,
                 request,
                 repo_hash,
-                staged_patch,
+                staged_upload,
                 handle,
                 &mut slot_guard,
             );
@@ -494,7 +536,7 @@ impl RunManager {
         volume: &str,
         request: RunStartRequest,
         repo_hash: String,
-        staged_patch: Option<StagedPatch>,
+        staged_upload: StagedUpload,
         handle: Arc<RunHandle>,
         slot_guard: &mut SlotGuard,
     ) {
@@ -502,7 +544,14 @@ impl RunManager {
         // stack frame, so a panic or an early return releases it.
         let keep_awake = self.keep_awake(&request.request_id);
         let started_ms = self.clock.now_unix_ms();
-        let patch_digest = staged_patch.as_ref().map(|p| p.digest.clone());
+        let patch_digest = staged_upload.patch.as_ref().map(|p| p.digest.clone());
+        let source_mode = if request.source_mode == Some(RunSourceMode::Archive)
+            || staged_upload.archive.is_some()
+        {
+            RunSourceMode::Archive
+        } else {
+            RunSourceMode::Bundle
+        };
         let platform = Platform {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
@@ -510,14 +559,15 @@ impl RunManager {
         let log_writer: Arc<Mutex<Option<LogWriter>>> = Arc::new(Mutex::new(None));
 
         let pipeline = catch_unwind(AssertUnwindSafe(|| {
-            let prepared = self.prepare_sync_stage(
+            let prepared = self.prepare_sync_stage(SyncInput {
                 volume,
-                &request,
-                &repo_hash,
-                staged_patch.as_ref(),
-                &handle,
-                &log_writer,
-            )?;
+                request: &request,
+                repo_hash: &repo_hash,
+                staged_upload: &staged_upload,
+                source_mode,
+                handle: &handle,
+                log_writer: &log_writer,
+            })?;
             self.execute_prepared_run(&request, prepared, &handle, &log_writer)
         }));
 
@@ -578,19 +628,24 @@ impl RunManager {
             log,
             area: output.area,
             outputs,
+            source_mode: Some(source_mode),
         };
         handle.finish(finished_ms, result);
     }
 
     fn prepare_sync_stage(
         &self,
-        volume: &str,
-        request: &RunStartRequest,
-        repo_hash: &str,
-        staged_patch: Option<&StagedPatch>,
-        handle: &Arc<RunHandle>,
-        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+        sync: SyncInput<'_>,
     ) -> std::result::Result<PreparedRun, StageFailure> {
+        let SyncInput {
+            volume,
+            request,
+            repo_hash,
+            staged_upload,
+            source_mode,
+            handle,
+            log_writer,
+        } = sync;
         let barge = self
             .open_barge()
             .map_err(StageFailure::sync_from_run_error)?;
@@ -614,8 +669,19 @@ impl RunManager {
                 stage: RunStage::Syncing,
             },
         );
-        let mirrors_area = declare_area(&barge, volume, MIRRORS_AREA)
-            .map_err(StageFailure::sync_from_run_error)?;
+        if source_mode == RunSourceMode::Archive {
+            if let Some(writer) = lock(log_writer).as_mut() {
+                writer.append(ARCHIVE_LOG_NOTICE.as_bytes());
+            }
+            handle.push_event(
+                self.clock.now_unix_ms(),
+                RunStreamEventKind::Output {
+                    stream: RunOutputStream::Stderr,
+                    data_base64: base64::encode(ARCHIVE_LOG_NOTICE.as_bytes()),
+                },
+            );
+        }
+
         let builds_area =
             declare_area(&barge, volume, BUILDS_AREA).map_err(StageFailure::sync_from_run_error)?;
         let build_root_id = format!("slot-{repo_hash}-{}", request.slot);
@@ -637,26 +703,59 @@ impl RunManager {
                 ))
             })?;
 
-        let mirror_root_id = format!("mirror-{repo_hash}");
-        let mirror_root = mirrors_area.resolve(&mirror_root_id).map_err(|e| {
-            StageFailure::sync(format!(
-                "mirror for repo {:?} is unavailable: {e}",
-                request.repo
-            ))
-        })?;
-
         let checkout_dir = build_root.path.join("checkout");
-        let verified_tree = {
-            let mirror_mutex = self.registry.mirror_lock(repo_hash);
-            let _mirror_guard = lock(&mirror_mutex);
-            git::sync_checkout(
-                &self.host_env,
-                &mirror_root.path,
-                &checkout_dir,
-                &request.base,
-                staged_patch.map(|p| p.bytes.as_slice()),
-                &request.expected_tree,
-            )
+        let staged_patch = staged_upload.patch.as_ref().map(|p| p.bytes.as_slice());
+        let verified_tree = match source_mode {
+            RunSourceMode::Archive => {
+                if request.source_mode == Some(RunSourceMode::Bundle) {
+                    return Err(StageFailure {
+                        stage: RunStage::Syncing,
+                        reason: "run staged a tree archive but requested bundle source mode"
+                            .to_string(),
+                        tree: String::new(),
+                        area: area_use(&builds_area, &build_root.id),
+                    });
+                }
+                let archive = staged_upload.archive.as_ref().ok_or_else(|| StageFailure {
+                    stage: RunStage::Syncing,
+                    reason: format!(
+                        "tree archive for run {:?} was not uploaded",
+                        request.request_id
+                    ),
+                    tree: String::new(),
+                    area: area_use(&builds_area, &build_root.id),
+                })?;
+                git::sync_archive_checkout(
+                    &self.host_env,
+                    &request.request_id,
+                    &checkout_dir,
+                    &request.base,
+                    &archive.bytes,
+                    staged_patch,
+                    &request.expected_tree,
+                )
+            }
+            RunSourceMode::Bundle => {
+                let mirrors_area = declare_area(&barge, volume, MIRRORS_AREA)
+                    .map_err(StageFailure::sync_from_run_error)?;
+                let mirror_root_id = format!("mirror-{repo_hash}");
+                let mirror_root = mirrors_area.resolve(&mirror_root_id).map_err(|e| {
+                    StageFailure::sync(format!(
+                        "mirror for repo {:?} is unavailable: {e}",
+                        request.repo
+                    ))
+                })?;
+                let mirror_mutex = self.registry.mirror_lock(repo_hash);
+                let _mirror_guard = lock(&mirror_mutex);
+                git::sync_checkout(
+                    &self.host_env,
+                    &mirror_root.path,
+                    &checkout_dir,
+                    &request.base,
+                    staged_patch,
+                    &request.expected_tree,
+                )
+            }
         }
         .map_err(|e| StageFailure {
             stage: RunStage::Syncing,

@@ -18,15 +18,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{
-    OutputRecord, OutputSpec, OutputStatus, RunOutcome, RunOwner, RunResult, RunStage,
+    Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunOutcome,
+    RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::{
-    auth, base64, DaemonError, PowerActionKind, PowerRequest, RunCancelRequest, RunCancelResponse,
-    RunFinishResponse, RunHaveRequest, RunHaveResponse, RunLogResponse, RunStartRequest,
-    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
-    RUN_OUTPUT_SHA256_HEADER,
+    auth, base64, run_remote, DaemonError, Machine, PowerActionKind, PowerRequest, Registry,
+    RunCancelRequest, RunCancelResponse, RunEvent, RunFinishResponse, RunHaveRequest,
+    RunHaveResponse, RunLogResponse, RunStartRequest, RunStartResponse, RunStreamEvent,
+    RunStreamEventKind, RunUploadRequest, RunUploadResponse, RUN_OUTPUT_SHA256_HEADER,
 };
 use barged::{
     Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
@@ -2196,4 +2197,377 @@ fn retained_outputs_are_pruned_with_their_log() {
         files_ending_with(&server.volume_mount, ".output").is_empty(),
         "output bytes must go with the log"
     );
+}
+
+fn tar_entry(path: &str, typeflag: u8, mode: u32, linkname: &str, data: &[u8]) -> Vec<u8> {
+    let mut header = [0_u8; 512];
+    header[..path.len()].copy_from_slice(path.as_bytes());
+    header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size = if typeflag == b'0' || typeflag == b'\0' {
+        data.len()
+    } else {
+        0
+    };
+    header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+
+    let mut out = header.to_vec();
+    if size > 0 {
+        out.extend_from_slice(data);
+        let rem = size % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+    out
+}
+
+fn finish_tar(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.resize(bytes.len() + 1024, 0);
+    bytes
+}
+
+#[test]
+fn archive_upload_refuses_dot_dot_absolute_dotgit_and_escaping_symlinks() {
+    let server = TestServer::start(true, 604_800, None);
+    let repo = "https://example.invalid/bad-archive.git";
+    let bad_archives = [
+        (
+            "parent component",
+            tar_entry("../escape.txt", b'0', 0o644, "", b"bad"),
+        ),
+        (
+            "nested parent",
+            tar_entry("a/../../escape.txt", b'0', 0o644, "", b"bad"),
+        ),
+        (
+            "absolute path",
+            tar_entry("/etc/passwd", b'0', 0o644, "", b"bad"),
+        ),
+        (
+            "dotgit path",
+            tar_entry(".git/HEAD", b'0', 0o644, "", b"bad"),
+        ),
+        (
+            "relative symlink escape",
+            tar_entry("escape", b'2', 0o777, "../secret", b""),
+        ),
+        (
+            "absolute symlink",
+            tar_entry("abs", b'2', 0o777, "/etc/passwd", b""),
+        ),
+        ("chained symlink escape", {
+            let mut tar = tar_entry("other", b'2', 0o777, "a/link/..", b"");
+            tar.extend(tar_entry("a/link", b'2', 0o777, "..", b""));
+            tar
+        }),
+    ];
+    for (index, (label, payload)) in bad_archives.into_iter().enumerate() {
+        let tar = finish_tar(payload);
+        let (status, body) = server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(format!("bad-arch-{index}"), repo, None, None)
+                .with_archive(Some(base64::encode(&tar))),
+        );
+        assert_eq!(status, 400, "{label}: {body}");
+        let err: DaemonError = serde_json::from_str(&body).unwrap();
+        assert_eq!(err.error, "bad_request", "{label}");
+    }
+
+    // Starting in archive mode when no archive was uploaded fails at Syncing.
+    let mut start = RunStartRequest::new(
+        "missing-archive",
+        repo,
+        "a".repeat(40),
+        "b".repeat(40),
+        vec!["/bin/true".to_string()],
+        BTreeMap::new(),
+        5_000,
+        0,
+        owner(),
+    );
+    start.source_mode = Some(RunSourceMode::Archive);
+    let result = run_and_wait(&server, &start);
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ref reason,
+        } if reason.contains("was not uploaded")
+    ));
+}
+
+#[test]
+fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::start(true, 60, None);
+    let temp = TempDir::new("barged-shallow-e2e").unwrap();
+    let origin = temp.child("origin");
+    let shallow = temp.child("shallow");
+    let full = temp.child("full");
+    let client_state = temp.child("client-state");
+    fs::create_dir_all(&origin).unwrap();
+
+    git(&origin, &["init", "--quiet", "-b", "main"]);
+    git(&origin, &["config", "user.name", "Test"]);
+    git(&origin, &["config", "user.email", "test@example.invalid"]);
+    fs::write(origin.join("a.txt"), "v1\n").unwrap();
+    git(&origin, &["add", "a.txt"]);
+    git(&origin, &["commit", "-qm", "c1"]);
+
+    fs::write(origin.join("a.txt"), "v2\n").unwrap();
+    fs::write(origin.join("script.sh"), "#!/bin/sh\necho SCRIPT_OK\n").unwrap();
+    fs::set_permissions(origin.join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("a.txt", origin.join("link.txt")).unwrap();
+    git(&origin, &["add", "a.txt", "script.sh", "link.txt"]);
+    git(&origin, &["commit", "-qm", "c2"]);
+    let c2 = git_out(&origin, &["rev-parse", "HEAD"]);
+
+    let origin_url = format!("file://{}", origin.display());
+    let clone = Command::new("git")
+        .args(["clone", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(
+        clone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    git(&shallow, &["config", "user.name", "Test"]);
+    git(&shallow, &["config", "user.email", "test@example.invalid"]);
+    fs::write(shallow.join("local.txt"), "base-local\n").unwrap();
+    git(&shallow, &["add", "local.txt"]);
+    git(&shallow, &["commit", "-qm", "c3"]);
+    let c3 = git_out(&shallow, &["rev-parse", "HEAD"]);
+
+    fs::write(shallow.join("local.txt"), "patched-local\n").unwrap();
+    fs::write(shallow.join("added.txt"), "new-file\n").unwrap();
+    git(&shallow, &["add", "added.txt"]);
+    let patch_path = temp.child("dirty.patch");
+    let patch_out = Command::new("git")
+        .arg("-C")
+        .arg(&shallow)
+        .args(["diff", "--binary", &c3])
+        .output()
+        .unwrap();
+    assert!(patch_out.status.success());
+    fs::write(&patch_path, &patch_out.stdout).unwrap();
+    git(&shallow, &["add", "local.txt"]);
+    let expected_tree = git_out(&shallow, &["write-tree"]);
+    git(&shallow, &["reset", "--quiet", "HEAD", "local.txt"]);
+
+    // Client account targeting our loopback TestServer.
+    let barge = Barge::open_with(
+        &client_state,
+        Arc::new(FakeOs::new()),
+        Arc::new(BargeClock::new(1_700_000_000_000)),
+    )
+    .unwrap();
+    let machine = Machine::new_without_mac("test-pc", "127.0.0.1")
+        .unwrap()
+        .with_daemon_port(server.addr.port())
+        .unwrap();
+    Registry::open(&client_state).unwrap().add(machine).unwrap();
+    fs::write(
+        client_state.join("run-targets.json"),
+        serde_json::json!({
+            "remote": [{
+                "machine": "test-pc",
+                "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                "max": 1
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let repo = "https://example.invalid/shallow-e2e.git";
+    let request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Default::default(),
+        source: RunSource {
+            repo: repo.to_string(),
+            base: c3.clone(),
+            tree: expected_tree.clone(),
+            bundle: None,
+            archive: None,
+            patch: Some(patch_path.clone()),
+        },
+        command: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "test ! -e .git && cat a.txt local.txt added.txt && ./script.sh && readlink link.txt"
+                .to_string(),
+        ],
+        env: BTreeMap::new(),
+        budget: Duration::from_secs(10),
+        fallback: Fallback::RemoteOnly,
+        container_project: None,
+        owner: RunOwner::Checkout(shallow.clone()),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+    };
+
+    // 1. Empty mirror: uses archive mode, unpacks without .git, applies patch, logs notice.
+    let Resolution::Remote { lease } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected remote resolution");
+    };
+    let mut events_archive = Vec::new();
+    let result_archive = run_remote(&lease, &request, &mut |e| events_archive.push(e)).unwrap();
+    let lease_id = lease.id().to_owned();
+    drop(lease);
+    barge.machine_return(&lease_id).unwrap();
+
+    assert_eq!(result_archive.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result_archive.source_mode, Some(RunSourceMode::Archive));
+    assert_eq!(result_archive.tree, expected_tree);
+    assert!(events_archive
+        .iter()
+        .any(|e| matches!(e, RunEvent::UploadedArchive { .. })));
+
+    let log_path = result_archive
+        .log
+        .location
+        .strip_prefix("barge://test-pc")
+        .unwrap();
+    let (status, body) = server.request("GET", log_path, None);
+    assert_eq!(status, 200, "{body}");
+    let log_doc: RunLogResponse = serde_json::from_str(&body).unwrap();
+    let log_text = String::from_utf8(base64::decode(&log_doc.content_base64).unwrap()).unwrap();
+    assert!(
+        log_text.starts_with(
+            "barge: source sent as a tree archive (shallow checkout); the work tree has no .git, so build scripts that call git will fail\n"
+        ),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("v2\npatched-local\nnew-file\nSCRIPT_OK\na.txt\n"),
+        "{log_text}"
+    );
+
+    // 2. Seed mirror with boundary c2, then run the same shallow repo on the same slot:
+    //    now uses a boundary bundle and restores a .git checkout.
+    let seed_bundle = temp.child("seed-c2.bundle");
+    git(
+        &origin,
+        &[
+            "bundle",
+            "create",
+            seed_bundle.to_str().unwrap(),
+            "refs/heads/main",
+        ],
+    );
+    let seed_bytes = fs::read(&seed_bundle).unwrap();
+    let (status, body) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-shallow-boundary",
+            repo,
+            Some(base64::encode(&seed_bytes)),
+            None,
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let mut bundle_request = request.clone();
+    bundle_request.command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "test -d .git && git rev-parse HEAD && cat a.txt local.txt added.txt".to_string(),
+    ];
+    let Resolution::Remote { lease } = barge
+        .run_resolve(&bundle_request, None, &mut |_| {})
+        .unwrap()
+    else {
+        panic!("expected remote resolution");
+    };
+    let mut events_bundle = Vec::new();
+    let result_bundle =
+        run_remote(&lease, &bundle_request, &mut |e| events_bundle.push(e)).unwrap();
+    let lease_id = lease.id().to_owned();
+    drop(lease);
+    barge.machine_return(&lease_id).unwrap();
+
+    assert_eq!(result_bundle.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result_bundle.source_mode, Some(RunSourceMode::Bundle));
+    assert_eq!(result_bundle.tree, expected_tree);
+    assert!(events_bundle
+        .iter()
+        .any(|e| matches!(e, RunEvent::Uploaded { .. })));
+    assert!(!events_bundle
+        .iter()
+        .any(|e| matches!(e, RunEvent::UploadedArchive { .. })));
+
+    let log_path = result_bundle
+        .log
+        .location
+        .strip_prefix("barge://test-pc")
+        .unwrap();
+    let (status, body) = server.request("GET", log_path, None);
+    assert_eq!(status, 200, "{body}");
+    let log_doc: RunLogResponse = serde_json::from_str(&body).unwrap();
+    let log_text = String::from_utf8(base64::decode(&log_doc.content_base64).unwrap()).unwrap();
+    assert!(!log_text.contains("tree archive"), "{log_text}");
+    assert!(log_text.contains(&c3), "{log_text}");
+    assert!(
+        log_text.contains("v2\npatched-local\nnew-file\n"),
+        "{log_text}"
+    );
+
+    // 3. Full (non-shallow) checkout keeps using bundles even against an empty mirror.
+    let full_clone = Command::new("git")
+        .args(["clone", &origin_url])
+        .arg(&full)
+        .output()
+        .unwrap();
+    assert!(full_clone.status.success());
+    let full_tree = git_out(&full, &["write-tree"]);
+    let full_request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Default::default(),
+        source: RunSource {
+            repo: "https://example.invalid/full-e2e.git".to_string(),
+            base: c2.clone(),
+            tree: full_tree.clone(),
+            bundle: None,
+            archive: None,
+            patch: None,
+        },
+        command: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "test -d .git && git rev-parse HEAD".to_string(),
+        ],
+        env: BTreeMap::new(),
+        budget: Duration::from_secs(10),
+        fallback: Fallback::RemoteOnly,
+        container_project: None,
+        owner: RunOwner::Checkout(full),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+    };
+    let Resolution::Remote { lease } = barge.run_resolve(&full_request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected remote resolution");
+    };
+    let result_full = run_remote(&lease, &full_request, &mut |_| {}).unwrap();
+    let lease_id = lease.id().to_owned();
+    drop(lease);
+    barge.machine_return(&lease_id).unwrap();
+
+    assert_eq!(result_full.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result_full.source_mode, Some(RunSourceMode::Bundle));
+    assert_eq!(result_full.tree, full_tree);
 }

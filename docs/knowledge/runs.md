@@ -190,7 +190,8 @@ Build a `RunRequest` with the exact base commit, expected Git tree ID,
 argument vector, environment and execution budget. For dirty source, supply
 an initiator-local binary patch against the base that reproduces the expected
 tree, including any intended new files. The checkout or worktree named by
-`owner` supplies the local Git objects. A supplied bundle can be used instead.
+`owner` supplies the local Git objects. A supplied bundle or tree archive can be
+used instead (not both).
 
 Call `barge_machine::run_remote(&lease, &request, &mut events)` with the held
 remote lease. The client looks up the machine in that lease's account and
@@ -203,9 +204,29 @@ Transport failures before response headers arrive are retried
 until the machine answers or the wake timeout expires; daemon refusals,
 protocol errors and failures after response headers arrive return immediately.
 A wake timeout includes the last probe error.
-It probes the mirror for the base and recent ancestors,
-then uploads a bundle of missing history and any patch. When the mirror has the base,
-only a nonempty patch needs uploading. The client starts the run with the
+It probes the mirror for the base and recent ancestors (plus any shallow
+boundary commits reachable from `base`), then syncs without touching the network
+on either side or altering the caller's checkout:
+
+- When the mirror already has `base`, only a nonempty patch needs uploading.
+- For a full checkout, or a shallow checkout whose reachable shallow boundary
+  commits are all present in the mirror (directly or as ancestors of commits the
+  mirror has), it uploads a bundle of missing history (with those boundaries as
+  prerequisites) and any patch.
+- For a shallow checkout whose boundary commits are missing from the mirror (or
+  when no `shallow` boundary list is available), it falls back to uploading a
+  `git archive` tar stream of `base` alongside any patch, subject to the same
+  upload size limit. `barged` validates every entry (rejecting absolute paths,
+  `..`, `.git`, and symlinks that escape the work tree), unpacks the archive
+  into the slot's work tree without a `.git` directory, applies any patch, and
+  verifies the resulting tree. Repositories using `export-ignore` or
+  `export-subst` in `.gitattributes` alter `git archive` output and fail tree
+  verification at `Syncing`. Because the work tree has no `.git`, build scripts
+  that invoke `git` will fail; `barged` writes a diagnostic line at the top of
+  the run log and records `source_mode: "archive"`. An older `barged` without
+  archive support refuses the upload so the caller can fall back as usual.
+
+The client starts the run with the
 lease's slot and streams stages and raw output bytes. Return the lease once
 the call ends. An initiator can use `run_remote_with_cancel` to signal
 cancellation while the run is silent. Unwinding while a run is active
@@ -299,7 +320,8 @@ own tree and ignores them.
 ## Result record
 
 A `RunResult` ties the outcome to the machine and actual platform, the
-repository URL, base commit, optional patch digest and resulting tree ID.
+repository URL, base commit, optional patch digest, optional `source_mode`
+(`bundle` or `archive`) and resulting tree ID.
 It records the argument vector, optional toolchain, start and finish timestamps
 in Unix milliseconds, and any wake time in milliseconds. It points to the log
 with its digest and location, and can identify a Barge area and its byte size

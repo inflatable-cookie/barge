@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunSource,
+    RunSourceMode,
 };
 
 use super::output::fetch_verified_output;
@@ -38,6 +39,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
             base: BASE.to_owned(),
             tree: BASE.to_owned(),
             bundle: Some(tmp.path().join("unused.bundle")),
+            archive: None,
             patch: None,
         },
         command: vec!["test".to_owned()],
@@ -100,6 +102,7 @@ impl Fake {
                 },
                 area: None,
                 outputs: Vec::new(),
+                source_mode: Some(RunSourceMode::Bundle),
             },
         )
     }
@@ -874,11 +877,12 @@ fn bundles_exact_cold_and_incremental_ranges_without_changing_checkout_refs() {
         base: first.clone(),
         tree: String::new(),
         bundle: None,
+        archive: None,
         patch: None,
     };
     let prepare =
         |source: &RunSource| Source::prepare(source, || Ok(origin.path().to_owned())).unwrap();
-    let (cold, _) = prepare(&source).upload(&[], None).unwrap();
+    let cold = prepare(&source).upload(&[], None).unwrap().bundle;
     git(mirror.path(), &["init", "--bare", "--quiet"]);
     std::fs::write(mirror.path().join("cold.bundle"), &cold).unwrap();
     assert!(git(mirror.path(), &["bundle", "unbundle", "cold.bundle"]).starts_with(&first));
@@ -887,15 +891,16 @@ fn bundles_exact_cold_and_incremental_ranges_without_changing_checkout_refs() {
     source.base = second.clone();
     let prepared = prepare(&source);
     assert_eq!(prepared.commits, [second.clone(), first.clone()]);
-    let (warm, _) = prepared.upload(std::slice::from_ref(&first), None).unwrap();
+    let warm = prepared
+        .upload(std::slice::from_ref(&first), None)
+        .unwrap()
+        .bundle;
     assert!(String::from_utf8_lossy(&warm).contains(&format!("-{first} first")));
     std::fs::write(mirror.path().join("warm.bundle"), &warm).unwrap();
     assert!(git(mirror.path(), &["bundle", "unbundle", "warm.bundle"]).starts_with(&second));
-    assert!(prepare(&source)
-        .upload(&[second], None)
-        .unwrap()
-        .0
-        .is_empty());
+    let same = prepare(&source).upload(&[second], None).unwrap();
+    assert!(same.bundle.is_empty());
+    assert!(same.archive.is_empty());
     assert_eq!(git(origin.path(), &["show-ref"]), refs);
 }
 
@@ -1162,6 +1167,7 @@ fn final_result_shell() -> RunResult {
         log: output_ref(),
         area: None,
         outputs: Vec::new(),
+        source_mode: None,
     }
 }
 
@@ -1292,4 +1298,274 @@ fn http_stream_idle_recovery_and_compatibility() {
         }
         server.join().unwrap();
     }
+}
+
+fn init_git_repo(dir: &Path) {
+    git(dir, &["init", "--quiet", "-b", "main"]);
+    git(dir, &["config", "user.name", "Barge"]);
+    git(dir, &["config", "user.email", "barge@example.test"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+}
+
+fn commit_file(dir: &Path, name: &str, contents: &str, message: &str) -> String {
+    std::fs::write(dir.join(name), contents).unwrap();
+    git(dir, &["add", name]);
+    git(dir, &["commit", "-qm", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn shallow_checkout_bundles_when_mirror_has_boundary_or_descendant_and_archives_when_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let shallow = tmp.path().join("shallow");
+    let mirror = tmp.path().join("mirror.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    init_git_repo(&origin);
+
+    let _c1 = commit_file(&origin, "base.txt", "v1\n", "c1");
+    let c2 = commit_file(&origin, "base.txt", "v2\n", "c2");
+
+    let origin_url = format!("file://{}", origin.display());
+    let clone = Command::new("git")
+        .args(["clone", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(
+        clone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    git(&shallow, &["config", "user.name", "Barge"]);
+    git(&shallow, &["config", "user.email", "barge@example.test"]);
+    git(&shallow, &["config", "commit.gpgsign", "false"]);
+    assert_eq!(
+        git(&shallow, &["rev-parse", "--is-shallow-repository"]),
+        "true"
+    );
+
+    let c3 = commit_file(&shallow, "local.txt", "local\n", "c3");
+    let c4 = commit_file(&shallow, "more.txt", "more\n", "c4");
+    std::fs::write(shallow.join("local.txt"), "dirty\n").unwrap();
+    let patch_path = tmp.path().join("dirty.patch");
+    let patch_out = Command::new("git")
+        .current_dir(&shallow)
+        .args(["diff", "--binary", &c4])
+        .output()
+        .unwrap();
+    assert!(patch_out.status.success());
+    std::fs::write(&patch_path, &patch_out.stdout).unwrap();
+
+    let source = RunSource {
+        repo: REPO.to_owned(),
+        base: c4.clone(),
+        tree: String::new(),
+        bundle: None,
+        archive: None,
+        patch: Some(patch_path.clone()),
+    };
+
+    // 1. Mirror knows the shallow boundary (c2): produces a boundary bundle.
+    let prepared = Source::prepare(&source, || Ok(shallow.clone())).unwrap();
+    assert_eq!(prepared.commits, vec![c4.clone(), c3.clone(), c2.clone()]);
+    let upload = prepared
+        .upload(std::slice::from_ref(&c2), Some(&patch_path))
+        .unwrap();
+    assert_eq!(upload.mode, RunSourceMode::Bundle);
+    assert!(!upload.bundle.is_empty());
+    assert!(upload.archive.is_empty());
+    assert_eq!(upload.patch, patch_out.stdout);
+
+    // Confirm barged's bundle verify/unbundle accepts the boundary bundle on a mirror holding c2.
+    git(
+        tmp.path(),
+        &["init", "--bare", "--quiet", mirror.to_str().unwrap()],
+    );
+    let seed_bundle = tmp.path().join("seed.bundle");
+    git(
+        &origin,
+        &[
+            "bundle",
+            "create",
+            seed_bundle.to_str().unwrap(),
+            "refs/heads/main",
+        ],
+    );
+    git(
+        &mirror,
+        &["bundle", "unbundle", seed_bundle.to_str().unwrap()],
+    );
+    git(
+        &mirror,
+        &["update-ref", &format!("refs/barge-uploads/{c2}"), &c2],
+    );
+    let inc_bundle = tmp.path().join("inc.bundle");
+    std::fs::write(&inc_bundle, &upload.bundle).unwrap();
+    git(&mirror, &["bundle", "verify", inc_bundle.to_str().unwrap()]);
+    assert!(git(
+        &mirror,
+        &["bundle", "unbundle", inc_bundle.to_str().unwrap()]
+    )
+    .starts_with(&c4));
+
+    // 2. Boundary (c2) is an ancestor of a commit the mirror has (c3): still bundles.
+    let upload_desc = Source::prepare(&source, || Ok(shallow.clone()))
+        .unwrap()
+        .upload(std::slice::from_ref(&c3), None)
+        .unwrap();
+    assert_eq!(upload_desc.mode, RunSourceMode::Bundle);
+    assert!(!upload_desc.bundle.is_empty());
+    assert!(upload_desc.archive.is_empty());
+
+    // 3. Empty mirror: falls back to tree archive + patch.
+    let upload_archive = Source::prepare(&source, || Ok(shallow.clone()))
+        .unwrap()
+        .upload(&[], Some(&patch_path))
+        .unwrap();
+    assert_eq!(upload_archive.mode, RunSourceMode::Archive);
+    assert!(upload_archive.bundle.is_empty());
+    assert!(!upload_archive.archive.is_empty());
+    assert_eq!(upload_archive.patch, patch_out.stdout);
+
+    // 4. Mirror already has base: neither bundle nor archive is uploaded.
+    let upload_have_base = Source::prepare(&source, || Ok(shallow.clone()))
+        .unwrap()
+        .upload(&[c4], Some(&patch_path))
+        .unwrap();
+    assert_eq!(upload_have_base.mode, RunSourceMode::Bundle);
+    assert!(upload_have_base.bundle.is_empty());
+    assert!(upload_have_base.archive.is_empty());
+    assert_eq!(upload_have_base.patch, patch_out.stdout);
+}
+
+#[test]
+fn shallow_archive_over_size_limit_is_refused_before_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let shallow = tmp.path().join("shallow");
+    std::fs::create_dir_all(&origin).unwrap();
+    init_git_repo(&origin);
+    let payload = "x".repeat(32 * 1024);
+    let _c1 = commit_file(&origin, "big.txt", &payload, "big");
+
+    let origin_url = format!("file://{}", origin.display());
+    let clone = Command::new("git")
+        .args(["clone", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(clone.status.success());
+    let base = git(&shallow, &["rev-parse", "HEAD"]);
+
+    let source = RunSource {
+        repo: REPO.to_owned(),
+        base,
+        tree: String::new(),
+        bundle: None,
+        archive: None,
+        patch: None,
+    };
+    let prepared = Source::prepare(&source, || Ok(shallow.clone())).unwrap();
+    let error = prepared
+        .upload_with_limit(&[], None, 1024)
+        .err()
+        .expect("archive over limit must fail");
+    assert_eq!(error.kind(), ErrorKind::Refused);
+    assert!(
+        error.message().contains("exceed the upload size limit"),
+        "{error}"
+    );
+}
+
+#[test]
+fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
+    struct OldDaemon;
+    impl Transport for OldDaemon {
+        fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
+            Ok(RunHaveResponse::new(&request.repo, Vec::new()))
+        }
+        fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse> {
+            assert!(request.archive_base64.is_some());
+            Err(Error::refused(
+                "barged at http://127.0.0.1:9777 refused (HTTP 400): the request body is not a valid document: unknown field `archive_base64`",
+            ))
+        }
+        fn start(&self, _: &RunStartRequest) -> Result<bool> {
+            panic!("start must not run after refused archive upload")
+        }
+        fn stream(
+            &self,
+            _: &str,
+            _: Duration,
+            _: Option<Duration>,
+            _: &mut dyn FnMut(RunStreamEvent) -> Result<bool>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn result(&self, _: &str) -> Result<RunFinishResponse> {
+            unreachable!()
+        }
+        fn cancel(&self, _: &str) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    let shallow = tmp.path().join("shallow");
+    std::fs::create_dir_all(&origin).unwrap();
+    init_git_repo(&origin);
+    let _c1 = commit_file(&origin, "a.txt", "hello\n", "c1");
+    let origin_url = format!("file://{}", origin.display());
+    assert!(Command::new("git")
+        .args(["clone", "--depth", "1", &origin_url])
+        .arg(&shallow)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let base = git(&shallow, &["rev-parse", "HEAD"]);
+    let tree = git(&shallow, &["write-tree"]);
+
+    let (_fixture_tmp, lease, mut request) = fixture();
+    request.source = RunSource {
+        repo: REPO.to_owned(),
+        base,
+        tree,
+        bundle: None,
+        archive: None,
+        patch: None,
+    };
+    request.owner = RunOwner::Checkout(shallow);
+    let result = execute(
+        &OldDaemon,
+        &lease,
+        &request,
+        initial_result(&lease, &request),
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ref reason,
+        } if reason.contains("does not support tree archive uploads")
+    ));
+}
+
+#[test]
+fn run_source_rejects_both_bundle_and_archive() {
+    let source = RunSource {
+        repo: REPO.to_owned(),
+        base: BASE.to_owned(),
+        tree: BASE.to_owned(),
+        bundle: Some(PathBuf::from("a.bundle")),
+        archive: Some(PathBuf::from("b.tar")),
+        patch: None,
+    };
+    let error = Source::prepare(&source, || unreachable!())
+        .err()
+        .expect("both bundle and archive must fail");
+    assert_eq!(error.kind(), ErrorKind::Usage);
 }
