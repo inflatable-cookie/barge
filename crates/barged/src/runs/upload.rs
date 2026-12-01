@@ -14,7 +14,6 @@ use super::archive::ArchiveBody;
 use super::{declare_area, git, payload_digest, validate_repo, validate_request_id};
 use super::{RunError, RunManager, MIRRORS_AREA};
 
-const MAX_EXPANDED_ARCHIVE_BYTES: u64 = 512 << 20;
 type Result<T> = std::result::Result<T, RunError>;
 
 impl RunManager {
@@ -193,12 +192,14 @@ fn receive_source(body: &mut impl Read, file: &mut File, mut remaining: u64) -> 
 
 fn expand_archive(source: File, directory: &Path, volume_budget: u64) -> Result<ArchiveBody> {
     let mut tar = tempfile::tempfile_in(directory).map_err(storage_error)?;
-    let limit = MAX_EXPANDED_ARCHIVE_BYTES.min(volume_budget);
-    let expanded = io::copy(&mut MultiGzDecoder::new(source).take(limit + 1), &mut tar)
-        .map_err(|error| RunError::BadRequest(format!("cannot expand gzip archive: {error}")))?;
-    if expanded > limit {
+    let mut decoder = MultiGzDecoder::new(source);
+    let expand_error = |error| RunError::BadRequest(format!("cannot expand gzip archive: {error}"));
+    let mut bounded = Read::take(&mut decoder, volume_budget);
+    io::copy(&mut bounded, &mut tar).map_err(expand_error)?;
+    // Check for excess data without writing past the available volume budget.
+    if decoder.read(&mut [0]).map_err(expand_error)? != 0 {
         return Err(RunError::TooLarge(format!(
-            "expanded archive exceeds {limit} bytes"
+            "expanded archive exceeds the run volume's available budget of {volume_budget} bytes"
         )));
     }
     let archive = ArchiveBody::File(tar);
@@ -219,4 +220,24 @@ fn storage_error(error: impl std::fmt::Display) -> RunError {
 
 fn body_error(error: io::Error) -> RunError {
     RunError::BadRequest(format!("cannot read source upload: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn archive_expansion_respects_the_volume_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.tar.gz");
+        let mut gzip = GzEncoder::new(File::create(&source).unwrap(), Compression::fast());
+        gzip.write_all(&[0; 1024]).unwrap();
+        gzip.finish().unwrap();
+
+        let expand =
+            |budget| expand_archive(File::open(&source).unwrap(), directory.path(), budget);
+        assert!(expand(1024).is_ok());
+        assert!(matches!(expand(1023), Err(RunError::TooLarge(_))));
+    }
 }

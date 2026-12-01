@@ -2473,7 +2473,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     std::os::unix::fs::symlink("a.txt", origin.join("link.txt")).unwrap();
     fs::File::create(origin.join("large.txt"))
         .unwrap()
-        .set_len(48 << 20)
+        .set_len(513 << 20)
         .unwrap();
     git(
         &origin,
@@ -2499,6 +2499,9 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     git(&shallow, &["add", "local.txt"]);
     git(&shallow, &["commit", "-qm", "c3"]);
     let c3 = git_out(&shallow, &["rev-parse", "HEAD"]);
+    // The uncompressed archive includes this blob in full.
+    let blob_bytes = git_out(&shallow, &["cat-file", "-s", "HEAD:large.txt"]);
+    assert!(blob_bytes.parse::<u64>().unwrap() > 512 << 20);
 
     fs::write(shallow.join("local.txt"), "patched-local\n").unwrap();
     fs::write(shallow.join("added.txt"), "new-file\n").unwrap();
@@ -2606,24 +2609,11 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     assert_eq!(result_archive.source_mode, Some(RunSourceMode::Archive));
     assert_eq!(result_archive.tree, expected_tree);
     assert!(!mirror_for(&server, repo).exists());
-    let tar = temp.child("source.tar");
-    git(
-        &shallow,
-        &[
-            "archive",
-            "--format=tar",
-            "--output",
-            tar.to_str().unwrap(),
-            &c3,
-        ],
-    );
-    assert!(fs::metadata(tar).unwrap().len() > source_upload::MAX_LEGACY_SOURCE_BYTES);
     assert!(events_archive.iter().any(|e| matches!(
         e,
-        RunEvent::UploadedArchive {
-            archive_bytes: 1..=100_000,
-            ..
-        }
+        RunEvent::UploadedArchive { archive_bytes, patch_bytes }
+            if *archive_bytes > 0
+                && (*archive_bytes + *patch_bytes) as u64 <= source_upload::MAX_LEGACY_SOURCE_BYTES
     )));
 
     let log_path = result_archive

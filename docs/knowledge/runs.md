@@ -283,8 +283,8 @@ The client streams every seed and any bundle larger than the JSON limit. The
 daemon advertises the seed pack cap, and the client measures the pack before
 sending it. Binary bundles can be up to 512 MiB. A patch can be up to 47 MiB,
 and the legacy JSON upload and compressed archive upload each cap the combined
-source and patch at 47 MiB on the client. The daemon caps an expanded gzip
-archive at 512 MiB and stages it on the run volume.
+source and patch at 47 MiB on the client. The daemon stages the expanded tar
+on the run volume and limits expansion to the free space above the volume floor.
 
 For archive runs, `barged` validates paths and symlinks before extracting the
 tree. It applies any patch and checks the resulting tree ID. Repositories
