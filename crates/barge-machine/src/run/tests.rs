@@ -1807,6 +1807,9 @@ fn shallow_archive_over_size_limit_is_refused_before_upload() {
 fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
     struct OldDaemon;
     impl Transport for OldDaemon {
+        fn probe(&self) -> Result<PowerState> {
+            Ok(PowerState::Awake)
+        }
         fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
             Ok(RunHaveResponse::new(&request.repo, Vec::new()))
         }
@@ -1866,6 +1869,7 @@ fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
         &lease,
         &request,
         initial_result(&lease, &request),
+        None,
         &mut |_| {},
         None,
     )

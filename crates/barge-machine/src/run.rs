@@ -398,7 +398,8 @@ fn sync(
             return Err(Error::new(
                 ErrorKind::UnknownState,
                 "daemon returned a mismatched source upload receipt",
-            ));
+            )
+            .into());
         }
         result.patch_digest = patch_digest;
         events(RunEvent::UploadedArchive {
