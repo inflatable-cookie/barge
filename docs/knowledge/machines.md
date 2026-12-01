@@ -219,11 +219,16 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   refused `409` until that countdown fires or is cancelled. The `load` block
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
-  divided by online cores) and `user_active` (true when a seated graphical
-  logind session is active, unlocked and not idle: `IdleHint` false and
-  `LockedHint` false). Any unreadable field is omitted, and `load` is omitted
-  when empty or on older daemons. The daemon's default
-  port is `9777`, and a registered machine records its own `daemon_port`.
+  divided by online cores) and `user_active`. `user_active` is true when a
+  seated graphical logind session is active, unlocked (`LockedHint` false), and
+  not idle: when `org.gnome.Mutter.IdleMonitor` (`GetIdletime` on
+  `/org/gnome/Mutter/IdleMonitor/Core` over the user session bus) is available,
+  real input idle time under five minutes is authoritative (handling GNOME
+  sessions with `idle-delay = 0` where logind `IdleHint` never flips true);
+  otherwise `barged` falls back to logind `IdleHint` false. Any unreadable field
+  is omitted, and `load` is omitted when empty or on older daemons. The
+  daemon's default port is `9777`, and a registered machine records its own
+  `daemon_port`.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.
