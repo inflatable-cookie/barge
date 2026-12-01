@@ -105,9 +105,6 @@ fn parse(input: &str, host: Host) -> Result<PlatformConstraint> {
 }
 
 fn bare(part: &str, input: &str) -> Result<PlatformConstraint> {
-    if part == "local" {
-        return Ok(PlatformConstraint::Local);
-    }
     if KNOWN_ARCHES.contains(&canonical_arch(part)) {
         return Err(Error::usage(format!(
             "architecture {part:?} needs an OS, such as any-{part}"

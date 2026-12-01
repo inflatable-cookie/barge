@@ -30,8 +30,9 @@ The operator puts `run-targets.json` in the account state directory beside
 The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
 Each machine has one entry and a concrete `os-arch` platform. Use its
 registry identifier verbatim for the target and the hold commands. A macOS guest
-declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch64`,
-which match what `barged` reports.
+declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch64`.
+`barged` reports the OS as `macos`, which matches `darwin` because `macos` is an
+alias. The result record keeps the declared `darwin` platform.
 The library treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
 GiB. Positive VRAM requirements also require `gpu: true`. Each lease uses one

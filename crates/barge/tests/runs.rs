@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use barge::container::{ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest};
 use barge::run::{
-    AreaUse, Capabilities, DenyReason, Fallback, LogRef, MachineEndReason, MachineLease, Platform,
-    PlatformConstraint, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult,
-    RunSource, Waiting,
+    AreaUse, Capabilities, DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason,
+    MachineLease, Platform, PlatformConstraint, Resolution, RunOutcome, RunOwner, RunPreview,
+    RunRequest, RunResult, RunSource, Waiting,
 };
 use barge::ErrorKind;
 use serde_json::{json, Value};
@@ -1324,4 +1324,64 @@ fn string_platforms_parse_in_requests_and_targets() {
     )
     .unwrap();
     assert!(fixture.barge.run_preview(&request).is_ok());
+}
+
+#[test]
+fn local_with_a_display_need_considers_only_the_host_display() {
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("build-pc", 1)]);
+    let mut requested = request(&fixture, PlatformConstraint::Local);
+    requested.needs.display = true;
+
+    // The host display is not declared, so the free remote display target
+    // must not be used.
+    let expected = RunPreview::Denied {
+        reason: DenyReason::NoDisplayAvailable {
+            detail: DisplayUnavailable::NoDisplayTarget,
+        },
+    };
+    assert_eq!(fixture.barge.run_preview(&requested).unwrap(), expected);
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::NoDisplayTarget
+            }
+        }
+    ));
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
+}
+
+#[test]
+fn local_denies_needs_the_host_cannot_meet() {
+    let fixture = Fixture::new();
+    let mut requested = request(&fixture, PlatformConstraint::Local);
+    requested.needs.gpu = true;
+
+    assert_eq!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::Denied {
+            reason: DenyReason::UnmetCapability
+        }
+    );
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::Denied {
+            reason: DenyReason::UnmetCapability
+        }
+    ));
+}
+
+#[test]
+fn an_omitted_request_platform_is_local() {
+    let fixture = Fixture::new();
+    let requested: RunRequest = serde_json::from_value(json!({
+        "source": {"repo": "r", "base": "b", "tree": "t", "bundle": null, "patch": null},
+        "command": ["check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "local_allowed",
+        "owner": serde_json::to_value(RunOwner::Checkout(fixture.home.clone())).unwrap(),
+    }))
+    .unwrap();
+    assert_eq!(requested.platform, PlatformConstraint::Local);
 }

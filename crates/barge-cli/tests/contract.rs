@@ -855,3 +855,121 @@ fn the_documented_shape_of_a_populated_prune_report_holds() {
     let document = serde_json::json!({ "schema": "barge.prune/1", "data": { "prune": report } });
     Contract::load().check(&document);
 }
+
+/// The OS this host is not, so a `<os>-any` container target never matches
+/// the native host.
+fn other_os() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn platform_request(fixture: &Fixture, platform: Option<&str>) -> String {
+    let mut request = json!({
+        "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+        "command": ["not-run"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "local_allowed",
+        "owner": {"checkout": fixture.home}
+    });
+    if let Some(platform) = platform {
+        request["platform"] = json!(platform);
+    }
+    request.to_string()
+}
+
+fn declare_container_for(fixture: &Fixture, os: &str) {
+    fs::write(
+        fixture.state.join("run-targets.json"),
+        json!({"local_container": [{"profile": "preview", "platforms": [format!("{os}-any")]}]})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.state.join("container-profiles.json"),
+        r#"{"profiles":[{"name":"preview","max":0}]}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn run_resolve_platform_flag_replaces_the_request_platform() {
+    let fixture = Fixture::new();
+    let os = other_os();
+    declare_container_for(&fixture, os);
+    let flag = format!("{os}-any");
+    let container = json!({"kind": "local_container", "profile": "preview"});
+
+    // The string form and the equals form both replace a differing platform.
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--platform", flag.as_str()],
+        &platform_request(&fixture, Some("local")),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(parse_document(&output)["data"]["resolution"], container);
+
+    let equals = format!("--platform={flag}");
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", equals.as_str()],
+        &platform_request(&fixture, None),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(parse_document(&output)["data"]["resolution"], container);
+
+    // Without the flag the request's own platform decides: `any` is the host.
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json"],
+        &platform_request(&fixture, Some("any")),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        parse_document(&output)["data"]["resolution"],
+        json!({"kind": "local_native"})
+    );
+}
+
+#[test]
+fn run_platform_flag_rejects_bad_use_as_usage() {
+    let fixture = Fixture::new();
+    let cases: [(&[&str], &str); 4] = [
+        (
+            &["run", "resolve", "--json", "--platform"],
+            "needs a platform",
+        ),
+        (
+            &[
+                "run",
+                "resolve",
+                "--json",
+                "--platform",
+                "any",
+                "--platform",
+                "local",
+            ],
+            "given once",
+        ),
+        (
+            &["run", "resolve", "--json", "--platform", "linx-any"],
+            "unknown os",
+        ),
+        (
+            &["run", "status", "--platform", "any"],
+            "--platform applies to",
+        ),
+    ];
+    for (arguments, message) in cases {
+        let output = fixture.run(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(
+            stderr(&output).contains(message),
+            "{arguments:?}: {}",
+            stderr(&output)
+        );
+    }
+}
