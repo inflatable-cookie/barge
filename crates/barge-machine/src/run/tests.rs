@@ -414,6 +414,33 @@ fn connect_accepts_an_awake_probe_at_the_wake_deadline() {
 }
 
 #[test]
+fn connect_accepts_a_later_awake_probe_that_returns_after_the_wake_deadline() {
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let connection = connect(
+        "pc",
+        || match probes.replace(probes.get() + 1) {
+            0 | 1 => Ok((PowerState::Asleep, ())),
+            2 => {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok((PowerState::Awake, ()))
+            }
+            _ => panic!("unexpected extra probe"),
+        },
+        || Ok(()),
+        Duration::from_millis(1_400),
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(probes.get(), 3);
+    assert!(connection.wake_window.is_some());
+    assert!(waking_ms.is_some());
+}
+
+#[test]
 fn configured_wake_command_runs_in_the_run_waking_stage_without_wol() {
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("ran");

@@ -7,6 +7,12 @@ use super::{is_cancelled, millis, Error, ErrorKind, PowerState, Result};
 
 const WAKE_POLL: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwakePolicy {
+    AcceptAwakeAnswer,
+    RequireAnswerInWindow,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WakeWindow {
     started: Instant,
@@ -37,7 +43,7 @@ pub(super) struct WakeWait<'a> {
     cancelled: Option<&'a AtomicBool>,
     readiness: &'a str,
     last_error: Option<String>,
-    allow_first_probe_at_deadline: bool,
+    awake_policy: AwakePolicy,
 }
 
 impl<'a> WakeWait<'a> {
@@ -54,7 +60,7 @@ impl<'a> WakeWait<'a> {
             cancelled,
             readiness: "answer",
             last_error: None,
-            allow_first_probe_at_deadline: true,
+            awake_policy: AwakePolicy::AcceptAwakeAnswer,
         }
     }
 
@@ -72,7 +78,7 @@ impl<'a> WakeWait<'a> {
             cancelled,
             readiness: "become ready for syncing",
             last_error: Some(last_error),
-            allow_first_probe_at_deadline: false,
+            awake_policy: AwakePolicy::RequireAnswerInWindow,
         }
     }
 }
@@ -87,7 +93,8 @@ pub(super) fn wait_until_awake<T>(
         if is_cancelled(wait.cancelled) {
             return Err(Error::refused("wake cancelled"));
         }
-        if wait.window.remaining().is_zero() && !(first_probe && wait.allow_first_probe_at_deadline)
+        if wait.window.remaining().is_zero()
+            && !(first_probe && wait.awake_policy == AwakePolicy::AcceptAwakeAnswer)
         {
             return Err(wake_timeout_error(
                 wait.machine,
@@ -95,12 +102,13 @@ pub(super) fn wait_until_awake<T>(
                 wait.last_error.as_deref(),
             ));
         }
-        let first_probe_at_deadline = first_probe && wait.allow_first_probe_at_deadline;
         first_probe = false;
         match probe() {
             Ok((state, value)) if state != PowerState::Asleep => {
                 record_waking_time(wait.window, wait.waking_ms);
-                if wait.window.remaining().is_zero() && !first_probe_at_deadline {
+                if wait.window.remaining().is_zero()
+                    && wait.awake_policy == AwakePolicy::RequireAnswerInWindow
+                {
                     return Err(wake_timeout_error(
                         wait.machine,
                         wait.readiness,
