@@ -2420,7 +2420,7 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
     };
 
     // 1. Empty mirror: uses archive mode, unpacks without .git, applies patch, logs notice.
-    let Resolution::Remote { lease } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+    let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
         panic!("expected remote resolution");
     };
@@ -2487,7 +2487,7 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
         "-c".to_string(),
         "test -d .git && git rev-parse HEAD && cat a.txt local.txt added.txt".to_string(),
     ];
-    let Resolution::Remote { lease } = barge
+    let Resolution::Remote { lease, .. } = barge
         .run_resolve(&bundle_request, None, &mut |_| {})
         .unwrap()
     else {
@@ -2558,7 +2558,8 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
         outputs: Vec::new(),
         outputs_max_bytes: None,
     };
-    let Resolution::Remote { lease } = barge.run_resolve(&full_request, None, &mut |_| {}).unwrap()
+    let Resolution::Remote { lease, .. } =
+        barge.run_resolve(&full_request, None, &mut |_| {}).unwrap()
     else {
         panic!("expected remote resolution");
     };

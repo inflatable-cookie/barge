@@ -1085,3 +1085,113 @@ fn lan_keeps_serving_while_tailscale_is_down_and_the_tailnet_listener_comes_up_l
         .unwrap();
     assert_eq!(state.tailscale_name.as_deref(), Some("pc.tail1234.ts.net"));
 }
+
+#[test]
+fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeUserActiveBackend {
+        user_active: Mutex<Option<bool>>,
+    }
+    impl PowerBackend for FakeUserActiveBackend {
+        fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn barged::PowerTransition>> {
+            Ok(Box::new(barged::Settled))
+        }
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<barged::IdleInhibitor> {
+            Err(barged::Error::new("unused"))
+        }
+        fn user_active(&self) -> Option<bool> {
+            *self.user_active.lock().unwrap()
+        }
+    }
+
+    struct CountingLoadProbe {
+        calls: AtomicUsize,
+        load: Mutex<Option<barge_machine::MachineLoad>>,
+    }
+    impl barged::LoadProbe for CountingLoadProbe {
+        fn sample(&self, controller: &PowerController) -> Option<barge_machine::MachineLoad> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut load = self.load.lock().unwrap().clone()?;
+            load.user_active = controller.user_active();
+            Some(load)
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("barged-state-load").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","allowed_nodes":["mac.ts.net"],"state_dir":{}}}"#,
+            serde_json::to_string(temp.path()).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    clock.at(10_000);
+    let backend = Arc::new(FakeUserActiveBackend {
+        user_active: Mutex::new(Some(true)),
+    });
+    let controller = PowerController::new(backend.clone(), clock.clone());
+    let probe = Arc::new(CountingLoadProbe {
+        calls: AtomicUsize::new(0),
+        load: Mutex::new(Some(barge_machine::MachineLoad {
+            mem_available_bytes: Some(21 * 1024 * 1024 * 1024),
+            mem_total_bytes: Some(30 * 1024 * 1024 * 1024),
+            mem_pressure: Some(0.02),
+            load_per_core: Some(0.5),
+            user_active: None,
+        })),
+    });
+    let daemon = Arc::new(
+        Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(Some(PeerNode::new("n1", "mac.ts.net")))),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_load_probe(probe.clone()),
+    );
+    let listener = daemon.bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_daemon = Arc::clone(&daemon);
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server_daemon.serve(listener, &server_running).unwrap());
+
+    let client = DaemonClient::at(format!("http://{addr}"));
+    let first = client.state().unwrap();
+    let load = first.load.expect("state includes load block");
+    assert_eq!(load.mem_available_bytes, Some(21 * 1024 * 1024 * 1024));
+    assert_eq!(load.mem_total_bytes, Some(30 * 1024 * 1024 * 1024));
+    assert_eq!(load.mem_pressure, Some(0.02));
+    assert_eq!(load.load_per_core, Some(0.5));
+    assert_eq!(load.user_active, Some(true));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    // Within 5 s, cached value is returned without re-probing.
+    *backend.user_active.lock().unwrap() = Some(false);
+    clock.advance(4_999);
+    let cached = client.state().unwrap();
+    assert_eq!(cached.load.as_ref().and_then(|l| l.user_active), Some(true));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    // At 5 s, cache expires and re-probes.
+    clock.advance(1);
+    let refreshed = client.state().unwrap();
+    assert_eq!(
+        refreshed.load.as_ref().and_then(|l| l.user_active),
+        Some(false)
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+
+    // When all fields are unreadable, `load` is omitted from JSON.
+    *probe.load.lock().unwrap() = None;
+    clock.advance(5_000);
+    let empty = client.state().unwrap();
+    assert!(empty.load.is_none());
+
+    running.store(false, Ordering::SeqCst);
+    handle.join().unwrap();
+}

@@ -37,6 +37,13 @@ pub trait PowerBackend: Send + Sync + 'static {
     /// as long as the returned value lives. Explicit power actions are refused by
     /// the daemon itself while a run is active, so they never rely on this lock.
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor>;
+
+    /// Whether a seated graphical session is active, unlocked and not idle.
+    /// Returns `None` when session state cannot be determined (non-Linux or
+    /// unreachable logind).
+    fn user_active(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// An accepted power action, watched until it ends.
@@ -396,6 +403,11 @@ impl PowerController {
     /// Ask the backend for an idle-sleep lock, held while the value lives.
     pub fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
         self.backend.inhibit_idle_sleep(why)
+    }
+
+    /// Whether a seated graphical session is active, unlocked and not idle.
+    pub fn user_active(&self) -> Option<bool> {
+        self.backend.user_active()
     }
 
     /// Fire the pending action if its deadline has passed, and say which one
@@ -791,6 +803,73 @@ impl PowerBackend for Logind {
             .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
         Ok(IdleInhibitor::new(lock))
     }
+
+    fn user_active(&self) -> Option<bool> {
+        let connection = zbus::blocking::Connection::system().ok()?;
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some(LOGIND_MANAGER),
+                "ListSessions",
+                &(),
+            )
+            .ok()?;
+        let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
+            reply.body().deserialize().ok()?;
+        for (_id, _uid, _user, seat, path) in sessions {
+            if seat.is_empty() {
+                continue;
+            }
+            let Ok(props_reply) = connection.call_method(
+                Some("org.freedesktop.login1"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("org.freedesktop.login1.Session",),
+            ) else {
+                continue;
+            };
+            let Ok(props): std::result::Result<
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                _,
+            > = props_reply.body().deserialize() else {
+                continue;
+            };
+            let session_type = props
+                .get("Type")
+                .and_then(|v| <&str>::try_from(v).ok())
+                .unwrap_or("");
+            let active = props
+                .get("Active")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false);
+            let idle_hint = props
+                .get("IdleHint")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(true);
+            let locked_hint = props
+                .get("LockedHint")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(true);
+            if is_session_user_active(session_type, active, idle_hint, locked_hint) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// True when a logind session is a graphical (`x11` or `wayland`) active
+/// session that is neither idle nor locked.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn is_session_user_active(
+    session_type: &str,
+    active: bool,
+    idle_hint: bool,
+    locked_hint: bool,
+) -> bool {
+    matches!(session_type, "x11" | "wayland") && active && !idle_hint && !locked_hint
 }
 
 /// Every non-Linux build: state works, power does not. Requests are refused
@@ -1569,5 +1648,15 @@ mod tests {
             })
         );
         assert!(backend.called().is_empty());
+    }
+
+    #[test]
+    fn session_user_active_requires_graphical_active_unlocked_and_not_idle() {
+        assert!(is_session_user_active("wayland", true, false, false));
+        assert!(is_session_user_active("x11", true, false, false));
+        assert!(!is_session_user_active("tty", true, false, false));
+        assert!(!is_session_user_active("wayland", false, false, false));
+        assert!(!is_session_user_active("wayland", true, true, false));
+        assert!(!is_session_user_active("wayland", true, false, true));
     }
 }

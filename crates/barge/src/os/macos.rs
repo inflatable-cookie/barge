@@ -8,7 +8,101 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 
-use super::canonical_uuid;
+use super::{canonical_uuid, HostLoad, MemoryPressure};
+
+/// Live host memory, pressure and load on macOS.
+pub(super) fn host_load() -> HostLoad {
+    HostLoad {
+        mem_available_bytes: available_memory_bytes(),
+        mem_total_bytes: memory_bytes(),
+        mem_pressure: None,
+        pressure_level: memory_pressure_level(),
+        load_per_core: load_per_core(),
+    }
+}
+
+/// Available memory in bytes via `host_statistics64`: free + inactive + purgeable.
+fn available_memory_bytes() -> Option<u64> {
+    // SAFETY: sysconf(_SC_PAGESIZE) has no preconditions.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = u64::try_from(page_size).ok().filter(|&s| s > 0)?;
+
+    unsafe extern "C" {
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
+    // SAFETY: mach_host_self() returns a send right to the host port;
+    // host_statistics64 writes into the zeroed vm_statistics64 struct;
+    // mach_port_deallocate releases the send right.
+    #[allow(deprecated)]
+    let (status, stat) = unsafe {
+        let host = libc::mach_host_self();
+        let mut stat: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let status = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&raw mut stat).cast::<libc::integer_t>(),
+            &mut count,
+        );
+        mach_port_deallocate(libc::mach_task_self(), host);
+        (status, stat)
+    };
+    if status != libc::KERN_SUCCESS {
+        return None;
+    }
+    let pages = u64::from(stat.free_count)
+        .saturating_add(u64::from(stat.inactive_count))
+        .saturating_add(u64::from(stat.purgeable_count));
+    pages.checked_mul(page_size)
+}
+
+/// macOS VM memory pressure level from `kern.memorystatus_vm_pressure_level`.
+fn memory_pressure_level() -> Option<MemoryPressure> {
+    const NOTE_MEMORYSTATUS_PRESSURE_NORMAL: i32 = 1;
+    const NOTE_MEMORYSTATUS_PRESSURE_WARN: i32 = 2;
+    const NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: i32 = 4;
+
+    let mut level: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    // SAFETY: NUL-terminated sysctl name, output buffer matches len, null newp is read-only.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || len != size_of::<libc::c_int>() {
+        return None;
+    }
+    match level {
+        NOTE_MEMORYSTATUS_PRESSURE_NORMAL => Some(MemoryPressure::Normal),
+        NOTE_MEMORYSTATUS_PRESSURE_WARN => Some(MemoryPressure::Warn),
+        NOTE_MEMORYSTATUS_PRESSURE_CRITICAL => Some(MemoryPressure::Critical),
+        _ => None,
+    }
+}
+
+/// 1-minute load average divided by online CPU cores.
+fn load_per_core() -> Option<f64> {
+    let cores = std::thread::available_parallelism().ok()?.get();
+    if cores == 0 {
+        return None;
+    }
+    let mut samples = [0.0_f64; 1];
+    // SAFETY: samples has space for 1 f64 element.
+    let count = unsafe { libc::getloadavg(samples.as_mut_ptr(), 1) };
+    if count < 1 || !samples[0].is_finite() || samples[0] < 0.0 {
+        return None;
+    }
+    Some(samples[0] / cores as f64)
+}
 
 /// Total physical memory in bytes.
 pub(super) fn memory_bytes() -> Option<u64> {
@@ -182,5 +276,19 @@ mod tests {
     fn a_missing_path_has_no_identity() {
         let path = PathBuf::from("/nonexistent-barge-identity-probe");
         assert_eq!(volume_uuid(&path).ok(), Some(None));
+    }
+
+    #[test]
+    fn host_load_reports_memory_pressure_and_load() {
+        let load = host_load();
+        let total = load.mem_total_bytes.expect("macOS reports total memory");
+        let avail = load
+            .mem_available_bytes
+            .expect("macOS reports available memory");
+        assert!(total > 0);
+        assert!(avail > 0 && avail <= total);
+        assert!(load.pressure_level.is_some());
+        let lpc = load.load_per_core.expect("macOS reports loadavg");
+        assert!(lpc.is_finite() && lpc >= 0.0);
     }
 }

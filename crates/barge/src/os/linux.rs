@@ -8,6 +8,74 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 
 use super::canonical_uuid;
+#[cfg(target_os = "linux")]
+use super::HostLoad;
+
+#[cfg(target_os = "linux")]
+pub(super) fn host_load() -> HostLoad {
+    let (mem_total_bytes, mem_available_bytes) = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map(|text| parse_meminfo(&text))
+        .unwrap_or((None, None));
+    let mem_pressure = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|text| parse_psi_some_avg10(&text));
+    let load_per_core = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|text| parse_loadavg_1m(&text))
+        .and_then(|load1| {
+            let cores = std::thread::available_parallelism().ok()?.get();
+            (cores > 0).then(|| load1 / cores as f64)
+        });
+    HostLoad {
+        mem_available_bytes,
+        mem_total_bytes,
+        mem_pressure,
+        pressure_level: None,
+        load_per_core,
+    }
+}
+
+/// Parse `MemTotal` and `MemAvailable` (in bytes) from `/proc/meminfo`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut total = None;
+    let mut available = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = parse_kib_bytes(rest);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available = parse_kib_bytes(rest);
+        }
+    }
+    (total, available)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_kib_bytes(rest: &str) -> Option<u64> {
+    let mut fields = rest.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    (fields.next()? == "kB").then_some(())?;
+    kib.checked_mul(1024)
+}
+
+/// Parse PSI `some avg10` from `/proc/pressure/memory` as a fraction (`0.0..=1.0`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+    let line = text.lines().find(|line| line.starts_with("some "))?;
+    let value = line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("avg10="))?;
+    let pct: f64 = value.parse().ok()?;
+    (pct.is_finite() && pct >= 0.0).then_some(pct / 100.0)
+}
+
+/// Parse the 1-minute load average from `/proc/loadavg`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_loadavg_1m(text: &str) -> Option<f64> {
+    let load: f64 = text.split_whitespace().next()?.parse().ok()?;
+    (load.is_finite() && load >= 0.0).then_some(load)
+}
 
 #[cfg(target_os = "linux")]
 pub(super) fn volume_uuid(mount: &Path) -> Result<Option<String>> {
@@ -200,5 +268,32 @@ mod tests {
             Some("ABCDEF01-2345-6789-ABCD-EF0123456789")
         );
         assert_eq!(uuid_for_source(Path::new("tmpfs"), &links), None);
+    }
+
+    #[test]
+    fn parses_proc_meminfo_psi_and_loadavg() {
+        let meminfo = "\
+MemTotal:       32653924 kB
+MemFree:         2000000 kB
+MemAvailable:   21474836 kB
+";
+        assert_eq!(
+            parse_meminfo(meminfo),
+            (Some(32_653_924 * 1024), Some(21_474_836 * 1024))
+        );
+        assert_eq!(parse_meminfo("MemTotal: bad\n"), (None, None));
+
+        let psi = "\
+some avg10=12.50 avg60=4.00 avg300=1.00 total=12345
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+";
+        let fraction = parse_psi_some_avg10(psi).unwrap();
+        assert!((fraction - 0.125).abs() < 1e-9);
+        assert_eq!(parse_psi_some_avg10("full avg10=1.00\n"), None);
+        assert_eq!(parse_psi_some_avg10("some avg10=-1.00\n"), None);
+
+        let loadavg = "2.45 1.80 1.20 3/412 98765\n";
+        assert!((parse_loadavg_1m(loadavg).unwrap() - 2.45).abs() < 1e-9);
+        assert_eq!(parse_loadavg_1m(""), None);
     }
 }

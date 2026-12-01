@@ -4,12 +4,25 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Capabilities, Platform, PlatformConstraint, RunRequest};
 use crate::container::read_profiles;
 use crate::state::validate_name;
 use crate::{Error, Result};
+
+const GIB_F64: f64 = 1_073_741_824.0;
+
+/// Policy for placing runs on a remote machine while an interactive user is active.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenUserActive {
+    /// Skip this remote target while a user is active (default).
+    #[default]
+    Skip,
+    /// Allow runs on this remote target even while a user is active.
+    Allow,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -40,17 +53,46 @@ pub(super) struct RemoteTarget {
     #[serde(deserialize_with = "remote_platform")]
     pub(super) platform: Platform,
     #[serde(default)]
-    capabilities: RemoteCapabilities,
+    pub(super) capabilities: RemoteCapabilities,
+    #[serde(default)]
+    pub(super) min_available_gib: Option<f64>,
+    #[serde(default)]
+    pub(super) when_user_active: WhenUserActive,
+}
+
+impl RemoteTarget {
+    /// Effective minimum available memory floor in bytes.
+    /// Defaults to `memory_gib / max / 2`, or `None` when `memory_gib` is absent.
+    pub(super) fn effective_min_available_bytes(&self) -> Option<u64> {
+        if let Some(gib) = self.min_available_gib {
+            return Some((gib * GIB_F64).round() as u64);
+        }
+        if self.capabilities.memory_gib > 0 && self.max > 0 {
+            let default_gib = (self.capabilities.memory_gib as f64) / f64::from(self.max) / 2.0;
+            return Some((default_gib * GIB_F64).round() as u64);
+        }
+        None
+    }
+
+    /// Static capability tuple used as a tie-breaker after live metrics.
+    pub(super) fn static_rank(&self) -> (u32, u64, bool, u64) {
+        (
+            self.capabilities.cores,
+            self.capabilities.memory_gib,
+            self.capabilities.gpu,
+            self.capabilities.vram_gib,
+        )
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RemoteCapabilities {
-    cores: u32,
-    memory_gib: u64,
-    gpu: bool,
-    vram_gib: u64,
-    display: bool,
+pub(super) struct RemoteCapabilities {
+    pub(super) cores: u32,
+    pub(super) memory_gib: u64,
+    pub(super) gpu: bool,
+    pub(super) vram_gib: u64,
+    pub(super) display: bool,
 }
 
 impl RemoteCapabilities {
@@ -79,6 +121,17 @@ impl Targets {
         let mut machines = BTreeSet::new();
         for target in &targets.remote {
             validate_machine(&target.machine).map_err(|error| invalid(&path, error))?;
+            if let Some(gib) = target.min_available_gib {
+                if !gib.is_finite() || gib < 0.0 {
+                    return Err(invalid(
+                        &path,
+                        format_args!(
+                            "machine {:?} has invalid min_available_gib {gib}",
+                            target.machine
+                        ),
+                    ));
+                }
+            }
             if !machines.insert(&target.machine) {
                 return Err(invalid(
                     &path,

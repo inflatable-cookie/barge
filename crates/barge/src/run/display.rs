@@ -4,6 +4,7 @@ use std::fs::File;
 use std::time::{Duration, Instant};
 
 use super::machine_state::{self, LeaseRecord, MachineState, SlotRecord};
+use super::placement::{self, CandidateNote, NoRemoteStateProbe};
 use super::{Resolution, RunPreview, RunRequest, Waiting};
 use crate::lease_owner::{CheckoutLocation, OwnerState};
 use crate::{root, Barge, Error, Result};
@@ -92,7 +93,7 @@ impl HostAvailability {
 
 enum DisplayPlacement<'a> {
     Host,
-    Remote(&'a str),
+    Remote(&'a str, String, Vec<CandidateNote>),
     Denied(DisplayUnavailable),
 }
 
@@ -143,9 +144,9 @@ impl Barge {
     ) -> Result<DisplayPlacement<'a>> {
         let host = self.host_availability(request, targets, lock)?;
         let remote = if request.fallback == super::Fallback::LocalOnly {
-            Err(super::machine_state::Unavailable::NoMatch)
+            None
         } else {
-            self.preview_remote(request, targets)?
+            Some(self.preview_remote(request, targets, &NoRemoteStateProbe)?)
         };
         let prefer_host = if request.fallback != super::Fallback::LocalOnly
             && host == HostAvailability::Free
@@ -158,11 +159,14 @@ impl Barge {
         } else {
             true
         };
-        if host == HostAvailability::Free && (prefer_host || remote.is_err()) {
+        let remote_ok = remote.as_ref().is_some_and(|r| r.machine.is_ok());
+        if host == HostAvailability::Free && (prefer_host || !remote_ok) {
             return Ok(DisplayPlacement::Host);
         }
-        if let Ok(machine) = remote {
-            return Ok(DisplayPlacement::Remote(machine));
+        if let Some(remote) = remote {
+            if let Ok((machine, why)) = remote.machine {
+                return Ok(DisplayPlacement::Remote(machine, why, remote.candidates));
+            }
         }
         Ok(DisplayPlacement::Denied(host.denial()))
     }
@@ -176,13 +180,24 @@ impl Barge {
     ) -> Result<RunPreview> {
         Ok(
             match self.display_placement(request, targets, lock, choice)? {
-                DisplayPlacement::Host => RunPreview::LocalDisplay,
-                DisplayPlacement::Remote(machine) => RunPreview::Remote {
+                DisplayPlacement::Host => RunPreview::LocalDisplay {
+                    why: "local display".to_owned(),
+                    candidates: Vec::new(),
+                },
+                DisplayPlacement::Remote(machine, why, candidates) => RunPreview::Remote {
                     machine: machine.to_owned(),
+                    why,
+                    candidates,
                 },
-                DisplayPlacement::Denied(detail) => RunPreview::Denied {
-                    reason: super::DenyReason::NoDisplayAvailable { detail },
-                },
+                DisplayPlacement::Denied(detail) => {
+                    let reason = super::DenyReason::NoDisplayAvailable { detail };
+                    let why = placement::explain_denied(&reason, &[]);
+                    RunPreview::Denied {
+                        reason,
+                        why,
+                        candidates: Vec::new(),
+                    }
+                }
             },
         )
     }
@@ -203,29 +218,56 @@ impl Barge {
             let placement = self.display_placement(request, &targets, lock, choice)?;
             if matches!(placement, DisplayPlacement::Host) {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
-                    return Ok(Resolution::LocalDisplay { lease });
+                    return Ok(Resolution::LocalDisplay {
+                        lease,
+                        why: "local display".to_owned(),
+                        candidates: Vec::new(),
+                    });
                 }
             }
             let remote = if request.fallback == super::Fallback::LocalOnly {
-                Err(super::machine_state::Unavailable::NoMatch)
+                None
             } else {
-                self.resolve_remote(request, &mut targets, Duration::ZERO, progress)?
-                    .0
+                Some(
+                    self.resolve_remote(
+                        request,
+                        &mut targets,
+                        Duration::ZERO,
+                        progress,
+                        &NoRemoteStateProbe,
+                        false,
+                    )?
+                    .0,
+                )
             };
-            if let Ok(lease) = remote {
-                return Ok(Resolution::Remote { lease });
+            if let Some(remote) = remote {
+                if let Ok((lease, why)) = remote.lease {
+                    return Ok(Resolution::Remote {
+                        lease,
+                        why,
+                        candidates: remote.candidates,
+                    });
+                }
             }
             // Another caller may take the chosen remote between preview and reservation.
             // Retry the host under the account lock before denying or waiting.
             if self.host_availability(request, &targets, lock)? == HostAvailability::Free {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
-                    return Ok(Resolution::LocalDisplay { lease });
+                    return Ok(Resolution::LocalDisplay {
+                        lease,
+                        why: "local display".to_owned(),
+                        candidates: Vec::new(),
+                    });
                 }
             }
             if started.elapsed() >= limit {
                 let detail = self.host_availability(request, &targets, lock)?.denial();
+                let reason = super::DenyReason::NoDisplayAvailable { detail };
+                let why = placement::explain_denied(&reason, &[]);
                 return Ok(Resolution::Denied {
-                    reason: super::DenyReason::NoDisplayAvailable { detail },
+                    reason,
+                    why,
+                    candidates: Vec::new(),
                 });
             }
             std::thread::sleep(POLL.min(limit.saturating_sub(started.elapsed())));

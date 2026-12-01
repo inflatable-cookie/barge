@@ -174,7 +174,7 @@ fn check_run_resolution_documents() {
         "fallback": "local_allowed",
         "owner": {"checkout": fixture.home}
     });
-    let check = |request: &Value, expected| {
+    let check = |request: &Value, expected: Value| {
         let output = run_with_stdin(
             &fixture,
             &["run", "resolve", "--json"],
@@ -183,7 +183,16 @@ fn check_run_resolution_documents() {
         assert!(output.status.success(), "{}", stderr(&output));
         let document = parse_document(&output);
         assert_eq!(document["schema"], "barge.run-resolution/1");
-        assert_eq!(document["data"]["resolution"], expected);
+        let resolution = &document["data"]["resolution"];
+        assert!(
+            resolution["why"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty()),
+            "expected non-empty why in {resolution}"
+        );
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&resolution[key], value, "field {key} in {resolution}");
+        }
     };
     check(&request, json!({ "kind": "local_native" }));
 
@@ -272,7 +281,7 @@ fn check_remote_run_documents(
     .unwrap();
     let requested: RunRequest = serde_json::from_value(request.clone()).unwrap();
     let resolution = barge.run_resolve(&requested, None, &mut |_| {}).unwrap();
-    let Resolution::Remote { lease } = resolution else {
+    let Resolution::Remote { lease, .. } = resolution else {
         panic!("expected a machine lease, got {resolution:?}");
     };
     check(
@@ -902,14 +911,27 @@ fn run_resolve_platform_flag_replaces_the_request_platform() {
     let flag = format!("{os}-any");
     let container = json!({"kind": "local_container", "profile": "preview"});
 
+    let check_resolution = |output: &std::process::Output, expected: Value| {
+        assert!(output.status.success(), "{}", stderr(output));
+        let resolution = parse_document(output)["data"]["resolution"].clone();
+        assert!(
+            resolution["why"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty()),
+            "expected non-empty why in {resolution}"
+        );
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(&resolution[key], value, "field {key} in {resolution}");
+        }
+    };
+
     // The string form and the equals form both replace a differing platform.
     let output = run_with_stdin(
         &fixture,
         &["run", "resolve", "--json", "--platform", flag.as_str()],
         &platform_request(&fixture, Some("local")),
     );
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(parse_document(&output)["data"]["resolution"], container);
+    check_resolution(&output, container.clone());
 
     let equals = format!("--platform={flag}");
     let output = run_with_stdin(
@@ -917,8 +939,7 @@ fn run_resolve_platform_flag_replaces_the_request_platform() {
         &["run", "resolve", "--json", equals.as_str()],
         &platform_request(&fixture, None),
     );
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(parse_document(&output)["data"]["resolution"], container);
+    check_resolution(&output, container);
 
     // Without the flag the request's own platform decides: `any` is the host.
     let output = run_with_stdin(
@@ -926,10 +947,19 @@ fn run_resolve_platform_flag_replaces_the_request_platform() {
         &["run", "resolve", "--json"],
         &platform_request(&fixture, Some("any")),
     );
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(
-        parse_document(&output)["data"]["resolution"],
-        json!({"kind": "local_native"})
+    check_resolution(&output, json!({"kind": "local_native"}));
+
+    // Human mode prints the `why` explanation.
+    let human = run_with_stdin(
+        &fixture,
+        &["run", "resolve"],
+        &platform_request(&fixture, Some("any")),
+    );
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("host:"),
+        "expected host why in human output: {}",
+        stdout(&human)
     );
 }
 

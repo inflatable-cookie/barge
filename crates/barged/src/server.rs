@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge_machine::{
-    auth, base64, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved,
-    PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult, PowerState,
-    RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
+    auth, base64, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, MachineLoad,
+    PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult,
+    PowerState, RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
     RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
     PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
     RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
@@ -50,6 +50,38 @@ const STREAM_KEEPALIVE: Duration = Duration::from_secs(15);
 const STREAM_POLL: Duration = Duration::from_millis(100);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
+/// How long a sampled `load` block is cached on `GET /v1/state` (5 seconds).
+const LOAD_CACHE_TTL_MS: u64 = 5_000;
+
+/// Seam for sampling live memory, load and user-activity metrics.
+pub trait LoadProbe: Send + Sync + 'static {
+    /// Sample current machine load, returning `None` when unavailable.
+    fn sample(&self, controller: &PowerController) -> Option<MachineLoad>;
+}
+
+/// Default probe: reads OS memory, PSI pressure and loadavg, plus logind
+/// `user_active` through the power controller's backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemLoadProbe;
+
+impl LoadProbe for SystemLoadProbe {
+    fn sample(&self, controller: &PowerController) -> Option<MachineLoad> {
+        let host = barge::os::host_load();
+        let load = MachineLoad {
+            mem_available_bytes: host.mem_available_bytes,
+            mem_total_bytes: host.mem_total_bytes,
+            mem_pressure: host.mem_pressure,
+            load_per_core: host.load_per_core,
+            user_active: controller.user_active(),
+        };
+        (!load.is_empty()).then_some(load)
+    }
+}
+
+struct CachedLoad {
+    observed_at_unix_ms: u64,
+    load: Option<MachineLoad>,
+}
 
 /// Which listener a request came in on. Pairing and client management are a
 /// LAN act, so they are served only on the LAN surface; the tailnet surface
@@ -81,6 +113,8 @@ pub struct Daemon {
     nonces: Arc<Mutex<HashMap<String, u64>>>,
     runs: Arc<RunManager>,
     offloop_in_flight: Arc<AtomicUsize>,
+    load_probe: Arc<dyn LoadProbe>,
+    load_cache: Mutex<Option<CachedLoad>>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -353,6 +387,8 @@ impl Daemon {
             nonces: Arc::new(Mutex::new(HashMap::new())),
             runs,
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
+            load_probe: Arc::new(SystemLoadProbe),
+            load_cache: Mutex::new(None),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -422,6 +458,13 @@ impl Daemon {
     /// Barge account and host environment.
     pub fn with_runs(mut self, runs: Arc<RunManager>) -> Self {
         self.runs = runs;
+        self
+    }
+
+    /// Replace how the daemon samples live load metrics for `GET /v1/state`.
+    pub fn with_load_probe(mut self, probe: Arc<dyn LoadProbe>) -> Self {
+        self.load_probe = probe;
+        self.load_cache = Mutex::new(None);
         self
     }
 
@@ -898,10 +941,31 @@ impl Daemon {
         self.auth_context().authorize(peer)
     }
 
+    fn sampled_load(&self, now_unix_ms: u64) -> Option<MachineLoad> {
+        let mut cache = lock(&self.load_cache);
+        if let Some(entry) = cache.as_ref() {
+            if now_unix_ms >= entry.observed_at_unix_ms
+                && now_unix_ms - entry.observed_at_unix_ms < LOAD_CACHE_TTL_MS
+            {
+                return entry.load.clone();
+            }
+        }
+        let sampled = self
+            .load_probe
+            .sample(&self.controller)
+            .filter(|load| !load.is_empty());
+        *cache = Some(CachedLoad {
+            observed_at_unix_ms: now_unix_ms,
+            load: sampled.clone(),
+        });
+        sampled
+    }
+
     fn state_answer(&self) -> Answer {
+        let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
         let tailnet = self.tailnet_identity();
-        let state = State::new(PowerState::Awake, self.clock.now_unix_ms())
+        let state = State::new(PowerState::Awake, now)
             .with_pending(self.controller.pending())
             .with_machine_id(self.state.machine_id().to_string())
             .with_mac(info.mac)
@@ -909,7 +973,8 @@ impl Daemon {
             .with_tailscale(
                 tailnet.as_ref().and_then(|node| node.dns_name.clone()),
                 tailnet.and_then(|node| node.ipv4),
-            );
+            )
+            .with_load(self.sampled_load(now));
         Ok((200, encode(&state)?))
     }
 

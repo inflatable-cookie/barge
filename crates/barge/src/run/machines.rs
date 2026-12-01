@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::machine_state::{self, HoldRecord, LeaseRecord, MachineState, SlotRecord, Unavailable};
+use super::placement::{self, CandidateNote, RemoteStateProbe};
 use super::targets::{validate_machine, Targets};
 use super::wait::{Queue, Waiter};
 use super::{DenyReason, Platform, RunOwner, RunRequest, Waiting};
@@ -15,6 +16,16 @@ use crate::lease_owner::{CheckoutLocation, OwnerState};
 use crate::{root, Barge, Error, Result};
 
 const POLL: Duration = Duration::from_millis(20);
+
+pub(super) struct RemotePreviewOutcome<'a> {
+    pub(super) machine: std::result::Result<(&'a str, String), Unavailable>,
+    pub(super) candidates: Vec<CandidateNote>,
+}
+
+pub(super) struct RemoteResolveOutcome {
+    pub(super) lease: std::result::Result<(MachineLease, String), Unavailable>,
+    pub(super) candidates: Vec<CandidateNote>,
+}
 
 /// One reserved remote slot. Dropping the lease releases its cooperative hold.
 #[derive(Debug)]
@@ -205,14 +216,34 @@ impl Barge {
         &self,
         request: &'a RunRequest,
         targets: &'a Targets,
-    ) -> Result<std::result::Result<&'a str, Unavailable>> {
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<RemotePreviewOutcome<'a>> {
         let mut matching = targets.matching_remote(request).peekable();
         if matching.peek().is_none() {
-            return Ok(Err(Unavailable::NoMatch));
+            return Ok(RemotePreviewOutcome {
+                machine: Err(Unavailable::NoMatch),
+                candidates: Vec::new(),
+            });
         }
-        Ok(MachineState::read(self.state_dir())?
-            .select(matching, &request.source.repo, request.needs.display)
-            .map(|(target, _)| target.machine.as_str()))
+        let records = MachineState::read(self.state_dir())?;
+        let eval = placement::evaluate_remotes(
+            &records,
+            matching,
+            &request.source.repo,
+            request.needs.display,
+            probe,
+        );
+        let machine = match eval.selected {
+            Some(selected) => {
+                let why = placement::explain_remote(&selected);
+                Ok((selected.target.machine.as_str(), why))
+            }
+            None => Err(eval.unavailable),
+        };
+        Ok(RemotePreviewOutcome {
+            machine,
+            candidates: eval.candidates,
+        })
     }
 
     pub(super) fn resolve_remote(
@@ -221,36 +252,52 @@ impl Barge {
         targets: &mut Targets,
         wait: Duration,
         progress: &mut dyn FnMut(Waiting),
-    ) -> Result<(std::result::Result<MachineLease, Unavailable>, Duration)> {
+        probe: &dyn RemoteStateProbe,
+        host_fallback_on_clear: bool,
+    ) -> Result<(RemoteResolveOutcome, Duration)> {
         if targets.matching_remote(request).next().is_none() {
-            return Ok((Err(Unavailable::NoMatch), Duration::ZERO));
+            return Ok((
+                RemoteResolveOutcome {
+                    lease: Err(Unavailable::NoMatch),
+                    candidates: Vec::new(),
+                },
+                Duration::ZERO,
+            ));
         }
 
         self.core.ensure_writable()?;
         let mut outcome = {
             let _lock = self.core.state.lock()?;
-            self.try_machine_lease(request, targets)?
+            self.try_machine_lease(request, targets, probe)?
         };
         let started = Instant::now();
         let mut waiter = None;
-        while let Err(Unavailable::Full { machine }) = &outcome {
+        while matches!(
+            outcome.lease,
+            Err(Unavailable::Full { .. } | Unavailable::Filtered { .. })
+        ) {
             if started.elapsed() >= wait {
                 break;
             }
-            Waiter::report(
-                &mut waiter,
-                self.state_dir(),
-                Queue::Machine,
-                machine,
-                progress,
-            );
+            if host_fallback_on_clear && !self.core.os.host_load().is_critical() {
+                break;
+            }
+            if let Err(Unavailable::Full { machine }) = &outcome.lease {
+                Waiter::report(
+                    &mut waiter,
+                    self.state_dir(),
+                    Queue::Machine,
+                    machine,
+                    progress,
+                );
+            }
             let remaining = wait.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 break;
             }
             std::thread::sleep(POLL.min(remaining));
             if let Some(_lock) = self.core.state.try_lock()? {
-                outcome = self.try_machine_lease(request, targets)?;
+                outcome = self.try_machine_lease(request, targets, probe)?;
             }
         }
         Ok((outcome, started.elapsed()))
@@ -261,18 +308,27 @@ impl Barge {
         &self,
         request: &RunRequest,
         targets: &mut Targets,
-    ) -> Result<std::result::Result<MachineLease, Unavailable>> {
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<RemoteResolveOutcome> {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
-        let (target, slot) = match records.select(
+        let eval = placement::evaluate_remotes(
+            &records,
             targets.matching_remote(request),
             &request.source.repo,
             request.needs.display,
-        ) {
-            Ok(choice) => choice,
-            Err(unavailable) => return Ok(Err(unavailable)),
+            probe,
+        );
+        let Some(selected) = eval.selected else {
+            return Ok(RemoteResolveOutcome {
+                lease: Err(eval.unavailable),
+                candidates: eval.candidates,
+            });
         };
+        let why = placement::explain_remote(&selected);
+        let target = selected.target;
+        let slot = selected.slot;
         let machine = &target.machine;
         request.owner.validate()?;
         match request.owner.state(self, None)? {
@@ -304,14 +360,20 @@ impl Barge {
             machine_state::remove_hold(state, &id);
             return Err(error);
         }
-        Ok(Ok(MachineLease {
-            id,
-            machine: machine.to_owned(),
-            slot,
-            platform: target.platform.clone(),
-            state_dir: state.to_owned(),
-            _hold: hold,
-        }))
+        Ok(RemoteResolveOutcome {
+            lease: Ok((
+                MachineLease {
+                    id,
+                    machine: machine.to_owned(),
+                    slot,
+                    platform: target.platform.clone(),
+                    state_dir: state.to_owned(),
+                    _hold: hold,
+                },
+                why,
+            )),
+            candidates: eval.candidates,
+        })
     }
 }
 
@@ -319,6 +381,9 @@ impl Unavailable {
     pub(super) fn denial(&self) -> Option<DenyReason> {
         match self {
             Self::Full { .. } => Some(DenyReason::MachinesFull),
+            Self::Filtered { detail } => Some(DenyReason::MachinesFiltered {
+                detail: detail.clone(),
+            }),
             Self::Held => Some(DenyReason::MachinesHeld),
             Self::NoMatch => None,
         }

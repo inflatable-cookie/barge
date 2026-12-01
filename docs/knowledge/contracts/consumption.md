@@ -143,9 +143,10 @@ have `bytes: null`.
 
 The preview uses `kind: "remote"` with `machine`, `kind: "local_native"`,
 `kind: "local_display"`, `kind: "local_container"` with `profile`, or `kind: "denied"` with `reason`.
+Every resolution carries a short human-readable `why` string and optional per-candidate notes in `candidates`.
 Denial is a successful preview. Its reason has a `kind` of
 `"no_matching_platform"`, `"unmet_capability"`, `"fallback_forbidden"`,
-`"machines_full"` or `"machines_held"`. The library's leased resolution can
+`"machines_full"`, `"machines_held"`, or `"machines_filtered"` (with `detail` naming the active filter). The library's leased resolution can
 also report `"profile_full"` with `profile`, `max`, and `active`. Display
 denials use `"no_display_available"` with `detail` equal to `"host_locked"`,
 `"host_busy"`, or `"no_display_target"`.
@@ -240,7 +241,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string` |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load` |
+| `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |
 | `worktree-pool` | `repo: string`, `pool: string`, `warm: int`, `max: int`, `location?: string`, `unavailable?: string`, `roots: [worktree-root]` |
@@ -252,7 +254,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `container-ending` | `reason: string`, `remove_volumes: bool` |
 | `machine-lease-status` | `id: string`, `machine: string`, `slot: int`, `repo: string`, `owner: container-owner`, `ended: string?` |
 | `machine-hold` | `machine: string`, `reason: string?` |
-| `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial` |
+| `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial`, `why: string`, `candidates?: [run-candidate]` |
+| `run-candidate` | `target: string`, `status: string`, `note: string` |
 | `run-denial` | `kind: string`, `detail?: string` |
 | `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string` |
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |

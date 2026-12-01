@@ -22,6 +22,7 @@ The operator puts `run-targets.json` in the account state directory beside
   ],
   "remote": [
     {"machine": "bazzite", "platform": "linux-x86_64", "max": 2,
+     "min_available_gib": 7.5, "when_user_active": "skip",
      "capabilities": {"cores": 16, "memory_gib": 30, "gpu": true, "vram_gib": 8, "display": true}}
   ]
 }
@@ -35,7 +36,11 @@ declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch
 alias. The result record keeps the declared `darwin` platform.
 The library treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
-GiB. Positive VRAM requirements also require `gpu: true`. Each lease uses one
+GiB. Positive VRAM requirements also require `gpu: true`. Remote targets also
+accept optional `min_available_gib` (non-negative float, defaulting to
+`memory_gib / max / 2`, or no floor when `memory_gib` is absent) and
+`when_user_active` (`"skip"` or `"allow"`, defaulting to `"skip"`). Both are
+validated when `run-targets.json` is loaded. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
 on that machine, even when it has more than one slot.
 
@@ -104,33 +109,57 @@ run once admitted.
 
 For requests without a display, `local_allowed` uses this order:
 
-1. A remote machine that matches the platform and capabilities and has a free
-   slot. Sleeping machines are eligible. Slots last reserved for the same
-   repository are preferred across machines. Barge breaks ties by declaration
-   order, then slot number.
+1. A remote machine that matches the platform and capabilities, has a free
+   slot, is not held, and passes the hard live-state filters:
+   - available memory is at or above the target's `min_available_gib` floor
+     (default `memory_gib / max / 2`, or no floor when `memory_gib` is absent);
+   - memory pressure is below 10% (`some avg10` < 0.10 on Linux, or neither
+     `warn` nor `critical` on macOS);
+   - `user_active` is not true when `when_user_active` is `"skip"` (the
+     default).
+   A sleeping or unreachable machine has no live state, so it passes the
+   filters and is woken on execution. An older daemon that omits `load` also
+   passes and places by slots alone. Eligible remotes are ranked by: awake over
+   asleep, then a warm slot last reserved for the same repository, then memory
+   headroom above the floor, then lowest 1-minute load per core, then static
+   capabilities, then declaration order and slot number.
 2. With local fallback allowed, the native host if it matches. The running
    binary supplies the OS and architecture. Barge compares minimum cores
    with parallelism available to the process and minimum memory with total
    host memory. An unavailable measurement cannot meet a positive minimum.
    A host that matches and meets the needs is taken at once when no machine
-   in step 1 is free, so it does not wait for a busy machine.
+   in step 1 qualifies, unless the host reports critical memory pressure
+   (macOS `kern.memorystatus_vm_pressure_level` critical), which counts as
+   "not now" and allows waiting up to the requested capacity wait for a remote
+   or pressure relief. The host stays the floor: a matching run is never
+   stranded when no remote can take it.
 3. The first matching managed local container profile in file order.
    Container placement uses the declared platform and worker capacity.
 4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
 
-`remote_only` stops after the remote attempt. `local_only` skips directly to
+`remote_only` stops after the remote attempt and never falls back; when every
+matching remote is dropped by a live-state filter, it is denied as
+`machines_filtered` naming the filter. `local_only` skips directly to
 the native host and then the first matching managed local container profile;
 its denial reflects local placement only. Both local paths leave GPU and
 positive VRAM requirements unmet.
 
-When all eligible unheld machines are full, `run_resolve` waits up to the
-requested capacity wait before trying local fallback, unless the host takes
-over as step 2 describes. A matching host never waits for a busy machine. If all
-matching machines are held, the resolver can fall back immediately.
+Every `Resolution` and `RunPreview` carries a short `why` explanation (for
+example `bazzite: 1 of 2 free, 21 GiB available` or `host: bazzite skipped
+(user active), host 9 GiB available`) plus per-candidate notes in JSON.
+`barge run resolve` prints `why` in human output.
 
-"Free" here means an unleased slot on an unheld machine. Barge does not probe
-reachability while resolving. A machine that is asleep or unreachable is found
-when the run starts, and the initiator then decides whether to fall back, as
+When all eligible unheld machines are full or filtered, `run_resolve` waits up
+to the requested capacity wait before trying local fallback, unless the host
+takes over as step 2 describes. A matching host without critical memory
+pressure never waits for a busy machine. If all matching machines are held, the
+resolver can fall back immediately.
+
+"Free" here means an unleased slot on an unheld machine. Callers that pass a
+`RemoteStateProbe` (such as `barge_machine::DaemonStateProbe`, used by the CLI)
+supply live `GET /v1/state` facts; without one, placement uses slots alone. A
+machine that is asleep or unreachable is woken when the run starts, and the
+initiator then decides whether to fall back, as
 [remote execution](#remote-execution) describes. Display requests keep their
 own rules under [display](#resolution-order), and the host-first step does not
 apply to them. A local container
@@ -140,7 +169,7 @@ same process. Position starts at one and can change as other callers leave.
 All processes compete for capacity through the account lock.
 
 `barge run resolve --json < request.json` previews immediate placement. A
-remote preview accounts for current slots and holds. A container preview
+remote preview accounts for current slots, holds and live state. A container preview
 names the profile. Preview takes no lease and does not wait. See the
 [JSON contract](contracts/consumption.md#run-documents).
 

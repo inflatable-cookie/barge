@@ -16,8 +16,40 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Live memory, CPU load and interactive session state reported by `barged`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineLoad {
+    /// Available memory in bytes (`/proc/meminfo` `MemAvailable` on Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_available_bytes: Option<u64>,
+    /// Total physical memory in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_total_bytes: Option<u64>,
+    /// Memory pressure as a fraction in `[0.0, 1.0]` (Linux PSI `some avg10` / 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_pressure: Option<f64>,
+    /// 1-minute load average divided by online CPU cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_per_core: Option<f64>,
+    /// True when a seated graphical session is active, unlocked and not idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_active: Option<bool>,
+}
+
+impl MachineLoad {
+    /// True when no live load field could be read.
+    pub fn is_empty(&self) -> bool {
+        self.mem_available_bytes.is_none()
+            && self.mem_total_bytes.is_none()
+            && self.mem_pressure.is_none()
+            && self.load_per_core.is_none()
+            && self.user_active.is_none()
+    }
+}
+
 /// Machine state reported by `barged`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     /// The document's schema, [`STATE_SCHEMA`].
@@ -43,6 +75,9 @@ pub struct State {
     /// The node's tailnet IPv4 address, when `barged` serves there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_ip: Option<Ipv4Addr>,
+    /// Live memory, CPU load and interactive session state, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<MachineLoad>,
 }
 
 impl State {
@@ -58,7 +93,14 @@ impl State {
             broadcast: None,
             tailscale_name: None,
             tailscale_ip: None,
+            load: None,
         }
+    }
+
+    /// Record live memory, load and user-activity metrics.
+    pub fn with_load(mut self, load: Option<MachineLoad>) -> Self {
+        self.load = load.filter(|entry| !entry.is_empty());
+        self
     }
 
     /// Record the node's tailnet identity, when `barged` serves on the tailnet.

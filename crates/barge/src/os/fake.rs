@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-use super::{canonical_uuid, Os};
+use super::{canonical_uuid, HostLoad, Os};
 
 /// One mount the fake reports.
 #[derive(Debug, Clone)]
@@ -16,10 +16,11 @@ struct FakeVolume {
     free_bytes: u64,
 }
 
-/// A platform seam whose mounts, identities and free space are set by the test.
+/// A platform seam whose mounts, identities, free space and host load are set by the test.
 #[derive(Debug, Clone, Default)]
 pub struct FakeOs {
     volumes: Arc<Mutex<Vec<FakeVolume>>>,
+    host_load: Arc<Mutex<HostLoad>>,
 }
 
 impl FakeOs {
@@ -86,6 +87,15 @@ impl FakeOs {
             .map(|volume| volume.free_bytes)
     }
 
+    /// Set the live host load returned by [`Os::host_load`].
+    pub fn set_host_load(&self, load: HostLoad) {
+        let mut slot = self
+            .host_load
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = load;
+    }
+
     fn lookup(&self, path: &Path) -> Option<FakeVolume> {
         let volumes = self
             .volumes
@@ -114,5 +124,12 @@ impl Os for FakeOs {
             .ok_or_else(|| {
                 Error::not_found(format!("no fake volume is mounted at {}", path.display()))
             })
+    }
+
+    fn host_load(&self) -> HostLoad {
+        self.host_load
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 }
