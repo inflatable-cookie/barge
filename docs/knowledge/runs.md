@@ -133,6 +133,13 @@ For requests without a display, `local_allowed` uses this order:
    "not now" and allows waiting up to the requested capacity wait for a remote
    or pressure relief. The host stays the floor: a matching run is never
    stranded when no remote can take it.
+
+   A caller that supplies host capacity (`run_resolve_with_capacity`) gates
+   the host with it. The host is taken only while the run holds a reservation
+   from that capacity, and a host under critical pressure takes none. The run
+   waits for whichever comes first, a free remote slot or a reservation. When
+   the wait expires, the host takes the run without a reservation, so the
+   caller's own queue admits it.
 3. The first matching managed local container profile in file order.
    Container placement uses the declared platform and worker capacity.
 4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
@@ -151,15 +158,17 @@ example `bazzite: 1 of 2 free, 21 GiB available` or `host: bazzite skipped
 
 When all eligible unheld machines are full or filtered, `run_resolve` waits up
 to the requested capacity wait before trying local fallback, unless the host
-takes over as step 2 describes. A matching host without critical memory
-pressure never waits for a busy machine. If all matching machines are held, the
-resolver can fall back immediately.
+takes over as step 2 describes. Without host capacity, a matching host without
+critical memory pressure never waits for a busy machine. With host capacity, the
+run waits for a remote slot or a reservation as step 2 describes. If all
+matching machines are held, the resolver can fall back immediately.
 
 "Free" here means an unleased slot on an unheld machine. `barge` itself
 performs no network I/O (`Barge::run_resolve` and `Barge::run_preview` place by
 slots alone); consumers with remote `barged` machines use
 `barge_machine::run_resolve` / `barge_machine::run_preview` (or pass
-`barge_machine::DaemonStateProbe` to `run_resolve_with_probe`) so live
+`barge_machine::DaemonStateProbe` to `run_resolve_with_probe`, or use
+`barge_machine::run_resolve_with_capacity` with host capacity) so live
 `GET /v1/state` facts are sampled outside the account lock before slot
 selection and lease publication. A
 machine that is asleep or unreachable is woken when the run starts, and the

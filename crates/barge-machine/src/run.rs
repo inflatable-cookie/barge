@@ -10,9 +10,9 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
-    missing_outputs, validate_outputs, LogRef, MachineLease, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult,
-    RunSourceMode, RunStage, Waiting,
+    missing_outputs, validate_outputs, HostCapacity, LogRef, MachineLease, RemoteLiveState,
+    RemoteLoad, RemoteStateProbe, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest,
+    RunResult, RunSourceMode, RunStage, Waiting,
 };
 use sha2::{Digest, Sha256};
 
@@ -97,6 +97,19 @@ pub fn run_resolve(
 ) -> barge::Result<Resolution> {
     let probe = DaemonStateProbe::new(barge.state_dir());
     barge.run_resolve_with_probe(request, wait, progress, &probe)
+}
+
+/// Like [`run_resolve`], with the caller's host capacity gating host placement.
+/// `None` behaves exactly as [`run_resolve`] does.
+pub fn run_resolve_with_capacity(
+    barge: &barge::Barge,
+    request: &RunRequest,
+    wait: Option<Duration>,
+    progress: &mut dyn FnMut(Waiting),
+    capacity: Option<&dyn HostCapacity>,
+) -> barge::Result<Resolution> {
+    let probe = DaemonStateProbe::new(barge.state_dir());
+    barge.run_resolve_with_capacity(request, wait, progress, &probe, capacity)
 }
 
 /// Preview a platform run with live remote machine state probed from `barged`.
