@@ -6,6 +6,7 @@ mod display_choice;
 mod machine_state;
 mod machines;
 mod outputs;
+mod platform;
 mod targets;
 mod wait;
 
@@ -36,10 +37,13 @@ pub use machines::{
 pub use outputs::{
     missing_outputs, validate_output_path, validate_outputs, OutputRecord, OutputSpec, OutputStatus,
 };
+pub use platform::PlatformConstraint;
 
 /// A request for a platform and its minimum capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRequest {
+    /// Omitted means `local`.
+    #[serde(default)]
     pub platform: PlatformConstraint,
     #[serde(default)]
     pub needs: Capabilities,
@@ -64,41 +68,9 @@ pub struct RunRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlatformConstraint {
-    Exact { os: String, arch: String },
-    Os(String),
-    Any,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Platform {
     pub os: String,
     pub arch: String,
-}
-
-impl PlatformConstraint {
-    pub fn matches(&self, platform: &Platform) -> bool {
-        self.matches_target(&platform.os, Some(&platform.arch))
-    }
-
-    fn matches_target(&self, target_os: &str, target_arch: Option<&str>) -> bool {
-        match self {
-            Self::Exact { os, arch } => {
-                os == target_os && target_arch.map(canonical_arch) == Some(canonical_arch(arch))
-            }
-            Self::Os(os) => os == target_os,
-            Self::Any => true,
-        }
-    }
-}
-
-fn canonical_arch(arch: &str) -> &str {
-    match arch {
-        "arm64" => "aarch64",
-        "amd64" => "x86_64",
-        arch => arch,
-    }
 }
 
 /// Lower bounds on a target's resources. Start with `Default::default()`
@@ -263,6 +235,14 @@ pub struct AreaUse {
     pub bytes: u64,
 }
 
+/// The request as the host display alone would see it.
+fn host_only(request: &RunRequest) -> RunRequest {
+    RunRequest {
+        fallback: Fallback::LocalOnly,
+        ..request.clone()
+    }
+}
+
 impl Barge {
     /// Resolve a run and hold a worker lease for a remote machine or local
     /// container. `None` returns immediately when full.
@@ -290,6 +270,9 @@ impl Barge {
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
     ) -> Result<Resolution> {
+        if request.platform == PlatformConstraint::Local {
+            return self.resolve_local(request, wait, progress, lock, choice);
+        }
         let mut targets = Targets::read(self.state_dir())?;
         if request.needs.display {
             return self.resolve_display(request, targets, wait, progress, lock, choice);
@@ -297,8 +280,14 @@ impl Barge {
         let (unavailable, waited) = if request.fallback == Fallback::LocalOnly {
             (Unavailable::NoMatch, Duration::ZERO)
         } else {
-            let (remote, waited) =
-                self.resolve_remote(request, &mut targets, wait.unwrap_or_default(), progress)?;
+            // A host that matches and meets the needs runs the work now rather
+            // than wait for a busy machine. A free machine still wins above.
+            let wait = if self.host_takes_over(request) {
+                Duration::ZERO
+            } else {
+                wait.unwrap_or_default()
+            };
+            let (remote, waited) = self.resolve_remote(request, &mut targets, wait, progress)?;
             let unavailable = match remote {
                 Ok(lease) => return Ok(Resolution::Remote { lease }),
                 Err(unavailable) => unavailable,
@@ -362,6 +351,9 @@ impl Barge {
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
     ) -> Result<RunPreview> {
+        if request.platform == PlatformConstraint::Local {
+            return self.preview_local(request, lock, choice);
+        }
         let targets = Targets::read(self.state_dir())?;
         if request.needs.display {
             return self.preview_display(request, &targets, lock, choice);
@@ -385,6 +377,76 @@ impl Barge {
                 FallbackPlacement::Container(profile) => RunPreview::LocalContainer { profile },
             },
         )
+    }
+
+    /// `local` runs on this machine. Without a display need it takes no lease
+    /// and reads no targets. With one, it considers only the host display, as
+    /// `Fallback::LocalOnly` does. Unlike `LocalOnly`, it never uses a container.
+    fn resolve_local(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+    ) -> Result<Resolution> {
+        if request.fallback == Fallback::RemoteOnly {
+            return Ok(Resolution::Denied {
+                reason: DenyReason::FallbackForbidden,
+            });
+        }
+        if request.needs.display {
+            let targets = Targets::read(self.state_dir())?;
+            return self.resolve_display(
+                &host_only(request),
+                targets,
+                wait,
+                progress,
+                lock,
+                choice,
+            );
+        }
+        Ok(if request.needs.met_by_host() {
+            Resolution::LocalNative
+        } else {
+            Resolution::Denied {
+                reason: DenyReason::UnmetCapability,
+            }
+        })
+    }
+
+    fn preview_local(
+        &self,
+        request: &RunRequest,
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+    ) -> Result<RunPreview> {
+        if request.fallback == Fallback::RemoteOnly {
+            return Ok(RunPreview::Denied {
+                reason: DenyReason::FallbackForbidden,
+            });
+        }
+        if request.needs.display {
+            let targets = Targets::read(self.state_dir())?;
+            return self.preview_display(&host_only(request), &targets, lock, choice);
+        }
+        Ok(if request.needs.met_by_host() {
+            RunPreview::LocalNative
+        } else {
+            RunPreview::Denied {
+                reason: DenyReason::UnmetCapability,
+            }
+        })
+    }
+
+    /// Whether the host takes a local-allowed request now, instead of waiting
+    /// for a busy matching machine.
+    fn host_takes_over(&self, request: &RunRequest) -> bool {
+        request.fallback == Fallback::LocalAllowed
+            && request
+                .platform
+                .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
+            && request.needs.met_by_host()
     }
 
     fn fallback_placement(

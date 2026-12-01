@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use barge::run::{
-    DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason, Resolution, RunPreview,
-    RunRequest,
+    DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason, PlatformConstraint,
+    Resolution, RunPreview, RunRequest,
 };
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{fetch_log, fetch_output, run_remote_with_cancel, OutputSelector, RunEvent};
@@ -16,9 +16,13 @@ use crate::machine::machine_error;
 use crate::output::document;
 
 pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
-    match arguments {
-        [command] if command == "resolve" => resolve(json),
-        [command] if command == "remote" => remote(json),
+    let (platform, arguments) = take_platform(arguments)?;
+    match arguments.as_slice() {
+        [command] if command == "resolve" => resolve(json, platform),
+        [command] if command == "remote" => remote(json, platform),
+        _ if platform.is_some() => Err(Error::usage(
+            "--platform applies to run resolve and run remote",
+        )),
         [command, reference] if command == "log" && !json => log(reference),
         [command, reference, path, dest] if command == "output" => {
             output(reference, path, dest, json)
@@ -30,13 +34,45 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     }
 }
 
-fn read_request() -> Result<RunRequest> {
-    serde_json::from_reader(std::io::stdin().lock())
-        .map_err(|error| Error::usage(format!("cannot read run request from stdin: {error}")))
+/// Split a `--platform` option, in either `--platform VALUE` or
+/// `--platform=VALUE` form, from the subcommand's arguments.
+fn take_platform(arguments: &[String]) -> Result<(Option<PlatformConstraint>, Vec<String>)> {
+    let mut platform = None;
+    let mut rest = Vec::with_capacity(arguments.len());
+    let mut iter = arguments.iter();
+    while let Some(argument) = iter.next() {
+        let value = if argument == "--platform" {
+            Some(
+                iter.next()
+                    .ok_or_else(|| Error::usage("--platform needs a platform"))?
+                    .as_str(),
+            )
+        } else {
+            argument.strip_prefix("--platform=")
+        };
+        match value {
+            Some(value) => {
+                if platform.replace(value.parse()?).is_some() {
+                    return Err(Error::usage("--platform may be given once"));
+                }
+            }
+            None => rest.push(argument.clone()),
+        }
+    }
+    Ok((platform, rest))
 }
 
-fn resolve(json: bool) -> Result<()> {
-    let request = read_request()?;
+fn read_request(platform: Option<PlatformConstraint>) -> Result<RunRequest> {
+    let mut request: RunRequest = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|error| Error::usage(format!("cannot read run request from stdin: {error}")))?;
+    if let Some(platform) = platform {
+        request.platform = platform;
+    }
+    Ok(request)
+}
+
+fn resolve(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
+    let request = read_request(platform)?;
     let preview = Barge::open_read_only()?.run_preview(&request)?;
     if json {
         return document(
@@ -82,8 +118,8 @@ extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-fn remote(json: bool) -> Result<()> {
-    let mut request = read_request()?;
+fn remote(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
+    let mut request = read_request(platform)?;
     request.fallback = Fallback::RemoteOnly;
     // SAFETY: the handler only writes to an atomic and can run on any thread.
     let handler =

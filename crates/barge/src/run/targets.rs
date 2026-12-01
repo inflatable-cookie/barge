@@ -120,8 +120,12 @@ impl Targets {
                 .map_err(|error| invalid(&path, error))?;
             let mut matches = false;
             for platform in &target.platforms {
-                let (os, arch) = platform_parts(platform).map_err(|error| invalid(&path, error))?;
-                matches |= constraint.matches_target(os, (arch != "any").then_some(arch));
+                let (os, arch) = match container_platform(platform) {
+                    Ok(ContainerPlatform::Exact { os, arch }) => (os, Some(arch)),
+                    Ok(ContainerPlatform::Os(os)) => (os, None),
+                    Err(error) => return Err(invalid(&path, error)),
+                };
+                matches |= constraint.matches_target(&os, arch.as_deref());
             }
             if matches {
                 matching.push(&target.profile);
@@ -153,27 +157,32 @@ fn invalid(path: &Path, error: impl std::fmt::Display) -> Error {
     Error::unknown_state(format!("invalid {}: {error}", path.display()))
 }
 
-fn platform_parts(platform: &str) -> Result<(&str, &str)> {
-    let (os, arch) = platform
-        .split_once('-')
-        .ok_or_else(|| Error::usage(format!("expected os-arch, found {platform:?}")))?;
-    validate_name("platform OS", os)?;
-    validate_name("platform architecture", arch)?;
-    Ok((os, arch))
+/// A container profile's platforms: an `os-arch` pair, or an OS with any
+/// architecture. Targets use the same grammar as requests.
+enum ContainerPlatform {
+    Exact { os: String, arch: String },
+    Os(String),
+}
+
+fn container_platform(platform: &str) -> Result<ContainerPlatform> {
+    match platform.parse::<PlatformConstraint>()? {
+        PlatformConstraint::Exact { os, arch } => Ok(ContainerPlatform::Exact { os, arch }),
+        PlatformConstraint::Os(os) => Ok(ContainerPlatform::Os(os)),
+        _ => Err(Error::usage(format!(
+            "container platform {platform:?} needs an OS, such as linux-any"
+        ))),
+    }
 }
 
 fn remote_platform<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> std::result::Result<Platform, D::Error> {
     let platform = String::deserialize(input)?;
-    let (os, arch) = platform_parts(&platform).map_err(serde::de::Error::custom)?;
-    if arch == "any" {
-        return Err(serde::de::Error::custom(
-            "remote target needs a concrete architecture",
-        ));
+    match platform.parse::<PlatformConstraint>() {
+        Ok(PlatformConstraint::Exact { os, arch }) => Ok(Platform { os, arch }),
+        Ok(_) => Err(serde::de::Error::custom(
+            "remote target needs a concrete os-arch platform",
+        )),
+        Err(error) => Err(serde::de::Error::custom(error)),
     }
-    Ok(Platform {
-        os: os.to_owned(),
-        arch: arch.to_owned(),
-    })
 }
