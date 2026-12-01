@@ -441,8 +441,9 @@ fn compare_eligible(
     display: bool,
     any_live_load: bool,
 ) -> Ordering {
-    if display {
-        // Display runs preserve warm-slot preference, then declaration order, then slot.
+    if display || !any_live_load {
+        // Display runs and daemons without a `load` block preserve the original
+        // slot-only ordering: warm slot, then declaration order, then slot.
         return b
             .warm
             .cmp(&a.warm)
@@ -450,28 +451,22 @@ fn compare_eligible(
             .then_with(|| a.slot.cmp(&b.slot));
     }
     // 1. Awake beats asleep.
-    let order = awake_rank(&b.live)
+    awake_rank(&b.live)
         .cmp(&awake_rank(&a.live))
         // 2. Warm slot for same repo beats cold slot.
-        .then_with(|| b.warm.cmp(&a.warm));
-    let order = if any_live_load {
-        order
-            // 3. Higher memory headroom above floor wins.
-            .then_with(|| b.headroom_bytes.cmp(&a.headroom_bytes))
-            // 4. Lower load per core wins (Some beats None).
-            .then_with(|| match (a.load_per_core, b.load_per_core) {
-                (Some(la), Some(lb)) => la.total_cmp(&lb),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            })
-            // 5. Higher static capabilities break ties when live state is active.
-            .then_with(|| b.target.static_rank().cmp(&a.target.static_rank()))
-    } else {
-        order
-    };
-    // 6. Declaration order, then slot number.
-    order
+        .then_with(|| b.warm.cmp(&a.warm))
+        // 3. Higher memory headroom above floor wins.
+        .then_with(|| b.headroom_bytes.cmp(&a.headroom_bytes))
+        // 4. Lower load per core wins (Some beats None).
+        .then_with(|| match (a.load_per_core, b.load_per_core) {
+            (Some(la), Some(lb)) => la.total_cmp(&lb),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        // 5. Higher static capabilities break ties when live state is active.
+        .then_with(|| b.target.static_rank().cmp(&a.target.static_rank()))
+        // 6. Declaration order, then slot number.
         .then_with(|| a.index.cmp(&b.index))
         .then_with(|| a.slot.cmp(&b.slot))
 }

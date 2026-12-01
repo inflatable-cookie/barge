@@ -2177,3 +2177,149 @@ fn host_critical_pressure_with_no_matching_remote_waits_for_clear_or_floor() {
         res.why()
     );
 }
+
+#[test]
+fn hold_released_during_another_probe_is_probed_before_leasing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use barge::run::{RemoteLiveState, RemoteLoad, RemoteStateProbe};
+
+    struct SynchronizedProbe {
+        other_entered: Arc<Barrier>,
+        other_release: Arc<Barrier>,
+        bazzite_probes: Arc<AtomicUsize>,
+    }
+
+    impl RemoteStateProbe for SynchronizedProbe {
+        fn probe(&self, machine: &str) -> RemoteLiveState {
+            if machine == "other" {
+                self.other_entered.wait();
+                self.other_release.wait();
+                return RemoteLiveState::Awake {
+                    load: Some(RemoteLoad {
+                        mem_available_bytes: Some(20 * common::GIB),
+                        user_active: Some(true),
+                        ..Default::default()
+                    }),
+                };
+            }
+            if machine == "bazzite" {
+                self.bazzite_probes.fetch_add(1, Ordering::SeqCst);
+                return RemoteLiveState::Awake {
+                    load: Some(RemoteLoad {
+                        mem_available_bytes: Some(20 * common::GIB),
+                        user_active: Some(true),
+                        ..Default::default()
+                    }),
+                };
+            }
+            RemoteLiveState::Unknown
+        }
+    }
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("bazzite", 1), remote("other", 1)]);
+    // Hold bazzite initially so the first unlocked sample skips it.
+    fixture
+        .barge
+        .machine_hold("bazzite", Some("gaming".to_owned()))
+        .unwrap();
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let other_entered = Arc::new(Barrier::new(2));
+    let other_release = Arc::new(Barrier::new(2));
+    let bazzite_probes = Arc::new(AtomicUsize::new(0));
+    let probe = SynchronizedProbe {
+        other_entered: Arc::clone(&other_entered),
+        other_release: Arc::clone(&other_release),
+        bazzite_probes: Arc::clone(&bazzite_probes),
+    };
+
+    let barge_for_resolve = fixture.barge.clone();
+    let req_for_resolve = requested.clone();
+    let handle = std::thread::spawn(move || {
+        barge_for_resolve
+            .run_resolve_with_probe(&req_for_resolve, None, &mut |_| {}, &probe)
+            .unwrap()
+    });
+
+    // While `other` is being probed, release bazzite's hold so bazzite becomes
+    // eligible before `try_machine_lease` acquires the account lock.
+    other_entered.wait();
+    fixture.barge.machine_release("bazzite").unwrap();
+    other_release.wait();
+
+    let res = handle.join().unwrap();
+    // bazzite must have been probed outside the lock and filtered (user active),
+    // never leased unprobed.
+    assert_eq!(bazzite_probes.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(res, Resolution::LocalNative { .. }),
+        "expected host fallback after probing newly released bazzite, got {res:?}"
+    );
+    assert!(
+        res.why().contains("bazzite skipped (user active)"),
+        "unexpected why: {}",
+        res.why()
+    );
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
+}
+
+#[test]
+fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-awake", 1), remote("sleeper", 1)]);
+
+    // Warm up `sleeper` for this repo by holding `old-awake` first.
+    fixture.barge.machine_hold("old-awake", None).unwrap();
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let lease = machine_lease(resolve(&fixture, &requested));
+    assert_eq!(lease.machine(), "sleeper");
+    fixture.barge.machine_return(lease.id()).unwrap();
+    fixture.barge.machine_release("old-awake").unwrap();
+
+    // Neither daemon reports a `load` block: `old-awake` answers awake without
+    // `load`, while `sleeper` is asleep with the warm same-repo slot.
+    // Slot-only placement must preserve warm-slot preference (`sleeper`).
+    let probe = MapProbe::from_entries([
+        ("old-awake", RemoteLiveState::Awake { load: None }),
+        ("sleeper", RemoteLiveState::Asleep),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "sleeper"),
+        "expected warm sleeper to beat cold old-awake without load block, got {preview:?}"
+    );
+}
+
+#[test]
+fn local_only_does_not_wait_on_host_critical_pressure() {
+    use barge::os::{HostLoad, MemoryPressure};
+
+    let fixture = Fixture::new();
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(2 * common::GIB),
+        pressure_level: Some(MemoryPressure::Critical),
+        ..Default::default()
+    });
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.fallback = Fallback::LocalOnly;
+
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(Duration::from_secs(2)), &mut |_| {})
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "local_only should resolve immediately, waited {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+}

@@ -28,6 +28,14 @@ pub(super) struct RemoteResolveOutcome {
     pub(super) candidates: Vec<CandidateNote>,
 }
 
+enum TryLease {
+    Done(RemoteResolveOutcome),
+    /// One or more matching remotes became free or unheld after the last
+    /// unlocked sample and must be probed outside the account lock before
+    /// evaluating or leasing them.
+    NeedProbe(Vec<String>),
+}
+
 /// One reserved remote slot. Dropping the lease releases its cooperative hold.
 #[derive(Debug)]
 #[must_use]
@@ -271,6 +279,38 @@ impl Barge {
         Ok(placement::sample_remotes(&to_probe, probe))
     }
 
+    /// Sample live state outside the account lock, then lock and lease. If a
+    /// remote became free or unheld while probing, release the lock, probe the
+    /// newly eligible remote(s), and retry before selecting.
+    fn sample_and_try_lease(
+        &self,
+        request: &RunRequest,
+        targets: &mut Targets,
+        probe: &dyn RemoteStateProbe,
+        blocking_lock: bool,
+    ) -> Result<Option<RemoteResolveOutcome>> {
+        let mut live_states = self.sample_remote_states(request, probe)?;
+        loop {
+            let attempt = if blocking_lock {
+                let _lock = self.core.state.lock()?;
+                self.try_machine_lease(request, targets, &live_states)?
+            } else {
+                let Some(_lock) = self.core.state.try_lock()? else {
+                    return Ok(None);
+                };
+                self.try_machine_lease(request, targets, &live_states)?
+            };
+            match attempt {
+                TryLease::Done(outcome) => return Ok(Some(outcome)),
+                TryLease::NeedProbe(missing) => {
+                    for machine in missing {
+                        live_states.insert(machine.clone(), probe.probe(&machine));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn resolve_remote(
         &self,
         request: &RunRequest,
@@ -292,10 +332,14 @@ impl Barge {
 
         self.core.ensure_writable()?;
         let started = Instant::now();
-        let live_states = self.sample_remote_states(request, probe)?;
-        let mut outcome = {
-            let _lock = self.core.state.lock()?;
-            self.try_machine_lease(request, targets, &live_states)?
+        let Some(mut outcome) = self.sample_and_try_lease(request, targets, probe, true)? else {
+            return Ok((
+                RemoteResolveOutcome {
+                    lease: Err(Unavailable::NoMatch),
+                    candidates: Vec::new(),
+                },
+                started.elapsed(),
+            ));
         };
         let mut waiter = None;
         while matches!(
@@ -322,25 +366,35 @@ impl Barge {
                 break;
             }
             std::thread::sleep(POLL.min(remaining));
-            let live_states = self.sample_remote_states(request, probe)?;
-            if let Some(_lock) = self.core.state.try_lock()? {
-                outcome = self.try_machine_lease(request, targets, &live_states)?;
+            if let Some(next) = self.sample_and_try_lease(request, targets, probe, false)? {
+                outcome = next;
             }
         }
         Ok((outcome, started.elapsed()))
     }
 
     // The caller holds the account lock across selection and publication.
-    // All remote live-state probes happen outside this lock in `sample_remote_states`.
+    // All remote live-state probes happen outside this lock in `sample_and_try_lease`.
     fn try_machine_lease(
         &self,
         request: &RunRequest,
         targets: &mut Targets,
         live_states: &BTreeMap<String, RemoteLiveState>,
-    ) -> Result<RemoteResolveOutcome> {
+    ) -> Result<TryLease> {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
+        let missing: Vec<String> = placement::machines_to_probe(
+            &records,
+            targets.matching_remote(request),
+            request.needs.display,
+        )
+        .into_iter()
+        .filter(|machine| !live_states.contains_key(machine))
+        .collect();
+        if !missing.is_empty() {
+            return Ok(TryLease::NeedProbe(missing));
+        }
         let eval = placement::evaluate_remotes(
             &records,
             targets.matching_remote(request),
@@ -349,10 +403,10 @@ impl Barge {
             live_states,
         );
         let Some(selected) = eval.selected else {
-            return Ok(RemoteResolveOutcome {
+            return Ok(TryLease::Done(RemoteResolveOutcome {
                 lease: Err(eval.unavailable),
                 candidates: eval.candidates,
-            });
+            }));
         };
         let why = placement::explain_remote(&selected);
         let target = selected.target;
@@ -388,7 +442,7 @@ impl Barge {
             machine_state::remove_hold(state, &id);
             return Err(error);
         }
-        Ok(RemoteResolveOutcome {
+        Ok(TryLease::Done(RemoteResolveOutcome {
             lease: Ok((
                 MachineLease {
                     id,
@@ -401,7 +455,7 @@ impl Barge {
                 why,
             )),
             candidates: eval.candidates,
-        })
+        }))
     }
 }
 

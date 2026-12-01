@@ -465,13 +465,13 @@ impl Barge {
         };
         let profile = match self.fallback_placement(request, &targets, unavailable)? {
             FallbackPlacement::Native => {
-                // When the host reports critical memory pressure and the caller
-                // supplied a wait budget (including when no remote matched),
-                // wait up to the remaining budget for pressure to clear before
-                // falling back to the host floor.
+                // Only `local_allowed` waits on host critical memory pressure;
+                // `local_only` preserves immediate resolution semantics.
                 let host_load = match wait {
-                    Some(limit) => self.wait_for_host_pressure_clear(limit.saturating_sub(waited)),
-                    None => self.core.os.host_load(),
+                    Some(limit) if request.fallback == Fallback::LocalAllowed => {
+                        self.wait_for_host_pressure_clear(limit.saturating_sub(waited))
+                    }
+                    _ => self.core.os.host_load(),
                 };
                 candidates.push(CandidateNote {
                     target: "host".to_owned(),
