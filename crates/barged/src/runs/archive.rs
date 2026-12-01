@@ -199,13 +199,17 @@ fn parse_and_validate(tar_bytes: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
         let padded_size = size
             .checked_next_multiple_of(BLOCK_SIZE)
             .ok_or_else(|| Error::new("invalid tar archive: entry size overflow"))?;
-        if offset + padded_size > tar_bytes.len() {
-            return Err(Error::new(
-                "invalid tar archive: entry payload extends past end of archive",
-            ));
-        }
-        let data = &tar_bytes[offset..offset + size];
-        offset += padded_size;
+        let end = offset
+            .checked_add(padded_size)
+            .filter(|&end| end <= tar_bytes.len())
+            .ok_or_else(|| {
+                Error::new("invalid tar archive: entry payload extends past end of archive")
+            })?;
+        let data_end = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::new("invalid tar archive: entry size overflow"))?;
+        let data = &tar_bytes[offset..data_end];
+        offset = end;
 
         let typeflag = header[156];
         match typeflag {
@@ -414,7 +418,7 @@ fn parse_pax_records(data: &[u8], overrides: &mut PendingOverrides) -> Result<()
         let record_len: usize = len_str
             .parse()
             .map_err(|_| Error::new("invalid PAX record length"))?;
-        if record_len < space + 2 || cursor + record_len > data.len() {
+        if record_len < space + 2 || record_len > rest.len() {
             return Err(Error::new("PAX record length out of bounds"));
         }
         let record = &rest[space + 1..record_len];
@@ -440,7 +444,9 @@ fn parse_pax_records(data: &[u8], overrides: &mut PendingOverrides) -> Result<()
             }
             _ => {}
         }
-        cursor += record_len;
+        cursor = cursor
+            .checked_add(record_len)
+            .ok_or_else(|| Error::new("PAX record length overflow"))?;
     }
     Ok(())
 }
@@ -570,7 +576,7 @@ mod tests {
         let uid_gid = b"0000000\0";
         header[108..116].copy_from_slice(uid_gid);
         header[116..124].copy_from_slice(uid_gid);
-        let size = if typeflag == b'0' || typeflag == b'\0' {
+        let size = if matches!(typeflag, b'0' | b'\0' | b'x' | b'g' | b'L' | b'K') {
             data.len()
         } else {
             0
@@ -634,5 +640,51 @@ mod tests {
 
     fn tempfile_dir(name: &str) -> barge::testing::TempDir {
         barge::testing::TempDir::new(name).unwrap()
+    }
+
+    fn sign_header(header: &mut [u8; BLOCK_SIZE]) {
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let sum_str = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(sum_str.as_bytes());
+    }
+
+    #[test]
+    fn refuses_oversized_base256_entry_size_without_panicking() {
+        for raw_size in [u64::MAX - 511, u64::MAX] {
+            let mut header = [0_u8; BLOCK_SIZE];
+            header[..8].copy_from_slice(b"huge.bin");
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            header[124] = 0x80;
+            header[128..136].copy_from_slice(&raw_size.to_be_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            sign_header(&mut header);
+
+            let tar = finish_tar(header.to_vec());
+            assert!(validate_archive(&tar).is_err(), "{raw_size:#x}");
+            let dir = tempfile_dir("huge-base256");
+            assert!(unpack_archive(&tar, dir.path()).is_err(), "{raw_size:#x}");
+        }
+    }
+
+    #[test]
+    fn refuses_oversized_pax_record_length_without_panicking() {
+        for record in [
+            format!("{} path=a\n", usize::MAX),
+            format!("6 a=b\n{} path=a\n", usize::MAX - 5),
+            "999999 path=a\n".to_string(),
+        ] {
+            let mut pax = tar_entry("pax", b'x', 0o644, "", record.as_bytes());
+            pax.extend(tar_entry("a.txt", b'0', 0o644, "", b"ok"));
+            let tar = finish_tar(pax);
+            assert!(validate_archive(&tar).is_err(), "{record:?}");
+            let dir = tempfile_dir("huge-pax");
+            assert!(unpack_archive(&tar, dir.path()).is_err(), "{record:?}");
+        }
     }
 }

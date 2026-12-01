@@ -321,24 +321,41 @@ fn create_archive(checkout: &Path, base: &str, limit: usize) -> Result<Vec<u8>> 
         .stdout
         .take()
         .ok_or_else(|| Error::new(ErrorKind::Io, "git archive stdout was not piped"))?;
-    let mut stderr = child.stderr.take();
-    let mut bytes = Vec::new();
-    let read_result = stdout
-        .by_ref()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes);
-    if bytes.len() > limit {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(Error::refused(
-            "run archive and patch exceed the upload size limit",
-        ));
-    }
-    read_result.map_err(|error| io_error("cannot read git archive output", error))?;
-    let mut err_bytes = Vec::new();
-    if let Some(mut err) = stderr.take() {
-        let _ = err.read_to_end(&mut err_bytes);
-    }
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::new(ErrorKind::Io, "git archive stderr was not piped"))?;
+
+    let (bytes, err_bytes) = std::thread::scope(|scope| {
+        let err_thread = scope.spawn(move || {
+            let mut err_buf = Vec::new();
+            let mut stderr = stderr;
+            let _ = stderr.read_to_end(&mut err_buf);
+            err_buf
+        });
+        let mut bytes = Vec::new();
+        let read_result = stdout
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes);
+        if bytes.len() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = err_thread.join();
+            return Err(Error::refused(
+                "run archive and patch exceed the upload size limit",
+            ));
+        }
+        if let Err(error) = read_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = err_thread.join();
+            return Err(io_error("cannot read git archive output", error));
+        }
+        let err_bytes = err_thread.join().unwrap_or_default();
+        Ok((bytes, err_bytes))
+    })?;
+
     let status = child
         .wait()
         .map_err(|error| io_error("cannot wait for git archive", error))?;

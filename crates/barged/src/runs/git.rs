@@ -204,7 +204,7 @@ pub(crate) fn sync_checkout(
             .arg("write-tree"),
         "git write-tree",
     )?;
-    verify_tree_matches(&head, &actual_tree, expected_tree)
+    verify_tree_matches(&head, &actual_tree, expected_tree, false)
 }
 
 /// Prepare the slot's work tree from an uploaded tree archive (without `.git`),
@@ -287,7 +287,7 @@ pub(crate) fn sync_archive_checkout(
             .arg("write-tree"),
         "git write-tree",
     )?;
-    verify_tree_matches(base, &actual_tree, expected_tree)
+    verify_tree_matches(base, &actual_tree, expected_tree, true)
 }
 
 struct TempSyncDir {
@@ -353,12 +353,21 @@ fn expected_object_format(expected_tree: &str) -> &'static str {
     }
 }
 
-fn verify_tree_matches(head: &str, actual_tree: &str, expected_tree: &str) -> Result<String> {
+fn verify_tree_matches(
+    head: &str,
+    actual_tree: &str,
+    expected_tree: &str,
+    is_archive: bool,
+) -> Result<String> {
     let combined = format!("{head}+{actual_tree}");
     if expected_tree != actual_tree && expected_tree != combined {
-        return Err(Error::new(format!(
-            "tree mismatch: expected {expected_tree}, got {combined}"
-        )));
+        return Err(Error::new(if is_archive {
+            format!(
+                "tree mismatch in archive checkout (repositories using export-ignore or export-subst in .gitattributes change git archive output): expected {expected_tree}, got {combined}"
+            )
+        } else {
+            format!("tree mismatch: expected {expected_tree}, got {combined}")
+        }));
     }
     Ok(actual_tree.to_string())
 }

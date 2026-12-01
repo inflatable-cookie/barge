@@ -219,7 +219,9 @@ on either side or altering the caller's checkout:
   upload size limit. `barged` validates every entry (rejecting absolute paths,
   `..`, `.git`, and symlinks that escape the work tree), unpacks the archive
   into the slot's work tree without a `.git` directory, applies any patch, and
-  verifies the resulting tree. Because the work tree has no `.git`, build scripts
+  verifies the resulting tree. Repositories using `export-ignore` or
+  `export-subst` in `.gitattributes` alter `git archive` output and fail tree
+  verification at `Syncing`. Because the work tree has no `.git`, build scripts
   that invoke `git` will fail; `barged` writes a diagnostic line at the top of
   the run log and records `source_mode: "archive"`. An older `barged` without
   archive support refuses the upload so the caller can fall back as usual.

@@ -80,6 +80,16 @@ struct PreparedRun {
     run_env: BTreeMap<String, String>,
 }
 
+struct SyncInput<'a> {
+    volume: &'a str,
+    request: &'a RunStartRequest,
+    repo_hash: &'a str,
+    staged_upload: &'a StagedUpload,
+    source_mode: RunSourceMode,
+    handle: &'a Arc<RunHandle>,
+    log_writer: &'a Arc<Mutex<Option<LogWriter>>>,
+}
+
 impl StageFailure {
     fn sync(reason: impl Into<String>) -> Self {
         Self {
@@ -549,15 +559,15 @@ impl RunManager {
         let log_writer: Arc<Mutex<Option<LogWriter>>> = Arc::new(Mutex::new(None));
 
         let pipeline = catch_unwind(AssertUnwindSafe(|| {
-            let prepared = self.prepare_sync_stage(
+            let prepared = self.prepare_sync_stage(SyncInput {
                 volume,
-                &request,
-                &repo_hash,
-                &staged_upload,
+                request: &request,
+                repo_hash: &repo_hash,
+                staged_upload: &staged_upload,
                 source_mode,
-                &handle,
-                &log_writer,
-            )?;
+                handle: &handle,
+                log_writer: &log_writer,
+            })?;
             self.execute_prepared_run(&request, prepared, &handle, &log_writer)
         }));
 
@@ -623,17 +633,19 @@ impl RunManager {
         handle.finish(finished_ms, result);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_sync_stage(
         &self,
-        volume: &str,
-        request: &RunStartRequest,
-        repo_hash: &str,
-        staged_upload: &StagedUpload,
-        source_mode: RunSourceMode,
-        handle: &Arc<RunHandle>,
-        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+        sync: SyncInput<'_>,
     ) -> std::result::Result<PreparedRun, StageFailure> {
+        let SyncInput {
+            volume,
+            request,
+            repo_hash,
+            staged_upload,
+            source_mode,
+            handle,
+            log_writer,
+        } = sync;
         let barge = self
             .open_barge()
             .map_err(StageFailure::sync_from_run_error)?;
