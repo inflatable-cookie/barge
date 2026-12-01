@@ -118,6 +118,8 @@ impl Capabilities {
 pub enum RunSourceMode {
     /// Synchronized via the bare mirror and a Git bundle.
     Bundle,
+    /// Seeded the bare mirror with a shallow Git pack.
+    Seed,
     /// Uploaded and unpacked as a tree archive without `.git` (shallow checkout fallback).
     Archive,
 }

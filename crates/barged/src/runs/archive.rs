@@ -7,8 +7,9 @@
 //! directly or through a symlink chain).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,9 @@ use crate::{Error, Result};
 
 const BLOCK_SIZE: usize = 512;
 const MAX_SYMLINK_HOPS: usize = 40;
+// Legacy JSON could never carry an extension header this large. Keep the
+// file-backed parser from allocating an expanded archive as header metadata.
+const MAX_EXTENDED_HEADER_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
@@ -24,12 +28,12 @@ enum EntryKind {
     Symlink,
 }
 
-struct ParsedEntry<'a> {
+struct ParsedEntry {
     path: String,
     parts: Vec<String>,
     kind: EntryKind,
     mode: u32,
-    data: &'a [u8],
+    data: Range<u64>,
     linkname: String,
 }
 
@@ -46,16 +50,34 @@ impl PendingOverrides {
     }
 }
 
-/// Validate a tar archive without touching the filesystem.
-pub(crate) fn validate_archive(tar_bytes: &[u8]) -> Result<()> {
-    let _ = parse_and_validate(tar_bytes)?;
-    Ok(())
+/// Old clients send a tar in JSON. Binary uploads stage the expanded tar on
+/// the run volume, so archive size need not translate into memory use.
+#[derive(Debug)]
+pub(crate) enum ArchiveBody {
+    Memory(Vec<u8>),
+    File(File),
 }
 
-/// Validate and unpack a tar archive into an empty `dest` directory without
-/// following symlinks or allowing any entry to escape `dest`.
-pub(crate) fn unpack_archive(tar_bytes: &[u8], dest: &Path) -> Result<()> {
-    let entries = parse_and_validate(tar_bytes)?;
+impl ArchiveBody {
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Memory(bytes) => parse_and_validate(&mut Cursor::new(bytes))?,
+            Self::File(file) => parse_and_validate(&mut &*file)?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn unpack(&self, dest: &Path) -> Result<()> {
+        match self {
+            Self::Memory(bytes) => unpack_archive(&mut Cursor::new(bytes), dest),
+            Self::File(file) => unpack_archive(&mut &*file, dest),
+        }
+    }
+}
+
+/// Validate before extracting, and never follow a symlink outside `dest`.
+fn unpack_archive(tar: &mut (impl Read + Seek), dest: &Path) -> Result<()> {
+    let entries = parse_and_validate(tar)?;
     for entry in entries {
         match entry.kind {
             EntryKind::Directory => {
@@ -79,9 +101,15 @@ pub(crate) fn unpack_archive(tar_bytes: &[u8], dest: &Path) -> Result<()> {
                             entry.path
                         ))
                     })?;
-                file.write_all(entry.data).map_err(|error| {
+                tar.seek(SeekFrom::Start(entry.data.start))
+                    .map_err(tar_io)?;
+                let size = entry.data.end - entry.data.start;
+                let written = io::copy(&mut tar.take(size), &mut file).map_err(|error| {
                     Error::new(format!("cannot write archive file {}: {error}", entry.path))
                 })?;
+                if written != size {
+                    return Err(Error::new("archive entry ended before its declared size"));
+                }
                 let file_mode = if entry.mode & 0o111 != 0 {
                     0o755
                 } else {
@@ -158,24 +186,26 @@ fn ensure_dir_no_follow(root: &Path, parts: &[String]) -> Result<PathBuf> {
     Ok(current)
 }
 
-fn parse_and_validate(tar_bytes: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
-    if tar_bytes.is_empty() || !tar_bytes.len().is_multiple_of(BLOCK_SIZE) {
+fn parse_and_validate(tar: &mut (impl Read + Seek)) -> Result<Vec<ParsedEntry>> {
+    let length = tar.seek(SeekFrom::End(0)).map_err(tar_io)?;
+    if length == 0 || !length.is_multiple_of(BLOCK_SIZE as u64) {
         return Err(Error::new(
             "invalid tar archive: size must be a non-empty multiple of 512 bytes",
         ));
     }
-
-    let mut offset = 0usize;
+    tar.rewind().map_err(tar_io)?;
+    let mut offset = 0;
     let mut pending = PendingOverrides::default();
     let mut saw_end = false;
     let mut entries = Vec::new();
     let mut symlinks: HashMap<String, String> = HashMap::new();
     let mut files: HashSet<String> = HashSet::new();
     let mut dirs: HashSet<String> = HashSet::new();
+    let mut header = [0; BLOCK_SIZE];
 
-    while offset + BLOCK_SIZE <= tar_bytes.len() {
-        let header = &tar_bytes[offset..offset + BLOCK_SIZE];
-        offset += BLOCK_SIZE;
+    while offset < length {
+        tar.read_exact(&mut header).map_err(tar_io)?;
+        offset += BLOCK_SIZE as u64;
 
         if header.iter().all(|&b| b == 0) {
             if !pending.is_empty() {
@@ -183,72 +213,59 @@ fn parse_and_validate(tar_bytes: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
                     "invalid tar archive: dangling extended header before end of archive",
                 ));
             }
-            // Verify any remaining padding blocks are also zero.
-            if !tar_bytes[offset..].iter().all(|&b| b == 0) {
-                return Err(Error::new(
-                    "invalid tar archive: unexpected data after end-of-archive marker",
-                ));
-            }
+            verify_zero_padding(tar)?;
             saw_end = true;
             break;
         }
 
-        verify_checksum(header)?;
+        verify_checksum(&header)?;
         let header_size = parse_size(&header[124..136])?;
         let size = pending.size.take().unwrap_or(header_size);
         let padded_size = size
             .checked_next_multiple_of(BLOCK_SIZE)
             .ok_or_else(|| Error::new("invalid tar archive: entry size overflow"))?;
         let end = offset
-            .checked_add(padded_size)
-            .filter(|&end| end <= tar_bytes.len())
+            .checked_add(padded_size as u64)
+            .filter(|&end| end <= length)
             .ok_or_else(|| {
                 Error::new("invalid tar archive: entry payload extends past end of archive")
             })?;
-        let data_end = offset
-            .checked_add(size)
-            .ok_or_else(|| Error::new("invalid tar archive: entry size overflow"))?;
-        let data = &tar_bytes[offset..data_end];
+        let data = offset..offset + size as u64;
         offset = end;
 
         let typeflag = header[156];
-        match typeflag {
-            b'x' => {
-                parse_pax_records(data, &mut pending)?;
-                continue;
+        if matches!(typeflag, b'x' | b'g' | b'L' | b'K') {
+            if size > MAX_EXTENDED_HEADER_BYTES {
+                return Err(Error::new("tar extension header is too large"));
             }
-            b'g' => {
-                let mut ignored = PendingOverrides::default();
-                parse_pax_records(data, &mut ignored)?;
-                continue;
+            let mut extended = vec![0; size];
+            tar.read_exact(&mut extended).map_err(tar_io)?;
+            match typeflag {
+                b'x' => parse_pax_records(&extended, &mut pending)?,
+                b'g' => parse_pax_records(&extended, &mut PendingOverrides::default())?,
+                b'L' => pending.path = Some(decode_long_string(&extended, "long path")?),
+                _ => pending.linkpath = Some(decode_long_string(&extended, "long linkpath")?),
             }
-            b'L' => {
-                pending.path = Some(decode_long_string(data, "long path")?);
-                continue;
-            }
-            b'K' => {
-                pending.linkpath = Some(decode_long_string(data, "long linkpath")?);
-                continue;
-            }
-            b'0' | b'\0' | b'2' | b'5' => {}
+            tar.seek(SeekFrom::Start(end)).map_err(tar_io)?;
+            continue;
+        }
+        tar.seek(SeekFrom::Start(end)).map_err(tar_io)?;
+
+        let kind = match typeflag {
+            b'0' | b'\0' => EntryKind::File,
+            b'2' => EntryKind::Symlink,
+            b'5' => EntryKind::Directory,
             other => {
                 return Err(Error::new(format!(
                     "unsupported tar entry type {:?}",
                     other as char
                 )));
             }
-        }
-
-        let kind = match typeflag {
-            b'0' | b'\0' => EntryKind::File,
-            b'2' => EntryKind::Symlink,
-            b'5' => EntryKind::Directory,
-            _ => unreachable!(),
         };
         let mode = parse_octal_u32(&header[100..108]).unwrap_or(0o644);
         let raw_path = match pending.path.take() {
             Some(path) => path,
-            None => header_path(header)?,
+            None => header_path(&header)?,
         };
         let raw_linkname = match pending.linkpath.take() {
             Some(link) => link,
@@ -322,6 +339,25 @@ fn parse_and_validate(tar_bytes: &[u8]) -> Result<Vec<ParsedEntry<'_>>> {
     }
 
     Ok(entries)
+}
+
+fn verify_zero_padding(tar: &mut impl Read) -> Result<()> {
+    let mut buffer = [0; 4096];
+    loop {
+        let count = tar.read(&mut buffer).map_err(tar_io)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if buffer[..count].iter().any(|&byte| byte != 0) {
+            return Err(Error::new(
+                "invalid tar archive: unexpected data after end-of-archive marker",
+            ));
+        }
+    }
+}
+
+fn tar_io(error: io::Error) -> Error {
+    Error::new(format!("cannot read tar archive: {error}"))
 }
 
 fn verify_checksum(header: &[u8]) -> Result<()> {
@@ -632,9 +668,9 @@ mod tests {
         ];
         for bytes in bad_cases {
             let tar = finish_tar(bytes);
-            assert!(validate_archive(&tar).is_err());
+            assert!(parse_and_validate(&mut Cursor::new(&tar)).is_err());
             let dir = tempfile_dir("bad-tar");
-            assert!(unpack_archive(&tar, dir.path()).is_err());
+            assert!(unpack_archive(&mut Cursor::new(&tar), dir.path()).is_err());
         }
     }
 
@@ -666,9 +702,15 @@ mod tests {
             sign_header(&mut header);
 
             let tar = finish_tar(header.to_vec());
-            assert!(validate_archive(&tar).is_err(), "{raw_size:#x}");
+            assert!(
+                parse_and_validate(&mut Cursor::new(&tar)).is_err(),
+                "{raw_size:#x}"
+            );
             let dir = tempfile_dir("huge-base256");
-            assert!(unpack_archive(&tar, dir.path()).is_err(), "{raw_size:#x}");
+            assert!(
+                unpack_archive(&mut Cursor::new(&tar), dir.path()).is_err(),
+                "{raw_size:#x}"
+            );
         }
     }
 
@@ -682,9 +724,15 @@ mod tests {
             let mut pax = tar_entry("pax", b'x', 0o644, "", record.as_bytes());
             pax.extend(tar_entry("a.txt", b'0', 0o644, "", b"ok"));
             let tar = finish_tar(pax);
-            assert!(validate_archive(&tar).is_err(), "{record:?}");
+            assert!(
+                parse_and_validate(&mut Cursor::new(&tar)).is_err(),
+                "{record:?}"
+            );
             let dir = tempfile_dir("huge-pax");
-            assert!(unpack_archive(&tar, dir.path()).is_err(), "{record:?}");
+            assert!(
+                unpack_archive(&mut Cursor::new(&tar), dir.path()).is_err(),
+                "{record:?}"
+            );
         }
     }
 }

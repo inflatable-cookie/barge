@@ -1,20 +1,24 @@
 //! The client probes a bounded set of ancestors and bundles the missing graph.
 //! A temporary ref advertises the exact base without writing to the checkout.
 //! Shallow checkouts bundle against their shallow boundary commits when the
-//! mirror knows them, and otherwise fall back to a `git archive` tar stream.
+//! mirror knows them, and otherwise send a shallow seed or tree archive.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use barge::run::{RunSource, RunSourceMode};
+use barge::run::RunSource;
+use flate2::{read::GzEncoder, Compression};
+
+use crate::source_upload::{MAX_BUNDLE_BYTES, MAX_LEGACY_SOURCE_BYTES};
+use crate::RunSourceEncoding;
 
 use crate::{Error, ErrorKind, Result};
 
 const PROBE_COMMITS: &str = "--max-count=128";
 // barged accepts a 64 MiB JSON body. Leave room for its envelope and base64.
-pub(super) const MAX_SOURCE_BYTES: usize = 47 * 1024 * 1024;
+pub(super) const MAX_SOURCE_BYTES: usize = MAX_LEGACY_SOURCE_BYTES as usize;
 
 enum SourceKind {
     SuppliedBundle(PathBuf),
@@ -23,16 +27,49 @@ enum SourceKind {
         checkout: PathBuf,
         object_format: String,
         objects: PathBuf,
-        is_shallow: bool,
         shallow_boundaries: Vec<String>,
     },
 }
 
 pub(super) struct Upload {
-    pub(super) bundle: Vec<u8>,
-    pub(super) archive: Vec<u8>,
+    pub(super) source: Option<Payload>,
     pub(super) patch: Vec<u8>,
-    pub(super) mode: RunSourceMode,
+}
+
+pub(super) enum Payload {
+    Bundle(SourceFile),
+    Archive(SourceFile),
+    Binary(RunSourceEncoding, SourceFile),
+}
+
+#[derive(Debug)]
+pub(super) struct SourceFile {
+    pub(super) file: File,
+    pub(super) bytes: u64,
+}
+
+impl SourceFile {
+    fn copy(input: impl Read, limit: u64) -> Result<Option<Self>> {
+        let mut file = tempfile::tempfile()
+            .map_err(|error| io_error("cannot create temporary source file", error))?;
+        let bytes = io::copy(&mut input.take(limit.saturating_add(1)), &mut file)
+            .map_err(|error| io_error("cannot write temporary source file", error))?;
+        if bytes > limit {
+            return Ok(None);
+        }
+        file.rewind()
+            .map_err(|error| io_error("cannot rewind temporary source file", error))?;
+        Ok(Some(Self { file, bytes }))
+    }
+
+    pub(super) fn into_bytes(self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        (&self.file)
+            .take(self.bytes)
+            .read_to_end(&mut bytes)
+            .map_err(|error| io_error("cannot read temporary source file", error))?;
+        Ok(bytes)
+    }
 }
 
 pub(super) struct Source {
@@ -113,14 +150,18 @@ impl Source {
                 checkout,
                 object_format,
                 objects: PathBuf::from(objects),
-                is_shallow,
                 shallow_boundaries,
             },
         })
     }
 
-    pub(super) fn upload(self, have: &[String], patch: Option<&Path>) -> Result<Upload> {
-        self.upload_with_limit(have, patch, MAX_SOURCE_BYTES)
+    pub(super) fn upload(
+        self,
+        have: &[String],
+        patch: Option<&Path>,
+        max_seed_bytes: Option<u64>,
+    ) -> Result<Upload> {
+        self.upload_with_limit(have, patch, MAX_SOURCE_BYTES, max_seed_bytes)
     }
 
     pub(super) fn upload_with_limit(
@@ -128,8 +169,9 @@ impl Source {
         have: &[String],
         patch: Option<&Path>,
         max_source_bytes: usize,
+        max_seed_bytes: Option<u64>,
     ) -> Result<Upload> {
-        let (base, exclusions) = self
+        let (base, ancestors) = self
             .commits
             .split_first()
             .ok_or_else(|| Error::usage("run source base has no commit"))?;
@@ -143,77 +185,90 @@ impl Source {
             })
             .transpose()?
             .unwrap_or_default();
-        let limit = max_source_bytes - patch.len();
-        if have.contains(base) {
-            return Ok(Upload {
-                bundle: Vec::new(),
-                archive: Vec::new(),
-                patch,
-                mode: RunSourceMode::Bundle,
-            });
-        }
-        match self.kind {
-            SourceKind::SuppliedBundle(path) => {
-                let bundle = read_file(
-                    &path,
-                    limit,
-                    "run bundle and patch exceed the upload size limit",
-                )?;
-                Ok(Upload {
-                    bundle,
-                    archive: Vec::new(),
-                    patch,
-                    mode: RunSourceMode::Bundle,
-                })
+        let legacy_limit = (max_source_bytes - patch.len()) as u64;
+        let binary = max_seed_bytes.is_some();
+        let bundle_limit = if binary {
+            MAX_BUNDLE_BYTES
+        } else {
+            legacy_limit
+        };
+        let too_large_bundle =
+            || Error::refused("run bundle and patch exceed the upload size limit");
+        let too_large_archive =
+            || Error::refused("run archive and patch exceed the upload size limit");
+        let bundle = |file: SourceFile| {
+            if file.bytes > legacy_limit {
+                Payload::Binary(RunSourceEncoding::Bundle {}, file)
+            } else {
+                Payload::Bundle(file)
             }
-            SourceKind::SuppliedArchive(path) => {
-                let archive = read_file(
-                    &path,
-                    limit,
-                    "run archive and patch exceed the upload size limit",
-                )?;
-                Ok(Upload {
-                    bundle: Vec::new(),
-                    archive,
-                    patch,
-                    mode: RunSourceMode::Archive,
-                })
-            }
-            SourceKind::Generate {
-                checkout,
-                object_format,
-                objects,
-                is_shallow,
-                shallow_boundaries,
-            } => {
-                let can_bundle = !is_shallow
-                    || (!shallow_boundaries.is_empty()
-                        && shallow_boundaries.iter().all(|boundary| {
-                            have.contains(boundary)
-                                || have
-                                    .iter()
-                                    .any(|commit| is_ancestor(&checkout, boundary, commit))
-                        }));
-                if can_bundle {
-                    let ranges = exclusions.iter().filter(|commit| have.contains(commit));
-                    let bundle = create_bundle(&object_format, &objects, base, ranges, limit)?;
-                    Ok(Upload {
-                        bundle,
-                        archive: Vec::new(),
-                        patch,
-                        mode: RunSourceMode::Bundle,
-                    })
-                } else {
-                    let archive = create_archive(&checkout, base, limit)?;
-                    Ok(Upload {
-                        bundle: Vec::new(),
-                        archive,
-                        patch,
-                        mode: RunSourceMode::Archive,
-                    })
+        };
+
+        let source = if have.contains(base) {
+            None
+        } else {
+            Some(match self.kind {
+                SourceKind::SuppliedBundle(path) => bundle(
+                    SourceFile::copy(open_source(&path)?, bundle_limit)?
+                        .ok_or_else(too_large_bundle)?,
+                ),
+                SourceKind::SuppliedArchive(path) => {
+                    let file = open_source(&path)?;
+                    if binary {
+                        let gzip = GzEncoder::new(file, Compression::default());
+                        let archive =
+                            SourceFile::copy(gzip, legacy_limit)?.ok_or_else(too_large_archive)?;
+                        Payload::Binary(RunSourceEncoding::ArchiveGzip {}, archive)
+                    } else {
+                        Payload::Archive(
+                            SourceFile::copy(file, legacy_limit)?.ok_or_else(too_large_archive)?,
+                        )
+                    }
                 }
-            }
-        }
+                SourceKind::Generate {
+                    checkout,
+                    object_format,
+                    objects,
+                    shallow_boundaries,
+                } => {
+                    let can_bundle = shallow_boundaries.iter().all(|boundary| {
+                        have.contains(boundary)
+                            || have
+                                .iter()
+                                .any(|commit| is_ancestor(&checkout, boundary, commit))
+                    });
+                    if can_bundle {
+                        let ranges = ancestors.iter().filter(|commit| have.contains(commit));
+                        let file =
+                            create_bundle(&object_format, &objects, base, ranges, bundle_limit)?
+                                .ok_or_else(too_large_bundle)?;
+                        bundle(file)
+                    } else if let Some(seed) = max_seed_bytes
+                        .filter(|&limit| limit > 0)
+                        .map(|limit| create_seed(&checkout, base, limit))
+                        .transpose()?
+                        .flatten()
+                    {
+                        Payload::Binary(
+                            RunSourceEncoding::Seed {
+                                base: base.clone(),
+                                boundaries: shallow_boundaries,
+                            },
+                            seed,
+                        )
+                    } else {
+                        let archive = create_archive(&checkout, base, binary, legacy_limit)?
+                            .ok_or_else(too_large_archive)?;
+                        if binary {
+                            Payload::Binary(RunSourceEncoding::ArchiveGzip {}, archive)
+                        } else {
+                            Payload::Archive(archive)
+                        }
+                    }
+                }
+            })
+        };
+        Ok(Upload { source, patch })
     }
 }
 
@@ -266,8 +321,8 @@ fn create_bundle<'a>(
     objects: &Path,
     base: &str,
     known: impl Iterator<Item = &'a String>,
-    limit: usize,
-) -> Result<Vec<u8>> {
+    limit: u64,
+) -> Result<Option<SourceFile>> {
     let repo =
         tempfile::tempdir().map_err(|error| io_error("cannot create bundle directory", error))?;
     let mut git = git_in(repo.path());
@@ -286,91 +341,99 @@ fn create_bundle<'a>(
     };
     let head = "refs/heads/barge-run";
     git_text(git_in_bundle().args(["update-ref", head, base]))?;
-    let output = repo.path().join("source.bundle");
-    git_text(
+    capture_source(
         git_in_bundle()
-            .args(["bundle", "create"])
-            .arg(&output)
-            .arg(head)
+            .args(["bundle", "create", "-", head])
             .args(known.map(|commit| format!("^{commit}")))
             .arg("--"),
-    )?;
-    read_file(
-        &output,
+        "git bundle create",
         limit,
-        "run bundle and patch exceed the upload size limit",
     )
 }
 
-fn create_archive(checkout: &Path, base: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut command = git_in(checkout);
-    command
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "archive",
-            "--format=tar",
-            base,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn create_seed(checkout: &Path, base: &str, limit: u64) -> Result<Option<SourceFile>> {
+    let mut revisions = tempfile::tempfile()
+        .map_err(|error| io_error("cannot create seed revision file", error))?;
+    writeln!(revisions, "{base}")
+        .and_then(|()| revisions.rewind())
+        .map_err(|error| io_error("cannot write seed revision", error))?;
+    // The checkout supplies Git's shallow file, so this revision walk stops at
+    // its boundaries. With no exclusions, the pack is self-contained.
+    capture_source(
+        git_in(checkout)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(revisions),
+        "git pack-objects",
+        limit,
+    )
+}
+
+fn create_archive(
+    checkout: &Path,
+    base: &str,
+    gzip: bool,
+    limit: u64,
+) -> Result<Option<SourceFile>> {
+    let format = if gzip {
+        "--format=tar.gz"
+    } else {
+        "--format=tar"
+    };
+    capture_source(
+        git_in(checkout).args(["archive", format, base]),
+        "git archive",
+        limit,
+    )
+}
+
+fn capture_source(command: &mut Command, label: &str, limit: u64) -> Result<Option<SourceFile>> {
     let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| io_error("cannot run git archive", error))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::new(ErrorKind::Io, "git archive stdout was not piped"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| Error::new(ErrorKind::Io, "git archive stderr was not piped"))?;
-
-    let (bytes, err_bytes) = std::thread::scope(|scope| {
-        let err_thread = scope.spawn(move || {
-            let mut err_buf = Vec::new();
-            let mut stderr = stderr;
-            let _ = stderr.read_to_end(&mut err_buf);
-            err_buf
+        .map_err(|error| io_error(&format!("cannot run {label}"), error))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::new(ErrorKind::Io, "missing git stdout pipe"));
+    };
+    let file = std::thread::scope(|scope| {
+        let stderr = child.stderr.take();
+        let errors = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stderr) = stderr {
+                let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut bytes);
+                let _ = io::copy(&mut stderr, &mut io::sink());
+            }
+            bytes
         });
-        let mut bytes = Vec::new();
-        let read_result = stdout
-            .by_ref()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
-        if bytes.len() > limit {
+        let file = SourceFile::copy(&mut stdout, limit);
+        drop(stdout);
+        if !matches!(file, Ok(Some(_))) {
             let _ = child.kill();
-            let _ = child.wait();
-            let _ = err_thread.join();
-            return Err(Error::refused(
-                "run archive and patch exceed the upload size limit",
-            ));
         }
-        if let Err(error) = read_result {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = err_thread.join();
-            return Err(io_error("cannot read git archive output", error));
+        let status = child.wait();
+        let errors = errors.join().unwrap_or_default();
+        let file = file?;
+        let status =
+            status.map_err(|error| io_error(&format!("cannot wait for {label}"), error))?;
+        if file.is_some() && !status.success() {
+            return Err(Error::refused(format!(
+                "{label} failed: {}",
+                String::from_utf8_lossy(&errors).trim()
+            )));
         }
-        let err_bytes = err_thread.join().unwrap_or_default();
-        Ok((bytes, err_bytes))
+        Ok(file)
     })?;
+    Ok(file)
+}
 
-    let status = child
-        .wait()
-        .map_err(|error| io_error("cannot wait for git archive", error))?;
-    if !status.success() {
-        return Err(Error::refused(format!(
-            "git archive failed: {}",
-            String::from_utf8_lossy(&err_bytes).trim()
-        )));
-    }
-    Ok(bytes)
+fn open_source(path: &Path) -> Result<File> {
+    File::open(path).map_err(|error| io_error(&format!("cannot open {}", path.display()), error))
 }
 
 fn read_file(path: &Path, limit: usize, over_limit_message: &str) -> Result<Vec<u8>> {
-    let opened = File::open(path)
-        .map_err(|error| io_error(&format!("cannot open {}", path.display()), error))?;
+    let opened = open_source(path)?;
     let mut bytes = Vec::new();
     opened
         .take(limit as u64 + 1)
@@ -390,6 +453,7 @@ fn git_in(path: &Path) -> Command {
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_SHALLOW_FILE")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     git

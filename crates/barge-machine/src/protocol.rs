@@ -550,6 +550,9 @@ pub struct RunHaveResponse {
     pub repo: String,
     /// Subset of requested commits already present in the mirror.
     pub have: Vec<String>,
+    /// Seed pack byte limit. Presence also advertises binary source uploads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seed_bytes: Option<u64>,
 }
 
 impl RunHaveResponse {
@@ -559,8 +562,44 @@ impl RunHaveResponse {
             schema: RUN_HAVE_RESPONSE_SCHEMA.to_string(),
             repo: repo.into(),
             have,
+            max_seed_bytes: None,
         }
     }
+}
+
+/// Metadata at the start of a binary source upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSourceUpload {
+    /// The document's schema, `barge.run-source-upload/1`.
+    pub schema: String,
+    /// Run request ID shared with the start request.
+    pub request_id: String,
+    /// Repository URL or stable identifier.
+    pub repo: String,
+    /// Encoding of the source bytes following the metadata.
+    pub source: RunSourceEncoding,
+    /// Number of source bytes.
+    pub source_bytes: u64,
+    /// Number of raw patch bytes following the source.
+    pub patch_bytes: u64,
+}
+
+/// Source encodings supported by the binary upload endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunSourceEncoding {
+    /// Git bundle.
+    Bundle {},
+    /// Gzip-compressed Git tree archive.
+    ArchiveGzip {},
+    /// Self-contained Git pack from a shallow repository.
+    Seed {
+        /// Full ID of the commit to pin in the mirror.
+        base: String,
+        /// Full IDs of the shallow commits reachable from the base.
+        boundaries: Vec<String>,
+    },
 }
 
 /// Request sent to `POST /v1/runs/upload` carrying missing git objects as a
@@ -624,6 +663,9 @@ pub struct RunUploadResponse {
     /// SHA-256 digest (`sha256:<hex>`) of the staged tree archive, when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_digest: Option<String>,
+    /// SHA-256 digest (`sha256:<hex>`) of the seed pack, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_digest: Option<String>,
     /// SHA-256 digest (`sha256:<hex>`) of the staged patch, when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_digest: Option<String>,
@@ -643,6 +685,7 @@ impl RunUploadResponse {
             repo: repo.into(),
             bundle_applied,
             archive_digest: None,
+            seed_digest: None,
             patch_digest,
         }
     }
@@ -687,7 +730,7 @@ pub struct RunStartRequest {
     /// The cap on all collected output bytes together. Required with `outputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs_max_bytes: Option<u64>,
-    /// How the source tree was uploaded (`bundle` or `archive`). Omitted for bundle mode.
+    /// How the source tree was uploaded. Omitted for the default bundle mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_mode: Option<RunSourceMode>,
 }

@@ -30,6 +30,8 @@ pub const DEFAULT_TAILSCALE_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
 pub const DEFAULT_RUN_LOG_RETENTION_S: u64 = 7 * 24 * 60 * 60;
 /// Default cap on the total bytes a run may declare as outputs (1 GiB).
 pub const DEFAULT_RUN_OUTPUTS_MAX_BYTES: u64 = 1 << 30;
+/// Default cap on a shallow seed pack (512 MiB).
+pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
 
 /// `barged`'s config document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,9 @@ pub struct RunsConfig {
     /// bytes (default 1 GiB). A request asking for more is refused.
     #[serde(default = "default_run_outputs_max_bytes")]
     pub outputs_max_bytes: u64,
+    /// Largest shallow seed pack accepted in bytes. Zero disables seeding.
+    #[serde(default = "default_run_max_seed_bytes")]
+    pub max_seed_bytes: u64,
 }
 
 impl Default for RunsConfig {
@@ -102,6 +107,7 @@ impl Default for RunsConfig {
             barge_state_dir: None,
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
             outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
+            max_seed_bytes: DEFAULT_RUN_MAX_SEED_BYTES,
         }
     }
 }
@@ -112,6 +118,10 @@ fn default_run_log_retention_s() -> u64 {
 
 fn default_run_outputs_max_bytes() -> u64 {
     DEFAULT_RUN_OUTPUTS_MAX_BYTES
+}
+
+fn default_run_max_seed_bytes() -> u64 {
+    DEFAULT_RUN_MAX_SEED_BYTES
 }
 
 /// The tailnet half of a combined config.
@@ -502,6 +512,7 @@ mod tests {
         assert!(!config.runs.enabled);
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
         assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
+        assert_eq!(config.runs.max_seed_bytes, DEFAULT_RUN_MAX_SEED_BYTES);
 
         let missing_volume =
             br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true}}"#;

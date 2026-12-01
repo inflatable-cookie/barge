@@ -48,11 +48,10 @@ fn mac(
     path: &str,
     timestamp: &str,
     nonce: &str,
-    body: &[u8],
+    body_sha256: &str,
 ) -> Option<HmacSha256> {
     let mut mac = HmacSha256::new_from_slice(key).ok()?;
-    let digest = hex(&Sha256::digest(body));
-    mac.update(format!("{method}\n{path}\n{timestamp}\n{nonce}\n{digest}").as_bytes());
+    mac.update(format!("{method}\n{path}\n{timestamp}\n{nonce}\n{body_sha256}").as_bytes());
     Some(mac)
 }
 
@@ -65,7 +64,26 @@ pub fn sign(
     nonce: &str,
     body: &[u8],
 ) -> Option<String> {
-    Some(hex(&mac(key, method, path, timestamp, nonce, body)?
+    sign_digest(
+        key,
+        method,
+        path,
+        timestamp,
+        nonce,
+        &hex(&Sha256::digest(body)),
+    )
+}
+
+/// Sign a request whose body has already been hashed.
+pub fn sign_digest(
+    key: &[u8],
+    method: &str,
+    path: &str,
+    timestamp: &str,
+    nonce: &str,
+    body_sha256: &str,
+) -> Option<String> {
+    Some(hex(&mac(key, method, path, timestamp, nonce, body_sha256)?
         .finalize()
         .into_bytes()))
 }
@@ -80,8 +98,29 @@ pub fn verify(
     body: &[u8],
     signature: &str,
 ) -> bool {
+    verify_digest(
+        key,
+        method,
+        path,
+        timestamp,
+        nonce,
+        &hex(&Sha256::digest(body)),
+        signature,
+    )
+}
+
+/// Verify the MAC over a body's SHA-256 digest in constant time.
+pub fn verify_digest(
+    key: &[u8],
+    method: &str,
+    path: &str,
+    timestamp: &str,
+    nonce: &str,
+    body_sha256: &str,
+    signature: &str,
+) -> bool {
     decode(signature, 32).is_some_and(|signature| {
-        mac(key, method, path, timestamp, nonce, body)
+        mac(key, method, path, timestamp, nonce, body_sha256)
             .is_some_and(|mac| mac.verify_slice(&signature).is_ok())
     })
 }

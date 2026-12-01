@@ -153,6 +153,13 @@ fn write_event(event: RunEvent) {
                 "barge: uploaded {bundle_bytes} bundle bytes and {patch_bytes} patch bytes"
             )
         }
+        RunEvent::UploadedSeed {
+            pack_bytes,
+            patch_bytes,
+        } => writeln!(
+            stderr,
+            "barge: uploaded {pack_bytes} seed pack bytes and {patch_bytes} patch bytes"
+        ),
         RunEvent::UploadedArchive {
             archive_bytes,
             patch_bytes,

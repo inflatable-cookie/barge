@@ -12,6 +12,7 @@ use barge::run::{
 };
 
 use super::output::fetch_verified_output;
+use super::source::{Payload, Upload};
 use super::*;
 use crate::daemon::RunFile;
 
@@ -1354,7 +1355,7 @@ fn bundles_exact_cold_and_incremental_ranges_without_changing_checkout_refs() {
     };
     let prepare =
         |source: &RunSource| Source::prepare(source, || Ok(origin.path().to_owned())).unwrap();
-    let cold = prepare(&source).upload(&[], None).unwrap().bundle;
+    let cold = bundle_bytes(prepare(&source).upload(&[], None, None).unwrap());
     git(mirror.path(), &["init", "--bare", "--quiet"]);
     std::fs::write(mirror.path().join("cold.bundle"), &cold).unwrap();
     assert!(git(mirror.path(), &["bundle", "unbundle", "cold.bundle"]).starts_with(&first));
@@ -1363,16 +1364,16 @@ fn bundles_exact_cold_and_incremental_ranges_without_changing_checkout_refs() {
     source.base = second.clone();
     let prepared = prepare(&source);
     assert_eq!(prepared.commits, [second.clone(), first.clone()]);
-    let warm = prepared
-        .upload(std::slice::from_ref(&first), None)
-        .unwrap()
-        .bundle;
+    let warm = bundle_bytes(
+        prepared
+            .upload(std::slice::from_ref(&first), None, None)
+            .unwrap(),
+    );
     assert!(String::from_utf8_lossy(&warm).contains(&format!("-{first} first")));
     std::fs::write(mirror.path().join("warm.bundle"), &warm).unwrap();
     assert!(git(mirror.path(), &["bundle", "unbundle", "warm.bundle"]).starts_with(&second));
-    let same = prepare(&source).upload(&[second], None).unwrap();
-    assert!(same.bundle.is_empty());
-    assert!(same.archive.is_empty());
+    let same = prepare(&source).upload(&[second], None, None).unwrap();
+    assert!(same.source.is_none());
     assert_eq!(git(origin.path(), &["show-ref"]), refs);
 }
 
@@ -1777,6 +1778,13 @@ fn http_stream_idle_recovery_and_compatibility() {
     }
 }
 
+fn bundle_bytes(upload: Upload) -> Vec<u8> {
+    let Some(Payload::Bundle(file)) = upload.source else {
+        panic!("expected a legacy bundle");
+    };
+    file.into_bytes().unwrap()
+}
+
 fn init_git_repo(dir: &Path) {
     git(dir, &["init", "--quiet", "-b", "main"]);
     git(dir, &["config", "user.name", "Barge"]);
@@ -1847,12 +1855,11 @@ fn shallow_checkout_bundles_when_mirror_has_boundary_or_descendant_and_archives_
     let prepared = Source::prepare(&source, || Ok(shallow.clone())).unwrap();
     assert_eq!(prepared.commits, vec![c4.clone(), c3.clone(), c2.clone()]);
     let upload = prepared
-        .upload(std::slice::from_ref(&c2), Some(&patch_path))
+        .upload(std::slice::from_ref(&c2), Some(&patch_path), None)
         .unwrap();
-    assert_eq!(upload.mode, RunSourceMode::Bundle);
-    assert!(!upload.bundle.is_empty());
-    assert!(upload.archive.is_empty());
     assert_eq!(upload.patch, patch_out.stdout);
+    let upload_bundle = bundle_bytes(upload);
+    assert!(!upload_bundle.is_empty());
 
     // Confirm barged's bundle verify/unbundle accepts the boundary bundle on a mirror holding c2.
     git(
@@ -1878,7 +1885,7 @@ fn shallow_checkout_bundles_when_mirror_has_boundary_or_descendant_and_archives_
         &["update-ref", &format!("refs/barge-uploads/{c2}"), &c2],
     );
     let inc_bundle = tmp.path().join("inc.bundle");
-    std::fs::write(&inc_bundle, &upload.bundle).unwrap();
+    std::fs::write(&inc_bundle, &upload_bundle).unwrap();
     git(&mirror, &["bundle", "verify", inc_bundle.to_str().unwrap()]);
     assert!(git(
         &mirror,
@@ -1889,30 +1896,24 @@ fn shallow_checkout_bundles_when_mirror_has_boundary_or_descendant_and_archives_
     // 2. Boundary (c2) is an ancestor of a commit the mirror has (c3): still bundles.
     let upload_desc = Source::prepare(&source, || Ok(shallow.clone()))
         .unwrap()
-        .upload(std::slice::from_ref(&c3), None)
+        .upload(std::slice::from_ref(&c3), None, None)
         .unwrap();
-    assert_eq!(upload_desc.mode, RunSourceMode::Bundle);
-    assert!(!upload_desc.bundle.is_empty());
-    assert!(upload_desc.archive.is_empty());
+    assert!(!bundle_bytes(upload_desc).is_empty());
 
     // 3. Empty mirror: falls back to tree archive + patch.
     let upload_archive = Source::prepare(&source, || Ok(shallow.clone()))
         .unwrap()
-        .upload(&[], Some(&patch_path))
+        .upload(&[], Some(&patch_path), None)
         .unwrap();
-    assert_eq!(upload_archive.mode, RunSourceMode::Archive);
-    assert!(upload_archive.bundle.is_empty());
-    assert!(!upload_archive.archive.is_empty());
+    assert!(matches!(upload_archive.source, Some(Payload::Archive(file)) if file.bytes > 0));
     assert_eq!(upload_archive.patch, patch_out.stdout);
 
     // 4. Mirror already has base: neither bundle nor archive is uploaded.
     let upload_have_base = Source::prepare(&source, || Ok(shallow.clone()))
         .unwrap()
-        .upload(&[c4], Some(&patch_path))
+        .upload(&[c4], Some(&patch_path), None)
         .unwrap();
-    assert_eq!(upload_have_base.mode, RunSourceMode::Bundle);
-    assert!(upload_have_base.bundle.is_empty());
-    assert!(upload_have_base.archive.is_empty());
+    assert!(upload_have_base.source.is_none());
     assert_eq!(upload_have_base.patch, patch_out.stdout);
 }
 
@@ -1945,7 +1946,7 @@ fn shallow_archive_over_size_limit_is_refused_before_upload() {
     };
     let prepared = Source::prepare(&source, || Ok(shallow.clone())).unwrap();
     let error = prepared
-        .upload_with_limit(&[], None, 1024)
+        .upload_with_limit(&[], None, 1024, None)
         .err()
         .expect("archive over limit must fail");
     assert_eq!(error.kind(), ErrorKind::Refused);
