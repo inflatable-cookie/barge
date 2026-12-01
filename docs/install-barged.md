@@ -175,7 +175,8 @@ systemd 262 a sessionless user unit took it without one (2026-11-28). The daemon
 ([machines](knowledge/machines.md#remote-runs)) execute explicit argv directly
 as that unprivileged user inside Barge areas on a registered volume. If you
 enable `runs.enabled` for Rust repositories, install user `rustup` in
-`~/.cargo/bin` so `rust-toolchain.toml` is honoured automatically.
+`~/.cargo/bin` so `rust-toolchain.toml` is honoured automatically. See the
+[run settings](knowledge/machines.md#remote-runs) for the volume and seed pack cap.
 
 ## 6. Register and pair the machine on the Mac
 

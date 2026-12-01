@@ -7,21 +7,23 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge_machine::{
-    auth, base64, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, MachineLoad,
-    PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest, PowerResult,
-    PowerState, RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
-    PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
-    RUN_UPLOAD_REQUEST_SCHEMA,
+    auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
+    MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
+    PowerResult, PowerState, RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest,
+    RunStreamEvent, RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA,
+    PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
+    RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER,
+    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
+
+use sha2::{Digest, Sha256};
 
 use crate::config::{Serving, TailnetListen};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
@@ -46,6 +48,7 @@ const REPLAY_CHUNK_BYTES: usize = 4096;
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const SOURCE_UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const STREAM_KEEPALIVE: Duration = Duration::from_secs(15);
 const STREAM_POLL: Duration = Duration::from_millis(100);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -257,10 +260,29 @@ impl AuthContext {
         peer: Option<SocketAddr>,
         surface: Surface,
     ) -> std::result::Result<PeerNode, Refusal> {
+        self.authorize_caller_digest(
+            &request.method,
+            &request.url,
+            &request.headers,
+            &auth::hex(&Sha256::digest(request.body.as_bytes())),
+            peer,
+            surface,
+        )
+    }
+
+    fn authorize_caller_digest(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        sha256: &str,
+        peer: Option<SocketAddr>,
+        surface: Surface,
+    ) -> std::result::Result<PeerNode, Refusal> {
         match surface {
-            Surface::Lan => self.authorize_lan(request, request.body.as_bytes()),
+            Surface::Lan => self.authorize_lan_digest(method, url, headers, sha256),
             Surface::Tailnet if self.has_lan() => self
-                .authorize_lan(request, request.body.as_bytes())
+                .authorize_lan_digest(method, url, headers, sha256)
                 .or_else(|_| self.authorize(peer)),
             Surface::Tailnet => self.authorize(peer),
         }
@@ -297,20 +319,22 @@ impl AuthContext {
         Ok(node)
     }
 
-    fn authorize_lan(
+    fn authorize_lan_digest(
         &self,
-        request: &Request,
-        body: &[u8],
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        sha256: &str,
     ) -> std::result::Result<PeerNode, Refusal> {
         let refused = || (401, failure("not_authorized", "authentication failed"));
-        let lan = self.validate_lan_headers(&request.headers)?;
-        if !auth::verify(
+        let lan = self.validate_lan_headers(headers)?;
+        if !auth::verify_digest(
             &lan.key,
-            request.method.as_str(),
-            &request.url,
+            method,
+            url,
             lan.timestamp,
             lan.nonce,
-            body,
+            sha256,
             lan.signature,
         ) {
             return Err(refused());
@@ -655,9 +679,13 @@ impl Daemon {
         // loop so a slow upload or commit probe never stalls `/v1/state`,
         // power actions, cancel requests or pairing approvals.
         let path = head.url.split(['?', '#']).next().unwrap_or("");
-        if head.method == "POST" && matches!(path, "/v1/runs/upload" | "/v1/runs/have") {
-            let is_upload = path == "/v1/runs/upload";
-            self.handle_offloop_run(stream, head, peer, surface, is_upload);
+        if head.method == "POST"
+            && matches!(
+                path,
+                "/v1/runs/upload" | "/v1/runs/have" | source_upload::PATH
+            )
+        {
+            self.handle_offloop_run(stream, head, peer, surface);
             return;
         }
 
@@ -688,7 +716,6 @@ impl Daemon {
         head: RequestHead,
         peer: SocketAddr,
         surface: Surface,
-        is_upload: bool,
     ) {
         let auth = self.auth_context();
         if let Err((status, body)) = auth.precheck_caller(&head.headers, Some(peer), surface) {
@@ -711,20 +738,29 @@ impl Daemon {
         let runs = Arc::clone(&self.runs);
         std::thread::spawn(move || {
             let _guard = guard;
-            let (max_body, deadline) = if is_upload {
-                (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
+            let path = head.url.split(['?', '#']).next().unwrap_or("");
+            let answer = if path == source_upload::PATH {
+                handle_binary_upload(&runs, &auth, &head, &mut stream, peer, surface)
             } else {
-                (MAX_BODY, head.deadline)
-            };
-            let answer =
+                let is_upload = path == "/v1/runs/upload";
+                let (max_body, deadline) = if is_upload {
+                    (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
+                } else {
+                    (MAX_BODY, head.deadline)
+                };
                 read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
                     let _caller = auth.authorize_caller(&request, Some(peer), surface)?;
                     if is_upload {
                         handle_runs_upload(&runs, &request.body)
                     } else {
-                        handle_runs_have(&runs, &request.body)
+                        handle_runs_have(
+                            &runs,
+                            &request.body,
+                            request.url == "/v1/runs/have?source=1",
+                        )
                     }
-                });
+                })
+            };
             let (status, body) = answer.unwrap_or_else(|refusal| refusal);
             write_json_response(&mut stream, status, &body);
         });
@@ -851,7 +887,10 @@ impl Daemon {
     fn dispatch_runs(&self, method: &str, path: &str, body: &str) -> Option<RouteOutcome> {
         // `POST /v1/runs/have` and `POST /v1/runs/upload` are handled off-loop
         // in `handle_offloop_run`; other methods on those paths return 405 here.
-        if matches!(path, "/v1/runs/have" | "/v1/runs/upload") {
+        if matches!(
+            path,
+            "/v1/runs/have" | "/v1/runs/upload" | source_upload::PATH
+        ) {
             return Some(Err(method_not_allowed(path.to_string(), method)));
         }
         if path == "/v1/runs/start" {
@@ -936,8 +975,12 @@ impl Daemon {
         if peer.is_some_and(|addr| addr.ip().is_loopback()) && !has_auth_headers(request) {
             return Ok(PeerNode::new("localhost", "localhost"));
         }
-        self.auth_context()
-            .authorize_lan(request, request.body.as_bytes())
+        self.auth_context().authorize_lan_digest(
+            &request.method,
+            &request.url,
+            &request.headers,
+            &auth::hex(&Sha256::digest(request.body.as_bytes())),
+        )
     }
 
     #[cfg(test)]
@@ -1266,12 +1309,15 @@ fn lock<T>(side: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     side.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn handle_runs_have(runs: &RunManager, body: &str) -> Answer {
+fn handle_runs_have(runs: &RunManager, body: &str, advertise_seed: bool) -> Answer {
     let document: RunHaveRequest = parse_document(body)?;
     if document.schema != RUN_HAVE_REQUEST_SCHEMA {
         return Err(schema_mismatch(RUN_HAVE_REQUEST_SCHEMA, &document.schema));
     }
-    let response = runs.have(&document).map_err(run_refusal)?;
+    let mut response = runs.have(&document).map_err(run_refusal)?;
+    if !advertise_seed {
+        response.max_seed_bytes = None;
+    }
     Ok((200, encode(&response)?))
 }
 
@@ -1281,6 +1327,40 @@ fn handle_runs_upload(runs: &RunManager, body: &str) -> Answer {
         return Err(schema_mismatch(RUN_UPLOAD_REQUEST_SCHEMA, &document.schema));
     }
     let response = runs.upload(&document).map_err(run_refusal)?;
+    Ok((200, encode(&response)?))
+}
+
+fn handle_binary_upload(
+    runs: &RunManager,
+    auth: &AuthContext,
+    head: &RequestHead,
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    surface: Surface,
+) -> Answer {
+    let sha256 = find_header(&head.headers, source_upload::SHA256_HEADER)
+        .filter(|digest| auth::decode(digest, 32).is_some())
+        .ok_or_else(|| {
+            (
+                400,
+                failure("bad_request", "missing or invalid source upload digest"),
+            )
+        })?;
+    // Check the MAC and consume the nonce before streaming. The receiver
+    // verifies the signed digest against the body before applying anything.
+    let _caller = auth.authorize_caller_digest(
+        &head.method,
+        &head.url,
+        &head.headers,
+        sha256,
+        Some(peer),
+        surface,
+    )?;
+    let deadline = Instant::now() + SOURCE_UPLOAD_READ_TIMEOUT;
+    let mut body = RequestBody::new(stream, head, deadline);
+    let response = runs
+        .upload_source(&mut body, head.content_length as u64, sha256)
+        .map_err(run_refusal)?;
     Ok((200, encode(&response)?))
 }
 
@@ -1323,6 +1403,7 @@ fn run_refusal(error: RunError) -> Refusal {
             ),
         ),
         RunError::BadRequest(message) => (400, failure("bad_request", message)),
+        RunError::TooLarge(message) => (413, failure("too_large", message)),
         RunError::NotFound(message) => (404, failure("not_found", message)),
         RunError::Conflict { code, message } => (409, failure(code, message)),
         RunError::Internal(message) => (500, failure("internal", message)),
@@ -1631,6 +1712,57 @@ fn read_request_head(stream: &mut TcpStream) -> std::result::Result<RequestHead,
     })
 }
 
+/// Reads exactly the declared body length, including bytes prefetched with
+/// the headers. A single deadline covers the whole body regardless of progress.
+struct RequestBody<'a> {
+    stream: &'a mut TcpStream,
+    buffered: &'a [u8],
+    remaining: usize,
+    deadline: Instant,
+}
+
+impl<'a> RequestBody<'a> {
+    fn new(stream: &'a mut TcpStream, head: &'a RequestHead, deadline: Instant) -> Self {
+        Self {
+            stream,
+            buffered: &head.buffered[head.header_end..],
+            remaining: head.content_length,
+            deadline,
+        }
+    }
+}
+
+impl Read for RequestBody<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = buffer.len().min(self.remaining);
+        if limit == 0 {
+            return Ok(0);
+        }
+        let count = if self.buffered.is_empty() {
+            let timeout = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "HTTP body deadline expired")
+                })?;
+            self.stream.set_read_timeout(Some(timeout))?;
+            let count = self.stream.read(&mut buffer[..limit])?;
+            if count == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete HTTP body",
+                ));
+            }
+            count
+        } else {
+            self.buffered.read(&mut buffer[..limit])?
+        };
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
 fn read_request_body(
     stream: &mut TcpStream,
     head: RequestHead,
@@ -1652,25 +1784,11 @@ fn read_request_body(
             ),
         ));
     }
-    let mut bytes = head.buffered;
-    let mut chunk = [0; 4096];
-    while bytes.len() - head.header_end < head.content_length {
-        let remaining = body_deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(bad)?;
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| bad())?;
-        let n = stream.read(&mut chunk).map_err(|_| bad())?;
-        if n == 0 {
-            return Err(bad());
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-    }
-    let body = std::str::from_utf8(&bytes[head.header_end..head.header_end + head.content_length])
-        .map_err(|_| bad())?
-        .to_string();
+    let mut bytes = Vec::new();
+    RequestBody::new(stream, &head, body_deadline)
+        .read_to_end(&mut bytes)
+        .map_err(|_| bad())?;
+    let body = String::from_utf8(bytes).map_err(|_| bad())?;
     Ok(Request {
         method: head.method,
         url: head.url,

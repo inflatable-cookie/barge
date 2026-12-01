@@ -5,14 +5,17 @@
 //! inherited environment (`env_clear`), and supplies only `HOME`, `PATH`,
 //! `USER` and `GIT_TERMINAL_PROMPT=0`.
 
-use std::fs;
+pub(super) mod seed;
+
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use barge_machine::auth;
 use sha2::{Digest, Sha256};
 
-use crate::runs::archive;
+use crate::runs::archive::ArchiveBody;
 use crate::runs::exec::HostEnv;
 use crate::{Error, Result};
 
@@ -110,6 +113,19 @@ fn ensure_bare_mirror(host: &HostEnv, mirror_root: &Path) -> Result<PathBuf> {
     Ok(mirror)
 }
 
+pub(crate) fn apply_streamed_bundle(host: &HostEnv, mirror_root: &Path, file: File) -> Result<()> {
+    let mirror = ensure_bare_mirror(host, mirror_root)?;
+    let output = run_git(
+        git_command(host)
+            .arg("--git-dir")
+            .arg(&mirror)
+            .args(["bundle", "unbundle", "-"])
+            .stdin(file),
+        "git bundle unbundle",
+    )?;
+    pin_bundle_heads(host, &mirror, &output)
+}
+
 fn unbundle_and_pin(host: &HostEnv, mirror: &Path, bundle_path: &Path) -> Result<()> {
     let output = run_git(
         git_command(host)
@@ -120,6 +136,10 @@ fn unbundle_and_pin(host: &HostEnv, mirror: &Path, bundle_path: &Path) -> Result
             .arg(bundle_path),
         "git bundle unbundle",
     )?;
+    pin_bundle_heads(host, mirror, &output)
+}
+
+fn pin_bundle_heads(host: &HostEnv, mirror: &Path, output: &Output) -> Result<()> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
         let Some(sha) = line.split_whitespace().next() else {
@@ -154,7 +174,7 @@ pub(crate) fn sync_checkout(
     let mirror = mirror_dir(mirror_root);
     if !mirror.join("HEAD").exists() {
         return Err(Error::new(
-            "bare mirror does not exist; upload a bundle before starting a run",
+            "bare mirror does not exist; upload source before starting a run",
         ));
     }
 
@@ -215,7 +235,7 @@ pub(crate) fn sync_archive_checkout(
     request_id: &str,
     checkout_dir: &Path,
     base: &str,
-    archive_bytes: &[u8],
+    archive: &ArchiveBody,
     patch: Option<&[u8]>,
     expected_tree: &str,
 ) -> Result<String> {
@@ -230,7 +250,7 @@ pub(crate) fn sync_archive_checkout(
         ))
     })?;
 
-    archive::unpack_archive(archive_bytes, checkout_dir)?;
+    archive.unpack(checkout_dir)?;
 
     let scratch = TempSyncDir::create(
         &checkout_dir.with_file_name(format!(".barge-archive-verify-{request_id}")),
@@ -373,7 +393,20 @@ fn verify_tree_matches(
 }
 
 fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
-    let needs_clone = if checkout_dir.join(".git").exists() {
+    let shallow = match fs::read(mirror.join("shallow")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(Error::new(format!(
+                "cannot read mirror shallow file: {error}"
+            )))
+        }
+    };
+    let slot_git = checkout_dir.join(".git");
+    let ready = fs::symlink_metadata(checkout_dir).is_ok_and(|meta| meta.is_dir())
+        && fs::symlink_metadata(&slot_git).is_ok_and(|meta| meta.is_dir());
+    let needs_clone = if ready {
+        sync_slot_boundaries(&slot_git, shallow.as_deref())?;
         let has_base = git_command(host)
             .arg("-C")
             .arg(checkout_dir)
@@ -384,7 +417,7 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
             let _ = git_command(host)
                 .arg("-C")
                 .arg(checkout_dir)
-                .args(["fetch", "--no-tags"])
+                .args(["fetch", "--no-tags", "--update-shallow"])
                 .arg(mirror)
                 .arg(base)
                 .status();
@@ -395,21 +428,20 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
     };
 
     if needs_clone {
-        if checkout_dir.exists() {
-            fs::remove_dir_all(checkout_dir).map_err(|error| {
-                Error::new(format!(
-                    "cannot clean broken checkout {}: {error}",
-                    checkout_dir.display()
-                ))
-            })?;
+        if fs::symlink_metadata(checkout_dir).is_ok() {
+            remove_checkout_path(checkout_dir)?;
         }
-        run_git(
-            git_command(host)
-                .args(["clone", "--shared", "--no-checkout", "--quiet"])
-                .arg(mirror)
-                .arg(checkout_dir),
-            "git clone --shared",
-        )?;
+        if let Some(shallow) = shallow.as_deref() {
+            create_shallow_slot(host, mirror, checkout_dir, shallow)?;
+        } else {
+            run_git(
+                git_command(host)
+                    .args(["clone", "--shared", "--no-checkout", "--quiet"])
+                    .arg(mirror)
+                    .arg(checkout_dir),
+                "git clone --shared",
+            )?;
+        }
         run_git(
             git_command(host)
                 .arg("-C")
@@ -419,6 +451,67 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
         )?;
     }
     Ok(())
+}
+
+fn create_shallow_slot(
+    host: &HostEnv,
+    mirror: &Path,
+    checkout: &Path,
+    boundaries: &[u8],
+) -> Result<()> {
+    // Git's local clone path does not install shared alternates for a shallow
+    // source. Initialize the same layout explicitly and copy its boundaries.
+    let format = git_stdout(
+        git_command(host)
+            .arg("--git-dir")
+            .arg(mirror)
+            .args(["rev-parse", "--show-object-format"]),
+        "git rev-parse --show-object-format",
+    )?;
+    run_git(
+        git_command(host)
+            .args(["init", "--quiet", "--template="])
+            .arg(format!("--object-format={format}"))
+            .arg(checkout),
+        "git init shallow checkout",
+    )?;
+    let objects = fs::canonicalize(mirror.join("objects"))
+        .map_err(|error| Error::new(format!("cannot resolve mirror object directory: {error}")))?;
+    let mut alternate = objects.as_os_str().as_encoded_bytes().to_vec();
+    if alternate.contains(&b'\n') {
+        return Err(Error::new("mirror object directory contains a newline"));
+    }
+    alternate.push(b'\n');
+    let slot_git = checkout.join(".git");
+    fs::write(slot_git.join("objects/info/alternates"), alternate)
+        .map_err(|error| Error::new(format!("cannot set shallow checkout alternate: {error}")))?;
+    sync_slot_boundaries(&slot_git, Some(boundaries))?;
+    run_git(
+        git_command(host)
+            .arg("-C")
+            .arg(checkout)
+            .args(["remote", "add", "origin"])
+            .arg(mirror),
+        "git remote add origin",
+    )?;
+    Ok(())
+}
+
+fn sync_slot_boundaries(slot_git: &Path, boundaries: Option<&[u8]>) -> Result<()> {
+    let path = slot_git.join("shallow");
+    let write = || -> io::Result<()> {
+        if let Some(boundaries) = boundaries {
+            let mut file = tempfile::NamedTempFile::new_in(slot_git)?;
+            file.write_all(boundaries)?;
+            file.persist(path)?;
+        } else if let Err(error) = fs::remove_file(path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        Ok(())
+    };
+    write().map_err(|error| Error::new(format!("cannot update checkout shallow file: {error}")))
 }
 
 fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result<()> {

@@ -179,7 +179,7 @@ with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
 `patch_digest`, `tree`, `toolchain`, `command`, `started_ms`, `finished_ms`,
 `waking_ms`, `outcome`, `log` (`digest` and `location`), `area` (`id` and
 `bytes`), `outputs` (one [output record](#shapes) for each declared output),
-and optional `source_mode` (`"bundle"` or `"archive"`).
+and optional `source_mode` (`"bundle"`, `"seed"` or `"archive"`).
 `patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable. `outputs` is
 present only when the request declared some, and `source_mode` is present once
 a remote source mode is selected.

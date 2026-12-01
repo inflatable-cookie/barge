@@ -2,6 +2,7 @@
 
 mod output;
 mod source;
+mod upload;
 mod wake;
 
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ use crate::{
 
 pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
 use self::source::Source;
+use self::upload::{BinaryUpload, Transfer};
 use self::wake::{
     record_waking_time, sleep_wake_poll, wait_until_awake, wake_timeout_error, WakeWait, WakeWindow,
 };
@@ -138,9 +140,16 @@ pub enum RunEvent {
         /// Binary patch size, or zero when no patch was sent.
         patch_bytes: usize,
     },
-    /// Tree archive source payload acknowledged by the daemon, before base64 encoding.
+    /// Shallow seed pack acknowledged by the daemon.
+    UploadedSeed {
+        /// Compressed Git pack size in bytes.
+        pack_bytes: usize,
+        /// Binary patch size, or zero when no patch was sent.
+        patch_bytes: usize,
+    },
+    /// Tree archive source payload acknowledged by the daemon.
     UploadedArchive {
-        /// Tree archive tar size in bytes.
+        /// Tree archive size in bytes as sent, excluding base64 overhead.
         archive_bytes: usize,
         /// Binary patch size, or zero when no patch was sent.
         patch_bytes: usize,
@@ -406,16 +415,20 @@ fn sync(
     if is_cancelled(cancelled) {
         return Ok(None);
     }
-    let upload = source.upload(&have.have, request.source.patch.as_deref())?;
+    let upload = source.upload(
+        &have.have,
+        request.source.patch.as_deref(),
+        have.max_seed_bytes,
+    )?;
     if is_cancelled(cancelled) {
         return Ok(None);
     }
-    let mode = upload.mode;
+    let transfer = Transfer::prepare(&id, &request.source.repo, upload)?;
+    let mode = transfer
+        .as_ref()
+        .map_or(RunSourceMode::Bundle, |transfer| transfer.mode);
     result.source_mode = Some(mode);
-    if !upload.archive.is_empty() {
-        let document =
-            RunUploadRequest::new(&id, &request.source.repo, None, encode(&upload.patch))
-                .with_archive(encode(&upload.archive));
+    if let Some(transfer) = transfer {
         let receipt = sync_request_with_wake_retry(
             client,
             lease.machine(),
@@ -423,72 +436,17 @@ fn sync(
             &mut result.waking_ms,
             events,
             cancelled,
-            || {
-                client.upload(&document).map_err(|error| {
-                    if error.kind() == ErrorKind::Refused && error.message().contains("unknown field")
-                    {
-                        Error::refused(format!(
-                            "remote daemon does not support tree archive uploads (update barged): {error}"
-                        ))
-                    } else {
-                        error
-                    }
-                })
-            },
+            || transfer.send(client),
         )?;
-        let archive_digest = digest(&upload.archive);
-        let patch_digest = (!upload.patch.is_empty()).then(|| digest(&upload.patch));
-        if receipt.request_id != id
-            || receipt.repo != request.source.repo
-            || receipt.bundle_applied
-            || receipt.archive_digest.as_deref() != Some(archive_digest.as_str())
-            || receipt.patch_digest != patch_digest
-        {
+        if receipt != transfer.receipt {
             return Err(Error::new(
                 ErrorKind::UnknownState,
                 "daemon returned a mismatched source upload receipt",
             )
             .into());
         }
-        result.patch_digest = patch_digest;
-        events(RunEvent::UploadedArchive {
-            archive_bytes: upload.archive.len(),
-            patch_bytes: upload.patch.len(),
-        });
-    } else if !upload.bundle.is_empty() || !upload.patch.is_empty() {
-        let document = RunUploadRequest::new(
-            &id,
-            &request.source.repo,
-            encode(&upload.bundle),
-            encode(&upload.patch),
-        );
-        let receipt = sync_request_with_wake_retry(
-            client,
-            lease.machine(),
-            wake_window,
-            &mut result.waking_ms,
-            events,
-            cancelled,
-            || client.upload(&document),
-        )?;
-        let patch_digest = (!upload.patch.is_empty()).then(|| digest(&upload.patch));
-        if receipt.request_id != id
-            || receipt.repo != request.source.repo
-            || receipt.bundle_applied == upload.bundle.is_empty()
-            || receipt.archive_digest.is_some()
-            || receipt.patch_digest != patch_digest
-        {
-            return Err(Error::new(
-                ErrorKind::UnknownState,
-                "daemon returned a mismatched source upload receipt",
-            )
-            .into());
-        }
-        result.patch_digest = patch_digest;
-        events(RunEvent::Uploaded {
-            bundle_bytes: upload.bundle.len(),
-            patch_bytes: upload.patch.len(),
-        });
+        result.patch_digest = receipt.patch_digest;
+        events(transfer.event);
     }
     Ok((!is_cancelled(cancelled)).then(|| {
         let mut start = RunStartRequest::new(
@@ -504,7 +462,7 @@ fn sync(
         );
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;
-        if mode == RunSourceMode::Archive {
+        if mode != RunSourceMode::Bundle {
             start.source_mode = Some(mode);
         }
         start
@@ -592,10 +550,6 @@ fn checkout(lease: &MachineLease, owner: &RunOwner) -> Result<PathBuf> {
         .map(|lease| PathBuf::from(lease.path))
         .map_err(|error| Error::new(ErrorKind::Io, error.to_string())),
     }
-}
-
-fn encode(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| base64::encode(bytes))
 }
 
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
@@ -713,6 +667,9 @@ trait Transport: Sync {
     fn probe(&self) -> Result<PowerState>;
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse>;
     fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse>;
+    fn upload_source(&self, _request: &BinaryUpload) -> Result<RunUploadResponse> {
+        Err(Error::refused("binary source uploads are unavailable"))
+    }
     fn start(&self, request: &RunStartRequest) -> Result<bool>;
     fn stream(
         &self,
@@ -731,7 +688,8 @@ impl Transport for DaemonClient {
     }
 
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
-        let response: RunHaveResponse = self.run_post("have", request, RUN_HAVE_RESPONSE_SCHEMA)?;
+        let response: RunHaveResponse =
+            self.run_post("have?source=1", request, RUN_HAVE_RESPONSE_SCHEMA)?;
         if response.repo != request.repo {
             return Err(Error::new(
                 ErrorKind::UnknownState,
@@ -743,6 +701,10 @@ impl Transport for DaemonClient {
 
     fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse> {
         self.run_post("upload", request, RUN_UPLOAD_RESPONSE_SCHEMA)
+    }
+
+    fn upload_source(&self, request: &BinaryUpload) -> Result<RunUploadResponse> {
+        self.run_upload_source(request.length, &request.sha256, &mut request.body()?)
     }
 
     fn start(&self, request: &RunStartRequest) -> Result<bool> {

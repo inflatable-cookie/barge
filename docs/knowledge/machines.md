@@ -210,7 +210,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
   `POST /v1/pair/<id>/approve`, `POST /v1/pair/<id>/deny`, `GET /v1/clients`,
   `DELETE /v1/clients/<id>`), and the opt-in remote-run endpoints
-  (`POST /v1/runs/have`, `POST /v1/runs/upload`, `POST /v1/runs/start`,
+  (`POST /v1/runs/have`, `POST /v1/runs/upload`, `POST /v1/runs/upload-source`,
+  `POST /v1/runs/start`,
   `GET /v1/runs/<id>/stream`, `POST /v1/runs/<id>/cancel`,
   `GET /v1/runs/<id>/result`, `GET /v1/runs/logs/<id>`,
   `GET /v1/runs/outputs/<id>/<index>`). Every response carries
@@ -290,21 +291,32 @@ platform runs and execute commands it is sent, strictly within these limits:
   by repo plus slot) and retained logs (`barged/logs`) live only in Barge areas
   on the configured registered volume (`runs.volume`), so they count against the
   volume's budget and never fall back to the internal drive.
+- **Seed cap:** `runs.max_seed_bytes` limits one streamed shallow Git pack,
+  in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
+  keeping the binary upload endpoint available for bundles and gzip archives.
+  Temporary upload and validation files use the run volume.
 
-Each run flows through versioned JSON endpoints (`barge.run-have-request/1`,
+Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,
 `barge.run-stream-event/1`, `barge.run-cancel-request/1`, `barge.run-finish/1`,
 `barge.run-log/1`):
 
-1. `POST /v1/runs/have` checks which commits the repo's bare mirror already has,
-   running on a worker thread off the main accept loop.
-2. `POST /v1/runs/upload` ingests a base64-encoded git bundle into the bare
-   mirror and stages an optional binary patch for the request ID, also running
-   off the main accept loop so large or slow uploads never stall `/v1/state`,
-   power actions, cancel requests or pairing approvals. Both off-loop endpoints
-   verify caller identity from peer/headers before reading the body and cap
-   concurrent in-flight handlers (returning `503 service_unavailable` above the
-   limit).
+1. `POST /v1/runs/have` checks which commits the repo's bare mirror has.
+   Clients opt in to binary source uploads with `POST /v1/runs/have?source=1`.
+   Its response adds `max_seed_bytes` when the daemon supports binary uploads.
+2. `POST /v1/runs/upload` accepts the original base64 bundle, tar archive and
+   patch fields. `POST /v1/runs/upload-source` accepts a fixed-length binary
+   body. It starts with a four-byte big-endian metadata length (up to 64 KiB),
+   then a strict `barge.run-source-upload/1` JSON document, the raw source
+   (`bundle`, `seed` or `archive_gzip`), and an optional raw patch. The metadata
+   carries the request ID, repo and the length of each payload. Seed metadata
+   also carries the base and shallow boundaries. The `x-barge-upload-sha256`
+   header is the SHA-256 of the whole body as lowercase hex. Paired callers
+   sign that digest with the usual path, timestamp and nonce. The daemon checks
+   caller identity before reading the payload and verifies the digest before
+   applying it. Retries reuse the same request ID and bytes with a fresh nonce.
+   The commit probe and both upload endpoints share an off-loop concurrency
+   limit and return `503 service_unavailable` above it.
 3. `POST /v1/runs/start` enforces slot exclusivity (refusing a second concurrent
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
    area root exclusively, checks out `base`, applies any staged patch with

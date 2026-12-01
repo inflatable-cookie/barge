@@ -27,10 +27,26 @@ pub use protocol::{
     PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
     PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
     PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest,
-    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
-    State,
+    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunSourceEncoding,
+    RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
+    RunUploadRequest, RunUploadResponse, State,
 };
+
+/// Endpoint, metadata schema and limits shared by the binary upload peers.
+pub mod source_upload {
+    /// Binary source upload path.
+    pub const PATH: &str = "/v1/runs/upload-source";
+    /// Binary upload metadata schema.
+    pub const SCHEMA: &str = "barge.run-source-upload/1";
+    /// SHA-256 of the complete framed request, in lowercase hex.
+    pub const SHA256_HEADER: &str = "x-barge-upload-sha256";
+    /// Maximum metadata length, excluding the four-byte length prefix.
+    pub const MAX_METADATA_BYTES: u32 = 64 * 1024;
+    /// Maximum binary bundle size.
+    pub const MAX_BUNDLE_BYTES: u64 = 512 << 20;
+    /// Maximum combined archive and patch size, and maximum patch size.
+    pub const MAX_LEGACY_SOURCE_BYTES: u64 = 47 << 20;
+}
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
 pub use run::{
     fetch_log, fetch_output, run_preview, run_remote, run_remote_with_cancel, run_resolve,
@@ -275,6 +291,16 @@ mod tests {
 
     fn write_document(temp: &TempDir, bytes: &str) {
         std::fs::write(temp.child("machines.json"), bytes).unwrap();
+    }
+
+    #[test]
+    fn binary_source_encoding_refuses_unknown_request_fields() {
+        for kind in ["bundle", "archive_gzip"] {
+            let known = serde_json::json!({"kind": kind});
+            assert!(serde_json::from_value::<RunSourceEncoding>(known).is_ok());
+            let unknown = serde_json::json!({"kind": kind, "extra": true});
+            assert!(serde_json::from_value::<RunSourceEncoding>(unknown).is_err());
+        }
     }
 
     #[test]

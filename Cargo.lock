@@ -283,6 +283,7 @@ name = "barge-machine"
 version = "0.1.0"
 dependencies = [
  "barge",
+ "flate2",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
@@ -301,11 +302,13 @@ version = "0.1.0"
 dependencies = [
  "barge",
  "barge-machine",
+ "flate2",
  "httparse",
  "libc",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "zbus",
 ]
 

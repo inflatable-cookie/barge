@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use ureq::Timeout;
 
@@ -25,6 +26,7 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
+const SOURCE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 /// A retained output can be a gigabyte, so its whole transfer gets longer.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(900);
 const RUNS_PATH: &str = "/v1/runs";
@@ -164,7 +166,7 @@ impl DaemonClient {
         &self,
         method: &str,
         path: &str,
-        body: &[u8],
+        sha256: &str,
     ) -> Result<Option<AuthHeaders<'_>>> {
         let Some(key) = &self.key else {
             return Ok(None);
@@ -177,7 +179,7 @@ impl DaemonClient {
         let nonce = crate::auth::hex(
             &crate::auth::random(16).map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?,
         );
-        let signature = crate::auth::sign(key, method, path, &timestamp, &nonce, body)
+        let signature = crate::auth::sign_digest(key, method, path, &timestamp, &nonce, sha256)
             .ok_or_else(|| Error::new(ErrorKind::Io, "cannot sign request"))?;
         Ok(Some(AuthHeaders {
             client_id: self.client_id.as_deref(),
@@ -324,6 +326,36 @@ impl DaemonClient {
         ))
     }
 
+    pub(crate) fn run_upload_source(
+        &self,
+        length: u64,
+        sha256: &str,
+        body: &mut dyn Read,
+    ) -> Result<crate::RunUploadResponse> {
+        let path = crate::source_upload::PATH;
+        let request = self
+            .agent
+            .post(&self.url(path))
+            .config()
+            .timeout_global(Some(SOURCE_UPLOAD_TIMEOUT))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .header("content-type", "application/octet-stream")
+            .header("content-length", length.to_string())
+            .header(crate::source_upload::SHA256_HEADER, sha256);
+        let mut response = self
+            .apply_auth_digest(request, "POST", path, sha256)?
+            .send(ureq::SendBody::from_reader(body))
+            .map_err(|error| self.unreachable(error))?;
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| self.response_body_error(status, error))?;
+        self.decode(status, &body, crate::RUN_UPLOAD_RESPONSE_SCHEMA)
+    }
+
     pub(crate) fn run_get<T: DeserializeOwned>(&self, path: &str, schema: &str) -> Result<T> {
         self.run_get_with_timeout(path, schema, UPLOAD_TIMEOUT)
     }
@@ -430,12 +462,30 @@ impl DaemonClient {
 
     fn apply_auth<B>(
         &self,
-        mut request: ureq::RequestBuilder<B>,
+        request: ureq::RequestBuilder<B>,
         method: &str,
         path: &str,
         body: &[u8],
     ) -> Result<ureq::RequestBuilder<B>> {
-        if let Some(auth) = self.auth_headers(method, path, body)? {
+        if self.key.is_none() {
+            return Ok(request);
+        }
+        self.apply_auth_digest(
+            request,
+            method,
+            path,
+            &crate::auth::hex(&Sha256::digest(body)),
+        )
+    }
+
+    fn apply_auth_digest<B>(
+        &self,
+        mut request: ureq::RequestBuilder<B>,
+        method: &str,
+        path: &str,
+        sha256: &str,
+    ) -> Result<ureq::RequestBuilder<B>> {
+        if let Some(auth) = self.auth_headers(method, path, sha256)? {
             if let Some(client_id) = auth.client_id {
                 request = request.header(crate::auth::CLIENT_ID, client_id);
             }

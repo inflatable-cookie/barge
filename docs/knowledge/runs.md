@@ -253,37 +253,44 @@ is only a point-in-time observation. The reported awake response followed by a
 connect timeout shows availability changed between requests, but does not
 establish why.
 
-If this run initiated wake and either `/v1/runs/have` or `/v1/runs/upload` fails
+If this run initiated wake and the commit probe or source upload fails
 before receiving a response, the client returns to `Waking` and probes again.
 It retries that same request after a probe answers awake within the remaining
 part of the original 60-second window. Replaying an upload uses the same
-request ID and content; applying the same bundle and staging the same archive
-or patch are safe to repeat. Response-received errors and failures when the
+request ID and content. Applying the same seed or bundle and staging the same
+archive or patch are safe to repeat. Response-received errors and failures when the
 machine was already awake are not retried this way. Stage events return to
 `Syncing` for each retry, and `waking_ms` covers the time from wake through the
 final sync request attempt or wake timeout. No retry occurs after the run start
 request is sent.
-It probes the mirror for the base and recent ancestors (plus any shallow
-boundary commits reachable from `base`), then syncs without touching the network
-on either side or altering the caller's checkout:
+The client probes for the base, recent ancestors and shallow boundaries
+reachable from the base. It reads Git objects from the local checkout.
 
-- When the mirror already has `base`, only a nonempty patch needs uploading.
-- For a full checkout, or a shallow checkout whose reachable shallow boundary
-  commits are all present in the mirror (directly or as ancestors of commits the
-  mirror has), it uploads a bundle of missing history (with those boundaries as
-  prerequisites) and any patch.
-- For a shallow checkout whose boundary commits are missing from the mirror (or
-  when no `shallow` boundary list is available), it falls back to uploading a
-  `git archive` tar stream of `base` alongside any patch, subject to the same
-  upload size limit. `barged` validates every entry (rejecting absolute paths,
-  `..`, `.git`, and symlinks that escape the work tree), unpacks the archive
-  into the slot's work tree without a `.git` directory, applies any patch, and
-  verifies the resulting tree. Repositories using `export-ignore` or
-  `export-subst` in `.gitattributes` alter `git archive` output and fail tree
-  verification at `Syncing`. Because the work tree has no `.git`, build scripts
-  that invoke `git` will fail; `barged` writes a diagnostic line at the top of
-  the run log and records `source_mode: "archive"`. An older `barged` without
-  archive support refuses the upload so the caller can fall back as usual.
+- When the mirror already has the base, the client sends only a nonempty patch.
+- A full checkout sends a bundle that excludes history the mirror already has.
+  A shallow checkout sends the same kind of bundle once the mirror has its
+  reachable boundaries. Full and shallow clients can share a partly shallow mirror.
+- A shallow checkout with a new boundary seeds the mirror with a compressed
+  Git pack and its boundary commit IDs. The daemon validates the pack in a
+  temporary repository before pinning the base in the mirror. The slot gets
+  a shallow Git checkout at that base, and later runs can send incremental bundles.
+- If the seed exceeds the daemon's cap, the client tries a gzip-compressed tree
+  archive. Daemons from the pre-seed archive implementation accept only the
+  original uncompressed tar upload. Daemons from before archive support refuse
+  this fallback at `Syncing`.
+
+The client streams every seed and any bundle larger than the JSON limit. The
+daemon advertises the seed pack cap, and the client measures the pack before
+sending it. Binary bundles can be up to 512 MiB. A patch can be up to 47 MiB,
+and the legacy JSON upload and compressed archive upload each cap the combined
+source and patch at 47 MiB on the client. The daemon caps an expanded gzip
+archive at 512 MiB and stages it on the run volume.
+
+For archive runs, `barged` validates paths and symlinks before extracting the
+tree. It applies any patch and checks the resulting tree ID. Repositories
+using `export-ignore` or `export-subst` in `.gitattributes` can fail that
+check because those attributes change the archive content. Only archive
+runs lack `.git` and carry a warning in the run log.
 
 The client starts the run with the
 lease's slot and streams stages and raw output bytes. Return the lease once
@@ -380,7 +387,7 @@ own tree and ignores them.
 
 A `RunResult` ties the outcome to the machine and actual platform, the
 repository URL, base commit, optional patch digest, optional `source_mode`
-(`bundle` or `archive`) and resulting tree ID.
+(`bundle`, `seed` or `archive`) and resulting tree ID.
 It records the argument vector, optional toolchain, start and finish timestamps
 in Unix milliseconds, and any wake time in milliseconds. It points to the log
 with its digest and location, and can identify a Barge area and its byte size

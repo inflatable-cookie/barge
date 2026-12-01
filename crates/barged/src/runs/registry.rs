@@ -10,6 +10,7 @@ use std::time::Duration;
 use barge::run::RunResult;
 use barge_machine::{RunStreamEvent, RunStreamEventKind};
 
+use crate::runs::archive::ArchiveBody;
 use crate::runs::RunError;
 
 /// Staged patches for uploads that are never started expire after 10 minutes
@@ -192,26 +193,26 @@ impl RunHandle {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StagedBlob {
+#[derive(Debug)]
+pub(crate) struct StagedBlob<T> {
     pub(crate) repo_hash: String,
     pub(crate) digest: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) data: T,
     staged_unix_ms: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct StagedUpload {
-    pub(crate) patch: Option<StagedBlob>,
-    pub(crate) archive: Option<StagedBlob>,
+    pub(crate) patch: Option<StagedBlob<Vec<u8>>>,
+    pub(crate) archive: Option<StagedBlob<ArchiveBody>>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     active_slots: HashSet<(String, u32)>,
     runs: HashMap<String, Arc<RunHandle>>,
-    staged_patches: HashMap<String, StagedBlob>,
-    staged_archives: HashMap<String, StagedBlob>,
+    staged_patches: HashMap<String, StagedBlob<Vec<u8>>>,
+    staged_archives: HashMap<String, StagedBlob<ArchiveBody>>,
 }
 
 /// Thread-safe registry for active slots, run handles, staged patches/archives
@@ -245,46 +246,38 @@ impl RunRegistry {
         )
     }
 
-    pub(crate) fn stage_patch(
+    pub(crate) fn stage_upload(
         &self,
-        request_id: String,
-        repo_hash: String,
-        digest: String,
-        bytes: Vec<u8>,
+        request_id: &str,
+        repo_hash: &str,
+        patch: Option<(String, Vec<u8>)>,
+        archive: Option<(String, ArchiveBody)>,
         now_unix_ms: u64,
     ) {
         let mut state = lock(&self.state);
         self.evict_locked(&mut state, now_unix_ms);
-        state.staged_patches.insert(
-            request_id,
-            StagedBlob {
-                repo_hash,
-                digest,
-                bytes,
-                staged_unix_ms: now_unix_ms,
-            },
-        );
-    }
-
-    pub(crate) fn stage_archive(
-        &self,
-        request_id: String,
-        repo_hash: String,
-        digest: String,
-        bytes: Vec<u8>,
-        now_unix_ms: u64,
-    ) {
-        let mut state = lock(&self.state);
-        self.evict_locked(&mut state, now_unix_ms);
-        state.staged_archives.insert(
-            request_id,
-            StagedBlob {
-                repo_hash,
-                digest,
-                bytes,
-                staged_unix_ms: now_unix_ms,
-            },
-        );
+        if let Some((digest, data)) = patch {
+            state.staged_patches.insert(
+                request_id.to_owned(),
+                StagedBlob {
+                    repo_hash: repo_hash.to_owned(),
+                    digest,
+                    data,
+                    staged_unix_ms: now_unix_ms,
+                },
+            );
+        }
+        if let Some((digest, data)) = archive {
+            state.staged_archives.insert(
+                request_id.to_owned(),
+                StagedBlob {
+                    repo_hash: repo_hash.to_owned(),
+                    digest,
+                    data,
+                    staged_unix_ms: now_unix_ms,
+                },
+            );
+        }
     }
 
     /// Reserve `(repo_hash, slot)` and register `request_id`, returning the

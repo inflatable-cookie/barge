@@ -24,11 +24,13 @@ use barge::run::{
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::{
-    auth, base64, run_remote, DaemonError, Machine, PowerActionKind, PowerRequest, Registry,
-    RunCancelRequest, RunCancelResponse, RunEvent, RunFinishResponse, RunHaveRequest,
-    RunHaveResponse, RunLogResponse, RunStartRequest, RunStartResponse, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, RunUploadResponse, RUN_OUTPUT_SHA256_HEADER,
+    auth, base64, run_remote, source_upload, DaemonError, Machine, PowerActionKind, PowerRequest,
+    Registry, RunCancelRequest, RunCancelResponse, RunEvent, RunFinishResponse, RunHaveRequest,
+    RunHaveResponse, RunLogResponse, RunSourceEncoding, RunSourceUpload, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    RUN_OUTPUT_SHA256_HEADER,
 };
+use barged::config::DEFAULT_RUN_MAX_SEED_BYTES;
 use barged::{
     Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
     PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
@@ -147,7 +149,14 @@ impl TestServer {
         host_env: Option<HostEnv>,
         power: Arc<dyn PowerBackend>,
     ) -> Self {
-        Self::start_configured(runs_enabled, log_retention_s, host_env, power, 1 << 30)
+        Self::start_configured(
+            runs_enabled,
+            log_retention_s,
+            host_env,
+            power,
+            1 << 30,
+            DEFAULT_RUN_MAX_SEED_BYTES,
+        )
     }
 
     fn start_configured(
@@ -156,6 +165,7 @@ impl TestServer {
         host_env: Option<HostEnv>,
         power: Arc<dyn PowerBackend>,
         outputs_max_bytes: u64,
+        max_seed_bytes: u64,
     ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
@@ -184,6 +194,7 @@ impl TestServer {
             barge_state_dir: Some(barge_state),
             log_retention_s,
             outputs_max_bytes,
+            max_seed_bytes,
         };
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
@@ -229,32 +240,24 @@ impl TestServer {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&[u8]>) -> (u16, String) {
-        let mut stream = TcpStream::connect(self.addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let body_bytes = body.unwrap_or(&[]);
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body_bytes.len()
-        );
-        stream.write_all(req.as_bytes()).unwrap();
-        stream.write_all(body_bytes).unwrap();
-        stream.flush().unwrap();
+        request_at(self.addr, method, path, body.unwrap_or(&[]), &[])
+    }
 
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, resp_body) = response.split_once("\r\n\r\n").unwrap();
-        let status = head
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u16>()
-            .unwrap();
-        (status, resp_body.to_string())
+    fn upload_source(
+        &self,
+        metadata: &RunSourceUpload,
+        source: &[u8],
+        patch: &[u8],
+    ) -> (u16, String) {
+        let body = binary_body(metadata, source, patch);
+        let digest = auth::hex(&Sha256::digest(&body));
+        request_at(
+            self.addr,
+            "POST",
+            source_upload::PATH,
+            &body,
+            &[(source_upload::SHA256_HEADER, &digest)],
+        )
     }
 
     fn post_json<Req: serde::Serialize>(&self, path: &str, doc: &Req) -> (u16, String) {
@@ -723,6 +726,49 @@ fn a_pending_power_action_refuses_a_run_until_it_is_cancelled() {
         server.wait_for_result("countdown-run").outcome,
         RunOutcome::BudgetExpired
     );
+}
+
+fn request_at(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n")
+            .into_bytes();
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    {
+        write!(request, "Content-Length: {}\r\n", body.len()).unwrap();
+    }
+    for (name, value) in headers {
+        write!(request, "{name}: {value}\r\n").unwrap();
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(body);
+    stream.write_all(&request).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+fn binary_body(metadata: &RunSourceUpload, source: &[u8], patch: &[u8]) -> Vec<u8> {
+    let json = serde_json::to_vec(metadata).unwrap();
+    let mut bytes = (json.len() as u32).to_be_bytes().to_vec();
+    bytes.extend(json);
+    bytes.extend_from_slice(source);
+    bytes.extend_from_slice(patch);
+    bytes
 }
 
 struct GitFixture {
@@ -1779,9 +1825,13 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
                 .floor_bytes(64 << 20),
         )
         .unwrap();
+    let key = [7; 32];
+    let key_file = temp.child("lan.key");
+    auth::write_key(&key_file, &auth::hex(&key)).unwrap();
     let config_json = serde_json::json!({
         "listen": "127.0.0.1:0",
         "mode": "lan",
+        "key_file": key_file,
         "state_dir": state_dir,
         "runs": {
             "enabled": true,
@@ -1803,14 +1853,18 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
     let flag = Arc::clone(&running);
     let handle = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
 
-    for _ in 0..8 {
+    for path in ["/v1/runs/upload", source_upload::PATH]
+        .into_iter()
+        .cycle()
+        .take(8)
+    {
         let mut conn = TcpStream::connect(lan_addr).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // Send headers claiming a large body, without sending the body.
-        conn.write_all(
-            b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
-        )
-        .unwrap();
+        write!(
+            conn,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
+        ).unwrap();
         conn.flush().unwrap();
         let mut resp = String::new();
         conn.read_to_string(&mut resp).unwrap();
@@ -1819,6 +1873,47 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
             "expected immediate 401 before buffering body, got: {resp}"
         );
     }
+
+    let fixture = GitFixture::new(&[("a.txt", "LAN upload")]);
+    let metadata = RunSourceUpload {
+        schema: source_upload::SCHEMA.to_owned(),
+        request_id: "lan-stream-upload".into(),
+        repo: "lan-stream.git".into(),
+        source: RunSourceEncoding::Bundle {},
+        source_bytes: fixture.bundle.len() as u64,
+        patch_bytes: 0,
+    };
+    let body = binary_body(&metadata, &fixture.bundle, &[]);
+    let digest = auth::hex(&Sha256::digest(&body));
+    let signed = |body: &[u8], nonce: &str| {
+        let timestamp = "1700000000";
+        let signature =
+            auth::sign_digest(&key, "POST", source_upload::PATH, timestamp, nonce, &digest)
+                .unwrap();
+        request_at(
+            lan_addr,
+            "POST",
+            source_upload::PATH,
+            body,
+            &[
+                (source_upload::SHA256_HEADER, &digest),
+                (auth::NONCE, nonce),
+                (auth::TIMESTAMP, timestamp),
+                (auth::SIGNATURE, &signature),
+            ],
+        )
+    };
+    let (status, first) = signed(&body, &"01".repeat(16));
+    assert_eq!(status, 200, "{first}");
+    let receipt: RunUploadResponse = serde_json::from_str(&first).unwrap();
+    assert!(receipt.bundle_applied);
+    assert_eq!(signed(&body, &"01".repeat(16)).0, 401);
+    assert_eq!(signed(&body, &"02".repeat(16)), (200, first));
+    let mut altered = body;
+    *altered.last_mut().unwrap() ^= 1;
+    let (status, body) = signed(&altered, &"03".repeat(16));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("SHA-256 mismatch"), "{body}");
 
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();
@@ -2136,7 +2231,14 @@ fn the_total_cap_marks_the_file_that_crosses_it_and_every_later_one_too_large() 
 #[test]
 fn requests_with_bad_outputs_are_refused_before_the_run_starts() {
     // The daemon's limit is 100 bytes in total.
-    let server = TestServer::start_configured(true, 60, None, Arc::new(NoPower), 100);
+    let server = TestServer::start_configured(
+        true,
+        60,
+        None,
+        Arc::new(NoPower),
+        100,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+    );
     let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
     let repo = "https://example.invalid/outputs-refused.git";
     upload_bundle(&server, "upload-refused", repo, &fixture);
@@ -2348,14 +2450,13 @@ fn archive_upload_refuses_dot_dot_absolute_dotgit_and_escaping_symlinks() {
 }
 
 #[test]
-fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
+fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     use std::os::unix::fs::PermissionsExt;
 
-    let server = TestServer::start(true, 60, None);
+    let server = TestServer::start_configured(true, 60, None, Arc::new(NoPower), 1 << 30, 1);
     let temp = TempDir::new("barged-shallow-e2e").unwrap();
     let origin = temp.child("origin");
     let shallow = temp.child("shallow");
-    let full = temp.child("full");
     let client_state = temp.child("client-state");
     fs::create_dir_all(&origin).unwrap();
 
@@ -2370,7 +2471,14 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
     fs::write(origin.join("script.sh"), "#!/bin/sh\necho SCRIPT_OK\n").unwrap();
     fs::set_permissions(origin.join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink("a.txt", origin.join("link.txt")).unwrap();
-    git(&origin, &["add", "a.txt", "script.sh", "link.txt"]);
+    fs::File::create(origin.join("large.txt"))
+        .unwrap()
+        .set_len(48 << 20)
+        .unwrap();
+    git(
+        &origin,
+        &["add", "a.txt", "script.sh", "link.txt", "large.txt"],
+    );
     git(&origin, &["commit", "-qm", "c2"]);
     let c2 = git_out(&origin, &["rev-parse", "HEAD"]);
 
@@ -2460,6 +2568,29 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
         outputs_max_bytes: None,
     };
 
+    let seed = seed_pack(&shallow, &c3);
+    let mut metadata = seed_metadata(repo, &c3, seed.len());
+    metadata.source = RunSourceEncoding::Seed {
+        base: c3.clone(),
+        boundaries: vec![c2.clone()],
+    };
+    // The advertised size is enough to refuse the body before reading the pack.
+    let body = binary_body(&metadata, &seed, &[]);
+    let digest = auth::hex(&Sha256::digest(&body));
+    let (status, body) = request_at(
+        server.addr,
+        "POST",
+        source_upload::PATH,
+        &body[..body.len() - seed.len()],
+        &[
+            (source_upload::SHA256_HEADER, &digest),
+            ("content-length", &body.len().to_string()),
+        ],
+    );
+
+    assert_eq!(status, 413, "{body}");
+    assert!(!mirror_for(&server, repo).exists());
+
     // 1. Empty mirror: uses archive mode, unpacks without .git, applies patch, logs notice.
     let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
@@ -2474,9 +2605,26 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
     assert_eq!(result_archive.outcome, RunOutcome::Exited { code: 0 });
     assert_eq!(result_archive.source_mode, Some(RunSourceMode::Archive));
     assert_eq!(result_archive.tree, expected_tree);
-    assert!(events_archive
-        .iter()
-        .any(|e| matches!(e, RunEvent::UploadedArchive { .. })));
+    assert!(!mirror_for(&server, repo).exists());
+    let tar = temp.child("source.tar");
+    git(
+        &shallow,
+        &[
+            "archive",
+            "--format=tar",
+            "--output",
+            tar.to_str().unwrap(),
+            &c3,
+        ],
+    );
+    assert!(fs::metadata(tar).unwrap().len() > source_upload::MAX_LEGACY_SOURCE_BYTES);
+    assert!(events_archive.iter().any(|e| matches!(
+        e,
+        RunEvent::UploadedArchive {
+            archive_bytes: 1..=100_000,
+            ..
+        }
+    )));
 
     let log_path = result_archive
         .log
@@ -2566,50 +2714,332 @@ fn shallow_checkout_runs_end_to_end_via_archive_and_boundary_bundle() {
         log_text.contains("v2\npatched-local\nnew-file\n"),
         "{log_text}"
     );
+}
 
-    // 3. Full (non-shallow) checkout keeps using bundles even against an empty mirror.
-    let full_clone = Command::new("git")
-        .args(["clone", &origin_url])
-        .arg(&full)
-        .output()
+#[test]
+fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
+    let server = TestServer::start(true, 60, None);
+    let origin = GitFixture::new(&[("a.txt", "original\n")]);
+    git(&origin.dir, &["commit", "-qm", "boundary", "--allow-empty"]);
+    let boundary = git_out(&origin.dir, &["rev-parse", "HEAD"]);
+    let shallow = shallow_clone(&origin);
+    let client_state = origin._temp.child("client");
+    let barge = Barge::open_with(
+        &client_state,
+        Arc::new(FakeOs::new()),
+        Arc::new(BargeClock::new(1_700_000_000_000)),
+    )
+    .unwrap();
+    Registry::open(&client_state)
+        .unwrap()
+        .add(
+            Machine::new_without_mac("test-pc", "127.0.0.1")
+                .unwrap()
+                .with_daemon_port(server.addr.port())
+                .unwrap(),
+        )
         .unwrap();
-    assert!(full_clone.status.success());
-    let full_tree = git_out(&full, &["write-tree"]);
-    let full_request = RunRequest {
-        platform: PlatformConstraint::Any,
-        needs: Default::default(),
-        source: RunSource {
-            repo: "https://example.invalid/full-e2e.git".to_string(),
-            base: c2.clone(),
-            tree: full_tree.clone(),
-            bundle: None,
-            archive: None,
-            patch: None,
-        },
-        command: vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            "test -d .git && git rev-parse HEAD".to_string(),
-        ],
-        env: BTreeMap::new(),
-        budget: Duration::from_secs(10),
-        fallback: Fallback::RemoteOnly,
-        container_project: None,
-        owner: RunOwner::Checkout(full),
-        outputs: Vec::new(),
-        outputs_max_bytes: None,
-    };
-    let Resolution::Remote { lease, .. } =
-        barge.run_resolve(&full_request, None, &mut |_| {}).unwrap()
-    else {
-        panic!("expected remote resolution");
-    };
-    let result_full = run_remote(&lease, &full_request, &mut |_| {}).unwrap();
-    let lease_id = lease.id().to_owned();
-    drop(lease);
-    barge.machine_return(&lease_id).unwrap();
+    fs::write(
+        client_state.join("run-targets.json"),
+        serde_json::json!({"remote": [{
+            "machine": "test-pc",
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "max": 1
+        }]})
+        .to_string(),
+    )
+    .unwrap();
 
-    assert_eq!(result_full.outcome, RunOutcome::Exited { code: 0 });
-    assert_eq!(result_full.source_mode, Some(RunSourceMode::Bundle));
-    assert_eq!(result_full.tree, full_tree);
+    let repo = "https://example.invalid/shallow-seed.git";
+    let (status, legacy) = server.post_json(
+        "/v1/runs/have",
+        &RunHaveRequest::new(repo, vec![boundary.clone()]),
+    );
+    assert_eq!(status, 200, "{legacy}");
+    let doc: RunHaveResponse = serde_json::from_str(&legacy).unwrap();
+    assert_eq!(doc.max_seed_bytes, None);
+    assert!(doc.have.is_empty());
+    let (status, body) = server.post_json(
+        "/v1/runs/have?source=1",
+        &RunHaveRequest::new(repo, vec![boundary.clone()]),
+    );
+    assert_eq!(status, 200, "{body}");
+    let doc: RunHaveResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc.max_seed_bytes, Some(DEFAULT_RUN_MAX_SEED_BYTES));
+
+    let run = |checkout: &Path, patch: Option<PathBuf>, tree: String| {
+        let base = git_out(checkout, &["rev-parse", "HEAD"]);
+        let request = RunRequest {
+            platform: PlatformConstraint::Any,
+            needs: Default::default(),
+            source: RunSource { repo: repo.to_owned(), base: base.clone(), tree, bundle: None, archive: None, patch },
+            command: vec![
+                "/bin/sh".to_string(),
+                "-ec".to_string(),
+                "test -d .git; test \"$(git rev-parse HEAD)\" = \"$1\"; test \"$(git rev-parse --is-shallow-repository)\" = true; git log --oneline".to_string(),
+                "sh".to_string(),
+                base,
+            ],
+            env: BTreeMap::new(),
+            budget: Duration::from_secs(10),
+            fallback: Fallback::RemoteOnly,
+            container_project: None,
+            owner: RunOwner::Checkout(checkout.to_owned()),
+            outputs: Vec::new(),
+            outputs_max_bytes: None,
+        };
+        let Resolution::Remote { lease, .. } =
+            barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+        else {
+            panic!("expected remote resolution");
+        };
+        let mut events = Vec::new();
+        let result = run_remote(&lease, &request, &mut |event| events.push(event)).unwrap();
+        let lease_id = lease.id().to_owned();
+        drop(lease);
+        barge.machine_return(&lease_id).unwrap();
+        let path = result.log.location.strip_prefix("barge://test-pc").unwrap();
+        let (status, log) = server.request("GET", path, None);
+        assert_eq!(status, 200, "{log}");
+        let log: RunLogResponse = serde_json::from_str(&log).unwrap();
+        let log = String::from_utf8(base64::decode(&log.content_base64).unwrap()).unwrap();
+        assert_eq!(
+            result.outcome,
+            RunOutcome::Exited { code: 0 },
+            "{result:?}\n{log}"
+        );
+        assert!(!log.contains("source sent as a tree archive"));
+        (result, events)
+    };
+
+    // Seed also exercises a binary patch. Verify the patch affected the
+    // checked-out tree while HEAD still names the requested commit.
+    fs::write(shallow.join("a.txt"), "patched\n").unwrap();
+    let patch = origin._temp.child("seed.patch");
+    fs::write(
+        &patch,
+        format!("{}\n", git_out(&shallow, &["diff", "--binary"])),
+    )
+    .unwrap();
+    git(&shallow, &["add", "a.txt"]);
+    let tree = git_out(&shallow, &["write-tree"]);
+    let (seeded, events) = run(&shallow, Some(patch), tree.clone());
+    assert_eq!(seeded.source_mode, Some(RunSourceMode::Seed));
+    assert_eq!(seeded.base, boundary);
+    assert_eq!(seeded.tree, tree);
+    assert!(seeded.patch_digest.is_some());
+    assert!(events.iter().any(|event| matches!(event,
+        RunEvent::UploadedSeed { pack_bytes, patch_bytes } if *pack_bytes > 0 && *patch_bytes > 0
+    )));
+
+    git(&shallow, &["commit", "-qm", "local"]);
+    let (incremental, events) = run(&shallow, None, git_out(&shallow, &["write-tree"]));
+    assert_eq!(incremental.source_mode, Some(RunSourceMode::Bundle));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            RunEvent::Uploaded {
+                bundle_bytes: 1..=800,
+                patch_bytes: 0
+            }
+        )),
+        "{events:?}"
+    );
+
+    // A full clone creates a sibling of the local commit. Its bundle excludes
+    // the boundary that the daemon learned from the seed.
+    let full_checkout = origin._temp.child("full");
+    git(
+        &origin.dir,
+        &["clone", "--quiet", ".", full_checkout.to_str().unwrap()],
+    );
+    git(&full_checkout, &["config", "user.name", "Test"]);
+    git(
+        &full_checkout,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(
+        &full_checkout,
+        &["commit", "-qm", "full client", "--allow-empty"],
+    );
+    let (full, events) = run(
+        &full_checkout,
+        None,
+        git_out(&full_checkout, &["write-tree"]),
+    );
+    assert_eq!(full.source_mode, Some(RunSourceMode::Bundle));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            RunEvent::Uploaded {
+                bundle_bytes: 1..=800,
+                patch_bytes: 0
+            }
+        )),
+        "{events:?}"
+    );
+    let mirror = mirror_for(&server, repo);
+    assert_eq!(
+        git_out(&mirror, &["rev-list", &full.base]),
+        format!("{}\n{boundary}", full.base)
+    );
+    assert_eq!(
+        fs::read_to_string(mirror.join("shallow")).unwrap().trim(),
+        boundary
+    );
+}
+
+#[test]
+fn seed_upload_replays_and_rejects_bad_packs_without_changing_the_mirror() {
+    let server = TestServer::start(true, 60, None);
+    let origin = GitFixture::new(&[("a.txt", "original\n")]);
+    git(&origin.dir, &["commit", "-qm", "boundary", "--allow-empty"]);
+    let first = shallow_clone(&origin);
+    let base = git_out(&first, &["rev-parse", "HEAD"]);
+    let pack = seed_pack(&first, &base);
+    let repo = "https://example.invalid/replayed-seed.git";
+    let mut metadata = seed_metadata(repo, &base, pack.len());
+    let (status, body) = server.upload_source(&metadata, &pack, &[]);
+    assert_eq!(status, 200, "{body}");
+    let receipt: RunUploadResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        receipt.seed_digest.as_deref(),
+        Some(format!("sha256:{}", auth::hex(&Sha256::digest(&pack))).as_str())
+    );
+    let (status, body) = server.upload_source(&metadata, &pack, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<RunUploadResponse>(&body).unwrap(),
+        receipt
+    );
+
+    // A second cold boundary on the same repo must preserve the first boundary.
+    git(&origin.dir, &["commit", "-qm", "next", "--allow-empty"]);
+    let second = origin._temp.child("second-shallow");
+    clone_depth_one(&origin.dir, &second);
+    let later = git_out(&second, &["rev-parse", "HEAD"]);
+    let next_pack = seed_pack(&second, &later);
+    let mirror = mirror_for(&server, repo);
+    let original_boundaries = fs::read(mirror.join("shallow")).unwrap();
+    let original_refs = git_out(&mirror, &["show-ref"]);
+    let packs = || {
+        fs::read_dir(mirror.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let original_packs = packs();
+    metadata = seed_metadata(repo, &later, next_pack.len());
+    metadata.request_id = "new-boundary".into();
+    let mut corrupt = next_pack.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut trailing = next_pack.clone();
+    trailing.push(1);
+    for bad in [
+        &corrupt[..],
+        &next_pack[..next_pack.len() - 1],
+        &trailing[..],
+    ] {
+        metadata.source_bytes = bad.len() as u64;
+        let (status, body) = server.upload_source(&metadata, bad, &[]);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(git_out(&mirror, &["show-ref"]), original_refs);
+        assert_eq!(
+            fs::read(mirror.join("shallow")).unwrap(),
+            original_boundaries
+        );
+        assert_eq!(packs(), original_packs);
+    }
+    metadata.source_bytes = next_pack.len() as u64;
+    let (status, body) = server.upload_source(&metadata, &next_pack, &[]);
+    assert_eq!(status, 200, "{body}");
+    git(&mirror, &["fsck", "--strict"]);
+    let shallow = fs::read_to_string(mirror.join("shallow")).unwrap();
+    assert!(shallow.lines().any(|line| line == base));
+    assert!(shallow.lines().any(|line| line == later));
+
+    let full_repo = "https://example.invalid/already-complete.git";
+    let full_bundle = origin._temp.child("complete.bundle");
+    git(
+        &origin.dir,
+        &["bundle", "create", full_bundle.to_str().unwrap(), "HEAD"],
+    );
+    let (status, body) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "complete-mirror",
+            full_repo,
+            Some(base64::encode(&fs::read(full_bundle).unwrap())),
+            None,
+        ),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = server.upload_source(
+        &seed_metadata(full_repo, &later, next_pack.len()),
+        &next_pack,
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    let full_mirror = mirror_for(&server, full_repo);
+    assert_eq!(git_out(&full_mirror, &["rev-list", "--count", &later]), "3");
+    assert!(!full_mirror.join("shallow").exists());
+}
+
+fn shallow_clone(origin: &GitFixture) -> PathBuf {
+    let path = origin._temp.child("shallow");
+    clone_depth_one(&origin.dir, &path);
+    git(&path, &["config", "user.name", "Test"]);
+    git(&path, &["config", "user.email", "test@example.invalid"]);
+    path
+}
+
+fn clone_depth_one(origin: &Path, dest: &Path) {
+    git(
+        origin,
+        &[
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            &format!("file://{}", origin.display()),
+            dest.to_str().unwrap(),
+        ],
+    );
+}
+
+fn seed_pack(checkout: &Path, base: &str) -> Vec<u8> {
+    let mut git = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["pack-objects", "--stdout", "--revs"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(git.stdin.take().unwrap(), "{base}").unwrap();
+    let result = git.wait_with_output().unwrap();
+    assert!(result.status.success());
+    result.stdout
+}
+
+fn seed_metadata(repo: &str, base: &str, bytes: usize) -> RunSourceUpload {
+    RunSourceUpload {
+        schema: source_upload::SCHEMA.to_owned(),
+        request_id: "replay-seed".into(),
+        repo: repo.to_owned(),
+        source: RunSourceEncoding::Seed {
+            base: base.to_owned(),
+            boundaries: vec![base.to_owned()],
+        },
+        source_bytes: bytes as u64,
+        patch_bytes: 0,
+    }
+}
+
+fn mirror_for(server: &TestServer, repo: &str) -> PathBuf {
+    let repo_hash = auth::hex(&Sha256::digest(repo.as_bytes())[..8]);
+    server
+        .volume_mount
+        .join("barged/mirrors")
+        .join(format!("mirror-{repo_hash}/mirror.git"))
 }
