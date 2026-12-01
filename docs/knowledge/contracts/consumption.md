@@ -28,6 +28,24 @@ that no binding records, and applying it needs `--retarget-unrecorded` while it
 lists any. Successful JSON apply output is a `barge.move/1` envelope containing
 the plan and doctor report, or the doctor error if that subsequent check fails. The move is already committed in either case.
 
+## Host capacity in Rust
+
+`barge::run::HostCapacity` lets a Rust consumer gate host builds with its own
+permits. `try_reserve` must not block. Pass the capacity to
+`barge::Barge::run_resolve_with_capacity` or
+`barge_machine::run_resolve_with_capacity`; `None` behaves as `run_resolve`.
+
+`Resolution::LocalNative` carries `reservation`. `Some` means Barge reserved the
+host for this run: convert it into the consumer's own permit, and dropping it
+releases the capacity. `None` means the host was taken without a reservation
+(no capacity supplied, `local_only`, `local`, or the wait expired and the host
+became the floor). The consumer then admits the run through its own queue, as it
+does without capacity.
+
+A free remote slot still wins over the host. A matching `local_allowed` run is
+never denied when its wait expires. Its progress names `host` while the host is
+what it awaits, or the remote's name while a full remote is.
+
 ## Success documents
 
 A success document is `{"schema": "...", "data": {...}}` on **stdout**. Every

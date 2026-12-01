@@ -1,6 +1,7 @@
 //! Platform requests, placement and execution evidence. The initiator
 //! executes a local resolution and records its result.
 
+mod capacity;
 mod display;
 mod display_choice;
 mod machine_state;
@@ -27,6 +28,7 @@ use self::targets::Targets;
 use self::wait::{Queue, Waiter};
 
 pub use crate::container::ContainerOwner as RunOwner;
+pub use capacity::{HostCapacity, HostReservation};
 pub use display::{
     DefaultDisplay, DisplayChoice, DisplayLease, DisplayLock, DisplayUnavailable, LockState,
     OperatorChoice,
@@ -151,6 +153,12 @@ pub enum Resolution {
     LocalNative {
         why: String,
         candidates: Vec<CandidateNote>,
+        /// The host reservation from the caller's [`HostCapacity`], when one
+        /// gated this placement. `None` means the host was taken without one
+        /// (no capacity supplied, `local_only`, `local`, or the wait expired
+        /// and the host became the floor). The caller then admits the run
+        /// through its own queue, as before.
+        reservation: Option<Box<dyn HostReservation>>,
     },
     LocalDisplay {
         lease: DisplayLease,
@@ -414,12 +422,64 @@ impl Barge {
         choice: &dyn OperatorChoice,
         probe: &dyn RemoteStateProbe,
     ) -> Result<Resolution> {
+        self.resolve_placement(request, wait, progress, lock, choice, probe, None)
+    }
+
+    /// Resolve with the caller's host capacity gating a host placement.
+    ///
+    /// A `local_allowed` run that matches the host takes a free remote slot
+    /// first. Otherwise the host needs a reservation from `capacity`, and the
+    /// run waits on remote slots and host reservations together until one
+    /// qualifies, or until `wait` expires, when the host runs it without a
+    /// reservation. `local_only`, `local` and display runs keep their existing
+    /// rules and never wait on `capacity`. With `None` this behaves as
+    /// [`Self::run_resolve_with_probe`].
+    pub fn run_resolve_with_capacity(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        probe: &dyn RemoteStateProbe,
+        capacity: Option<&dyn HostCapacity>,
+    ) -> Result<Resolution> {
+        self.resolve_placement(
+            request,
+            wait,
+            progress,
+            &DefaultDisplay,
+            &AccountDisplayChoice::new(self.clone()),
+            probe,
+            capacity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_placement(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
+        capacity: Option<&dyn HostCapacity>,
+    ) -> Result<Resolution> {
         if request.platform == PlatformConstraint::Local {
             return self.resolve_local(request, wait, progress, lock, choice);
         }
         let mut targets = Targets::read(self.state_dir())?;
         if request.needs.display {
             return self.resolve_display(request, targets, wait, progress, lock, choice);
+        }
+        if let Some(capacity) = capacity.filter(|_| self.host_matches_local(request)) {
+            return self.resolve_host_or_remote(
+                request,
+                &mut targets,
+                wait,
+                progress,
+                probe,
+                capacity,
+            );
         }
         let host_matches = self.host_matches_local(request);
         let (unavailable, mut candidates, waited) = if request.fallback == Fallback::LocalOnly {
@@ -479,7 +539,11 @@ impl Barge {
                     note: placement::host_summary(&host_load),
                 });
                 let why = placement::explain_host(&candidates, &host_load);
-                return Ok(Resolution::LocalNative { why, candidates });
+                return Ok(Resolution::LocalNative {
+                    why,
+                    candidates,
+                    reservation: None,
+                });
             }
             FallbackPlacement::Denied(reason) => {
                 let why = placement::explain_denied(&reason, &candidates);
@@ -698,7 +762,11 @@ impl Barge {
                 note: placement::host_summary(&host_load),
             }];
             let why = placement::explain_host(&candidates, &host_load);
-            Resolution::LocalNative { why, candidates }
+            Resolution::LocalNative {
+                why,
+                candidates,
+                reservation: None,
+            }
         } else {
             let reason = DenyReason::UnmetCapability;
             let why = placement::explain_denied(&reason, &[]);

@@ -11,6 +11,8 @@ static WAITERS: Mutex<Vec<Arc<Target>>> = Mutex::new(Vec::new());
 pub(super) enum Queue {
     Machine,
     Profile,
+    /// Runs waiting for a host reservation from the caller's capacity.
+    Host,
 }
 
 #[derive(Debug, PartialEq, Eq)]
