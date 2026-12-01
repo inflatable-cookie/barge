@@ -1,31 +1,70 @@
 [catalog]
 alias = "barge"
 
-[tasks]
-# Northstar's link check, the changelog check (one short fragment per unreleased
-# change) and the whitespace check (AGENTS.md, "Validate").
-"docs:check" = [
+[tasks."docs:check"]
+description = "Checks documentation links, changelog fragments, and whitespace."
+group = "docs"
+visibility = "public"
+# The changelog check requires one short fragment per unreleased change.
+run = [
   "python3 scripts/check-docs.py check-links",
   "PYTHONDONTWRITEBYTECODE=1 python3 scripts/changelog.py check",
   "git diff --check HEAD",
 ]
 
+[tasks."rust:compile"]
+description = "Checks all workspace targets and features with Oxide."
+group = "rust"
+visibility = "public"
 # Rust runs through the installed `oxide`, never raw `cargo` (AGENTS.md).
+run = "oxide check --workspace --all-targets --all-features --locked"
+
+[tasks."rust:format"]
+description = "Checks Rust formatting."
+group = "rust"
+visibility = "public"
+run = "oxide fmt --all -- --check"
+
+[tasks."rust:format:apply"]
+description = "Applies Rust formatting."
+group = "rust"
+visibility = "public"
+run = "oxide fmt --all"
+
+[tasks."rust:lint"]
+description = "Runs Clippy and the workspace Rust lints."
+group = "rust"
+visibility = "public"
 # `rust:lint` is clippy::all plus the rustc lints the workspace manifests
 # declare.
-"rust:compile" = "oxide check --workspace --all-targets --all-features --locked"
-"rust:format" = "oxide fmt --all -- --check"
-"rust:format:apply" = "oxide fmt --all"
-"rust:lint" = "oxide clippy --workspace --all-targets --all-features --locked -- -D warnings"
+run = "oxide clippy --workspace --all-targets --all-features --locked -- -D warnings"
+
+[tasks."rust:test"]
+description = "Runs the unit and integration suites through Oxide."
+group = "rust"
+visibility = "public"
 # The unit and integration suites are defined once under `[test.suites.rust]`;
 # this task composes it so one name selects it.
-"rust:test" = [{ task = "test rust" }]
+run = [{ task = "test rust" }]
 
-"app:check" = "cd apps/barge-app && bun run check"
-"app:test" = "cd apps/barge-app && bun run test"
-# One command from the repo root: install the renderer's dependencies from the
-# committed lockfile, then start the app through Oxide (AGENTS.md, "Validate").
-"app:dev" = [
+[tasks."app:check"]
+description = "Typechecks the Svelte renderer with bun."
+group = "app"
+visibility = "public"
+run = "cd apps/barge-app && bun run check"
+
+[tasks."app:test"]
+description = "Runs renderer tests with bun."
+group = "app"
+visibility = "public"
+run = "cd apps/barge-app && bun run test"
+
+[tasks."app:dev"]
+description = "Installs locked renderer dependencies and starts Tauri through Oxide."
+group = "app"
+visibility = "public"
+# Renderer dependencies use bun and the committed bun.lock.
+run = [
   "cd apps/barge-app && bun install --frozen-lockfile",
   "cd apps/barge-app && oxide exec -- bun run tauri dev",
 ]
