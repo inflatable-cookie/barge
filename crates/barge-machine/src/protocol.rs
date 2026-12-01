@@ -1,4 +1,6 @@
-//! Shared daemon protocol documents.
+//! Shared daemon protocol documents. Daemon requests stay strict, while
+//! response documents ignore unknown fields so additive daemon changes remain
+//! compatible with older clients.
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
@@ -18,7 +20,6 @@ use serde::{Deserialize, Serialize};
 
 /// Live memory, CPU load and interactive session state reported by `barged`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MachineLoad {
     /// Available memory in bytes (`/proc/meminfo` `MemAvailable` on Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,7 +51,6 @@ impl MachineLoad {
 
 /// Machine state reported by `barged`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct State {
     /// The document's schema, [`STATE_SCHEMA`].
     pub schema: String,
@@ -137,7 +137,6 @@ impl State {
 
 /// A power action that will fire when its deadline passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Pending {
     /// The action that will fire.
     pub action: PowerActionKind,
@@ -182,7 +181,6 @@ impl PowerActionKind {
 
 /// The daemon's acceptance of a power request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PowerResult {
     /// The document's schema, [`POWER_RESULT_SCHEMA`].
     pub schema: String,
@@ -205,7 +203,6 @@ impl PowerResult {
 
 /// The daemon's answer to a cancel: whether a countdown was stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CancelResult {
     /// The document's schema, [`CANCEL_RESULT_SCHEMA`].
     pub schema: String,
@@ -225,7 +222,6 @@ impl CancelResult {
 
 /// The daemon's error document; every non-2xx response carries one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DaemonError {
     /// The document's schema, [`DAEMON_ERROR_SCHEMA`].
     pub schema: String,
@@ -310,7 +306,6 @@ impl PairRequest {
 
 /// `barged`'s response to `POST /v1/pair`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairResponse {
     /// The document's schema, [`PAIR_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -354,7 +349,6 @@ pub enum PairStatus {
 
 /// `barged`'s response to `GET /v1/pair/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairStatusResponse {
     /// The document's schema, [`PAIR_STATUS_SCHEMA`].
     pub schema: String,
@@ -385,7 +379,6 @@ impl PairStatusResponse {
 
 /// One pending pairing request returned by `GET /v1/pair/pending`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingPairRequest {
     /// The pairing request ID.
     pub request_id: String,
@@ -401,7 +394,6 @@ pub struct PendingPairRequest {
 
 /// `barged`'s response to `GET /v1/pair/pending`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingPairList {
     /// The document's schema, [`PAIR_PENDING_SCHEMA`].
     pub schema: String,
@@ -437,7 +429,6 @@ impl Default for PairDecision {
 
 /// A paired client's public metadata (never includes the key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairedClient {
     /// The client's unique ID sent in `x-barge-client-id`.
     pub id: String,
@@ -449,7 +440,6 @@ pub struct PairedClient {
 
 /// `barged`'s response to `POST /v1/pair/<id>/approve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairApproved {
     /// The document's schema, [`PAIR_APPROVED_SCHEMA`].
     pub schema: String,
@@ -472,7 +462,6 @@ impl PairApproved {
 
 /// `barged`'s response to `POST /v1/pair/<id>/deny`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairDenied {
     /// The document's schema, [`PAIR_DENIED_SCHEMA`].
     pub schema: String,
@@ -492,7 +481,6 @@ impl PairDenied {
 
 /// `barged`'s response to `GET /v1/clients`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientList {
     /// The document's schema, [`CLIENTS_SCHEMA`].
     pub schema: String,
@@ -512,7 +500,6 @@ impl ClientList {
 
 /// `barged`'s response to `DELETE /v1/clients/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientRevoked {
     /// The document's schema, [`CLIENT_REVOKED_SCHEMA`].
     pub schema: String,
@@ -556,7 +543,6 @@ impl RunHaveRequest {
 
 /// `barged`'s response to `POST /v1/runs/have`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunHaveResponse {
     /// The document's schema, [`RUN_HAVE_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -626,7 +612,6 @@ impl RunUploadRequest {
 
 /// `barged`'s response to `POST /v1/runs/upload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunUploadResponse {
     /// The document's schema, [`RUN_UPLOAD_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -741,7 +726,6 @@ impl RunStartRequest {
 
 /// `barged`'s response to `POST /v1/runs/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunStartResponse {
     /// The document's schema, [`RUN_START_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -781,7 +765,6 @@ pub enum RunOutputStream {
 
 /// One event emitted on the chunked NDJSON stream `GET /v1/runs/<id>/stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunStreamEvent {
     /// The document's schema, [`RUN_STREAM_EVENT_SCHEMA`].
     pub schema: String,
@@ -846,7 +829,6 @@ impl Default for RunCancelRequest {
 
 /// `barged`'s response to `POST /v1/runs/<id>/cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunCancelResponse {
     /// The document's schema, [`RUN_CANCEL_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -869,7 +851,6 @@ impl RunCancelResponse {
 
 /// `barged`'s response to `GET /v1/runs/<id>/result`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunFinishResponse {
     /// The document's schema, [`RUN_FINISH_RESPONSE_SCHEMA`].
     pub schema: String,
@@ -892,7 +873,6 @@ impl RunFinishResponse {
 
 /// `barged`'s response to `GET /v1/runs/logs/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunLogResponse {
     /// The document's schema, [`RUN_LOG_RESPONSE_SCHEMA`].
     pub schema: String,

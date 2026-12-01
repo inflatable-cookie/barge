@@ -328,7 +328,7 @@ fn machine_sleep_sends_at_once_and_status_reports_what_the_daemon_said() {
         (
             "/v1/state",
             200,
-            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1"}"#,
+            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","load":{"mem_available_bytes":2147483648,"mem_total_bytes":4294967296,"mem_pressure":0.02,"load_per_core":0.5,"user_active":true}}"#,
         ),
     ]);
     register_machine(&fixture, port);
@@ -351,6 +351,11 @@ fn machine_sleep_sends_at_once_and_status_reports_what_the_daemon_said() {
         document["data"]["machine_state"]["pending"]["action"],
         "sleep"
     );
+    assert_eq!(
+        document["data"]["machine_state"]["load"]["mem_available_bytes"],
+        2_147_483_648u64
+    );
+    assert!(requests.lock().unwrap()[1].starts_with("GET /v1/state?load=1 "));
 
     let cancel = fixture.json(&["machine", "cancel", "pc"]);
     assert_eq!(cancel.status.code(), Some(0), "{}", stderr(&cancel));
@@ -367,6 +372,23 @@ fn machine_sleep_sends_at_once_and_status_reports_what_the_daemon_said() {
         "{:?}",
         requests.lock().unwrap()
     );
+}
+
+#[test]
+fn machine_status_prints_requested_load() {
+    let fixture = Fixture::new();
+    let (port, requests) = stub_daemon_routes(vec![(
+        "/v1/state",
+        200,
+        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","load":{"mem_available_bytes":2147483648,"mem_total_bytes":4294967296,"load_per_core":0.5,"user_active":false}}"#,
+    )]);
+    register_machine(&fixture, port);
+
+    let status = fixture.run(&["machine", "status", "pc"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+    assert!(stdout(&status)
+        .contains("load: 2.0 GiB available, 4.0 GiB total, load/core 0.50, user idle"));
+    assert!(requests.lock().unwrap()[0].starts_with("GET /v1/state?load=1 "));
 }
 
 #[test]

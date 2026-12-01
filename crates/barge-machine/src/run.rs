@@ -62,7 +62,7 @@ impl RemoteStateProbe for DaemonStateProbe {
         };
         let credentials = registry.credentials(record.name()).ok().flatten();
         let link = MachineLink::for_machine(&record, credentials);
-        match link.run(DaemonClient::state) {
+        match link.run(DaemonClient::state_with_load) {
             Ok(reached) => match reached.value.power {
                 PowerState::Awake => RemoteLiveState::Awake {
                     load: reached.value.load.map(|load| RemoteLoad {

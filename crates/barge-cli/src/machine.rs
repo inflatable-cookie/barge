@@ -673,7 +673,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
     let registry = (env.discover)()?;
     let machine = registry.get(&name).map_err(machine_error)?;
     let reached = machine_link(&registry, &machine)?
-        .run(|client| client.state())
+        .run(|client| client.state_with_load())
         .map_err(machine_error)?;
     let (state, mode) = (reached.value, reached.path.as_str());
     record_reported(&registry, machine.name(), &state);
@@ -704,6 +704,31 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
                 human::local_clock(pending.deadline_unix_ms),
                 human::until_text(now, pending.deadline_unix_ms),
             );
+        }
+        if let Some(load) = state.load {
+            let mut details = Vec::new();
+            if let Some(bytes) = load.mem_available_bytes {
+                details.push(format!("{} available", human::format_size(bytes)));
+            }
+            if let Some(bytes) = load.mem_total_bytes {
+                details.push(format!("{} total", human::format_size(bytes)));
+            }
+            if let Some(pressure) = load.mem_pressure {
+                details.push(format!("{:.0}% memory pressure", pressure * 100.0));
+            }
+            if let Some(load_per_core) = load.load_per_core {
+                details.push(format!("load/core {load_per_core:.2}"));
+            }
+            if let Some(user_active) = load.user_active {
+                details.push(if user_active {
+                    "user active".to_string()
+                } else {
+                    "user idle".to_string()
+                });
+            }
+            if !details.is_empty() {
+                println!("  load: {}", details.join(", "));
+            }
         }
     }
     Ok(())
