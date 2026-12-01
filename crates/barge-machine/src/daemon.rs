@@ -29,6 +29,7 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(90);
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(900);
 const RUNS_PATH: &str = "/v1/runs";
 const STATE_PATH: &str = "/v1/state";
+const STATE_WITH_LOAD_PATH: &str = "/v1/state?load=1";
 const POWER_PATH: &str = "/v1/power";
 const CANCEL_PATH: &str = "/v1/power/cancel";
 const PAIR_PATH: &str = "/v1/pair";
@@ -194,6 +195,12 @@ impl DaemonClient {
     /// `GET /v1/state`.
     pub fn state(&self) -> Result<State> {
         let (status, body) = self.get(STATE_PATH, true)?;
+        self.decode(status, &body, STATE_SCHEMA)
+    }
+
+    /// `GET /v1/state?load=1`, including the optional live load block.
+    pub fn state_with_load(&self) -> Result<State> {
+        let (status, body) = self.get(STATE_WITH_LOAD_PATH, true)?;
         self.decode(status, &body, STATE_SCHEMA)
     }
 
@@ -873,7 +880,7 @@ mod tests {
     }
 
     fn state_document() -> &'static str {
-        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"192.0.2.255"}"#
+        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042,"future_pending":true},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"192.0.2.255","load":{"mem_available_bytes":1048576,"future_metric":1},"future_state":true}"#
     }
 
     #[test]
@@ -897,6 +904,31 @@ mod tests {
         );
         let requests = seen.lock().unwrap();
         assert!(requests[0].starts_with("GET /v1/state "), "{}", requests[0]);
+    }
+
+    #[test]
+    fn response_documents_ignore_unknown_fields_but_requests_remain_strict() {
+        let have: crate::RunHaveResponse = serde_json::from_str(
+            r#"{"schema":"barge.run-have-response/1","repo":"repo","have":[],"future":true}"#,
+        )
+        .unwrap();
+        assert!(have.have.is_empty());
+
+        let event: crate::RunStreamEvent = serde_json::from_str(
+            r#"{"schema":"barge.run-stream-event/1","seq":1,"timestamp_unix_ms":2,"event":{"kind":"stage","stage":"running","future":true},"future":true}"#,
+        )
+        .unwrap();
+        assert_eq!(event.seq, 1);
+
+        let log: crate::RunLogResponse = serde_json::from_str(
+            r#"{"schema":"barge.run-log/1","log":{"digest":"sha256:abc","location":"/log","future":true},"content_base64":"","future":true}"#,
+        )
+        .unwrap();
+        assert_eq!(log.log.location, "/log");
+
+        let request =
+            r#"{"schema":"barge.power-request/1","action":"sleep","delay_s":15,"future":true}"#;
+        assert!(serde_json::from_str::<PowerRequest>(request).is_err());
     }
 
     #[test]

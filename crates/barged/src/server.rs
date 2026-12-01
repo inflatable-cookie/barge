@@ -53,7 +53,8 @@ const MAX_HEADERS: usize = 16 * 1024;
 /// How long a sampled `load` block is cached on `GET /v1/state` (5 seconds).
 const LOAD_CACHE_TTL_MS: u64 = 5_000;
 
-/// Seam for sampling live memory, load and user-activity metrics.
+/// Seam for sampling live memory, load and user-activity metrics when a caller
+/// opts in to them on `GET /v1/state?load=1`.
 pub trait LoadProbe: Send + Sync + 'static {
     /// Sample current machine load, returning `None` when unavailable.
     fn sample(&self, controller: &PowerController) -> Option<MachineLoad>;
@@ -746,6 +747,9 @@ impl Daemon {
         let body = &request.body;
         let url = request.url.to_string();
         let path = url.split(['?', '#']).next().unwrap_or("").to_string();
+        let request_load = url
+            .split_once('?')
+            .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == "load=1"));
         let method = request.method.as_str();
 
         if path == "/v1/pair" {
@@ -830,7 +834,7 @@ impl Daemon {
         }
 
         let answer = match (method, path.as_str()) {
-            ("GET", "/v1/state") => self.state_answer(),
+            ("GET", "/v1/state") => self.state_answer(request_load),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
             (_, known @ ("/v1/state" | "/v1/power" | "/v1/power/cancel")) => {
@@ -961,7 +965,7 @@ impl Daemon {
         sampled
     }
 
-    fn state_answer(&self) -> Answer {
+    fn state_answer(&self, include_load: bool) -> Answer {
         let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
         let tailnet = self.tailnet_identity();
@@ -973,8 +977,12 @@ impl Daemon {
             .with_tailscale(
                 tailnet.as_ref().and_then(|node| node.dns_name.clone()),
                 tailnet.and_then(|node| node.ipv4),
-            )
-            .with_load(self.sampled_load(now));
+            );
+        let state = if include_load {
+            state.with_load(self.sampled_load(now))
+        } else {
+            state
+        };
         Ok((200, encode(&state)?))
     }
 

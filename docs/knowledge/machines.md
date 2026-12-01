@@ -203,8 +203,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   clocks synchronized. Bind a specific LAN address; wildcard binding requires
   `allow_wildcard` and produces a warning.
 - Endpoints: `GET /v1/state` (`barge.machine-state/2`, reporting `machine_id`,
-  the bound interface's `mac` and `broadcast` when known, and an optional `load`
-  block cached for five seconds), `POST /v1/power`
+  the bound interface's `mac` and `broadcast` when known), `GET /v1/state?load=1`
+  to additionally request the optional `load` block cached for five seconds,
+  `POST /v1/power`
   (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
   `POST /v1/pair/<id>/approve`, `POST /v1/pair/<id>/deny`, `GET /v1/clients`,
@@ -216,7 +217,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   a `schema` field, under the same contract as the CLI's JSON; a non-2xx
   response is a `barge.daemon-error/1` document. State reports the action
   counting down and its deadline when one is pending, and a second action is
-  refused `409` until that countdown fires or is cancelled. The `load` block
+  refused `409` until that countdown fires or is cancelled. Placement probes
+  and `machine status` request `load=1`; other state probes use the legacy
+  shape. The `load` block
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
   divided by online cores) and `user_active`. `user_active` is true when a
@@ -226,9 +229,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   real input idle time under five minutes is authoritative (handling GNOME
   sessions with `idle-delay = 0` where logind `IdleHint` never flips true);
   otherwise `barged` falls back to logind `IdleHint` false. Any unreadable field
-  is omitted, and `load` is omitted when empty or on older daemons. The
-  daemon's default port is `9777`, and a registered machine records its own
-  `daemon_port`.
+  is omitted, and `load` is omitted when empty or on older daemons. Responses
+  are additive: clients ignore unknown fields. Requests remain strict, and a
+  breaking protocol change uses a new schema name. The daemon's default port
+  is `9777`, and a registered machine records its own `daemon_port`.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.

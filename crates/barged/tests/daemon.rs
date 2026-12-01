@@ -1090,6 +1090,27 @@ fn lan_keeps_serving_while_tailscale_is_down_and_the_tailnet_listener_comes_up_l
 fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct PreLoadPending {
+        action: PowerActionKind,
+        deadline_unix_ms: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreLoadState {
+        schema: String,
+        power: PowerState,
+        observed_at_unix_ms: u64,
+        pending: Option<PreLoadPending>,
+        machine_id: String,
+        mac: Option<String>,
+        broadcast: Option<Ipv4Addr>,
+        tailscale_name: Option<String>,
+        tailscale_ip: Option<Ipv4Addr>,
+    }
+
     struct FakeUserActiveBackend {
         user_active: Mutex<Option<bool>>,
     }
@@ -1161,7 +1182,35 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     let handle = thread::spawn(move || server_daemon.serve(listener, &server_running).unwrap());
 
     let client = DaemonClient::at(format!("http://{addr}"));
-    let first = client.state().unwrap();
+    let pending_result = client.power(PowerActionKind::Sleep, 15).unwrap();
+    let (status, pre_load_body) = raw_at(
+        addr,
+        "GET /v1/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    let frozen: PreLoadState = serde_json::from_str(&pre_load_body).unwrap();
+    assert_eq!(frozen.schema, STATE_SCHEMA);
+    assert_eq!(frozen.power, PowerState::Awake);
+    assert_eq!(frozen.observed_at_unix_ms, 10_000);
+    assert_eq!(frozen.machine_id, daemon.state_store().machine_id());
+    assert_eq!(
+        frozen.pending,
+        Some(PreLoadPending {
+            action: PowerActionKind::Sleep,
+            deadline_unix_ms: pending_result.deadline_unix_ms,
+        })
+    );
+    assert!(frozen.mac.is_none());
+    assert!(frozen.broadcast.is_none());
+    assert!(frozen.tailscale_name.is_none());
+    assert!(frozen.tailscale_ip.is_none());
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+
+    let without_load = client.state().unwrap();
+    assert!(without_load.load.is_none());
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+
+    let first = client.state_with_load().unwrap();
     let load = first.load.expect("state includes load block");
     assert_eq!(load.mem_available_bytes, Some(21 * 1024 * 1024 * 1024));
     assert_eq!(load.mem_total_bytes, Some(30 * 1024 * 1024 * 1024));
@@ -1173,13 +1222,13 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     // Within 5 s, cached value is returned without re-probing.
     *backend.user_active.lock().unwrap() = Some(false);
     clock.advance(4_999);
-    let cached = client.state().unwrap();
+    let cached = client.state_with_load().unwrap();
     assert_eq!(cached.load.as_ref().and_then(|l| l.user_active), Some(true));
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
 
     // At 5 s, cache expires and re-probes.
     clock.advance(1);
-    let refreshed = client.state().unwrap();
+    let refreshed = client.state_with_load().unwrap();
     assert_eq!(
         refreshed.load.as_ref().and_then(|l| l.user_active),
         Some(false)
@@ -1189,7 +1238,7 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     // When all fields are unreadable, `load` is omitted from JSON.
     *probe.load.lock().unwrap() = None;
     clock.advance(5_000);
-    let empty = client.state().unwrap();
+    let empty = client.state_with_load().unwrap();
     assert!(empty.load.is_none());
 
     running.store(false, Ordering::SeqCst);
