@@ -68,6 +68,7 @@ struct Fake {
     have_connection_failures: usize,
     have_response_failures: usize,
     have_delay: Duration,
+    probe_delay: Duration,
     upload_connection_failures: usize,
     archive_upload_calls: std::sync::atomic::AtomicUsize,
     reject_start: bool,
@@ -126,6 +127,9 @@ impl Fake {
 impl Transport for Fake {
     fn probe(&self) -> Result<PowerState> {
         self.probe_calls.fetch_add(1, Ordering::Relaxed);
+        if !self.probe_delay.is_zero() {
+            std::thread::sleep(self.probe_delay);
+        }
         let response = self
             .probe_responses
             .lock()
@@ -824,6 +828,42 @@ fn a_sync_failure_after_the_deadline_reports_the_waking_readiness() {
     ));
     assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
     assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        events,
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+        ]
+    );
+}
+
+#[test]
+fn a_sync_retry_does_not_accept_an_awake_probe_after_the_deadline() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_delay: Duration::from_millis(1_100),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(1));
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason == "pc did not become ready for syncing after wake: network still resuming"
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
     assert_eq!(
         events,
         [

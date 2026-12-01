@@ -1,3 +1,1 @@
-Remote runs retry no-response Syncing requests through the wake window and
-preserve upload IDs on replay. Connect accepts awake answers from in-flight
-probes after the deadline; Syncing retries still require an in-window answer.
+Remote runs now retry daemon probes that fail before response headers while a machine wakes, and include the last probe error when the wake timeout expires.
