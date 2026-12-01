@@ -109,7 +109,8 @@ have `bytes: null`.
 `container_project`, `owner`, and the optional `outputs` and `outputs_max_bytes`.
 
 - `platform` is a platform string such as `"linux-x86_64"`, `"linux-any"`,
-  `"any-arm64"`, `"host"`, `"any"` or `"local"`. It can also be
+  `"any-arm64"`, `"arm64"` (any OS with that architecture), `"host"`, `"any"`
+  or `"local"`. It can also be
   `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}` (any
   architecture) or `{"arch":"aarch64"}` (any OS). Omitted means `"local"`. The
   [platform strings](../runs.md#platform-strings) section defines the grammar.

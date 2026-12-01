@@ -65,8 +65,9 @@ Omitted means `local`.
 - `host` in either part is replaced at parse time by the invoking process's own
   OS or architecture. It is still a constraint, so any matching machine may run
   the work. On an Apple-silicon Mac, `host-any` means `darwin-any`.
-- A bare OS means any architecture. A bare architecture such as `arm64` is an
-  error, because a bare name could be either part.
+- A bare OS means any architecture; a bare architecture such as `arm64` means
+  any OS with that architecture. Unknown single words are rejected as an
+  unknown OS or architecture.
 - Errors name the bad part, for example `unknown os "linx" in "linx-any"`.
   `local` stands alone, so `local-any` is an error.
 - Capability needs stay in `needs`. One request names one platform.

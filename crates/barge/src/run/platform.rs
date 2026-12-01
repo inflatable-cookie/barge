@@ -2,8 +2,9 @@
 //!
 //! A platform is `<os>-<arch>`. Either part may be `any`, and `host` stands for
 //! the invoking machine's value at parse time. `any` alone means `any-any`,
-//! `local` stands alone for this machine, and a bare OS means any architecture.
-//! A bare `host` means the full host platform.
+//! `local` stands alone for this machine, a bare OS means any architecture,
+//! and a bare architecture means any OS. A bare `host` means the full host
+//! platform.
 
 use std::fmt;
 use std::str::FromStr;
@@ -106,14 +107,12 @@ fn parse(input: &str, host: Host) -> Result<PlatformConstraint> {
 
 fn bare(part: &str, input: &str) -> Result<PlatformConstraint> {
     if KNOWN_ARCHES.contains(&canonical_arch(part)) {
-        return Err(Error::usage(format!(
-            "architecture {part:?} needs an OS, such as any-{part}"
-        )));
+        return Ok(PlatformConstraint::Arch(canonical_arch(part).to_owned()));
     }
     match known_os(part) {
         Some(os) => Ok(PlatformConstraint::Os(os.to_owned())),
         None => Err(Error::usage(format!(
-            "unknown platform {input:?}: expected an OS, os-arch, any, host or local"
+            "unknown os or architecture {input:?}"
         ))),
     }
 }
@@ -306,6 +305,10 @@ mod tests {
             ("linux-x86_64", exact("linux", "x86_64")),
             ("linux-any", os("linux")),
             ("any-arm64", arch("aarch64")),
+            ("arm64", arch("aarch64")),
+            ("aarch64", arch("aarch64")),
+            ("x86_64", arch("x86_64")),
+            ("amd64", arch("x86_64")),
             ("any-any", PlatformConstraint::Any),
             ("any", PlatformConstraint::Any),
             ("local", PlatformConstraint::Local),
@@ -344,11 +347,11 @@ mod tests {
             ("any-local", "local stands alone"),
             ("host-", "empty arch"),
             ("-arm64", "empty os"),
-            ("arm64", "needs an OS"),
+            ("arm", "unknown os or architecture"),
             ("local-", "local stands alone"),
             ("linux-x86_64-extra", "expected os-arch"),
-            ("linx", "unknown platform"),
-            ("", "unknown platform"),
+            ("linx", "unknown os or architecture"),
+            ("", "unknown os or architecture"),
         ];
         for (input, message) in cases {
             let error = parse(input, APPLE_SILICON).unwrap_err().to_string();
@@ -416,6 +419,14 @@ mod tests {
         assert!(parse("darwin-any", APPLE_SILICON).unwrap().matches(&host));
         assert!(!exact("linux", "aarch64").matches(&host));
         assert!(!parse("any-x86_64", APPLE_SILICON).unwrap().matches(&host));
+    }
+
+    #[test]
+    fn bare_architecture_matches_any_os_with_that_architecture() {
+        let constraint = parse("any-arm64", APPLE_SILICON).unwrap();
+        assert!(constraint.matches(&platform("darwin", "aarch64")));
+        assert!(constraint.matches(&platform("linux", "aarch64")));
+        assert!(!constraint.matches(&platform("linux", "x86_64")));
     }
 
     #[test]
