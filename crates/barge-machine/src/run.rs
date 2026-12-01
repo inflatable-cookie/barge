@@ -2,11 +2,12 @@
 
 mod output;
 mod source;
+mod wake;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
     missing_outputs, validate_outputs, LogRef, MachineLease, RunOutcome, RunOwner, RunRequest,
@@ -25,9 +26,11 @@ use crate::{
 
 pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
 use self::source::Source;
+use self::wake::{
+    record_waking_time, sleep_wake_poll, wait_until_awake, wake_timeout_error, WakeWait, WakeWindow,
+};
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
-const WAKE_POLL: Duration = Duration::from_secs(1);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_PATH: &str = "/v1/runs/logs/";
@@ -227,36 +230,10 @@ fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)>
     Ok((machine, link))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WakeWindow {
-    started: Instant,
-    timeout: Duration,
-}
-
-impl WakeWindow {
-    fn remaining(self) -> Duration {
-        self.timeout.saturating_sub(self.started.elapsed())
-    }
-
-    fn elapsed(self) -> Duration {
-        self.started.elapsed()
-    }
-}
-
 #[derive(Debug)]
 struct Connection<T> {
     client: T,
     wake_window: Option<WakeWindow>,
-}
-
-struct WakeWait<'a> {
-    machine: &'a str,
-    window: WakeWindow,
-    waking_ms: &'a mut Option<u64>,
-    cancelled: Option<&'a AtomicBool>,
-    readiness: &'a str,
-    last_error: Option<String>,
-    allow_first_probe_at_deadline: bool,
 }
 
 struct SyncError {
@@ -297,10 +274,7 @@ fn connect<T>(
     if is_cancelled(cancelled) {
         return Err(RunOutcome::Cancelled);
     }
-    let wake_window = WakeWindow {
-        started: Instant::now(),
-        timeout: wake_timeout,
-    };
+    let wake_window = WakeWindow::start(wake_timeout);
     events(RunEvent::Stage(RunStage::Waking));
     let connected = (|| {
         if is_cancelled(cancelled) {
@@ -309,15 +283,7 @@ fn connect<T>(
         wake()?;
         wait_until_awake(
             &mut probe,
-            WakeWait {
-                machine,
-                window: wake_window,
-                waking_ms,
-                cancelled,
-                readiness: "answer",
-                last_error: None,
-                allow_first_probe_at_deadline: true,
-            },
+            WakeWait::after_wake(machine, wake_window, waking_ms, cancelled),
         )
     })();
     *waking_ms = millis(wake_window.elapsed());
@@ -493,15 +459,17 @@ fn sync_request_with_wake_retry<T>(
                     return Err(error.into());
                 }
                 record_waking_time(window, waking_ms);
-                if window.remaining().is_zero() {
-                    return Err(wake_timeout_error(
-                        machine,
-                        "ready for syncing",
-                        Some(error.message()),
-                    )
-                    .into());
-                }
                 events(RunEvent::Stage(RunStage::Waking));
+                if window.remaining().is_zero() {
+                    return Err(SyncError {
+                        stage: RunStage::Waking,
+                        error: wake_timeout_error(
+                            machine,
+                            "become ready for syncing",
+                            Some(error.message()),
+                        ),
+                    });
+                }
 
                 // Don't probe continuously when a failed sync request has
                 // already been followed by a successful awake probe.
@@ -511,15 +479,13 @@ fn sync_request_with_wake_retry<T>(
                 retried = true;
                 wait_until_awake(
                     || client.probe().map(|state| (state, ())),
-                    WakeWait {
+                    WakeWait::for_sync_retry(
                         machine,
                         window,
                         waking_ms,
                         cancelled,
-                        readiness: "become ready for syncing",
-                        last_error: Some(error.message().to_owned()),
-                        allow_first_probe_at_deadline: false,
-                    },
+                        error.message().to_owned(),
+                    ),
                 )
                 .map_err(|error| SyncError {
                     stage: RunStage::Waking,
@@ -529,75 +495,6 @@ fn sync_request_with_wake_retry<T>(
             }
         }
     }
-}
-
-fn wait_until_awake<T>(
-    mut probe: impl FnMut() -> Result<(PowerState, T)>,
-    mut wait: WakeWait<'_>,
-) -> Result<T> {
-    let mut first_probe = true;
-    loop {
-        record_waking_time(wait.window, wait.waking_ms);
-        if is_cancelled(wait.cancelled) {
-            return Err(Error::refused("wake cancelled"));
-        }
-        if wait.window.remaining().is_zero() && !(first_probe && wait.allow_first_probe_at_deadline)
-        {
-            return Err(wake_timeout_error(
-                wait.machine,
-                wait.readiness,
-                wait.last_error.as_deref(),
-            ));
-        }
-        first_probe = false;
-        match probe() {
-            Ok((state, value)) if state != PowerState::Asleep => {
-                record_waking_time(wait.window, wait.waking_ms);
-                if wait.window.remaining().is_zero() {
-                    return Err(wake_timeout_error(
-                        wait.machine,
-                        wait.readiness,
-                        wait.last_error.as_deref(),
-                    ));
-                }
-                return Ok(value);
-            }
-            Err(error) if error.kind() == ErrorKind::Unreachable && !error.response_received() => {
-                wait.last_error = Some(error.message().to_owned());
-            }
-            Err(error) => return Err(error),
-            _ => {}
-        }
-        record_waking_time(wait.window, wait.waking_ms);
-        let remaining = wait.window.remaining();
-        if remaining.is_zero() {
-            return Err(wake_timeout_error(
-                wait.machine,
-                wait.readiness,
-                wait.last_error.as_deref(),
-            ));
-        }
-        std::thread::sleep(remaining.min(WAKE_POLL));
-    }
-}
-
-fn record_waking_time(window: WakeWindow, waking_ms: &mut Option<u64>) {
-    *waking_ms = millis(window.elapsed());
-}
-
-fn sleep_wake_poll(window: WakeWindow) {
-    let remaining = window.remaining();
-    if !remaining.is_zero() {
-        std::thread::sleep(remaining.min(WAKE_POLL));
-    }
-}
-
-fn wake_timeout_error(machine: &str, readiness: &str, last_error: Option<&str>) -> Error {
-    let detail = last_error.map_or_else(String::new, |error| format!(": {error}"));
-    Error::new(
-        ErrorKind::Unreachable,
-        format!("{machine} did not {readiness} after wake{detail}"),
-    )
 }
 
 fn checkout(lease: &MachineLease, owner: &RunOwner) -> Result<PathBuf> {
