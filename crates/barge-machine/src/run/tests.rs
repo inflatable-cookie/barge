@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -31,6 +32,8 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,
     )
     .unwrap();
+    let bundle = tmp.path().join("unused.bundle");
+    std::fs::write(&bundle, b"fixture bundle").unwrap();
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
@@ -38,7 +41,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
             repo: REPO.to_owned(),
             base: BASE.to_owned(),
             tree: BASE.to_owned(),
-            bundle: Some(tmp.path().join("unused.bundle")),
+            bundle: Some(bundle),
             archive: None,
             patch: None,
         },
@@ -61,6 +64,13 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
 #[derive(Default)]
 struct Fake {
     reject_have: bool,
+    missing_base: bool,
+    have_connection_failures: usize,
+    have_response_failures: usize,
+    have_delay: Duration,
+    probe_delay: Duration,
+    upload_connection_failures: usize,
+    archive_upload_calls: std::sync::atomic::AtomicUsize,
     reject_start: bool,
     lose_start: bool,
     lose_stream: bool,
@@ -68,6 +78,12 @@ struct Fake {
     require_cancel_before_result: bool,
     toolchain_failure: bool,
     started: Mutex<Option<RunStartRequest>>,
+    have_calls: std::sync::atomic::AtomicUsize,
+    upload_calls: std::sync::atomic::AtomicUsize,
+    upload_request_ids: Mutex<Vec<String>>,
+    probe_calls: std::sync::atomic::AtomicUsize,
+    probe_responses: Mutex<VecDeque<Result<PowerState>>>,
+    cancel_after_probe: Option<Arc<AtomicBool>>,
     cancelled: AtomicBool,
     cancel_calls: std::sync::atomic::AtomicUsize,
     silent: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -102,22 +118,81 @@ impl Fake {
                 },
                 area: None,
                 outputs: Vec::new(),
-                source_mode: Some(RunSourceMode::Bundle),
+                source_mode: None,
             },
         )
     }
 }
 
 impl Transport for Fake {
+    fn probe(&self) -> Result<PowerState> {
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
+        if !self.probe_delay.is_zero() {
+            std::thread::sleep(self.probe_delay);
+        }
+        let response = self
+            .probe_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(PowerState::Awake));
+        if let Some(cancelled) = &self.cancel_after_probe {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        response
+    }
+
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
+        if !self.have_delay.is_zero() {
+            std::thread::sleep(self.have_delay);
+        }
+        let attempt = self.have_calls.fetch_add(1, Ordering::Relaxed);
+        if attempt < self.have_connection_failures {
+            return Err(Error::unsent("network still resuming"));
+        }
+        if attempt < self.have_connection_failures + self.have_response_failures {
+            return Err(Error::after_response(
+                ErrorKind::Unreachable,
+                "have response was interrupted",
+            ));
+        }
         if self.reject_have {
             return Err(Error::refused("mirror unavailable"));
         }
-        Ok(RunHaveResponse::new(&request.repo, vec![BASE.to_owned()]))
+        Ok(RunHaveResponse::new(
+            &request.repo,
+            if self.missing_base {
+                Vec::new()
+            } else {
+                vec![BASE.to_owned()]
+            },
+        ))
     }
 
-    fn upload(&self, _: &RunUploadRequest) -> Result<RunUploadResponse> {
-        panic!("the fake mirror already has the base and no patch was requested");
+    fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse> {
+        let attempt = self.upload_calls.fetch_add(1, Ordering::Relaxed);
+        self.upload_request_ids
+            .lock()
+            .unwrap()
+            .push(request.request_id.clone());
+        let archive_digest = request
+            .archive_base64
+            .as_deref()
+            .and_then(base64::decode)
+            .map(|bytes| digest(&bytes));
+        if archive_digest.is_some() {
+            self.archive_upload_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if attempt < self.upload_connection_failures {
+            return Err(Error::unsent("network still resuming during upload"));
+        }
+        Ok(RunUploadResponse::new(
+            &request.request_id,
+            &request.repo,
+            request.bundle_base64.is_some(),
+            None,
+        )
+        .with_archive_digest(archive_digest))
     }
 
     fn start(&self, request: &RunStartRequest) -> Result<bool> {
@@ -223,12 +298,22 @@ fn execute_fake(
     events: &mut dyn FnMut(RunEvent),
     cancel: Option<&AtomicBool>,
 ) -> Result<RunResult> {
+    execute_fake_with_wake(fake, events, cancel, None)
+}
+
+fn execute_fake_with_wake(
+    fake: &Fake,
+    events: &mut dyn FnMut(RunEvent),
+    cancel: Option<&AtomicBool>,
+    wake_window: Option<WakeWindow>,
+) -> Result<RunResult> {
     let (_tmp, lease, request) = fixture();
     execute(
         fake,
         &lease,
         &request,
         initial_result(&lease, &request),
+        wake_window,
         events,
         cancel,
     )
@@ -304,6 +389,59 @@ fn a_woken_machine_is_probed_again_and_reports_wake_time() {
         assert!(waking_ms.is_some());
         assert_eq!(events, [RunEvent::Stage(RunStage::Waking)]);
     }
+}
+
+#[test]
+fn connect_accepts_an_awake_probe_at_the_wake_deadline() {
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let connection = connect(
+        "pc",
+        || {
+            if probes.replace(probes.get() + 1) == 0 {
+                Ok((PowerState::Asleep, ()))
+            } else {
+                Ok((PowerState::Awake, ()))
+            }
+        },
+        || Ok(()),
+        Duration::ZERO,
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(probes.get(), 2);
+    assert!(connection.wake_window.is_some());
+    assert!(waking_ms.is_some());
+}
+
+#[test]
+fn connect_accepts_a_later_awake_probe_that_returns_after_the_wake_deadline() {
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let connection = connect(
+        "pc",
+        || match probes.replace(probes.get() + 1) {
+            0 | 1 => Ok((PowerState::Asleep, ())),
+            2 => {
+                std::thread::sleep(Duration::from_millis(500));
+                Ok((PowerState::Awake, ()))
+            }
+            _ => panic!("unexpected extra probe"),
+        },
+        || Ok(()),
+        Duration::from_millis(1_400),
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(probes.get(), 3);
+    assert!(connection.wake_window.is_some());
+    assert!(waking_ms.is_some());
 }
 
 #[test]
@@ -635,6 +773,340 @@ fn maps_sync_and_start_failures_to_infrastructure() {
 }
 
 #[test]
+fn a_woken_machine_retries_a_no_response_sync_failure_until_have_succeeds() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(result.waking_ms.is_some());
+    assert_eq!(
+        &events[..3],
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+            RunEvent::Stage(RunStage::Syncing),
+        ]
+    );
+}
+
+#[test]
+fn a_sync_failure_after_the_deadline_reports_the_waking_readiness() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        have_delay: Duration::from_millis(20),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_millis(5));
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason == "pc did not become ready for syncing after wake: network still resuming"
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        events,
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+        ]
+    );
+}
+
+#[test]
+fn a_sync_retry_does_not_accept_an_awake_probe_after_the_deadline() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_delay: Duration::from_millis(1_100),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(1));
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason == "pc did not become ready for syncing after wake: network still resuming"
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
+    assert_eq!(
+        events,
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+        ]
+    );
+}
+
+#[test]
+fn a_retry_waits_through_asleep_probes_until_the_machine_wakes() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_responses: Mutex::new(VecDeque::from([
+            Ok(PowerState::Asleep),
+            Ok(PowerState::Awake),
+        ])),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_retry_waits_through_unsent_probe_failures_until_the_machine_answers() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_responses: Mutex::new(VecDeque::from([
+            Err(Error::unsent("probe still offline")),
+            Ok(PowerState::Awake),
+        ])),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_retry_probe_refusal_fails_at_waking_without_retrying_sync() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_responses: Mutex::new(VecDeque::from([Err(Error::refused("probe was refused"))])),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason.contains("probe was refused")
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
+fn cancellation_during_a_retry_wait_stops_before_the_next_sync_request() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let fake = Fake {
+        have_connection_failures: 1,
+        probe_responses: Mutex::new(VecDeque::from([Ok(PowerState::Asleep)])),
+        cancel_after_probe: Some(Arc::clone(&cancelled)),
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |_| {},
+        Some(cancelled.as_ref()),
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Cancelled);
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_woken_machine_retries_a_no_response_upload_failure_with_the_same_request_id() {
+    let fake = Fake {
+        missing_base: true,
+        upload_connection_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let mut events = Vec::new();
+
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.upload_calls.load(Ordering::Relaxed), 2);
+    let request_ids = fake.upload_request_ids.lock().unwrap();
+    assert_eq!(request_ids.len(), 2);
+    assert_eq!(request_ids[0], request_ids[1]);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_some());
+    assert_eq!(
+        &events[..3],
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+            RunEvent::Stage(RunStage::Syncing),
+        ]
+    );
+}
+
+#[test]
+fn a_woken_machine_retries_a_no_response_archive_upload_failure() {
+    let (tmp, lease, mut request) = fixture();
+    let archive = tmp.path().join("source.tar");
+    std::fs::write(&archive, b"tree archive").unwrap();
+    request.source.bundle = None;
+    request.source.archive = Some(archive);
+    let fake = Fake {
+        missing_base: true,
+        upload_connection_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let result = execute(
+        &fake,
+        &lease,
+        &request,
+        initial_result(&lease, &request),
+        Some(wake_window),
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.upload_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.archive_upload_calls.load(Ordering::Relaxed), 2);
+    let request_ids = fake.upload_request_ids.lock().unwrap();
+    assert_eq!(request_ids.len(), 2);
+    assert_eq!(request_ids[0], request_ids[1]);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(result.source_mode, Some(RunSourceMode::Archive));
+}
+
+#[test]
+fn a_woken_machine_returns_unreachable_when_sync_never_recovers_in_the_window() {
+    let fake = Fake {
+        have_connection_failures: usize::MAX,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(1));
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason.contains("did not become ready for syncing after wake")
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
+    assert!(result.waking_ms.is_some());
+    assert_eq!(
+        &events[..3],
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+            RunEvent::Stage(RunStage::Syncing),
+        ]
+    );
+}
+
+#[test]
+fn a_sync_error_after_a_response_is_not_retried() {
+    let fake = Fake {
+        have_response_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ref reason,
+        } if reason.contains("have response was interrupted")
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
+fn an_already_awake_machine_does_not_retry_a_sync_transport_failure() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        ..Fake::default()
+    };
+    let result = execute_fake(&fake, &mut |_| {}, None).unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ..
+        }
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
 fn fetching_logs_routes_by_machine_and_verifies_the_response() {
     let bytes = b"stdout\0\xff";
     let path = "/v1/runs/logs/test-run";
@@ -918,6 +1390,7 @@ fn declared_outputs_reach_the_start_request_and_invalid_ones_stop_before_contact
         &lease,
         &request,
         initial_result(&lease, &request),
+        None,
         &mut |_| {},
         None,
     )
@@ -1180,6 +1653,10 @@ struct StreamTransport {
 }
 
 impl Transport for StreamTransport {
+    fn probe(&self) -> Result<PowerState> {
+        self.fake.probe()
+    }
+
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
         self.fake.have(request)
     }
@@ -1482,6 +1959,9 @@ fn shallow_archive_over_size_limit_is_refused_before_upload() {
 fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
     struct OldDaemon;
     impl Transport for OldDaemon {
+        fn probe(&self) -> Result<PowerState> {
+            Ok(PowerState::Awake)
+        }
         fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
             Ok(RunHaveResponse::new(&request.repo, Vec::new()))
         }
@@ -1541,6 +2021,7 @@ fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
         &lease,
         &request,
         initial_result(&lease, &request),
+        None,
         &mut |_| {},
         None,
     )

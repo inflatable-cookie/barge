@@ -848,6 +848,47 @@ fn runs_disabled_by_default_refuses_all_run_endpoints() {
 }
 
 #[test]
+fn an_upload_can_be_replayed_with_the_same_request_id_and_content() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
+    let (patch, _) = fixture.make_patch("hello.txt", "after-patch\n");
+    let repo = "https://example.invalid/replayed-upload.git";
+    let request = RunUploadRequest::new(
+        "replayed-upload",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        Some(base64::encode(&patch)),
+    );
+
+    let (first_status, first_body) = server.post_json("/v1/runs/upload", &request);
+    assert_eq!(first_status, 200, "{first_body}");
+    let first: RunUploadResponse = serde_json::from_str(&first_body).unwrap();
+    assert!(first.bundle_applied);
+    assert!(first.patch_digest.is_some());
+
+    let (retry_status, retry_body) = server.post_json("/v1/runs/upload", &request);
+    assert_eq!(retry_status, 200, "{retry_body}");
+    let retry: RunUploadResponse = serde_json::from_str(&retry_body).unwrap();
+    assert_eq!(retry, first);
+
+    let archive = finish_tar(tar_entry("hello.txt", b'0', 0o644, "", b"before\n"));
+    let archive_request =
+        RunUploadRequest::new("replayed-archive", repo, None, Some(base64::encode(&patch)))
+            .with_archive(Some(base64::encode(&archive)));
+    let (first_status, first_body) = server.post_json("/v1/runs/upload", &archive_request);
+    assert_eq!(first_status, 200, "{first_body}");
+    let first: RunUploadResponse = serde_json::from_str(&first_body).unwrap();
+    assert!(!first.bundle_applied);
+    assert!(first.archive_digest.is_some());
+    assert!(first.patch_digest.is_some());
+
+    let (retry_status, retry_body) = server.post_json("/v1/runs/upload", &archive_request);
+    assert_eq!(retry_status, 200, "{retry_body}");
+    let retry: RunUploadResponse = serde_json::from_str(&retry_body).unwrap();
+    assert_eq!(retry, first);
+}
+
+#[test]
 fn have_upload_patch_apply_stream_log_and_retention() {
     let host_env = HostEnv {
         home: PathBuf::from("/tmp/barge-test-home"),
