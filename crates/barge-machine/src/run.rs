@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
     missing_outputs, validate_outputs, LogRef, MachineLease, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe, RunOutcome, RunOwner, RunRequest, RunResult, RunSourceMode, RunStage,
+    RemoteStateProbe, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult,
+    RunSourceMode, RunStage, Waiting,
 };
 use sha2::{Digest, Sha256};
 
@@ -77,6 +78,28 @@ impl RemoteStateProbe for DaemonStateProbe {
             Err(_) => RemoteLiveState::Unknown,
         }
     }
+}
+
+/// Resolve a platform run with live remote machine state probed from `barged`.
+///
+/// This is the standard library entry point for consumers (such as Oxide and
+/// `barge-cli`) that manage remote `barged` machines: it wires
+/// [`DaemonStateProbe`] for the account so memory floors, memory pressure,
+/// user-activity skips and live ranking are applied automatically.
+pub fn run_resolve(
+    barge: &barge::Barge,
+    request: &RunRequest,
+    wait: Option<Duration>,
+    progress: &mut dyn FnMut(Waiting),
+) -> barge::Result<Resolution> {
+    let probe = DaemonStateProbe::new(barge.state_dir());
+    barge.run_resolve_with_probe(request, wait, progress, &probe)
+}
+
+/// Preview a platform run with live remote machine state probed from `barged`.
+pub fn run_preview(barge: &barge::Barge, request: &RunRequest) -> barge::Result<RunPreview> {
+    let probe = DaemonStateProbe::new(barge.state_dir());
+    barge.run_preview_with_probe(request, &probe)
 }
 
 /// Live progress emitted by the remote run client.

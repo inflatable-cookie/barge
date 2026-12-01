@@ -33,8 +33,8 @@ pub use protocol::{
 };
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
 pub use run::{
-    fetch_log, fetch_output, run_remote, run_remote_with_cancel, DaemonStateProbe, FetchedOutput,
-    OutputSelector, RunEvent,
+    fetch_log, fetch_output, run_preview, run_remote, run_remote_with_cancel, run_resolve,
+    DaemonStateProbe, FetchedOutput, OutputSelector, RunEvent,
 };
 #[cfg(not(unix))]
 compile_error!("barge-machine requires Unix");

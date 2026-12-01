@@ -1,6 +1,7 @@
 //! Account-scoped leases on remote machine slots. Consumers stop work before
 //! returning a slot.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::machine_state::{self, HoldRecord, LeaseRecord, MachineState, SlotRecord, Unavailable};
-use super::placement::{self, CandidateNote, RemoteStateProbe};
+use super::placement::{self, CandidateNote, RemoteLiveState, RemoteStateProbe};
 use super::targets::{validate_machine, Targets};
 use super::wait::{Queue, Waiter};
 use super::{DenyReason, Platform, RunOwner, RunRequest, Waiting};
@@ -226,12 +227,18 @@ impl Barge {
             });
         }
         let records = MachineState::read(self.state_dir())?;
+        let to_probe = placement::machines_to_probe(
+            &records,
+            targets.matching_remote(request),
+            request.needs.display,
+        );
+        let live_states = placement::sample_remotes(&to_probe, probe);
         let eval = placement::evaluate_remotes(
             &records,
             matching,
             &request.source.repo,
             request.needs.display,
-            probe,
+            &live_states,
         );
         let machine = match eval.selected {
             Some(selected) => {
@@ -244,6 +251,24 @@ impl Barge {
             machine,
             candidates: eval.candidates,
         })
+    }
+
+    /// Sample live remote state outside the account lock so slow or unreachable
+    /// machines never block unrelated Barge state operations or lease returns.
+    fn sample_remote_states(
+        &self,
+        request: &RunRequest,
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<BTreeMap<String, RemoteLiveState>> {
+        let state = self.state_dir();
+        let targets = Targets::read(state)?;
+        let records = MachineState::read(state)?;
+        let to_probe = placement::machines_to_probe(
+            &records,
+            targets.matching_remote(request),
+            request.needs.display,
+        );
+        Ok(placement::sample_remotes(&to_probe, probe))
     }
 
     pub(super) fn resolve_remote(
@@ -266,11 +291,12 @@ impl Barge {
         }
 
         self.core.ensure_writable()?;
+        let started = Instant::now();
+        let live_states = self.sample_remote_states(request, probe)?;
         let mut outcome = {
             let _lock = self.core.state.lock()?;
-            self.try_machine_lease(request, targets, probe)?
+            self.try_machine_lease(request, targets, &live_states)?
         };
-        let started = Instant::now();
         let mut waiter = None;
         while matches!(
             outcome.lease,
@@ -296,19 +322,21 @@ impl Barge {
                 break;
             }
             std::thread::sleep(POLL.min(remaining));
+            let live_states = self.sample_remote_states(request, probe)?;
             if let Some(_lock) = self.core.state.try_lock()? {
-                outcome = self.try_machine_lease(request, targets, probe)?;
+                outcome = self.try_machine_lease(request, targets, &live_states)?;
             }
         }
         Ok((outcome, started.elapsed()))
     }
 
     // The caller holds the account lock across selection and publication.
+    // All remote live-state probes happen outside this lock in `sample_remote_states`.
     fn try_machine_lease(
         &self,
         request: &RunRequest,
         targets: &mut Targets,
-        probe: &dyn RemoteStateProbe,
+        live_states: &BTreeMap<String, RemoteLiveState>,
     ) -> Result<RemoteResolveOutcome> {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
@@ -318,7 +346,7 @@ impl Barge {
             targets.matching_remote(request),
             &request.source.repo,
             request.needs.display,
-            probe,
+            live_states,
         );
         let Some(selected) = eval.selected else {
             return Ok(RemoteResolveOutcome {

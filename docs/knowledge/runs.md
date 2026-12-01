@@ -155,9 +155,13 @@ takes over as step 2 describes. A matching host without critical memory
 pressure never waits for a busy machine. If all matching machines are held, the
 resolver can fall back immediately.
 
-"Free" here means an unleased slot on an unheld machine. Callers that pass a
-`RemoteStateProbe` (such as `barge_machine::DaemonStateProbe`, used by the CLI)
-supply live `GET /v1/state` facts; without one, placement uses slots alone. A
+"Free" here means an unleased slot on an unheld machine. `barge` itself
+performs no network I/O (`Barge::run_resolve` and `Barge::run_preview` place by
+slots alone); consumers with remote `barged` machines use
+`barge_machine::run_resolve` / `barge_machine::run_preview` (or pass
+`barge_machine::DaemonStateProbe` to `run_resolve_with_probe`) so live
+`GET /v1/state` facts are sampled outside the account lock before slot
+selection and lease publication. A
 machine that is asleep or unreachable is woken when the run starts, and the
 initiator then decides whether to fall back, as
 [remote execution](#remote-execution) describes. Display requests keep their

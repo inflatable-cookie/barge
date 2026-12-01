@@ -1962,3 +1962,218 @@ fn run_targets_validates_min_available_gib_and_when_user_active() {
         ErrorKind::UnknownState
     );
 }
+
+#[test]
+fn stalled_remote_probe_does_not_hold_account_lock() {
+    use std::sync::{Arc, Barrier};
+
+    use barge::run::{RemoteLiveState, RemoteLoad, RemoteStateProbe};
+
+    struct BlockingProbe {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl RemoteStateProbe for BlockingProbe {
+        fn probe(&self, _machine: &str) -> RemoteLiveState {
+            self.entered.wait();
+            self.release.wait();
+            RemoteLiveState::Awake {
+                load: Some(RemoteLoad {
+                    mem_available_bytes: Some(20 * common::GIB),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("bazzite", 1)]);
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let probe = BlockingProbe {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+
+    let barge_for_resolve = fixture.barge.clone();
+    let req_for_resolve = requested.clone();
+    let handle = std::thread::spawn(move || {
+        barge_for_resolve
+            .run_resolve_with_probe(&req_for_resolve, None, &mut |_| {}, &probe)
+            .unwrap()
+    });
+
+    // Wait until the resolver is blocked inside `probe.probe(...)`.
+    entered.wait();
+
+    // Concurrent mutating account-lock operations must succeed immediately while
+    // the remote probe is stalled.
+    fixture
+        .barge
+        .machine_hold("other-pc", Some("maintenance".to_owned()))
+        .unwrap();
+    let status = fixture.barge.machine_status().unwrap();
+    assert_eq!(status.holds.len(), 1);
+    fixture.barge.machine_release("other-pc").unwrap();
+
+    // Unblock the probe and confirm resolution finishes and publishes the lease.
+    release.wait();
+    let res = handle.join().unwrap();
+    let lease = machine_lease(res);
+    assert_eq!(lease.machine(), "bazzite");
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn older_daemons_and_display_targets_preserve_declaration_order() {
+    use barge::run::{
+        DisplayChoice, DisplayLock, LockState, OperatorChoice, RemoteLiveState, RemoteLoad,
+    };
+
+    struct FixedLock(LockState);
+    impl DisplayLock for FixedLock {
+        fn lock_state(&self) -> LockState {
+            self.0
+        }
+    }
+    struct ChooseRemote;
+    impl OperatorChoice for ChooseRemote {
+        fn choose(&self, _: &RunRequest, _: Duration) -> Option<DisplayChoice> {
+            Some(DisplayChoice::Remote)
+        }
+    }
+
+    let fixture = Fixture::new();
+    // First target has weaker static capabilities than the second.
+    declare_remotes(
+        &fixture,
+        &[
+            json!({
+                "machine": "smaller-first",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 4, "memory_gib": 8, "display": true}
+            }),
+            json!({
+                "machine": "bigger-second",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 32, "memory_gib": 64, "display": true}
+            }),
+        ],
+    );
+
+    // 1. Two older daemons omitting `load` -> declaration order wins.
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let old_probe = MapProbe::from_entries([
+        ("smaller-first", RemoteLiveState::Awake { load: None }),
+        ("bigger-second", RemoteLiveState::Awake { load: None }),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &old_probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "smaller-first"),
+        "expected declaration order for older daemons, got {preview:?}"
+    );
+
+    // 2. Display run across multiple display targets -> declaration order wins.
+    let mut display_req = request(&fixture, PlatformConstraint::Any);
+    display_req.needs.display = true;
+    let preview = fixture
+        .barge
+        .run_preview_with_display(&display_req, &FixedLock(LockState::Locked), &ChooseRemote)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "smaller-first"),
+        "expected declaration order for display targets, got {preview:?}"
+    );
+
+    // 3. When live `load` is present and ties on headroom + load_per_core,
+    //    higher static capabilities break the tie.
+    // smaller-first floor: 8/2/2 = 2 GiB -> avail 12 GiB => 10 GiB headroom.
+    // bigger-second floor: 64/2/2 = 16 GiB -> avail 26 GiB => 10 GiB headroom.
+    let live_tie_probe = MapProbe::from_entries([
+        (
+            "smaller-first",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(12 * common::GIB),
+                load_per_core: Some(0.5),
+                ..Default::default()
+            }),
+        ),
+        (
+            "bigger-second",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(26 * common::GIB),
+                load_per_core: Some(0.5),
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &live_tie_probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "bigger-second"),
+        "expected static capabilities tie-break with live load, got {preview:?}"
+    );
+}
+
+#[test]
+fn host_critical_pressure_with_no_matching_remote_waits_for_clear_or_floor() {
+    use barge::os::{HostLoad, MemoryPressure};
+
+    let fixture = Fixture::new();
+    // No remote targets declared at all.
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // 1. Critical pressure persists past the wait budget -> waits, then applies host floor.
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(2 * common::GIB),
+        pressure_level: Some(MemoryPressure::Critical),
+        ..Default::default()
+    });
+    let wait = Duration::from_millis(40);
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(wait), &mut |_| {})
+        .unwrap();
+    assert!(started.elapsed() >= wait);
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(
+        res.why().contains("critical pressure, floor"),
+        "unexpected why: {}",
+        res.why()
+    );
+
+    // 2. Pressure clears while waiting -> returns promptly without waiting the full budget.
+    let os = fixture.os.clone();
+    let clearer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        os.set_host_load(HostLoad {
+            mem_available_bytes: Some(12 * common::GIB),
+            pressure_level: Some(MemoryPressure::Normal),
+            ..Default::default()
+        });
+    });
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(Duration::from_secs(2)), &mut |_| {})
+        .unwrap();
+    clearer.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(
+        res.why().contains("host 12 GiB available") && !res.why().contains("critical"),
+        "unexpected why: {}",
+        res.why()
+    );
+}

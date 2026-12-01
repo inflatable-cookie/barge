@@ -13,7 +13,7 @@ mod wait;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -361,6 +361,10 @@ fn host_only(request: &RunRequest) -> RunRequest {
 impl Barge {
     /// Resolve a run and hold a worker lease for a remote machine or local
     /// container. `None` returns immediately when full.
+    ///
+    /// Performs no network I/O (places remotes by slots alone). Callers that
+    /// manage remote `barged` machines should use [`Self::run_resolve_with_probe`]
+    /// or `barge_machine::run_resolve` to enable live-state filtering and ranking.
     pub fn run_resolve(
         &self,
         request: &RunRequest,
@@ -459,9 +463,16 @@ impl Barge {
                 Err(unavailable) => (unavailable, candidates, waited),
             }
         };
-        let host_load = self.core.os.host_load();
         let profile = match self.fallback_placement(request, &targets, unavailable)? {
             FallbackPlacement::Native => {
+                // When the host reports critical memory pressure and the caller
+                // supplied a wait budget (including when no remote matched),
+                // wait up to the remaining budget for pressure to clear before
+                // falling back to the host floor.
+                let host_load = match wait {
+                    Some(limit) => self.wait_for_host_pressure_clear(limit.saturating_sub(waited)),
+                    None => self.core.os.host_load(),
+                };
                 candidates.push(CandidateNote {
                     target: "host".to_owned(),
                     status: CandidateStatus::Selected,
@@ -545,6 +556,10 @@ impl Barge {
     }
 
     /// Preview placement without taking a lease or opening the source files.
+    ///
+    /// Performs no network I/O (places remotes by slots alone). Callers that
+    /// manage remote `barged` machines should use [`Self::run_preview_with_probe`]
+    /// or `barge_machine::run_preview` to include live remote state.
     pub fn run_preview(&self, request: &RunRequest) -> Result<RunPreview> {
         self.run_preview_with_probe(request, &NoRemoteStateProbe)
     }
@@ -732,6 +747,22 @@ impl Barge {
                 candidates: Vec::new(),
             }
         })
+    }
+
+    /// Poll host load until critical memory pressure clears or `limit` elapses.
+    fn wait_for_host_pressure_clear(&self, limit: Duration) -> os::HostLoad {
+        const POLL: Duration = Duration::from_millis(20);
+        let started = Instant::now();
+        let mut load = self.core.os.host_load();
+        while load.is_critical() {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(POLL.min(remaining));
+            load = self.core.os.host_load();
+        }
+        load
     }
 
     /// Whether the host matches a `local_allowed` request's platform and capabilities.

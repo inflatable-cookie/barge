@@ -1,6 +1,7 @@
 //! Live-state filtering, ranking and explanation for platform run placement.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -141,18 +142,63 @@ struct EligibleRemote<'a> {
     free_slots: u32,
     warm: bool,
     live: RemoteLiveState,
+    has_live_load: bool,
     headroom_bytes: Option<u64>,
     load_per_core: Option<f64>,
 }
 
+/// Identify matching, unheld remote targets with a free slot that should be
+/// probed for live state outside the account lock. Display runs are never probed.
+pub(super) fn machines_to_probe<'a>(
+    records: &MachineState,
+    targets: impl Iterator<Item = &'a RemoteTarget>,
+    display: bool,
+) -> Vec<String> {
+    if display {
+        return Vec::new();
+    }
+    let mut machines = Vec::new();
+    for target in targets {
+        let machine = target.machine.as_str();
+        let record = records.machines.get(machine);
+        if record.is_some_and(|record| record.hold.is_some()) {
+            continue;
+        }
+        let active = record.map_or(0, |record| {
+            record
+                .slots
+                .values()
+                .filter(|slot| slot.lease.is_some())
+                .count()
+        });
+        if active < target.max as usize {
+            machines.push(machine.to_owned());
+        }
+    }
+    machines
+}
+
+/// Sample live state for the given machines without holding any account lock.
+pub(super) fn sample_remotes(
+    machines: &[String],
+    probe: &dyn RemoteStateProbe,
+) -> BTreeMap<String, RemoteLiveState> {
+    let mut states = BTreeMap::new();
+    for machine in machines {
+        states.insert(machine.clone(), probe.probe(machine));
+    }
+    states
+}
+
 /// Evaluate matching remote targets: apply slot, hold and hard live-state
-/// filters, rank eligible remotes, and record per-candidate notes.
+/// filters using pre-sampled `live_states`, rank eligible remotes, and record
+/// per-candidate notes. Performs no network I/O.
 pub(super) fn evaluate_remotes<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     repo: &str,
     display: bool,
-    probe: &dyn RemoteStateProbe,
+    live_states: &BTreeMap<String, RemoteLiveState>,
 ) -> RemoteEvaluation<'a> {
     let mut eligible: Vec<EligibleRemote<'a>> = Vec::new();
     let mut candidates: Vec<CandidateNote> = Vec::new();
@@ -218,7 +264,10 @@ pub(super) fn evaluate_remotes<'a>(
         let live = if display {
             RemoteLiveState::Unknown
         } else {
-            probe.probe(machine)
+            live_states
+                .get(machine)
+                .cloned()
+                .unwrap_or(RemoteLiveState::Unknown)
         };
 
         if let Some(filter) = check_remote_filter(target, &live) {
@@ -259,6 +308,7 @@ pub(super) fn evaluate_remotes<'a>(
             }
         };
 
+        let has_live_load = matches!(live, RemoteLiveState::Awake { load: Some(_) });
         let (headroom_bytes, load_per_core) = live_metrics(target, &live);
         eligible.push(EligibleRemote {
             target,
@@ -267,6 +317,7 @@ pub(super) fn evaluate_remotes<'a>(
             free_slots,
             warm,
             live,
+            has_live_load,
             headroom_bytes,
             load_per_core,
         });
@@ -291,8 +342,10 @@ pub(super) fn evaluate_remotes<'a>(
         };
     }
 
-    // Sort best candidate first.
-    eligible.sort_by(compare_eligible);
+    // Preserve exact slot + declaration-order ranking for display runs and when
+    // no eligible remote supplies a live `load` block (older daemons / no probe).
+    let any_live_load = !display && eligible.iter().any(|entry| entry.has_live_load);
+    eligible.sort_by(|a, b| compare_eligible(a, b, display, any_live_load));
 
     let mut iter = eligible.into_iter();
     let best = iter.next();
@@ -382,24 +435,43 @@ fn awake_rank(live: &RemoteLiveState) -> u8 {
 }
 
 /// Compare two eligible remotes so the better candidate sorts earlier (`Less`).
-fn compare_eligible(a: &EligibleRemote<'_>, b: &EligibleRemote<'_>) -> Ordering {
+fn compare_eligible(
+    a: &EligibleRemote<'_>,
+    b: &EligibleRemote<'_>,
+    display: bool,
+    any_live_load: bool,
+) -> Ordering {
+    if display {
+        // Display runs preserve warm-slot preference, then declaration order, then slot.
+        return b
+            .warm
+            .cmp(&a.warm)
+            .then_with(|| a.index.cmp(&b.index))
+            .then_with(|| a.slot.cmp(&b.slot));
+    }
     // 1. Awake beats asleep.
-    awake_rank(&b.live)
+    let order = awake_rank(&b.live)
         .cmp(&awake_rank(&a.live))
         // 2. Warm slot for same repo beats cold slot.
-        .then_with(|| b.warm.cmp(&a.warm))
-        // 3. Higher memory headroom above floor wins.
-        .then_with(|| b.headroom_bytes.cmp(&a.headroom_bytes))
-        // 4. Lower load per core wins (Some beats None).
-        .then_with(|| match (a.load_per_core, b.load_per_core) {
-            (Some(la), Some(lb)) => la.total_cmp(&lb),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        })
-        // 5. Higher static capabilities break ties.
-        .then_with(|| b.target.static_rank().cmp(&a.target.static_rank()))
-        // 6. Declaration order, then slot number.
+        .then_with(|| b.warm.cmp(&a.warm));
+    let order = if any_live_load {
+        order
+            // 3. Higher memory headroom above floor wins.
+            .then_with(|| b.headroom_bytes.cmp(&a.headroom_bytes))
+            // 4. Lower load per core wins (Some beats None).
+            .then_with(|| match (a.load_per_core, b.load_per_core) {
+                (Some(la), Some(lb)) => la.total_cmp(&lb),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+            // 5. Higher static capabilities break ties when live state is active.
+            .then_with(|| b.target.static_rank().cmp(&a.target.static_rank()))
+    } else {
+        order
+    };
+    // 6. Declaration order, then slot number.
+    order
         .then_with(|| a.index.cmp(&b.index))
         .then_with(|| a.slot.cmp(&b.slot))
 }

@@ -817,6 +817,7 @@ impl PowerBackend for Logind {
             .ok()?;
         let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
             reply.body().deserialize().ok()?;
+        let mut activities = Vec::new();
         for (_id, _uid, _user, seat, path) in sessions {
             if seat.is_empty() {
                 continue;
@@ -828,48 +829,89 @@ impl PowerBackend for Logind {
                 "GetAll",
                 &("org.freedesktop.login1.Session",),
             ) else {
+                activities.push(SessionActivity::Unknown);
                 continue;
             };
             let Ok(props): std::result::Result<
                 std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
                 _,
             > = props_reply.body().deserialize() else {
+                activities.push(SessionActivity::Unknown);
                 continue;
             };
-            let session_type = props
-                .get("Type")
-                .and_then(|v| <&str>::try_from(v).ok())
-                .unwrap_or("");
-            let active = props
-                .get("Active")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(false);
-            let idle_hint = props
-                .get("IdleHint")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(true);
-            let locked_hint = props
-                .get("LockedHint")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(true);
-            if is_session_user_active(session_type, active, idle_hint, locked_hint) {
-                return Some(true);
-            }
+            let session_type = props.get("Type").and_then(|v| <&str>::try_from(v).ok());
+            let active = props.get("Active").and_then(|v| bool::try_from(v).ok());
+            let idle_hint = props.get("IdleHint").and_then(|v| bool::try_from(v).ok());
+            let locked_hint = props.get("LockedHint").and_then(|v| bool::try_from(v).ok());
+            activities.push(classify_session(
+                session_type,
+                active,
+                idle_hint,
+                locked_hint,
+            ));
         }
-        Some(false)
+        aggregate_session_activity(activities)
     }
 }
 
-/// True when a logind session is a graphical (`x11` or `wayland`) active
-/// session that is neither idle nor locked.
+/// Observed state of one seated logind session.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn is_session_user_active(
-    session_type: &str,
-    active: bool,
-    idle_hint: bool,
-    locked_hint: bool,
-) -> bool {
-    matches!(session_type, "x11" | "wayland") && active && !idle_hint && !locked_hint
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionActivity {
+    /// Confirmed active, unlocked, non-idle graphical session.
+    Active,
+    /// Confirmed not an active, unlocked, non-idle graphical session.
+    Inactive,
+    /// Required session properties could not be read or parsed.
+    Unknown,
+}
+
+/// Classify a seated logind session from its `Type`, `Active`, `IdleHint` and
+/// `LockedHint` properties, preserving [`SessionActivity::Unknown`] whenever
+/// missing or malformed properties prevent proving inactivity.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn classify_session(
+    session_type: Option<&str>,
+    active: Option<bool>,
+    idle_hint: Option<bool>,
+    locked_hint: Option<bool>,
+) -> SessionActivity {
+    let Some(session_type) = session_type else {
+        return SessionActivity::Unknown;
+    };
+    if !matches!(session_type, "x11" | "wayland") {
+        return SessionActivity::Inactive;
+    }
+    if active == Some(false) || idle_hint == Some(true) || locked_hint == Some(true) {
+        return SessionActivity::Inactive;
+    }
+    match (active, idle_hint, locked_hint) {
+        (Some(true), Some(false), Some(false)) => SessionActivity::Active,
+        _ => SessionActivity::Unknown,
+    }
+}
+
+/// Combine seated session observations into `user_active`:
+/// - `Some(true)` if any session is confirmed active;
+/// - `None` if no session is confirmed active and any session is unknown;
+/// - `Some(false)` only when every seated session is confirmed inactive.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn aggregate_session_activity(
+    sessions: impl IntoIterator<Item = SessionActivity>,
+) -> Option<bool> {
+    let mut saw_unknown = false;
+    for state in sessions {
+        match state {
+            SessionActivity::Active => return Some(true),
+            SessionActivity::Unknown => saw_unknown = true,
+            SessionActivity::Inactive => {}
+        }
+    }
+    if saw_unknown {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Every non-Linux build: state works, power does not. Requests are refused
@@ -1652,11 +1694,63 @@ mod tests {
 
     #[test]
     fn session_user_active_requires_graphical_active_unlocked_and_not_idle() {
-        assert!(is_session_user_active("wayland", true, false, false));
-        assert!(is_session_user_active("x11", true, false, false));
-        assert!(!is_session_user_active("tty", true, false, false));
-        assert!(!is_session_user_active("wayland", false, false, false));
-        assert!(!is_session_user_active("wayland", true, true, false));
-        assert!(!is_session_user_active("wayland", true, false, true));
+        assert_eq!(
+            classify_session(Some("wayland"), Some(true), Some(false), Some(false)),
+            SessionActivity::Active
+        );
+        assert_eq!(
+            classify_session(Some("x11"), Some(true), Some(false), Some(false)),
+            SessionActivity::Active
+        );
+        assert_eq!(
+            classify_session(Some("tty"), None, None, None),
+            SessionActivity::Inactive
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), Some(false), None, None),
+            SessionActivity::Inactive
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), Some(true), Some(true), None),
+            SessionActivity::Inactive
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), Some(true), None, Some(true)),
+            SessionActivity::Inactive
+        );
+
+        // Missing or unreadable properties preserve Unknown instead of false.
+        assert_eq!(
+            classify_session(None, Some(true), Some(false), Some(false)),
+            SessionActivity::Unknown
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), None, Some(false), Some(false)),
+            SessionActivity::Unknown
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), Some(true), None, Some(false)),
+            SessionActivity::Unknown
+        );
+        assert_eq!(
+            classify_session(Some("wayland"), Some(true), Some(false), None),
+            SessionActivity::Unknown
+        );
+
+        // Aggregation: any Active -> Some(true); any Unknown without Active -> None;
+        // all Inactive (or empty) -> Some(false).
+        assert_eq!(aggregate_session_activity([]), Some(false));
+        assert_eq!(
+            aggregate_session_activity([SessionActivity::Inactive, SessionActivity::Inactive]),
+            Some(false)
+        );
+        assert_eq!(
+            aggregate_session_activity([SessionActivity::Inactive, SessionActivity::Unknown]),
+            None
+        );
+        assert_eq!(
+            aggregate_session_activity([SessionActivity::Unknown, SessionActivity::Active]),
+            Some(true)
+        );
     }
 }

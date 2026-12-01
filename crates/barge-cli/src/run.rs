@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use barge::run::{Fallback, LogRef, MachineEndReason, PlatformConstraint, Resolution, RunRequest};
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{
-    fetch_log, fetch_output, run_remote_with_cancel, DaemonStateProbe, OutputSelector, RunEvent,
+    fetch_log, fetch_output, run_preview, run_remote_with_cancel, run_resolve, OutputSelector,
+    RunEvent,
 };
 use serde_json::json;
 
@@ -73,8 +74,7 @@ fn read_request(platform: Option<PlatformConstraint>) -> Result<RunRequest> {
 fn resolve(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
     let request = read_request(platform)?;
     let barge = Barge::open_read_only()?;
-    let probe = DaemonStateProbe::new(barge.state_dir());
-    let preview = barge.run_preview_with_probe(&request, &probe)?;
+    let preview = run_preview(&barge, &request)?;
     if json {
         return document(
             "barge.run-resolution/1",
@@ -108,8 +108,7 @@ fn remote(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
     }
 
     let barge = Barge::open()?;
-    let probe = DaemonStateProbe::new(barge.state_dir());
-    let lease = match barge.run_resolve_with_probe(&request, None, &mut |_| {}, &probe)? {
+    let lease = match run_resolve(&barge, &request, None, &mut |_| {})? {
         Resolution::Remote { lease, .. } => lease,
         Resolution::Denied { why, .. } => {
             return Err(Error::refused(format!("remote placement {why}")));
