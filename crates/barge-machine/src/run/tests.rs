@@ -61,6 +61,8 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
 #[derive(Default)]
 struct Fake {
     reject_have: bool,
+    have_connection_failures: usize,
+    have_response_failures: usize,
     reject_start: bool,
     lose_start: bool,
     lose_stream: bool,
@@ -68,6 +70,8 @@ struct Fake {
     require_cancel_before_result: bool,
     toolchain_failure: bool,
     started: Mutex<Option<RunStartRequest>>,
+    have_calls: std::sync::atomic::AtomicUsize,
+    probe_calls: std::sync::atomic::AtomicUsize,
     cancelled: AtomicBool,
     cancel_calls: std::sync::atomic::AtomicUsize,
     silent: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -109,7 +113,22 @@ impl Fake {
 }
 
 impl Transport for Fake {
+    fn probe(&self) -> Result<PowerState> {
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(PowerState::Awake)
+    }
+
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
+        let attempt = self.have_calls.fetch_add(1, Ordering::Relaxed);
+        if attempt < self.have_connection_failures {
+            return Err(Error::unsent("network still resuming"));
+        }
+        if attempt < self.have_connection_failures + self.have_response_failures {
+            return Err(Error::after_response(
+                ErrorKind::Unreachable,
+                "have response was interrupted",
+            ));
+        }
         if self.reject_have {
             return Err(Error::refused("mirror unavailable"));
         }
@@ -223,12 +242,22 @@ fn execute_fake(
     events: &mut dyn FnMut(RunEvent),
     cancel: Option<&AtomicBool>,
 ) -> Result<RunResult> {
+    execute_fake_with_wake(fake, events, cancel, None)
+}
+
+fn execute_fake_with_wake(
+    fake: &Fake,
+    events: &mut dyn FnMut(RunEvent),
+    cancel: Option<&AtomicBool>,
+    wake_window: Option<WakeWindow>,
+) -> Result<RunResult> {
     let (_tmp, lease, request) = fixture();
     execute(
         fake,
         &lease,
         &request,
         initial_result(&lease, &request),
+        wake_window,
         events,
         cancel,
     )
@@ -635,6 +664,123 @@ fn maps_sync_and_start_failures_to_infrastructure() {
 }
 
 #[test]
+fn a_woken_machine_retries_a_no_response_sync_failure_until_have_succeeds() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow {
+        started: Instant::now(),
+        timeout: Duration::from_secs(5),
+    };
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(result.waking_ms.is_some());
+    assert_eq!(
+        &events[..3],
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+            RunEvent::Stage(RunStage::Syncing),
+        ]
+    );
+}
+
+#[test]
+fn a_woken_machine_returns_unreachable_when_sync_never_recovers_in_the_window() {
+    let fake = Fake {
+        have_connection_failures: usize::MAX,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow {
+        started: Instant::now(),
+        timeout: Duration::from_secs(1),
+    };
+    let mut events = Vec::new();
+    let result = execute_fake_with_wake(
+        &fake,
+        &mut |event| events.push(event),
+        None,
+        Some(wake_window),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason.contains("did not become ready for syncing after wake")
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 1);
+    assert!(fake.started.lock().unwrap().is_none());
+    assert!(result.waking_ms.is_some());
+    assert_eq!(
+        &events[..3],
+        [
+            RunEvent::Stage(RunStage::Syncing),
+            RunEvent::Stage(RunStage::Waking),
+            RunEvent::Stage(RunStage::Syncing),
+        ]
+    );
+}
+
+#[test]
+fn a_sync_error_after_a_response_is_not_retried() {
+    let fake = Fake {
+        have_response_failures: 1,
+        ..Fake::default()
+    };
+    let wake_window = WakeWindow {
+        started: Instant::now(),
+        timeout: Duration::from_secs(5),
+    };
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ref reason,
+        } if reason.contains("have response was interrupted")
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
+fn an_already_awake_machine_does_not_retry_a_sync_transport_failure() {
+    let fake = Fake {
+        have_connection_failures: 1,
+        ..Fake::default()
+    };
+    let result = execute_fake(&fake, &mut |_| {}, None).unwrap();
+
+    assert!(matches!(
+        result.outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Syncing,
+            ..
+        }
+    ));
+    assert_eq!(fake.have_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.probe_calls.load(Ordering::Relaxed), 0);
+    assert!(fake.started.lock().unwrap().is_none());
+}
+
+#[test]
 fn fetching_logs_routes_by_machine_and_verifies_the_response() {
     let bytes = b"stdout\0\xff";
     let path = "/v1/runs/logs/test-run";
@@ -918,6 +1064,7 @@ fn declared_outputs_reach_the_start_request_and_invalid_ones_stop_before_contact
         &lease,
         &request,
         initial_result(&lease, &request),
+        None,
         &mut |_| {},
         None,
     )
@@ -1180,6 +1327,10 @@ struct StreamTransport {
 }
 
 impl Transport for StreamTransport {
+    fn probe(&self) -> Result<PowerState> {
+        self.fake.probe()
+    }
+
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
         self.fake.have(request)
     }

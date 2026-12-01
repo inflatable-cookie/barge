@@ -204,6 +204,21 @@ Transport failures before response headers arrive are retried
 until the machine answers or the wake timeout expires; daemon refusals,
 protocol errors and failures after response headers arrive return immediately.
 A wake timeout includes the last probe error.
+The state probe and the later `/v1/runs/have` request are separate round trips,
+so an awake answer is only a point-in-time observation. The reported awake
+response followed by a connect timeout shows availability changed between
+requests, but does not establish why.
+
+If this run initiated wake and either `/v1/runs/have` or `/v1/runs/upload` fails
+before receiving a response, the client returns to `Waking`, probes again and
+retries that same request within the remaining part of the original 60-second
+window. Replaying an upload uses the same request ID and content; applying the
+same bundle and staging the same patch are safe to repeat. Response-received
+errors and failures when the machine was already awake are not retried this
+way. Stage events return to `Syncing` for each retry, and `waking_ms` covers
+the time from wake through the final sync request attempt or wake timeout. No
+retry occurs after the run start request is sent.
+
 It probes the mirror for the base and recent ancestors (plus any shallow
 boundary commits reachable from `base`), then syncs without touching the network
 on either side or altering the caller's checkout:

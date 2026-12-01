@@ -105,7 +105,7 @@ fn run(
         Ok(target) => target,
         Err(error) => return Ok(before_start(result, RunStage::Connecting, error, cancelled)),
     };
-    let client = match connect(
+    let connection = match connect(
         machine.name(),
         || {
             link.run(|client| client.state().map(|state| (state.power, client.clone())))
@@ -117,10 +117,19 @@ fn run(
         events,
         cancelled,
     ) {
-        Ok(client) => client,
+        Ok(connection) => connection,
         Err(outcome) => return Ok(early_result(result, outcome)),
     };
-    execute(&client, lease, request, result, events, cancelled).map(|mut result| {
+    execute(
+        &connection.client,
+        lease,
+        request,
+        result,
+        connection.wake_window,
+        events,
+        cancelled,
+    )
+    .map(|mut result| {
         if !result.log.location.is_empty() {
             result.log.location = format!("barge://{}{}", lease.machine(), result.log.location);
         }
@@ -157,6 +166,7 @@ fn execute(
     lease: &MachineLease,
     request: &RunRequest,
     mut result: RunResult,
+    wake_window: Option<WakeWindow>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
@@ -165,10 +175,18 @@ fn execute(
     }
 
     events(RunEvent::Stage(RunStage::Syncing));
-    let start = match sync(client, lease, request, &mut result, events, cancelled) {
+    let start = match sync(
+        client,
+        lease,
+        request,
+        &mut result,
+        wake_window,
+        events,
+        cancelled,
+    ) {
         Ok(Some(start)) => start,
         Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
-        Err(error) => return Ok(before_start(result, RunStage::Syncing, error, cancelled)),
+        Err(error) => return Ok(before_start(result, error.stage, error.error, cancelled)),
     };
     let mut active = ActiveRun::new(client, &start.request_id);
     let keepalive = match client.start(&start) {
@@ -209,6 +227,42 @@ fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)>
     Ok((machine, link))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WakeWindow {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl WakeWindow {
+    fn remaining(self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+
+    fn elapsed(self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+#[derive(Debug)]
+struct Connection<T> {
+    client: T,
+    wake_window: Option<WakeWindow>,
+}
+
+struct SyncError {
+    stage: RunStage,
+    error: Error,
+}
+
+impl From<Error> for SyncError {
+    fn from(error: Error) -> Self {
+        Self {
+            stage: RunStage::Syncing,
+            error,
+        }
+    }
+}
+
 fn connect<T>(
     machine: &str,
     mut probe: impl FnMut() -> Result<(PowerState, T)>,
@@ -217,9 +271,14 @@ fn connect<T>(
     waking_ms: &mut Option<u64>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
-) -> std::result::Result<T, RunOutcome> {
+) -> std::result::Result<Connection<T>, RunOutcome> {
     match probe() {
-        Ok((state, client)) if state != PowerState::Asleep => return Ok(client),
+        Ok((state, client)) if state != PowerState::Asleep => {
+            return Ok(Connection {
+                client,
+                wake_window: None,
+            });
+        }
         Err(error) if error.kind() != ErrorKind::Unreachable || error.response_received() => {
             return Err(prestart_outcome(RunStage::Connecting, error, cancelled));
         }
@@ -228,7 +287,10 @@ fn connect<T>(
     if is_cancelled(cancelled) {
         return Err(RunOutcome::Cancelled);
     }
-    let started = Instant::now();
+    let wake_window = WakeWindow {
+        started: Instant::now(),
+        timeout: wake_timeout,
+    };
     events(RunEvent::Stage(RunStage::Waking));
     let connected = (|| {
         if !is_cancelled(cancelled) {
@@ -246,7 +308,7 @@ fn connect<T>(
                 Err(error) => return Err(error),
                 _ => {}
             }
-            let remaining = wake_timeout.saturating_sub(started.elapsed());
+            let remaining = wake_window.remaining();
             if remaining.is_zero() {
                 return Err(Error::new(
                     ErrorKind::Unreachable,
@@ -260,8 +322,13 @@ fn connect<T>(
         }
         Err(Error::refused("wake cancelled"))
     })();
-    *waking_ms = millis(started.elapsed());
-    connected.map_err(|error| prestart_outcome(RunStage::Waking, error, cancelled))
+    *waking_ms = millis(wake_window.elapsed());
+    connected
+        .map(|client| Connection {
+            client,
+            wake_window: Some(wake_window),
+        })
+        .map_err(|error| prestart_outcome(RunStage::Waking, error, cancelled))
 }
 
 fn sync(
@@ -269,19 +336,26 @@ fn sync(
     lease: &MachineLease,
     request: &RunRequest,
     result: &mut RunResult,
+    wake_window: Option<WakeWindow>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
-) -> Result<Option<RunStartRequest>> {
+) -> std::result::Result<Option<RunStartRequest>, SyncError> {
     let budget_ms = millis(request.budget).filter(|ms| *ms > 0).ok_or_else(|| {
         Error::usage("run budget must fit in Unix milliseconds and be at least 1 ms")
     })?;
     let id =
         auth::hex(&auth::random(16).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?);
     let source = Source::prepare(&request.source, || checkout(lease, &request.owner))?;
-    let have = client.have(&RunHaveRequest::new(
-        &request.source.repo,
-        source.commits.clone(),
-    ))?;
+    let have_request = RunHaveRequest::new(&request.source.repo, source.commits.clone());
+    let have = have_with_wake_retry(
+        client,
+        &have_request,
+        lease.machine(),
+        wake_window,
+        &mut result.waking_ms,
+        events,
+        cancelled,
+    )?;
     if is_cancelled(cancelled) {
         return Ok(None);
     }
@@ -340,7 +414,8 @@ fn sync(
             return Err(Error::new(
                 ErrorKind::UnknownState,
                 "daemon returned a mismatched source upload receipt",
-            ));
+            )
+            .into());
         }
         result.patch_digest = patch_digest;
         events(RunEvent::Uploaded {
@@ -367,6 +442,125 @@ fn sync(
         }
         start
     }))
+}
+
+fn have_with_wake_retry(
+    client: &impl Transport,
+    request: &RunHaveRequest,
+    machine: &str,
+    wake_window: Option<WakeWindow>,
+    waking_ms: &mut Option<u64>,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<RunHaveResponse, SyncError> {
+    let mut retried_sync = false;
+
+    loop {
+        if let Some(window) = wake_window {
+            record_waking_time(window, waking_ms);
+        }
+        if is_cancelled(cancelled) {
+            return Err(SyncError {
+                stage: if wake_window.is_some() {
+                    RunStage::Waking
+                } else {
+                    RunStage::Syncing
+                },
+                error: Error::refused("wake retry cancelled"),
+            });
+        }
+        let have = client.have(request);
+        if let Some(window) = wake_window {
+            record_waking_time(window, waking_ms);
+        }
+        match have {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let Some(window) = wake_window else {
+                    return Err(error.into());
+                };
+                if error.kind() != ErrorKind::Unreachable || error.response_received() {
+                    return Err(error.into());
+                }
+                let mut last_error = error.message().to_owned();
+                if window.remaining().is_zero() {
+                    return Err(wake_timeout_error(machine, last_error));
+                }
+                events(RunEvent::Stage(RunStage::Waking));
+
+                // Probe immediately after the first failed sync request. If a
+                // retry also fails, pause before trying again to avoid a tight
+                // loop while the network is still returning.
+                if retried_sync {
+                    sleep_wake_poll(window);
+                }
+                retried_sync = true;
+
+                loop {
+                    if is_cancelled(cancelled) {
+                        record_waking_time(window, waking_ms);
+                        return Err(SyncError {
+                            stage: RunStage::Waking,
+                            error: Error::refused("wake retry cancelled"),
+                        });
+                    }
+                    record_waking_time(window, waking_ms);
+                    let remaining = window.remaining();
+                    if remaining.is_zero() {
+                        return Err(wake_timeout_error(machine, last_error));
+                    }
+                    let probe = client.probe();
+                    record_waking_time(window, waking_ms);
+                    match probe {
+                        Ok(PowerState::Awake | PowerState::Unknown) => {
+                            if window.remaining().is_zero() {
+                                return Err(wake_timeout_error(machine, last_error));
+                            }
+                            events(RunEvent::Stage(RunStage::Syncing));
+                            break;
+                        }
+                        Ok(PowerState::Asleep) => {
+                            sleep_wake_poll(window);
+                        }
+                        Err(probe_error)
+                            if probe_error.kind() == ErrorKind::Unreachable
+                                && !probe_error.response_received() =>
+                        {
+                            last_error = probe_error.message().to_owned();
+                            sleep_wake_poll(window);
+                        }
+                        Err(error) => {
+                            return Err(SyncError {
+                                stage: RunStage::Waking,
+                                error,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_waking_time(window: WakeWindow, waking_ms: &mut Option<u64>) {
+    *waking_ms = millis(window.elapsed());
+}
+
+fn sleep_wake_poll(window: WakeWindow) {
+    let remaining = window.remaining();
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining.min(WAKE_POLL));
+    }
+}
+
+fn wake_timeout_error(machine: &str, last_error: String) -> SyncError {
+    SyncError {
+        stage: RunStage::Waking,
+        error: Error::new(
+            ErrorKind::Unreachable,
+            format!("{machine} did not become ready for syncing after wake: {last_error}"),
+        ),
+    }
 }
 
 fn checkout(lease: &MachineLease, owner: &RunOwner) -> Result<PathBuf> {
@@ -499,6 +693,7 @@ fn decode_bytes(value: &str) -> Result<Vec<u8>> {
 }
 
 trait Transport: Sync {
+    fn probe(&self) -> Result<PowerState>;
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse>;
     fn upload(&self, request: &RunUploadRequest) -> Result<RunUploadResponse>;
     fn start(&self, request: &RunStartRequest) -> Result<bool>;
@@ -514,6 +709,10 @@ trait Transport: Sync {
 }
 
 impl Transport for DaemonClient {
+    fn probe(&self) -> Result<PowerState> {
+        self.state().map(|state| state.power)
+    }
+
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
         let response: RunHaveResponse = self.run_post("have", request, RUN_HAVE_RESPONSE_SCHEMA)?;
         if response.repo != request.repo {
