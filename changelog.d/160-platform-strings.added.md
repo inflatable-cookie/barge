@@ -1,0 +1,1 @@
+Accept platform strings such as `linux-any`, `any-arm64`, `host` and `local` in requests, targets and container profiles. `local` runs natively without targets. A matching host that meets the needs now takes a run that would wait for a busy machine. `barge run resolve` and `run remote` take `--platform`.

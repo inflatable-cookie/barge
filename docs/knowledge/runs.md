@@ -30,17 +30,56 @@ The operator puts `run-targets.json` in the account state directory beside
 The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
 Each machine has one entry and a concrete `os-arch` platform. Use its
 registry identifier verbatim for the target and the hold commands. A macOS guest
-declares `macos-arm64`; `barged` reports `macos` and `aarch64`, which match it.
+declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch64`.
+`barged` reports the OS as `macos`, which matches `darwin` because `macos` is an
+alias. The result record keeps the declared `darwin` platform.
 The library treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
 GiB. Positive VRAM requirements also require `gpu: true`. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
 on that machine, even when it has more than one slot.
 
-An `os-arch` entry can serve a matching exact, OS-only, or unrestricted
-request. Local container profiles also accept `os-any` for OS-only and
-unrestricted requests. `arm64` and `aarch64` are equivalent, as are `amd64`
-and `x86_64`.
+Targets and container platforms use the [platform grammar](#platform-strings).
+A remote target needs a concrete `os-arch`. A container profile accepts an
+`os-arch`, or an OS alone such as `linux-any`.
+
+## Platform strings
+
+A request's `platform` is one string, `<os>-<arch>`. Either part may be `any`.
+Omitted means `local`.
+
+| String | Matches |
+|---|---|
+| `darwin-arm64` | one OS and architecture |
+| `linux-any`, `darwin` | any architecture of one OS |
+| `any-arm64` | any OS with one architecture |
+| `any`, `any-any` | any platform |
+| `host`, `host-host` | this machine's full platform |
+| `host-any` | any architecture of this machine's OS |
+| `any-host` | any OS with this machine's architecture |
+| `local` | this machine, placed natively |
+
+- `darwin` is canonical and `macos` is an alias. `arm64` and `aarch64` are
+  equivalent, as are `amd64` and `x86_64`. Known OSes are `darwin` and
+  `linux`; known architectures are `aarch64` and `x86_64`.
+- `host` in either part is replaced at parse time by the invoking process's own
+  OS or architecture. It is still a constraint, so any matching machine may run
+  the work. On an Apple-silicon Mac, `host-any` means `darwin-any`.
+- A bare OS means any architecture. A bare architecture such as `arm64` is an
+  error, because a bare name could be either part.
+- Errors name the bad part, for example `unknown os "linx" in "linx-any"`.
+  `local` stands alone, so `local-any` is an error.
+- Capability needs stay in `needs`. One request names one platform.
+- The JSON form `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}`
+  or `{"arch":"aarch64"}` is also accepted.
+- `barge run resolve` and `barge run remote` take `--platform <string>`, which
+  replaces the request's platform.
+
+`local` resolves to a native run on this machine. It reads no targets and takes
+no lease. With a display need it considers only the host display, as
+`local_only` does. Unlike `fallback: "local_only"`, it never uses a container,
+and `remote_only` with `local` is denied as `fallback_forbidden`. Keep
+`local_only` for requests that may still use a local container.
 
 ## Resolution order
 
@@ -72,6 +111,8 @@ For requests without a display, `local_allowed` uses this order:
    binary supplies the OS and architecture. Barge compares minimum cores
    with parallelism available to the process and minimum memory with total
    host memory. An unavailable measurement cannot meet a positive minimum.
+   A host that matches and meets the needs is taken at once when no machine
+   in step 1 is free, so it does not wait for a busy machine.
 3. The first matching managed local container profile in file order.
    Container placement uses the declared platform and worker capacity.
 4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
@@ -82,8 +123,16 @@ its denial reflects local placement only. Both local paths leave GPU and
 positive VRAM requirements unmet.
 
 When all eligible unheld machines are full, `run_resolve` waits up to the
-requested capacity wait before trying local fallback. If all matching
-machines are held, the resolver can fall back immediately. A local container
+requested capacity wait before trying local fallback, unless the host takes
+over as step 2 describes. A matching host never waits for a busy machine. If all
+matching machines are held, the resolver can fall back immediately.
+
+"Free" here means an unleased slot on an unheld machine. Barge does not probe
+reachability while resolving. A machine that is asleep or unreachable is found
+when the run starts, and the initiator then decides whether to fall back, as
+[remote execution](#remote-execution) describes. Display requests keep their
+own rules under [display](#resolution-order), and the host-first step does not
+apply to them. A local container
 can use any capacity wait left after the remote attempt. Callers can receive
 advisory positions among runs waiting for the same machine or profile in the
 same process. Position starts at one and can change as other callers leave.

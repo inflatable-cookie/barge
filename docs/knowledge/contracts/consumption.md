@@ -108,8 +108,13 @@ have `bytes: null`.
 `platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback`, optional
 `container_project`, `owner`, and the optional `outputs` and `outputs_max_bytes`.
 
-- `platform` is `{"exact":{"os":"linux","arch":"aarch64"}}`,
-  `{"os":"linux"}` or `"any"`.
+- `platform` is a platform string such as `"linux-x86_64"`, `"linux-any"`,
+  `"any-arm64"`, `"host"`, `"any"` or `"local"`. It can also be
+  `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}` (any
+  architecture) or `{"arch":"aarch64"}` (any OS). Omitted means `"local"`. The
+  [platform strings](../runs.md#platform-strings) section defines the grammar.
+  `barge run resolve` and `barge run remote` also take `--platform <string>`,
+  which replaces this field.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`, and
   `min_vram_bytes`, and `display`. Omitted minimums and omitted or false booleans add no
   requirements. An omitted `needs` is equivalent to `{}`.
