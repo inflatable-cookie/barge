@@ -23,17 +23,18 @@ pub use pair::{
     local_hostname, parse_public_key, verification_code, DerivedPairing, KeyPair, PairRole,
 };
 pub use protocol::{
-    Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, PairApproved, PairDecision,
-    PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse, PairedClient, Pending,
-    PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest, PowerResult, PowerState,
-    RunCancelRequest, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse,
-    RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, RunUploadResponse, State,
+    Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, MachineLoad, PairApproved,
+    PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
+    PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
+    PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
+    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    State,
 };
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
 pub use run::{
-    fetch_log, fetch_output, run_remote, run_remote_with_cancel, FetchedOutput, OutputSelector,
-    RunEvent,
+    fetch_log, fetch_output, run_preview, run_remote, run_remote_with_cancel, run_resolve,
+    DaemonStateProbe, FetchedOutput, OutputSelector, RunEvent,
 };
 #[cfg(not(unix))]
 compile_error!("barge-machine requires Unix");

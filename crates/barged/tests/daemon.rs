@@ -1085,3 +1085,267 @@ fn lan_keeps_serving_while_tailscale_is_down_and_the_tailnet_listener_comes_up_l
         .unwrap();
     assert_eq!(state.tailscale_name.as_deref(), Some("pc.tail1234.ts.net"));
 }
+
+#[test]
+fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeUserActiveBackend {
+        user_active: Mutex<Option<bool>>,
+    }
+    impl PowerBackend for FakeUserActiveBackend {
+        fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn barged::PowerTransition>> {
+            Ok(Box::new(barged::Settled))
+        }
+        fn inhibit_idle_sleep(&self, _why: &str) -> Result<barged::IdleInhibitor> {
+            Err(barged::Error::new("unused"))
+        }
+        fn user_active(&self) -> Option<bool> {
+            *self.user_active.lock().unwrap()
+        }
+    }
+
+    struct CountingLoadProbe {
+        calls: AtomicUsize,
+        load: Mutex<Option<barge_machine::MachineLoad>>,
+    }
+    impl barged::LoadProbe for CountingLoadProbe {
+        fn sample(&self, controller: &PowerController) -> Option<barge_machine::MachineLoad> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut load = self.load.lock().unwrap().clone()?;
+            load.user_active = controller.user_active();
+            Some(load)
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("barged-state-load").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","allowed_nodes":["mac.ts.net"],"state_dir":{}}}"#,
+            serde_json::to_string(temp.path()).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    clock.at(10_000);
+    let backend = Arc::new(FakeUserActiveBackend {
+        user_active: Mutex::new(Some(true)),
+    });
+    let controller = PowerController::new(backend.clone(), clock.clone());
+    let probe = Arc::new(CountingLoadProbe {
+        calls: AtomicUsize::new(0),
+        load: Mutex::new(Some(barge_machine::MachineLoad {
+            mem_available_bytes: Some(21 * 1024 * 1024 * 1024),
+            mem_total_bytes: Some(30 * 1024 * 1024 * 1024),
+            mem_pressure: Some(0.02),
+            load_per_core: Some(0.5),
+            user_active: None,
+        })),
+    });
+    let daemon = Arc::new(
+        Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(Some(PeerNode::new("n1", "mac.ts.net")))),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_load_probe(probe.clone()),
+    );
+    let listener = daemon.bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_daemon = Arc::clone(&daemon);
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server_daemon.serve(listener, &server_running).unwrap());
+
+    let client = DaemonClient::at(format!("http://{addr}"));
+    let first = client.state().unwrap();
+    let load = first.load.expect("state includes load block");
+    assert_eq!(load.mem_available_bytes, Some(21 * 1024 * 1024 * 1024));
+    assert_eq!(load.mem_total_bytes, Some(30 * 1024 * 1024 * 1024));
+    assert_eq!(load.mem_pressure, Some(0.02));
+    assert_eq!(load.load_per_core, Some(0.5));
+    assert_eq!(load.user_active, Some(true));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    // Within 5 s, cached value is returned without re-probing.
+    *backend.user_active.lock().unwrap() = Some(false);
+    clock.advance(4_999);
+    let cached = client.state().unwrap();
+    assert_eq!(cached.load.as_ref().and_then(|l| l.user_active), Some(true));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+    // At 5 s, cache expires and re-probes.
+    clock.advance(1);
+    let refreshed = client.state().unwrap();
+    assert_eq!(
+        refreshed.load.as_ref().and_then(|l| l.user_active),
+        Some(false)
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+
+    // When all fields are unreadable, `load` is omitted from JSON.
+    *probe.load.lock().unwrap() = None;
+    clock.advance(5_000);
+    let empty = client.state().unwrap();
+    assert!(empty.load.is_none());
+
+    running.store(false, Ordering::SeqCst);
+    handle.join().unwrap();
+}
+
+#[test]
+fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
+    use barge::run::{
+        Capabilities, Fallback, PlatformConstraint, Resolution, RunOwner, RunPreview, RunRequest,
+        RunSource,
+    };
+    use barge::{Barge, FakeOs, ManualClock};
+    use barge_machine::{Machine, Registry};
+
+    struct MutableLoadProbe(Mutex<Option<barge_machine::MachineLoad>>);
+    impl barged::LoadProbe for MutableLoadProbe {
+        fn sample(&self, _controller: &PowerController) -> Option<barge_machine::MachineLoad> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("barged-placement-e2e").unwrap();
+    let daemon_dir = temp.folder("daemon").unwrap();
+    let account_dir = temp.folder("account").unwrap();
+    let checkout_dir = temp.folder("checkout").unwrap();
+
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","allowed_nodes":["mac.ts.net"],"state_dir":{}}}"#,
+            serde_json::to_string(&daemon_dir).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    clock.at(1_000);
+    let controller = PowerController::new(Arc::new(RecordingBackend::default()), clock.clone());
+    let probe = Arc::new(MutableLoadProbe(Mutex::new(Some(
+        barge_machine::MachineLoad {
+            mem_available_bytes: Some(21 * 1024 * 1024 * 1024),
+            mem_total_bytes: Some(30 * 1024 * 1024 * 1024),
+            mem_pressure: Some(0.01),
+            load_per_core: Some(0.25),
+            user_active: Some(true),
+        },
+    ))));
+    let daemon = Arc::new(
+        Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(Some(PeerNode::new("n1", "mac.ts.net")))),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_load_probe(probe.clone()),
+    );
+    let listener = daemon.bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_daemon = Arc::clone(&daemon);
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server_daemon.serve(listener, &server_running).unwrap());
+
+    // Register `bazzite` in `machines.json` and `run-targets.json`.
+    let registry = Registry::open(&account_dir).unwrap();
+    let machine = Machine::new_without_mac("bazzite", "127.0.0.1")
+        .unwrap()
+        .with_daemon_port(addr.port())
+        .unwrap();
+    registry.add(machine).unwrap();
+    std::fs::write(
+        account_dir.join("run-targets.json"),
+        serde_json::json!({
+            "remote": [{
+                "machine": "bazzite",
+                "platform": "linux-x86_64",
+                "max": 2,
+                "capabilities": {"cores": 16, "memory_gib": 30}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let barge = Barge::open_with(
+        &account_dir,
+        Arc::new(FakeOs::new()),
+        Arc::new(ManualClock::new(1_000)),
+    )
+    .unwrap();
+    let request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Capabilities::default(),
+        source: RunSource {
+            repo: "https://example.test/project.git".to_owned(),
+            base: "base".to_owned(),
+            tree: "tree".to_owned(),
+            bundle: None,
+            archive: None,
+            patch: None,
+        },
+        command: vec!["check".to_owned()],
+        env: Default::default(),
+        budget: Duration::from_secs(30),
+        fallback: Fallback::LocalAllowed,
+        container_project: None,
+        owner: RunOwner::Checkout(checkout_dir),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+    };
+
+    // 1. User active on bazzite -> skipped, falls back to host.
+    let preview = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(preview.why().contains("bazzite skipped (user active)"));
+    let resolution = barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap();
+    assert!(matches!(resolution, Resolution::LocalNative { .. }));
+
+    // 2. User inactive, but RAM below 7.5 GiB default floor -> skipped, falls back to host.
+    *probe.0.lock().unwrap() = Some(barge_machine::MachineLoad {
+        mem_available_bytes: Some(5 * 1024 * 1024 * 1024),
+        mem_total_bytes: Some(30 * 1024 * 1024 * 1024),
+        mem_pressure: Some(0.01),
+        load_per_core: Some(0.25),
+        user_active: Some(false),
+    });
+    clock.advance(5_000);
+    let preview = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(preview.why().contains("low memory"));
+
+    // 3. Healthy RAM and user inactive -> selects and leases bazzite.
+    *probe.0.lock().unwrap() = Some(barge_machine::MachineLoad {
+        mem_available_bytes: Some(21 * 1024 * 1024 * 1024),
+        mem_total_bytes: Some(30 * 1024 * 1024 * 1024),
+        mem_pressure: Some(0.01),
+        load_per_core: Some(0.25),
+        user_active: Some(false),
+    });
+    clock.advance(5_000);
+    let preview = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "bazzite"
+    ));
+    assert_eq!(preview.why(), "bazzite: 2 of 2 free, 21 GiB available");
+
+    let resolution = barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap();
+    let Resolution::Remote { lease, why, .. } = resolution else {
+        panic!("expected remote lease, got {resolution:?}");
+    };
+    assert_eq!(lease.machine(), "bazzite");
+    assert_eq!(why, "bazzite: 2 of 2 free, 21 GiB available");
+    barge.machine_return(lease.id()).unwrap();
+
+    running.store(false, Ordering::SeqCst);
+    handle.join().unwrap();
+}

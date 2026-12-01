@@ -55,7 +55,7 @@ pub use power::{
 };
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};
-pub use server::Daemon;
+pub use server::{Daemon, LoadProbe, SystemLoadProbe};
 pub use state::{ClientRecord, DaemonState, LEGACY_CLIENT_ID};
 pub use tailnet::{TailnetSelf, TailnetStatus, TailscaleStatus, Timing};
 

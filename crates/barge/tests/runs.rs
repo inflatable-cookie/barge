@@ -91,7 +91,7 @@ fn remote(machine: &str, max: u32) -> Value {
 }
 
 fn machine_lease(resolution: Resolution) -> MachineLease {
-    let Resolution::Remote { lease } = resolution else {
+    let Resolution::Remote { lease, .. } = resolution else {
         panic!("expected a machine lease, got {resolution:?}");
     };
     lease
@@ -111,11 +111,8 @@ fn remote_precedes_native_and_container() {
         },
     ] {
         let requested = request(&fixture, platform);
-        assert_eq!(
-            fixture.barge.run_preview(&requested).unwrap(),
-            RunPreview::Remote {
-                machine: "build-pc".to_owned()
-            }
+        assert!(
+            matches!(fixture.barge.run_preview(&requested).unwrap(), RunPreview::Remote { ref machine, .. } if machine == "build-pc")
         );
         assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
         let lease = machine_lease(resolve(&fixture, &requested));
@@ -133,13 +130,13 @@ fn local_only_uses_native_even_when_a_remote_machine_is_free() {
     let mut requested = request(&fixture, PlatformConstraint::Any);
     requested.fallback = Fallback::LocalOnly;
 
-    assert_eq!(
+    assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
-        RunPreview::LocalNative
-    );
+        RunPreview::LocalNative { .. }
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
-        Resolution::LocalNative
+        Resolution::LocalNative { .. }
     ));
     assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
 }
@@ -157,16 +154,18 @@ fn local_only_denies_without_reserving_a_matching_remote_machine() {
     );
     requested.fallback = Fallback::LocalOnly;
 
-    assert_eq!(
+    assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
         RunPreview::Denied {
-            reason: DenyReason::NoMatchingPlatform
+            reason: DenyReason::NoMatchingPlatform,
+            ..
         }
-    );
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::NoMatchingPlatform
+            reason: DenyReason::NoMatchingPlatform,
+            ..
         }
     ));
     assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
@@ -203,11 +202,8 @@ fn warm_slots_win_over_earlier_cold_slots_and_machines() {
     barge.machine_return(warm.id()).unwrap();
     barge.machine_release("first").unwrap();
 
-    assert_eq!(
-        barge.run_preview(&other).unwrap(),
-        RunPreview::Remote {
-            machine: "first".to_owned()
-        }
+    assert!(
+        matches!(barge.run_preview(&other).unwrap(), RunPreview::Remote { ref machine, .. } if machine == "first")
     );
     // Free slot 0 on the first machine is cold for this repo. Occupy its
     // warm slot so the second machine's warm slot should win.
@@ -238,11 +234,13 @@ fn concurrent_runs_compete_for_the_same_machine_capacity() {
         (
             Resolution::Remote { .. },
             Resolution::Denied {
-                reason: DenyReason::MachinesFull
+                reason: DenyReason::MachinesFull,
+                ..
             }
         ) | (
             Resolution::Denied {
-                reason: DenyReason::MachinesFull
+                reason: DenyReason::MachinesFull,
+                ..
             },
             Resolution::Remote { .. }
         )
@@ -305,7 +303,7 @@ fn full_machines_fall_through_only_when_local_is_allowed() {
         started.elapsed() < wait,
         "a matching host takes over without waiting"
     );
-    assert!(matches!(resolution, Resolution::LocalNative));
+    assert!(matches!(resolution, Resolution::LocalNative { .. }));
 
     requested.platform = PlatformConstraint::Os(CONTAINER_OS.to_owned());
     assert!(matches!(
@@ -316,7 +314,8 @@ fn full_machines_fall_through_only_when_local_is_allowed() {
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::MachinesFull
+            reason: DenyReason::MachinesFull,
+            ..
         }
     ));
 }
@@ -342,7 +341,8 @@ fn operator_hold_skips_a_machine_and_preserves_its_lease() {
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::MachinesHeld
+            reason: DenyReason::MachinesHeld,
+            ..
         }
     ));
     barge.machine_release("first").unwrap();
@@ -365,11 +365,8 @@ fn remote_capability_filter_checks_cores_memory_gpu_and_vram() {
     requested.needs.min_memory_bytes = Some(30 * common::GIB);
     requested.needs.gpu = true;
     requested.needs.min_vram_bytes = Some(8 * common::GIB);
-    assert_eq!(
-        fixture.barge.run_preview(&requested).unwrap(),
-        RunPreview::Remote {
-            machine: "build-pc".to_owned()
-        }
+    assert!(
+        matches!(fixture.barge.run_preview(&requested).unwrap(), RunPreview::Remote { ref machine, .. } if machine == "build-pc")
     );
 
     for (name, value) in [
@@ -385,7 +382,8 @@ fn remote_capability_filter_checks_cores_memory_gpu_and_vram() {
             matches!(
                 resolve(&fixture, &requested),
                 Resolution::Denied {
-                    reason: DenyReason::UnmetCapability
+                    reason: DenyReason::UnmetCapability,
+                    ..
                 }
             ),
             "{name} must filter out the target"
@@ -446,7 +444,7 @@ fn native_matches_exact_os_and_any_without_a_targets_file() {
         requested.needs.min_memory_bytes = Some(1);
         assert!(matches!(
             resolve(&fixture, &requested),
-            Resolution::LocalNative
+            Resolution::LocalNative { .. }
         ));
     }
     for platform in [
@@ -459,7 +457,8 @@ fn native_matches_exact_os_and_any_without_a_targets_file() {
         assert!(matches!(
             resolve(&fixture, &request(&fixture, platform)),
             Resolution::Denied {
-                reason: DenyReason::NoMatchingPlatform
+                reason: DenyReason::NoMatchingPlatform,
+                ..
             }
         ));
     }
@@ -481,7 +480,8 @@ fn native_denies_unmet_core_memory_gpu_and_vram_needs() {
             matches!(
                 resolve(&fixture, &requested),
                 Resolution::Denied {
-                    reason: DenyReason::UnmetCapability
+                    reason: DenyReason::UnmetCapability,
+                    ..
                 }
             ),
             "{:?}",
@@ -498,7 +498,8 @@ fn remote_only_denies_even_a_native_match() {
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::FallbackForbidden
+            reason: DenyReason::FallbackForbidden,
+            ..
         }
     ));
 }
@@ -515,7 +516,7 @@ fn container_takes_a_worker_lease_for_each_run_and_reports_a_full_profile() {
             arch: "aarch64".to_owned(),
         },
     );
-    let Resolution::LocalContainer { lease } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease, .. } = resolve(&fixture, &requested) else {
         panic!("expected a container lease");
     };
     assert!(lease.is_held());
@@ -533,7 +534,7 @@ fn container_takes_a_worker_lease_for_each_run_and_reports_a_full_profile() {
         .run_resolve(&requested, Some(wait), &mut |event| events.push(event))
         .unwrap();
     assert!(matches!(resolution,
-        Resolution::Denied { reason: DenyReason::ProfileFull { profile, .. } }
+        Resolution::Denied { reason: DenyReason::ProfileFull { profile, .. }, .. }
         if profile == PROFILE
     ));
     assert!(started.elapsed() >= wait);
@@ -553,7 +554,7 @@ fn container_takes_a_worker_lease_for_each_run_and_reports_a_full_profile() {
             returned = true;
         })
         .unwrap();
-    let Resolution::LocalContainer { lease: next } = next else {
+    let Resolution::LocalContainer { lease: next, .. } = next else {
         panic!("expected a lease after the slot was returned");
     };
     assert!(returned);
@@ -578,10 +579,10 @@ fn container_project_reuses_the_callers_existing_lease() {
     );
     requested.container_project = Some("effigy-checkout".to_owned());
 
-    let Resolution::LocalContainer { lease: first } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease: first, .. } = resolve(&fixture, &requested) else {
         panic!("expected a container lease");
     };
-    let Resolution::LocalContainer { lease: adopted } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease: adopted, .. } = resolve(&fixture, &requested) else {
         panic!("expected the matching lease to be adopted");
     };
     assert_eq!(adopted.id(), first.id());
@@ -641,7 +642,7 @@ fn adopting_a_detached_container_lease_preserves_its_lifecycle() {
     assert!(!detached.is_held());
     assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
 
-    let Resolution::LocalContainer { lease: adopted } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease: adopted, .. } = resolve(&fixture, &requested) else {
         panic!("expected the detached lease to be adopted");
     };
     assert_eq!(adopted.id(), id);
@@ -650,7 +651,10 @@ fn adopting_a_detached_container_lease_preserves_its_lifecycle() {
     drop(adopted);
     assert_eq!(fixture.barge.container_status().unwrap()[0].ended, None);
 
-    let Resolution::LocalContainer { lease: repeated } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer {
+        lease: repeated, ..
+    } = resolve(&fixture, &requested)
+    else {
         panic!("expected the retained lease to remain reusable");
     };
     assert_eq!(repeated.id(), id);
@@ -680,7 +684,7 @@ fn container_leases_accept_cpu_and_memory_minimums() {
     requested.needs.min_cores = Some(1);
     requested.needs.min_memory_bytes = Some(common::GIB);
 
-    let Resolution::LocalContainer { lease } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease, .. } = resolve(&fixture, &requested) else {
         panic!("expected a container lease for a request with CPU and memory minimums");
     };
     assert_eq!(lease.profile(), PROFILE);
@@ -696,11 +700,12 @@ fn os_only_container_target_needs_a_managed_profile_and_proves_no_architecture()
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::NoMatchingPlatform
+            reason: DenyReason::NoMatchingPlatform,
+            ..
         }
     ));
     declare_profile(&fixture);
-    let Resolution::LocalContainer { lease } = resolve(&fixture, &requested) else {
+    let Resolution::LocalContainer { lease, .. } = resolve(&fixture, &requested) else {
         panic!("expected a lease for an OS-only request");
     };
     fixture.barge.container_return(lease.id()).unwrap();
@@ -710,7 +715,8 @@ fn os_only_container_target_needs_a_managed_profile_and_proves_no_architecture()
         assert!(matches!(
             resolve(&fixture, &requested),
             Resolution::Denied {
-                reason: DenyReason::UnmetCapability
+                reason: DenyReason::UnmetCapability,
+                ..
             }
         ));
     }
@@ -722,7 +728,8 @@ fn os_only_container_target_needs_a_managed_profile_and_proves_no_architecture()
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::NoMatchingPlatform
+            reason: DenyReason::NoMatchingPlatform,
+            ..
         }
     ));
 }
@@ -840,13 +847,13 @@ fn display_placement_respects_lock_choice_and_leases() {
     let mut local_only_request = request.clone();
     local_only_request.fallback = Fallback::LocalOnly;
     let remote_choice_calls = remote.calls.get();
-    assert_eq!(
+    assert!(matches!(
         fixture
             .barge
             .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
             .unwrap(),
-        RunPreview::LocalDisplay
-    );
+        RunPreview::LocalDisplay { .. }
+    ));
     assert_eq!(remote.calls.get(), remote_choice_calls);
     let local_only_display = match fixture
         .barge
@@ -859,7 +866,7 @@ fn display_placement_respects_lock_choice_and_leases() {
         )
         .unwrap()
     {
-        Resolution::LocalDisplay { lease } => lease,
+        Resolution::LocalDisplay { lease, .. } => lease,
         other => panic!("expected local-only display lease: {other:?}"),
     };
     assert_eq!(remote.calls.get(), remote_choice_calls);
@@ -869,27 +876,29 @@ fn display_placement_respects_lock_choice_and_leases() {
         .unwrap();
 
     write(true, false);
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &host),
-        RunPreview::LocalDisplay
-    );
+        RunPreview::LocalDisplay { .. }
+    ));
     assert_eq!(host.calls.get(), 0);
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Locked, &host),
         RunPreview::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::HostLocked
-            }
+            },
+            ..
         }
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         preview(LockState::Unknown, &host),
         RunPreview::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::NoDisplayTarget
-            }
+            },
+            ..
         }
-    );
+    ));
     let lease = match fixture
         .barge
         .run_resolve_with_display(
@@ -901,23 +910,24 @@ fn display_placement_respects_lock_choice_and_leases() {
         )
         .unwrap()
     {
-        Resolution::LocalDisplay { lease } => lease,
+        Resolution::LocalDisplay { lease, .. } => lease,
         other => panic!("expected display lease: {other:?}"),
     };
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &host),
         RunPreview::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::HostBusy
-            }
+            },
+            ..
         }
-    );
+    ));
     let denied = |state, wait| match fixture
         .barge
         .run_resolve_with_display(&request, wait, &mut |_| {}, &Probe(state), &host)
         .unwrap()
     {
-        Resolution::Denied { reason } => reason,
+        Resolution::Denied { reason, .. } => reason,
         other => panic!("expected denial: {other:?}"),
     };
     assert_eq!(
@@ -942,7 +952,7 @@ fn display_placement_respects_lock_choice_and_leases() {
     );
     assert!(started.elapsed() >= wait);
     write(true, true);
-    assert_eq!(
+    assert!(matches!(
         fixture
             .barge
             .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
@@ -950,9 +960,10 @@ fn display_placement_respects_lock_choice_and_leases() {
         RunPreview::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::HostBusy
-            }
+            },
+            ..
         }
-    );
+    ));
     assert!(matches!(
         fixture
             .barge
@@ -967,7 +978,8 @@ fn display_placement_respects_lock_choice_and_leases() {
         Resolution::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::HostBusy
-            }
+            },
+            ..
         }
     ));
     assert!(fixture
@@ -996,20 +1008,20 @@ fn display_placement_respects_lock_choice_and_leases() {
         )
         .unwrap()
     {
-        Resolution::Remote { lease } => lease,
+        Resolution::Remote { lease, .. } => lease,
         other => panic!("expected remote while host is busy: {other:?}"),
     };
     fixture.barge.machine_return(fallback_lease.id()).unwrap();
     fixture.barge.machine_return(lease.id()).unwrap();
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &host),
-        RunPreview::LocalDisplay
-    );
+        RunPreview::LocalDisplay { .. }
+    ));
     assert!(host.calls.get() > 0);
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &explicit_host),
-        RunPreview::LocalDisplay
-    );
+        RunPreview::LocalDisplay { .. }
+    ));
     let locked_remote = match fixture
         .barge
         .run_resolve_with_display(
@@ -1021,7 +1033,7 @@ fn display_placement_respects_lock_choice_and_leases() {
         )
         .unwrap()
     {
-        Resolution::Remote { lease } => lease,
+        Resolution::Remote { lease, .. } => lease,
         other => panic!("expected remote lease for locked host: {other:?}"),
     };
     fixture.barge.machine_return(locked_remote.id()).unwrap();
@@ -1040,14 +1052,14 @@ fn display_placement_respects_lock_choice_and_leases() {
         )
         .unwrap()
     {
-        Resolution::Remote { lease } => lease,
+        Resolution::Remote { lease, .. } => lease,
         other => panic!("expected remote lease: {other:?}"),
     };
     let calls_before = remote.calls.get();
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &remote),
-        RunPreview::LocalDisplay
-    );
+        RunPreview::LocalDisplay { .. }
+    ));
     assert_eq!(remote.calls.get(), calls_before + 1);
     write(false, true);
     assert!(matches!(
@@ -1066,14 +1078,15 @@ fn display_placement_respects_lock_choice_and_leases() {
             detail: DisplayUnavailable::NoDisplayTarget
         }
     );
-    assert_eq!(
+    assert!(matches!(
         preview(LockState::Unlocked, &host),
         RunPreview::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::NoDisplayTarget
-            }
+            },
+            ..
         }
-    );
+    ));
 }
 
 #[test]
@@ -1135,14 +1148,15 @@ fn concurrent_display_reservations_share_one_host_slot() {
                 Resolution::Denied {
                     reason: DenyReason::NoDisplayAvailable {
                         detail: barge::run::DisplayUnavailable::HostBusy
-                    }
+                    },
+                    ..
                 }
             ))
             .count(),
         1
     );
     for result in resolutions {
-        if let Resolution::LocalDisplay { lease } = result {
+        if let Resolution::LocalDisplay { lease, .. } = result {
             fixture.barge.machine_return(lease.id()).unwrap();
         }
     }
@@ -1201,13 +1215,13 @@ fn local_runs_native_without_reading_targets_or_taking_a_lease() {
     declare_remotes(&fixture, &[remote("build-pc", 1)]);
     let requested = request(&fixture, PlatformConstraint::Local);
 
-    assert_eq!(
+    assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
-        RunPreview::LocalNative
-    );
+        RunPreview::LocalNative { .. }
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
-        Resolution::LocalNative
+        Resolution::LocalNative { .. }
     ));
     assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
 }
@@ -1218,16 +1232,18 @@ fn local_with_remote_only_is_forbidden() {
     let mut requested = request(&fixture, PlatformConstraint::Local);
     requested.fallback = Fallback::RemoteOnly;
 
-    assert_eq!(
+    assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
         RunPreview::Denied {
-            reason: DenyReason::FallbackForbidden
+            reason: DenyReason::FallbackForbidden,
+            ..
         }
-    );
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::FallbackForbidden
+            reason: DenyReason::FallbackForbidden,
+            ..
         }
     ));
 }
@@ -1259,7 +1275,7 @@ fn any_takes_the_host_at_once_when_the_only_remote_is_leased_elsewhere() {
         })
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(matches!(resolution, Resolution::LocalNative));
+    assert!(matches!(resolution, Resolution::LocalNative { .. }));
 }
 
 #[test]
@@ -1285,7 +1301,8 @@ fn a_busy_machine_still_makes_a_non_host_platform_wait() {
     assert!(matches!(
         resolution,
         Resolution::Denied {
-            reason: DenyReason::MachinesFull
+            reason: DenyReason::MachinesFull,
+            ..
         }
     ));
 }
@@ -1301,7 +1318,8 @@ fn remote_only_never_falls_back_to_a_busy_host() {
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::MachinesFull
+            reason: DenyReason::MachinesFull,
+            ..
         }
     ));
 }
@@ -1338,18 +1356,22 @@ fn local_with_a_display_need_considers_only_the_host_display() {
 
     // The host display is not declared, so the free remote display target
     // must not be used.
-    let expected = RunPreview::Denied {
-        reason: DenyReason::NoDisplayAvailable {
-            detail: DisplayUnavailable::NoDisplayTarget,
-        },
-    };
-    assert_eq!(fixture.barge.run_preview(&requested).unwrap(), expected);
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::NoDisplayTarget,
+            },
+            ..
+        }
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
             reason: DenyReason::NoDisplayAvailable {
                 detail: DisplayUnavailable::NoDisplayTarget
-            }
+            },
+            ..
         }
     ));
     assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
@@ -1361,16 +1383,18 @@ fn local_denies_needs_the_host_cannot_meet() {
     let mut requested = request(&fixture, PlatformConstraint::Local);
     requested.needs.gpu = true;
 
-    assert_eq!(
+    assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
         RunPreview::Denied {
-            reason: DenyReason::UnmetCapability
+            reason: DenyReason::UnmetCapability,
+            ..
         }
-    );
+    ));
     assert!(matches!(
         resolve(&fixture, &requested),
         Resolution::Denied {
-            reason: DenyReason::UnmetCapability
+            reason: DenyReason::UnmetCapability,
+            ..
         }
     ));
 }
@@ -1387,4 +1411,915 @@ fn an_omitted_request_platform_is_local() {
     }))
     .unwrap();
     assert_eq!(requested.platform, PlatformConstraint::Local);
+}
+
+// --- Placement: live state, hard filters, ranking and explanations ---
+
+struct MapProbe(std::collections::BTreeMap<String, barge::run::RemoteLiveState>);
+
+impl MapProbe {
+    fn from_entries(
+        entries: impl IntoIterator<Item = (&'static str, barge::run::RemoteLiveState)>,
+    ) -> Self {
+        Self(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        )
+    }
+}
+
+impl barge::run::RemoteStateProbe for MapProbe {
+    fn probe(&self, machine: &str) -> barge::run::RemoteLiveState {
+        self.0
+            .get(machine)
+            .cloned()
+            .unwrap_or(barge::run::RemoteLiveState::Unknown)
+    }
+}
+
+fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
+    barge::run::RemoteLiveState::Awake { load: Some(load) }
+}
+
+#[test]
+fn remote_below_memory_floor_is_skipped_and_host_is_used() {
+    use barge::os::HostLoad;
+    use barge::run::{CandidateStatus, RemoteLoad};
+
+    let fixture = Fixture::new();
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(9 * common::GIB),
+        ..Default::default()
+    });
+    // 30 GiB / 2 slots / 2 = 7.5 GiB default floor.
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30}
+        })],
+    );
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // 5 GiB < 7.5 GiB floor -> skipped, falls back to host.
+    let probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(5 * common::GIB),
+            mem_total_bytes: Some(30 * common::GIB),
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(
+        preview.why().contains("host:")
+            && preview.why().contains("bazzite skipped")
+            && preview.why().contains("low memory")
+            && preview.why().contains("7.5 GiB floor")
+            && preview.why().contains("host 9 GiB available"),
+        "unexpected why: {}",
+        preview.why()
+    );
+    assert!(preview
+        .candidates()
+        .iter()
+        .any(|c| c.target == "bazzite" && c.status == CandidateStatus::Skipped));
+    assert!(preview
+        .candidates()
+        .iter()
+        .any(|c| c.target == "host" && c.status == CandidateStatus::Selected));
+
+    let res = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe)
+        .unwrap();
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(res.why().contains("bazzite skipped"));
+
+    // Explicit min_available_gib override: 4 GiB floor allows 5 GiB available.
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30},
+            "min_available_gib": 4
+        })],
+    );
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "bazzite"
+    ));
+    assert_eq!(preview.why(), "bazzite: 2 of 2 free, 5 GiB available");
+}
+
+#[test]
+fn remote_under_memory_pressure_is_skipped() {
+    use barge::os::MemoryPressure;
+    use barge::run::RemoteLoad;
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30}
+        })],
+    );
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // Linux PSI >= 0.10 -> skipped.
+    let psi_probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            mem_pressure: Some(0.15),
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &psi_probe)
+        .unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(
+        preview.why().contains("memory pressure: 15%"),
+        "unexpected why: {}",
+        preview.why()
+    );
+
+    // macOS Warn pressure -> skipped.
+    let warn_probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            pressure_level: Some(MemoryPressure::Warn),
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &warn_probe)
+        .unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(preview.why().contains("memory pressure: warn"));
+
+    // PSI below 0.10 -> passes.
+    let ok_probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(21 * common::GIB),
+            mem_pressure: Some(0.09),
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &ok_probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "bazzite"
+    ));
+    assert_eq!(preview.why(), "bazzite: 2 of 2 free, 21 GiB available");
+}
+
+#[test]
+fn user_active_skips_by_default_and_allows_when_configured() {
+    use barge::run::RemoteLoad;
+
+    let fixture = Fixture::new();
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            user_active: Some(true),
+            ..Default::default()
+        }),
+    )]);
+
+    // Default when_user_active is "skip".
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30}
+        })],
+    );
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+    assert!(
+        preview.why().contains("bazzite skipped (user active)"),
+        "unexpected why: {}",
+        preview.why()
+    );
+
+    // Explicit when_user_active: "allow".
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30},
+            "when_user_active": "allow"
+        })],
+    );
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "bazzite"
+    ));
+}
+
+#[test]
+fn higher_headroom_and_lower_load_rank_remotes() {
+    use barge::run::RemoteLoad;
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[
+            json!({
+                "machine": "pc-a",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 16, "memory_gib": 30}
+            }),
+            json!({
+                "machine": "pc-b",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 16, "memory_gib": 30}
+            }),
+        ],
+    );
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // pc-b has more headroom above its 7.5 GiB floor than pc-a.
+    let probe = MapProbe::from_entries([
+        (
+            "pc-a",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(12 * common::GIB),
+                load_per_core: Some(0.1),
+                ..Default::default()
+            }),
+        ),
+        (
+            "pc-b",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(22 * common::GIB),
+                load_per_core: Some(0.9),
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "pc-b"
+    ));
+    assert_eq!(preview.why(), "pc-b: 2 of 2 free, 22 GiB available");
+
+    // Equal headroom: lower load_per_core wins.
+    let tie_probe = MapProbe::from_entries([
+        (
+            "pc-a",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(20 * common::GIB),
+                load_per_core: Some(1.2),
+                ..Default::default()
+            }),
+        ),
+        (
+            "pc-b",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(20 * common::GIB),
+                load_per_core: Some(0.3),
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &tie_probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "pc-b"
+    ));
+}
+
+#[test]
+fn awake_remote_beats_asleep_remote_and_lone_asleep_remote_passes() {
+    use barge::run::{RemoteLiveState, RemoteLoad};
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[
+            json!({
+                "machine": "sleeper",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 32, "memory_gib": 64}
+            }),
+            json!({
+                "machine": "awake-pc",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 8, "memory_gib": 16}
+            }),
+        ],
+    );
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let probe = MapProbe::from_entries([
+        ("sleeper", RemoteLiveState::Asleep),
+        (
+            "awake-pc",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(10 * common::GIB),
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "awake-pc"
+    ));
+
+    // A lone sleeping remote passes filters and gets selected (to be woken).
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "sleeper",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 32, "memory_gib": 64}
+        })],
+    );
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "sleeper"
+    ));
+    assert_eq!(preview.why(), "sleeper: 2 of 2 free, asleep");
+}
+
+#[test]
+fn daemon_without_load_block_places_by_slots_alone() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-a", 1), remote("old-b", 1)]);
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let probe = MapProbe::from_entries([
+        ("old-a", RemoteLiveState::Awake { load: None }),
+        ("old-b", RemoteLiveState::Awake { load: None }),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "old-a"
+    ));
+    assert_eq!(preview.why(), "old-a: 1 of 1 free");
+}
+
+#[test]
+fn remote_only_with_all_remotes_filtered_is_denied_naming_filter() {
+    use barge::run::RemoteLoad;
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "capabilities": {"cores": 16, "memory_gib": 30}
+        })],
+    );
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.fallback = Fallback::RemoteOnly;
+
+    let probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            user_active: Some(true),
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    match &preview {
+        RunPreview::Denied {
+            reason: DenyReason::MachinesFiltered { detail },
+            why,
+            ..
+        } => {
+            assert!(detail.contains("bazzite") && detail.contains("user active"));
+            assert!(why.contains("denied:") && why.contains("user active"));
+        }
+        other => panic!("expected MachinesFiltered denial, got {other:?}"),
+    }
+
+    let res = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe)
+        .unwrap();
+    assert!(matches!(
+        res,
+        Resolution::Denied {
+            reason: DenyReason::MachinesFiltered { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn host_critical_pressure_waits_for_remote_but_never_strands_a_matching_run() {
+    use barge::os::{HostLoad, MemoryPressure};
+    use barge::run::RemoteLoad;
+
+    let fixture = Fixture::new();
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(2 * common::GIB),
+        pressure_level: Some(MemoryPressure::Critical),
+        ..Default::default()
+    });
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 1,
+            "capabilities": {"cores": 16, "memory_gib": 30}
+        })],
+    );
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let probe = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            user_active: Some(true),
+            ..Default::default()
+        }),
+    )]);
+
+    // With a short wait, host critical pressure waits (doesn't short-circuit
+    // immediately), then still places on host as the floor so the run is never
+    // stranded.
+    let wait = Duration::from_millis(40);
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve_with_probe(&requested, Some(wait), &mut |_| {}, &probe)
+        .unwrap();
+    assert!(started.elapsed() >= wait);
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(
+        res.why().contains("critical pressure, floor"),
+        "unexpected why: {}",
+        res.why()
+    );
+}
+
+#[test]
+fn run_targets_validates_min_available_gib_and_when_user_active() {
+    let fixture = Fixture::new();
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // Negative min_available_gib is rejected on load.
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "min_available_gib": -1.0
+        })],
+    );
+    assert_eq!(
+        fixture.barge.run_preview(&requested).unwrap_err().kind(),
+        ErrorKind::UnknownState
+    );
+
+    // Invalid when_user_active value is rejected on load.
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "bazzite",
+            "platform": format!("{CONTAINER_OS}-amd64"),
+            "max": 2,
+            "when_user_active": "maybe"
+        })],
+    );
+    assert_eq!(
+        fixture.barge.run_preview(&requested).unwrap_err().kind(),
+        ErrorKind::UnknownState
+    );
+}
+
+#[test]
+fn stalled_remote_probe_does_not_hold_account_lock() {
+    use std::sync::{Arc, Barrier};
+
+    use barge::run::{RemoteLiveState, RemoteLoad, RemoteStateProbe};
+
+    struct BlockingProbe {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl RemoteStateProbe for BlockingProbe {
+        fn probe(&self, _machine: &str) -> RemoteLiveState {
+            self.entered.wait();
+            self.release.wait();
+            RemoteLiveState::Awake {
+                load: Some(RemoteLoad {
+                    mem_available_bytes: Some(20 * common::GIB),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("bazzite", 1)]);
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let probe = BlockingProbe {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+
+    let barge_for_resolve = fixture.barge.clone();
+    let req_for_resolve = requested.clone();
+    let handle = std::thread::spawn(move || {
+        barge_for_resolve
+            .run_resolve_with_probe(&req_for_resolve, None, &mut |_| {}, &probe)
+            .unwrap()
+    });
+
+    // Wait until the resolver is blocked inside `probe.probe(...)`.
+    entered.wait();
+
+    // Concurrent mutating account-lock operations must succeed immediately while
+    // the remote probe is stalled.
+    fixture
+        .barge
+        .machine_hold("other-pc", Some("maintenance".to_owned()))
+        .unwrap();
+    let status = fixture.barge.machine_status().unwrap();
+    assert_eq!(status.holds.len(), 1);
+    fixture.barge.machine_release("other-pc").unwrap();
+
+    // Unblock the probe and confirm resolution finishes and publishes the lease.
+    release.wait();
+    let res = handle.join().unwrap();
+    let lease = machine_lease(res);
+    assert_eq!(lease.machine(), "bazzite");
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn older_daemons_and_display_targets_preserve_declaration_order() {
+    use barge::run::{
+        DisplayChoice, DisplayLock, LockState, OperatorChoice, RemoteLiveState, RemoteLoad,
+    };
+
+    struct FixedLock(LockState);
+    impl DisplayLock for FixedLock {
+        fn lock_state(&self) -> LockState {
+            self.0
+        }
+    }
+    struct ChooseRemote;
+    impl OperatorChoice for ChooseRemote {
+        fn choose(&self, _: &RunRequest, _: Duration) -> Option<DisplayChoice> {
+            Some(DisplayChoice::Remote)
+        }
+    }
+
+    let fixture = Fixture::new();
+    // First target has weaker static capabilities than the second.
+    declare_remotes(
+        &fixture,
+        &[
+            json!({
+                "machine": "smaller-first",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 4, "memory_gib": 8, "display": true}
+            }),
+            json!({
+                "machine": "bigger-second",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": 2,
+                "capabilities": {"cores": 32, "memory_gib": 64, "display": true}
+            }),
+        ],
+    );
+
+    // 1. Two older daemons omitting `load` -> declaration order wins.
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let old_probe = MapProbe::from_entries([
+        ("smaller-first", RemoteLiveState::Awake { load: None }),
+        ("bigger-second", RemoteLiveState::Awake { load: None }),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &old_probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "smaller-first"),
+        "expected declaration order for older daemons, got {preview:?}"
+    );
+
+    // 2. Display run across multiple display targets -> declaration order wins.
+    let mut display_req = request(&fixture, PlatformConstraint::Any);
+    display_req.needs.display = true;
+    let preview = fixture
+        .barge
+        .run_preview_with_display(&display_req, &FixedLock(LockState::Locked), &ChooseRemote)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "smaller-first"),
+        "expected declaration order for display targets, got {preview:?}"
+    );
+
+    // 3. When live `load` is present and ties on headroom + load_per_core,
+    //    higher static capabilities break the tie.
+    // smaller-first floor: 8/2/2 = 2 GiB -> avail 12 GiB => 10 GiB headroom.
+    // bigger-second floor: 64/2/2 = 16 GiB -> avail 26 GiB => 10 GiB headroom.
+    let live_tie_probe = MapProbe::from_entries([
+        (
+            "smaller-first",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(12 * common::GIB),
+                load_per_core: Some(0.5),
+                ..Default::default()
+            }),
+        ),
+        (
+            "bigger-second",
+            awake(RemoteLoad {
+                mem_available_bytes: Some(26 * common::GIB),
+                load_per_core: Some(0.5),
+                ..Default::default()
+            }),
+        ),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &live_tie_probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "bigger-second"),
+        "expected static capabilities tie-break with live load, got {preview:?}"
+    );
+}
+
+#[test]
+fn host_critical_pressure_with_no_matching_remote_waits_for_clear_or_floor() {
+    use barge::os::{HostLoad, MemoryPressure};
+
+    let fixture = Fixture::new();
+    // No remote targets declared at all.
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    // 1. Critical pressure persists past the wait budget -> waits, then applies host floor.
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(2 * common::GIB),
+        pressure_level: Some(MemoryPressure::Critical),
+        ..Default::default()
+    });
+    let wait = Duration::from_millis(40);
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(wait), &mut |_| {})
+        .unwrap();
+    assert!(started.elapsed() >= wait);
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(
+        res.why().contains("critical pressure, floor"),
+        "unexpected why: {}",
+        res.why()
+    );
+
+    // 2. Pressure clears while waiting -> returns promptly without waiting the full budget.
+    let os = fixture.os.clone();
+    let clearer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        os.set_host_load(HostLoad {
+            mem_available_bytes: Some(12 * common::GIB),
+            pressure_level: Some(MemoryPressure::Normal),
+            ..Default::default()
+        });
+    });
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(Duration::from_secs(2)), &mut |_| {})
+        .unwrap();
+    clearer.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(matches!(res, Resolution::LocalNative { .. }));
+    assert!(
+        res.why().contains("host 12 GiB available") && !res.why().contains("critical"),
+        "unexpected why: {}",
+        res.why()
+    );
+}
+
+#[test]
+fn hold_released_during_another_probe_is_probed_before_leasing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use barge::run::{RemoteLiveState, RemoteLoad, RemoteStateProbe};
+
+    struct SynchronizedProbe {
+        other_entered: Arc<Barrier>,
+        other_release: Arc<Barrier>,
+        bazzite_probes: Arc<AtomicUsize>,
+    }
+
+    impl RemoteStateProbe for SynchronizedProbe {
+        fn probe(&self, machine: &str) -> RemoteLiveState {
+            if machine == "other" {
+                self.other_entered.wait();
+                self.other_release.wait();
+                return RemoteLiveState::Awake {
+                    load: Some(RemoteLoad {
+                        mem_available_bytes: Some(20 * common::GIB),
+                        user_active: Some(true),
+                        ..Default::default()
+                    }),
+                };
+            }
+            if machine == "bazzite" {
+                self.bazzite_probes.fetch_add(1, Ordering::SeqCst);
+                return RemoteLiveState::Awake {
+                    load: Some(RemoteLoad {
+                        mem_available_bytes: Some(20 * common::GIB),
+                        user_active: Some(true),
+                        ..Default::default()
+                    }),
+                };
+            }
+            RemoteLiveState::Unknown
+        }
+    }
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("bazzite", 1), remote("other", 1)]);
+    // Hold bazzite initially so the first unlocked sample skips it.
+    fixture
+        .barge
+        .machine_hold("bazzite", Some("gaming".to_owned()))
+        .unwrap();
+    let requested = request(&fixture, PlatformConstraint::Any);
+
+    let other_entered = Arc::new(Barrier::new(2));
+    let other_release = Arc::new(Barrier::new(2));
+    let bazzite_probes = Arc::new(AtomicUsize::new(0));
+    let probe = SynchronizedProbe {
+        other_entered: Arc::clone(&other_entered),
+        other_release: Arc::clone(&other_release),
+        bazzite_probes: Arc::clone(&bazzite_probes),
+    };
+
+    let barge_for_resolve = fixture.barge.clone();
+    let req_for_resolve = requested.clone();
+    let handle = std::thread::spawn(move || {
+        barge_for_resolve
+            .run_resolve_with_probe(&req_for_resolve, None, &mut |_| {}, &probe)
+            .unwrap()
+    });
+
+    // While `other` is being probed, release bazzite's hold so bazzite becomes
+    // eligible before `try_machine_lease` acquires the account lock.
+    other_entered.wait();
+    fixture.barge.machine_release("bazzite").unwrap();
+    other_release.wait();
+
+    let res = handle.join().unwrap();
+    // bazzite must have been probed outside the lock and filtered (user active),
+    // never leased unprobed.
+    assert_eq!(bazzite_probes.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(res, Resolution::LocalNative { .. }),
+        "expected host fallback after probing newly released bazzite, got {res:?}"
+    );
+    assert!(
+        res.why().contains("bazzite skipped (user active)"),
+        "unexpected why: {}",
+        res.why()
+    );
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
+}
+
+#[test]
+fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-awake", 1), remote("sleeper", 1)]);
+
+    // Warm up `sleeper` for this repo by holding `old-awake` first.
+    fixture.barge.machine_hold("old-awake", None).unwrap();
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let lease = machine_lease(resolve(&fixture, &requested));
+    assert_eq!(lease.machine(), "sleeper");
+    fixture.barge.machine_return(lease.id()).unwrap();
+    fixture.barge.machine_release("old-awake").unwrap();
+
+    // Neither daemon reports a `load` block: `old-awake` answers awake without
+    // `load`, while `sleeper` is asleep with the warm same-repo slot.
+    // Slot-only placement must preserve warm-slot preference (`sleeper`).
+    let probe = MapProbe::from_entries([
+        ("old-awake", RemoteLiveState::Awake { load: None }),
+        ("sleeper", RemoteLiveState::Asleep),
+    ]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(
+        matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "sleeper"),
+        "expected warm sleeper to beat cold old-awake without load block, got {preview:?}"
+    );
+}
+
+#[test]
+fn local_only_does_not_wait_on_host_critical_pressure() {
+    use barge::os::{HostLoad, MemoryPressure};
+
+    let fixture = Fixture::new();
+    fixture.os.set_host_load(HostLoad {
+        mem_available_bytes: Some(2 * common::GIB),
+        pressure_level: Some(MemoryPressure::Critical),
+        ..Default::default()
+    });
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.fallback = Fallback::LocalOnly;
+
+    let started = Instant::now();
+    let res = fixture
+        .barge
+        .run_resolve(&requested, Some(Duration::from_secs(2)), &mut |_| {})
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "local_only should resolve immediately, waited {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(res, Resolution::LocalNative { .. }));
 }

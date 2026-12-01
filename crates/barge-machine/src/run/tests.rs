@@ -54,7 +54,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         outputs: Vec::new(),
         outputs_max_bytes: None,
     };
-    let Resolution::Remote { lease } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+    let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
         panic!("fixture must resolve to a machine");
     };

@@ -34,6 +34,67 @@ use crate::hold::Mode;
 pub use fake::FakeOs;
 pub(crate) use tree::{measure_tree, Reaped, Removed, Tree, TreeSize};
 
+/// Coarse memory pressure level reported by the host OS (macOS
+/// `kern.memorystatus_vm_pressure_level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressure {
+    /// Normal memory pressure.
+    Normal,
+    /// Elevated memory pressure (`WARN`).
+    Warn,
+    /// Critical memory pressure (`CRITICAL`).
+    Critical,
+}
+
+impl MemoryPressure {
+    /// Stable lowercase name for diagnostics and explanations.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// Live host memory, pressure and CPU load facts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostLoad {
+    /// Available memory in bytes.
+    pub mem_available_bytes: Option<u64>,
+    /// Total physical memory in bytes.
+    pub mem_total_bytes: Option<u64>,
+    /// Linux PSI memory pressure (`some avg10` as a fraction, `0.0..=1.0`).
+    pub mem_pressure: Option<f64>,
+    /// macOS memory pressure level (`normal`, `warn` or `critical`).
+    pub pressure_level: Option<MemoryPressure>,
+    /// 1-minute load average divided by online CPU cores.
+    pub load_per_core: Option<f64>,
+}
+
+impl HostLoad {
+    /// True when the host OS reports critical memory pressure.
+    pub fn is_critical(&self) -> bool {
+        self.pressure_level == Some(MemoryPressure::Critical)
+    }
+}
+
+/// Read live host memory, pressure and load facts from the operating system.
+pub fn host_load() -> HostLoad {
+    #[cfg(target_os = "macos")]
+    {
+        macos::host_load()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::host_load()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        HostLoad::default()
+    }
+}
+
 /// Console session lock state; an unsupported platform is unknown.
 pub fn console_lock_state() -> crate::run::LockState {
     #[cfg(target_os = "macos")]
@@ -155,6 +216,11 @@ pub trait Os: fmt::Debug + Send + Sync {
 
     /// Free bytes available to the current user at `path`.
     fn free_bytes(&self, path: &Path) -> Result<u64>;
+
+    /// Live memory, pressure and CPU load of the host machine.
+    fn host_load(&self) -> HostLoad {
+        host_load()
+    }
 }
 
 /// The platform implementation: filesystem identity and `statvfs` free space.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::targets::{validate_machine, RemoteTarget};
+use super::targets::validate_machine;
 use super::RunOwner;
 use crate::lease_owner::CheckoutLocation;
 use crate::state::publish;
@@ -55,6 +55,7 @@ pub(super) struct LeaseRecord {
 
 pub(super) enum Unavailable {
     Full { machine: String },
+    Filtered { detail: String },
     Held,
     NoMatch,
 }
@@ -132,72 +133,6 @@ impl MachineState {
             Error::unknown_state(format!("cannot encode machine leases: {error}"))
         })?;
         publish(&state.join("machine-leases.json"), &bytes)
-    }
-
-    /// Prefer warmth across all eligible machines, with file order breaking ties.
-    pub(super) fn select<'a>(
-        &self,
-        targets: impl Iterator<Item = &'a RemoteTarget>,
-        repo: &str,
-        display: bool,
-    ) -> std::result::Result<(&'a RemoteTarget, u32), Unavailable> {
-        let mut cold = None;
-        let mut full = None;
-        let mut held = false;
-        for target in targets {
-            let machine = target.machine.as_str();
-            let record = self.machines.get(machine);
-            if display
-                && record.is_some_and(|record| {
-                    record
-                        .slots
-                        .values()
-                        .any(|slot| slot.lease.as_ref().is_some_and(|lease| lease.display))
-                })
-            {
-                full.get_or_insert(machine);
-                continue;
-            }
-            if record.is_some_and(|record| record.hold.is_some()) {
-                held = true;
-                continue;
-            }
-            let active = record.map_or(0, |record| {
-                record
-                    .slots
-                    .values()
-                    .filter(|slot| slot.lease.is_some())
-                    .count()
-            });
-            if active >= target.max as usize {
-                full.get_or_insert(machine);
-                continue;
-            }
-            if let Some(record) = record {
-                if let Some((&slot, _)) = record
-                    .slots
-                    .range(..target.max)
-                    .find(|(_, slot)| slot.lease.is_none() && slot.repo == repo)
-                {
-                    return Ok((target, slot));
-                }
-            }
-            if cold.is_none() {
-                let slot = (0..target.max).find(|slot| {
-                    record
-                        .and_then(|record| record.slots.get(slot))
-                        .is_none_or(|slot| slot.lease.is_none())
-                });
-                cold = slot.map(|slot| (target, slot));
-            }
-        }
-        cold.ok_or_else(|| match full {
-            Some(machine) => Unavailable::Full {
-                machine: machine.to_owned(),
-            },
-            None if held => Unavailable::Held,
-            None => Unavailable::NoMatch,
-        })
     }
 }
 

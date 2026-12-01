@@ -10,8 +10,9 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
-    missing_outputs, validate_outputs, LogRef, MachineLease, RunOutcome, RunOwner, RunRequest,
-    RunResult, RunSourceMode, RunStage,
+    missing_outputs, validate_outputs, LogRef, MachineLease, RemoteLiveState, RemoteLoad,
+    RemoteStateProbe, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult,
+    RunSourceMode, RunStage, Waiting,
 };
 use sha2::{Digest, Sha256};
 
@@ -34,6 +35,75 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_PATH: &str = "/v1/runs/logs/";
+
+/// Probes live remote machine state by querying each registered machine's
+/// `barged` `GET /v1/state` endpoint.
+#[derive(Debug, Clone)]
+pub struct DaemonStateProbe {
+    state_dir: PathBuf,
+}
+
+impl DaemonStateProbe {
+    /// Create a probe backed by the machine registry in `state_dir`.
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+        }
+    }
+}
+
+impl RemoteStateProbe for DaemonStateProbe {
+    fn probe(&self, machine: &str) -> RemoteLiveState {
+        let Ok(registry) = Registry::open_read_only(&self.state_dir) else {
+            return RemoteLiveState::Unknown;
+        };
+        let Ok(record) = registry.get(machine) else {
+            return RemoteLiveState::Unknown;
+        };
+        let credentials = registry.credentials(record.name()).ok().flatten();
+        let link = MachineLink::for_machine(&record, credentials);
+        match link.run(DaemonClient::state) {
+            Ok(reached) => match reached.value.power {
+                PowerState::Awake => RemoteLiveState::Awake {
+                    load: reached.value.load.map(|load| RemoteLoad {
+                        mem_available_bytes: load.mem_available_bytes,
+                        mem_total_bytes: load.mem_total_bytes,
+                        mem_pressure: load.mem_pressure,
+                        pressure_level: None,
+                        load_per_core: load.load_per_core,
+                        user_active: load.user_active,
+                    }),
+                },
+                PowerState::Asleep => RemoteLiveState::Asleep,
+                PowerState::Unknown => RemoteLiveState::Unknown,
+            },
+            Err(error) if error.kind() == ErrorKind::Unreachable => RemoteLiveState::Asleep,
+            Err(_) => RemoteLiveState::Unknown,
+        }
+    }
+}
+
+/// Resolve a platform run with live remote machine state probed from `barged`.
+///
+/// This is the standard library entry point for consumers (such as Oxide and
+/// `barge-cli`) that manage remote `barged` machines: it wires
+/// [`DaemonStateProbe`] for the account so memory floors, memory pressure,
+/// user-activity skips and live ranking are applied automatically.
+pub fn run_resolve(
+    barge: &barge::Barge,
+    request: &RunRequest,
+    wait: Option<Duration>,
+    progress: &mut dyn FnMut(Waiting),
+) -> barge::Result<Resolution> {
+    let probe = DaemonStateProbe::new(barge.state_dir());
+    barge.run_resolve_with_probe(request, wait, progress, &probe)
+}
+
+/// Preview a platform run with live remote machine state probed from `barged`.
+pub fn run_preview(barge: &barge::Barge, request: &RunRequest) -> barge::Result<RunPreview> {
+    let probe = DaemonStateProbe::new(barge.state_dir());
+    barge.run_preview_with_probe(request, &probe)
+}
 
 /// Live progress emitted by the remote run client.
 #[derive(Debug, Clone, PartialEq, Eq)]

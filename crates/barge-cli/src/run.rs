@@ -4,12 +4,12 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use barge::run::{
-    DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason, PlatformConstraint,
-    Resolution, RunPreview, RunRequest,
-};
+use barge::run::{Fallback, LogRef, MachineEndReason, PlatformConstraint, Resolution, RunRequest};
 use barge::{Barge, Error, ErrorKind, Result};
-use barge_machine::{fetch_log, fetch_output, run_remote_with_cancel, OutputSelector, RunEvent};
+use barge_machine::{
+    fetch_log, fetch_output, run_preview, run_remote_with_cancel, run_resolve, OutputSelector,
+    RunEvent,
+};
 use serde_json::json;
 
 use crate::machine::machine_error;
@@ -73,42 +73,15 @@ fn read_request(platform: Option<PlatformConstraint>) -> Result<RunRequest> {
 
 fn resolve(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
     let request = read_request(platform)?;
-    let preview = Barge::open_read_only()?.run_preview(&request)?;
+    let barge = Barge::open_read_only()?;
+    let preview = run_preview(&barge, &request)?;
     if json {
         return document(
             "barge.run-resolution/1",
             vec![("resolution", json!(preview))],
         );
     }
-    match preview {
-        RunPreview::LocalDisplay => println!("local display"),
-        RunPreview::LocalNative => println!("local native"),
-        RunPreview::LocalContainer { profile } => println!("local container profile {profile}"),
-        RunPreview::Remote { machine } => println!("remote machine {machine}"),
-        RunPreview::Denied { reason } => match reason {
-            DenyReason::NoDisplayAvailable { detail } => {
-                let why = match detail {
-                    DisplayUnavailable::HostLocked => "host locked",
-                    DisplayUnavailable::HostBusy => "host busy",
-                    DisplayUnavailable::NoDisplayTarget => "no display target available",
-                };
-                println!("denied: no display available ({why})");
-            }
-            DenyReason::NoMatchingPlatform => println!("denied: no matching platform"),
-            DenyReason::UnmetCapability => println!("denied: unmet capability"),
-            DenyReason::FallbackForbidden => println!("denied: local fallback forbidden"),
-            DenyReason::MachinesFull => println!("denied: matching remote machines are full"),
-            DenyReason::MachinesHeld => println!("denied: matching remote machines are held"),
-            DenyReason::ProfileFull {
-                profile,
-                active,
-                max,
-            } => {
-                println!("denied: profile {profile} is full ({active}/{max} slots)")
-            }
-        },
-        _ => return Err(Error::unsupported("unrecognised run resolution")),
-    }
+    println!("{}", preview.why());
     Ok(())
 }
 
@@ -135,12 +108,10 @@ fn remote(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
     }
 
     let barge = Barge::open()?;
-    let lease = match barge.run_resolve(&request, None, &mut |_| {})? {
-        Resolution::Remote { lease } => lease,
-        Resolution::Denied { reason } => {
-            return Err(Error::refused(format!(
-                "remote placement denied: {reason:?}"
-            )));
+    let lease = match run_resolve(&barge, &request, None, &mut |_| {})? {
+        Resolution::Remote { lease, .. } => lease,
+        Resolution::Denied { why, .. } => {
+            return Err(Error::refused(format!("remote placement {why}")));
         }
         _ => {
             return Err(Error::unsupported(

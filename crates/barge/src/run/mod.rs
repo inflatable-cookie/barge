@@ -6,13 +6,14 @@ mod display_choice;
 mod machine_state;
 mod machines;
 mod outputs;
+mod placement;
 mod platform;
 mod targets;
 mod wait;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +38,12 @@ pub use machines::{
 pub use outputs::{
     missing_outputs, validate_output_path, validate_outputs, OutputRecord, OutputSpec, OutputStatus,
 };
+pub use placement::{
+    CandidateNote, CandidateStatus, NoRemoteStateProbe, RemoteLiveState, RemoteLoad,
+    RemoteStateProbe,
+};
 pub use platform::PlatformConstraint;
+pub use targets::WhenUserActive;
 
 /// A request for a platform and its minimum capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,11 +148,54 @@ pub enum Fallback {
 #[must_use]
 #[non_exhaustive]
 pub enum Resolution {
-    LocalNative,
-    LocalDisplay { lease: DisplayLease },
-    LocalContainer { lease: ContainerLease },
-    Remote { lease: MachineLease },
-    Denied { reason: DenyReason },
+    LocalNative {
+        why: String,
+        candidates: Vec<CandidateNote>,
+    },
+    LocalDisplay {
+        lease: DisplayLease,
+        why: String,
+        candidates: Vec<CandidateNote>,
+    },
+    LocalContainer {
+        lease: ContainerLease,
+        why: String,
+        candidates: Vec<CandidateNote>,
+    },
+    Remote {
+        lease: MachineLease,
+        why: String,
+        candidates: Vec<CandidateNote>,
+    },
+    Denied {
+        reason: DenyReason,
+        why: String,
+        candidates: Vec<CandidateNote>,
+    },
+}
+
+impl Resolution {
+    /// Short human-readable explanation of why this placement was chosen or denied.
+    pub fn why(&self) -> &str {
+        match self {
+            Self::LocalNative { why, .. }
+            | Self::LocalDisplay { why, .. }
+            | Self::LocalContainer { why, .. }
+            | Self::Remote { why, .. }
+            | Self::Denied { why, .. } => why,
+        }
+    }
+
+    /// Per-candidate notes recorded during placement.
+    pub fn candidates(&self) -> &[CandidateNote] {
+        match self {
+            Self::LocalNative { candidates, .. }
+            | Self::LocalDisplay { candidates, .. }
+            | Self::LocalContainer { candidates, .. }
+            | Self::Remote { candidates, .. }
+            | Self::Denied { candidates, .. } => candidates,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +209,9 @@ pub enum DenyReason {
     FallbackForbidden,
     MachinesFull,
     MachinesHeld,
+    MachinesFiltered {
+        detail: String,
+    },
     ProfileFull {
         profile: String,
         max: u32,
@@ -173,11 +225,58 @@ pub enum DenyReason {
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunPreview {
-    LocalNative,
-    LocalDisplay,
-    LocalContainer { profile: String },
-    Remote { machine: String },
-    Denied { reason: DenyReason },
+    LocalNative {
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<CandidateNote>,
+    },
+    LocalDisplay {
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<CandidateNote>,
+    },
+    LocalContainer {
+        profile: String,
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<CandidateNote>,
+    },
+    Remote {
+        machine: String,
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<CandidateNote>,
+    },
+    Denied {
+        reason: DenyReason,
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<CandidateNote>,
+    },
+}
+
+impl RunPreview {
+    /// Short human-readable explanation of why this placement was chosen or denied.
+    pub fn why(&self) -> &str {
+        match self {
+            Self::LocalNative { why, .. }
+            | Self::LocalDisplay { why, .. }
+            | Self::LocalContainer { why, .. }
+            | Self::Remote { why, .. }
+            | Self::Denied { why, .. } => why,
+        }
+    }
+
+    /// Per-candidate notes recorded during placement.
+    pub fn candidates(&self) -> &[CandidateNote] {
+        match self {
+            Self::LocalNative { candidates, .. }
+            | Self::LocalDisplay { candidates, .. }
+            | Self::LocalContainer { candidates, .. }
+            | Self::Remote { candidates, .. }
+            | Self::Denied { candidates, .. } => candidates,
+        }
+    }
 }
 
 enum FallbackPlacement {
@@ -262,18 +361,34 @@ fn host_only(request: &RunRequest) -> RunRequest {
 impl Barge {
     /// Resolve a run and hold a worker lease for a remote machine or local
     /// container. `None` returns immediately when full.
+    ///
+    /// Performs no network I/O (places remotes by slots alone). Callers that
+    /// manage remote `barged` machines should use [`Self::run_resolve_with_probe`]
+    /// or `barge_machine::run_resolve` to enable live-state filtering and ranking.
     pub fn run_resolve(
         &self,
         request: &RunRequest,
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
     ) -> Result<Resolution> {
-        self.run_resolve_with_display(
+        self.run_resolve_with_probe(request, wait, progress, &NoRemoteStateProbe)
+    }
+
+    /// Resolve a run using an injected remote live-state probe.
+    pub fn run_resolve_with_probe(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<Resolution> {
+        self.run_resolve_with(
             request,
             wait,
             progress,
             &DefaultDisplay,
             &AccountDisplayChoice::new(self.clone()),
+            probe,
         )
     }
 
@@ -286,6 +401,19 @@ impl Barge {
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
     ) -> Result<Resolution> {
+        self.run_resolve_with(request, wait, progress, lock, choice, &NoRemoteStateProbe)
+    }
+
+    /// Resolve using injected console, operator choice and remote live-state probes.
+    pub fn run_resolve_with(
+        &self,
+        request: &RunRequest,
+        wait: Option<Duration>,
+        progress: &mut dyn FnMut(Waiting),
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<Resolution> {
         if request.platform == PlatformConstraint::Local {
             return self.resolve_local(request, wait, progress, lock, choice);
         }
@@ -293,26 +421,74 @@ impl Barge {
         if request.needs.display {
             return self.resolve_display(request, targets, wait, progress, lock, choice);
         }
-        let (unavailable, waited) = if request.fallback == Fallback::LocalOnly {
-            (Unavailable::NoMatch, Duration::ZERO)
+        let host_matches = self.host_matches_local(request);
+        let (unavailable, mut candidates, waited) = if request.fallback == Fallback::LocalOnly {
+            (Unavailable::NoMatch, Vec::new(), Duration::ZERO)
         } else {
-            // A host that matches and meets the needs runs the work now rather
-            // than wait for a busy machine. A free machine still wins above.
-            let wait = if self.host_takes_over(request) {
+            let host_load = self.core.os.host_load();
+            let host_critical = host_load.is_critical();
+            // A host that matches, meets the needs and is not under critical
+            // memory pressure runs the work now rather than wait for a busy
+            // machine. When host pressure is critical, wait up to `wait` so a
+            // remote or host pressure relief can take the run first.
+            let remote_wait = if host_matches && !host_critical {
                 Duration::ZERO
             } else {
                 wait.unwrap_or_default()
             };
-            let (remote, waited) = self.resolve_remote(request, &mut targets, wait, progress)?;
-            let unavailable = match remote {
-                Ok(lease) => return Ok(Resolution::Remote { lease }),
-                Err(unavailable) => unavailable,
-            };
-            (unavailable, waited)
+            let (remote, waited) = self.resolve_remote(
+                request,
+                &mut targets,
+                remote_wait,
+                progress,
+                probe,
+                host_matches && host_critical,
+            )?;
+            let mut candidates = remote.candidates;
+            match remote.lease {
+                Ok((lease, why)) => {
+                    if host_matches {
+                        candidates.push(CandidateNote {
+                            target: "host".to_owned(),
+                            status: CandidateStatus::Eligible,
+                            note: placement::host_summary(&host_load),
+                        });
+                    }
+                    return Ok(Resolution::Remote {
+                        lease,
+                        why,
+                        candidates,
+                    });
+                }
+                Err(unavailable) => (unavailable, candidates, waited),
+            }
         };
         let profile = match self.fallback_placement(request, &targets, unavailable)? {
-            FallbackPlacement::Native => return Ok(Resolution::LocalNative),
-            FallbackPlacement::Denied(reason) => return Ok(Resolution::Denied { reason }),
+            FallbackPlacement::Native => {
+                // Only `local_allowed` waits on host critical memory pressure;
+                // `local_only` preserves immediate resolution semantics.
+                let host_load = match wait {
+                    Some(limit) if request.fallback == Fallback::LocalAllowed => {
+                        self.wait_for_host_pressure_clear(limit.saturating_sub(waited))
+                    }
+                    _ => self.core.os.host_load(),
+                };
+                candidates.push(CandidateNote {
+                    target: "host".to_owned(),
+                    status: CandidateStatus::Selected,
+                    note: placement::host_summary(&host_load),
+                });
+                let why = placement::explain_host(&candidates, &host_load);
+                return Ok(Resolution::LocalNative { why, candidates });
+            }
+            FallbackPlacement::Denied(reason) => {
+                let why = placement::explain_denied(&reason, &candidates);
+                return Ok(Resolution::Denied {
+                    reason,
+                    why,
+                    candidates,
+                });
+            }
             FallbackPlacement::Container(profile) => profile,
         };
         let lease_request = ContainerLeaseRequest {
@@ -337,27 +513,64 @@ impl Barge {
             );
         })?;
         Ok(match outcome {
-            ContainerLeaseOutcome::Leased(lease) => Resolution::LocalContainer { lease },
+            ContainerLeaseOutcome::Leased(lease) => {
+                candidates.push(CandidateNote {
+                    target: lease.profile().to_owned(),
+                    status: CandidateStatus::Selected,
+                    note: "local container".to_owned(),
+                });
+                let why = placement::explain_container(lease.profile(), &candidates);
+                Resolution::LocalContainer {
+                    lease,
+                    why,
+                    candidates,
+                }
+            }
             ContainerLeaseOutcome::Full {
                 profile,
                 max,
                 active,
-            } => Resolution::Denied {
-                reason: DenyReason::ProfileFull {
+            } => {
+                let reason = DenyReason::ProfileFull {
                     profile,
                     max,
                     active,
-                },
-            },
-            ContainerLeaseOutcome::NotManaged => Resolution::Denied {
-                reason: DenyReason::NoMatchingPlatform,
-            },
+                };
+                let why = placement::explain_denied(&reason, &candidates);
+                Resolution::Denied {
+                    reason,
+                    why,
+                    candidates,
+                }
+            }
+            ContainerLeaseOutcome::NotManaged => {
+                let reason = DenyReason::NoMatchingPlatform;
+                let why = placement::explain_denied(&reason, &candidates);
+                Resolution::Denied {
+                    reason,
+                    why,
+                    candidates,
+                }
+            }
         })
     }
 
     /// Preview placement without taking a lease or opening the source files.
+    ///
+    /// Performs no network I/O (places remotes by slots alone). Callers that
+    /// manage remote `barged` machines should use [`Self::run_preview_with_probe`]
+    /// or `barge_machine::run_preview` to include live remote state.
     pub fn run_preview(&self, request: &RunRequest) -> Result<RunPreview> {
-        self.run_preview_with_display(request, &DefaultDisplay, &DefaultDisplay)
+        self.run_preview_with_probe(request, &NoRemoteStateProbe)
+    }
+
+    /// Preview placement using an injected remote live-state probe.
+    pub fn run_preview_with_probe(
+        &self,
+        request: &RunRequest,
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<RunPreview> {
+        self.run_preview_with(request, &DefaultDisplay, &DefaultDisplay, probe)
     }
 
     /// Preview using an injected console probe and operator choice provider.
@@ -367,6 +580,17 @@ impl Barge {
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
     ) -> Result<RunPreview> {
+        self.run_preview_with(request, lock, choice, &NoRemoteStateProbe)
+    }
+
+    /// Preview using injected console, operator choice and remote live-state probes.
+    pub fn run_preview_with(
+        &self,
+        request: &RunRequest,
+        lock: &dyn DisplayLock,
+        choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
+    ) -> Result<RunPreview> {
         if request.platform == PlatformConstraint::Local {
             return self.preview_local(request, lock, choice);
         }
@@ -374,23 +598,63 @@ impl Barge {
         if request.needs.display {
             return self.preview_display(request, &targets, lock, choice);
         }
-        let unavailable = if request.fallback == Fallback::LocalOnly {
-            Unavailable::NoMatch
+        let host_matches = self.host_matches_local(request);
+        let host_load = self.core.os.host_load();
+        let (unavailable, mut candidates) = if request.fallback == Fallback::LocalOnly {
+            (Unavailable::NoMatch, Vec::new())
         } else {
-            match self.preview_remote(request, &targets)? {
-                Ok(machine) => {
+            let remote = self.preview_remote(request, &targets, probe)?;
+            let mut candidates = remote.candidates;
+            match remote.machine {
+                Ok((machine, why)) => {
+                    if host_matches {
+                        candidates.push(CandidateNote {
+                            target: "host".to_owned(),
+                            status: CandidateStatus::Eligible,
+                            note: placement::host_summary(&host_load),
+                        });
+                    }
                     return Ok(RunPreview::Remote {
                         machine: machine.to_owned(),
-                    })
+                        why,
+                        candidates,
+                    });
                 }
-                Err(unavailable) => unavailable,
+                Err(unavailable) => (unavailable, candidates),
             }
         };
         Ok(
             match self.fallback_placement(request, &targets, unavailable)? {
-                FallbackPlacement::Native => RunPreview::LocalNative,
-                FallbackPlacement::Denied(reason) => RunPreview::Denied { reason },
-                FallbackPlacement::Container(profile) => RunPreview::LocalContainer { profile },
+                FallbackPlacement::Native => {
+                    candidates.push(CandidateNote {
+                        target: "host".to_owned(),
+                        status: CandidateStatus::Selected,
+                        note: placement::host_summary(&host_load),
+                    });
+                    let why = placement::explain_host(&candidates, &host_load);
+                    RunPreview::LocalNative { why, candidates }
+                }
+                FallbackPlacement::Denied(reason) => {
+                    let why = placement::explain_denied(&reason, &candidates);
+                    RunPreview::Denied {
+                        reason,
+                        why,
+                        candidates,
+                    }
+                }
+                FallbackPlacement::Container(profile) => {
+                    candidates.push(CandidateNote {
+                        target: profile.clone(),
+                        status: CandidateStatus::Selected,
+                        note: "local container".to_owned(),
+                    });
+                    let why = placement::explain_container(&profile, &candidates);
+                    RunPreview::LocalContainer {
+                        profile,
+                        why,
+                        candidates,
+                    }
+                }
             },
         )
     }
@@ -407,8 +671,12 @@ impl Barge {
         choice: &dyn OperatorChoice,
     ) -> Result<Resolution> {
         if request.fallback == Fallback::RemoteOnly {
+            let reason = DenyReason::FallbackForbidden;
+            let why = placement::explain_denied(&reason, &[]);
             return Ok(Resolution::Denied {
-                reason: DenyReason::FallbackForbidden,
+                reason,
+                why,
+                candidates: Vec::new(),
             });
         }
         if request.needs.display {
@@ -423,10 +691,21 @@ impl Barge {
             );
         }
         Ok(if request.needs.met_by_host() {
-            Resolution::LocalNative
+            let host_load = self.core.os.host_load();
+            let candidates = vec![CandidateNote {
+                target: "host".to_owned(),
+                status: CandidateStatus::Selected,
+                note: placement::host_summary(&host_load),
+            }];
+            let why = placement::explain_host(&candidates, &host_load);
+            Resolution::LocalNative { why, candidates }
         } else {
+            let reason = DenyReason::UnmetCapability;
+            let why = placement::explain_denied(&reason, &[]);
             Resolution::Denied {
-                reason: DenyReason::UnmetCapability,
+                reason,
+                why,
+                candidates: Vec::new(),
             }
         })
     }
@@ -438,8 +717,12 @@ impl Barge {
         choice: &dyn OperatorChoice,
     ) -> Result<RunPreview> {
         if request.fallback == Fallback::RemoteOnly {
+            let reason = DenyReason::FallbackForbidden;
+            let why = placement::explain_denied(&reason, &[]);
             return Ok(RunPreview::Denied {
-                reason: DenyReason::FallbackForbidden,
+                reason,
+                why,
+                candidates: Vec::new(),
             });
         }
         if request.needs.display {
@@ -447,17 +730,43 @@ impl Barge {
             return self.preview_display(&host_only(request), &targets, lock, choice);
         }
         Ok(if request.needs.met_by_host() {
-            RunPreview::LocalNative
+            let host_load = self.core.os.host_load();
+            let candidates = vec![CandidateNote {
+                target: "host".to_owned(),
+                status: CandidateStatus::Selected,
+                note: placement::host_summary(&host_load),
+            }];
+            let why = placement::explain_host(&candidates, &host_load);
+            RunPreview::LocalNative { why, candidates }
         } else {
+            let reason = DenyReason::UnmetCapability;
+            let why = placement::explain_denied(&reason, &[]);
             RunPreview::Denied {
-                reason: DenyReason::UnmetCapability,
+                reason,
+                why,
+                candidates: Vec::new(),
             }
         })
     }
 
-    /// Whether the host takes a local-allowed request now, instead of waiting
-    /// for a busy matching machine.
-    fn host_takes_over(&self, request: &RunRequest) -> bool {
+    /// Poll host load until critical memory pressure clears or `limit` elapses.
+    fn wait_for_host_pressure_clear(&self, limit: Duration) -> os::HostLoad {
+        const POLL: Duration = Duration::from_millis(20);
+        let started = Instant::now();
+        let mut load = self.core.os.host_load();
+        while load.is_critical() {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(POLL.min(remaining));
+            load = self.core.os.host_load();
+        }
+        load
+    }
+
+    /// Whether the host matches a `local_allowed` request's platform and capabilities.
+    fn host_matches_local(&self, request: &RunRequest) -> bool {
         request.fallback == Fallback::LocalAllowed
             && request
                 .platform

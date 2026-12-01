@@ -1,0 +1,1 @@
+Added live machine state (`load` block on `barged` `GET /v1/state` with 5-second caching and logind `user_active`, plus macOS/Linux host live facts in `barge::os`), remote hard filters (`min_available_gib`, memory pressure, `when_user_active`) and ranking in run placement, and `why` / per-candidate explanations on `Resolution`, `RunPreview` and `barge run resolve`.
