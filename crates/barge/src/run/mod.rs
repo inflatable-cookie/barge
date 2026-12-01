@@ -104,6 +104,16 @@ impl Capabilities {
     }
 }
 
+/// How a remote run's source tree was delivered to the remote machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSourceMode {
+    /// Synchronized via the bare mirror and a Git bundle.
+    Bundle,
+    /// Uploaded and unpacked as a tree archive without `.git` (shallow checkout fallback).
+    Archive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSource {
     pub repo: String,
@@ -111,6 +121,9 @@ pub struct RunSource {
     pub tree: String,
     /// Initiator-local path to a Git bundle.
     pub bundle: Option<PathBuf>,
+    /// Initiator-local path to a tar archive of the base tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<PathBuf>,
     /// Initiator-local path to a binary patch.
     pub patch: Option<PathBuf>,
 }
@@ -201,6 +214,9 @@ pub struct RunResult {
     /// One record per declared output, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputRecord>,
+    /// How a remote run's source tree was synced (`bundle` or `archive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<RunSourceMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

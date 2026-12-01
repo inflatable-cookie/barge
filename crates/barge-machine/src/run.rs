@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
     missing_outputs, validate_outputs, LogRef, MachineLease, RunOutcome, RunOwner, RunRequest,
-    RunResult, RunStage,
+    RunResult, RunSourceMode, RunStage,
 };
 use sha2::{Digest, Sha256};
 
@@ -49,6 +49,13 @@ pub enum RunEvent {
     Uploaded {
         /// Git bundle size, or zero when the base was already present.
         bundle_bytes: usize,
+        /// Binary patch size, or zero when no patch was sent.
+        patch_bytes: usize,
+    },
+    /// Tree archive source payload acknowledged by the daemon, before base64 encoding.
+    UploadedArchive {
+        /// Tree archive tar size in bytes.
+        archive_bytes: usize,
         /// Binary patch size, or zero when no patch was sent.
         patch_bytes: usize,
     },
@@ -141,6 +148,7 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
         },
         area: None,
         outputs: missing_outputs(&request.outputs),
+        source_mode: None,
     }
 }
 
@@ -188,6 +196,9 @@ fn execute(
         ));
     }
     remote.waking_ms = result.waking_ms;
+    if remote.source_mode.is_none() {
+        remote.source_mode = result.source_mode;
+    }
     Ok(remote)
 }
 
@@ -274,18 +285,56 @@ fn sync(
     if is_cancelled(cancelled) {
         return Ok(None);
     }
-    let (bundle, patch) = source.upload(&have.have, request.source.patch.as_deref())?;
+    let upload = source.upload(&have.have, request.source.patch.as_deref())?;
     if is_cancelled(cancelled) {
         return Ok(None);
     }
-    if !bundle.is_empty() || !patch.is_empty() {
+    let mode = upload.mode;
+    result.source_mode = Some(mode);
+    if !upload.archive.is_empty() {
         let document =
-            RunUploadRequest::new(&id, &request.source.repo, encode(&bundle), encode(&patch));
-        let receipt = client.upload(&document)?;
-        let patch_digest = (!patch.is_empty()).then(|| digest(&patch));
+            RunUploadRequest::new(&id, &request.source.repo, None, encode(&upload.patch))
+                .with_archive(encode(&upload.archive));
+        let receipt = client.upload(&document).map_err(|error| {
+            if error.kind() == ErrorKind::Refused && error.message().contains("unknown field") {
+                Error::refused(format!(
+                    "remote daemon does not support tree archive uploads (update barged): {error}"
+                ))
+            } else {
+                error
+            }
+        })?;
+        let archive_digest = digest(&upload.archive);
+        let patch_digest = (!upload.patch.is_empty()).then(|| digest(&upload.patch));
         if receipt.request_id != id
             || receipt.repo != request.source.repo
-            || receipt.bundle_applied == bundle.is_empty()
+            || receipt.bundle_applied
+            || receipt.archive_digest.as_deref() != Some(archive_digest.as_str())
+            || receipt.patch_digest != patch_digest
+        {
+            return Err(Error::new(
+                ErrorKind::UnknownState,
+                "daemon returned a mismatched source upload receipt",
+            ));
+        }
+        result.patch_digest = patch_digest;
+        events(RunEvent::UploadedArchive {
+            archive_bytes: upload.archive.len(),
+            patch_bytes: upload.patch.len(),
+        });
+    } else if !upload.bundle.is_empty() || !upload.patch.is_empty() {
+        let document = RunUploadRequest::new(
+            &id,
+            &request.source.repo,
+            encode(&upload.bundle),
+            encode(&upload.patch),
+        );
+        let receipt = client.upload(&document)?;
+        let patch_digest = (!upload.patch.is_empty()).then(|| digest(&upload.patch));
+        if receipt.request_id != id
+            || receipt.repo != request.source.repo
+            || receipt.bundle_applied == upload.bundle.is_empty()
+            || receipt.archive_digest.is_some()
             || receipt.patch_digest != patch_digest
         {
             return Err(Error::new(
@@ -295,8 +344,8 @@ fn sync(
         }
         result.patch_digest = patch_digest;
         events(RunEvent::Uploaded {
-            bundle_bytes: bundle.len(),
-            patch_bytes: patch.len(),
+            bundle_bytes: upload.bundle.len(),
+            patch_bytes: upload.patch.len(),
         });
     }
     Ok((!is_cancelled(cancelled)).then(|| {
@@ -313,6 +362,9 @@ fn sync(
         );
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;
+        if mode == RunSourceMode::Archive {
+            start.source_mode = Some(mode);
+        }
         start
     }))
 }

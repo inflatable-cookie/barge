@@ -193,22 +193,29 @@ impl RunHandle {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct StagedPatch {
+pub(crate) struct StagedBlob {
     pub(crate) repo_hash: String,
     pub(crate) digest: String,
     pub(crate) bytes: Vec<u8>,
     staged_unix_ms: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StagedUpload {
+    pub(crate) patch: Option<StagedBlob>,
+    pub(crate) archive: Option<StagedBlob>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     active_slots: HashSet<(String, u32)>,
     runs: HashMap<String, Arc<RunHandle>>,
-    staged_patches: HashMap<String, StagedPatch>,
+    staged_patches: HashMap<String, StagedBlob>,
+    staged_archives: HashMap<String, StagedBlob>,
 }
 
-/// Thread-safe registry for active slots, run handles, staged patches and
-/// per-repo mirror locks.
+/// Thread-safe registry for active slots, run handles, staged patches/archives
+/// and per-repo mirror locks.
 #[derive(Debug)]
 pub(crate) struct RunRegistry {
     state: Mutex<State>,
@@ -250,7 +257,28 @@ impl RunRegistry {
         self.evict_locked(&mut state, now_unix_ms);
         state.staged_patches.insert(
             request_id,
-            StagedPatch {
+            StagedBlob {
+                repo_hash,
+                digest,
+                bytes,
+                staged_unix_ms: now_unix_ms,
+            },
+        );
+    }
+
+    pub(crate) fn stage_archive(
+        &self,
+        request_id: String,
+        repo_hash: String,
+        digest: String,
+        bytes: Vec<u8>,
+        now_unix_ms: u64,
+    ) {
+        let mut state = lock(&self.state);
+        self.evict_locked(&mut state, now_unix_ms);
+        state.staged_archives.insert(
+            request_id,
+            StagedBlob {
                 repo_hash,
                 digest,
                 bytes,
@@ -260,10 +288,10 @@ impl RunRegistry {
     }
 
     /// Reserve `(repo_hash, slot)` and register `request_id`, returning the
-    /// new handle and any staged patch for `request_id`.
+    /// new handle and any staged patch/archive for `request_id`.
     ///
-    /// Refuses with `BadRequest` (keeping the patch staged) if a staged patch
-    /// for `request_id` belongs to a different repository.
+    /// Refuses with `BadRequest` (keeping staged payloads intact) if a staged
+    /// payload for `request_id` belongs to a different repository.
     pub(crate) fn register_run(
         &self,
         request_id: &str,
@@ -271,7 +299,7 @@ impl RunRegistry {
         repo_hash: &str,
         slot: u32,
         now_unix_ms: u64,
-    ) -> std::result::Result<(Arc<RunHandle>, Option<StagedPatch>), RunError> {
+    ) -> std::result::Result<(Arc<RunHandle>, StagedUpload), RunError> {
         let mut state = lock(&self.state);
         self.evict_locked(&mut state, now_unix_ms);
 
@@ -295,13 +323,23 @@ impl RunRegistry {
                 )));
             }
         }
-        let staged_patch = state.staged_patches.remove(request_id);
+        if let Some(archive) = state.staged_archives.get(request_id) {
+            if archive.repo_hash != repo_hash {
+                return Err(RunError::BadRequest(format!(
+                    "staged archive for {request_id:?} belongs to a different repository"
+                )));
+            }
+        }
+        let staged = StagedUpload {
+            patch: state.staged_patches.remove(request_id),
+            archive: state.staged_archives.remove(request_id),
+        };
         let handle = Arc::new(RunHandle::new());
         state.active_slots.insert(slot_key);
         state
             .runs
             .insert(request_id.to_string(), Arc::clone(&handle));
-        Ok((handle, staged_patch))
+        Ok((handle, staged))
     }
 
     /// Runs accepted and not yet published as finished.
@@ -335,6 +373,9 @@ impl RunRegistry {
         state
             .staged_patches
             .retain(|_, patch| now_unix_ms.saturating_sub(patch.staged_unix_ms) < patch_ttl_ms);
+        state
+            .staged_archives
+            .retain(|_, archive| now_unix_ms.saturating_sub(archive.staged_unix_ms) < patch_ttl_ms);
     }
 }
 
@@ -402,6 +443,7 @@ mod tests {
             },
             area: None,
             outputs: Vec::new(),
+            source_mode: None,
         }
     }
 

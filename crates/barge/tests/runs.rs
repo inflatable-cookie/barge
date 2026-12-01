@@ -11,7 +11,7 @@ use barge::container::{ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequ
 use barge::run::{
     AreaUse, Capabilities, DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason,
     MachineLease, Platform, PlatformConstraint, Resolution, RunOutcome, RunOwner, RunPreview,
-    RunRequest, RunResult, RunSource, Waiting,
+    RunRequest, RunResult, RunSource, RunSourceMode, Waiting,
 };
 use barge::ErrorKind;
 use serde_json::{json, Value};
@@ -34,6 +34,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
             base: "base".to_owned(),
             tree: "tree".to_owned(),
             bundle: Some(PathBuf::from("source.bundle")),
+            archive: None,
             patch: None,
         },
         command: vec!["check".to_owned()],
@@ -778,12 +779,14 @@ fn local_result_round_trips_as_a_signalled_run() {
             bytes: 2048,
         }),
         outputs: Vec::new(),
+        source_mode: Some(RunSourceMode::Bundle),
     };
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(
         json["outcome"],
         serde_json::json!({ "kind": "signalled", "signal": 15 })
     );
+    assert_eq!(json["source_mode"], "bundle");
     assert_eq!(serde_json::from_value::<RunResult>(json).unwrap(), result);
 }
 

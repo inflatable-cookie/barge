@@ -120,8 +120,8 @@ have `bytes: null`.
   `min_vram_bytes`, and `display`. Omitted minimums and omitted or false booleans add no
   requirements. An omitted `needs` is equivalent to `{}`.
 - `source` has string fields `repo` (URL), `base` (commit), and `tree`
-  (expected tree ID). The optional `bundle` and `patch` are initiator-local
-  path strings.
+  (expected tree ID). The optional `bundle`, `archive`, and `patch` are
+  initiator-local path strings (supply at most one of `bundle` and `archive`).
 - `command` is an array of argument strings. `env` maps names to string
   values and defaults to `{}`. `budget` is an object with integer `secs`
   and `nanos`.
@@ -159,9 +159,11 @@ Initiators store the [result record](../runs.md#result-record) as a bare object
 with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
 `patch_digest`, `tree`, `toolchain`, `command`, `started_ms`, `finished_ms`,
 `waking_ms`, `outcome`, `log` (`digest` and `location`), `area` (`id` and
-`bytes`), and `outputs`, one [output record](#shapes) for each declared output.
+`bytes`), `outputs` (one [output record](#shapes) for each declared output),
+and optional `source_mode` (`"bundle"` or `"archive"`).
 `patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable. `outputs` is
-present only when the request declared some.
+present only when the request declared some, and `source_mode` is present once
+a remote source mode is selected.
 The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
 or `"budget_expired"`. The infrastructure stage is `"connecting"`,
@@ -252,7 +254,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine-hold` | `machine: string`, `reason: string?` |
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial` |
 | `run-denial` | `kind: string`, `detail?: string` |
-| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string` |
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |

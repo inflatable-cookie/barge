@@ -12,6 +12,7 @@ use std::process::{Command, Output};
 use barge_machine::auth;
 use sha2::{Digest, Sha256};
 
+use crate::runs::archive;
 use crate::runs::exec::HostEnv;
 use crate::{Error, Result};
 
@@ -161,12 +162,19 @@ pub(crate) fn sync_checkout(
 
     if let Some(patch_bytes) = patch {
         if !patch_bytes.is_empty() {
-            apply_patch(host, checkout_dir, patch_bytes)?;
+            apply_patch(
+                host,
+                checkout_dir,
+                &checkout_dir.join(".git").join("barge-run.patch"),
+                patch_bytes,
+                true,
+                None,
+            )?;
         }
     }
 
-    reject_submodules(host, checkout_dir)?;
-    reject_lfs(host, checkout_dir)?;
+    reject_submodules(host, checkout_dir, Some(checkout_dir))?;
+    reject_lfs(host, checkout_dir, None)?;
 
     let head = git_stdout(
         git_command(host)
@@ -196,13 +204,163 @@ pub(crate) fn sync_checkout(
             .arg("write-tree"),
         "git write-tree",
     )?;
+    verify_tree_matches(&head, &actual_tree, expected_tree)
+}
+
+/// Prepare the slot's work tree from an uploaded tree archive (without `.git`),
+/// apply `patch` if present, reject submodules and Git LFS, and verify the
+/// resulting tree matches `expected_tree`. Returns the verified tree SHA.
+pub(crate) fn sync_archive_checkout(
+    host: &HostEnv,
+    request_id: &str,
+    checkout_dir: &Path,
+    base: &str,
+    archive_bytes: &[u8],
+    patch: Option<&[u8]>,
+    expected_tree: &str,
+) -> Result<String> {
+    validate_commit_sha(base)?;
+    if checkout_dir.exists() || fs::symlink_metadata(checkout_dir).is_ok() {
+        remove_checkout_path(checkout_dir)?;
+    }
+    fs::create_dir_all(checkout_dir).map_err(|error| {
+        Error::new(format!(
+            "cannot create checkout directory {}: {error}",
+            checkout_dir.display()
+        ))
+    })?;
+
+    archive::unpack_archive(archive_bytes, checkout_dir)?;
+
+    let scratch = TempSyncDir::create(
+        &checkout_dir.with_file_name(format!(".barge-archive-verify-{request_id}")),
+    )?;
+
+    if let Some(patch_bytes) = patch {
+        if !patch_bytes.is_empty() {
+            let canonical_checkout = fs::canonicalize(checkout_dir).map_err(|error| {
+                Error::new(format!(
+                    "cannot resolve checkout directory {}: {error}",
+                    checkout_dir.display()
+                ))
+            })?;
+            let ceiling = canonical_checkout.parent().map(Path::to_path_buf);
+            apply_patch(
+                host,
+                checkout_dir,
+                &scratch.path.join("barge-run.patch"),
+                patch_bytes,
+                false,
+                ceiling.as_deref(),
+            )?;
+        }
+    }
+
+    let verify_git = scratch.path.join("verify.git");
+    let object_format = expected_object_format(expected_tree);
+    run_git(
+        git_command(host)
+            .arg("init")
+            .arg("--bare")
+            .arg("--quiet")
+            .arg(format!("--object-format={object_format}"))
+            .arg(&verify_git),
+        "git init --bare",
+    )?;
+    run_git(
+        git_command(host)
+            .arg("--git-dir")
+            .arg(&verify_git)
+            .arg("--work-tree")
+            .arg(checkout_dir)
+            .args(["add", "-A", "-f"]),
+        "git add",
+    )?;
+
+    reject_submodules(host, checkout_dir, None)?;
+    reject_lfs(host, checkout_dir, Some(&verify_git))?;
+
+    let actual_tree = git_stdout(
+        git_command(host)
+            .arg("--git-dir")
+            .arg(&verify_git)
+            .arg("write-tree"),
+        "git write-tree",
+    )?;
+    verify_tree_matches(base, &actual_tree, expected_tree)
+}
+
+struct TempSyncDir {
+    path: PathBuf,
+}
+
+impl TempSyncDir {
+    fn create(path: &Path) -> Result<Self> {
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(|error| {
+                Error::new(format!(
+                    "cannot clear temporary sync directory {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        fs::create_dir_all(path).map_err(|error| {
+            Error::new(format!(
+                "cannot create temporary sync directory {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for TempSyncDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn remove_checkout_path(checkout_dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(checkout_dir).map_err(|error| {
+        Error::new(format!(
+            "cannot inspect checkout {}: {error}",
+            checkout_dir.display()
+        ))
+    })?;
+    if meta.is_dir() {
+        fs::remove_dir_all(checkout_dir)
+    } else {
+        fs::remove_file(checkout_dir)
+    }
+    .map_err(|error| {
+        Error::new(format!(
+            "cannot clean checkout {}: {error}",
+            checkout_dir.display()
+        ))
+    })
+}
+
+fn expected_object_format(expected_tree: &str) -> &'static str {
+    let tree_part = expected_tree
+        .split_once('+')
+        .map_or(expected_tree, |(_, tree)| tree);
+    if tree_part.len() == 64 {
+        "sha256"
+    } else {
+        "sha1"
+    }
+}
+
+fn verify_tree_matches(head: &str, actual_tree: &str, expected_tree: &str) -> Result<String> {
     let combined = format!("{head}+{actual_tree}");
     if expected_tree != actual_tree && expected_tree != combined {
         return Err(Error::new(format!(
             "tree mismatch: expected {expected_tree}, got {combined}"
         )));
     }
-    Ok(actual_tree)
+    Ok(actual_tree.to_string())
 }
 
 fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
@@ -277,49 +435,64 @@ fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result
     Ok(())
 }
 
-fn apply_patch(host: &HostEnv, checkout_dir: &Path, patch_bytes: &[u8]) -> Result<()> {
-    let patch_path = checkout_dir.join(".git").join("barge-run.patch");
-    fs::write(&patch_path, patch_bytes).map_err(|error| {
+fn apply_patch(
+    host: &HostEnv,
+    checkout_dir: &Path,
+    patch_path: &Path,
+    patch_bytes: &[u8],
+    update_index: bool,
+    ceiling: Option<&Path>,
+) -> Result<()> {
+    fs::write(patch_path, patch_bytes).map_err(|error| {
         Error::new(format!(
             "cannot write patch file {}: {error}",
             patch_path.display()
         ))
     })?;
-    let outcome = run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["apply", "--index"])
-            .arg(&patch_path),
-        "git apply --index",
-    );
-    let _ = fs::remove_file(&patch_path);
+    let mut cmd = git_command(host);
+    if let Some(dir) = ceiling {
+        cmd.env("GIT_CEILING_DIRECTORIES", dir);
+    }
+    cmd.arg("-C").arg(checkout_dir).arg("apply");
+    if update_index {
+        cmd.arg("--index");
+    }
+    cmd.arg(patch_path);
+    let label = if update_index {
+        "git apply --index"
+    } else {
+        "git apply"
+    };
+    let outcome = run_git(&mut cmd, label);
+    let _ = fs::remove_file(patch_path);
     outcome.map(|_| ())
 }
 
-fn reject_submodules(host: &HostEnv, checkout_dir: &Path) -> Result<()> {
+fn reject_submodules(host: &HostEnv, checkout_dir: &Path, repo_dir: Option<&Path>) -> Result<()> {
     if checkout_dir.join(".gitmodules").exists() {
         return Err(Error::new(
             "submodules (.gitmodules) are not supported for remote runs",
         ));
     }
-    let output = run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["ls-files", "--stage"]),
-        "git ls-files --stage",
-    )?;
-    let listing = String::from_utf8_lossy(&output.stdout);
-    if listing.lines().any(|line| line.starts_with("160000 ")) {
-        return Err(Error::new(
-            "gitlink submodule entries are not supported for remote runs",
-        ));
+    if let Some(dir) = repo_dir {
+        let output = run_git(
+            git_command(host)
+                .arg("-C")
+                .arg(dir)
+                .args(["ls-files", "--stage"]),
+            "git ls-files --stage",
+        )?;
+        let listing = String::from_utf8_lossy(&output.stdout);
+        if listing.lines().any(|line| line.starts_with("160000 ")) {
+            return Err(Error::new(
+                "gitlink submodule entries are not supported for remote runs",
+            ));
+        }
     }
     Ok(())
 }
 
-fn reject_lfs(host: &HostEnv, checkout_dir: &Path) -> Result<()> {
+fn reject_lfs(host: &HostEnv, checkout_dir: &Path, git_dir: Option<&Path>) -> Result<()> {
     let gitattributes = checkout_dir.join(".gitattributes");
     if let Ok(contents) = fs::read_to_string(&gitattributes) {
         if contents.contains("filter=lfs") {
@@ -328,13 +501,16 @@ fn reject_lfs(host: &HostEnv, checkout_dir: &Path) -> Result<()> {
             ));
         }
     }
-    let output = run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["ls-files", "-z"]),
-        "git ls-files",
-    )?;
+    let mut cmd = git_command(host);
+    match git_dir {
+        Some(dir) => {
+            cmd.arg("--git-dir").arg(dir);
+        }
+        None => {
+            cmd.arg("-C").arg(checkout_dir);
+        }
+    }
+    let output = run_git(cmd.args(["ls-files", "-z"]), "git ls-files")?;
     for rel_bytes in output.stdout.split(|&b| b == 0) {
         if rel_bytes.is_empty() {
             continue;

@@ -573,7 +573,9 @@ mod tests {
 
     #[test]
     fn run_protocol_documents_round_trip_with_schema() {
-        use barge::run::{AreaUse, LogRef, Platform, RunOutcome, RunOwner, RunResult, RunStage};
+        use barge::run::{
+            AreaUse, LogRef, Platform, RunOutcome, RunOwner, RunResult, RunSourceMode, RunStage,
+        };
         use std::collections::BTreeMap;
 
         let have_req =
@@ -631,6 +633,7 @@ mod tests {
                 bytes: 4096,
             }),
             outputs: Vec::new(),
+            source_mode: Some(RunSourceMode::Bundle),
         };
         let stage_ev = RunStreamEvent::new(
             1,
@@ -677,6 +680,26 @@ mod tests {
         round_trip(&upload_req, RUN_UPLOAD_REQUEST_SCHEMA);
         round_trip(&upload_res, RUN_UPLOAD_RESPONSE_SCHEMA);
         round_trip(&start_req, RUN_START_REQUEST_SCHEMA);
+
+        // Default bundle/mirror requests omit archive fields for older barged compatibility.
+        let upload_json = serde_json::to_value(&upload_req).unwrap();
+        assert!(upload_json.get("archive_base64").is_none());
+        let upload_res_json = serde_json::to_value(&upload_res).unwrap();
+        assert!(upload_res_json.get("archive_digest").is_none());
+        let start_json = serde_json::to_value(&start_req).unwrap();
+        assert!(start_json.get("source_mode").is_none());
+
+        let archive_upload_req =
+            RunUploadRequest::new("run-2", "https://example.invalid/repo.git", None, None)
+                .with_archive(Some(base64::encode(b"tar-bytes")));
+        let archive_upload_res =
+            RunUploadResponse::new("run-2", "https://example.invalid/repo.git", false, None)
+                .with_archive_digest(Some("sha256:beef".to_string()));
+        let mut archive_start_req = start_req.clone();
+        archive_start_req.source_mode = Some(RunSourceMode::Archive);
+        round_trip(&archive_upload_req, RUN_UPLOAD_REQUEST_SCHEMA);
+        round_trip(&archive_upload_res, RUN_UPLOAD_RESPONSE_SCHEMA);
+        round_trip(&archive_start_req, RUN_START_REQUEST_SCHEMA);
         round_trip(&start_res, RUN_START_RESPONSE_SCHEMA);
         round_trip(&stage_ev, RUN_STREAM_EVENT_SCHEMA);
         round_trip(&out_ev, RUN_STREAM_EVENT_SCHEMA);

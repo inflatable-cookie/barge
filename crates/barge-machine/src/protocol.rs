@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunStage};
+use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunSourceMode, RunStage};
 
 use crate::{
     CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA,
@@ -536,19 +536,22 @@ impl RunHaveResponse {
 }
 
 /// Request sent to `POST /v1/runs/upload` carrying missing git objects as a
-/// bundle and/or an optional binary patch for a run.
+/// bundle or a tree archive, and/or an optional binary patch for a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunUploadRequest {
     /// The document's schema, [`RUN_UPLOAD_REQUEST_SCHEMA`].
     pub schema: String,
-    /// Caller-assigned run request ID that associates a staged patch with `start`.
+    /// Caller-assigned run request ID that associates a staged patch or archive with `start`.
     pub request_id: String,
     /// Repository URL or stable identifier.
     pub repo: String,
     /// Base64-encoded git bundle of objects missing from the remote mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_base64: Option<String>,
+    /// Base64-encoded tar archive of the base tree (shallow checkout fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_base64: Option<String>,
     /// Base64-encoded `git diff --binary` patch to apply on top of `base`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_base64: Option<String>,
@@ -567,8 +570,15 @@ impl RunUploadRequest {
             request_id: request_id.into(),
             repo: repo.into(),
             bundle_base64,
+            archive_base64: None,
             patch_base64,
         }
+    }
+
+    /// Attach a base64-encoded tar archive of the base tree.
+    pub fn with_archive(mut self, archive_base64: Option<String>) -> Self {
+        self.archive_base64 = archive_base64;
+        self
     }
 }
 
@@ -584,6 +594,9 @@ pub struct RunUploadResponse {
     pub repo: String,
     /// True when a git bundle was applied to the bare mirror.
     pub bundle_applied: bool,
+    /// SHA-256 digest (`sha256:<hex>`) of the staged tree archive, when one was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_digest: Option<String>,
     /// SHA-256 digest (`sha256:<hex>`) of the staged patch, when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_digest: Option<String>,
@@ -602,8 +615,15 @@ impl RunUploadResponse {
             request_id: request_id.into(),
             repo: repo.into(),
             bundle_applied,
+            archive_digest: None,
             patch_digest,
         }
+    }
+
+    /// Record the SHA-256 digest of the staged tree archive.
+    pub fn with_archive_digest(mut self, archive_digest: Option<String>) -> Self {
+        self.archive_digest = archive_digest;
+        self
     }
 }
 
@@ -640,6 +660,9 @@ pub struct RunStartRequest {
     /// The cap on all collected output bytes together. Required with `outputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs_max_bytes: Option<u64>,
+    /// How the source tree was uploaded (`bundle` or `archive`). Omitted for bundle mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<RunSourceMode>,
 }
 
 impl RunStartRequest {
@@ -669,6 +692,7 @@ impl RunStartRequest {
             owner,
             outputs: Vec::new(),
             outputs_max_bytes: None,
+            source_mode: None,
         }
     }
 }
