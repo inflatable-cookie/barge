@@ -41,6 +41,7 @@ RUN apt-get update \
         xz-utils \
         unzip \
         procps \
+        lsof \
         debianutils \
         diffutils \
         findutils \
@@ -61,7 +62,9 @@ RUN apt-get update \
         libssl-dev \
         libayatana-appindicator3-dev \
         librsvg2-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    # macOS and Fedora have lsof at /usr/sbin/lsof, and some tests hard-code that path.
+    && ln -s /usr/bin/lsof /usr/sbin/lsof
 
 RUN set -eu; \
     arch="$(uname -m)"; \
