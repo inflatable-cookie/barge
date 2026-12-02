@@ -3412,22 +3412,22 @@ exit 1
     assert!(
         lines
             .iter()
-            .any(|l| *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
-        "expected read-write ~/.cargo bind mount: {recorded}"
+            .any(|l| { l.ends_with(&format!("/.barge-cargo-home:{}", cargo_dir.display())) }),
+        "expected persistent container Cargo-home backing mount: {recorded}"
     );
     assert!(
         lines.iter().any(|l| *l
             == format!(
-                "/dev/null:{}:ro",
-                cargo_dir.join("credentials.toml").display()
+                "{}:{}",
+                cargo_dir.join("config.toml").display(),
+                cargo_dir.join("config.toml").display()
             )),
-        "expected credentials.toml /dev/null mask: {recorded}"
+        "expected ~/.cargo/config.toml bind mount: {recorded}"
     );
     assert!(
-        lines
-            .iter()
-            .any(|l| *l == format!("/dev/null:{}:ro", cargo_dir.join("credentials").display())),
-        "expected credentials /dev/null mask: {recorded}"
+        !lines.iter().any(|l| l.contains("credentials")
+            || *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
+        "host ~/.cargo directory itself and credentials* must never be mounted: {recorded}"
     );
     assert!(
         lines.iter().any(|l| l.contains(".rustup:")),
@@ -3913,13 +3913,25 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         }
     }
 
-    // Use a dedicated temporary HOME so we can test concurrent creation of
-    // `~/.cargo/credentials.toml` without touching the operator's real HOME.
+    // Use a dedicated temporary HOME so we can test concurrent atomic
+    // credential replacement without touching the operator's real `~/.cargo`,
+    // while symlinking Podman's storage and config dirs from the real HOME so
+    // rootless Podman uses the exact same image store as the precheck above.
     let home_dir = TempDir::new("barged-real-podman-home").unwrap();
     let cargo_home = home_dir.child(".cargo");
     fs::create_dir_all(&cargo_home).unwrap();
     fs::write(cargo_home.join("config.toml"), "[net]\nretry = 2\n").unwrap();
     let real_host = HostEnv::from_process();
+    for rel in [".local/share/containers", ".config/containers"] {
+        let real_path = real_host.home.join(rel);
+        if real_path.exists() {
+            let link_path = home_dir.child(rel);
+            if let Some(parent) = link_path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+        }
+    }
     let test_host_env = HostEnv {
         home: home_dir.path().to_path_buf(),
         path: real_host.path,
@@ -3961,7 +3973,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "grep -q 'retry = 2' \"$HOME/.cargo/config.toml\" && test ! -s \"$HOME/.cargo/credentials.toml\" && test ! -s \"$HOME/.cargo/credentials\" && echo persisted > \"$HOME/.cargo/new-top-level.txt\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
+            "grep -q 'retry = 2' \"$HOME/.cargo/config.toml\" && test ! -e \"$HOME/.cargo/credentials.toml\" && test ! -e \"$HOME/.cargo/credentials\" && echo persisted > \"$HOME/.cargo/new-top-level.txt\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
         ],
         env,
         30_000,
@@ -3971,12 +3983,6 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     let ok_result = run_and_wait(&server, &ok_req);
     assert_eq!(ok_result.outcome, RunOutcome::Exited { code: 0 });
     assert_eq!(ok_result.image.as_deref(), Some(image.as_str()));
-    assert_eq!(
-        fs::read_to_string(cargo_home.join("new-top-level.txt"))
-            .unwrap()
-            .trim(),
-        "persisted"
-    );
 
     // A subsequent real-container run sees the newly created top-level Cargo file.
     let cargo_read_req = RunStartRequest::new(
@@ -3999,9 +4005,9 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         RunOutcome::Exited { code: 0 }
     );
 
-    // Concurrent write to `~/.cargo/credentials.toml` on the host while a
-    // container is running must NEVER expose the secret inside the container
-    // (the container stays masked behind `/dev/null:ro`).
+    // Concurrent atomic replacement of `~/.cargo/credentials.toml` AND creation
+    // of a new `credentials.*` variant on the host while a container is running
+    // must NEVER expose either file inside the container.
     let gate_file = home_dir.child(".cargo/registry/concurrent-gate");
     let concurrent_req = RunStartRequest::new(
         "real-podman-concurrent-cred",
@@ -4012,7 +4018,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
-                "echo cred-ready; while [ ! -f \"{gate}\" ]; do sleep 0.05; done; test ! -s \"$HOME/.cargo/credentials.toml\"",
+                "echo cred-ready; while [ ! -f \"{gate}\" ]; do sleep 0.05; done; test ! -e \"$HOME/.cargo/credentials.toml\" && test ! -e \"$HOME/.cargo/credentials.prod\"",
                 gate = gate_file.display()
             ),
         ],
@@ -4029,9 +4035,12 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     assert_eq!(status, 202);
     let _cred_stream =
         wait_for_stream_output(server.addr, "real-podman-concurrent-cred", "cred-ready");
+    let tmp_cred = cargo_home.join("credentials.toml.tmp");
+    fs::write(&tmp_cred, "[registry]\ntoken = \"atomic-secret\"\n").unwrap();
+    fs::rename(&tmp_cred, cargo_home.join("credentials.toml")).unwrap();
     fs::write(
-        cargo_home.join("credentials.toml"),
-        "[registry]\ntoken = \"live-host-secret\"\n",
+        cargo_home.join("credentials.prod"),
+        "[registry]\ntoken = \"variant-secret\"\n",
     )
     .unwrap();
     fs::write(&gate_file, b"go").unwrap();
@@ -4105,7 +4114,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         RunOutcome::Signalled { signal: 15 }
     );
 
-    let real_sigterm_marker = cargo_home.join("real-cancel-sigterm-seen.txt");
+    let real_sigterm_marker = cargo_home.join("registry/real-cancel-sigterm-seen.txt");
     let cancel_req = RunStartRequest::new(
         "real-podman-cancel",
         repo,

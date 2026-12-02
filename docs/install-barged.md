@@ -193,17 +193,20 @@ podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 ```
 
 Rust is not installed in the image; `barged` bind-mounts the host user's
-`~/.rustup` and `~/.cargo` read-write at the same absolute paths while
-unconditionally masking `credentials`, `credentials.toml`, and any
-`credentials.*` entries with read-only `/dev/null` (failing closed if
-`~/.cargo` cannot be read) so toolchains, Cargo configuration, newly created
-top-level Cargo files, and warm caches stay shared while host credentials
-(including credentials written concurrently) stay unreadable.
-`barged` passes `--security-opt=label=disable` so enforcing SELinux hosts such
-as Bazzite can access these bind mounts without relabeling host files, and
-embeds a static, zero-libc helper (`/.barge-exec`) that forwards `SIGTERM` and
-`SIGINT` to the command's process group so runs work in any Linux image (even
-shell-less or `FROM scratch` images). Add
+`~/.rustup` read-write and mounts a persistent Barge-owned directory
+(`build_root/.barge-cargo-home`) read-write at `~/.cargo` with each enumerated
+non-credential host entry (`bin`, `registry`, `git`, `config.toml`, etc.)
+bind-mounted on top (failing closed if `~/.cargo` cannot be read). That keeps
+toolchains, Cargo configuration, warm caches, and newly created top-level Cargo
+files persistent across runs while keeping the host `~/.cargo` directory and
+all `credentials*` files (including atomic replacements or new credential-name
+variants created during a run) completely outside the container's mount
+namespace. `barged` passes `--security-opt=label=disable` so enforcing SELinux
+hosts such as Bazzite can access these bind mounts without relabeling host
+files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
+`SIGTERM`/`SIGINT` across startup and forwards them to the command's process
+group so runs work in any Linux image (even shell-less or `FROM scratch`
+images). Add
 `"image": "localhost/barge-run:fedora45"` inside the `"runs"` block of
 `~/.config/barged/config.json`. At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.

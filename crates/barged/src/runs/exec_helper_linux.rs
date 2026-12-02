@@ -118,6 +118,7 @@ mod sys {
     pub const CLOSE: usize = 3;
     pub const LSEEK: usize = 8;
     pub const RT_SIGACTION: usize = 13;
+    pub const RT_SIGPROCMASK: usize = 14;
     pub const CLONE: usize = 56;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
@@ -170,6 +171,7 @@ mod sys {
     pub const EXIT_GROUP: usize = 94;
     pub const KILL: usize = 129;
     pub const RT_SIGACTION: usize = 134;
+    pub const RT_SIGPROCMASK: usize = 135;
     pub const SETPGID: usize = 154;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
@@ -360,12 +362,13 @@ unsafe fn exec_with_path(
 
 const SIGINT: usize = 2;
 const SIGTERM: usize = 15;
+const SIG_BLOCK: usize = 0;
+const SIG_UNBLOCK: usize = 1;
 const SA_RESTART: usize = 0x1000_0000;
 #[cfg(target_arch = "x86_64")]
 const SA_RESTORER: usize = 0x0400_0000;
 
 static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
-static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 #[repr(C)]
 struct KernelSigAction {
@@ -386,9 +389,19 @@ extern "C" fn forward_signal(sig: i32) {
                 sys::syscall6(sys::KILL, pgid as usize, sig as usize, 0, 0, 0, 0);
             }
         }
-    } else {
-        PENDING_SIGNAL.store(sig, Ordering::SeqCst);
     }
+}
+
+unsafe fn set_sigmask(how: usize, mask: u64) {
+    sys::syscall6(
+        sys::RT_SIGPROCMASK,
+        how,
+        (&mask as *const u64) as usize,
+        0,
+        8,
+        0,
+        0,
+    );
 }
 
 unsafe fn set_signal_handler(sig: usize, handler: usize) {
@@ -463,9 +476,14 @@ extern "C" fn entry(stack: *const usize) -> ! {
         let mut err_pipe = [-1_i32; 2];
         let has_pipe =
             sys::syscall6(sys::PIPE2, err_pipe.as_mut_ptr() as usize, O_CLOEXEC, 0, 0, 0, 0) == 0;
+        let mut sync_pipe = [-1_i32; 2];
+        let has_sync =
+            sys::syscall6(sys::PIPE2, sync_pipe.as_mut_ptr() as usize, O_CLOEXEC, 0, 0, 0, 0) == 0;
 
-        // Install signal forwarding before cloning so a SIGTERM/SIGINT from
-        // `podman stop` (forwarded by catatonit) is never lost in the race window.
+        // Block SIGTERM/SIGINT across `clone` and handler/pgid setup so neither
+        // parent nor child can lose or mishandle a signal during startup.
+        let fwd_mask: u64 = (1_u64 << (SIGTERM - 1)) | (1_u64 << (SIGINT - 1));
+        set_sigmask(SIG_BLOCK, fwd_mask);
         let handler = forward_signal as *const () as usize;
         set_signal_handler(SIGTERM, handler);
         set_signal_handler(SIGINT, handler);
@@ -477,11 +495,17 @@ extern "C" fn entry(stack: *const usize) -> ! {
         }
 
         if pid == 0 {
-            // Place the command in its own process group and restore default
-            // signal handlers before exec.
+            // Place the command in its own process group, restore default
+            // signal handlers, and unblock SIGTERM/SIGINT before signaling
+            // readiness to the parent.
             sys::syscall6(sys::SETPGID, 0, 0, 0, 0, 0, 0);
             set_signal_handler(SIGTERM, 0);
             set_signal_handler(SIGINT, 0);
+            set_sigmask(SIG_UNBLOCK, fwd_mask);
+            if has_sync {
+                sys::syscall6(sys::CLOSE, sync_pipe[0] as usize, 0, 0, 0, 0, 0);
+                sys::syscall6(sys::CLOSE, sync_pipe[1] as usize, 0, 0, 0, 0, 0);
+            }
             if has_pipe {
                 sys::syscall6(sys::CLOSE, err_pipe[0] as usize, 0, 0, 0, 0, 0);
             }
@@ -494,13 +518,32 @@ extern "C" fn entry(stack: *const usize) -> ! {
             exit_group(127);
         }
 
-        // Race-free process group setup and signal forwarding.
+        // Race-free process group setup: wait for the child to finish restoring
+        // SIG_DFL and unblocking signals before unblocking our own handler so
+        // any pending SIGTERM/SIGINT is immediately forwarded to `-pid`.
         sys::syscall6(sys::SETPGID, pid as usize, pid as usize, 0, 0, 0, 0);
         CHILD_PGID.store(pid as i32, Ordering::SeqCst);
-        let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
-        if pending > 0 {
-            forward_signal(pending);
+        if has_sync {
+            sys::syscall6(sys::CLOSE, sync_pipe[1] as usize, 0, 0, 0, 0, 0);
+            let mut byte = [0u8; 1];
+            loop {
+                let r = sys::syscall6(
+                    sys::READ,
+                    sync_pipe[0] as usize,
+                    byte.as_mut_ptr() as usize,
+                    1,
+                    0,
+                    0,
+                    0,
+                );
+                if r == EINTR {
+                    continue;
+                }
+                break;
+            }
+            sys::syscall6(sys::CLOSE, sync_pipe[0] as usize, 0, 0, 0, 0, 0);
         }
+        set_sigmask(SIG_UNBLOCK, fwd_mask);
 
         if has_pipe {
             sys::syscall6(sys::CLOSE, err_pipe[1] as usize, 0, 0, 0, 0, 0);
