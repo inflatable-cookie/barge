@@ -17,7 +17,7 @@
 //! When `transient_units` is off (macOS launchd guests), podman runs directly.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -180,20 +180,45 @@ pub(crate) fn record_podman_use(marker: &Path) -> std::result::Result<(), String
         .map_err(|error| format!("cannot record podman use in {}: {error}", marker.display()))
 }
 
+/// Directory a credential socket must sit in when podman runs under a transient
+/// unit. `PrivateTmp` hides the daemon's `/tmp` from that unit, but not the
+/// runtime directory systemd provides as `RUNTIME_DIRECTORY`. `None` when podman
+/// shares this namespace, where any path works.
+pub(crate) fn shared_socket_dir(host: &HostEnv) -> std::result::Result<Option<PathBuf>, String> {
+    if !host.transient_units {
+        return Ok(None);
+    }
+    std::env::var_os("RUNTIME_DIRECTORY")
+        .and_then(|value| {
+            value
+                .to_string_lossy()
+                .split(':')
+                .find(|part| !part.is_empty())
+                .map(PathBuf::from)
+        })
+        .map(Some)
+        .ok_or_else(|| {
+            "runs with a transient unit need RUNTIME_DIRECTORY from systemd for the credential socket"
+                .to_string()
+        })
+}
+
 /// Remove what an earlier daemon left behind, on the transient-unit path, whatever
 /// the current configuration says: a run begun before a crash can keep running
 /// after a restart with runs disabled. Direct runs (macOS) have no unit to verify,
 /// and their podman machine may be stopped on purpose, so startup does not
 /// reconcile them.
 ///
-/// When a tool needed for verification is missing, nothing can be verified. That
-/// is fine if podman never ran here (`podman_used_before` is false). Otherwise it
+/// Without the podman-use marker (`podman_used_before` is false) no run can have
+/// left anything behind, so startup does not touch the user manager or podman at
+/// all. That keeps a fresh install working whether or not the tools are present
+/// or the manager is running. With the marker, a missing tool or a failed check
 /// is an error, and the caller refuses to start so the service manager retries.
 pub(crate) fn reconcile_leftovers(
     host: &HostEnv,
     podman_used_before: bool,
 ) -> std::result::Result<(), String> {
-    if !host.transient_units {
+    if !host.transient_units || !podman_used_before {
         return Ok(());
     }
     let missing: Vec<&str> = ["systemctl", "systemd-run", "podman"]
@@ -201,13 +226,10 @@ pub(crate) fn reconcile_leftovers(
         .filter(|tool| !on_path(&host.path, tool))
         .collect();
     if !missing.is_empty() {
-        if podman_used_before {
-            return Err(format!(
-                "leftover runs from an earlier barged cannot be verified: not found on PATH: {}",
-                missing.join(", ")
-            ));
-        }
-        return Ok(());
+        return Err(format!(
+            "leftover runs from an earlier barged cannot be verified: not found on PATH: {}",
+            missing.join(", ")
+        ));
     }
 
     for unit in run_units(host)? {
@@ -400,6 +422,7 @@ exec "$@"
 
     const SYSTEMCTL: &str = r#"#!/bin/sh
 state="__STATE__"
+if [ -f "$state/manager-down" ]; then echo "Failed to connect to bus" >&2; exit 1; fi
 printf 'systemctl %s\n' "$*" >> "$state/calls.log"
 alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != "Z" ]; }
 for last; do :; done
@@ -445,6 +468,7 @@ exit 0
     const PODMAN: &str = r#"#!/bin/sh
 state="__STATE__"
 containers="$state/containers"
+if [ -f "$state/podman-down" ]; then echo "podman: unavailable" >&2; exit 125; fi
 printf 'podman %s\n' "$*" >> "$state/calls.log"
 case "$1" in
   ps)
@@ -749,5 +773,48 @@ mod tests {
         record_podman_use(&marker).expect("first record");
         record_podman_use(&marker).expect("repeated record");
         assert!(marker.is_file(), "the marker must exist once recorded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_install_with_tools_but_no_manager_or_podman_never_touches_them() {
+        // Installed tools whose user manager and podman are unavailable: an
+        // install that never ran podman must start without calling either.
+        let temp = barge::testing::TempDir::new("barged-fresh-install").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        std::fs::write(state.join("manager-down"), "").expect("manager marker");
+        std::fs::write(state.join("podman-down"), "").expect("podman marker");
+
+        reconcile_leftovers(&host, false).expect("a fresh install starts without verification");
+
+        assert!(
+            !state.join("calls.log").exists(),
+            "startup must not call the user manager or podman on a fresh install"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prior_podman_use_with_a_dead_user_manager_fails_closed() {
+        let temp = barge::testing::TempDir::new("barged-dead-manager").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        std::fs::write(state.join("manager-down"), "").expect("manager marker");
+
+        let error = reconcile_leftovers(&host, true).expect_err("cleanup must be verifiable");
+        assert!(
+            error.contains("systemctl could not list run units"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prior_podman_use_with_an_unavailable_podman_fails_closed() {
+        let temp = barge::testing::TempDir::new("barged-dead-podman").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        std::fs::write(state.join("podman-down"), "").expect("podman marker");
+
+        let error = reconcile_leftovers(&host, true).expect_err("cleanup must be verifiable");
+        assert!(error.contains("podman ps failed"), "{error}");
     }
 }

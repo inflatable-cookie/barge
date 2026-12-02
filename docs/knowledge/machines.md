@@ -352,9 +352,10 @@ platform runs and execute commands it is sent, strictly within these limits:
   to start if that cannot be verified, so the service manager retries. When a
   stop fails, the container is killed and removed; direct runs repeat that about
   once a second until the client exits. Startup records `podman-runs-used` in the
-  daemon state directory once `runs.image` is enabled. If a tool it needs has
-  left `PATH` and that marker exists, startup refuses; without the marker, an
-  install that never ran podman starts normally. Off Linux, podman runs directly
+  daemon state directory once `runs.image` is enabled. Without the marker, startup does not call the user manager or podman at
+  all, so a fresh install starts even with the tools installed and the manager
+  down. With the marker, a tool missing from `PATH` or a failed check refuses
+  startup. Off Linux, podman runs directly
   and startup does not clear its runs.
 - **Fetch-phase Git credentials:** optional `runs.git_credentials`
   (`{token_file, repositories}`) lets containerized runs fetch private
@@ -365,7 +366,9 @@ platform runs and execute commands it is sent, strictly within these limits:
   and disabling the feature while runs carry on without it). During `Fetching`,
   `barged` runs `cargo fetch --locked` inside the run image with `GIT_CONFIG_*`
   pointing `credential.helper` at `__git-credential` over an ephemeral per-fetch
-  Unix socket; `barged` answers only listed `https://github.com/<owner>/<repo>`
+  (Unix socket, which on the transient-unit path lives in `RUNTIME_DIRECTORY`,
+  `/run/user/<uid>/barged`, because `PrivateTmp` hides `/tmp` from that unit;
+  `barged` answers only listed `https://github.com/<owner>/<repo>`
   requests, logs each request (run ID, repository, allowed or refused) to its
   journal, and scrubs the token from stderr and logs. The command phase runs
   afterwards with no credential helper, no socket, no token, and

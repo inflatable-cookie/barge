@@ -1253,11 +1253,13 @@ impl RunManager {
             error.to_string()
         })?;
 
+        let shared_dir = transient::shared_socket_dir(&self.host_env)?;
         let cred_server = CredentialServer::start(
             request.request_id.clone(),
             token.clone(),
             policy.repositories.clone(),
             build_root,
+            shared_dir.as_deref(),
             Arc::clone(&self.audit_log),
         )
         .map_err(|error| error.to_string())?;
@@ -1567,14 +1569,19 @@ mod tests {
     #[test]
     fn restart_clears_leftover_runs_even_when_image_runs_are_disabled() {
         let temp = TempDir::new("barged-restart-leftovers").expect("temp dir");
-        // Runs are off and no image is configured now, yet an earlier daemon left a
-        // run unit and a labelled container behind.
+        // Runs are off and no image is configured now, yet an earlier daemon, which
+        // ran with an image, left a run unit and a labelled container behind.
         let config = RunsConfig {
             enabled: false,
             image: None,
             ..RunsConfig::default()
         };
         let (runs, state) = manager(&temp, &config);
+        let marker = temp
+            .child("daemon-state")
+            .join(transient::PODMAN_USED_MARKER);
+        fs::create_dir_all(marker.parent().expect("parent")).expect("state dir");
+        fs::write(&marker, "").expect("marker from the earlier daemon");
         fs::write(
             state.join("leftover-units"),
             "barge-run-cmd-old.service loaded active running stale\n",
@@ -1661,5 +1668,34 @@ mod tests {
             "the marker must exist after startup with an image"
         );
         let _ = state;
+    }
+
+    #[test]
+    fn a_fresh_install_starts_with_runs_disabled_even_if_the_user_manager_is_down() {
+        let temp = TempDir::new("barged-fresh-startup").expect("temp dir");
+        let config = RunsConfig {
+            enabled: false,
+            image: None,
+            ..RunsConfig::default()
+        };
+        let (runs, state) = manager(&temp, &config);
+        // Tools are installed, but the user manager and podman are not running.
+        fs::write(state.join("manager-down"), "").expect("manager marker");
+        fs::write(state.join("podman-down"), "").expect("podman marker");
+
+        runs.validate_startup()
+            .expect("state and power must keep serving on a fresh install");
+
+        assert!(
+            !state.join("calls.log").exists(),
+            "a fresh install must not call the user manager or podman"
+        );
+        assert!(
+            !temp
+                .child("daemon-state")
+                .join(transient::PODMAN_USED_MARKER)
+                .exists(),
+            "no marker without image runs"
+        );
     }
 }

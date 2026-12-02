@@ -418,14 +418,18 @@ impl fmt::Debug for CredentialServer {
 }
 
 impl CredentialServer {
+    /// Start the relay. `shared_dir` is given when podman runs in the user
+    /// manager's namespace: the socket must then sit where that namespace sees
+    /// it, not in this daemon's private `/tmp`.
     pub(crate) fn start(
         request_id: String,
         token: SecretToken,
         repositories: Vec<String>,
         build_root: &Path,
+        shared_dir: Option<&Path>,
         audit_log: AuditLogger,
     ) -> Result<Self> {
-        let sock_path = choose_cred_socket_path(build_root)?;
+        let sock_path = choose_cred_socket_path(build_root, shared_dir)?;
         if let Some(parent) = sock_path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 Error::new(format!(
@@ -492,7 +496,7 @@ impl Drop for CredentialServer {
     }
 }
 
-fn choose_cred_socket_path(build_root: &Path) -> Result<PathBuf> {
+fn choose_cred_socket_path(build_root: &Path, shared_dir: Option<&Path>) -> Result<PathBuf> {
     let seq = CRED_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
     let status_dir = build_root.join(".barge-status");
     let candidate = status_dir.join(format!("c-{seq}.sock"));
@@ -507,6 +511,18 @@ fn choose_cred_socket_path(build_root: &Path) -> Result<PathBuf> {
         return Ok(candidate);
     }
     let file_name = format!("bc-{}-{seq}.sock", std::process::id());
+    if let Some(dir) = shared_dir {
+        // Podman runs in the user manager's namespace, where `/tmp` is not this
+        // daemon's `/tmp`. Only the shared directory is safe here.
+        let shared = dir.join(&file_name);
+        if shared.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+            return Ok(shared);
+        }
+        return Err(Error::new(format!(
+            "credential socket path under {} exceeds the Unix socket path limit",
+            dir.display()
+        )));
+    }
     let tmp_candidate = std::env::temp_dir().join(&file_name);
     if tmp_candidate.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return Ok(tmp_candidate);
@@ -833,6 +849,7 @@ mod tests {
             SecretToken::new(sentinel),
             vec!["inflatable-cookie/praxis".to_string()],
             &build_root,
+            None,
             audit,
         )
         .unwrap();
@@ -925,5 +942,36 @@ mod tests {
                 "split at {split}"
             );
         }
+    }
+
+    /// In transient mode podman sees only the shared directory, so a deep build
+    /// root must fall back there and never to this daemon's temp dir or `/tmp`.
+    #[test]
+    fn transient_socket_fallback_stays_in_the_shared_runtime_dir() {
+        let deep = PathBuf::from(format!("/{}", "build".repeat(40)));
+        let shared = PathBuf::from("/run/user/1000/barged");
+        let chosen = choose_cred_socket_path(&deep, Some(&shared)).expect("shared fallback");
+        assert!(chosen.starts_with(&shared), "{}", chosen.display());
+        assert!(chosen.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        assert!(!chosen.starts_with("/tmp"), "{}", chosen.display());
+        assert!(
+            !chosen.starts_with(std::env::temp_dir()),
+            "{}",
+            chosen.display()
+        );
+
+        let too_long = PathBuf::from(format!("/run/user/1000/{}", "barged".repeat(20)));
+        let error = choose_cred_socket_path(&deep, Some(&too_long))
+            .expect_err("no temp fallback when the shared dir is too long");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+
+    /// Without transient units, the relay shares this namespace, so the temp
+    /// fallbacks still apply.
+    #[test]
+    fn local_socket_fallback_keeps_the_temp_dir_chain() {
+        let deep = PathBuf::from(format!("/{}", "build".repeat(40)));
+        let chosen = choose_cred_socket_path(&deep, None).expect("temp fallback");
+        assert!(chosen.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
     }
 }

@@ -2197,6 +2197,7 @@ exit 1
             SecretToken::new(sentinel),
             vec!["inflatable-cookie/praxis".to_string()],
             &build_root,
+            None,
             default_audit_logger(),
         )
         .expect("start cred server");

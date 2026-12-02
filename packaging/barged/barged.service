@@ -33,6 +33,11 @@ ReadWritePaths=%h/.config/barged
 # systemd-run finds the user manager through these two.
 PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 StateDirectory=barged
+# Short-lived credential sockets for containerized fetches. PrivateTmp hides
+# /tmp from the transient podman unit, so they live here (RUNTIME_DIRECTORY),
+# which both see.
+RuntimeDirectory=barged
+RuntimeDirectoryMode=0700
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
