@@ -274,11 +274,16 @@ run lifecycle policy, including verification that cancelled containers are gone.
 
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the
-`colima start`, `status` and `stop` argv, drift and mount reads. The caller
-names its profiles and supplies the swap marker and platform overrides; an
-undeclared profile is only read. Leases, locks and adapters for nerdctl and
-Docker follow in later phases. [Boundary with Effigy](#boundary-with-effigy)
-describes the division of responsibilities.
+`colima start`, `status` and `stop` argv, drift and mount reads, cooperative
+profile lifecycle locks at the caller-supplied lock directory (shared/exclusive
+`flock` with downgrade and Effigy-compatible lock filenames), profile listing,
+ensure-running, idle interactive `mountInotify` migration, containerd/BuildKit
+readiness and unit starts, and degraded SSH-agent recovery with in-place
+symlink preflight and repair. The caller names its profiles and supplies the
+swap marker, lock directory and platform overrides; an undeclared profile is
+only read. Recovery/reset, leases and adapters for nerdctl and Docker follow in
+later phases. [Boundary with Effigy](#boundary-with-effigy) describes the
+division of responsibilities.
 
 ## Space policy
 

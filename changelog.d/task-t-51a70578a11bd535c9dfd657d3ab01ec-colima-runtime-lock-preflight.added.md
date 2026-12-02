@@ -1,0 +1,1 @@
+Barge now ports Colima profile advisory locks, ensure-running, containerd/BuildKit readiness, idle `mountInotify` migration, degraded SSH-agent start recovery and SSH-agent symlink preflight/repair into `barge-containers`.

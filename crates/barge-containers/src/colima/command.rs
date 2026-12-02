@@ -67,9 +67,18 @@ pub fn colima_stop_command(profile: &str) -> CommandSpec {
 /// checkout or scratch directory. Runs from `$HOME` when it is a directory,
 /// else from `/`, and removes `TMPDIR`, `TMP` and `TEMP`.
 pub fn configure_colima_start(command: &mut Command) {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+    configure_colima_start_with_home(command, None);
+}
+
+pub(super) fn configure_colima_start_with_home(
+    command: &mut Command,
+    override_home: Option<&std::path::Path>,
+) {
+    let home = override_home.map(std::path::Path::to_path_buf).or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
     command
         .current_dir(start_directory(home))
         .env_remove("TMPDIR")

@@ -107,6 +107,15 @@ impl Colima {
         colima_profile_mounts_in_config(&config)
     }
 
+    /// Whether the profile's config turns on `mountInotify`. Returns `None`
+    /// when the config cannot be read or parsed, and `Some(false)` when the
+    /// key is absent.
+    pub fn profile_mount_inotify(&self, profile: &str) -> Option<bool> {
+        let path = self.config_path(profile).ok()?;
+        let config = fs::read_to_string(path).ok()?;
+        colima_profile_mount_inotify_in_config(&config)
+    }
+
     fn merge_managed_settings(
         &self,
         root: &mut Mapping,
@@ -138,6 +147,18 @@ impl Colima {
         );
         upsert_swap_provision(root, &managed.swap_marker, plan.swap_gib);
     }
+}
+
+/// Parse a config's `mountInotify` flag. Returns `None` when the YAML cannot
+/// be parsed, and `Some(false)` when the key is absent.
+pub fn colima_profile_mount_inotify_in_config(config: &str) -> Option<bool> {
+    let parsed = serde_yaml::from_str::<Value>(config).ok()?;
+    Some(
+        parsed
+            .get("mountInotify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
 }
 
 /// Parse a config's `mounts:` list. Colima writes the mapping form, and Lima's

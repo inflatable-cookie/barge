@@ -7,15 +7,25 @@
 
 mod command;
 mod config;
+mod lock;
 mod plan;
+mod runtime;
+mod ssh_agent;
 mod state;
 
+#[cfg(test)]
+#[path = "colima/runtime_tests.rs"]
+mod runtime_tests;
+#[cfg(test)]
+#[path = "colima/ssh_agent_tests.rs"]
+mod ssh_agent_tests;
 #[cfg(test)]
 #[path = "colima/tests.rs"]
 mod tests;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use crate::{Error, Invocation};
@@ -23,8 +33,28 @@ use crate::{Error, Invocation};
 pub use command::{
     colima_status_command, colima_stop_command, configure_colima_start, CommandSpec,
 };
-pub use config::{colima_profile_mounts_in_config, ColimaProfileMount};
+pub use config::{
+    colima_profile_mount_inotify_in_config, colima_profile_mounts_in_config, ColimaProfileMount,
+};
+pub use lock::{colima_profile_lock_path, ColimaProfileBringupGuard};
 pub use plan::{ColimaResourcePlan, GibRange, ManagedProfile};
+pub use runtime::{
+    colima_buildkit_probe_args, colima_output_looks_like_runtime_state_loss,
+    colima_profile_force_stop_advice, colima_profile_recovery_advice, colima_runtime_probe_args,
+    format_timeout_duration, nerdctl_profile_names_for_all_states, parse_colima_profiles,
+    running_nerdctl_profile_names, CallerContext, ColimaAdviceMode, ColimaEnsureReport,
+    ColimaError, ColimaProfileEntry, ColimaProfileInfo, COLIMA_CREATE_TIMEOUT,
+    COLIMA_RUNNING_PROFILE_GRACE, COLIMA_RUNTIME_PROBE_INTERVAL, COLIMA_RUNTIME_PROBE_TIMEOUT,
+    COLIMA_RUNTIME_READY_TIMEOUT, COLIMA_START_TIMEOUT, COLIMA_STATUS_TIMEOUT, COLIMA_STOP_TIMEOUT,
+    COLIMA_UNIT_START_TIMEOUT,
+};
+pub use ssh_agent::{
+    classify_ssh_agent_probe_output, classify_ssh_agent_repair_output,
+    compose_service_mounts_host_ssh_agent, ssh_agent_bring_up_decision,
+    ssh_agent_socket_probe_script, SshAgentSocketHealth, SshAgentSocketOutcome,
+    SshAgentSymlinkRepair, FORWARDED_SSH_AGENT_SOCKET, SSH_AGENT_PROBE_TIMEOUT,
+    SSH_AGENT_REPAIR_TIMEOUT,
+};
 pub use state::{
     classify_colima_observation, classify_colima_profile_state, colima_profile_creation_notice,
     colima_profile_recreated_notice, colima_profile_start_notice, parse_colima_running,
@@ -37,6 +67,9 @@ pub use state::{
 pub struct Colima {
     home: PathBuf,
     runtime: String,
+    program: PathBuf,
+    lock_dir: Option<PathBuf>,
+    start_home: Option<PathBuf>,
     dns: Vec<String>,
     arch: Option<String>,
     vm_type: Option<String>,
@@ -51,12 +84,39 @@ impl Colima {
         Self {
             home: home.into(),
             runtime: runtime.into(),
+            program: PathBuf::from("colima"),
+            lock_dir: None,
+            start_home: None,
             dns: Vec::new(),
             arch: None,
             vm_type: None,
             host_memory_bytes: None,
             managed: Vec::new(),
         }
+    }
+
+    /// Directory holding cooperative profile lifecycle lock files (for example
+    /// `<colima_home>/.effigy-profile-locks`). Without it, lifecycle locks are
+    /// skipped and interactive `mountInotify` migration is deferred.
+    #[must_use]
+    pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lock_dir = Some(dir.into());
+        self
+    }
+
+    /// Executable path for `colima`. Defaults to `"colima"` on `PATH`.
+    #[must_use]
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// Neutral directory `colima start` runs from. Defaults to `$HOME` when it
+    /// is a directory, else `/`.
+    #[must_use]
+    pub fn with_start_home(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.start_home = Some(dir.into());
+        self
     }
 
     /// DNS servers each start passes to the VM.
@@ -103,6 +163,27 @@ impl Colima {
     /// The directory that holds every profile's config.
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// The caller-supplied directory holding profile lifecycle lock files, if
+    /// configured.
+    pub fn lock_dir(&self) -> Option<&Path> {
+        self.lock_dir.as_deref()
+    }
+
+    /// The `colima` executable path.
+    pub fn program(&self) -> &OsStr {
+        self.program.as_os_str()
+    }
+
+    pub(super) fn start_home(&self) -> Option<&Path> {
+        self.start_home.as_deref()
+    }
+
+    pub(super) fn colima_command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.env("COLIMA_HOME", &self.home);
+        command
     }
 
     /// The declared plan for `profile`, if Barge manages it.
