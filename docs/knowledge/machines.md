@@ -280,26 +280,24 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **User:** only as `barged`'s own unprivileged user (`barged` is a systemd
   *user* unit). Never use `sudo`, polkit or root.
 - **Command:** explicit `argv` only, with no shell.
-- **Environment:** only the explicit allowlist from the request, plus `HOME`,
-  `PATH` (with `~/.cargo/bin` prepended so `rustup` honours the repository's own
-  `rust-toolchain.toml`) and `USER`, and executor-managed build-area variables
-  (`CARGO_TARGET_DIR`, `TMPDIR`, `TMP`, `TEMP`). `git` operations clear the
-  inherited environment as well, receiving only `HOME`, `PATH`, `USER` and
-  `GIT_TERMINAL_PROMPT=0`. Nothing else is inherited, and the request allowlist
-  cannot override any executor-managed variable. Because `HOME` is allowed by
-  the ruling, commands can still write under `HOME` (for example `~/.cargo`
-  caches) in addition to the Barge build area.
+- **Environment:** run phases get the request allowlist, operator
+  [`runs.env`](../install-barged.md#run-environment-runsenv), `HOME`, `PATH`,
+  `USER`, and [places for their request version](runs.md#request-versions).
+  Requests cannot override the executor-managed variables. Source sync Git
+  operations receive only `HOME`, `PATH`, `USER` and `GIT_TERMINAL_PROMPT=0`.
+  Direct runs can also write under the daemon user's `HOME` where permitted.
 - **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
-  commands, `barged` sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` and rewrites both
+  phases, `barged` rewrites both
   `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
   `runs.git_https_rewrite_hosts`, which defaults to `["github.com"]`. This
-  lets public SSH-pinned dependencies fetch anonymously. Caller-supplied
+  lets public SSH-pinned dependencies fetch anonymously. Version 1 also sets
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true`. Caller-supplied
   `GIT_CONFIG_COUNT` entries remain in place and Barge appends the rewrite
   entries after them. Set `runs.git_https_rewrite` to `false` to disable the
   behavior. These environment settings do not change the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
-  by repo plus slot), the shared container Cargo home (`barged/cargo-home/shared`,
-  held `Mode::Shared` across concurrent slots when `runs.image` is set) and
+  by repo plus slot), the shared v2 cache (`barged/shared-cache`), the v1
+  container Cargo home (`barged/cargo-home/shared`) and
   retained logs (`barged/logs`) live only in Barge areas on the configured
   registered volume (`runs.volume`), so they count against the volume's budget
   and never fall back to the internal drive.
@@ -312,18 +310,19 @@ platform runs and execute commands it is sent, strictly within these limits:
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
-  reference in `RunResult.image`. Every run's toolchain probe and command execute
-  inside `podman run --rm --init --userns=keep-id --network=host
-  --security-opt=label=disable --entrypoint=` (named `barge-run-tc-<id>` and
-  `barge-run-cmd-<id>`) via `barged`'s embedded static, zero-libc
+  reference in `RunResult.image`. Each run phase executes
+  inside `podman run --rm --init --userns=keep-id
+  --security-opt=label=disable --entrypoint=` via `barged`'s embedded static, zero-libc
   `/.barge-exec __exec-wait` helper (requiring no shell, Python, or libc in the
   image, blocking `SIGTERM`/`SIGINT` across clone/setup, and forwarding them to
-  the command's process group), with the work tree, target dir, scratch dir,
-  read-only mirror, and `~/.rustup` bind-mounted at the same absolute paths and
-  `--env` for each run variable. `--security-opt=label=disable` lets enforcing
+  the command's process group). The read-only source mirror and
+  [v2 places](runs.md#version-2-places-and-phases) are mounted at the same
+  absolute paths, with `--env` for each run variable. V1 mounts its work tree,
+  target dir, temporary directory and `~/.rustup` at their host paths.
+  `--security-opt=label=disable` lets enforcing
   SELinux hosts (such as Bazzite) access bind mounts without relabeling host
   files. `barged`'s config directory and the host `~/.cargo` directory itself
-  are never mounted: `barged` mounts one volume-wide shared Barge-managed Cargo
+  are never mounted. For v1, `barged` mounts one volume-wide shared Barge-managed Cargo
   home (`barged/cargo-home/shared` on `runs.volume`, held `Mode::Shared`)
   read-write at `~/.cargo`, pre-creates host `~/.cargo`'s cache directories
   (`registry`, `git`) and lock files (`.package-cache`, `.package-cache-mutate`,
@@ -337,12 +336,13 @@ platform runs and execute commands it is sent, strictly within these limits:
   signals are preserved separately through a single-file `/.barge-status` mount
   read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
   unlinking), and cancel, budget expiry and daemon shutdown stop the container
-  by name (`barge-run-tc-<id>`, `barge-run-fetch-<id>`, `barge-run-cmd-<id>`) so
+  by name (`barge-run-tc-<id>`, `barge-run-fetch-<id>`, `barge-run-prep-<id>`,
+  `barge-run-cmd-<id>`) so
   no container is left behind.
   On Linux every podman call (image checks, `run`, `stop`/`kill`/`rm`) runs as a
   transient user unit, `systemd-run --user --pipe --wait`, so rootless podman
   works under `barged`'s own sandbox. A run's unit shares its container's name
-  (`barge-run-cmd-<id>` or `barge-run-tc-<id>`), carries `KillMode=mixed`, a
+  and carries `KillMode=mixed`, a
   stop timeout and a description, and no sandbox properties. Cancel, budget
   expiry and shutdown stop the unit until its `systemd-run` client has exited,
   then check the unit is inactive and remove the container until it is verified
@@ -357,7 +357,7 @@ platform runs and execute commands it is sent, strictly within these limits:
   down. With the marker, a tool missing from `PATH` or a failed check refuses
   startup. Off Linux, podman runs directly
   and startup does not clear its runs.
-- **Fetch-phase Git credentials:** optional `runs.git_credentials`
+- **V1 fetch-phase Git credentials:** optional `runs.git_credentials`
   (`{token_file, repositories}`) lets containerized runs fetch private
   `github.com/<owner>/<repo>` Cargo Git dependencies during `Fetching` when
   `runs.image` is set and the work tree has a `Cargo.lock`. At startup `barged`
@@ -432,9 +432,8 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 active run (`Inhibit`, who `barged`, why `remote run <id>`). The lock is
 released in the executor just before the run's `Finished` result is published,
 so a caller that sees the result can sleep the machine at once. It is held from
-the first stage of the run, covering sync and toolchain probes as well as the
-command, and it is released on every ending: finishing, cancellation, budget
-expiry, and a stream disconnect (which cancels the run). A daemon crash releases
+sync to the end of the run, including cancellation, budget expiry or a stream
+disconnect (which cancels the run). A daemon crash releases
 it, since logind drops a lock with its descriptor. A refused lock is logged once
 for the run, and the run goes ahead without it. The lock stops idle suspend
 only; explicit power actions are refused by the daemon, as the protocol
@@ -442,7 +441,7 @@ section above describes. The packaged user unit needs no polkit rule for this:
 logind granted the `sleep:idle` block lock to a sessionless user unit on the
 PC (systemd 262, 2026-11-28).
 
-**Machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
+**V1 machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
 commands require a user `rustup` install in `~/.cargo/bin`. Provisioning
 `rustup` itself is out of scope for `barged`; a missing `rustup` or toolchain
 installation failure is reported as `Infrastructure` at the `Toolchain` stage.

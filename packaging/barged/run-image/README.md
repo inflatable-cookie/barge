@@ -6,11 +6,11 @@ development headers and build tools (C/C++/Clang, GTK3, WebKitGTK 4.1, ALSA,
 udev/systemd, D-Bus, Wayland, X11, OpenSSL, Perl, Python 3, Node.js/npm and
 `cargo-nextest`) that read-only hosts such as Bazzite do not ship.
 
-Rust is intentionally omitted from the image: `barged` bind-mounts the host
-user's `~/.rustup` and `~/.cargo` read-write at the same absolute paths
-(masking any `credentials` or `credentials.toml` files with read-only
-`/dev/null`) so toolchains, Cargo configuration and warm caches stay shared
-across runs while credentials remain unreadable.
+Rust is omitted from the reference image. Version 1 runs use the daemon's
+[legacy toolchain mounts](../../../docs/knowledge/machines.md#remote-runs).
+For version 2, provision required tools in the image and use the
+[generic run places](../../../docs/knowledge/runs.md#version-2-places-and-phases)
+for scratch and caches.
 
 ## Build
 

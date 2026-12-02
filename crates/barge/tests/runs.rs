@@ -29,6 +29,9 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
     RunRequest {
         platform,
         needs: Capabilities::default(),
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
         source: RunSource {
             repo: "https://example.test/project.git".to_owned(),
             base: "base".to_owned(),
@@ -776,6 +779,7 @@ fn local_result_round_trips_as_a_signalled_run() {
         started_ms: 100,
         finished_ms: 200,
         waking_ms: None,
+        failed_stage: None,
         outcome: RunOutcome::Signalled { signal: 15 },
         log: LogRef {
             digest: "log-digest".to_owned(),

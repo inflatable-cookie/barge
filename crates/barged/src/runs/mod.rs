@@ -7,6 +7,7 @@ mod git;
 pub mod git_credentials;
 mod logs;
 mod outputs;
+mod places;
 pub(crate) mod registry;
 pub(crate) mod transient;
 mod upload;
@@ -37,11 +38,14 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{GitCredentialsConfig, RunsConfig};
 use crate::runs::archive::ArchiveBody;
-use crate::runs::exec::{ContainerPhase, ContainerRun, HostEnv, ToolchainFailure};
+use crate::runs::exec::{
+    ContainerPhase, ContainerRun, ContainerStorage, HostEnv, ToolchainFailure,
+};
 use crate::runs::git_credentials::{
     scrub_str, AuditLogger, CredentialServer, GitCredentialsPolicy,
 };
 use crate::runs::logs::{LogStore, LogWriter};
+use crate::runs::places::RunPlaces;
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
 use crate::{Clock, IdleInhibitor, PowerController};
 
@@ -76,6 +80,7 @@ struct StageFailure {
 
 struct PipelineOutput {
     outcome: RunOutcome,
+    failed_stage: Option<RunStage>,
     tree: String,
     toolchain: Option<String>,
     area: Option<AreaUse>,
@@ -87,6 +92,7 @@ struct PreparedRun {
     build_root_id: String,
     build_root_path: PathBuf,
     build_hold: Hold,
+    places: Option<RunPlaces>,
     shared_cargo_home: Option<PathBuf>,
     _cargo_home_hold: Option<Hold>,
     checkout_dir: PathBuf,
@@ -157,6 +163,7 @@ pub struct RunManager {
     log_retention_s: u64,
     outputs_max_bytes: u64,
     max_seed_bytes: u64,
+    env: BTreeMap<String, String>,
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
@@ -201,6 +208,7 @@ impl RunManager {
             log_retention_s: config.log_retention_s,
             outputs_max_bytes: config.outputs_max_bytes,
             max_seed_bytes: config.max_seed_bytes,
+            env: config.env.clone(),
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
@@ -227,6 +235,7 @@ impl RunManager {
     /// if invalid or without `runs.image`, logs why and keeps the credential
     /// feature disabled so runs carry on without it.
     pub fn validate_startup(&self) -> crate::Result<()> {
+        exec::validate_operator_env(&self.env)?;
         let marker = self
             .state_dir
             .as_ref()
@@ -548,7 +557,17 @@ impl RunManager {
                 "budget_ms must be greater than zero".to_string(),
             ));
         }
-        exec::validate_caller_env(&request.env).map_err(|e| RunError::BadRequest(e.to_string()))?;
+        request
+            .version
+            .validate_phases(request.prepare.as_deref(), request.command_offline)
+            .map_err(|error| RunError::BadRequest(error.to_string()))?;
+        if request.command_offline && self.image.is_none() {
+            return Err(RunError::BadRequest(
+                "command_offline requires a configured runs.image".to_string(),
+            ));
+        }
+        exec::validate_caller_env(&request.env, request.version)
+            .map_err(|e| RunError::BadRequest(e.to_string()))?;
         self.validate_outputs(&request)?;
 
         let now = self.clock.now_unix_ms();
@@ -767,6 +786,7 @@ impl RunManager {
                     stage: failure.stage,
                     reason: failure.reason,
                 },
+                failed_stage: None,
                 tree: failure.tree,
                 toolchain: failure.toolchain,
                 area: failure.area,
@@ -777,6 +797,7 @@ impl RunManager {
                     stage: RunStage::Running,
                     reason: "internal executor panic".to_string(),
                 },
+                failed_stage: None,
                 tree: String::new(),
                 toolchain: None,
                 area: None,
@@ -814,6 +835,7 @@ impl RunManager {
             finished_ms,
             waking_ms: None,
             outcome: output.outcome,
+            failed_stage: output.failed_stage,
             log,
             area: output.area,
             outputs,
@@ -965,10 +987,17 @@ impl RunManager {
             }
         };
 
+        let places = if request.version.is_legacy() {
+            None
+        } else {
+            Some(RunPlaces::create(&barge, volume, &build_root.path)?)
+        };
         let run_env = exec::build_run_env(
             &self.host_env,
             &request.env,
+            &self.env,
             &build_root.path,
+            places.as_ref(),
             self.git_https_rewrite,
             &self.git_https_rewrite_hosts,
         )
@@ -980,35 +1009,37 @@ impl RunManager {
             area: area_use(&builds_area, &build_root.id),
         })?;
 
-        let (shared_cargo_home, cargo_home_hold) = if self.image.is_some() {
-            let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
-                .map_err(StageFailure::sync_from_run_error)?;
-            let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
-                .map_err(StageFailure::sync_from_run_error)?;
-            let hold = cargo_area
-                .try_hold(&cargo_root.id, Mode::Shared)
-                .map_err(|e| {
-                    StageFailure::sync(format!(
-                        "cannot hold shared cargo home {}: {e}",
-                        cargo_root.id
-                    ))
-                })?
-                .ok_or_else(|| {
-                    StageFailure::sync(format!(
-                        "shared cargo home {} is exclusively held",
-                        cargo_root.id
-                    ))
-                })?;
-            (Some(cargo_root.path), Some(hold))
-        } else {
-            (None, None)
-        };
+        let (shared_cargo_home, cargo_home_hold) =
+            if request.version.is_legacy() && self.image.is_some() {
+                let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
+                    .map_err(StageFailure::sync_from_run_error)?;
+                let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
+                    .map_err(StageFailure::sync_from_run_error)?;
+                let hold = cargo_area
+                    .try_hold(&cargo_root.id, Mode::Shared)
+                    .map_err(|e| {
+                        StageFailure::sync(format!(
+                            "cannot hold shared cargo home {}: {e}",
+                            cargo_root.id
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        StageFailure::sync(format!(
+                            "shared cargo home {} is exclusively held",
+                            cargo_root.id
+                        ))
+                    })?;
+                (Some(cargo_root.path), Some(hold))
+            } else {
+                (None, None)
+            };
 
         Ok(PreparedRun {
             builds_area,
             build_root_id: build_root.id,
             build_root_path: build_root.path,
             build_hold,
+            places,
             shared_cargo_home,
             _cargo_home_hold: cargo_home_hold,
             checkout_dir,
@@ -1021,15 +1052,19 @@ impl RunManager {
     fn execute_prepared_run(
         &self,
         request: &RunStartRequest,
-        prepared: PreparedRun,
+        mut prepared: PreparedRun,
         handle: &Arc<RunHandle>,
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> std::result::Result<PipelineOutput, StageFailure> {
+        if let Some(places) = prepared.places.take() {
+            return Ok(self.execute_generic_run(request, prepared, places, handle, log_writer));
+        }
         let PreparedRun {
             builds_area,
             build_root_id,
             build_root_path,
             build_hold,
+            places: _,
             shared_cargo_home,
             _cargo_home_hold,
             checkout_dir,
@@ -1050,7 +1085,8 @@ impl RunManager {
                     name: exec::container_name(&request.request_id, ContainerPhase::Toolchain),
                     host_env: &self.host_env,
                     build_root: &build_root_path,
-                    shared_cargo_home: cargo_home,
+                    storage: ContainerStorage::Legacy(cargo_home),
+                    offline: false,
                     mirror_dir: mirror_dir.as_deref(),
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
@@ -1064,7 +1100,8 @@ impl RunManager {
                     name: exec::container_name(&request.request_id, ContainerPhase::Command),
                     host_env: &self.host_env,
                     build_root: &build_root_path,
-                    shared_cargo_home: cargo_home,
+                    storage: ContainerStorage::Legacy(cargo_home),
+                    offline: false,
                     mirror_dir: mirror_dir.as_deref(),
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
@@ -1074,6 +1111,7 @@ impl RunManager {
             drop(build_hold);
             return Ok(PipelineOutput {
                 outcome: RunOutcome::Cancelled,
+                failed_stage: None,
                 tree: verified_tree,
                 toolchain: None,
                 area: area_use(&builds_area, &build_root_id),
@@ -1102,6 +1140,7 @@ impl RunManager {
                 drop(build_hold);
                 return Ok(PipelineOutput {
                     outcome: RunOutcome::Cancelled,
+                    failed_stage: None,
                     tree: verified_tree,
                     toolchain: None,
                     area: area_use(&builds_area, &build_root_id),
@@ -1146,6 +1185,7 @@ impl RunManager {
                     drop(build_hold);
                     return Ok(PipelineOutput {
                         outcome: RunOutcome::Cancelled,
+                        failed_stage: None,
                         tree: verified_tree,
                         toolchain,
                         area: area_use(&builds_area, &build_root_id),
@@ -1177,9 +1217,6 @@ impl RunManager {
                 stage: RunStage::Running,
             },
         );
-        let clock_for_output = Arc::clone(&self.clock);
-        let handle_for_output = Arc::clone(handle);
-        let writer_for_output = Arc::clone(log_writer);
         let outcome = exec::run_command(
             &checkout_dir,
             &request.command,
@@ -1187,15 +1224,7 @@ impl RunManager {
             remaining_budget,
             handle.cancel_flag(),
             command_container.as_ref(),
-            move |stream: RunOutputStream, bytes: Vec<u8>| {
-                append_stream_output(
-                    &writer_for_output,
-                    &handle_for_output,
-                    &clock_for_output,
-                    stream,
-                    &bytes,
-                );
-            },
+            self.stream_output(handle, log_writer),
         );
 
         // Collected before the build hold is released, so no other run can
@@ -1205,11 +1234,121 @@ impl RunManager {
         let area = area_use(&builds_area, &build_root_id);
         Ok(PipelineOutput {
             outcome,
+            failed_stage: None,
             tree: verified_tree,
             toolchain,
             area,
             outputs,
         })
+    }
+
+    fn execute_generic_run(
+        &self,
+        request: &RunStartRequest,
+        prepared: PreparedRun,
+        places: RunPlaces,
+        handle: &Arc<RunHandle>,
+        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    ) -> PipelineOutput {
+        let total_budget = Duration::from_millis(request.budget_ms);
+        let started = Instant::now();
+        let run_phase = |stage, phase, argv: &[String], env: &BTreeMap<String, String>, offline| {
+            handle.push_event(
+                self.clock.now_unix_ms(),
+                RunStreamEventKind::Stage { stage },
+            );
+            let remaining = total_budget.saturating_sub(started.elapsed());
+            if handle.cancel_flag().load(Ordering::SeqCst) {
+                return RunOutcome::Cancelled;
+            }
+            if remaining.is_zero() {
+                return RunOutcome::BudgetExpired;
+            }
+            let container = self.image.as_deref().map(|image| ContainerRun {
+                image,
+                name: exec::container_name(&request.request_id, phase),
+                host_env: &self.host_env,
+                build_root: &prepared.build_root_path,
+                storage: ContainerStorage::Generic(&places),
+                offline,
+                mirror_dir: prepared.mirror_dir.as_deref(),
+                exec_helper: &self.exec_helper,
+                cred_socket: None,
+            });
+            let mut outcome = exec::run_command(
+                &prepared.checkout_dir,
+                argv,
+                env,
+                remaining,
+                handle.cancel_flag(),
+                container.as_ref(),
+                self.stream_output(handle, log_writer),
+            );
+            if let RunOutcome::Infrastructure { stage: failed, .. } = &mut outcome {
+                *failed = stage;
+            }
+            outcome
+        };
+
+        let prepare_failure = request.prepare.as_deref().and_then(|argv| {
+            let outcome = run_phase(
+                RunStage::Preparing,
+                ContainerPhase::Prepare,
+                argv,
+                &prepared.run_env,
+                false,
+            );
+            (outcome != RunOutcome::Exited { code: 0 }).then_some(outcome)
+        });
+        let failed_stage = prepare_failure.as_ref().map(|_| RunStage::Preparing);
+        let mut outcome = prepare_failure.unwrap_or_else(|| {
+            run_phase(
+                RunStage::Running,
+                ContainerPhase::Command,
+                &request.command,
+                &prepared.run_env,
+                request.command_offline,
+            )
+        });
+
+        let outputs = if failed_stage.is_some() {
+            missing_outputs(&request.outputs)
+        } else {
+            collect_outputs(log_writer, &prepared.checkout_dir, request)
+        };
+        if let Err(error) = places.scratch.close() {
+            let reason = format!("cannot remove run scratch: {error}");
+            self.stream_output(handle, log_writer)(
+                RunOutputStream::Stderr,
+                format!("barge: {reason}\n").into_bytes(),
+            );
+            if outcome == (RunOutcome::Exited { code: 0 }) {
+                outcome = RunOutcome::Infrastructure {
+                    stage: RunStage::Running,
+                    reason,
+                };
+            }
+        }
+        drop(prepared.build_hold);
+        PipelineOutput {
+            outcome,
+            failed_stage,
+            tree: prepared.verified_tree,
+            toolchain: None,
+            area: area_use(&prepared.builds_area, &prepared.build_root_id),
+            outputs,
+        }
+    }
+
+    fn stream_output(
+        &self,
+        handle: &Arc<RunHandle>,
+        log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    ) -> impl Fn(RunOutputStream, Vec<u8>) + Send + Sync + 'static {
+        let clock = Arc::clone(&self.clock);
+        let handle = Arc::clone(handle);
+        let log_writer = Arc::clone(log_writer);
+        move |stream, bytes| append_stream_output(&log_writer, &handle, &clock, stream, &bytes)
     }
 
     fn run_fetch_phase(
@@ -1269,7 +1408,8 @@ impl RunManager {
             name: exec::container_name(&request.request_id, ContainerPhase::Fetching),
             host_env: &self.host_env,
             build_root,
-            shared_cargo_home: cargo_home,
+            storage: ContainerStorage::Legacy(cargo_home),
+            offline: false,
             mirror_dir,
             exec_helper: &self.exec_helper,
             cred_socket: Some(cred_server.socket_path()),

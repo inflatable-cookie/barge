@@ -47,6 +47,57 @@ pub use placement::{
 pub use platform::PlatformConstraint;
 pub use targets::WhenUserActive;
 
+/// Remote execution semantics selected by the caller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum RunVersion {
+    /// Legacy Rust and Cargo integration.
+    #[default]
+    V1 = 1,
+    /// Generic places and phases.
+    V2 = 2,
+}
+
+impl RunVersion {
+    /// Omit version 1 when writing a request for compatibility with older daemons.
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::V1
+    }
+
+    /// Validate the phase options before sending or accepting a remote run.
+    pub fn validate_phases(self, prepare: Option<&[String]>, command_offline: bool) -> Result<()> {
+        if self.is_legacy() && (prepare.is_some() || command_offline) {
+            return Err(crate::Error::usage(
+                "prepare and command_offline require run version 2",
+            ));
+        }
+        if prepare.is_some_and(|argv| argv.first().is_none_or(|arg| arg.trim().is_empty())) {
+            return Err(crate::Error::usage("prepare argv must not be empty"));
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<u32> for RunVersion {
+    type Error = crate::Error;
+
+    fn try_from(version: u32) -> Result<Self> {
+        match version {
+            1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            _ => Err(crate::Error::usage(format!(
+                "unsupported run version {version}"
+            ))),
+        }
+    }
+}
+
+impl From<RunVersion> for u32 {
+    fn from(version: RunVersion) -> Self {
+        version as Self
+    }
+}
+
 /// A request for a platform and its minimum capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRequest {
@@ -56,7 +107,16 @@ pub struct RunRequest {
     #[serde(default)]
     pub needs: Capabilities,
     pub source: RunSource,
+    /// Omitted means legacy execution (version 1).
+    #[serde(default, skip_serializing_if = "RunVersion::is_legacy")]
+    pub version: RunVersion,
+    /// Version 2 only. Remote argv to run before the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<Vec<String>>,
     pub command: Vec<String>,
+    /// Version 2 only. Disable networking for the remote command in Podman.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_offline: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub budget: Duration,
@@ -318,6 +378,9 @@ pub struct RunResult {
     pub finished_ms: u64,
     pub waking_ms: Option<u64>,
     pub outcome: RunOutcome,
+    /// The prepare phase ended the run before the command started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_stage: Option<RunStage>,
     pub log: LogRef,
     pub area: Option<AreaUse>,
     /// One record per declared output, in declaration order.
@@ -349,6 +412,7 @@ pub enum RunStage {
     Syncing,
     Toolchain,
     Fetching,
+    Preparing,
     Running,
 }
 

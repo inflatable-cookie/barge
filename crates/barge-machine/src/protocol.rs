@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunSourceMode, RunStage};
+use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunSourceMode, RunStage, RunVersion};
 
 use crate::{
     CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA,
@@ -733,8 +733,17 @@ pub struct RunStartRequest {
     pub base: String,
     /// Expected tree identity (`git write-tree` SHA, or `<head>+<write-tree>`).
     pub expected_tree: String,
+    /// Omitted means legacy execution (version 1).
+    #[serde(default, skip_serializing_if = "RunVersion::is_legacy")]
+    pub version: RunVersion,
+    /// Version 2 only. Argument vector to run before the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<Vec<String>>,
     /// Command argument vector, executed directly with no shell.
     pub command: Vec<String>,
+    /// Version 2 only. Disable networking for the command in Podman.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_offline: bool,
     /// Explicit environment allowlist; nothing else is inherited from `barged`.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -776,7 +785,10 @@ impl RunStartRequest {
             repo: repo.into(),
             base: base.into(),
             expected_tree: expected_tree.into(),
+            version: RunVersion::default(),
+            prepare: None,
             command,
+            command_offline: false,
             env,
             budget_ms,
             slot,

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunOutcome,
-    RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage,
+    RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage, RunVersion,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
@@ -218,6 +218,33 @@ impl TestServer {
         token_owner_uid: Option<u32>,
         audit_log: Option<AuditLogger>,
     ) -> Self {
+        Self::start_with_run_config(
+            RunsConfig {
+                enabled: runs_enabled,
+                volume: runs_enabled.then(|| "Builds".to_string()),
+                log_retention_s,
+                outputs_max_bytes,
+                max_seed_bytes,
+                image,
+                git_credentials,
+                ..RunsConfig::default()
+            },
+            host_env,
+            power,
+            config_dir,
+            token_owner_uid,
+            audit_log,
+        )
+    }
+
+    fn start_with_run_config(
+        mut runs_cfg: RunsConfig,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        config_dir: Option<PathBuf>,
+        token_owner_uid: Option<u32>,
+        audit_log: Option<AuditLogger>,
+    ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -239,18 +266,7 @@ impl TestServer {
             )
             .unwrap();
 
-        let runs_cfg = RunsConfig {
-            enabled: runs_enabled,
-            volume: runs_enabled.then(|| "Builds".to_string()),
-            barge_state_dir: Some(barge_state),
-            log_retention_s,
-            outputs_max_bytes,
-            max_seed_bytes,
-            git_https_rewrite: true,
-            git_https_rewrite_hosts: vec!["github.com".to_string()],
-            image,
-            git_credentials,
-        };
+        runs_cfg.barge_state_dir = Some(barge_state);
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
             "allowed_nodes": ["mac.tailnet.ts.net"],
@@ -2171,6 +2187,267 @@ fn run_and_wait(server: &TestServer, request: &RunStartRequest) -> RunResult {
     server.wait_for_result(&request.request_id)
 }
 
+fn shell_argv(script: &str) -> Vec<String> {
+    ["/bin/sh", "-c", script].map(str::to_owned).into()
+}
+
+#[test]
+fn v2_prepare_and_command_share_places_and_stream_in_order() {
+    let host = HostEnv {
+        home: PathBuf::from("/tmp/barge-test-home"),
+        path: "/usr/bin:/bin".into(),
+        user: "barge-test-user".into(),
+        transient_units: false,
+    };
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            volume: Some("Builds".into()),
+            env: BTreeMap::from([
+                ("PATH".into(), "/opt/run-tools:/usr/bin:/bin".into()),
+                ("OPERATOR_VALUE".into(), "fixed".into()),
+            ]),
+            ..RunsConfig::default()
+        },
+        Some(host),
+        Arc::new(NoPower),
+        None,
+        None,
+        None,
+    );
+    let repo = "https://example.invalid/generic-places.git";
+    let fixture = GitFixture::new(&[
+        ("a.txt", "source\n"),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"never-probe-this\"\n",
+        ),
+    ]);
+    upload_bundle(&server, "seed-generic", repo, &fixture);
+
+    let mut request = sleep_run("generic-places", repo, &fixture, 0, 10_000);
+    request.version = RunVersion::V2;
+    request.env.insert("OPERATOR_VALUE".into(), "caller".into());
+    request.prepare = Some(shell_argv(
+        r#"
+        set -eu
+        test a.txt -ef "$BARGE_WORK_DIR/a.txt"
+        test "$BARGE_SCRATCH_DIR" = "$TMPDIR"
+        test "$TMPDIR" = "$TMP"
+        test "$TMP" = "$TEMP"
+        test "$PATH" = /opt/run-tools:/usr/bin:/bin
+        test "$OPERATOR_VALUE" = fixed
+        test "${CARGO_TARGET_DIR-unset}" = unset
+        test "${CARGO_NET_GIT_FETCH_WITH_CLI-unset}" = unset
+        test "${CARGO_NET_OFFLINE-unset}" = unset
+        test "$GIT_CONFIG_COUNT" = 2
+        test "$GIT_CONFIG_VALUE_0" = ssh://git@github.com/
+        test "$GIT_CONFIG_VALUE_1" = git@github.com:
+        printf 'prepared\n' > "$BARGE_WORK_DIR/ready"
+        touch "$BARGE_SCRATCH_DIR/ready" "$BARGE_CACHE_DIR/warm" "$BARGE_SHARED_CACHE_DIR/shared"
+        printf 'prepare\n'
+    "#,
+    ));
+    request.command = shell_argv(
+        r#"
+        set -eu
+        test "$OPERATOR_VALUE" = fixed
+        test -f ready
+        test -f "$BARGE_SCRATCH_DIR/ready"
+        test -f "$BARGE_CACHE_DIR/warm"
+        test -f "$BARGE_SHARED_CACHE_DIR/shared"
+        printf 'command\n%s\n' "$BARGE_SCRATCH_DIR"
+    "#,
+    );
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (status, events) = server.stream_events(&started.stream_path);
+    assert_eq!(status, 200);
+    let mut stages = Vec::new();
+    let mut prepare_output = Vec::new();
+    let mut command_output = Vec::new();
+    for event in events {
+        match event.event {
+            RunStreamEventKind::Stage { stage } => stages.push(stage),
+            RunStreamEventKind::Output { data_base64, .. } => {
+                let output = if stages.last() == Some(&RunStage::Preparing) {
+                    &mut prepare_output
+                } else {
+                    &mut command_output
+                };
+                output.extend(base64::decode(&data_base64).unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stages,
+        [RunStage::Syncing, RunStage::Preparing, RunStage::Running]
+    );
+    assert_eq!(prepare_output, b"prepare\n");
+    let command_output = String::from_utf8(command_output).unwrap();
+    let scratch = command_output.strip_prefix("command\n").unwrap().trim_end();
+    let result = server.wait_for_result(&request.request_id);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result.failed_stage, None);
+    assert!(result.toolchain.is_none());
+    assert!(Path::new(scratch).starts_with(&server.volume_mount));
+    assert!(!Path::new(scratch).exists());
+    let (status, body) = server.request("GET", &result.log.location, None);
+    assert_eq!(status, 200, "{body}");
+    let log: RunLogResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        base64::decode(&log.content_base64).unwrap(),
+        format!("prepare\n{command_output}").as_bytes()
+    );
+
+    request.request_id = "generic-warm-slot".into();
+    request.prepare = None;
+    request
+        .env
+        .insert("CARGO_TARGET_DIR".into(), "/caller/target".into());
+    request.command = shell_argv(
+        r#"set -eu
+        test -f "$BARGE_CACHE_DIR/warm"
+        test ! -e "$BARGE_SCRATCH_DIR/ready"
+        test "$CARGO_TARGET_DIR" = /caller/target
+    "#,
+    );
+    assert_eq!(
+        run_and_wait(&server, &request).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    request.request_id = "generic-other-slot".into();
+    request.slot = 1;
+    request.command = shell_argv(
+        r#"set -eu
+        test ! -e "$BARGE_CACHE_DIR/warm"
+        test -f "$BARGE_SHARED_CACHE_DIR/shared"
+    "#,
+    );
+    assert_eq!(
+        run_and_wait(&server, &request).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // Version 1 still gets the fixed operator environment.
+    request.request_id = "legacy-operator-env".into();
+    request.version = RunVersion::V1;
+    request.env.remove("CARGO_TARGET_DIR");
+    request.repo = "https://example.invalid/legacy-operator-env.git".into();
+    let fixture = GitFixture::new(&[("a.txt", "source\n")]);
+    upload_bundle(&server, "seed-legacy-env", &request.repo, &fixture);
+    request.base = fixture.head;
+    request.expected_tree = fixture.tree;
+    request.command = shell_argv(
+        r#"test "$OPERATOR_VALUE" = fixed &&
+        test "$PATH" = /opt/run-tools:/usr/bin:/bin && test -d "$CARGO_TARGET_DIR""#,
+    );
+    assert_eq!(
+        run_and_wait(&server, &request).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+}
+
+#[test]
+fn v2_prepare_failure_cancel_and_budget_end_the_run_before_command() {
+    let server = TestServer::start(true, 60, None);
+    let repo = "https://example.invalid/prepare-stops.git";
+    let fixture = GitFixture::new(&[("a.txt", "source\n")]);
+    upload_bundle(&server, "seed-prepare-stops", repo, &fixture);
+    let mut request = sleep_run("prepare-failed", repo, &fixture, 0, 20_000);
+    let ready = server._temp.child("ready");
+    let command_started = server._temp.child("command-started");
+    request
+        .env
+        .insert("READY".into(), ready.to_str().unwrap().into());
+    request.env.insert(
+        "COMMAND_STARTED".into(),
+        command_started.to_str().unwrap().into(),
+    );
+    request.version = RunVersion::V2;
+    request.command = shell_argv(r#"touch "$COMMAND_STARTED""#);
+    request.prepare = Some(shell_argv(
+        r#"printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; exit 37"#,
+    ));
+
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (status, events) = server.stream_events(&started.stream_path);
+    assert_eq!(status, 200);
+    let stages: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.event {
+            RunStreamEventKind::Stage { stage } => Some(stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages, [RunStage::Syncing, RunStage::Preparing]);
+    let result = server.wait_for_result(&request.request_id);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 37 });
+    assert_eq!(result.failed_stage, Some(RunStage::Preparing));
+    assert!(!command_started.exists());
+    assert!(!Path::new(fs::read_to_string(&ready).unwrap().trim_end()).exists());
+
+    fs::remove_file(&ready).unwrap();
+    request.request_id = "prepare-cancelled".into();
+    request.prepare = Some(shell_argv(
+        r#"printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; exec /bin/sleep 30"#,
+    ));
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 202, "{body}");
+    wait_until("prepare to enter scratch", || {
+        fs::read_to_string(&ready).is_ok_and(|path| path.ends_with('\n'))
+    });
+    let scratch = PathBuf::from(fs::read_to_string(ready).unwrap().trim_end());
+    assert!(scratch.is_dir());
+    let (status, body) = server.post_json(
+        "/v1/runs/prepare-cancelled/cancel",
+        &RunCancelRequest::default(),
+    );
+    assert_eq!(status, 200, "{body}");
+    let result = server.wait_for_result(&request.request_id);
+    assert_eq!(result.outcome, RunOutcome::Cancelled);
+    assert_eq!(result.failed_stage, Some(RunStage::Preparing));
+    assert!(!command_started.exists());
+    assert!(!scratch.exists());
+
+    request.request_id = "prepare-timeout".into();
+    request.budget_ms = 150;
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert_eq!(result.failed_stage, Some(RunStage::Preparing));
+    assert!(!command_started.exists());
+}
+
+#[test]
+fn unsupported_phase_options_and_reserved_places_are_refused() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("a.txt", "source\n")]);
+    let mut request = sleep_run("invalid-phases", "repo", &fixture, 0, 150);
+    let assert_refused = |request: &RunStartRequest, message: &str| {
+        let (status, body) = server.post_json("/v1/runs/start", request);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains(message), "{body}");
+    };
+    request.prepare = Some(vec!["fetch".into()]);
+    assert_refused(&request, "require run version 2");
+    request.version = RunVersion::V2;
+    request.prepare = Some(vec![]);
+    assert_refused(&request, "prepare argv must not be empty");
+    request.prepare = None;
+    request.command_offline = true;
+    assert_refused(&request, "command_offline requires a configured runs.image");
+    request.command_offline = false;
+    request
+        .env
+        .insert("BARGE_CACHE_DIR".into(), "/caller/cache".into());
+    assert_refused(&request, "BARGE_CACHE_DIR");
+}
+
 /// Every file under `dir` whose name ends with `suffix`.
 fn files_ending_with(dir: &Path, suffix: &str) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -2670,6 +2947,9 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
         source: RunSource {
             repo: repo.to_string(),
             base: c3.clone(),
@@ -2884,6 +3164,9 @@ fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
         let request = RunRequest {
             platform: PlatformConstraint::Any,
             needs: Default::default(),
+            version: Default::default(),
+            prepare: None,
+            command_offline: false,
             source: RunSource { repo: repo.to_owned(), base: base.clone(), tree, bundle: None, archive: None, patch },
             command: vec![
                 "/bin/sh".to_string(),
@@ -4645,7 +4928,7 @@ extern "C" fn entry(stack: *const usize) -> ! {
     }
 }
 
-fn write_fetch_fake_podman(bin_dir: &Path, argv_log: &Path) {
+fn write_phase_fake_podman(bin_dir: &Path, argv_log: &Path) {
     write_fake_podman(
         bin_dir,
         &format!(
@@ -4709,6 +4992,102 @@ exit 1
 }
 
 #[test]
+fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_dir = TempDir::new("barged-v2-image").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home = env_dir.child("home");
+    let config_dir = env_dir.child("config");
+    let argv_log = env_dir.child("argv.log");
+    for dir in [
+        &bin_dir,
+        &config_dir,
+        &home.join(".cargo/bin"),
+        &home.join(".rustup"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let token_file = config_dir.join("git-token");
+    fs::write(&token_file, "unused-v1-token\n").unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    write_phase_fake_podman(&bin_dir, &argv_log);
+    let server = TestServer::start_with_git_credentials(
+        true,
+        60,
+        Some(HostEnv {
+            home: home.clone(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "test".into(),
+            transient_units: cfg!(target_os = "linux"),
+        }),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:test".into()),
+        Some(config_dir),
+        Some(GitCredentialsConfig {
+            token_file,
+            repositories: vec!["example/repo".into()],
+        }),
+        None,
+        None,
+    );
+    let fixture = GitFixture::new(&[
+        ("Cargo.lock", ""),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = \"never-probe-this\"\n",
+        ),
+    ]);
+    let repo = "https://example.invalid/generic-image.git";
+    upload_bundle(&server, "seed-generic-image", repo, &fixture);
+    let mut request = sleep_run("generic-image", repo, &fixture, 0, 10_000);
+    request.version = RunVersion::V2;
+    request.prepare = Some(shell_argv(r#"touch "$BARGE_SCRATCH_DIR/prepared""#));
+    request.command = shell_argv(r#"test -f "$BARGE_SCRATCH_DIR/prepared""#);
+    request.command_offline = true;
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+
+    let argv = fs::read_to_string(argv_log).unwrap();
+    let phases: Vec<_> = argv
+        .split_terminator("---END-RUN---\n")
+        .map(|phase| phase.lines().collect::<Vec<_>>())
+        .collect();
+    let [prepare, command] = phases.as_slice() else {
+        panic!("expected exactly two Podman runs, got {argv}");
+    };
+    assert!(prepare.contains(&"barge-run-prep-generic-image"));
+    assert!(prepare.contains(&"--network=host"));
+    assert!(command.contains(&"barge-run-cmd-generic-image"));
+    assert!(command.contains(&"--network=none"));
+    for key in [
+        "BARGE_WORK_DIR",
+        "BARGE_SCRATCH_DIR",
+        "BARGE_CACHE_DIR",
+        "BARGE_SHARED_CACHE_DIR",
+    ] {
+        let prefix = format!("{key}=");
+        let path = prepare
+            .iter()
+            .find_map(|arg| arg.strip_prefix(&prefix))
+            .unwrap();
+        let mount = format!("{path}:{path}");
+        for phase in [prepare, command] {
+            assert!(phase.contains(&format!("{prefix}{path}").as_str()));
+            assert!(phase
+                .windows(2)
+                .any(|pair| pair == ["--volume", mount.as_str()]));
+        }
+    }
+    assert!(!argv.contains("CARGO_"));
+    assert!(!argv.contains(".cargo"));
+    assert!(!argv.contains(".rustup"));
+    assert!(!server.volume_mount.join("barged/cargo-home").exists());
+}
+
+#[test]
 fn fetch_phase_git_credentials_end_to_end_and_command_isolation() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4727,7 +5106,7 @@ fn fetch_phase_git_credentials_end_to_end_and_command_isolation() {
     fs::write(&token_path, format!("{sentinel}\n")).unwrap();
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    write_fetch_fake_podman(&bin_dir, &argv_log);
+    write_phase_fake_podman(&bin_dir, &argv_log);
     // Fake `cargo` handles `cargo fetch --locked` by exercising real `git`
     // credential resolution against the listed repo (over SSH-to-HTTPS rewrite)
     // and against an unlisted repo (which must be refused).
@@ -4953,7 +5332,7 @@ fn fetch_phase_failure_reports_at_fetching_and_scrubs_token_from_stderr() {
     fs::write(&token_path, format!("{sentinel}\n")).unwrap();
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    write_fetch_fake_podman(&bin_dir, &argv_log);
+    write_phase_fake_podman(&bin_dir, &argv_log);
     let cargo_script = format!(
         r#"#!/bin/sh
 echo "fatal: remote git error containing {sentinel} inside stderr" >&2
@@ -5065,7 +5444,7 @@ fn wrong_mode_owner_or_location_disables_git_credentials_and_runs_carry_on() {
     for d in [&bin_dir, &home_dir, &config_dir] {
         fs::create_dir_all(d).unwrap();
     }
-    write_fetch_fake_podman(&bin_dir, &argv_log);
+    write_phase_fake_podman(&bin_dir, &argv_log);
 
     let sentinel = "ghp_SENTINEL_DISABLED_1111";
     let bad_mode_file = config_dir.join("bad-mode-token");
@@ -5242,7 +5621,7 @@ fn no_cargo_lock_skips_fetch_phase_and_does_not_set_offline() {
     for d in [&bin_dir, &home_dir, &config_dir] {
         fs::create_dir_all(d).unwrap();
     }
-    write_fetch_fake_podman(&bin_dir, &argv_log);
+    write_phase_fake_podman(&bin_dir, &argv_log);
 
     let token_path = config_dir.join("git-token");
     fs::write(&token_path, "ghp_SENTINEL_NO_LOCK_2222\n").unwrap();

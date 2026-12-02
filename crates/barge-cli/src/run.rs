@@ -65,6 +65,9 @@ fn take_platform(arguments: &[String]) -> Result<(Option<PlatformConstraint>, Ve
 fn read_request(platform: Option<PlatformConstraint>) -> Result<RunRequest> {
     let mut request: RunRequest = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|error| Error::usage(format!("cannot read run request from stdin: {error}")))?;
+    request
+        .version
+        .validate_phases(request.prepare.as_deref(), request.command_offline)?;
     if let Some(platform) = platform {
         request.platform = platform;
     }
@@ -128,7 +131,11 @@ fn remote(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
     if json {
         document("barge.run-result/1", vec![("result", json!(result))])
     } else {
-        println!("{}: {:?}", result.machine, result.outcome);
+        if let Some(stage) = result.failed_stage {
+            println!("{}: {stage:?}: {:?}", result.machine, result.outcome);
+        } else {
+            println!("{}: {:?}", result.machine, result.outcome);
+        }
         if !result.log.location.is_empty() {
             println!("{}", json!(result.log));
         }

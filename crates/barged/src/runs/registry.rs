@@ -435,6 +435,7 @@ mod tests {
             started_ms: 1,
             finished_ms: 2,
             waking_ms: None,
+            failed_stage: None,
             outcome: RunOutcome::Exited { code: 0 },
             log: LogRef {
                 digest: "sha256:00".to_string(),

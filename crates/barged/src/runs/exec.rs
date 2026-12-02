@@ -3,10 +3,8 @@
 //!
 //! Tom's limits (docs/knowledge/machines.md):
 //! - Command is argv only, with no shell.
-//! - Environment is the explicit allowlist from the request plus `HOME`,
-//!   `PATH` (with `~/.cargo/bin`) and `USER`, and executor-managed build-area
-//!   paths (`CARGO_TARGET_DIR`, `TMPDIR`, `TMP`, `TEMP`) that the allowlist
-//!   cannot override. Nothing else is inherited.
+//! - Environment comes from the request, operator config, executor-managed
+//!   places and a minimal host environment.
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,10 +19,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use barge::run::{RunOutcome, RunStage};
+use barge::run::{RunOutcome, RunStage, RunVersion};
 use barge_machine::{RunImage, RunOutputStream};
 
 use crate::runs::git_credentials::{scrub_str, TokenScrubber};
+use crate::runs::places::{RunPlaces, PLACE_VARS};
 use crate::runs::transient;
 use crate::{Error, Result};
 
@@ -182,7 +181,15 @@ fn is_cargo_credential_entry(name: &std::ffi::OsStr) -> bool {
 pub(crate) enum ContainerPhase {
     Toolchain,
     Fetching,
+    Prepare,
     Command,
+}
+
+/// Directory mounts selected by the request version.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ContainerStorage<'a> {
+    Legacy(&'a Path),
+    Generic(&'a RunPlaces),
 }
 
 /// Container execution settings for one `podman run` invocation.
@@ -192,7 +199,8 @@ pub(crate) struct ContainerRun<'a> {
     pub(crate) name: String,
     pub(crate) host_env: &'a HostEnv,
     pub(crate) build_root: &'a Path,
-    pub(crate) shared_cargo_home: &'a Path,
+    pub(super) storage: ContainerStorage<'a>,
+    pub(crate) offline: bool,
     pub(crate) mirror_dir: Option<&'a Path>,
     #[cfg_attr(has_static_exec_helper, allow(dead_code))]
     pub(crate) exec_helper: &'a Path,
@@ -207,6 +215,7 @@ pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String 
     match phase {
         ContainerPhase::Command => format!("barge-run-cmd-{request_id}"),
         ContainerPhase::Fetching => format!("barge-run-fetch-{request_id}"),
+        ContainerPhase::Prepare => format!("barge-run-prep-{request_id}"),
         ContainerPhase::Toolchain => format!("barge-run-tc-{request_id}"),
     }
 }
@@ -381,7 +390,11 @@ pub(crate) fn build_podman_run_args(
         OsString::from("--rm"),
         OsString::from("--init"),
         OsString::from("--userns=keep-id"),
-        OsString::from("--network=host"),
+        OsString::from(if container.offline {
+            "--network=none"
+        } else {
+            "--network=host"
+        }),
         OsString::from("--security-opt=label=disable"),
         OsString::from("--entrypoint="),
         OsString::from("--name"),
@@ -394,9 +407,18 @@ pub(crate) fn build_podman_run_args(
         transient::OWNER_LABEL
     )));
 
-    push_volume_mount(&mut args, checkout_dir, false);
-    push_volume_mount(&mut args, &container.build_root.join("target"), false);
-    push_volume_mount(&mut args, &container.build_root.join("tmp"), false);
+    match container.storage {
+        ContainerStorage::Legacy(_) => {
+            push_volume_mount(&mut args, checkout_dir, false);
+            push_volume_mount(&mut args, &container.build_root.join("target"), false);
+            push_volume_mount(&mut args, &container.build_root.join("tmp"), false);
+        }
+        ContainerStorage::Generic(places) => {
+            for path in places.directories(checkout_dir) {
+                push_volume_mount(&mut args, path, false);
+            }
+        }
+    }
 
     let mut status_spec = OsString::from(status_path.as_os_str());
     status_spec.push(":");
@@ -423,6 +445,36 @@ pub(crate) fn build_podman_run_args(
         push_volume_mount(&mut args, cred_socket, false);
     }
 
+    if let ContainerStorage::Legacy(cargo_home) = container.storage {
+        mount_legacy_toolchain(&mut args, &container.host_env.home, cargo_home)?;
+    }
+
+    for (key, value) in env {
+        let effective = if key == "PATH" {
+            container_path(value)
+        } else {
+            value.clone()
+        };
+        args.push(OsString::from("--env"));
+        args.push(OsString::from(format!("{key}={effective}")));
+    }
+
+    args.push(OsString::from(container.image));
+    args.push(OsString::from(CONTAINER_EXEC_HELPER_PATH));
+    args.push(OsString::from(EXEC_WAIT_SUBCOMMAND));
+    args.push(OsString::from(CONTAINER_STATUS_PATH));
+    args.push(OsString::from("--"));
+    for arg in argv {
+        args.push(OsString::from(arg));
+    }
+    Ok(args)
+}
+
+fn mount_legacy_toolchain(
+    args: &mut Vec<OsString>,
+    home: &Path,
+    backing_cargo_home: &Path,
+) -> Result<()> {
     // Never bind-mount the host `~/.cargo` directory itself: mount the single
     // volume-wide Barge-managed Cargo home (`barged/cargo-home/shared`)
     // read-write at `$HOME/.cargo` and bind-mount only the enumerated
@@ -433,9 +485,8 @@ pub(crate) fn build_podman_run_args(
     // host `~/.cargo`, and keeps existing credentials, atomic replacements, and
     // newly created `credentials.*` variants outside the container's mount
     // namespace.
-    let cargo_home = container.host_env.home.join(".cargo");
+    let cargo_home = home.join(".cargo");
     if cargo_home.is_dir() {
-        let backing_cargo_home = container.shared_cargo_home;
         fs::create_dir_all(backing_cargo_home).map_err(|error| {
             Error::new(format!(
                 "cannot create shared container Cargo home {}: {error}",
@@ -500,35 +551,16 @@ pub(crate) fn build_podman_run_args(
         for name in mount_names {
             let target = cargo_home.join(&name);
             if target.exists() {
-                push_volume_mount(&mut args, &target, false);
+                push_volume_mount(args, &target, false);
             }
         }
     }
 
-    let rustup_home = container.host_env.home.join(".rustup");
+    let rustup_home = home.join(".rustup");
     if rustup_home.exists() {
-        push_volume_mount(&mut args, &rustup_home, false);
+        push_volume_mount(args, &rustup_home, false);
     }
-
-    for (key, value) in env {
-        let effective = if key == "PATH" {
-            container_path(value)
-        } else {
-            value.clone()
-        };
-        args.push(OsString::from("--env"));
-        args.push(OsString::from(format!("{key}={effective}")));
-    }
-
-    args.push(OsString::from(container.image));
-    args.push(OsString::from(CONTAINER_EXEC_HELPER_PATH));
-    args.push(OsString::from(EXEC_WAIT_SUBCOMMAND));
-    args.push(OsString::from(CONTAINER_STATUS_PATH));
-    args.push(OsString::from("--"));
-    for arg in argv {
-        args.push(OsString::from(arg));
-    }
-    Ok(args)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,15 +731,8 @@ fn child_exited(child: &mut Child) -> bool {
 }
 
 /// Environment variables owned by the executor; callers cannot override them.
-pub(crate) const RESERVED_ENV_VARS: &[&str] = &[
-    "CARGO_TARGET_DIR",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
-    "HOME",
-    "PATH",
-    "USER",
-];
+const RESERVED_ENV_VARS: &[&str] = &["TMPDIR", "TMP", "TEMP", "HOME", "PATH", "USER"];
+const LEGACY_TARGET_VAR: &str = "CARGO_TARGET_DIR";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERM_GRACE: Duration = Duration::from_millis(500);
@@ -767,7 +792,31 @@ pub(crate) enum ToolchainFailure {
 }
 
 /// Validate the caller's environment allowlist before starting a run.
-pub(crate) fn validate_caller_env(env: &BTreeMap<String, String>) -> Result<()> {
+pub(crate) fn validate_caller_env(
+    env: &BTreeMap<String, String>,
+    version: RunVersion,
+) -> Result<()> {
+    validate_env(env, |key| {
+        RESERVED_ENV_VARS.contains(&key)
+            || match version {
+                RunVersion::V1 => key == LEGACY_TARGET_VAR,
+                RunVersion::V2 => PLACE_VARS.contains(&key),
+            }
+    })
+}
+
+/// Operators can choose the tool path. Places and execution identity are fixed.
+pub(crate) fn validate_operator_env(env: &BTreeMap<String, String>) -> Result<()> {
+    validate_env(env, |key| {
+        key != "PATH"
+            && (RESERVED_ENV_VARS.contains(&key)
+                || PLACE_VARS.contains(&key)
+                || key == LEGACY_TARGET_VAR)
+    })
+    .map_err(|error| Error::new(format!("runs.env: {error}")))
+}
+
+fn validate_env(env: &BTreeMap<String, String>, is_reserved: impl Fn(&str) -> bool) -> Result<()> {
     for (key, value) in env {
         if key.is_empty() || key.contains('=') || key.contains('\0') {
             return Err(Error::new(format!("invalid environment key {key:?}")));
@@ -777,7 +826,7 @@ pub(crate) fn validate_caller_env(env: &BTreeMap<String, String>) -> Result<()> 
                 "environment variable {key:?} contains a NUL byte"
             )));
         }
-        if RESERVED_ENV_VARS.contains(&key.as_str()) {
+        if is_reserved(key) {
             return Err(Error::new(format!(
                 "environment variable {key:?} is managed by barged and cannot be overridden"
             )));
@@ -787,47 +836,57 @@ pub(crate) fn validate_caller_env(env: &BTreeMap<String, String>) -> Result<()> 
 }
 
 /// Build the sanitized environment map for a run inside `build_root`.
-pub(crate) fn build_run_env(
+pub(super) fn build_run_env(
     host: &HostEnv,
     caller_env: &BTreeMap<String, String>,
+    operator_env: &BTreeMap<String, String>,
     build_root: &Path,
+    places: Option<&RunPlaces>,
     git_https_rewrite: bool,
     git_https_rewrite_hosts: &[String],
 ) -> Result<BTreeMap<String, String>> {
-    validate_caller_env(caller_env)?;
-    let target_dir = build_root.join("target");
-    let tmp_dir = build_root.join("tmp");
-    fs::create_dir_all(&target_dir).map_err(|error| {
-        Error::new(format!(
-            "cannot create target directory {}: {error}",
-            target_dir.display()
-        ))
-    })?;
-    fs::create_dir_all(&tmp_dir).map_err(|error| {
-        Error::new(format!(
-            "cannot create tmp directory {}: {error}",
-            tmp_dir.display()
-        ))
-    })?;
-
     let mut env = caller_env.clone();
     env.insert("HOME".to_string(), host.home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), host.path_with_cargo_bin());
     env.insert("USER".to_string(), host.user.clone());
-    env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        target_dir.to_string_lossy().into_owned(),
-    );
-    let tmp_str = tmp_dir.to_string_lossy().into_owned();
+    let tmp_str = if let Some(places) = places {
+        env.insert("PATH".to_string(), host.path.clone());
+        for (key, path) in PLACE_VARS
+            .into_iter()
+            .zip(places.directories(&build_root.join("checkout")))
+        {
+            env.insert(key.to_string(), path.to_string_lossy().into_owned());
+        }
+        places.scratch.path().to_string_lossy().into_owned()
+    } else {
+        let target_dir = build_root.join("target");
+        let tmp_dir = build_root.join("tmp");
+        for (label, dir) in [("target", &target_dir), ("tmp", &tmp_dir)] {
+            fs::create_dir_all(dir).map_err(|error| {
+                Error::new(format!(
+                    "cannot create {label} directory {}: {error}",
+                    dir.display()
+                ))
+            })?;
+        }
+        env.insert("PATH".to_string(), host.path_with_cargo_bin());
+        env.insert(
+            LEGACY_TARGET_VAR.to_string(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        tmp_dir.to_string_lossy().into_owned()
+    };
     env.insert("TMPDIR".to_string(), tmp_str.clone());
     env.insert("TMP".to_string(), tmp_str.clone());
     env.insert("TEMP".to_string(), tmp_str);
+    env.extend(operator_env.clone());
 
     if git_https_rewrite {
-        env.insert(
-            "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
-            "true".to_string(),
-        );
+        if places.is_none() {
+            env.insert(
+                "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
+                "true".to_string(),
+            );
+        }
         let entries = git_https_rewrite_hosts
             .iter()
             .flat_map(|host| {
@@ -1362,34 +1421,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn builds_github_https_rewrite_environment_by_default() {
-        let temp = TempDir::new("barged-run-env-defaults").unwrap();
-        let hosts = vec!["github.com".to_string()];
-        let env = build_run_env(
-            &host_env(&temp),
+    fn legacy_run_env(
+        host: &HostEnv,
+        caller_env: &BTreeMap<String, String>,
+        build_root: &Path,
+        git_https_rewrite: bool,
+        git_https_rewrite_hosts: &[String],
+    ) -> Result<BTreeMap<String, String>> {
+        build_run_env(
+            host,
+            caller_env,
             &BTreeMap::new(),
-            &temp.child("build"),
-            true,
-            &hosts,
+            build_root,
+            None,
+            git_https_rewrite,
+            git_https_rewrite_hosts,
         )
-        .unwrap();
+    }
 
-        assert_eq!(env.get("CARGO_NET_GIT_FETCH_WITH_CLI").unwrap(), "true");
-        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "2");
-        assert_eq!(
-            env.get("GIT_CONFIG_KEY_0").unwrap(),
-            "url.https://github.com/.insteadOf"
-        );
-        assert_eq!(
-            env.get("GIT_CONFIG_VALUE_0").unwrap(),
-            "ssh://git@github.com/"
-        );
-        assert_eq!(
-            env.get("GIT_CONFIG_KEY_1").unwrap(),
-            "url.https://github.com/.insteadOf"
-        );
-        assert_eq!(env.get("GIT_CONFIG_VALUE_1").unwrap(), "git@github.com:");
+    #[test]
+    fn preserves_the_legacy_run_environment_with_git_https_rewriting() {
+        let temp = TempDir::new("barged-run-env-defaults").unwrap();
+        let host = host_env(&temp);
+        let build = temp.child("build");
+        let hosts = vec!["github.com".to_string()];
+        let env = legacy_run_env(&host, &BTreeMap::new(), &build, true, &hosts).unwrap();
+        let tmp = build.join("tmp").display().to_string();
+        let expected = BTreeMap::from([
+            ("CARGO_NET_GIT_FETCH_WITH_CLI".into(), "true".into()),
+            (
+                "CARGO_TARGET_DIR".into(),
+                build.join("target").display().to_string(),
+            ),
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            (
+                "GIT_CONFIG_KEY_0".into(),
+                "url.https://github.com/.insteadOf".into(),
+            ),
+            (
+                "GIT_CONFIG_KEY_1".into(),
+                "url.https://github.com/.insteadOf".into(),
+            ),
+            ("GIT_CONFIG_VALUE_0".into(), "ssh://git@github.com/".into()),
+            ("GIT_CONFIG_VALUE_1".into(), "git@github.com:".into()),
+            ("HOME".into(), host.home.display().to_string()),
+            (
+                "PATH".into(),
+                format!("{}/.cargo/bin:/usr/bin:/bin", host.home.display()),
+            ),
+            ("USER".into(), "barged-test".into()),
+            ("TMPDIR".into(), tmp.clone()),
+            ("TMP".into(), tmp.clone()),
+            ("TEMP".into(), tmp),
+        ]);
+        assert_eq!(env, expected);
     }
 
     #[test]
@@ -1404,7 +1489,7 @@ mod tests {
             ("GIT_CONFIG_VALUE_0".to_string(), "store".to_string()),
         ]);
         let hosts = vec!["github.com".to_string()];
-        let env = build_run_env(
+        let env = legacy_run_env(
             &host_env(&temp),
             &caller_env,
             &temp.child("build"),
@@ -1438,7 +1523,7 @@ mod tests {
             ),
             ("GIT_CONFIG_VALUE_0".to_string(), "main".to_string()),
         ]);
-        let env = build_run_env(
+        let env = legacy_run_env(
             &host_env(&temp),
             &caller_env,
             &temp.child("build"),
@@ -1457,7 +1542,7 @@ mod tests {
     fn invalid_caller_git_config_count_is_refused() {
         let temp = TempDir::new("barged-run-env-invalid-count").unwrap();
         let caller_env = BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), "many".to_string())]);
-        let error = build_run_env(
+        let error = legacy_run_env(
             &host_env(&temp),
             &caller_env,
             &temp.child("build"),
@@ -1526,7 +1611,7 @@ mod tests {
         caller_env.insert("FOO".to_string(), "bar".to_string());
         caller_env.insert("RUSTUP_TOOLCHAIN".to_string(), "1.97.1".to_string());
         let run_env =
-            build_run_env(&host_env, &caller_env, &build_root, false, &[]).expect("build run env");
+            legacy_run_env(&host_env, &caller_env, &build_root, false, &[]).expect("build run env");
 
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
@@ -1536,7 +1621,8 @@ mod tests {
             name: container_name("run_42", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: Some(&mirror_dir),
             exec_helper: &helper,
             cred_socket: None,
@@ -1684,7 +1770,7 @@ mod tests {
             transient_units: false,
         };
         let run_env =
-            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+            legacy_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
         let status_path = container_status_path(&build_root, "barge-run-cmd-unreadable");
@@ -1693,7 +1779,8 @@ mod tests {
             name: container_name("unreadable", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
@@ -2100,7 +2187,7 @@ exit 1
         write_run_podman(&bin_dir, &state);
         let host_env = run_host(&temp, &bin_dir);
         let run_env =
-            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+            legacy_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
         let container = ContainerRun {
@@ -2108,7 +2195,8 @@ exit 1
             name: container_name(request_id, ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
@@ -2202,7 +2290,7 @@ exit 1
         write_run_podman(&bin_dir, &state);
         let host_env = run_host(&temp, &bin_dir);
         let run_env =
-            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+            legacy_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
         let container = ContainerRun {
@@ -2210,7 +2298,8 @@ exit 1
             name: container_name("late-1", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
@@ -2253,7 +2342,7 @@ exit 1
         fs::write(state.join("stuck"), "").expect("stuck marker");
         let host_env = run_host(&temp, &bin_dir);
         let run_env =
-            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+            legacy_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
         let container = ContainerRun {
@@ -2261,7 +2350,8 @@ exit 1
             name: container_name("stuck-1", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
@@ -2422,7 +2512,7 @@ exit 0
             transient_units: false,
         };
         let run_env =
-            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+            legacy_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
         let shared_cargo = temp.child("cargo-home/shared");
         let container = ContainerRun {
@@ -2430,7 +2520,8 @@ exit 0
             name: container_name("direct-1", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
-            shared_cargo_home: &shared_cargo,
+            storage: ContainerStorage::Legacy(&shared_cargo),
+            offline: false,
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,

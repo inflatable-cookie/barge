@@ -599,6 +599,52 @@ mod tests {
     }
 
     #[test]
+    fn run_start_preserves_legacy_wire_bytes_and_explicitly_opts_in_to_v2() {
+        use barge::run::{RunOwner, RunVersion};
+        let mut request = RunStartRequest::new(
+            "run",
+            "repo",
+            "base",
+            "tree",
+            vec!["check".into()],
+            Default::default(),
+            1_000,
+            0,
+            RunOwner::Worktree("worktree".into()),
+        );
+        let legacy = concat!(
+            r#"{"schema":"barge.run-start-request/1","request_id":"run","repo":"repo","#,
+            r#""base":"base","expected_tree":"tree","command":["check"],"env":{},"#,
+            r#""budget_ms":1000,"slot":0,"owner":{"worktree":"worktree"}}"#,
+        );
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+        assert_eq!(
+            serde_json::from_str::<RunStartRequest>(legacy).unwrap(),
+            request
+        );
+        let mut json = serde_json::to_value(&request).unwrap();
+        json["version"] = 1.into();
+        assert_eq!(
+            serde_json::from_value::<RunStartRequest>(json.clone()).unwrap(),
+            request
+        );
+        json["version"] = 3.into();
+        assert!(serde_json::from_value::<RunStartRequest>(json).is_err());
+
+        request.version = RunVersion::V2;
+        request.prepare = Some(vec!["fetch".into()]);
+        request.command_offline = true;
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["prepare"], serde_json::json!(["fetch"]));
+        assert_eq!(json["command_offline"], true);
+        assert_eq!(
+            serde_json::from_value::<RunStartRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    #[test]
     fn run_protocol_documents_round_trip_with_schema() {
         use barge::run::{
             AreaUse, LogRef, Platform, RunOutcome, RunOwner, RunResult, RunSourceMode, RunStage,
@@ -650,6 +696,7 @@ mod tests {
             started_ms: 1_000,
             finished_ms: 2_500,
             waking_ms: None,
+            failed_stage: None,
             outcome: RunOutcome::Exited { code: 0 },
             log: LogRef {
                 digest: "sha256:1234".to_string(),
