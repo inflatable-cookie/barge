@@ -272,8 +272,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   the daemon reports `user_active_source: "idle_monitor"` to stay within the
   existing enum set and adds `user_active_via: "presence_file"` for the
   precise origin. User activity is
-  true only when a seated graphical logind session is active and unlocked
-  (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
+  true when a live client hold exists, or when a seated graphical logind session
+  is active and unlocked (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
   minutes (or when `presence` is configured and a fresh presence file reports
   `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
@@ -305,6 +305,42 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   values known to pre-#196 clients; newer clients treat later values as
   `unknown`. The daemon's default port is
   `9777`, and a registered machine records its own `daemon_port`.
+
+### Client presence holds
+
+A presence hold makes the machine report its user as active to every client;
+an operator hold blocks new leases only on the initiating account
+([runs](runs.md#machine-leases)). `barge machine presence hold <machine>
+[--for 3m] [--reason TEXT]` sets or refreshes this client's hold (default three
+minutes); `barge machine presence release <machine>` releases it. `machine
+status` shows the live hold with the latest expiry. Holds are in memory, are
+independent per authenticated client, and disappear on daemon restart. A locked
+or idle desktop does not clear them. They affect activity reporting only: they
+neither change power nor cancel an already running run.
+
+The endpoints use the same LAN HMAC or tailnet authentication as other client
+endpoints. Sign the exact JSON body bytes and request path using the existing
+LAN signing rules above. `POST /v1/presence/hold` accepts exactly
+`{"ttl_s":180,"reason":"streaming"}`: `ttl_s` is an integer from 30 through
+900 inclusive, and `reason` is a UTF-8 string of at most 200 bytes with no
+control characters (it may be empty). A successful request returns HTTP 200,
+`{"schema":"barge.presence-result/1","until_unix_ms":180000}` with the actual
+expiry in Unix milliseconds. `POST /v1/presence/release` takes `{}` and returns
+HTTP 200 `{"schema":"barge.presence-result/1","until_unix_ms":null}` even if
+there was no hold. Invalid input returns HTTP 400 with
+`{"schema":"barge.daemon-error/1","error":"bad_request","message":"..."}`;
+invalid TTL has message `ttl_s must be between 30 and 900`. Authentication
+failures return 401 or 403 in the same error envelope. Unsupported methods
+return 405 and oversized bodies 413 in that envelope; error messages explain
+the refusal.
+
+When any hold is live, the opt-in `load` block reports `user_active: true`,
+`user_active_source: "idle_monitor"` (an existing enum value for older clients),
+`user_active_via: "hold"`, and `presence_hold: {"until_unix_ms":180000,
+"reason":"streaming","client":"deck"}`. The displayed hold has the latest
+expiry. Expired holds are excluded on every state read, independent of the
+five-second desktop load cache. Old clients ignore the additive fields and see
+an activity source they already understand.
 
 ### Desktop presence files
 

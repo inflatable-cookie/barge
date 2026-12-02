@@ -280,6 +280,9 @@ evidence that a reservation has ended. It uses the same
 An absent or mismatched registered volume for a missing checkout, or
 uncertain owner or hold evidence, keeps the lease reserved for cleanup.
 
+A presence hold makes the machine report its user as active to every client, so
+placement skips it when `when_user_active` is `skip`; an already running run
+continues. An operator hold blocks new leases only on the initiating account.
 `barge machine hold <id> [--reason TEXT]` blocks new leases on a machine and
 lets current leases finish. `barge machine release <id>` clears the operator
 hold. `barge run status [--json]` shows the account's leases and holds.

@@ -37,7 +37,7 @@ pub struct MachineLoad {
     /// 1-minute load average divided by online CPU cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_per_core: Option<f64>,
-    /// True when a seated graphical session is active, unlocked and not idle.
+    /// True when a client hold is live or an unlocked graphical session is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_active: Option<bool>,
     /// Evidence source for `user_active`; `unknown` means the daemon could not determine it.
@@ -46,6 +46,29 @@ pub struct MachineLoad {
     /// More precise origin of `user_active_source`, such as `presence_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_active_via: Option<String>,
+    /// The live client hold with the latest expiry, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_hold: Option<PresenceHold>,
+}
+
+/// A client presence hold reported in the load block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceHold {
+    /// Expiry in Unix milliseconds.
+    pub until_unix_ms: u64,
+    /// Client-supplied explanation.
+    pub reason: String,
+    /// Authenticated client name.
+    pub client: String,
+}
+
+/// Result of setting or releasing the caller's presence hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceResult {
+    /// Response schema.
+    pub schema: String,
+    /// Expiry of the caller's hold, or null after release.
+    pub until_unix_ms: Option<u64>,
 }
 
 impl MachineLoad {

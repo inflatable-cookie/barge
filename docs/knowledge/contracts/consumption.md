@@ -114,6 +114,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
 | `barge.machine-client-revoked/1` | `machine_name: string`, `client_id: string` | machine revoke |
 | `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?`, `wake_timeout_s: int?` | machine status; wake fields are null when no override is configured |
+| `barge.machine-presence/1` | `machine_name: string`, `until_unix_ms: int?` | set or release this client's presence hold |
 | `barge.machine-held/1` | `machine_id: string`, `reason: string?` | machine hold |
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |

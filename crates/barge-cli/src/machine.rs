@@ -15,7 +15,7 @@ use crate::args::{expect_no_positionals, Options};
 use crate::human;
 use crate::output::document;
 
-const VERBS: &str = "discover, add, set, list, remove, wake, pair, unpair, clients, revoke, status, hold, release, sleep, restart, shutdown or cancel";
+const VERBS: &str = "discover, add, set, list, remove, wake, pair, unpair, clients, revoke, status, hold, release, presence, sleep, restart, shutdown or cancel";
 const PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(125);
 
@@ -102,6 +102,7 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
         "clients" => clients(rest, json, env),
         "revoke" => revoke(rest, json, env),
         "status" => status(rest, json, env),
+        "presence" => presence(rest, json, env),
         "hold" => hold(rest, json),
         "release" => release(rest, json),
         "sleep" => machine_power(PowerActionKind::Sleep, rest, json, env),
@@ -112,6 +113,76 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
             "unknown machine command {other:?}; use {VERBS}"
         ))),
     }
+}
+
+fn presence<S: DatagramSender, B: MdnsBrowser>(
+    rest: &[String],
+    json: bool,
+    env: &Env<'_, S, B>,
+) -> Result<()> {
+    let (command, args) = rest
+        .split_first()
+        .ok_or_else(|| Error::usage("machine presence needs hold or release"))?;
+    let is_hold = match command.as_str() {
+        "hold" => true,
+        "release" => false,
+        _ => return Err(Error::usage("machine presence needs hold or release")),
+    };
+    let options = if is_hold {
+        Options::parse(args, &["for", "reason"], &[])?
+    } else {
+        Options::parse(args, &[], &[])?
+    };
+    let name = options.single("machine presence", "name")?;
+    let ttl = match options.get("for") {
+        None => 180,
+        Some(value) => {
+            let (number, multiplier) = if let Some(n) = value.strip_suffix('m') {
+                (n, 60_u64)
+            } else if let Some(n) = value.strip_suffix('s') {
+                (n, 1)
+            } else {
+                (value.as_str(), 1)
+            };
+            number
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(multiplier))
+                .filter(|n| (30..=900).contains(n))
+                .ok_or_else(|| Error::usage("--for must be 30-900 seconds (for example 3m)"))?
+        }
+    };
+    let reason = options.get("reason").unwrap_or_default();
+    let registry = (env.discover)()?;
+    let machine = registry.get(&name).map_err(machine_error)?;
+    let reached = machine_link(&registry, &machine)?
+        .run(|client| {
+            if is_hold {
+                client.presence_hold(Duration::from_secs(ttl), &reason)
+            } else {
+                client.presence_release()
+            }
+        })
+        .map_err(machine_error)?;
+    remember_route(&registry, machine.name(), reached.path)?;
+    if json {
+        document(
+            "barge.machine-presence/1",
+            vec![
+                ("machine_name", json!(machine.name())),
+                ("until_unix_ms", json!(reached.value.until_unix_ms)),
+            ],
+        )?;
+    } else if let Some(until) = reached.value.until_unix_ms {
+        println!(
+            "presence held on {} until {} local",
+            machine.name(),
+            human::local_clock(until)
+        );
+    } else {
+        println!("presence released on {}", machine.name());
+    }
+    Ok(())
 }
 
 fn hold(rest: &[String], json: bool) -> Result<()> {
@@ -855,6 +926,14 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
             }
         }
         if let Some(load) = state.load {
+            if let Some(hold) = &load.presence_hold {
+                println!(
+                    "  presence hold: {} ({}) until {} local",
+                    hold.client,
+                    hold.reason,
+                    human::local_clock(hold.until_unix_ms)
+                );
+            }
             let mut details = Vec::new();
             if let Some(bytes) = load.mem_available_bytes {
                 details.push(format!("{} available", human::format_size(bytes)));

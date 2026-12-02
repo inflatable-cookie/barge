@@ -697,6 +697,16 @@ fn every_documented_success_document_matches_its_commands_output() {
             r#"{"schema":"barge.clients/1","clients":[{"id":"cid-1","name":"MacBook","paired_at_unix_ms":42}]}"#,
         ),
         (
+            "/v1/presence/hold",
+            200,
+            r#"{"schema":"barge.presence-result/1","until_unix_ms":180000}"#,
+        ),
+        (
+            "/v1/presence/release",
+            200,
+            r#"{"schema":"barge.presence-result/1","until_unix_ms":null}"#,
+        ),
+        (
             "/v1/power/cancel",
             200,
             r#"{"schema":"barge.power-cancel-result/1","cancelled":true}"#,
@@ -731,6 +741,17 @@ fn every_documented_success_document_matches_its_commands_output() {
     parse_document(&unpaired);
     parse_document(&fixture.json(&["machine", "wake", "pc"]));
     parse_document(&fixture.json(&["machine", "status", "pc"]));
+    parse_document(&fixture.json(&[
+        "machine",
+        "presence",
+        "hold",
+        "pc",
+        "--for",
+        "3m",
+        "--reason",
+        "streaming",
+    ]));
+    parse_document(&fixture.json(&["machine", "presence", "release", "pc"]));
     parse_document(&fixture.json(&["machine", "sleep", "pc"]));
     parse_document(&fixture.json(&["machine", "cancel", "pc"]));
     parse_document(&fixture.json(&["machine", "remove", "pc"]));
