@@ -400,11 +400,8 @@ impl Daemon {
         if let Some(config_dir) = config.config_dir() {
             runs_manager = runs_manager.with_config_dir(config_dir.to_path_buf());
         }
-        let state = DaemonState::open(
-            state_dir,
-            config.key_path().as_deref(),
-            clock.now_unix_ms(),
-        )?;
+        let state =
+            DaemonState::open(state_dir, config.key_path().as_deref(), clock.now_unix_ms())?;
         let runs = Arc::new(runs_manager);
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
