@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.barge.barged.managed</string>
+
+  <key>UserName</key>
+  <string>barge</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/barged</string>
+    <string>--config</string>
+    <string>/var/lib/barge/.config/barged/config.json</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/var/lib/barge</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardErrorPath</key>
+  <string>/var/lib/barge/barged.log</string>
+</dict>
+</plist>

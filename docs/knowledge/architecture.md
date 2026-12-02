@@ -362,11 +362,10 @@ See [volume registration](resources.md#volume-registration) for its mount limits
 
 `barged` runs on Linux and macOS. Its power backend is logind over D-Bus, so
 sleep, restart and shutdown exist only on Linux. On macOS the daemon serves
-state, pairing and [remote runs](runs.md#remote-execution) as a launchd user
-agent ([install guide](../install-barged.md#macos-guest)). Both power endpoints
-answer `501 unsupported`, because a macOS guest is started and stopped from the
-host. mDNS advertisement and desktop notifications are Linux-only, so a macOS
-guest is registered by address. The daemon and its tests build and run on macOS.
+state, pairing and [remote runs](runs.md#remote-execution). The [install
+guide](../install-barged.md#run-modes) covers the managed LaunchDaemon and
+workstation LaunchAgent. macOS machines can be registered by address because
+mDNS advertisement and desktop notifications are Linux-only.
 
 ## Testing
 

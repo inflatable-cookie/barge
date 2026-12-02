@@ -18,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{
-    Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunOutcome,
-    RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage, RunVersion,
+    Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunMode,
+    RunOutcome, RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage, RunVersion,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
@@ -221,6 +221,7 @@ impl TestServer {
         Self::start_with_run_config(
             RunsConfig {
                 enabled: runs_enabled,
+                mode: runs_enabled.then_some(RunMode::Managed),
                 volume: runs_enabled.then(|| "Builds".to_string()),
                 log_retention_s,
                 outputs_max_bytes,
@@ -1973,6 +1974,7 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
         "state_dir": state_dir,
         "runs": {
             "enabled": true,
+            "mode": "managed",
             "volume": "Builds",
             "barge_state_dir": barge_state,
         }
@@ -2202,6 +2204,7 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     let server = TestServer::start_with_run_config(
         RunsConfig {
             enabled: true,
+            mode: Some(RunMode::Managed),
             volume: Some("Builds".into()),
             env: BTreeMap::from([
                 ("PATH".into(), "/opt/run-tools:/usr/bin:/bin".into()),
@@ -2226,6 +2229,14 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     upload_bundle(&server, "seed-generic", repo, &fixture);
 
     let mut request = sleep_run("generic-places", repo, &fixture, 0, 10_000);
+    request.required_labels.push("not-configured".into());
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        serde_json::from_str::<DaemonError>(&body).unwrap().error,
+        "labels_mismatch"
+    );
+    request.required_labels.clear();
     request.version = RunVersion::V2;
     request.env.insert("OPERATOR_VALUE".into(), "caller".into());
     request.prepare = Some(shell_argv(
@@ -2290,6 +2301,7 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     let scratch = command_output.strip_prefix("command\n").unwrap().trim_end();
     let result = server.wait_for_result(&request.request_id);
     assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result.mode, Some(RunMode::Managed));
     assert_eq!(result.failed_stage, None);
     assert!(result.toolchain.is_none());
     assert!(Path::new(scratch).starts_with(&server.volume_mount));

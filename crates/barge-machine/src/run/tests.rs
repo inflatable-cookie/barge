@@ -125,6 +125,8 @@ impl Fake {
                 outputs: Vec::new(),
                 source_mode: None,
                 image: None,
+                mode: None,
+                labels: Vec::new(),
             },
         )
     }
@@ -1674,6 +1676,8 @@ fn final_result_shell() -> RunResult {
         outputs: Vec::new(),
         source_mode: None,
         image: None,
+        mode: None,
+        labels: Vec::new(),
     }
 }
 

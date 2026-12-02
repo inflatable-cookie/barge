@@ -792,6 +792,8 @@ fn local_result_round_trips_as_a_signalled_run() {
         outputs: Vec::new(),
         source_mode: Some(RunSourceMode::Bundle),
         image: None,
+        mode: None,
+        labels: Vec::new(),
     };
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(
@@ -1445,7 +1447,83 @@ impl barge::run::RemoteStateProbe for MapProbe {
 }
 
 fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
-    barge::run::RemoteLiveState::Awake { load: Some(load) }
+    barge::run::RemoteLiveState::Awake {
+        load: Some(load),
+        labels: Vec::new(),
+    }
+}
+
+#[test]
+fn placement_requires_every_label_even_for_display_runs() {
+    use barge::run::{CandidateStatus, RemoteLiveState};
+
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[
+            json!({"machine": "partial", "platform": "macos-arm64", "max": 3, "capabilities": {"display": true}}),
+            json!({"machine": "asleep", "platform": "macos-arm64", "max": 2, "capabilities": {"display": true}}),
+            json!({"machine": "match", "platform": "macos-arm64", "max": 1, "capabilities": {"display": true}}),
+        ],
+    );
+    let probe = MapProbe::from_entries([
+        (
+            "partial",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: vec!["Clang".into(), "fast".into()],
+            },
+        ),
+        ("asleep", RemoteLiveState::Asleep),
+        (
+            "match",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: vec!["fast".into(), "clang".into(), "extra".into()],
+            },
+        ),
+    ]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.needs.labels = vec!["clang".into(), "fast".into()];
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap()
+    else {
+        panic!("the target carrying both labels must be selected");
+    };
+    assert_eq!(machine, "match");
+    for name in ["partial", "asleep"] {
+        assert!(candidates.iter().any(|candidate| {
+            candidate.target == name && candidate.status == CandidateStatus::Skipped
+        }));
+    }
+
+    requested.needs.display = true;
+    let Resolution::Remote { lease, .. } = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe)
+        .unwrap()
+    else {
+        panic!("display requests must also check labels");
+    };
+    assert_eq!(lease.machine(), "match");
+    fixture.barge.machine_return(lease.id()).unwrap();
+
+    requested.needs.display = false;
+    requested.needs.labels.push("missing".into());
+    declare_profile(&fixture);
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview_with_probe(&requested, &probe)
+            .unwrap(),
+        RunPreview::Denied { .. }
+    ));
 }
 
 #[test]
@@ -1816,8 +1894,20 @@ fn daemon_without_load_block_places_by_slots_alone() {
     let requested = request(&fixture, PlatformConstraint::Any);
 
     let probe = MapProbe::from_entries([
-        ("old-a", RemoteLiveState::Awake { load: None }),
-        ("old-b", RemoteLiveState::Awake { load: None }),
+        (
+            "old-a",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+            },
+        ),
+        (
+            "old-b",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+            },
+        ),
     ]);
     let preview = fixture
         .barge
@@ -1984,6 +2074,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
             self.entered.wait();
             self.release.wait();
             RemoteLiveState::Awake {
+                labels: Vec::new(),
                 load: Some(RemoteLoad {
                     mem_available_bytes: Some(20 * common::GIB),
                     ..Default::default()
@@ -2074,8 +2165,20 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
     // 1. Two older daemons omitting `load` -> declaration order wins.
     let requested = request(&fixture, PlatformConstraint::Any);
     let old_probe = MapProbe::from_entries([
-        ("smaller-first", RemoteLiveState::Awake { load: None }),
-        ("bigger-second", RemoteLiveState::Awake { load: None }),
+        (
+            "smaller-first",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+            },
+        ),
+        (
+            "bigger-second",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+            },
+        ),
     ]);
     let preview = fixture
         .barge
@@ -2202,6 +2305,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 self.other_entered.wait();
                 self.other_release.wait();
                 return RemoteLiveState::Awake {
+                    labels: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2212,6 +2316,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
             if machine == "bazzite" {
                 self.bazzite_probes.fetch_add(1, Ordering::SeqCst);
                 return RemoteLiveState::Awake {
+                    labels: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2290,7 +2395,13 @@ fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
     // `load`, while `sleeper` is asleep with the warm same-repo slot.
     // Slot-only placement must preserve warm-slot preference (`sleeper`).
     let probe = MapProbe::from_entries([
-        ("old-awake", RemoteLiveState::Awake { load: None }),
+        (
+            "old-awake",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+            },
+        ),
         ("sleeper", RemoteLiveState::Asleep),
     ]);
     let preview = fixture

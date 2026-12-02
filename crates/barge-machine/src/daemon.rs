@@ -206,6 +206,12 @@ impl DaemonClient {
         self.decode(status, &body, STATE_SCHEMA)
     }
 
+    /// `GET /v1/state?load=1&runs=1`, including load and run metadata.
+    pub fn state_with_runs(&self) -> Result<State> {
+        let (status, body) = self.get("/v1/state?load=1&runs=1", true)?;
+        self.decode(status, &body, STATE_SCHEMA)
+    }
+
     /// `POST /v1/power`.
     pub fn power(&self, action: PowerActionKind, delay_s: u32) -> Result<PowerResult> {
         if delay_s > MAX_POWER_DELAY_S {
