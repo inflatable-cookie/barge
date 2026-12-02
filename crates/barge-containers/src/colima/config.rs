@@ -25,6 +25,14 @@ impl Colima {
     /// else it holds. An undeclared profile is left alone. A new profile gets
     /// its disk. An existing one keeps its disk, because a disk can only grow.
     /// macOS only.
+    ///
+    /// Callers coordinating their own lifecycle must establish that the
+    /// profile is idle before writing. For normal bring-up, use
+    /// [`Colima::ensure_profile_running`], which performs its own safety checks.
+    ///
+    /// # Errors
+    /// Returns an error if the platform is unsupported or the configuration
+    /// cannot be read, parsed, or written.
     pub fn prepare(&self, profile: &str, explicit_disk_gib: Option<u64>) -> Result<(), Error> {
         self.prepare_for_os(std::env::consts::OS, profile, explicit_disk_gib)
     }
@@ -88,9 +96,9 @@ impl Colima {
     }
 
     /// Managed drift in a config's text. Only a declared profile can drift.
-    /// An absent key is not drift, because it cannot be told apart from a
-    /// profile Colima has not rewritten yet. An unreadable config is not drift
-    /// either.
+    /// An absent memory or agent-forwarding key may belong to a profile Colima
+    /// has yet to rewrite. An explicit mount list is compared to valid mounts
+    /// in the config, including an empty list when the key is absent.
     pub fn drift_in_config(
         &self,
         profile: &str,
@@ -110,8 +118,17 @@ impl Colima {
         }
         let forwarding = ["forwardAgent", "sshAgent"]
             .iter()
-            .find_map(|name| root.get(key(name)).and_then(Value::as_bool))?;
-        (!forwarding).then_some(ManagedColimaProfileDrift::SshAgentForwardingDisabled)
+            .find_map(|name| root.get(key(name)).and_then(Value::as_bool));
+        if forwarding == Some(false) {
+            return Some(ManagedColimaProfileDrift::SshAgentForwardingDisabled);
+        }
+        if let Some(expected) = &managed.mounts {
+            let actual = profile_mounts(&parsed)?;
+            if &actual != expected {
+                return Some(ManagedColimaProfileDrift::MountsDiffer);
+            }
+        }
+        None
     }
 
     /// The host directories the profile's config shares, or `None` when the
@@ -144,6 +161,18 @@ impl Colima {
         }
         if !existed {
             root.insert(key("disk"), number(plan.disk_gib));
+        }
+        if let Some(mounts) = &managed.mounts {
+            let mounts = mounts.iter().map(|mount| {
+                let mut entry = Mapping::new();
+                entry.insert(
+                    key("location"),
+                    Value::String(mount.location.to_string_lossy().into_owned()),
+                );
+                entry.insert(key("writable"), Value::Bool(mount.writable));
+                Value::Mapping(entry)
+            });
+            root.insert(key("mounts"), Value::Sequence(mounts.collect()));
         }
         // Forward the host SSH agent into the VM so the agent-socket bind
         // mount has a real source path. This matches `colima start
@@ -181,6 +210,10 @@ pub fn colima_profile_mount_inotify_in_config(config: &str) -> Option<bool> {
 /// other than the host path is refused rather than guessed at.
 pub fn colima_profile_mounts_in_config(config: &str) -> Option<Vec<ColimaProfileMount>> {
     let parsed = serde_yaml::from_str::<Value>(config).ok()?;
+    profile_mounts(&parsed)
+}
+
+fn profile_mounts(parsed: &Value) -> Option<Vec<ColimaProfileMount>> {
     let Some(entries) = parsed.get("mounts") else {
         return Some(Vec::new());
     };

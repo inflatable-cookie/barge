@@ -33,6 +33,7 @@ fn dev_profile() -> ManagedProfile {
         default_disk_gib: 300,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn release_profile() -> ManagedProfile {
         default_disk_gib: 100,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -184,7 +186,7 @@ impl ManagedProfileFixture {
         let colima_home = home.join(".colima");
         let lock_dir = colima_home.join(".effigy-profile-locks");
         fs::create_dir_all(&bin).expect("mkdir bin");
-        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&colima_home).expect("mkdir Colima home");
         let fake_colima = bin.join("colima");
         fs::write(
             &fake_colima,
@@ -432,7 +434,10 @@ fn degraded_start_refuses_when_the_repair_command_cannot_run() {
         ColimaAdviceMode::Interactive,
         || {
             calls.borrow_mut().push("repair");
-            Err("colima ssh exited unsuccessfully: not running".to_owned())
+            Err(ColimaError::CommandFailed {
+                operation: "colima SSH-agent symlink repair",
+                code: Some(1),
+            })
         },
         |_| Ok(()),
         || {
@@ -444,7 +449,7 @@ fn degraded_start_refuses_when_the_repair_command_cannot_run() {
         panic!("expected a refusal");
     };
     assert_eq!(calls.into_inner(), ["repair"]);
-    assert!(message.contains("symlink repair: colima ssh exited unsuccessfully"));
+    assert!(message.contains("symlink repair: colima SSH-agent symlink repair failed"));
 }
 
 #[test]
@@ -760,6 +765,7 @@ fn buildkit_readiness_probe_uses_profile_scoped_buildctl_workers() {
             "dev",
             "--",
             "sudo",
+            "-n",
             "buildctl",
             "debug",
             "workers"
@@ -772,9 +778,11 @@ fn buildkit_readiness_probe_uses_profile_scoped_buildctl_workers() {
 fn colima_starts_use_neutral_host_environment() {
     let fixture = ManagedProfileFixture::new();
     let colima = fixture.colima();
-    colima
-        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
-        .expect("start profile");
+    drop(
+        colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+            .expect("start profile"),
+    );
     let recorded =
         fs::read_to_string(fixture.root.join("start-env")).expect("recorded start environment");
     let lines: Vec<_> = recorded.lines().collect();
@@ -800,9 +808,11 @@ fn stop_fixture_profile_for_degraded_start(
     fixture: &ManagedProfileFixture,
     colima: &Colima,
 ) -> usize {
-    colima
-        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
-        .expect("create profile");
+    drop(
+        colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+            .expect("create profile"),
+    );
     fs::remove_file(fixture.root.join("running")).expect("stop the profile");
     fixture.calls().len()
 }
@@ -904,7 +914,7 @@ fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
     const MANAGED_START: &str = "start --profile dev --runtime containerd --ssh-agent --memory 32 --mount-inotify=false --dns 1.1.1.1 --dns 8.8.8.8";
 
     // Phase 1: an absent profile is created with the managed arguments.
-    let (report, _guard) = colima
+    let (report, guard) = colima
         .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect("create profile");
     assert!(report.started);
@@ -920,9 +930,11 @@ fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
         "a missing profile is created, never stopped: {calls:#?}"
     );
 
+    drop(guard);
+
     // Phase 2: a stopped profile is started, not recreated.
     fs::remove_file(fixture.root.join("running")).expect("stop the profile");
-    let (report, _guard) = colima
+    let (report, guard) = colima
         .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect("start profile");
     assert!(report.started);
@@ -938,6 +950,8 @@ fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
         !calls.iter().any(|call| call.starts_with("stop ")),
         "a stopped profile is started, never stopped or recreated: {calls:#?}"
     );
+
+    drop(guard);
 
     // Phase 3: a drifted running profile is never stopped or restarted,
     // its config is rewritten to the managed settings so the operator's own
@@ -1024,15 +1038,17 @@ fn running_release_profile_passes_at_8_gib_and_refuses_at_2_gib() {
     let colima = fixture.colima();
     fixture.write_colima_profile_config("release", "memory: 8\nforwardAgent: true\n");
 
-    colima
-        .ensure_running_managed_profile_ready("release", None, ColimaAdviceMode::Automated)
-        .expect("running release profile meets the 8 GiB floor");
+    drop(
+        colima
+            .ensure_profile_running("release", None, ColimaAdviceMode::Automated)
+            .expect("running release profile meets the 8 GiB floor"),
+    );
 
     fs::remove_file(fixture.root.join("small")).expect("set below-floor memory");
     fixture.state("under-floor");
     fixture.write_colima_profile_config("release", "memory: 2\nforwardAgent: true\n");
     let error = colima
-        .ensure_running_managed_profile_ready("release", None, ColimaAdviceMode::Automated)
+        .ensure_profile_running("release", None, ColimaAdviceMode::Automated)
         .expect_err("running release profile below the floor refuses");
     let message = error.to_string();
     assert!(message.contains("running with 2GiB RAM"), "{message}");
@@ -1056,14 +1072,16 @@ fn running_default_profile_passes_at_its_plan_and_refuses_below_it() {
         plan.memory_gib
     ));
 
-    colima
-        .ensure_running_managed_profile_ready("dev", None, ColimaAdviceMode::Automated)
-        .expect("running dev profile meets its host-derived memory plan");
+    drop(
+        colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+            .expect("running dev profile meets its host-derived memory plan"),
+    );
 
     fixture.state("under-floor");
     fixture.write_colima_config("memory: 2\nforwardAgent: true\n");
     let error = colima
-        .ensure_running_managed_profile_ready("dev", None, ColimaAdviceMode::Automated)
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect_err("running dev profile below its plan refuses");
     let message = error.to_string();
     assert!(message.contains("running with 2GiB RAM"), "{message}");
@@ -1208,7 +1226,7 @@ fn interactive_idle_running_managed_profile_migrates_mount_inotify_false() {
             "stop --profile dev",
             "start --profile dev --runtime containerd --ssh-agent --memory 32 --mount-inotify=false --dns 1.1.1.1 --dns 8.8.8.8",
             "nerdctl --profile dev -- info",
-            "ssh --profile dev -- sudo buildctl debug workers",
+            "ssh --profile dev -- sudo -n buildctl debug workers",
         ],
         "{calls:#?}"
     );
@@ -1299,7 +1317,7 @@ fn pty_opt_out_defers_running_profile_mount_inotify_migration() {
             "status --profile dev",
             "list --json",
             "nerdctl --profile dev -- info",
-            "ssh --profile dev -- sudo buildctl debug workers",
+            "ssh --profile dev -- sudo -n buildctl debug workers",
         ],
         "automated mode must not run ps -q, stop, or start: {calls:#?}"
     );
@@ -1333,7 +1351,7 @@ fn running_profile_already_mount_inotify_false_skips_ps_with_zero_extra_calls() 
             "status --profile dev",
             "list --json",
             "nerdctl --profile dev -- info",
-            "ssh --profile dev -- sudo buildctl debug workers",
+            "ssh --profile dev -- sudo -n buildctl debug workers",
         ],
         "must skip ps -q, stop, and start: {calls:#?}"
     );
@@ -1373,6 +1391,64 @@ fn running_profile_already_mount_inotify_false_skips_ps_with_zero_extra_calls() 
             .expect("read unmanaged config"),
         unmanaged_cfg
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn busy_or_locked_running_profiles_report_drift_without_rewriting_yaml() {
+    for (busy, locked, inventory_fails) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let fixture = ManagedProfileFixture::new();
+        fixture.state("listed");
+        fixture.state("running");
+        if busy {
+            fixture.state("ps-running");
+        }
+        if inventory_fails {
+            fixture.state("ps-fails");
+        }
+        let original = "# keep this comment\nmemory: 32\nforwardAgent: false\nmountInotify: false\nmounts: [/workspace:w]\n";
+        fixture.write_colima_config(original);
+        let colima = fixture.colima();
+        let legacy_guard = locked.then(|| {
+            fs::create_dir_all(&fixture.lock_dir).expect("legacy lock directory");
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(fixture.lock_dir.join("dev.lock"))
+                .expect("open legacy lock");
+            // SAFETY: the fixture holds this open descriptor until ensure completes.
+            assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) }, 0);
+            file
+        });
+
+        let (report, guard) = colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Interactive)
+            .expect("reuse the ready VM");
+        assert!(!report.started);
+        assert!(guard.is_locked());
+        assert!(
+            report.warnings.iter().any(|warning| {
+                warning.contains("SSH agent forwarding")
+                    && warning.contains("leaving colima.yaml untouched")
+            }),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(
+            fs::read_to_string(colima.config_path("dev").unwrap()).unwrap(),
+            original
+        );
+        assert!(!fixture
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("start ") || call.starts_with("stop ")));
+        drop(legacy_guard);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1424,7 +1500,7 @@ fn deferred_mount_inotify_migration_preserves_colima_yaml_on_concurrent_drift() 
     let colima = fixture.colima();
 
     let error = colima
-        .ensure_running_managed_profile_ready("dev", None, ColimaAdviceMode::Automated)
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect_err("under-floor RAM still refuses when migration is deferred");
     assert!(
         error.to_string().contains("running with 2GiB RAM"),
@@ -1972,6 +2048,10 @@ fn non_macos_host_operations_refuse_without_spawning_colima() {
     ));
     assert!(matches!(
         colima.is_running("dev"),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(matches!(
+        colima.stop_profile("dev"),
         Err(ColimaError::UnsupportedPlatform { .. })
     ));
     assert!(matches!(

@@ -15,6 +15,7 @@ pub fn parse_colima_running(stdout: &str, stderr: &str) -> bool {
 /// What a Colima status probe observed. A failed or unparsable probe is
 /// `Unavailable`, not `Stopped`, so a status probe never reads as a stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColimaObservation {
     /// The profile is running.
     Running,
@@ -26,6 +27,7 @@ pub enum ColimaObservation {
 
 /// Health of a profile, combining the inventory row with Colima's own probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColimaProfileState {
     /// Running, and the probe and SSH agree it is reachable.
     RunningReachable,
@@ -92,6 +94,7 @@ fn colima_output_is_explicitly_stopped(stdout: &str, stderr: &str) -> bool {
 /// with other callers, so the repair is always a deliberate restart, never one
 /// Barge makes on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ManagedColimaProfileDrift {
     /// SSH agent forwarding is disabled, so agent-socket bind mounts land on a
     /// path the VM does not provide.
@@ -103,6 +106,8 @@ pub enum ManagedColimaProfileDrift {
         /// Memory the plan requires.
         planned_gib: u64,
     },
+    /// The config's mounts differ from the caller's explicit mount list.
+    MountsDiffer,
 }
 
 impl ManagedColimaProfileDrift {
@@ -111,13 +116,16 @@ impl ManagedColimaProfileDrift {
     pub fn warning(self, profile: &str) -> String {
         match self {
             Self::SshAgentForwardingDisabled => format!(
-                "Colima profile `{profile}` is running without SSH agent forwarding, so SSH agent sockets bound into its containers will not reach the host agent. The managed settings were written to the profile config and the VM was not restarted, because restarting stops every stack on the profile. Restart it deliberately with `colima restart {profile}`."
+                "Colima profile `{profile}` is running without SSH agent forwarding, so SSH agent sockets bound into its containers will not reach the host agent. Restarting stops every stack on the profile. Restart it deliberately with `colima restart {profile}`."
             ),
             Self::MemoryBelowPlan {
                 actual_gib,
                 planned_gib,
             } => format!(
-                "Colima profile `{profile}` is running with {actual_gib}GiB RAM; its managed plan requires {planned_gib}GiB. The managed settings were written and the VM was not restarted. Restart it deliberately with `colima restart {profile}`."
+                "Colima profile `{profile}` is running with {actual_gib}GiB RAM. Its managed plan requires {planned_gib}GiB. Restart it deliberately with `colima restart {profile}`."
+            ),
+            Self::MountsDiffer => format!(
+                "Colima profile `{profile}` has mounts that differ from its managed plan. Apply the desired mounts with a deliberate `colima restart {profile}` after updating the config."
             ),
         }
     }

@@ -17,6 +17,7 @@ fn managed(name: &str) -> ManagedProfile {
         default_disk_gib: 100,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -107,7 +108,7 @@ fn prune_runs_through_the_colima_ssh_adapter() {
     let commands = fs::read_to_string(&log).expect("fake adapter receipt");
     let lines: Vec<&str> = commands.lines().filter(|line| !line.is_empty()).collect();
     // The adapter issues exactly one bounded call: `colima ssh --profile <p>
-    // -- sudo sh -c <script>`, for the prune of the task root. Nothing else may
+    // -- sudo -n sh -c <script>`, for the prune of the task root. Nothing else may
     // run, and the script holds the only deletion.
     let expected_script = prune_script_for(HEALTHCHECK_TASK_ROOT);
     assert_eq!(
@@ -118,6 +119,7 @@ fn prune_runs_through_the_colima_ssh_adapter() {
             PROFILE,
             "--",
             "sudo",
+            "-n",
             "sh",
             "-c",
             expected_script.as_str(),

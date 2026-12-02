@@ -15,9 +15,7 @@ use super::command::{
 };
 use super::lock::{ColimaProfileBringupGuard, ProfileLock};
 use super::ssh_agent::SshAgentSymlinkRepair;
-use super::state::{
-    classify_colima_observation, parse_colima_running, ColimaObservation, ManagedColimaProfileDrift,
-};
+use super::state::{classify_colima_observation, parse_colima_running, ColimaObservation};
 use super::{validate_profile_name, Colima};
 use crate::{Error, Invocation};
 
@@ -58,6 +56,7 @@ const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 /// A Colima lifecycle operation failed or refused. Diagnostics never include
 /// raw subprocess stdout, stderr, arguments, or environment values.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ColimaError {
     /// A lower-level specification, I/O, or subprocess error.
     Engine(Error),
@@ -85,6 +84,13 @@ pub enum ColimaError {
         operation: &'static str,
         /// Operator-facing explanation and next step.
         message: String,
+    },
+    /// An explicit lifecycle operation could not take the exclusive lock.
+    Busy {
+        /// Static operation label.
+        operation: &'static str,
+        /// Name of the locked profile.
+        profile: String,
     },
     /// A Colima command produced output that could not be parsed.
     Parse {
@@ -123,6 +129,12 @@ impl fmt::Display for ColimaError {
                 format_timeout_duration(*timeout)
             ),
             Self::Refused { operation, message } => write!(f, "{operation}: {message}"),
+            Self::Busy { operation, profile } => {
+                write!(
+                    f,
+                    "{operation}: Colima profile `{profile}` has an active lifecycle lock"
+                )
+            }
             Self::Parse { operation, detail } => write!(f, "{operation}: {detail}"),
             Self::UnsupportedPlatform { operation } => {
                 write!(f, "{operation} is only supported on macOS")
@@ -264,6 +276,7 @@ pub fn colima_profile_recovery_advice(profile: &str, mode: ColimaAdviceMode) -> 
 
 /// One row from `colima list --json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColimaProfileEntry {
     /// Profile name.
     pub name: String,
@@ -281,6 +294,7 @@ pub struct ColimaProfileEntry {
 
 /// Runtime and VM state for a named Colima profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColimaProfileInfo {
     /// Colima's profile status, compared case-insensitively with `running`.
     pub status: String,
@@ -304,6 +318,7 @@ impl ColimaProfileInfo {
 /// observed while reusing a running profile (managed drift, config-write
 /// failures, or deferred `mountInotify` migration).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColimaEnsureReport {
     /// The profile was not running (or was migrated), so this call started it.
     pub started: bool,
@@ -353,13 +368,8 @@ impl MountInotifyMigration {
 }
 
 enum EnsureProfileLock {
-    Exclusive {
-        lock: ProfileLock,
-    },
-    Shared {
-        lock: Option<ProfileLock>,
-        contended: bool,
-    },
+    Exclusive(ProfileLock),
+    Shared(Option<ProfileLock>),
 }
 
 /// Whether `colima status` or runtime output indicates Colima lost its runtime
@@ -480,6 +490,7 @@ pub fn colima_buildkit_probe_args(profile: &str) -> Vec<OsString> {
         OsString::from(profile),
         OsString::from("--"),
         OsString::from("sudo"),
+        OsString::from("-n"),
         OsString::from("buildctl"),
         OsString::from("debug"),
         OsString::from("workers"),
@@ -555,6 +566,10 @@ impl Colima {
 
     /// Observe whether `profile` is running, stopped, or unavailable without
     /// flattening unknown probe failures into stopped. macOS only.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid profile name, unsupported platform,
+    /// subprocess launch failure, or expired deadline.
     pub fn observe(&self, profile: &str) -> Result<ColimaObservation, ColimaError> {
         require_macos("colima status")?;
         validate_profile_name(profile)?;
@@ -566,6 +581,31 @@ impl Colima {
             &stdout,
             &stderr,
         ))
+    }
+
+    /// Gracefully stop a managed profile, including any workload still running on it.
+    /// A configured lifecycle lock must be exclusively available. macOS only.
+    ///
+    /// # Errors
+    /// Returns [`ColimaError::Busy`] when another caller holds the lock.
+    /// Refuses an undeclared profile or missing Colima home and propagates
+    /// stop failures and timeouts. Use [`Self::reset_profile`] for explicit
+    /// hostagent cleanup and stopped-state verification.
+    pub fn stop_profile(&self, profile: &str) -> Result<(), ColimaError> {
+        let operation = "colima stop";
+        require_macos(operation)?;
+        validate_profile_name(profile)?;
+        self.require_managed(profile, operation)?;
+        self.require_colima_home(operation)?;
+        let _lock = self.exclusive_profile_lock(profile, operation)?;
+        self.stop_profile_under_lock(profile)
+    }
+
+    pub(super) fn stop_profile_under_lock(&self, profile: &str) -> Result<(), ColimaError> {
+        let stop = colima_stop_command(profile);
+        let mut command = self.colima_command();
+        command.args(&stop.args);
+        run_capture(command, stop.label, COLIMA_STOP_TIMEOUT).map(|_| ())
     }
 
     /// Acquire a shared Colima profile lock across container bring-up so a
@@ -594,7 +634,14 @@ impl Colima {
     /// overrides) while a missing unmanaged profile is refused. An already
     /// running profile is reused without stopping or restarting it unless
     /// interactive idle `mountInotify: true` migration applies to a managed
-    /// profile. Unknown status refuses rather than risking a config rewrite.
+    /// profile. Config drift on a running profile is reported. A merge requires
+    /// the exclusive lifecycle lock and a successful idle container check.
+    /// Retain the guard until the workload is visible to Colima's container
+    /// inventory. Acquiring the shared guard can wait behind an exclusive lock.
+    ///
+    /// # Errors
+    /// Returns a typed error if status cannot be established, the profile
+    /// cannot be started or made ready, or the platform is unsupported.
     pub fn ensure_profile_running(
         &self,
         profile: &str,
@@ -617,6 +664,8 @@ impl Colima {
     /// when `profile` is already running, has no managed drift, and its
     /// containerd/BuildKit runtime is ready. Refuses before any start, create,
     /// restart, config rewrite, or unit start can run. macOS only.
+    /// For workload activation after this check, hold a guard from
+    /// [`Self::acquire_bringup_guard`] across both operations.
     pub fn verify_profile_no_change(
         &self,
         profile: &str,
@@ -696,29 +745,18 @@ impl Colima {
         advice_mode: ColimaAdviceMode,
     ) -> Result<EnsureProfileLock, ColimaError> {
         let Some(lock_dir) = self.lock_dir() else {
-            return Ok(EnsureProfileLock::Shared {
-                lock: None,
-                contended: false,
-            });
+            return Ok(EnsureProfileLock::Shared(None));
         };
         let wants_migration = advice_mode == ColimaAdviceMode::Interactive
             && self.managed_profile(profile).is_some()
             && self.profile_mount_inotify(profile) == Some(true);
-        if wants_migration {
+        if wants_migration || self.drift(profile).is_some() {
             if let Some(lock) = ProfileLock::try_acquire_exclusive(lock_dir, profile)? {
-                return Ok(EnsureProfileLock::Exclusive { lock });
+                return Ok(EnsureProfileLock::Exclusive(lock));
             }
-            let lock = ProfileLock::acquire_shared(lock_dir, profile)?;
-            return Ok(EnsureProfileLock::Shared {
-                lock: Some(lock),
-                contended: true,
-            });
         }
         let lock = ProfileLock::acquire_shared(lock_dir, profile)?;
-        Ok(EnsureProfileLock::Shared {
-            lock: Some(lock),
-            contended: false,
-        })
+        Ok(EnsureProfileLock::Shared(Some(lock)))
     }
 
     fn ensure_colima_profile_running_inner(
@@ -728,25 +766,15 @@ impl Colima {
         advice_mode: ColimaAdviceMode,
     ) -> Result<(ColimaProfileAction, Vec<String>, ColimaProfileBringupGuard), ColimaError> {
         match self.acquire_profile_lock_for_ensure(profile, advice_mode)? {
-            EnsureProfileLock::Exclusive { lock } => {
-                let (action, warnings) = self.ensure_profile_under_lock(
-                    profile,
-                    explicit_disk_gib,
-                    advice_mode,
-                    true,
-                    false,
-                )?;
+            EnsureProfileLock::Exclusive(lock) => {
+                let (action, warnings) =
+                    self.ensure_profile_under_lock(profile, explicit_disk_gib, advice_mode, true)?;
                 let shared = lock.downgrade_to_shared()?;
                 Ok((action, warnings, shared.into_guard()))
             }
-            EnsureProfileLock::Shared { lock, contended } => {
-                let (action, warnings) = self.ensure_profile_under_lock(
-                    profile,
-                    explicit_disk_gib,
-                    advice_mode,
-                    false,
-                    contended,
-                )?;
+            EnsureProfileLock::Shared(lock) => {
+                let (action, warnings) =
+                    self.ensure_profile_under_lock(profile, explicit_disk_gib, advice_mode, false)?;
                 let guard =
                     lock.map_or_else(ColimaProfileBringupGuard::empty, ProfileLock::into_guard);
                 Ok((action, warnings, guard))
@@ -760,15 +788,13 @@ impl Colima {
         explicit_disk_gib: Option<u64>,
         advice_mode: ColimaAdviceMode,
         exclusive_held: bool,
-        contended: bool,
     ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
         if self.colima_is_running_for_start(profile, advice_mode)? {
-            return self.ensure_running_managed_profile_ready_inner(
+            return self.ensure_running_profile_ready(
                 profile,
                 explicit_disk_gib,
                 advice_mode,
                 exclusive_held,
-                contended,
             );
         }
         let exists = self.colima_profile_exists(profile);
@@ -811,52 +837,12 @@ impl Colima {
             .find(|entry| entry.name == profile)
     }
 
-    #[cfg(test)]
-    pub(super) fn ensure_running_managed_profile_ready(
-        &self,
-        profile: &str,
-        explicit_disk_gib: Option<u64>,
-        advice_mode: ColimaAdviceMode,
-    ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
-        let wants_migration = advice_mode == ColimaAdviceMode::Interactive
-            && self.managed_profile(profile).is_some()
-            && self.profile_mount_inotify(profile) == Some(true);
-        if wants_migration {
-            if let Some(lock_dir) = self.lock_dir() {
-                if let Some(_lock) = ProfileLock::try_acquire_exclusive(lock_dir, profile)? {
-                    return self.ensure_running_managed_profile_ready_inner(
-                        profile,
-                        explicit_disk_gib,
-                        advice_mode,
-                        true,
-                        false,
-                    );
-                }
-                return self.ensure_running_managed_profile_ready_inner(
-                    profile,
-                    explicit_disk_gib,
-                    advice_mode,
-                    false,
-                    true,
-                );
-            }
-        }
-        self.ensure_running_managed_profile_ready_inner(
-            profile,
-            explicit_disk_gib,
-            advice_mode,
-            false,
-            false,
-        )
-    }
-
-    fn ensure_running_managed_profile_ready_inner(
+    fn ensure_running_profile_ready(
         &self,
         profile: &str,
         explicit_disk_gib: Option<u64>,
         advice_mode: ColimaAdviceMode,
         exclusive_held: bool,
-        contended: bool,
     ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
         let mut warnings = Vec::new();
         let migration = self.maybe_migrate_running_profile_mount_inotify(
@@ -864,7 +850,6 @@ impl Colima {
             explicit_disk_gib,
             advice_mode,
             exclusive_held,
-            contended,
         )?;
         if migration == MountInotifyMigration::Migrated {
             return Ok((ColimaProfileAction::Started, warnings));
@@ -874,37 +859,32 @@ impl Colima {
                 "Colima profile `{profile}` is still running with global mountInotify: true; deferring migration {reason}"
             ));
         }
-        if migration == MountInotifyMigration::NotNeeded {
-            if let Some(drift) = self.drift(profile) {
-                // Write the managed settings so the operator's own restart applies them.
+        if let Some(drift) = self.drift(profile) {
+            // While mountInotify is live, writing false without a restart hides
+            // the drift from later callers. A held shared lock or failed idle
+            // check also leaves the file as it was.
+            let disposition = if migration.is_deferred() {
+                "leaving colima.yaml untouched while mountInotify migration is deferred".to_owned()
+            } else if let Some(reason) = self.profile_change_blocker(profile, exclusive_held) {
+                format!("leaving colima.yaml untouched {reason}")
+            } else {
                 match self.prepare(profile, explicit_disk_gib) {
-                    Ok(()) => warnings.push(drift.warning(profile)),
-                    Err(error) => warnings.push(format!(
-                        "{} (failed to write managed config: {error})",
-                        drift.warning(profile)
-                    )),
+                    Ok(()) => "managed settings written to colima.yaml".to_owned(),
+                    Err(error) => format!("failed to write managed config: {error}"),
                 }
-            }
-        } else if let Some(drift) = self.drift(profile) {
-            // Migration is deferred while global `mountInotify: true` is live:
-            // never call `prepare`, which would rewrite `colima.yaml` to
-            // `mountInotify: false` without restarting the VM and silence doctor.
-            warnings.push(deferred_drift_warning(profile, drift));
+            };
+            warnings.push(format!("{} ({disposition})", drift.warning(profile)));
         }
         if let Some(resources) = self.resources(profile, explicit_disk_gib) {
             if let Some(entry) = self.profile_entry(profile) {
                 let planned_bytes = resources.memory_gib.saturating_mul(BYTES_PER_GIB);
                 if entry.memory < planned_bytes {
                     let actual_gib = (entry.memory / BYTES_PER_GIB).max(1);
-                    let config_note = if migration.is_deferred() {
-                        "Barge left colima.yaml untouched while global mountInotify: true is active and did not restart the VM."
-                    } else {
-                        "Barge wrote the managed settings and did not restart the VM."
-                    };
+                    let detail = warnings.join("\n");
                     return Err(ColimaError::Refused {
                         operation: "Colima profile resources",
                         message: format!(
-                            "Colima profile `{profile}` is running with {actual_gib}GiB RAM (requires {planned_gib}GiB)\n{config_note}\nnext: restart it deliberately with `colima restart {profile}`",
+                            "Colima profile `{profile}` is running with {actual_gib}GiB RAM (requires {planned_gib}GiB); Barge did not restart it. Restart it deliberately with `colima restart {profile}`.\n{detail}",
                             planned_gib = resources.memory_gib
                         ),
                     });
@@ -933,7 +913,6 @@ impl Colima {
         explicit_disk_gib: Option<u64>,
         advice_mode: ColimaAdviceMode,
         exclusive_held: bool,
-        contended: bool,
     ) -> Result<MountInotifyMigration, ColimaError> {
         if self.managed_profile(profile).is_none()
             || self.profile_mount_inotify(profile) != Some(true)
@@ -943,20 +922,10 @@ impl Colima {
         if advice_mode == ColimaAdviceMode::Automated {
             return Ok(MountInotifyMigration::Deferred("in automated mode"));
         }
-        if contended || !exclusive_held {
-            return Ok(MountInotifyMigration::Deferred(
-                "while another container bring-up is active",
-            ));
+        if let Some(reason) = self.profile_change_blocker(profile, exclusive_held) {
+            return Ok(MountInotifyMigration::Deferred(reason));
         }
-        if self.profile_has_running_containers(profile) {
-            return Ok(MountInotifyMigration::Deferred(
-                "while containers are running (will switch off on next idle interactive start or planned restart)",
-            ));
-        }
-        let stop = colima_stop_command(profile);
-        let mut command = self.colima_command();
-        command.args(&stop.args);
-        run_capture(command, stop.label, COLIMA_STOP_TIMEOUT)?;
+        self.stop_profile_under_lock(profile)?;
         self.start_managed_colima_profile(
             profile,
             explicit_disk_gib,
@@ -964,6 +933,18 @@ impl Colima {
             advice_mode,
         )?;
         Ok(MountInotifyMigration::Migrated)
+    }
+
+    fn profile_change_blocker(&self, profile: &str, exclusive_held: bool) -> Option<&'static str> {
+        if self.lock_dir().is_none() {
+            Some("without a configured lifecycle lock")
+        } else if !exclusive_held {
+            Some("while another container bring-up is active")
+        } else if self.profile_has_running_containers(profile) {
+            Some("while containers are running or their state is unknown")
+        } else {
+            None
+        }
     }
 
     /// Returns `true` when at least one container is running on `profile`, or
@@ -1188,6 +1169,7 @@ impl Colima {
             profile,
             "--",
             "sudo",
+            "-n",
             "systemctl",
             "start",
             "containerd",
@@ -1200,20 +1182,6 @@ impl Colima {
         )
         .map(|_| ())
         .map_err(|error| error.to_string())
-    }
-}
-
-fn deferred_drift_warning(profile: &str, drift: ManagedColimaProfileDrift) -> String {
-    match drift {
-        ManagedColimaProfileDrift::SshAgentForwardingDisabled => format!(
-            "Colima profile `{profile}` is running without SSH agent forwarding while global mountInotify: true migration is deferred; leaving colima.yaml untouched. Restart it deliberately with `colima restart {profile}`."
-        ),
-        ManagedColimaProfileDrift::MemoryBelowPlan {
-            actual_gib,
-            planned_gib,
-        } => format!(
-            "Colima profile `{profile}` is running with {actual_gib}GiB RAM (requires {planned_gib}GiB) while global mountInotify: true migration is deferred; leaving colima.yaml untouched. Restart it deliberately with `colima restart {profile}`."
-        ),
     }
 }
 
@@ -1231,7 +1199,7 @@ pub(super) fn is_degraded_ssh_auth_start_failure(failure: &CapturedCommandFailur
 pub(super) fn recover_degraded_ssh_auth_start(
     profile: &str,
     advice_mode: ColimaAdviceMode,
-    mut repair: impl FnMut() -> Result<SshAgentSymlinkRepair, String>,
+    mut repair: impl FnMut() -> Result<SshAgentSymlinkRepair, ColimaError>,
     mut wait_for_runtime: impl FnMut(Duration) -> Result<(), String>,
     mut start_units: impl FnMut() -> Result<(), String>,
 ) -> Result<(), ColimaError> {

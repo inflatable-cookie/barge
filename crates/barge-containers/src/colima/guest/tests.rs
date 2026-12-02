@@ -16,6 +16,7 @@ fn managed(name: &str) -> ManagedProfile {
         default_disk_gib: 100,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 

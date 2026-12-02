@@ -3,6 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::ssh_agent::{
@@ -11,8 +12,8 @@ use super::ssh_agent::{
 use super::{
     classify_ssh_agent_probe_output, classify_ssh_agent_repair_output,
     compose_service_mounts_host_ssh_agent, ssh_agent_bring_up_decision,
-    ssh_agent_socket_probe_script, ColimaAdviceMode, SshAgentSocketHealth, SshAgentSocketOutcome,
-    SshAgentSymlinkRepair, FORWARDED_SSH_AGENT_SOCKET,
+    ssh_agent_socket_probe_script, ColimaAdviceMode, ColimaError, SshAgentSocketHealth,
+    SshAgentSocketOutcome, SshAgentSymlinkRepair, FORWARDED_SSH_AGENT_SOCKET,
 };
 
 fn socket_fixture_tempdir() -> tempfile::TempDir {
@@ -119,14 +120,13 @@ fn run_repair_with(
     colima: &Path,
     forwarded: &Path,
     hooks: RepairRaceHooks<'_>,
-) -> Result<SshAgentSymlinkRepair, String> {
+) -> Result<SshAgentSymlinkRepair, ColimaError> {
     let forwarded = forwarded.to_string_lossy().into_owned();
     let candidates = root.join("ssh-*/agent.*").to_string_lossy().into_owned();
     repair_colima_ssh_agent_symlink_with(
         "dev",
-        None,
+        Command::new(colima),
         RepairRun {
-            program: colima.as_os_str(),
             forwarded: &forwarded,
             candidates: &candidates,
             privilege: "",
@@ -435,9 +435,8 @@ fn repair_is_bounded_by_its_timeout() {
     let started = Instant::now();
     let result = repair_colima_ssh_agent_symlink_with(
         "dev",
-        None,
+        Command::new(&colima),
         RepairRun {
-            program: colima.as_os_str(),
             forwarded: &forwarded_text,
             candidates: &candidates,
             privilege: "",
@@ -613,7 +612,12 @@ fn mounting_workload_refuses_when_the_repair_cannot_run() {
         "dev",
         true,
         || SshAgentSocketHealth::Stale,
-        || Err("colima ssh exited unsuccessfully".to_owned()),
+        || {
+            Err(ColimaError::CommandFailed {
+                operation: "colima SSH-agent symlink repair",
+                code: Some(1),
+            })
+        },
         ColimaAdviceMode::Automated,
     );
     assert!(matches!(outcome, SshAgentSocketOutcome::Refuse(_)));
@@ -639,9 +643,8 @@ fn repair_failure_never_exposes_secret_bearing_stderr() {
         .into_owned();
     let error = repair_colima_ssh_agent_symlink_with(
         "dev",
-        None,
+        Command::new(&colima),
         RepairRun {
-            program: colima.as_os_str(),
             forwarded: &forwarded_text,
             candidates: &candidates,
             privilege: "",
@@ -650,7 +653,11 @@ fn repair_failure_never_exposes_secret_bearing_stderr() {
         },
     )
     .expect_err("failing colima ssh must return Err");
-    assert!(error.contains("exit code 23"), "{error}");
+    assert!(matches!(
+        error,
+        ColimaError::CommandFailed { code: Some(23), .. }
+    ));
+    let error = error.to_string();
     assert!(
         !error.contains("secret-repair-leak-777") && !error.contains("SSH_PRIVATE_KEY"),
         "repair diagnostics must never leak raw stderr: {error}"
@@ -672,7 +679,7 @@ fn non_macos_ssh_agent_operations_do_not_invoke_colima() {
         .repair_ssh_agent_symlink_for_os("linux", "dev")
         .expect_err("repair must refuse outside macOS");
     assert!(
-        repair_err.contains("only supported on macOS"),
+        matches!(repair_err, ColimaError::UnsupportedPlatform { .. }),
         "{repair_err}"
     );
     assert!(

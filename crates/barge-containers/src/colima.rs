@@ -1,9 +1,40 @@
-//! Colima profile lifecycle for a caller that names its own profiles.
+//! Manage Colima profiles from a standalone library on macOS.
 //!
-//! The caller declares which profiles Barge manages and supplies their plans.
-//! A profile the caller does not declare is only read, never written, migrated
-//! or stopped. Commands carry arguments only, never secrets, and every
-//! invocation has a deadline.
+//! Build a [`Colima`] handle from the caller's configuration and register each
+//! [`ManagedProfile`]. For callers sharing profiles with an existing tool, pass
+//! its exact lock directory to [`Colima::with_lock_dir`]. Keep the guard from
+//! [`Colima::ensure_profile_running`] through workload activation so lifecycle
+//! changes cannot race a cooperating caller's bring-up.
+//!
+//! Use [`Colima::observe`] for status, [`Colima::stop_profile`] for a graceful
+//! stop, and [`Colima::recover_profile`] or [`Colima::reset_profile`] for
+//! explicit repair. After teardown, the caller may invoke
+//! [`Colima::release_virtiofs_references_after_teardown`] or
+//! [`Colima::prune_health_check_pidfiles`]. Pure config reads and plans are
+//! portable. Lifecycle operations need neither Barge state nor a daemon.
+//!
+//! ```no_run
+//! use barge_containers::colima::{
+//!     colima_home_from_env, Colima, ColimaAdviceMode, GibRange, ManagedProfile,
+//! };
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let home = colima_home_from_env().ok_or("set COLIMA_HOME or HOME")?;
+//! let lock_dir = home.join(".workspace-profile-locks");
+//! let profile = ManagedProfile::new("workspace", GibRange::new(4, 8),
+//!     GibRange::new(4, 8), 100, "# workspace-swap");
+//! let colima = Colima::new(home, "containerd")
+//!     .with_lock_dir(lock_dir)
+//!     .with_managed(profile)?;
+//! let (report, _bringup_guard) =
+//!     colima.ensure_profile_running("workspace", None, ColimaAdviceMode::Automated)?;
+//! for warning in report.warnings {
+//!     eprintln!("{warning}");
+//! }
+//! // Keep _bringup_guard in scope while starting the workload.
+//! # Ok(())
+//! # }
+//! ```
 
 #[cfg(any(target_os = "macos", test))]
 mod cleanup;
@@ -93,7 +124,8 @@ pub struct Colima {
 
 impl Colima {
     /// Profiles live in `home/<name>`. `runtime` is the engine `colima start`
-    /// selects. It applies to managed and unmanaged profiles alike.
+    /// selects for managed profiles. The lifecycle readiness checks use
+    /// containerd and BuildKit.
     pub fn new(home: impl Into<PathBuf>, runtime: impl Into<String>) -> Self {
         Self {
             home: home.into(),
@@ -110,9 +142,10 @@ impl Colima {
         }
     }
 
-    /// Directory holding cooperative profile lifecycle lock files (for example
-    /// `<colima_home>/.effigy-profile-locks`). Without it, lifecycle locks are
-    /// skipped and interactive `mountInotify` migration is deferred.
+    /// Directory holding cooperative profile lifecycle lock files. Pass the
+    /// same directory as existing callers to coordinate on their lock files.
+    /// Without it, locks are skipped and running-profile config changes are
+    /// deferred.
     #[must_use]
     pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.lock_dir = Some(dir.into());
@@ -167,6 +200,10 @@ impl Colima {
 
     /// Declare a profile Barge manages. Its name must be one plain path
     /// component and declared once.
+    ///
+    /// # Errors
+    /// Rejects invalid or duplicate names, inverted ranges, an empty swap
+    /// marker, and mount paths that Colima's YAML cannot represent.
     pub fn with_managed(mut self, profile: ManagedProfile) -> Result<Self, Error> {
         validate_profile_name(&profile.name)?;
         if profile.memory_gib.min > profile.memory_gib.max
@@ -176,6 +213,16 @@ impl Colima {
         }
         if profile.swap_marker.trim().is_empty() {
             return Err(Error::InvalidSpec("managed profile needs a swap marker"));
+        }
+        if profile
+            .mounts
+            .iter()
+            .flatten()
+            .any(|mount| mount.location.to_str().is_none_or(str::is_empty))
+        {
+            return Err(Error::InvalidSpec(
+                "managed mount needs a non-empty UTF-8 path",
+            ));
         }
         if self.managed.iter().any(|known| known.name == profile.name) {
             return Err(Error::InvalidSpec("managed profile is declared twice"));
@@ -239,10 +286,20 @@ impl Colima {
         }
         Err(ColimaError::Refused {
             operation,
-            message: format!(
-                "profile `{profile}` is not declared as managed, so Barge did not touch its guest"
-            ),
+            message: format!("profile `{profile}` is not declared as managed"),
         })
+    }
+
+    pub(super) fn require_colima_home(&self, operation: &'static str) -> Result<(), ColimaError> {
+        // A missing COLIMA_HOME can send Colima to the user's default instance.
+        if self.home.is_dir() {
+            Ok(())
+        } else {
+            Err(ColimaError::Refused {
+                operation,
+                message: "Colima home is not an existing directory".to_owned(),
+            })
+        }
     }
 
     fn colima_start_process(&self, spec: &CommandSpec) -> Command {

@@ -37,6 +37,7 @@ const PRUNE_OPERATION: &str = "prune stale nerdctl health-check pid files";
 
 /// The result of one bounded prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HealthCheckPidFilePrune {
     /// Matching files before the prune.
     pub before: u64,
@@ -94,6 +95,7 @@ impl Colima {
             profile,
             "--",
             "sudo",
+            "-n",
             "sh",
             "-c",
             script.as_str(),

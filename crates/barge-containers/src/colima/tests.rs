@@ -26,6 +26,7 @@ fn dev_profile() -> ManagedProfile {
         default_disk_gib: 300,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn build_profile() -> ManagedProfile {
         default_disk_gib: 100,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -543,7 +545,6 @@ fn below_plan_running_release_profile_gets_deliberate_restart_advisory() {
     let advisory = drift.warning("build");
     assert!(advisory.contains("running with 2GiB RAM"));
     assert!(advisory.contains("requires 8GiB"));
-    assert!(advisory.contains("not restarted"));
     assert!(advisory.contains("colima restart build"));
 }
 
@@ -598,7 +599,7 @@ fn managed_profile_notices_name_the_profile_and_what_a_deletion_lost() {
     let drift = ManagedColimaProfileDrift::SshAgentForwardingDisabled.warning("dev");
     assert!(drift.contains("`dev`"), "{drift}");
     assert!(drift.contains("`colima restart dev`"), "{drift}");
-    assert!(drift.contains("not restarted"), "{drift}");
+    assert!(drift.contains("Restarting stops every stack"), "{drift}");
 }
 
 #[cfg(target_os = "macos")]

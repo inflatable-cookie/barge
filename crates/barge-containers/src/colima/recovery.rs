@@ -10,21 +10,19 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use super::cleanup::{self, Host};
 #[cfg(target_os = "macos")]
-use super::lock::ProfileLock;
-#[cfg(target_os = "macos")]
-use super::runtime::{run_capture, run_capture_raw, CapturedCommandFailure, RawRunError};
+use super::runtime::{run_capture_raw, CapturedCommandFailure, RawRunError};
 #[cfg(any(target_os = "macos", test))]
 use super::{colima_output_looks_like_runtime_state_loss, parse_colima_running};
 #[cfg(target_os = "macos")]
 use super::{
-    colima_profile_force_stop_advice, colima_stop_command, non_empty, validate_profile_name,
-    COLIMA_START_TIMEOUT, COLIMA_STOP_TIMEOUT,
+    colima_profile_force_stop_advice, non_empty, validate_profile_name, COLIMA_START_TIMEOUT,
 };
 #[cfg(target_os = "macos")]
 use crate::Error;
 
 /// A phase reported just before an explicit Colima recovery or reset enters it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColimaRecoveryPhase {
     /// Graceful `colima stop` for the profile.
     Stopping,
@@ -45,6 +43,7 @@ pub type ColimaRecoveryProgress<'a> = &'a mut dyn FnMut(ColimaRecoveryPhase);
 
 /// The managed profile and completed steps of a successful recovery or reset.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColimaRecoveryReport {
     /// Name of the profile on which the operation ran.
     pub profile: String,
@@ -63,6 +62,10 @@ impl Colima {
     /// reporting an empty runtime receives one deeper repair pass. If a
     /// lifecycle lock directory is set, the exclusive lock covers all phases.
     /// This operation can stop every workload on the profile. macOS only.
+    ///
+    /// # Errors
+    /// Refuses an unmanaged profile, a busy lifecycle lock, an unverified
+    /// hostagent, or an unsuccessful repair or restart.
     pub fn recover_profile(
         &self,
         profile: &str,
@@ -76,6 +79,10 @@ impl Colima {
     /// stopped status. If a lifecycle lock directory is set, the exclusive
     /// lock covers all phases. This operation can stop every workload on the
     /// profile. macOS only.
+    ///
+    /// # Errors
+    /// Refuses an unmanaged profile, a busy lifecycle lock, an unverified
+    /// hostagent, or a stopped state that could not be verified.
     pub fn reset_profile(
         &self,
         profile: &str,
@@ -108,34 +115,11 @@ impl Colima {
     ) -> Result<ColimaRecoveryReport, ColimaError> {
         validate_profile_name(profile)?;
         let operation = "Colima profile recovery";
-        if self.managed_profile(profile).is_none() {
-            return Err(ColimaError::Refused {
-                operation,
-                message: "profile is not declared as managed".to_owned(),
-            });
-        }
+        self.require_managed(profile, operation)?;
         let instance_name = lima_instance_name(profile)?;
-        let _lock = match self.lock_dir() {
-            None => None,
-            Some(dir) => Some(
-                ProfileLock::try_acquire_exclusive(dir, profile)?.ok_or_else(|| {
-                    ColimaError::Refused {
-                        operation,
-                        message: format!("Colima profile `{profile}` has an active lifecycle lock"),
-                    }
-                })?,
-            ),
-        };
-
-        // Colima falls back to the user's default home if COLIMA_HOME does
-        // not exist. Refuse before stop so that cannot select a different VM.
+        self.require_colima_home(operation)?;
+        let _lock = self.exclusive_profile_lock(profile, operation)?;
         let home = absolute_home(self.home())?;
-        if !home.is_dir() {
-            return Err(ColimaError::Refused {
-                operation,
-                message: "Colima home is not an existing directory".to_owned(),
-            });
-        }
         // Resolve both homes once so status, restart (with its neutral cwd)
         // and pidfile cleanup address the same instance throughout recovery.
         let lima_home = self
@@ -258,10 +242,7 @@ impl Colima {
     }
 
     fn stop_for_repair(&self, profile: &str) -> Result<(), ColimaError> {
-        let spec = colima_stop_command(profile);
-        let mut command = self.colima_command();
-        command.args(&spec.args);
-        let error = match run_capture(command, spec.label, COLIMA_STOP_TIMEOUT) {
+        let error = match self.stop_profile_under_lock(profile) {
             Ok(_) => return Ok(()),
             Err(error @ ColimaError::Timeout { .. }) => error,
             Err(error) => return Err(error),

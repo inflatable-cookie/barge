@@ -8,6 +8,8 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use crate::Invocation;
 
+use super::ColimaProfileMount;
+
 const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +38,7 @@ impl GibRange {
 
 /// A profile Barge manages, with the plan and settings it applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ManagedProfile {
     /// Profile name, as Colima knows it.
     pub name: String,
@@ -52,10 +55,13 @@ pub struct ManagedProfile {
     /// Comment line that marks this profile's swap provision entry, so a later
     /// prepare replaces that entry instead of adding another.
     pub swap_marker: String,
+    /// Replace the `mounts` list in `colima.yaml` when set. `None` preserves it.
+    pub mounts: Option<Vec<ColimaProfileMount>>,
 }
 
 /// The resources a managed profile asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColimaResourcePlan {
     /// Host memory the plan was derived from, when it was known.
     pub host_memory_gib: Option<u64>,
@@ -68,6 +74,27 @@ pub struct ColimaResourcePlan {
 }
 
 impl ManagedProfile {
+    /// Specify a profile's resource bounds and swap provision marker.
+    /// Colima chooses the CPU count and keeps existing mounts unless supplied.
+    pub fn new(
+        name: impl Into<String>,
+        memory_gib: GibRange,
+        swap_gib: GibRange,
+        default_disk_gib: u64,
+        swap_marker: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            cpu: None,
+            memory_gib,
+            swap_gib,
+            default_disk_gib,
+            configured_disk_gib: None,
+            swap_marker: swap_marker.into(),
+            mounts: None,
+        }
+    }
+
     /// The plan on a host with `host_memory_bytes`. On an unknown host the
     /// memory is the floor, and swap follows the same bounds.
     pub(super) fn plan(
