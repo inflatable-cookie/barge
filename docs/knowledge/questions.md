@@ -38,6 +38,11 @@ Answer: outside Barge's own folders and every declared area, not outside `root_d
 Status: answered 2026-12-02
 Answer: no. A VM's mounts are the tool's own configuration, set by the operator; Barge supplies paths (`barge path scratch`) and never writes a profile's `mounts:`. VM stores are kept placements: each tool's store is a `link` binding at the tool's own path into `vms/<tool>` (Colima per-profile disks, Tart's `~/.tart` home); Parallels finds its VMs by path itself and needs no binding (Tom, 2026-12-02); see [resources](resources.md#bindings).
 
+Revision (Tom, 2026-12-02): For profiles Barge provisions (phase 3 of the
+shared container layer), Barge applies the mounts Effigy passes as typed
+inputs. Barge still never edits a profile it does not own, and VM stores stay
+kept `link` placements. See [architecture](architecture.md#boundary-with-effigy).
+
 ## Q-013 — Who is authoritative for an area declaration, the stored record or the caller's object?
 
 Status: answered 2026-11-01

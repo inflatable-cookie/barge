@@ -26,8 +26,8 @@ changed something that matters in a different place:
 - Oxide's pool and outputs;
 - Effigy's inherited scratch;
 - hand-written scratch rules in several repositories' `AGENTS.md`;
-- Colima's profile mounts, which stay operator-managed: Barge supplies the
-  path and never writes them (Q-009).
+- Colima profile mounts: they remain operator-managed unless Barge provisions
+  the profile, in which case it applies Effigy's typed mount inputs (Q-009).
 
 Nothing records these links, nothing checks them, and each new tool adds
 another. Barge's job is to make this one small policy surface: declare where
@@ -220,9 +220,9 @@ data:
 reached through a `link` at the tool's own path: one disk link per Colima
 profile, and `~/.tart → vms/tart` for Tart's whole home. A link reaches every
 process (shells, agents, a LaunchDaemon) with no environment variable to pass.
-Parallels opens its VMs by path, so `vms/parallels` needs no binding. Barge never
-writes a VM's mounts: they are the tool's configuration, set by the operator
-from `barge path`.
+Parallels opens its VMs by path, so `vms/parallels` needs no binding. Barge
+applies Effigy's typed mounts to profiles it provisions; it never edits a
+profile it does not own (Q-009).
 
 ### Adapters
 

@@ -9,8 +9,18 @@ library and works with nothing else installed. Other tools use the
 CLI and its JSON output. Storage needs no daemon: state lives in small files,
 guarded by file locks.
 
-This is the lean design adopted on 2026-11-17 ([vision](vision.md#authority)).
-It replaces the earlier design, whose files are deleted together with its code.
+The planned `crates/barge-containers` crate will hold engine adapters for
+podman, nerdctl and Docker; Colima and Tart VM lifecycle; container specs,
+compose mechanics, health primitives, labels, records, reconcile and garbage
+collection, leases and sweeps. It depends on storage for leases and state, but
+the storage library and Oxide never depend on it. It works as a bare library,
+without `barged`, `barge init` or the CLI, using default state paths, so an
+Effigy-only install keeps its container features.
+
+The `crates/barge` storage library follows the lean design adopted on
+2026-11-17 ([vision](vision.md#authority)). It replaces the earlier design,
+whose files are deleted together with its code. The separate container crate
+is a larger part with its own tests.
 
 ## Safety model
 
@@ -420,6 +430,33 @@ trash and scratch. Barge knows nothing about Oxide: no Oxide formats, no
 Oxide-specific modules, no adapters. Oxide tests that its own child-launch
 path keeps the hold descriptor inherited.
 
+## Boundary with Effigy
+
+**Barge (`barge-containers` and the existing run layer)** owns VM and container
+lifecycle, engine and compose execution, target selection, health primitives,
+typed mount application, remote source sync and output collection, and the
+labels, records, reconcile, garbage collection, leases, waits and sweeps around
+those resources.
+
+**Effigy** owns manifests and task semantics, its `effigy container ...` CLI,
+workspace and isolation policy, typed workspace/library/mount and compose
+specs, data seeding and the secrets vault. Its custody layer, permissions,
+readiness and liveness policy remain above Barge's transport. Its
+`RemoteExecAdapter` keeps identity binding, secret-free environment relay,
+`/proc` identity recheck, sentinel recovery and kernel signalling; the DNS
+gateway stays in Effigy for now.
+
+Barge gives Effigy a leased resource handle for a local Colima profile, VM or
+remote machine. The handle provides process transport, file staging and output
+collection, and lease reserve/hold/release/return state. Process transport
+spawns argv with typed environment delivered through stdin or a private
+descriptor, and returns a process-group handle for signalling and teardown.
+Effigy never runs `colima` or `limactl` itself; its custody layer runs above
+this transport.
+
+Every Barge subprocess keeps secrets out of argv and diagnostics, uses bounded
+deadlines, runs non-interactively and tears down its process group cleanly.
+
 ## Later
 
 Designed separately, not yet built:
@@ -432,3 +469,11 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
+- **Shared container layer:** (1) move the podman adapter and `barged` run
+  container, (2) put Effigy builder placement and remote builds on Barge's run
+  layer, (3) port Colima lifecycle with typed mounts and adoption, (4) move leases, waits,
+  sweeps and process transport, (5) add nerdctl/Docker, compose, health,
+  scopes, records and reconcile/GC, and (6) remove Effigy duplicates and update
+  its contracts.
+  See the Nucleus `container-consolidation` lane for the ownership table,
+  migration safety and full phase scope.

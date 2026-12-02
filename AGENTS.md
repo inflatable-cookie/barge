@@ -10,8 +10,14 @@ Repository: `inflatable-cookie/barge`. Who plans, owns and may change Barge is r
 
 ## Guardrails
 
-- Keep it small. The lean design in [architecture](docs/knowledge/architecture.md) is the target: cooperative holds, trash-then-delete, no process scanning, no journals, no capture harnesses, no native proof ladders. Adding machinery of that kind is a scope change for Tom.
+- Keep `crates/barge` (storage) small. Its lean design in
+  [architecture](docs/knowledge/architecture.md) uses cooperative holds and
+  trash-then-delete, with no process scanning, journals, capture harnesses or
+  native proof ladders. Container and VM mechanics belong in the separate
+  `crates/barge-containers` workspace crate (planned), approved by Tom on
+  2026-12-02.
 - No Oxide coupling: no Oxide-specific modules, formats or adapters in Barge. Do not change Oxide from this repository.
+- No Effigy coupling: no Effigy-specific formats in Barge. Effigy passes typed specs.
 - No moving live data, changing host or tool settings, or deleting data outside Barge's own roots without explicit operator approval for that action.
 - Machine-specific scratch locations are in AGENTS.local.md, written by barge init and never committed; read it if it exists. Tests use their own temporary directories.
 - When a change alters current truth, update its owning knowledge file in the same change. Record operator rulings before yielding.
@@ -19,11 +25,13 @@ Repository: `inflatable-cookie/barge`. Who plans, owns and may change Barge is r
 
 ## Layout
 
-`crates/barge` is the library: every mechanic, no argv. `crates/barge-cli` is
-the thin binary named `barge`: argument parsing, JSON output, exit codes and
-the human summary. `crates/barge-machine` contains machine registry,
-Wake-on-LAN, daemon protocol types and the `barged` client, separate from
-storage. `crates/barged` is the machine daemon: state and power over HTTP, with
+`crates/barge` is the storage library: every storage mechanic, no argv.
+`crates/barge-cli` is the thin binary named `barge`: argument parsing, JSON
+output, exit codes and the human summary. `crates/barge-machine` contains
+machine registry, Wake-on-LAN, daemon protocol types and the `barged` client,
+separate from storage. `crates/barge-containers` is planned for VM and container
+mechanics; see [architecture](docs/knowledge/architecture.md#boundary-with-effigy).
+`crates/barged` is the machine daemon: state and power over HTTP, with
 Tailscale `whois` and logind behind seams; `packaging/barged/` holds its unit,
 polkit rule and example config. Its platform limits are
 [architecture](docs/knowledge/architecture.md#platforms). Toolchain `1.100.0` is
@@ -33,9 +41,9 @@ Oxide depends on the library at an exact Git commit. `apps/barge-app` contains
 the Tauri menu-bar app and Svelte renderer. UI work on it uses the Impeccable skill
 vendored in `.agents/skills/impeccable` (Claude reads it through `.claude/skills`).
 
-The library's module surface is
-[architecture](docs/knowledge/architecture.md#library-surface). A new mechanic is
-a module and an ordinary test, not a framework.
+The storage library's module surface is
+[architecture](docs/knowledge/architecture.md#library-surface). A new storage
+mechanic is a module and an ordinary test, not a framework.
 
 ## Validate
 

@@ -23,12 +23,16 @@ each reinvent drive handling link Barge's library or call its CLI instead.
   never scatter folders across a drive root or a home folder.
 - **Shows where writes go.** Status reports what lives where and how much space
   each area uses.
+- **Provisions and leases VMs and containers.** Local Colima and Tart, and
+  remote machines through `barged`, give tools such as Effigy resources on
+  which to execute work.
 
 ## Who uses it
 
 - **Oxide**, by linking the library. An operator who installs only Oxide gets
   drive placement, fallback and pruning with nothing else installed.
-- **Effigy and other tools**, through the CLI and its JSON output.
+- **Effigy**, by linking Barge's container library while keeping its own CLI;
+  other tools can use Barge's CLI and JSON output.
 - **A developer directly**, for status, pruning and scratch.
 
 ## Success
@@ -44,6 +48,8 @@ each reinvent drive handling link Barge's library or call its CLI instead.
 - Not a backup, sync or archive tool.
 - Not a build system. Rust build logic stays in Oxide.
 - Storage needs no daemon. Oxide links the library and works on its own.
+- Container and VM mechanics live in a separate `barge-containers` crate;
+  neither the storage library nor Oxide depends on it.
 - No silent rewriting of other tools' configuration.
 - Not a proof of what every process on the machine is doing. Barge protects
   roots through cooperative holds and never reuses an evicted path
@@ -75,6 +81,11 @@ Tom's rulings of 2026-11-18 set the next steps:
   a run to a matching machine through `barged`, over Tailscale or the LAN, with
   wake on demand and placement by free slots and live load. No external
   scheduler such as Nomad is used. See [runs](runs.md).
+
+Tom approved the shared container direction on 2026-12-02: Barge provisions
+and leases VMs and containers for Effigy, with the mechanics in a separate
+workspace crate. `barged` is its first consumer; the storage core and Oxide
+remain independent. See [architecture](architecture.md#boundary-with-effigy).
 
 ## Authority
 
