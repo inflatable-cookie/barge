@@ -5,18 +5,77 @@
 //! `local` stands alone for this machine, a bare OS means any architecture,
 //! and a bare architecture means any OS. A bare `host` means the full host
 //! platform.
+//!
+//! A platform string may also carry capability needs after `+`, as
+//! `<platform>[+<need>]...`; [`PlatformRequirement::parse`] reads that form.
+//! The plain platform parser rejects `+` rather than dropping the needs.
 
 use std::fmt;
 use std::str::FromStr;
 
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::Platform;
+use super::{Capabilities, Platform};
 use crate::{Error, Result};
 
 const KNOWN_OSES: &[&str] = &["darwin", "linux"];
 const KNOWN_ARCHES: &[&str] = &["aarch64", "x86_64"];
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// A platform string with its capability needs: `<platform>[+<need>]...`.
+///
+/// Needs are `display`, `gpu`, `cores=N`, `memory=SIZE`, `vram=SIZE` and
+/// `label=NAME`. Each scalar need may appear once; labels may repeat. `SIZE`
+/// is a whole number with a `g` or `m` suffix, in binary units.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformRequirement {
+    pub platform: PlatformConstraint,
+    pub needs: Capabilities,
+}
+
+impl PlatformRequirement {
+    /// Parse a platform string with optional need suffixes, such as
+    /// `any+display`, `linux-x86_64+gpu` or `any+cores=8+memory=16g`.
+    pub fn parse(input: &str) -> Result<Self> {
+        parse_requirement(input, Host::current())
+    }
+}
+
+impl<'de> Deserialize<'de> for PlatformRequirement {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        struct RequirementVisitor;
+
+        impl<'de> Visitor<'de> for RequirementVisitor {
+            type Value = PlatformRequirement;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a platform string such as any+display, or an object such as {\"os\": \"linux\"}",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                PlatformRequirement::parse(value).map_err(|error| E::custom(error.to_string()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let platform = PlatformConstraint::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(Self::Value {
+                    platform,
+                    needs: Capabilities::default(),
+                })
+            }
+        }
+
+        input.deserialize_any(RequirementVisitor)
+    }
+}
 
 /// A request for a platform, as the one string a project declares or as its
 /// object form. Serialises to the object form; both forms deserialise.
@@ -87,8 +146,142 @@ impl FromStr for PlatformConstraint {
     }
 }
 
-/// Parse with an injected host, so tests can name any machine.
+/// Parse a platform alone, with an injected host so tests can name any
+/// machine. A string with need suffixes is an error, not a silent drop.
 fn parse(input: &str, host: Host) -> Result<PlatformConstraint> {
+    if input.contains('+') {
+        return Err(Error::usage(format!(
+            "{input:?} has capability needs; read it with PlatformRequirement::parse"
+        )));
+    }
+    parse_platform(input, host)
+}
+
+/// Parse `<platform>[+<need>]...`, with the platform part as [`parse_platform`]
+/// reads it.
+fn parse_requirement(input: &str, host: Host) -> Result<PlatformRequirement> {
+    let mut parts = input.split('+');
+    let platform_text = parts.next().unwrap_or_default();
+    if platform_text.is_empty() && input.contains('+') {
+        return Err(Error::usage(format!(
+            "empty platform before \"+\" in {input:?}"
+        )));
+    }
+    let platform = parse_platform(platform_text, host)?;
+    let mut needs = Capabilities::default();
+    for need in parts {
+        apply_need(&mut needs, need, input)?;
+    }
+    Ok(PlatformRequirement { platform, needs })
+}
+
+/// Apply one `+` suffix to the needs. Each scalar need may appear once.
+fn apply_need(needs: &mut Capabilities, need: &str, input: &str) -> Result<()> {
+    if need.is_empty() {
+        return Err(Error::usage(format!("empty need in {input:?}")));
+    }
+    let (name, value) = match need.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (need, None),
+    };
+    match (name, value) {
+        ("display", None) => set_flag(&mut needs.display, name, input),
+        ("gpu", None) => set_flag(&mut needs.gpu, name, input),
+        ("display" | "gpu", Some(_)) => Err(Error::usage(format!(
+            "need {name:?} takes no value in {input:?}"
+        ))),
+        ("cores" | "memory" | "vram" | "label", None) => Err(Error::usage(format!(
+            "need {name:?} needs a value in {input:?}"
+        ))),
+        ("cores", Some(value)) => {
+            let cores = whole_number(value)
+                .and_then(|cores| u32::try_from(cores).ok())
+                .filter(|cores| *cores > 0)
+                .ok_or_else(|| {
+                    Error::usage(format!(
+                        "need \"cores\" needs a positive whole number, found {value:?} in {input:?}"
+                    ))
+                })?;
+            set_once(&mut needs.min_cores, cores, name, input)
+        }
+        ("memory", Some(value)) => {
+            let bytes = parse_size(value, name, input)?;
+            set_once(&mut needs.min_memory_bytes, bytes, name, input)
+        }
+        ("vram", Some(value)) => {
+            let bytes = parse_size(value, name, input)?;
+            set_once(&mut needs.min_vram_bytes, bytes, name, input)
+        }
+        ("label", Some(value)) => {
+            if value.is_empty() || value.contains(char::is_whitespace) {
+                return Err(Error::usage(format!(
+                    "need \"label\" needs a name without spaces, found {value:?} in {input:?}"
+                )));
+            }
+            if !needs.labels.iter().any(|label| label == value) {
+                needs.labels.push(value.to_owned());
+            }
+            Ok(())
+        }
+        _ => Err(Error::usage(format!("unknown need {name:?} in {input:?}"))),
+    }
+}
+
+fn set_flag(flag: &mut bool, name: &str, input: &str) -> Result<()> {
+    if *flag {
+        return Err(duplicate_need(name, input));
+    }
+    *flag = true;
+    Ok(())
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, name: &str, input: &str) -> Result<()> {
+    if slot.is_some() {
+        return Err(duplicate_need(name, input));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn duplicate_need(name: &str, input: &str) -> Error {
+    Error::usage(format!(
+        "need {name:?} is given more than once in {input:?}"
+    ))
+}
+
+/// A size such as `16g` or `512m`: a positive whole number with a `g` or `m`
+/// suffix, in binary units.
+fn parse_size(value: &str, name: &str, input: &str) -> Result<u64> {
+    let lower = value.to_ascii_lowercase();
+    let (digits, unit) = if let Some(digits) = lower.strip_suffix('g') {
+        (digits, GIB)
+    } else if let Some(digits) = lower.strip_suffix('m') {
+        (digits, MIB)
+    } else {
+        return Err(size_error(name, value, input));
+    };
+    whole_number(digits)
+        .filter(|count| *count > 0)
+        .and_then(|count| count.checked_mul(unit))
+        .ok_or_else(|| size_error(name, value, input))
+}
+
+fn size_error(name: &str, value: &str, input: &str) -> Error {
+    Error::usage(format!(
+        "need {name:?} needs a positive size such as 16g or 512m, found {value:?} in {input:?}"
+    ))
+}
+
+/// Digits only, so a sign or space is not a number here.
+fn whole_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Parse only the platform part, with an injected host.
+fn parse_platform(input: &str, host: Host) -> Result<PlatformConstraint> {
     match input {
         "any" => return Ok(PlatformConstraint::Any),
         "local" => return Ok(PlatformConstraint::Local),
@@ -273,6 +466,7 @@ fn known_arch(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::RunRequest;
 
     const APPLE_SILICON: Host = Host {
         os: "darwin",
@@ -439,5 +633,249 @@ mod tests {
     #[test]
     fn local_is_the_default_for_an_omitted_platform() {
         assert_eq!(PlatformConstraint::default(), PlatformConstraint::Local);
+    }
+
+    fn requirement(platform: PlatformConstraint, needs: Capabilities) -> PlatformRequirement {
+        PlatformRequirement { platform, needs }
+    }
+
+    fn parse_requirement_at(input: &str) -> Result<PlatformRequirement> {
+        super::parse_requirement(input, APPLE_SILICON)
+    }
+
+    const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn needs_follow_every_platform_form() {
+        let cases = [
+            (
+                "any+display",
+                PlatformConstraint::Any,
+                Capabilities {
+                    display: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "linux-x86_64+gpu",
+                exact("linux", "x86_64"),
+                Capabilities {
+                    gpu: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "any+cores=8+memory=16g",
+                PlatformConstraint::Any,
+                Capabilities {
+                    min_cores: Some(8),
+                    min_memory_bytes: Some(16 * GIB_BYTES),
+                    ..Default::default()
+                },
+            ),
+            (
+                "linux+label=oxide",
+                os("linux"),
+                Capabilities {
+                    labels: vec!["oxide".to_owned()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "local+display",
+                PlatformConstraint::Local,
+                Capabilities {
+                    display: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "any-arm64+vram=8G+gpu",
+                arch("aarch64"),
+                Capabilities {
+                    gpu: true,
+                    min_vram_bytes: Some(8 * GIB_BYTES),
+                    ..Default::default()
+                },
+            ),
+            (
+                "any+memory=512m+label=a+label=b+label=a",
+                PlatformConstraint::Any,
+                Capabilities {
+                    min_memory_bytes: Some(512 * 1024 * 1024),
+                    labels: vec!["a".to_owned(), "b".to_owned()],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (input, platform, needs) in cases {
+            assert_eq!(
+                parse_requirement_at(input).unwrap(),
+                requirement(platform, needs),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_needs_name_the_bad_part() {
+        let cases = [
+            ("any+dispaly", r#"unknown need "dispaly" in "any+dispaly""#),
+            ("any+display ", r#"unknown need "display " in"#),
+            ("any+cores", r#"need "cores" needs a value"#),
+            ("any+memory", r#"need "memory" needs a value"#),
+            ("any+label", r#"need "label" needs a value"#),
+            ("any+display=yes", r#"need "display" takes no value"#),
+            ("any+gpu=1", r#"need "gpu" takes no value"#),
+            ("any+cores=0", "positive whole number"),
+            ("any+cores=+8", "positive whole number"),
+            ("any+cores= 8", "positive whole number"),
+            ("any+cores=99999999999", "positive whole number"),
+            ("any+memory=16", "positive size such as 16g"),
+            ("any+memory=0g", "positive size such as 16g"),
+            ("any+memory=g", "positive size such as 16g"),
+            ("any+vram=1t", "positive size such as 16g"),
+            ("any+memory=1.5g", "positive size such as 16g"),
+            (
+                "any+display+display",
+                r#"need "display" is given more than once"#,
+            ),
+            (
+                "any+cores=8+cores=4",
+                r#"need "cores" is given more than once"#,
+            ),
+            (
+                "any+memory=16g+memory=8g",
+                r#"need "memory" is given more than once"#,
+            ),
+            ("any+", "empty need"),
+            ("any++display", "empty need"),
+            ("+display", r#"empty platform before "+""#),
+            ("any+label=", "needs a name without spaces"),
+            ("any+label=a b", "needs a name without spaces"),
+            ("linx-any+display", r#"unknown os "linx""#),
+            ("local-any+display", "local stands alone"),
+        ];
+        for (input, message) in cases {
+            let error = parse_requirement_at(input).unwrap_err().to_string();
+            assert!(error.contains(message), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_plain_parser_refuses_needs_instead_of_dropping_them() {
+        assert!(parse("any+display", APPLE_SILICON).is_err());
+        let error = parse("linux-any+gpu", APPLE_SILICON)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("PlatformRequirement::parse"), "{error}");
+        assert!("linux-any+gpu".parse::<PlatformConstraint>().is_err());
+        assert!(serde_json::from_str::<PlatformConstraint>(r#""any+display""#).is_err());
+        assert!(serde_json::from_str::<PlatformRequirement>(r#""any+dispaly""#).is_err());
+    }
+
+    #[test]
+    fn a_requirement_deserialises_from_either_form() {
+        let from_string: PlatformRequirement =
+            serde_json::from_str(r#""any+cores=4+display""#).unwrap();
+        assert_eq!(from_string.platform, PlatformConstraint::Any);
+        assert!(from_string.needs.display);
+        assert_eq!(from_string.needs.min_cores, Some(4));
+
+        let from_object: PlatformRequirement = serde_json::from_str(r#"{"os":"linux"}"#).unwrap();
+        assert_eq!(
+            from_object,
+            requirement(os("linux"), Capabilities::default())
+        );
+    }
+
+    #[test]
+    fn merging_keeps_the_stricter_need() {
+        let mut needs = Capabilities {
+            display: true,
+            min_cores: Some(4),
+            min_memory_bytes: Some(8 * GIB_BYTES),
+            labels: vec!["a".to_owned()],
+            ..Default::default()
+        };
+        needs.merge(&Capabilities {
+            gpu: true,
+            min_cores: Some(8),
+            min_memory_bytes: Some(4 * GIB_BYTES),
+            min_vram_bytes: Some(1),
+            labels: vec!["a".to_owned(), "b".to_owned()],
+            ..Default::default()
+        });
+        assert_eq!(
+            needs,
+            Capabilities {
+                display: true,
+                gpu: true,
+                min_cores: Some(8),
+                min_memory_bytes: Some(8 * GIB_BYTES),
+                min_vram_bytes: Some(1),
+                labels: vec!["a".to_owned(), "b".to_owned()],
+            }
+        );
+
+        let mut empty = Capabilities::default();
+        empty.merge(&Capabilities {
+            min_cores: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(empty.min_cores, Some(2));
+        assert!(!empty.display && !empty.gpu);
+    }
+
+    fn request_json(platform: serde_json::Value, needs: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "platform": platform,
+            "needs": needs,
+            "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+            "command": ["check"],
+            "budget": {"secs": 30, "nanos": 0},
+            "fallback": "local_allowed",
+            "owner": {"checkout": "/tmp/barge-test-owner"}
+        })
+    }
+
+    #[test]
+    fn request_platform_needs_merge_with_request_needs() {
+        let request: RunRequest = serde_json::from_value(request_json(
+            serde_json::json!("any+cores=8+label=oxide"),
+            serde_json::json!({"min_cores": 16, "labels": ["gpu-box", "oxide"]}),
+        ))
+        .unwrap();
+        assert_eq!(request.platform, PlatformConstraint::Any);
+        assert_eq!(request.needs.min_cores, Some(16));
+        assert_eq!(request.needs.labels, vec!["gpu-box", "oxide"]);
+
+        let serialised = serde_json::to_value(&request).unwrap();
+        assert_eq!(serialised["platform"], "any");
+        assert_eq!(serialised["needs"]["min_cores"], 16);
+        let again: RunRequest = serde_json::from_value(serialised).unwrap();
+        assert_eq!(again, request);
+    }
+
+    #[test]
+    fn a_request_without_a_platform_stays_local() {
+        let mut json = request_json(serde_json::json!("local"), serde_json::json!({}));
+        json.as_object_mut().unwrap().remove("platform");
+        let request: RunRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(request.platform, PlatformConstraint::Local);
+        assert_eq!(request.needs, Capabilities::default());
+    }
+
+    #[test]
+    fn set_platform_replaces_the_platform_and_merges_needs() {
+        let mut request: RunRequest = serde_json::from_value(request_json(
+            serde_json::json!("any"),
+            serde_json::json!({"min_cores": 2}),
+        ))
+        .unwrap();
+        request.set_platform(PlatformRequirement::parse("local+display").unwrap());
+        assert_eq!(request.platform, PlatformConstraint::Local);
+        assert!(request.needs.display);
+        assert_eq!(request.needs.min_cores, Some(2));
     }
 }

@@ -2565,3 +2565,46 @@ fn local_only_does_not_wait_on_host_critical_pressure() {
     );
     assert!(matches!(res, Resolution::LocalNative { .. }));
 }
+
+#[test]
+fn platform_needs_in_the_string_reach_the_display_placement() {
+    use barge::run::{DefaultDisplay, DisplayLock, LockState, PlatformRequirement};
+
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        r#"{"host":{"display":true}}"#,
+    )
+    .unwrap();
+
+    // `any+display` carries the display need in the string, with no request JSON.
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.set_platform(PlatformRequirement::parse("any+display").unwrap());
+    assert!(requested.needs.display);
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview_with_display(&requested, &Unlocked, &DefaultDisplay)
+            .unwrap(),
+        RunPreview::LocalDisplay { .. }
+    ));
+
+    // `local+display` is the host display only, as `local` already is.
+    let mut local = request(&fixture, PlatformConstraint::Any);
+    local.set_platform(PlatformRequirement::parse("local+display").unwrap());
+    assert_eq!(local.platform, PlatformConstraint::Local);
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview_with_display(&local, &Unlocked, &DefaultDisplay)
+            .unwrap(),
+        RunPreview::LocalDisplay { .. }
+    ));
+}

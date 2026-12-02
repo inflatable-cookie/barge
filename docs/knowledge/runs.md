@@ -55,8 +55,9 @@ A remote target needs a concrete `os-arch`. A container profile accepts an
 
 ## Platform strings
 
-A request's `platform` is one string, `<os>-<arch>`. Either part may be `any`.
-Omitted means `local`.
+A request's `platform` is one string, `<platform>[+<need>]...`. The
+`<platform>` part is `<os>-<arch>`, and either part may be `any`. Omitted
+means `local`.
 
 | String | Matches |
 |---|---|
@@ -69,6 +70,21 @@ Omitted means `local`.
 | `any-host` | any OS with this machine's architecture |
 | `local` | this machine, placed natively |
 
+Each `+need` adds a minimum capability. It goes after the platform, and the
+platform may be `local`:
+
+| Need | Adds |
+|---|---|
+| `display` | a display (`display: true`) |
+| `gpu` | a GPU (`gpu: true`) |
+| `cores=8` | at least 8 cores (a positive whole number) |
+| `memory=16g` | at least 16 GiB of memory |
+| `vram=8g` | at least 8 GiB of VRAM |
+| `label=oxide` | a label the machine reports (repeatable) |
+
+Examples: `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g`,
+`linux+label=oxide`, `local+display`.
+
 - `darwin` is canonical and `macos` is an alias. `arm64` and `aarch64` are
   equivalent, as are `amd64` and `x86_64`. Known OSes are `darwin` and
   `linux`; known architectures are `aarch64` and `x86_64`.
@@ -78,13 +94,26 @@ Omitted means `local`.
 - A bare OS means any architecture; a bare architecture such as `arm64` means
   any OS with that architecture. Unknown single words are rejected as an
   unknown OS or architecture.
+- Needs: `memory` and `vram` take a whole number with `g` or `m` (either case),
+  in binary units, so `16g` is 16 GiB. Each scalar need may appear once, and
+  `label` may repeat. Errors name the bad part, for example
+  `unknown need "dispaly" in "any+dispaly"`.
+- `+` separates needs because `;` ends a shell command. Unquoted,
+  `--platform=linux-any;display` would run `display` as its own command.
 - Errors name the bad part, for example `unknown os "linx" in "linx-any"`.
-  `local` stands alone, so `local-any` is an error.
-- Capability needs stay in `needs`. One request names one platform.
-- The JSON form `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}`
-  or `{"arch":"aarch64"}` is also accepted.
-- `barge run resolve` and `barge run remote` take `--platform <string>`, which
-  replaces the request's platform.
+  `local` stands alone in the platform part, so `local-any` is an error.
+- A request's JSON `platform` takes the same string, and so does
+  `barge run resolve --platform` and `barge run remote --platform`, which
+  replace the platform. Their needs merge into the request's `needs`. Where
+  both give a need, the stricter value wins: flags are ORed, minimums take the
+  larger value, and labels form a union. An overlap is never an error.
+- A platform string that is read alone, such as a target's platform or a
+  consumer's `PlatformConstraint` parse, refuses the `+` suffix rather than
+  dropping it. Read a string with needs through `PlatformRequirement::parse`,
+  which returns the platform and its needs.
+- The JSON object forms `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}`
+  or `{"arch":"aarch64"}` are also accepted, with no needs suffix. Serialising
+  a request writes the platform in its canonical form and the needs in `needs`.
 
 `local` resolves to a native run on this machine. It reads no targets and takes
 no lease. With a display need it considers only the host display, as

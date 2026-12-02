@@ -44,7 +44,7 @@ pub use placement::{
     CandidateNote, CandidateStatus, NoRemoteStateProbe, RemoteLiveState, RemoteLoad,
     RemoteStateProbe, UserActivitySource,
 };
-pub use platform::PlatformConstraint;
+pub use platform::{PlatformConstraint, PlatformRequirement};
 pub use targets::{read_git_relay_policy, GitRelayPolicy, WhenUserActive};
 
 /// Execution phase of a version 2 remote run, used to scope secrets and Git
@@ -120,7 +120,11 @@ impl From<RunVersion> for u32 {
 }
 
 /// A request for a platform and its minimum capabilities.
+///
+/// Its `platform` may be a platform string with need suffixes, such as
+/// `any+display`. Those needs merge into `needs` when the request is read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RunRequestWire")]
 pub struct RunRequest {
     /// Omitted means `local`.
     #[serde(default)]
@@ -159,6 +163,70 @@ pub struct RunRequest {
     pub secrets: Vec<String>,
 }
 
+impl RunRequest {
+    /// Replace the platform with one read from a platform string, and merge
+    /// its needs into the request's own needs.
+    pub fn set_platform(&mut self, requirement: PlatformRequirement) {
+        self.platform = requirement.platform;
+        self.needs.merge(&requirement.needs);
+    }
+}
+
+/// The request as it arrives on the wire. Its `platform` may carry need
+/// suffixes, which merge into `needs` in the conversion to [`RunRequest`].
+#[derive(Deserialize)]
+struct RunRequestWire {
+    #[serde(default)]
+    platform: PlatformRequirement,
+    #[serde(default)]
+    needs: Capabilities,
+    source: RunSource,
+    #[serde(default)]
+    version: RunVersion,
+    #[serde(default)]
+    prepare: Option<Vec<String>>,
+    command: Vec<String>,
+    #[serde(default)]
+    command_offline: bool,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    budget: Duration,
+    fallback: Fallback,
+    #[serde(default)]
+    container_project: Option<String>,
+    owner: RunOwner,
+    #[serde(default)]
+    outputs: Vec<OutputSpec>,
+    #[serde(default)]
+    outputs_max_bytes: Option<u64>,
+    #[serde(default)]
+    secrets: Vec<String>,
+}
+
+impl From<RunRequestWire> for RunRequest {
+    fn from(wire: RunRequestWire) -> Self {
+        let mut needs = wire.needs;
+        needs.merge(&wire.platform.needs);
+        Self {
+            platform: wire.platform.platform,
+            needs,
+            source: wire.source,
+            version: wire.version,
+            prepare: wire.prepare,
+            command: wire.command,
+            command_offline: wire.command_offline,
+            env: wire.env,
+            budget: wire.budget,
+            fallback: wire.fallback,
+            container_project: wire.container_project,
+            owner: wire.owner,
+            outputs: wire.outputs,
+            outputs_max_bytes: wire.outputs_max_bytes,
+            secrets: wire.secrets,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Platform {
     pub os: String,
@@ -190,6 +258,21 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    /// Fold another request's needs into these, keeping the stricter value:
+    /// flags are ORed, minimums take the larger value and labels form a union.
+    pub fn merge(&mut self, other: &Self) {
+        self.display |= other.display;
+        self.gpu |= other.gpu;
+        self.min_cores = self.min_cores.max(other.min_cores);
+        self.min_memory_bytes = self.min_memory_bytes.max(other.min_memory_bytes);
+        self.min_vram_bytes = self.min_vram_bytes.max(other.min_vram_bytes);
+        for label in &other.labels {
+            if !self.labels.contains(label) {
+                self.labels.push(label.clone());
+            }
+        }
+    }
+
     fn met_by_host(&self) -> bool {
         self.labels.is_empty()
             && !self.needs_gpu()

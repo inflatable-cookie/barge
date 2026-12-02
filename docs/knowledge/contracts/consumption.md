@@ -132,8 +132,10 @@ have `bytes: null`.
   `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}` (any
   architecture) or `{"arch":"aarch64"}` (any OS). Omitted means `"local"`. The
   [platform strings](../runs.md#platform-strings) section defines the grammar.
+  A string may carry need suffixes, such as `"any+display"` or
+  `"linux-any+cores=8+label=oxide"`; those needs merge into `needs`.
   `barge run resolve` and `barge run remote` also take `--platform <string>`,
-  which replaces this field.
+  which replaces this field and merges its needs the same way.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`,
   `min_vram_bytes`, `display` and `labels` (an array of strings). Omitted
   minimums, false booleans and an empty label list add no requirements.
