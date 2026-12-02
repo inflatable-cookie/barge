@@ -91,7 +91,15 @@ pub(crate) fn apply_bundle(
     outcome
 }
 
-fn ensure_bare_mirror(host: &HostEnv, mirror_root: &Path) -> Result<PathBuf> {
+pub(super) fn ensure_bare_mirror(host: &HostEnv, mirror_root: &Path) -> Result<PathBuf> {
+    ensure_bare_mirror_with_format(host, mirror_root, None)
+}
+
+pub(super) fn ensure_bare_mirror_with_format(
+    host: &HostEnv,
+    mirror_root: &Path,
+    object_format: Option<&str>,
+) -> Result<PathBuf> {
     let mirror = mirror_dir(mirror_root);
     if mirror.join("HEAD").exists() {
         return Ok(mirror);
@@ -102,14 +110,13 @@ fn ensure_bare_mirror(host: &HostEnv, mirror_root: &Path) -> Result<PathBuf> {
             mirror.display()
         ))
     })?;
-    run_git(
-        git_command(host)
-            .arg("init")
-            .arg("--bare")
-            .arg("--quiet")
-            .arg(&mirror),
-        "git init --bare",
-    )?;
+    let mut cmd = git_command(host);
+    cmd.arg("init").arg("--bare").arg("--quiet");
+    if let Some(format) = object_format {
+        cmd.arg(format!("--object-format={format}"));
+    }
+    cmd.arg(&mirror);
+    run_git(&mut cmd, "git init --bare")?;
     Ok(mirror)
 }
 
@@ -169,6 +176,7 @@ pub(crate) fn sync_checkout(
     base: &str,
     patch: Option<&[u8]>,
     expected_tree: &str,
+    allow_submodules: bool,
 ) -> Result<String> {
     validate_commit_sha(base)?;
     let mirror = mirror_dir(mirror_root);
@@ -193,7 +201,9 @@ pub(crate) fn sync_checkout(
         }
     }
 
-    reject_submodules(host, checkout_dir, Some(checkout_dir))?;
+    if !allow_submodules {
+        reject_submodules(host, checkout_dir, Some(checkout_dir))?;
+    }
     reject_lfs(host, checkout_dir, None)?;
 
     let head = git_stdout(
@@ -524,7 +534,7 @@ fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result
         git_command(host)
             .arg("-C")
             .arg(checkout_dir)
-            .args(["clean", "-fdx", "--quiet"]),
+            .args(["clean", "-ffdx", "--quiet"]),
         "git clean",
     )?;
     run_git(
@@ -533,6 +543,15 @@ fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result
             .arg(checkout_dir)
             .args(["checkout", "--force", "--detach", "--quiet", base]),
         "git checkout",
+    )?;
+    // Clean again after switching commits so any tracked submodule directory
+    // removed in `base` (which contains its own `.git`) is removed too.
+    run_git(
+        git_command(host)
+            .arg("-C")
+            .arg(checkout_dir)
+            .args(["clean", "-ffdx", "--quiet"]),
+        "git clean",
     )?;
     Ok(())
 }
@@ -640,7 +659,7 @@ fn reject_lfs(host: &HostEnv, checkout_dir: &Path, git_dir: Option<&Path>) -> Re
 
 /// Construct a `git` command with a cleared environment carrying only `HOME`,
 /// `PATH`, `USER` and `GIT_TERMINAL_PROMPT=0` (Tom's environment limit).
-fn git_command(host: &HostEnv) -> Command {
+pub(super) fn git_command(host: &HostEnv) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear()
         .env("HOME", &host.home)
@@ -650,7 +669,7 @@ fn git_command(host: &HostEnv) -> Command {
     cmd
 }
 
-fn run_git(cmd: &mut Command, label: &str) -> Result<Output> {
+pub(super) fn run_git(cmd: &mut Command, label: &str) -> Result<Output> {
     let output = cmd
         .output()
         .map_err(|error| Error::new(format!("cannot run {label}: {error}")))?;
@@ -666,7 +685,7 @@ fn run_git(cmd: &mut Command, label: &str) -> Result<Output> {
     Ok(output)
 }
 
-fn git_stdout(cmd: &mut Command, label: &str) -> Result<String> {
+pub(super) fn git_stdout(cmd: &mut Command, label: &str) -> Result<String> {
     let output = run_git(cmd, label)?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }

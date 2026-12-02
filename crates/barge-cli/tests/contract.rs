@@ -1289,3 +1289,48 @@ fn run_cwd_flag_sets_overrides_and_rejects_bad_use_as_usage() {
         );
     }
 }
+
+#[test]
+fn run_resolve_validates_submodules_version_and_passes_checkout_through() {
+    let fixture = Fixture::new();
+    let owner = fixture.home.join("worktree");
+    fs::create_dir_all(&owner).unwrap();
+    fs::write(
+        fixture.state.join("run-targets.json"),
+        r#"{"remote":[{"machine":"build-pc","platform":"linux-x86_64","max":2}]}"#,
+    )
+    .unwrap();
+
+    let v1_req = json!({
+        "version": 1,
+        "submodules": "checkout",
+        "platform": "any",
+        "source": {"repo": "https://github.com/org/repo.git", "base": "deadbeef", "tree": "cafebabe", "bundle": null, "patch": null},
+        "command": ["cargo", "check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": {"checkout": owner}
+    });
+    let rejected = run_with_stdin(&fixture, &["run", "resolve", "--json"], &v1_req.to_string());
+    assert_ne!(rejected.status.code(), Some(0));
+    assert!(
+        stderr(&rejected).contains("submodules require run version 2"),
+        "{}",
+        stderr(&rejected)
+    );
+
+    let v2_req = json!({
+        "version": 2,
+        "submodules": "checkout",
+        "platform": "any",
+        "source": {"repo": "https://github.com/org/repo.git", "base": "deadbeef", "tree": "cafebabe", "bundle": null, "patch": null},
+        "command": ["cargo", "check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": {"checkout": owner}
+    });
+    let resolved = run_with_stdin(&fixture, &["run", "resolve", "--json"], &v2_req.to_string());
+    assert!(resolved.status.success(), "{}", stderr(&resolved));
+    let doc = parse_document(&resolved);
+    assert_eq!(doc["data"]["resolution"]["kind"], "remote");
+}

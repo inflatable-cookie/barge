@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 
 use barge::run::{
     LogRef, OutputSpec, RunMode, RunOwner, RunPhase, RunResult, RunSourceMode, RunStage,
-    RunVersion, UserActivitySource,
+    RunVersion, SubmoduleMode, UserActivitySource,
 };
 use sha2::{Digest, Sha256};
 
@@ -862,6 +862,12 @@ pub struct RunStartRequest {
         deserialize_with = "deserialize_known_run_phases"
     )]
     pub git_relay_phases: Vec<RunPhase>,
+    /// Allowed hosts for on-demand Git credential relay and SSH-to-HTTPS rewriting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_relay_hosts: Vec<String>,
+    /// Version 2 only. Submodule materialisation policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodules: Option<SubmoduleMode>,
 }
 
 fn deserialize_known_run_source_mode<'de, D>(
@@ -925,6 +931,8 @@ impl RunStartRequest {
             source_mode: None,
             sealed_secrets: None,
             git_relay_phases: Vec::new(),
+            git_relay_hosts: Vec::new(),
+            submodules: None,
         }
     }
 

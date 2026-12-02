@@ -432,9 +432,9 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
   when enabled, operator `labels` when present, `power_supported`,
   `sealing_public_key`, `run_mounts`, and `run_capabilities` (advertising
-  `"cwd"` when runs are enabled). These additive fields are omitted from
-  ordinary state. The [placement rules](runs.md#resolution-order) define how
-  requests use labels and `run_capabilities`.
+  `"cwd"` and `"submodules"` when runs are enabled). These additive fields are
+  omitted from ordinary state. The [placement rules](runs.md#resolution-order)
+  define how requests use labels and `run_capabilities`.
 - **Post-run awake linger:** `power.keep_awake_after_s` defaults to 600 seconds,
   accepts 0–3600, and 0 disables it. On Linux, after the last active run ends,
   `barged` keeps one `sleep:idle` block lock with why `keep awake after runs`
@@ -453,7 +453,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   `CARGO_NET_GIT_FETCH_WITH_CLI=true`. Caller-supplied
   `GIT_CONFIG_COUNT` entries remain in place and Barge appends the rewrite
   entries after them. Set `runs.git_https_rewrite` to `false` to disable the
-  behavior. These environment settings do not change the host's Git config.
+  behavior. In addition, in phases covered by the request's Git credential
+  relay (`git_relay_phases`, including v2 submodule materialisation), `barged`
+  rewrites `ssh://git@<host>/` and `git@<host>:` to `https://<host>/` for hosts
+  allowed by `git_relay_hosts`, leaving other hosts unchanged. These
+  environment settings do not change the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot), the shared v2 cache (`barged/shared-cache`), the v1
   container Cargo home (`barged/cargo-home/shared`) and
@@ -464,6 +468,9 @@ platform runs and execute commands it is sent, strictly within these limits:
   in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
+- **Submodule cap:** `runs.max_submodule_bytes` limits fetched Git bytes
+  across one v2 run's submodule materialisation into `barged/mirrors`. The
+  default is 2147483648 (2 GiB).
 - **Run image:** on managed Linux machines, optional `runs.image` names a local Podman image (such as
   `localhost/barge-run:ubuntu24.04`, built from
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
@@ -558,11 +565,16 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
    area root exclusively, validates any relative `cwd`, checks out `base`,
    applies any staged patch with `git apply --index`, rejects submodules
-   (`.gitmodules` or gitlink entries) and Git LFS pointers as `Infrastructure` at
-   `Syncing`, verifies `HEAD` plus `git write-tree` matches `expected_tree`,
-   and resolves `cwd` in the materialised checkout (refusing missing paths,
-   non-directories, symlink escapes and `.git`). The start response advertises
-   stream keepalives with `x-barge-run-keepalive: 15`.
+   (`.gitmodules` or gitlink entries) for v1 runs and v2 runs without
+   `"submodules": "checkout"`, rejects Git LFS pointers as `Infrastructure` at
+   `Syncing`, and verifies `HEAD` plus `git write-tree` matches
+   `expected_tree`. When `"submodules": "checkout"` is set on a v2 run,
+   `barged` checks out each gitlinked submodule at its recorded commit into
+   `Preparing` (up to depth `4`, enforcing `runs.max_submodule_bytes`) before
+   resolving relative `cwd` and running `prepare`; when `cwd` is outside
+   submodules or submodules are off, `cwd` resolves immediately after checkout
+   (refusing missing paths, non-directories, symlink escapes and `.git`). The
+   start response advertises stream keepalives with `x-barge-run-keepalive: 15`.
 4. `GET /v1/runs/<id>/stream` streams stage changes (`Syncing`, `Toolchain`,
    `Fetching`, `Running`), live stdout/stderr chunks and the terminal `Finished` event as
    chunked HTTP NDJSON on a dedicated connection thread. Each stream numbers

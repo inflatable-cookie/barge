@@ -140,13 +140,21 @@ impl RemoteLiveState {
         }
     }
 
-    fn supports_cwd(&self) -> bool {
+    fn has_capability(&self, name: &str) -> bool {
         match self {
             Self::Awake {
                 run_capabilities, ..
-            } => run_capabilities.iter().any(|cap| cap == "cwd"),
+            } => run_capabilities.iter().any(|cap| cap == name),
             Self::Asleep | Self::Unknown => true,
         }
+    }
+
+    fn supports_cwd(&self) -> bool {
+        self.has_capability("cwd")
+    }
+
+    fn supports_submodules(&self) -> bool {
+        self.has_capability("submodules")
     }
 }
 
@@ -238,15 +246,16 @@ struct EligibleRemote<'a> {
     load_per_core: Option<f64>,
 }
 
-/// Identify targets to probe outside the account lock. Labels must be
-/// confirmed before counting a slot or hold toward the placement decision.
+/// Identify targets to probe outside the account lock. Labels and submodule
+/// support must be checked before counting a slot or hold toward placement.
 pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     needs: &Capabilities,
     has_cwd: bool,
+    submodules: bool,
 ) -> Vec<String> {
-    if !needs.labels.is_empty() {
+    if !needs.labels.is_empty() || submodules {
         return targets.map(|target| target.machine.clone()).collect();
     }
     if needs.display && !has_cwd {
@@ -294,6 +303,7 @@ pub(super) fn evaluate_remotes<'a>(
     repo: &str,
     needs: &Capabilities,
     has_cwd: bool,
+    submodules: bool,
     live_states: &BTreeMap<String, RemoteLiveState>,
 ) -> RemoteEvaluation<'a> {
     let mut eligible: Vec<EligibleRemote<'a>> = Vec::new();
@@ -308,6 +318,16 @@ pub(super) fn evaluate_remotes<'a>(
         let observed = live_states
             .get(machine)
             .unwrap_or(&RemoteLiveState::Unknown);
+        if submodules && !observed.supports_submodules() {
+            let reason = "submodules need a newer barged";
+            filtered_details.push(format!("{machine}: {reason}"));
+            candidates.push(CandidateNote {
+                target: machine.to_owned(),
+                status: CandidateStatus::Skipped,
+                note: reason.to_owned(),
+            });
+            continue;
+        }
         let missing: Vec<_> = needs
             .labels
             .iter()
@@ -383,8 +403,18 @@ pub(super) fn evaluate_remotes<'a>(
             });
             continue;
         }
+        if submodules && !observed.supports_submodules() {
+            let reason = "submodules need a newer barged".to_owned();
+            filtered_details.push(format!("{machine}: {reason}"));
+            candidates.push(CandidateNote {
+                target: machine.to_owned(),
+                status: CandidateStatus::Skipped,
+                note: reason,
+            });
+            continue;
+        }
 
-        // Display placement checks the labels and cwd capability, then ranks by slots alone.
+        // Display placement checks labels, cwd, and submodule capability, then ranks by slots alone.
         let live = if display {
             RemoteLiveState::Unknown
         } else {

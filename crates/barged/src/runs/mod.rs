@@ -11,10 +11,12 @@ mod logs;
 mod outputs;
 mod places;
 pub(crate) mod registry;
+mod submodules;
 pub(crate) mod transient;
 mod upload;
 
 pub(crate) use logs::RetainedOutput;
+use submodules::{MaterializeConfig, MaterializedSubmodules, SubmoduleFailure};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,15 +30,15 @@ use std::time::{Duration, Instant};
 
 use barge::run::{
     missing_outputs, validate_outputs, AreaUse, LogRef, OutputRecord, Platform, RunMode,
-    RunOutcome, RunPhase, RunResult, RunSourceMode, RunStage,
+    RunOutcome, RunPhase, RunResult, RunSourceMode, RunStage, SubmoduleMode,
 };
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
-    auth, base64, git_relay_seal_purpose, unseal_json, KeyPair, RelayedGitCredential,
-    ResolvedSecret, RunCancelResponse, RunFinishResponse, RunGitCredentialRequest,
-    RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage, RunLogResponse,
-    RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind, RunUploadRequest,
-    RunUploadResponse, SealContext, SEAL_PURPOSE_RUN_SECRETS,
+    auth, base64, default_relay_hosts, git_relay_seal_purpose, unseal_json, validate_host, KeyPair,
+    RelayedGitCredential, ResolvedSecret, RunCancelResponse, RunFinishResponse,
+    RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
+    RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind,
+    RunUploadRequest, RunUploadResponse, SealContext, SecretPresentation, SEAL_PURPOSE_RUN_SECRETS,
 };
 use sha2::{Digest, Sha256};
 
@@ -93,6 +95,8 @@ struct PipelineOutput {
 }
 
 struct PreparedRun {
+    barge: Barge,
+    volume: String,
     builds_area: Area,
     build_root_id: String,
     build_root_path: PathBuf,
@@ -156,6 +160,7 @@ pub struct RunManager {
     log_retention_s: u64,
     outputs_max_bytes: u64,
     max_seed_bytes: u64,
+    max_submodule_bytes: u64,
     env: BTreeMap<String, String>,
     mounts: Vec<barge_machine::RunMount>,
     git_https_rewrite: bool,
@@ -205,6 +210,7 @@ impl RunManager {
             log_retention_s: config.log_retention_s,
             outputs_max_bytes: config.outputs_max_bytes,
             max_seed_bytes: config.max_seed_bytes,
+            max_submodule_bytes: config.max_submodule_bytes,
             env: config.env.clone(),
             mounts: config.mounts.clone(),
             git_https_rewrite: config.git_https_rewrite,
@@ -597,12 +603,22 @@ impl RunManager {
             .map_err(|error| RunError::BadRequest(error.to_string()))?;
         request.cwd = barge::run::validate_cwd(request.cwd.as_deref())
             .map_err(|error| RunError::BadRequest(error.to_string()))?;
+        request
+            .version
+            .validate_submodules(request.submodules)
+            .map_err(|error| RunError::BadRequest(error.to_string()))?;
         if request.version.is_legacy()
-            && (request.sealed_secrets.is_some() || !request.git_relay_phases.is_empty())
+            && (request.sealed_secrets.is_some()
+                || !request.git_relay_phases.is_empty()
+                || !request.git_relay_hosts.is_empty())
         {
             return Err(RunError::BadRequest(
-                "sealed_secrets and git_relay_phases require run version 2".to_string(),
+                "sealed_secrets, git_relay_phases and git_relay_hosts require run version 2"
+                    .to_string(),
             ));
+        }
+        for host in &request.git_relay_hosts {
+            validate_host(host).map_err(|error| RunError::BadRequest(error.to_string()))?;
         }
         if request.command_offline && self.image.is_none() {
             return Err(RunError::BadRequest(
@@ -1063,6 +1079,7 @@ impl RunManager {
                 area: area_use(&builds_area, &build_root.id),
             });
         }
+        let allow_submodules = request.submodules == Some(SubmoduleMode::Checkout);
         let (verified_tree, mirror_dir) = match source_mode {
             RunSourceMode::Archive => {
                 let archive = staged_upload.archive.as_ref().ok_or_else(|| StageFailure {
@@ -1112,6 +1129,7 @@ impl RunManager {
                     &request.base,
                     staged_patch,
                     &request.expected_tree,
+                    allow_submodules,
                 )
                 .map_err(|e| StageFailure {
                     stage: RunStage::Syncing,
@@ -1193,6 +1211,8 @@ impl RunManager {
             };
 
         Ok(PreparedRun {
+            barge,
+            volume: volume.to_owned(),
             builds_area,
             build_root_id: build_root.id,
             build_root_path: build_root.path,
@@ -1222,6 +1242,8 @@ impl RunManager {
             );
         }
         let PreparedRun {
+            barge: _,
+            volume: _,
             builds_area,
             build_root_id,
             build_root_path,
@@ -1251,6 +1273,7 @@ impl RunManager {
                     storage: ContainerStorage::Legacy(cargo_home),
                     offline: false,
                     mirror_dir: mirror_dir.as_deref(),
+                    extra_mirror_dirs: &[],
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
                     secrets_dir: None,
@@ -1267,6 +1290,7 @@ impl RunManager {
                     storage: ContainerStorage::Legacy(cargo_home),
                     offline: false,
                     mirror_dir: mirror_dir.as_deref(),
+                    extra_mirror_dirs: &[],
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
                     secrets_dir: None,
@@ -1369,16 +1393,134 @@ impl RunManager {
         let total_budget = Duration::from_millis(request.budget_ms);
         let started = Instant::now();
         let redactor = SecretRedactor::from_secrets(&secrets);
+        let rewrite_hosts_for_phase = |phase: RunPhase| -> Vec<String> {
+            if !self.git_https_rewrite {
+                return Vec::new();
+            }
+            if request.git_relay_phases.contains(&phase) {
+                if request.git_relay_hosts.is_empty() {
+                    default_relay_hosts(&request.repo)
+                } else {
+                    request.git_relay_hosts.clone()
+                }
+            } else {
+                self.git_https_rewrite_hosts.clone()
+            }
+        };
+
+        let mut prepared_stage_emitted = false;
+        let mut materialized = MaterializedSubmodules::default();
+        let mut submodule_failure: Option<RunOutcome> = None;
+
+        if request.submodules == Some(SubmoduleMode::Checkout) {
+            prepared_stage_emitted = true;
+            handle.push_event(
+                self.clock.now_unix_ms(),
+                RunStreamEventKind::Stage {
+                    stage: RunStage::Preparing,
+                },
+            );
+            let prepare_hosts = rewrite_hosts_for_phase(RunPhase::Prepare);
+            let relay_hook = request
+                .git_relay_phases
+                .contains(&RunPhase::Prepare)
+                .then(|| RelayHook {
+                    handle: Arc::clone(handle),
+                    clock: Arc::clone(&self.clock),
+                    phase: RunPhase::Prepare,
+                    redactor: redactor.clone(),
+                });
+            let mut sub_env = prepared.run_env.clone();
+            if let Err(error) = exec::append_git_https_rewrites(&mut sub_env, &prepare_hosts) {
+                submodule_failure = Some(RunOutcome::Infrastructure {
+                    stage: RunStage::Preparing,
+                    reason: redactor.redact_str(&error.to_string()),
+                });
+            } else {
+                match PhaseSecrets::prepare(
+                    &request.request_id,
+                    RunPhase::Prepare,
+                    &secrets,
+                    relay_hook,
+                    &prepared.build_root_path,
+                    None,
+                    Arc::clone(&self.audit_log),
+                ) {
+                    Ok(phase_secrets) => {
+                        if let Some(cred_socket) = phase_secrets.cred_socket() {
+                            if let Err(error) = configure_git_credential_env(
+                                &mut sub_env,
+                                &self.exec_helper,
+                                cred_socket,
+                            ) {
+                                submodule_failure = Some(RunOutcome::Infrastructure {
+                                    stage: RunStage::Preparing,
+                                    reason: redactor.redact_str(&error.to_string()),
+                                });
+                            }
+                        }
+                        if submodule_failure.is_none() {
+                            match submodules::materialize_submodules(MaterializeConfig {
+                                barge: &prepared.barge,
+                                volume: &prepared.volume,
+                                host: &self.host_env,
+                                registry: &self.registry,
+                                source_repo: &request.repo,
+                                checkout_dir: &prepared.checkout_dir,
+                                git_env: &sub_env,
+                                rewrite_hosts: &prepare_hosts,
+                                max_submodule_bytes: self.max_submodule_bytes,
+                                started,
+                                total_budget,
+                                cancelled: handle.cancel_flag(),
+                                redactor: &redactor,
+                            }) {
+                                Ok(done) => materialized = done,
+                                Err(SubmoduleFailure::Cancelled) => {
+                                    submodule_failure = Some(RunOutcome::Cancelled);
+                                }
+                                Err(SubmoduleFailure::BudgetExpired) => {
+                                    submodule_failure = Some(RunOutcome::BudgetExpired);
+                                }
+                                Err(SubmoduleFailure::Failed(reason)) => {
+                                    let reason = redactor.redact_str(&reason);
+                                    self.stream_output(handle, log_writer)(
+                                        RunOutputStream::Stderr,
+                                        format!("barge: {reason}\n").into_bytes(),
+                                    );
+                                    submodule_failure = Some(RunOutcome::Infrastructure {
+                                        stage: RunStage::Preparing,
+                                        reason,
+                                    });
+                                }
+                            }
+                        }
+                        drop(phase_secrets);
+                    }
+                    Err(error) => {
+                        submodule_failure = Some(RunOutcome::Infrastructure {
+                            stage: RunStage::Preparing,
+                            reason: redactor.redact_str(error.message()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let extra_mirror_dirs = &materialized.mirror_dirs;
         let run_phase = |stage: RunStage,
                          phase: RunPhase,
                          container_phase: ContainerPhase,
                          argv: &[String],
                          base_env: &BTreeMap<String, String>,
-                         offline: bool| {
-            handle.push_event(
-                self.clock.now_unix_ms(),
-                RunStreamEventKind::Stage { stage },
-            );
+                         offline: bool,
+                         emit_stage: bool| {
+            if emit_stage {
+                handle.push_event(
+                    self.clock.now_unix_ms(),
+                    RunStreamEventKind::Stage { stage },
+                );
+            }
             let remaining = total_budget.saturating_sub(started.elapsed());
             if handle.cancel_flag().load(Ordering::SeqCst) {
                 return RunOutcome::Cancelled;
@@ -1386,16 +1528,6 @@ impl RunManager {
             if remaining.is_zero() {
                 return RunOutcome::BudgetExpired;
             }
-            let shared_dir = if self.image.is_some() {
-                match transient::shared_socket_dir(&self.host_env) {
-                    Ok(dir) => dir,
-                    Err(reason) => {
-                        return RunOutcome::Infrastructure { stage, reason };
-                    }
-                }
-            } else {
-                None
-            };
             let relay_hook = request
                 .git_relay_phases
                 .contains(&phase)
@@ -1405,6 +1537,21 @@ impl RunManager {
                     phase,
                     redactor: redactor.clone(),
                 });
+            let needs_cred_socket = relay_hook.is_some()
+                || secrets.iter().any(|secret| {
+                    secret.phases.contains(&phase)
+                        && matches!(secret.present, SecretPresentation::Git { .. })
+                });
+            let shared_dir = if self.image.is_some() && needs_cred_socket {
+                match transient::shared_socket_dir(&self.host_env) {
+                    Ok(dir) => dir,
+                    Err(reason) => {
+                        return RunOutcome::Infrastructure { stage, reason };
+                    }
+                }
+            } else {
+                None
+            };
             let phase_secrets = match PhaseSecrets::prepare(
                 &request.request_id,
                 phase,
@@ -1427,6 +1574,13 @@ impl RunManager {
             for (key, value) in &phase_secrets.env {
                 phase_env.insert(key.clone(), value.clone());
             }
+            let rewrite_hosts = rewrite_hosts_for_phase(phase);
+            if let Err(error) = exec::append_git_https_rewrites(&mut phase_env, &rewrite_hosts) {
+                return RunOutcome::Infrastructure {
+                    stage,
+                    reason: redactor.redact_str(&error.to_string()),
+                };
+            }
             let container = self.image.as_deref().map(|image| ContainerRun {
                 image,
                 name: exec::container_name(&request.request_id, container_phase),
@@ -1435,6 +1589,7 @@ impl RunManager {
                 storage: ContainerStorage::Generic(&places, &self.mounts),
                 offline,
                 mirror_dir: prepared.mirror_dir.as_deref(),
+                extra_mirror_dirs,
                 exec_helper: &self.exec_helper,
                 cred_socket: phase_secrets.cred_socket(),
                 secrets_dir: phase_secrets.secrets_dir(),
@@ -1481,16 +1636,19 @@ impl RunManager {
             outcome
         };
 
-        let prepare_failure = request.prepare.as_deref().and_then(|argv| {
-            let outcome = run_phase(
-                RunStage::Preparing,
-                RunPhase::Prepare,
-                ContainerPhase::Prepare,
-                argv,
-                &prepared.run_env,
-                false,
-            );
-            (outcome != RunOutcome::Exited { code: 0 }).then_some(outcome)
+        let prepare_failure = submodule_failure.or_else(|| {
+            request.prepare.as_deref().and_then(|argv| {
+                let outcome = run_phase(
+                    RunStage::Preparing,
+                    RunPhase::Prepare,
+                    ContainerPhase::Prepare,
+                    argv,
+                    &prepared.run_env,
+                    false,
+                    !prepared_stage_emitted,
+                );
+                (outcome != RunOutcome::Exited { code: 0 }).then_some(outcome)
+            })
         });
         let failed_stage = prepare_failure.as_ref().map(|_| RunStage::Preparing);
         let mut outcome = prepare_failure.unwrap_or_else(|| {
@@ -1501,6 +1659,7 @@ impl RunManager {
                 &request.command,
                 &prepared.run_env,
                 request.command_offline,
+                true,
             )
         });
         // Zeroize all decrypted secrets as soon as both phases have ended.
@@ -1511,6 +1670,7 @@ impl RunManager {
         } else {
             collect_outputs(log_writer, &prepared.checkout_dir, request)
         };
+        drop(materialized);
         if let Err(error) = places.scratch.close() {
             let reason = format!("cannot remove run scratch: {error}");
             self.stream_output(handle, log_writer)(

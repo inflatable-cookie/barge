@@ -51,6 +51,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
         outputs: Vec::new(),
         outputs_max_bytes: None,
         secrets: Vec::new(),
+        submodules: None,
     }
 }
 
@@ -3328,4 +3329,101 @@ fn local_native_budget_expiry_kills_descendants() {
         !alive,
         "background descendant {pid} survived local run budget expiry"
     );
+}
+
+#[test]
+fn submodules_request_field_roundtrips_and_requires_v2() {
+    use barge::run::{RunVersion, SubmoduleMode};
+
+    let fixture = Fixture::new();
+    let v2: RunRequest = serde_json::from_value(json!({
+        "version": 2,
+        "submodules": "checkout",
+        "source": {"repo": "r", "base": "b", "tree": "t", "bundle": null, "patch": null},
+        "command": ["check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": serde_json::to_value(RunOwner::Checkout(fixture.home.clone())).unwrap(),
+    }))
+    .unwrap();
+    assert_eq!(v2.version, RunVersion::V2);
+    assert_eq!(v2.submodules, Some(SubmoduleMode::Checkout));
+
+    let v1: RunRequest = serde_json::from_value(json!({
+        "version": 1,
+        "submodules": "checkout",
+        "source": {"repo": "r", "base": "b", "tree": "t", "bundle": null, "patch": null},
+        "command": ["check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": serde_json::to_value(RunOwner::Checkout(fixture.home.clone())).unwrap(),
+    }))
+    .unwrap();
+    assert_eq!(v1.submodules, Some(SubmoduleMode::Checkout));
+    let preview_err = fixture.barge.run_preview(&v1).unwrap_err();
+    assert!(
+        preview_err.to_string().contains("require run version 2"),
+        "{preview_err}"
+    );
+    assert!(resolve_err_not_ready(&fixture, &v1));
+
+    let mut direct_v1 = request(&fixture, PlatformConstraint::Any);
+    direct_v1.submodules = Some(SubmoduleMode::Checkout);
+    assert!(fixture.barge.run_preview(&direct_v1).is_err());
+    assert!(resolve_err_not_ready(&fixture, &direct_v1));
+}
+
+fn resolve_err_not_ready(fixture: &Fixture, requested: &RunRequest) -> bool {
+    fixture
+        .barge
+        .run_resolve(requested, None, &mut |_| {})
+        .is_err()
+}
+
+#[test]
+fn placement_skips_awake_machine_that_does_not_support_submodules() {
+    use barge::run::{CandidateStatus, RemoteLiveState, RunVersion, SubmoduleMode};
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-pc", 2), remote("new-pc", 1)]);
+    let probe = MapProbe::from_entries([
+        (
+            "old-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: Vec::new(),
+            },
+        ),
+        (
+            "new-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["submodules".to_owned()],
+            },
+        ),
+    ]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.version = RunVersion::V2;
+    requested.submodules = Some(SubmoduleMode::Checkout);
+
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap()
+    else {
+        panic!("expected new-pc to be chosen when old-pc lacks submodules");
+    };
+    assert_eq!(machine, "new-pc");
+    let skipped = candidates
+        .iter()
+        .find(|candidate| candidate.target == "old-pc")
+        .unwrap();
+    assert_eq!(skipped.status, CandidateStatus::Skipped);
+    assert_eq!(skipped.note, "submodules need a newer barged");
 }

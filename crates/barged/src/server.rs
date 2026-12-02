@@ -1138,7 +1138,7 @@ impl Daemon {
             state.power_supported = Some(self.controller.supported());
             state.sealing_public_key = Some(self.state.sealing_public_key_hex());
             if self.runs.is_enabled() {
-                state.run_capabilities = vec!["cwd".to_string()];
+                state.run_capabilities = vec!["cwd".to_string(), "submodules".to_string()];
             }
         }
         if include_power {
@@ -2086,13 +2086,23 @@ mod tests {
         };
         let ordinary = get_state("/v1/state?load=1");
         let ordinary: serde_json::Value = serde_json::from_str(&ordinary).unwrap();
-        for field in ["mode", "labels", "power_supported", "run_mounts"] {
+        for field in [
+            "mode",
+            "labels",
+            "power_supported",
+            "run_mounts",
+            "run_capabilities",
+        ] {
             assert!(ordinary.get(field).is_none(), "{ordinary}");
         }
         let detailed = get_state("/v1/state?runs=1");
         let detailed: State = serde_json::from_str(&detailed).unwrap();
         assert_eq!(detailed.mode, Some(barge::run::RunMode::Managed));
         assert_eq!(detailed.labels, config.labels);
+        assert!(
+            detailed.run_capabilities.iter().any(|cap| cap == "submodules"),
+            "{detailed:?}"
+        );
         assert_eq!(
             detailed.run_mounts,
             vec![barge_machine::RunMount {

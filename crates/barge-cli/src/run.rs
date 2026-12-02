@@ -175,6 +175,7 @@ fn read_request(flags: RunFlags) -> Result<RunRequest> {
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)?;
     request.cwd = validate_cwd(request.cwd.as_deref())?;
+    request.version.validate_submodules(request.submodules)?;
     if let Some(platform) = flags.platform {
         request.set_platform(platform);
     }

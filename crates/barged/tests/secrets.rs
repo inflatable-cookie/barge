@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use barge::run::{
     Fallback, PlatformConstraint, Resolution, RunMode, RunOutcome, RunOwner, RunPhase, RunRequest,
-    RunSource, RunVersion,
+    RunSource, RunVersion, SubmoduleMode,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
@@ -85,6 +85,13 @@ struct SecretTestServer {
 
 impl SecretTestServer {
     fn start(mode: RunMode) -> Self {
+        Self::start_with_path(
+            mode,
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+    }
+
+    fn start_with_path(mode: RunMode, path: String) -> Self {
         let temp = TempDir::new("barged-secrets-e2e").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -142,7 +149,7 @@ impl SecretTestServer {
         fs::create_dir_all(&host_home).unwrap();
         let host_env = HostEnv {
             home: host_home,
-            path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            path,
             user: "tester".to_string(),
             transient_units: false,
         };
@@ -487,6 +494,7 @@ echo "command_phase_clean"
         owner: RunOwner::Checkout(fixture.dir.clone()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        submodules: None,
         secrets: vec!["api_env".into(), "signing_file".into(), "praxis_git".into()],
     };
 
@@ -1083,4 +1091,276 @@ exit 0
         !command.contains("barge-sec-"),
         "secrets dir mounted in command container: {command}"
     );
+}
+
+#[test]
+fn ssh_url_rewrites_apply_only_to_allowed_hosts_and_fetch_ssh_submodules_through_relay() {
+    let setup_tmp = TempDir::new("barged-ssh-relay-sub").unwrap();
+    let bin_dir = setup_tmp.child("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let real_git_out = Command::new("which").arg("git").output().unwrap();
+    assert!(real_git_out.status.success());
+    let real_git = String::from_utf8_lossy(&real_git_out.stdout)
+        .trim()
+        .to_owned();
+
+    // Bare private submodule repo and superproject referencing it via `ssh://git@git.internal.example/...`.
+    let sub_work = setup_tmp.child("priv-sub-work");
+    let sub_bare = setup_tmp.child("priv-sub.git");
+    fs::create_dir_all(&sub_work).unwrap();
+    git(&sub_work, &["init", "--quiet"]);
+    git(&sub_work, &["config", "user.name", "Test"]);
+    git(&sub_work, &["config", "user.email", "test@example.invalid"]);
+    fs::write(sub_work.join("secret.txt"), "private-submodule-ok\n").unwrap();
+    git(&sub_work, &["add", "."]);
+    git(&sub_work, &["commit", "-m", "sub", "--quiet"]);
+    let sub_head = git(&sub_work, &["rev-parse", "HEAD"]);
+    let clone_out = Command::new(&real_git)
+        .args([
+            "clone",
+            "--bare",
+            "--quiet",
+            sub_work.to_str().unwrap(),
+            sub_bare.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success());
+
+    let super_work = setup_tmp.child("super-work");
+    fs::create_dir_all(&super_work).unwrap();
+    git(&super_work, &["init", "--quiet"]);
+    git(&super_work, &["config", "user.name", "Test"]);
+    git(
+        &super_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(super_work.join("app.txt"), "super\n").unwrap();
+    git(&super_work, &["add", "."]);
+    git(&super_work, &["commit", "-m", "init", "--quiet"]);
+    let sub_add = Command::new(&real_git)
+        .arg("-C")
+        .arg(&super_work)
+        .args([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            &format!("file://{}", sub_bare.display()),
+            "vendor/priv",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sub_add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sub_add.stderr)
+    );
+    git(
+        &super_work,
+        &[
+            "config",
+            "--file",
+            ".gitmodules",
+            "submodule.vendor/priv.url",
+            "ssh://git@git.internal.example/org/priv-sub.git",
+        ],
+    );
+    git(&super_work, &["add", ".gitmodules"]);
+    git(
+        &super_work,
+        &["commit", "-m", "ssh submodule url", "--quiet"],
+    );
+    let super_head = git(&super_work, &["rev-parse", "HEAD"]);
+    let super_tree = git(&super_work, &["write-tree"]);
+    let bundle_path = setup_tmp.child("super.bundle");
+    git(
+        &super_work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+    let fixture = GitFixture {
+        _temp: TempDir::new("ssh-sub-stub").unwrap(),
+        dir: super_work,
+        head: super_head,
+        tree: super_tree,
+        bundle,
+    };
+
+    let relay_log = setup_tmp.child("relay-wrapper.log");
+    let git_wrapper = bin_dir.join("git");
+    let ssh_sentinel = "SSH_RELAY_TOKEN_987";
+    // Intercept only `git ... fetch ... ssh://git@git.internal.example/...` so we:
+    // 1. Resolve the rewritten HTTPS URL via real Git `ls-remote --get-url` (honouring GIT_CONFIG_*);
+    // 2. Request credentials over the real barged credential relay (`git credential fill`);
+    // 3. Verify the relayed password without printing it; and
+    // 4. Fetch from the local bare fixture so barged packs/checks out the real submodule commit.
+    fs::write(
+        &git_wrapper,
+        format!(
+            r#"#!/bin/sh
+set -eu
+REAL_GIT="{real_git}"
+TARGET_URL="ssh://git@git.internal.example/org/priv-sub.git"
+LOCAL_BARE="file://{sub_bare}"
+RELAY_LOG="{relay_log}"
+EXPECTED_PASS="{ssh_sentinel}"
+
+has_target=""
+is_fetch=""
+prev=""
+git_dir=""
+for arg in "$@"; do
+  if [ "$prev" = "--git-dir" ]; then
+    git_dir="$arg"
+  fi
+  if [ "$arg" = "fetch" ]; then
+    is_fetch="1"
+  fi
+  if [ "$arg" = "$TARGET_URL" ]; then
+    has_target="1"
+  fi
+  prev="$arg"
+done
+
+if [ -n "$is_fetch" ] && [ -n "$has_target" ]; then
+  rewritten="$("$REAL_GIT" ls-remote --get-url "$TARGET_URL")"
+  printf "rewritten=%s\n" "$rewritten" >> "$RELAY_LOG"
+  case "$rewritten" in
+    https://git.internal.example/*) ;;
+    *)
+      echo "expected https rewrite, got: $rewritten" >&2
+      exit 1
+      ;;
+  esac
+  filled="$(printf "url=%s\n\n" "$rewritten" | "$REAL_GIT" credential fill)"
+  case "$filled" in
+    *"password=$EXPECTED_PASS"*)
+      printf "relay_ok\n" >> "$RELAY_LOG"
+      ;;
+    *)
+      echo "credential relay did not return expected password" >&2
+      exit 1
+      ;;
+  esac
+  exec "$REAL_GIT" --git-dir "$git_dir" -c protocol.file.allow=always fetch --quiet --no-tags --depth 1 "$LOCAL_BARE" "{sub_head}"
+fi
+exec "$REAL_GIT" "$@"
+"#,
+            sub_bare = sub_bare.display(),
+            relay_log = relay_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
+    let server = SecretTestServer::start_with_path(RunMode::Managed, host_path);
+    let repo = "ssh://git@git.internal.example/org/app.git";
+    let run_id = "ssh-relay-sub-1";
+    upload_fixture(&server, run_id, repo, &fixture);
+
+    let mut req = RunStartRequest::new(
+        run_id,
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        shell_argv(
+            r#"
+test "$(cat vendor/priv/secret.txt)" = "private-submodule-ok"
+# Command phase (not in git_relay_phases) must not carry relay-only host rewrites.
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "ssh://git@git.internal.example/org/dep.git"
+"#,
+        ),
+        BTreeMap::new(),
+        20_000,
+        0,
+        RunOwner::Worktree("wt-ssh-relay".into()),
+    );
+    req.version = RunVersion::V2;
+    req.submodules = Some(SubmoduleMode::Checkout);
+    req.git_relay_phases = vec![RunPhase::Prepare];
+    req.git_relay_hosts = vec!["git.internal.example".into(), "github.com".into()];
+    req.prepare = Some(shell_argv(
+        r#"
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "https://git.internal.example/org/dep.git"
+test "$(git ls-remote --get-url git@git.internal.example:org/dep.git)" = "https://git.internal.example/org/dep.git"
+test "$(git ls-remote --get-url ssh://git@github.com/org/dep.git)" = "https://github.com/org/dep.git"
+test "$(git ls-remote --get-url git@github.com:org/dep.git)" = "https://github.com/org/dep.git"
+test "$(git ls-remote --get-url ssh://git@evil.example/org/dep.git)" = "ssh://git@evil.example/org/dep.git"
+test "$(git ls-remote --get-url git@evil.example:org/dep.git)" = "git@evil.example:org/dep.git"
+"#,
+    ));
+    let digest = req.request_digest();
+
+    let (status, body) = server.post_json("/v1/runs/start", &req);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (_, mut reader) = server.open_stream(&started.stream_path);
+    let mut finished = None;
+    let mut seen_relay_hosts = Vec::new();
+    while let Some(ev) = SecretTestServer::read_next_chunked_event(&mut reader) {
+        match ev.event {
+            RunStreamEventKind::GitCredentialRequest {
+                credential_id,
+                phase,
+                protocol,
+                host,
+                ..
+            } => {
+                assert_eq!(phase, RunPhase::Prepare);
+                assert_eq!(protocol, "https");
+                seen_relay_hosts.push(host.clone());
+                let purpose = git_relay_seal_purpose(&credential_id);
+                let ctx = SealContext {
+                    purpose: &purpose,
+                    run_id,
+                    machine_id: &server.machine_id,
+                    request_digest: &digest,
+                };
+                let cred = RelayedGitCredential {
+                    username: Zeroizing::new("x-access-token".into()),
+                    password: Zeroizing::new(ssh_sentinel.into()),
+                };
+                let sealed = seal_json(&server.sealing_public_key, &ctx, &cred).unwrap();
+                let (cstatus, cbody) = server.post_json(
+                    &format!("/v1/runs/{run_id}/git-credential"),
+                    &RunGitCredentialRequest {
+                        schema: barge_machine::RUN_GIT_CREDENTIAL_REQUEST_SCHEMA.to_owned(),
+                        credential_id,
+                        sealed: Some(sealed),
+                        refused_reason: None,
+                    },
+                );
+                assert_eq!(cstatus, 200, "{cbody}");
+            }
+            RunStreamEventKind::Finished { result } => {
+                finished = Some(*result);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let result = finished.expect("Finished event");
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+    assert_eq!(seen_relay_hosts, vec!["git.internal.example".to_string()]);
+
+    let wrapper_log = fs::read_to_string(&relay_log).unwrap();
+    assert!(
+        wrapper_log.contains("rewritten=https://git.internal.example/org/priv-sub.git"),
+        "{wrapper_log}"
+    );
+    assert!(wrapper_log.contains("relay_ok"), "{wrapper_log}");
+
+    let audit = server.audit_lines.lock().unwrap().join("\n");
+    assert!(
+        audit.contains("host=git.internal.example") && audit.contains("decision=allowed"),
+        "{audit}"
+    );
+    assert!(!audit.contains(ssh_sentinel), "{audit}");
 }

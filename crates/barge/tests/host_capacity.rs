@@ -109,6 +109,7 @@ fn request(home: &Path, platform: PlatformConstraint, fallback: Fallback) -> Run
         outputs: Vec::new(),
         outputs_max_bytes: None,
         secrets: Vec::new(),
+        submodules: None,
     }
 }
 
