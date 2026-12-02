@@ -9,20 +9,34 @@ use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc};
 
 use barge_machine::DaemonClient;
 use barged::{
-    Clock, Config, Daemon, DaemonState, Error, NetworkLookup, PowerController, Result, Serving,
-    SystemClock, SystemNetworkLookup,
+    run_presence_helper, Clock, Config, Daemon, DaemonState, Error, NetworkLookup, PowerController,
+    Result, Serving, SystemClock, SystemNetworkLookup,
 };
 
 /// Cleared by the SIGTERM handler; `serve` returns once it reads false.
 static RUNNING: AtomicBool = AtomicBool::new(true);
+/// Pipe write end signaled by SIGTERM/SIGINT during `barged presence`.
+static PRESENCE_STOP_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn stop_on_signal(_: libc::c_int) {
     RUNNING.store(false, Ordering::SeqCst);
+}
+
+extern "C" fn stop_presence_on_signal(_: libc::c_int) {
+    let fd = PRESENCE_STOP_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `fd` is a valid non-blocking pipe write descriptor registered
+        // before installing the handler, and `write(2)` is async-signal-safe.
+        unsafe {
+            libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        }
+    }
 }
 
 /// Where a system install puts the config; `--config` overrides it.
@@ -31,6 +45,7 @@ const DEFAULT_CONFIG: &str = "/etc/barged/config.json";
 const USAGE: &str = "\
 usage:
   barged [--config PATH]
+  barged presence --output PATH
   barged pair --approve [--config PATH] [--request ID] [--deny] [--yes]
   barged clients list [--config PATH]
   barged clients remove <client-id> [--config PATH]";
@@ -56,6 +71,7 @@ fn main() -> ExitCode {
 
 fn run(arguments: &[String]) -> Result<()> {
     match arguments.first().map(String::as_str) {
+        Some("presence") => return run_presence(&arguments[1..]),
         Some("pair") => return run_pair(&arguments[1..]),
         Some("clients") => return run_clients(&arguments[1..]),
         Some("--help" | "-h") => {
@@ -165,6 +181,128 @@ fn interface_warning(lookup: &dyn NetworkLookup, address: IpAddr) -> Option<Stri
         "barged: warning: cannot determine {} for bound address {address}; a sandboxed unit needs AF_NETLINK to read interface details",
         missing.join(" or ")
     ))
+}
+
+fn run_presence(arguments: &[String]) -> Result<()> {
+    let mut output: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--output" => {
+                index += 1;
+                let path = arguments
+                    .get(index)
+                    .ok_or_else(|| Error::new("--output needs a path"))?;
+                output = Some(PathBuf::from(path));
+            }
+            "--help" | "-h" => {
+                println!("usage: barged presence --output PATH");
+                return Ok(());
+            }
+            other => {
+                return Err(Error::new(format!(
+                    "unknown presence option {other:?}; usage: barged presence --output PATH"
+                )));
+            }
+        }
+        index += 1;
+    }
+    let output = output.ok_or_else(|| Error::new("usage: barged presence --output PATH"))?;
+    if output.as_os_str().is_empty()
+        || output.to_string_lossy().trim().is_empty()
+        || output.file_name().is_none()
+    {
+        return Err(Error::new("--output must name a file path"));
+    }
+
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let _signal_pipe = install_presence_signal_pipe(stop_tx)?;
+    run_presence_helper(&output, stop_rx)
+}
+
+struct PresenceSignalPipe {
+    read_fd: i32,
+    write_fd: i32,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PresenceSignalPipe {
+    fn drop(&mut self) {
+        PRESENCE_STOP_FD.store(-1, Ordering::SeqCst);
+        let byte: u8 = 1;
+        // SAFETY: `write_fd` is still open until joined below; writing wakes the
+        // reader thread so it exits cleanly before descriptors are closed.
+        unsafe {
+            libc::write(self.write_fd, (&raw const byte).cast::<libc::c_void>(), 1);
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        // SAFETY: the reader thread has exited, so neither descriptor is in use.
+        unsafe {
+            libc::close(self.write_fd);
+            libc::close(self.read_fd);
+        }
+    }
+}
+
+fn install_presence_signal_pipe(stop_tx: mpsc::Sender<()>) -> Result<PresenceSignalPipe> {
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` is a writable 2-element array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(Error::new(format!(
+            "cannot create signal pipe: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    // SAFETY: `write_fd` is a valid pipe descriptor; setting O_NONBLOCK keeps
+    // signal-handler writes non-blocking.
+    let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: `flags` came from `F_GETFL` on `write_fd`.
+        unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    PRESENCE_STOP_FD.store(write_fd, Ordering::SeqCst);
+
+    // SAFETY: `stop_presence_on_signal` only loads an atomic fd and calls async-signal-safe `write`.
+    let sig_err = unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            stop_presence_on_signal as *const () as libc::sighandler_t,
+        ) == libc::SIG_ERR
+            || libc::signal(
+                libc::SIGINT,
+                stop_presence_on_signal as *const () as libc::sighandler_t,
+            ) == libc::SIG_ERR
+    };
+    if sig_err {
+        PRESENCE_STOP_FD.store(-1, Ordering::SeqCst);
+        // SAFETY: `read_fd` and `write_fd` are open pipe descriptors being cleaned up on failure.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return Err(Error::new("cannot install SIGTERM/SIGINT handler"));
+    }
+
+    let reader = std::thread::Builder::new()
+        .name("barged-presence-signal".to_string())
+        .spawn(move || {
+            let mut buf = [0_u8; 16];
+            // SAFETY: `read_fd` stays open until `PresenceSignalPipe` joins this thread in `Drop`.
+            let _ =
+                unsafe { libc::read(read_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+            let _ = stop_tx.send(());
+        })
+        .map_err(|e| Error::new(format!("cannot start signal watcher: {e}")))?;
+
+    Ok(PresenceSignalPipe {
+        read_fd,
+        write_fd,
+        reader: Some(reader),
+    })
 }
 
 fn parse_config_only(arguments: &[String]) -> Result<PathBuf> {

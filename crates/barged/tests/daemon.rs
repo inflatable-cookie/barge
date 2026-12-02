@@ -1414,3 +1414,127 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();
 }
+
+#[test]
+fn state_with_load_reads_presence_directory_when_configured() {
+    use barged::{write_presence_atomic, PresenceDocument, PresenceState, PRESENCE_SCHEMA};
+
+    let temp = barge::testing::TempDir::new("barged-presence-http").unwrap();
+    let state_dir = temp.folder("state").unwrap();
+    let presence_dir = temp.folder("presence").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{
+                "listen":"127.0.0.1:0",
+                "allowed_nodes":["mac.ts.net"],
+                "state_dir":{},
+                "presence":{{"dir":{},"max_age_s":600}}
+            }}"#,
+            serde_json::to_string(&state_dir).unwrap(),
+            serde_json::to_string(&presence_dir).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let clock = Arc::new(FakeClock::default());
+    clock.at(1_000_000);
+    let controller = PowerController::new(Arc::new(RecordingBackend::default()), clock.clone());
+    let daemon = Arc::new(
+        Daemon::new(
+            &config,
+            controller,
+            Arc::new(FixedLookup(Some(PeerNode::new("n1", "mac.ts.net")))),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let listener = daemon.bind().unwrap();
+    let addr = listener.local_addr().unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let server_daemon = Arc::clone(&daemon);
+    let server_running = Arc::clone(&running);
+    let handle = thread::spawn(move || server_daemon.serve(listener, &server_running).unwrap());
+
+    let client = DaemonClient::at(format!("http://{addr}"));
+
+    // 1. Missing presence file -> unknown.
+    let missing = client.state_with_load().unwrap();
+    let load = missing.load.expect("host load present");
+    assert_eq!(load.user_active, None);
+    assert_eq!(
+        load.user_active_source,
+        barge_machine::UserActivitySource::Unknown
+    );
+
+    // 2. Fresh active file -> user_active: true, source: presence_file.
+    write_presence_atomic(
+        &presence_dir.join("tom.json"),
+        &PresenceDocument {
+            schema: PRESENCE_SCHEMA.to_string(),
+            state: PresenceState::Active,
+            since_unix_ms: 950_000,
+            refreshed_at_unix_ms: 990_000,
+            source: "idle_monitor".to_string(),
+        },
+    )
+    .unwrap();
+    clock.advance(5_000);
+    let active = client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(active.user_active, Some(true));
+    assert_eq!(
+        active.user_active_source,
+        barge_machine::UserActivitySource::PresenceFile
+    );
+
+    // 3. Fresh idle file -> user_active: false, source: presence_file.
+    write_presence_atomic(
+        &presence_dir.join("tom.json"),
+        &PresenceDocument {
+            schema: PRESENCE_SCHEMA.to_string(),
+            state: PresenceState::Idle,
+            since_unix_ms: 1_005_000,
+            refreshed_at_unix_ms: 1_005_000,
+            source: "idle_monitor".to_string(),
+        },
+    )
+    .unwrap();
+    clock.advance(5_000);
+    let idle = client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(idle.user_active, Some(false));
+    assert_eq!(
+        idle.user_active_source,
+        barge_machine::UserActivitySource::PresenceFile
+    );
+
+    // 4. Multiple files, active wins over idle.
+    write_presence_atomic(
+        &presence_dir.join("guest.json"),
+        &PresenceDocument {
+            schema: PRESENCE_SCHEMA.to_string(),
+            state: PresenceState::Active,
+            since_unix_ms: 1_010_000,
+            refreshed_at_unix_ms: 1_010_000,
+            source: "inhibitor".to_string(),
+        },
+    )
+    .unwrap();
+    clock.advance(5_000);
+    let multi = client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(multi.user_active, Some(true));
+    assert_eq!(
+        multi.user_active_source,
+        barge_machine::UserActivitySource::PresenceFile
+    );
+
+    // 5. After max_age_s (600s) passes without heartbeats -> stale -> unknown.
+    clock.advance(605_000);
+    let stale = client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(stale.user_active, None);
+    assert_eq!(
+        stale.user_active_source,
+        barge_machine::UserActivitySource::Unknown
+    );
+
+    running.store(false, Ordering::SeqCst);
+    handle.join().unwrap();
+}

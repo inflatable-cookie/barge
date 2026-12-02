@@ -263,10 +263,11 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
   divided by online cores), `user_active` and `user_active_source`. The source
-  is `idle_monitor`, `resume_grace`, `logind` or `unknown`. User activity is
+  is `idle_monitor`, `resume_grace`, `logind`, `presence_file` or `unknown`. User activity is
   true only when a seated graphical logind session is active and unlocked
   (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
-  minutes. Barge records the monotonic instant from logind's existing
+  minutes (or when `presence` is configured and a fresh presence file reports
+  `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
   that ordered signal stream before classifying activity. An idle counter at
   least the time since that notice minus two seconds is treated as the resume
@@ -284,6 +285,73 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   additive: clients ignore unknown fields. Requests remain strict, and a
   breaking protocol change uses a new schema name. The daemon's default port is
   `9777`, and a registered machine records its own `daemon_port`.
+
+### Desktop presence files
+
+In managed mode (`runs.mode: "managed"`), `barged` runs as a separate service
+account with no access to the desktop user's session bus. Configure
+`presence: {"dir": "/run/barge-presence", "max_age_s": 600}` in `config.json`
+to read presence files written by `barged presence --output <dir>/<user>.json`
+(or another desktop's helper).
+
+- **File format (`barge.presence/1`):** one JSON object per desktop user
+  (`<user>.json`), written atomically via a hidden sibling temp file and rename
+  with mode `0644` inside a `1770` group-`barge` directory:
+
+  ```json
+  {
+    "schema": "barge.presence/1",
+    "state": "active",
+    "since_unix_ms": 1733134547000,
+    "refreshed_at_unix_ms": 1733134547000,
+    "source": "idle_monitor"
+  }
+  ```
+
+  - `state`: `"active"`, `"idle"`, or `"locked"`.
+  - `since_unix_ms`: Unix milliseconds when `state` last changed.
+  - `refreshed_at_unix_ms`: Unix milliseconds of the last transition write or
+    liveness heartbeat (every 5 minutes so `barged` distinguishes a dead helper
+    from an unchanged state).
+  - `source`: non-empty string naming the helper's evidence source (for example
+    `"idle_monitor"`, `"inhibitor"`, `"resume_grace"`, `"logind"`, or another
+    desktop's source name).
+
+- **Helper behaviour (`barged presence`):** writes only on state changes and
+  5-minute heartbeats. On Linux it is purely event-driven with no polling,
+  subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
+  `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
+  (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
+  (`LockedHint`/`Active`, `PrepareForSleep` with the 2-second resume grace
+  rule, and user `idle` block inhibitors); active idle inhibitors force
+  `state: "active"` with `source: "inhibitor"`, and when compositor idle
+  watches fail or are unavailable it falls back to logind and removes its file
+  when state is unknown. As an explicit platform exception (since public macOS
+  APIs offer no unprivileged, zero-TCC push equivalent to `AddUserActiveWatch`
+  or `InhibitorAdded`/`InhibitorRemoved` and no private SPIs or Input
+  Monitoring prompts are used), on macOS it combines event-driven listeners
+  for distributed session/lock notifications (`com.apple.screenIsLocked`/
+  `screenIsUnlocked`, screensaver, and session switch notifications),
+  Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
+  `GUISessionUserChanged`, reading `kCGSSessionOnConsoleKey` and treating
+  missing evidence as unknown), `IORegisterForSystemPower` sleep/wake notices
+  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`, with
+  cheap public snapshot queries (`CGEventSourceSecondsSinceLastEventType` and
+  IOKit `IOPMCopyAssertionsStatus` for `PreventUserIdleDisplaySleep`/
+  `NoDisplaySleepAssertion`) using an adaptive deadline to the 5-minute
+  threshold while active and a bounded 15-second re-check interval while idle
+  or inhibited. Worst-case transition latency on macOS is therefore up to one
+  15-second interval when returning from idle or when a display assertion
+  drops; the presence file itself is still written only on state transitions
+  and the 5-minute heartbeat.
+- **`barged` reader:** when `presence` is set, `barged` ignores its own
+  session bus and reads all non-dot `*.json` files in `presence.dir`. Files
+  with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh
+  `"active"` file makes `user_active: true`, fresh `"idle"`/`"locked"` files
+  without an active or unreadable file make `user_active: false`, both with
+  `user_active_source: "presence_file"`. Missing, empty, unreadable or
+  stale-only directories report `unknown` (`user_active` omitted). Without
+  `presence`, `barged` reads its own session directly as before.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.

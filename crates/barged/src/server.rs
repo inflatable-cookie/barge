@@ -26,7 +26,7 @@ use barge_machine::{
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{Serving, TailnetListen};
+use crate::config::{PresenceConfig, Serving, TailnetListen};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
@@ -35,7 +35,10 @@ use crate::runs::registry::StreamAttach;
 use crate::runs::{RetainedOutput, RunError, RunManager};
 use crate::state::{DaemonState, LEGACY_CLIENT_ID};
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
-use crate::{Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerController, RequestError};
+use crate::{
+    Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerController, RequestError,
+    SystemClock,
+};
 
 /// The largest request body the daemon reads for control endpoints.
 const MAX_BODY: u64 = 16 * 1024;
@@ -72,14 +75,49 @@ pub trait LoadProbe: Send + Sync + 'static {
 }
 
 /// Default probe: reads OS memory, PSI pressure and loadavg, plus user
-/// activity and its evidence source through the power controller's backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemLoadProbe;
+/// activity from configured presence files or the power controller's backend.
+#[derive(Clone)]
+pub struct SystemLoadProbe {
+    presence: Option<PresenceConfig>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for SystemLoadProbe {
+    fn default() -> Self {
+        Self {
+            presence: None,
+            clock: Arc::new(SystemClock),
+        }
+    }
+}
+
+impl fmt::Debug for SystemLoadProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SystemLoadProbe")
+            .field("presence", &self.presence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SystemLoadProbe {
+    /// Construct a probe that reads `user_active` from `presence` when set,
+    /// falling back to `controller.user_activity()` when `None`.
+    pub fn with_presence(presence: Option<PresenceConfig>, clock: Arc<dyn Clock>) -> Self {
+        Self { presence, clock }
+    }
+}
 
 impl LoadProbe for SystemLoadProbe {
     fn sample(&self, controller: &PowerController) -> Option<MachineLoad> {
         let host = barge::os::host_load();
-        let activity = controller.user_activity();
+        let activity = match &self.presence {
+            Some(presence) => crate::presence::read_presence_dir(
+                &presence.dir,
+                self.clock.now_unix_ms(),
+                presence.max_age_s,
+            ),
+            None => controller.user_activity(),
+        };
         let load = MachineLoad {
             mem_available_bytes: host.mem_available_bytes,
             mem_total_bytes: host.mem_total_bytes,
@@ -411,6 +449,10 @@ impl Daemon {
             .with_service_environment()?;
         let runs = Arc::new(runs_manager);
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
+        let load_probe = Arc::new(SystemLoadProbe::with_presence(
+            config.resolved_presence(),
+            Arc::clone(&clock),
+        ));
         let mut daemon = Self {
             listen: config.listen,
             display_name,
@@ -429,7 +471,7 @@ impl Daemon {
             nonces: Arc::new(Mutex::new(HashMap::new())),
             runs,
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
-            load_probe: Arc::new(SystemLoadProbe),
+            load_probe,
             load_cache: Mutex::new(None),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {

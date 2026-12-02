@@ -30,7 +30,7 @@ pub struct UserActivity {
 }
 
 impl UserActivity {
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self::default()
     }
 }
@@ -1090,7 +1090,7 @@ fn synchronized_resume_observation(
 }
 
 #[cfg(target_os = "linux")]
-fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
+pub(crate) fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -1255,7 +1255,9 @@ pub(crate) fn aggregate_user_activity(
                 UserActivitySource::IdleMonitor if source != UserActivitySource::ResumeGrace => {
                     source = UserActivitySource::IdleMonitor;
                 }
-                UserActivitySource::Logind | UserActivitySource::Unknown => {}
+                UserActivitySource::Logind
+                | UserActivitySource::PresenceFile
+                | UserActivitySource::Unknown => {}
                 UserActivitySource::IdleMonitor => {}
             },
         }

@@ -1,0 +1,1 @@
+Added `barged presence` desktop session helper for managed Linux and macOS (idle watches, idle inhibitors and resume grace) and `presence` file-reader configuration for managed `barged` (`user_active_source: "presence_file"`).

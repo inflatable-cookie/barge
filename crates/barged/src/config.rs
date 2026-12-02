@@ -36,6 +36,9 @@ pub const DEFAULT_RUN_OUTPUTS_MAX_BYTES: u64 = 1 << 30;
 pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
 /// GitHub hosts whose SSH dependency URLs are rewritten to HTTPS for runs.
 pub const DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS: &[&str] = &["github.com"];
+/// Default maximum age (in seconds) of a presence file before it is treated as
+/// stale (two missed 5-minute heartbeats).
+pub const DEFAULT_PRESENCE_MAX_AGE_S: u64 = 600;
 
 /// `barged`'s config document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,11 +80,31 @@ pub struct Config {
     /// Remote platform run execution settings; disabled by default.
     #[serde(default)]
     pub runs: RunsConfig,
+    /// Optional directory of desktop user presence files (for managed mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PresenceConfig>,
     /// Directory of the loaded config file (not serialized).
     #[serde(skip)]
     config_dir: Option<PathBuf>,
 }
 
+/// Configuration for reading desktop user presence files (`presence` block in
+/// `config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresenceConfig {
+    /// Directory containing `<user>.json` presence files published by
+    /// `barged presence`.
+    pub dir: PathBuf,
+    /// Maximum age in seconds of a presence file's `refreshed_at_unix_ms`
+    /// before it is treated as stale and unknown (default 600s).
+    #[serde(default = "default_presence_max_age_s")]
+    pub max_age_s: u64,
+}
+
+fn default_presence_max_age_s() -> u64 {
+    DEFAULT_PRESENCE_MAX_AGE_S
+}
 /// Configuration for remote platform runs (`runs` block in `config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -329,6 +352,18 @@ impl Config {
                 )));
             }
         }
+        if let Some(presence) = &self.presence {
+            let dir_str = presence.dir.to_string_lossy();
+            if presence.dir.as_os_str().is_empty()
+                || dir_str.trim().is_empty()
+                || dir_str.contains('\0')
+            {
+                return Err(Error::new("presence.dir must be a non-empty path"));
+            }
+            if presence.max_age_s == 0 {
+                return Err(Error::new("presence.max_age_s must be greater than zero"));
+            }
+        }
         match &self.tailscale {
             Some(block) => self.validate_both(block),
             None if self.mode == Some(AuthMode::Lan) => Ok(()),
@@ -498,6 +533,14 @@ impl Config {
             .as_ref()
             .and_then(|block| block.socket.clone())
             .unwrap_or_else(|| self.tailscale_socket.clone())
+    }
+
+    /// The resolved presence directory config, when configured.
+    pub fn resolved_presence(&self) -> Option<PresenceConfig> {
+        self.presence.as_ref().map(|presence| PresenceConfig {
+            dir: expand_tilde(&presence.dir),
+            max_age_s: presence.max_age_s,
+        })
     }
 }
 
@@ -922,6 +965,32 @@ mod tests {
                 Config::parse(&bytes).is_err(),
                 "{}",
                 String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn presence_config_parses_defaults_and_validates_fields() {
+        let minimal = br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":"/run/barge-presence"}}"#;
+        let config = Config::parse(minimal).unwrap();
+        let presence = config.presence.unwrap();
+        assert_eq!(presence.dir, PathBuf::from("/run/barge-presence"));
+        assert_eq!(presence.max_age_s, DEFAULT_PRESENCE_MAX_AGE_S);
+
+        let custom = br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":"/run/barge-presence","max_age_s":900}}"#;
+        let config = Config::parse(custom).unwrap();
+        assert_eq!(config.presence.unwrap().max_age_s, 900);
+
+        for invalid in [
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":""}}"#.as_slice(),
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":"   "}}"#.as_slice(),
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":"/run/barge-presence","max_age_s":0}}"#.as_slice(),
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","presence":{"dir":"/run/barge-presence","extra":1}}"#.as_slice(),
+        ] {
+            assert!(
+                Config::parse(invalid).is_err(),
+                "{}",
+                String::from_utf8_lossy(invalid)
             );
         }
     }
