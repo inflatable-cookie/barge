@@ -123,6 +123,9 @@ pub struct RunsConfig {
     /// Fixed environment for remote run phases. Overrides caller values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Host paths exposed to version 2 containers.
+    #[serde(default)]
+    pub mounts: Vec<barge_machine::RunMount>,
 }
 
 impl Default for RunsConfig {
@@ -142,6 +145,7 @@ impl Default for RunsConfig {
                 .collect(),
             image: None,
             env: BTreeMap::new(),
+            mounts: Vec::new(),
         }
     }
 }
@@ -256,6 +260,7 @@ impl Config {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         config.config_dir = Some(dir.to_path_buf());
+        config.validate_mounts(true)?;
         Ok(config)
     }
 
@@ -313,6 +318,7 @@ impl Config {
             ));
         }
         crate::runs::exec::validate_operator_env(&self.runs.env)?;
+        self.validate_mounts(false)?;
         if let Some(image) = &self.runs.image {
             if image.is_empty()
                 || image.starts_with('-')
@@ -335,6 +341,74 @@ impl Config {
                 check_nodes(&self.allowed_nodes)
             }
         }
+    }
+
+    fn validate_mounts(&self, loaded: bool) -> Result<()> {
+        if self.runs.mounts.is_empty() {
+            return Ok(());
+        }
+        let state = self.resolved_state_dir();
+        let mut protected = vec![state.clone()];
+        if let Some(dir) = &self.config_dir {
+            protected.push(dir.clone());
+        }
+        if let Some(key) = self.key_path() {
+            protected.push(key);
+        }
+        if let Some(dir) = &self.runs.barge_state_dir {
+            protected.push(dir.clone());
+        }
+        if loaded {
+            if let Some(name) = &self.runs.volume {
+                let barge = match &self.runs.barge_state_dir {
+                    Some(dir) => barge::Barge::open_read_only_with(
+                        dir,
+                        barge::os::platform(),
+                        std::sync::Arc::new(barge::SystemClock::new()),
+                    ),
+                    None => barge::Barge::open_read_only(),
+                }
+                .map_err(|e| Error::new(format!("cannot inspect runs volume: {e}")))?;
+                let volume = barge
+                    .volume(name)
+                    .map_err(|e| Error::new(format!("cannot inspect runs volume: {e}")))?;
+                protected.push(volume.spec().mount.clone());
+            }
+        }
+        let protected: Vec<_> = protected.iter().map(|p| resolved_path(p)).collect();
+        let mut seen = std::collections::HashSet::new();
+        for mount in &self.runs.mounts {
+            let path = &mount.path;
+            if !path.is_absolute() || path.to_string_lossy().contains(':') {
+                return Err(Error::new(format!(
+                    "runs.mounts path {} must be absolute and contain no colon",
+                    path.display()
+                )));
+            }
+            let canonical = fs::canonicalize(path).map_err(|e| {
+                Error::new(format!(
+                    "runs.mounts path {} is unavailable: {e}",
+                    path.display()
+                ))
+            })?;
+            if canonical == Path::new("/")
+                || protected
+                    .iter()
+                    .any(|p| canonical.starts_with(p) || p.starts_with(&canonical))
+            {
+                return Err(Error::new(format!(
+                    "runs.mounts path {} overlaps protected config, state or volume",
+                    path.display()
+                )));
+            }
+            if !seen.insert(canonical) {
+                return Err(Error::new(format!(
+                    "runs.mounts contains duplicate path {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn validate_both(&self, block: &TailscaleConfig) -> Result<()> {
@@ -441,6 +515,17 @@ impl RunsConfig {
             )),
             Some(_) => Ok(()),
         }
+    }
+}
+
+// Resolve existing ancestors too, so protection works before state files exist.
+fn resolved_path(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved_path(parent).join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -712,6 +797,76 @@ mod tests {
             }
         }"#;
         assert!(Config::parse(bytes).is_err());
+    }
+
+    #[test]
+    fn operator_mounts_validate_paths_and_protected_ancestors() {
+        let temp = barge::testing::TempDir::new("barged-mounts").unwrap();
+        let tools = temp.child("tools");
+        let state = temp.child("state");
+        let config_dir = temp.child("config");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::write(state.join("sealing.key"), "key").unwrap();
+        let config_path = config_dir.join("config.json");
+        let mut doc = serde_json::json!({"listen":"127.0.0.1:0", "mode":"lan", "state_dir":state, "runs":{"mounts":[{"path":tools}]}});
+        let load = |doc: &serde_json::Value| {
+            fs::write(&config_path, serde_json::to_vec(doc).unwrap()).unwrap();
+            Config::load(&config_path)
+        };
+        assert!(!load(&doc).unwrap().runs.mounts[0].writable);
+        for path in [
+            PathBuf::from("/"),
+            PathBuf::from("relative"),
+            temp.child("missing"),
+            state.clone(),
+            state.join("sealing.key"),
+            config_dir.clone(),
+            temp.path().to_path_buf(),
+        ] {
+            doc["runs"]["mounts"] = serde_json::json!([{"path":path}]);
+            assert!(load(&doc).is_err(), "accepted {}", path.display());
+        }
+        doc["runs"]["mounts"] =
+            serde_json::json!([{"path":tools}, {"path":tools, "writable":true}]);
+        assert!(load(&doc).unwrap_err().message().contains("duplicate"));
+        #[cfg(unix)]
+        {
+            let alias = temp.child("alias");
+            std::os::unix::fs::symlink(&state, &alias).unwrap();
+            doc["runs"]["mounts"] = serde_json::json!([{"path":alias}]);
+            assert!(load(&doc).is_err());
+        }
+    }
+
+    #[test]
+    fn operator_mounts_cannot_expose_run_volume() {
+        use barge::FakeOs;
+        use std::sync::Arc;
+        let temp = barge::testing::TempDir::new("barged-mount-volume").unwrap();
+        let volume = temp.child("volume");
+        let account = temp.child("barge-state");
+        let config = temp.child("config");
+        fs::create_dir_all(&volume).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let os = Arc::new(FakeOs::with_volume(
+            &volume,
+            "11111111-2222-3333-4444-555555555555",
+            50 << 30,
+        ));
+        let barge =
+            barge::Barge::open_with(&account, os, Arc::new(barge::SystemClock::new())).unwrap();
+        barge
+            .register_volume(barge::VolumeRegistration::new("Builds", &volume))
+            .unwrap();
+        let doc = serde_json::json!({"listen":"127.0.0.1:0", "mode":"lan", "state_dir":temp.child("daemon"), "runs":{"volume":"Builds", "barge_state_dir":account, "mounts":[{"path":volume}]}});
+        let path = config.join("config.json");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(Config::load(&path)
+            .unwrap_err()
+            .message()
+            .contains("protected"));
     }
 
     #[test]

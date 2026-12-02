@@ -338,12 +338,13 @@ platform runs and execute commands it is sent, strictly within these limits:
   image, blocking `SIGTERM`/`SIGINT` across clone/setup, and forwarding them to
   the command's process group). The read-only source mirror and
   [v2 places](runs.md#version-2-places-and-phases) are mounted at the same
-  absolute paths, with `--env` for each run variable. V1 mounts its work tree,
+  absolute paths, as are operator-configured `runs.mounts` for v2 (read-only
+  by default), with `--env` for each run variable. V1 mounts its work tree,
   target dir, temporary directory and `~/.rustup` at their host paths.
   `--security-opt=label=disable` lets enforcing
   SELinux hosts (such as Bazzite) access bind mounts without relabeling host
-  files. `barged`'s config directory and the host `~/.cargo` directory itself
-  are never mounted. For v1, `barged` mounts one volume-wide shared Barge-managed Cargo
+  files. Config, state and run-volume paths are refused as operator mounts.
+  For v1, the host `~/.cargo` directory itself is never mounted; instead, `barged` mounts one volume-wide shared Barge-managed Cargo
   home (`barged/cargo-home/shared` on `runs.volume`, held `Mode::Shared`)
   read-write at `~/.cargo`, pre-creates host `~/.cargo`'s cache directories
   (`registry`, `git`) and lock files (`.package-cache`, `.package-cache-mutate`,

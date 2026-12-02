@@ -378,8 +378,9 @@ send v1 requests. Its retirement is a separate change.
 
 These names and the three temporary directory variables are reserved. The run
 holds both caches against eviction while it uses them. Podman mounts all four
-places at their exported paths. The operator provisions tools in the image
-or on the host.
+places at their exported paths and mounts configured `runs.mounts` at their host
+paths, read-only by default. The operator provisions tools in the image or on
+the host; host runs ignore these mounts. Missing mounts fail the run.
 
 An optional `prepare` argv runs at `Preparing` before `Running`, in the same
 work tree and with the same places as `command`. Both phases run directly or

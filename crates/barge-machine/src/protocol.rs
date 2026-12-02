@@ -66,6 +66,17 @@ pub struct RunImage {
     pub id: Option<String>,
 }
 
+/// An operator-provided host path exposed in version 2 containers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunMount {
+    /// Absolute host and container path.
+    pub path: std::path::PathBuf,
+    /// Whether the container may write to this path.
+    #[serde(default)]
+    pub writable: bool,
+}
+
 /// Machine state reported by `barged`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -112,6 +123,9 @@ pub struct State {
     /// run secrets and relayed Git credentials, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing_public_key: Option<String>,
+    /// Operator mounts, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_mounts: Vec<RunMount>,
 }
 
 impl State {
@@ -133,6 +147,7 @@ impl State {
             labels: Vec::new(),
             power_supported: None,
             sealing_public_key: None,
+            run_mounts: Vec::new(),
         }
     }
 
