@@ -3183,3 +3183,91 @@ fn local_native_honours_cwd_and_refuses_missing_or_escaped_dir() {
     assert_eq!(err.kind(), ErrorKind::Refused);
     assert!(err.message().contains("outside checkout"), "{err}");
 }
+
+#[test]
+fn local_native_enforces_budget_and_kills_expired_child() {
+    use barge::run::RunStage;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+
+    // Command exceeding budget is killed and reported as BudgetExpired.
+    let mut cmd_req = request(&fixture, PlatformConstraint::Local);
+    cmd_req.owner = RunOwner::Checkout(checkout.clone());
+    cmd_req.budget = Duration::from_millis(120);
+    cmd_req.command = vec!["/bin/sleep".to_owned(), "10".to_owned()];
+
+    let started = Instant::now();
+    let result = fixture.barge.run_local(&cmd_req).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert_eq!(result.failed_stage, None);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "run_local waited past budget expiry: {elapsed:?}"
+    );
+
+    // Prepare exceeding budget ends at Preparing without running command.
+    let marker = fixture.temp.child("command-ran");
+    let mut prep_req = request(&fixture, PlatformConstraint::Local);
+    prep_req.owner = RunOwner::Checkout(checkout);
+    prep_req.version = barge::run::RunVersion::V2;
+    prep_req.budget = Duration::from_millis(120);
+    prep_req.prepare = Some(vec!["/bin/sleep".to_owned(), "10".to_owned()]);
+    prep_req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("touch {}", marker.display()),
+    ];
+
+    let started = Instant::now();
+    let prep_result = fixture.barge.run_local(&prep_req).unwrap();
+    let prep_elapsed = started.elapsed();
+    assert_eq!(prep_result.outcome, RunOutcome::BudgetExpired);
+    assert_eq!(prep_result.failed_stage, Some(RunStage::Preparing));
+    assert!(!marker.exists(), "command ran after prepare budget expired");
+    assert!(
+        prep_elapsed < Duration::from_secs(3),
+        "prepare waited past budget expiry: {prep_elapsed:?}"
+    );
+}
+
+#[test]
+fn local_native_refuses_unsupported_fields_and_zero_budget() {
+    use barge::run::OutputSpec;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let mut base = request(&fixture, PlatformConstraint::Local);
+    base.owner = RunOwner::Checkout(checkout);
+    base.command = vec!["true".to_owned()];
+
+    let mut zero_budget = base.clone();
+    zero_budget.budget = Duration::ZERO;
+    let err = fixture.barge.run_local(&zero_budget).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_outputs = base.clone();
+    with_outputs.outputs = vec![OutputSpec {
+        path: "out.txt".to_owned(),
+        max_bytes: 64,
+    }];
+    with_outputs.outputs_max_bytes = Some(64);
+    let err = fixture.barge.run_local(&with_outputs).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_outputs_cap = base.clone();
+    with_outputs_cap.outputs_max_bytes = Some(64);
+    let err = fixture.barge.run_local(&with_outputs_cap).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_secrets = base.clone();
+    with_secrets.secrets = vec!["NPM_TOKEN".to_owned()];
+    let err = fixture.barge.run_local(&with_secrets).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_project = base;
+    with_project.container_project = Some("proj".to_owned());
+    let err = fixture.barge.run_local(&with_project).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+}

@@ -1151,11 +1151,31 @@ impl Barge {
     }
 
     /// Execute a locally placed native run in the owner's checkout (or its
-    /// `cwd` subdirectory).
+    /// `cwd` subdirectory), enforcing `budget` across `prepare` and `command`.
+    /// Refuses non-empty `outputs`, `outputs_max_bytes`, `secrets`,
+    /// `container_project`, or a zero `budget` as usage errors.
     pub fn run_local(&self, request: &RunRequest) -> Result<RunResult> {
         if request.fallback == Fallback::RemoteOnly {
             return Err(crate::Error::refused(
                 "local execution is forbidden when fallback is remote_only",
+            ));
+        }
+        if request.budget.is_zero() {
+            return Err(crate::Error::usage("budget must be positive"));
+        }
+        if !request.outputs.is_empty() || request.outputs_max_bytes.is_some() {
+            return Err(crate::Error::usage(
+                "outputs are not supported by local native runs",
+            ));
+        }
+        if !request.secrets.is_empty() {
+            return Err(crate::Error::usage(
+                "secrets are not supported by local native runs",
+            ));
+        }
+        if request.container_project.is_some() {
+            return Err(crate::Error::usage(
+                "container_project is not supported by local native runs",
             ));
         }
         let cwd = validate_cwd(request.cwd.as_deref())?;
@@ -1174,17 +1194,18 @@ impl Barge {
         let work_dir = resolve_cwd(&checkout, cwd.as_deref())?;
 
         let started_ms = self.core.clock.now_unix_ms();
+        let deadline = std::time::Instant::now() + request.budget;
         let mut failed_stage = None;
         let outcome = if let Some(prepare) = request.prepare.as_deref() {
-            let prep = self.spawn_local_phase(request, &work_dir, prepare)?;
+            let prep = self.spawn_local_phase(request, &work_dir, prepare, deadline)?;
             if prep != (RunOutcome::Exited { code: 0 }) {
                 failed_stage = Some(RunStage::Preparing);
                 prep
             } else {
-                self.spawn_local_phase(request, &work_dir, &request.command)?
+                self.spawn_local_phase(request, &work_dir, &request.command, deadline)?
             }
         } else {
-            self.spawn_local_phase(request, &work_dir, &request.command)?
+            self.spawn_local_phase(request, &work_dir, &request.command, deadline)?
         };
         let finished_ms = self.core.clock.now_unix_ms();
 
@@ -1224,13 +1245,17 @@ impl Barge {
         request: &RunRequest,
         work_dir: &Path,
         argv: &[String],
+        deadline: std::time::Instant,
     ) -> Result<RunOutcome> {
-        use std::os::unix::process::ExitStatusExt;
         use std::process::Command;
+        use std::time::{Duration, Instant};
 
         let Some((program, args)) = argv.split_first() else {
             return Err(crate::Error::usage("command argv must not be empty"));
         };
+        if Instant::now() >= deadline {
+            return Ok(RunOutcome::BudgetExpired);
+        }
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(work_dir).envs(&request.env);
 
@@ -1243,15 +1268,42 @@ impl Barge {
                 .spawn()
                 .map_err(|error| crate::Error::io("cannot spawn", Path::new(program), &error))?,
         };
-        let status = child
-            .wait()
-            .map_err(|error| crate::Error::io("cannot wait on", Path::new(program), &error))?;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| crate::Error::io("cannot wait on", Path::new(program), &error))?
+            {
+                return Ok(exit_status_to_outcome(status));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(RunOutcome::BudgetExpired);
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+        }
+    }
+}
+
+fn exit_status_to_outcome(status: std::process::ExitStatus) -> RunOutcome {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
         if let Some(code) = status.code() {
-            Ok(RunOutcome::Exited { code })
-        } else if let Some(signal) = status.signal() {
-            Ok(RunOutcome::Signalled { signal })
+            return RunOutcome::Exited { code };
+        }
+        if let Some(signal) = status.signal() {
+            return RunOutcome::Signalled { signal };
+        }
+        RunOutcome::Unknown
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(code) = status.code() {
+            RunOutcome::Exited { code }
         } else {
-            Ok(RunOutcome::Unknown)
+            RunOutcome::Unknown
         }
     }
 }
