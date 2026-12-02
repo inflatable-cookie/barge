@@ -1,1 +1,1 @@
-Desktop presence no longer reads a wake from sleep as user activity: a counter reset within 2 seconds of resume reads idle at once, and a later reset reads active for at most 60 seconds before idle, instead of five minutes.
+Desktop presence no longer reads a wake from sleep as user activity: a counter reset within 2 seconds of resume reads idle at once. Otherwise the machine reads active until its first idle transition, which comes 60 seconds after the last input, instead of five minutes. Input never restores the five-minute wait before that transition.

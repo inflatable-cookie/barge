@@ -275,31 +275,35 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   minutes (or when `presence` is configured and a fresh presence file reports
   `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
-  that ordered signal stream before classifying activity. The counter's latest
-  reset is then placed by how long after the notice it happened:
+  that ordered signal stream before classifying activity. The notice starts a
+  post-resume sequence, which the helper and the in-process classifier both
+  follow. Each reading of the counter advances it:
 
-  - **Proven** (within 2 seconds of the notice, or the counter untouched since
-    resume): the resume itself. The machine reads `idle` (`resume_grace`) at
-    once, with no five-minute wait, because no input can have followed the notice.
-  - **Ambiguous** (more than 2 seconds and up to 30 seconds after the notice): the
-    reset may be the wake or input, so the machine reads `active`
-    (`idle_monitor`). It reads `idle` 60 seconds after that reset if no input
-    follows. Only that first idle transition uses 60 seconds; the normal
-    five-minute threshold applies again after it. Input inside the window keeps
-    the machine active, and each later input restarts the 60 seconds.
-  - **Input** (more than 30 seconds after the notice): the normal rules apply.
-    The machine reads `active` while the counter is under five minutes.
+  - **Proven** (the counter reads within 2 seconds of the notice, or is untouched
+    since resume): the resume itself. The machine reads `idle` (`resume_grace`)
+    at once, because no input can have followed the notice.
+  - **Awaiting the first idle transition** (any other reading before that
+    transition): the machine reads `active` (`idle_monitor`). The wake reset,
+    usually about five seconds after the notice, cannot be told from input, so it
+    proves nothing either way. The first idle transition comes when the counter
+    reaches 60 seconds with no input since. Input at any time, including after 30
+    seconds, keeps the machine active and restarts those 60 seconds.
+  - **Idle until input** (after the first transition): the machine reads `idle`
+    until input arrives. That input ends the post-resume sequence, and the normal
+    five-minute threshold applies again.
 
-  The helper re-arms Mutter's idle watch from the latest reset at each transition
-  to `active`, so the 60-second and five-minute bounds count from the last input.
-  Bazzite's wake reset, about five seconds after the notice, falls in the
-  ambiguous band, so an unattended wake reads `active` for about 60 seconds
-  before `idle`. This is the planner's ruling: ambiguity reads active with a
-  bounded cost, instead of waiting five minutes. It supersedes the earlier
-  outcome of `idle` at once for an ambiguous wake reset. A sampler that first
-  reads after both a wake reset and an input sees only the input's reset. That
-  reset is ambiguous and reads `active` under the same bound. The in-process
-  classifier applies the same bands on each read and remembers no earlier reset.
+  The helper holds one Mutter idle watch at the current threshold, 60 seconds
+  while awaiting the first transition and five minutes otherwise. It removes a
+  superseded watch rather than leaving it registered. Bazzite's wake reset, about
+  five seconds after the notice, is not proven, so an unattended wake reads
+  `active` for about 60 seconds before `idle`. This is the planner's ruling:
+  ambiguity reads active with a bounded cost, instead of waiting five minutes. It
+  supersedes the earlier outcome of `idle` at once for a wake reset that is not
+  proven. Because the bound lasts until the first idle transition, a pause of 60
+  seconds or more before that transition reads `idle`, even when input came first.
+  That follows the planner's rule as written, and it is a cost to confirm. A
+  sampler that first reads after both a wake and an input reaches the same state
+  from the counter, so it reads the same story.
   Because resume comes from the signal, clock sampling jitter cannot create a
   false resume. If Mutter, the
   resume notice stream, its barrier or the monotonic clock cannot be read, an
@@ -362,9 +366,9 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
   `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
   (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
-  (`LockedHint`/`Active`, `PrepareForSleep` with the resume bands under
-  [protocol and trust](#protocol-and-trust) (2-second proof, 30-second window,
-  60-second bound), and user `idle` block inhibitors); active idle inhibitors force
+  (`LockedHint`/`Active`, `PrepareForSleep` with the post-resume sequence under
+  [protocol and trust](#protocol-and-trust) (2-second proof, 60-second first idle
+  bound), and user `idle` block inhibitors); active idle inhibitors force
   `state: "active"` with `source: "inhibitor"`, and when compositor idle
   watches fail or are unavailable it falls back to logind and removes its file
   when state is unknown. As an explicit platform exception (since public macOS
@@ -376,7 +380,7 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
   `GUISessionUserChanged`, reading `kCGSSessionOnConsoleKey` and treating
   missing evidence as unknown), `IORegisterForSystemPower` sleep/wake notices
-  (with the same resume bands), and `SystemLoadAdvisory`, with
+  (with the same post-resume sequence), and `SystemLoadAdvisory`, with
   cheap public snapshot queries (`CGEventSourceSecondsSinceLastEventType` and
   IOKit `IOPMCopyAssertionsStatus` for `PreventUserIdleDisplaySleep`/
   `NoDisplaySleepAssertion`) using an adaptive deadline to the 5-minute

@@ -19,10 +19,11 @@ use barge::run::UserActivitySource;
 use serde::{Deserialize, Serialize};
 
 use crate::power::{
-    classify_resume_reset, Clock, ResumeObservation, ResumeReset, ResumeTracker, SystemClock,
-    UserActivity, POST_RESUME_IDLE_MS, USER_ACTIVE_IDLE_THRESHOLD_MS,
+    Clock, ResumeReading, ResumeTracker, SystemClock, UserActivity, USER_ACTIVE_IDLE_THRESHOLD_MS,
 };
 use crate::{Error, Result};
+
+mod watches;
 
 /// Schema identifier for presence files written by `barged presence`.
 pub const PRESENCE_SCHEMA: &str = "barge.presence/1";
@@ -309,9 +310,6 @@ pub struct PresenceMonitor {
     input_active: Option<bool>,
     inhibited: bool,
     in_resume_grace: bool,
-    /// Set after an ambiguous resume reset: the next idle transition uses the
-    /// post-resume threshold instead of the normal five minutes.
-    short_idle_watch: bool,
     resume: ResumeTracker,
     latest_source: Option<&'static str>,
     published: Option<PresenceDocument>,
@@ -326,7 +324,6 @@ impl std::fmt::Debug for PresenceMonitor {
             .field("input_active", &self.input_active)
             .field("inhibited", &self.inhibited)
             .field("in_resume_grace", &self.in_resume_grace)
-            .field("short_idle_watch", &self.short_idle_watch)
             .field("latest_source", &self.latest_source)
             .field("published", &self.published)
             .finish_non_exhaustive()
@@ -351,7 +348,6 @@ impl PresenceMonitor {
             input_active: None,
             inhibited: false,
             in_resume_grace: false,
-            short_idle_watch: false,
             resume: ResumeTracker::default(),
             latest_source: None,
             published: None,
@@ -387,7 +383,13 @@ impl PresenceMonitor {
         match event {
             PresenceEvent::IdleThresholdReached => {
                 self.idle_monitor_available = true;
-                self.enter_idle(false);
+                // The watch fired at its threshold; read the counter so the
+                // post-resume sequence advances with the same reading.
+                let idle_ms = self
+                    .source
+                    .idle_time_ms()
+                    .unwrap_or_else(|| self.idle_threshold_ms());
+                self.apply_idle_reading(idle_ms);
             }
             PresenceEvent::UserActive => {
                 self.idle_monitor_available = true;
@@ -428,7 +430,6 @@ impl PresenceMonitor {
                     if monotonic.is_none() {
                         self.input_active = None;
                         self.in_resume_grace = false;
-                        self.short_idle_watch = false;
                     } else if self.idle_monitor_available {
                         // No input can have followed the notice, so the resume is proven.
                         self.enter_idle(true);
@@ -568,43 +569,40 @@ impl PresenceMonitor {
     }
 
     /// The idle threshold for the next idle transition: the post-resume bound
-    /// after an ambiguous reset, otherwise the normal five minutes.
+    /// while a resume awaits its first idle transition, otherwise five minutes.
     fn idle_threshold_ms(&self) -> u64 {
-        if self.short_idle_watch {
-            POST_RESUME_IDLE_MS
-        } else {
-            USER_ACTIVE_IDLE_THRESHOLD_MS
-        }
+        self.resume.idle_threshold_ms()
     }
 
-    /// Classify one reading of the idle counter against the resume. A proven
-    /// resume reset is idle at once. An ambiguous reset is active until the
-    /// post-resume threshold. Other readings use the normal threshold.
+    /// Advance the post-resume sequence with one reading of the idle counter
+    /// and apply what it says: proven resume is idle at once, a resume still
+    /// awaiting its first idle transition is active until that transition, and
+    /// otherwise the five-minute rule applies.
     fn apply_idle_reading(&mut self, idle_ms: u64) {
-        let reset = match self.resume_observation() {
-            ResumeObservation::Unavailable => {
+        let reading = match self.clock.monotonic() {
+            Some(now) => self.resume.reading(now, idle_ms),
+            None => ResumeReading::Unknown,
+        };
+        match reading {
+            ResumeReading::Unknown => {
                 self.input_active = None;
                 self.in_resume_grace = false;
-                self.short_idle_watch = false;
-                return;
             }
-            ResumeObservation::NotSeen => None,
-            ResumeObservation::Since(elapsed) => Some(classify_resume_reset(elapsed, idle_ms)),
-        };
-        self.short_idle_watch = reset == Some(ResumeReset::Ambiguous);
-        if reset == Some(ResumeReset::Proven) {
-            self.enter_idle(true);
-        } else if idle_ms >= self.idle_threshold_ms() {
-            self.enter_idle(false);
-        } else {
-            self.enter_active();
+            ResumeReading::Proven => self.enter_idle(true),
+            ResumeReading::Idle => self.enter_idle(false),
+            ResumeReading::AwaitingIdle => self.enter_active(),
+            ResumeReading::Ordinary => {
+                if idle_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
+                    self.enter_idle(false);
+                } else {
+                    self.enter_active();
+                }
+            }
         }
     }
 
-    /// Record idle and watch for the next user input. The post-resume threshold
-    /// ends with this transition, so the normal threshold applies again.
+    /// Record idle and watch for the next user input.
     fn enter_idle(&mut self, resume_grace: bool) {
-        self.short_idle_watch = false;
         self.input_active = Some(false);
         self.in_resume_grace = resume_grace;
         if self.source.arm_user_active_watch().is_err() {
@@ -614,8 +612,8 @@ impl PresenceMonitor {
         }
     }
 
-    /// Record activity and re-arm the idle watch from the latest reset, so the
-    /// next idle transition uses the current threshold.
+    /// Record activity and hold the idle watch at the current threshold. Holding
+    /// an unchanged threshold is a no-op, so repeated reads register nothing new.
     fn enter_active(&mut self) {
         self.input_active = Some(true);
         self.in_resume_grace = false;
@@ -626,13 +624,6 @@ impl PresenceMonitor {
         {
             self.idle_monitor_available = false;
             self.input_active = None;
-        }
-    }
-
-    fn resume_observation(&self) -> ResumeObservation {
-        match self.clock.monotonic() {
-            Some(monotonic) => self.resume.observation(monotonic),
-            None => ResumeObservation::Unavailable,
         }
     }
 
@@ -729,6 +720,7 @@ mod linux {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
     use zbus::MatchRule;
 
+    use super::watches::{WatchBus, WatchRegistry};
     use super::{
         MonotonicSystemClock, PresenceClock, PresenceEvent, PresenceMonitor, PresenceSource,
         SessionState,
@@ -749,17 +741,61 @@ mod linux {
     const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
     const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
-    #[derive(Debug, Default)]
-    struct WatchIds {
-        idle_watch_id: Option<u32>,
-        active_watch_id: Option<u32>,
-    }
-
     struct LinuxPresenceSource {
         session_conn: Connection,
         system_conn: Connection,
         own_uid: u32,
-        watches: Mutex<WatchIds>,
+        watches: Mutex<WatchRegistry>,
+    }
+
+    /// Mutter's `IdleMonitor` calls on the helper's session connection.
+    struct MutterWatches<'a>(&'a Connection);
+
+    impl WatchBus for MutterWatches<'_> {
+        fn add_idle_watch(&self, threshold_ms: u64) -> Result<u32> {
+            let reply = self
+                .0
+                .call_method(
+                    Some(MUTTER_IDLE_BUS),
+                    MUTTER_IDLE_PATH,
+                    Some(MUTTER_IDLE_IFACE),
+                    "AddIdleWatch",
+                    &(threshold_ms,),
+                )
+                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
+            reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Mutter idle watch ID: {e}")))
+        }
+
+        fn add_user_active_watch(&self) -> Result<u32> {
+            let reply = self
+                .0
+                .call_method(
+                    Some(MUTTER_IDLE_BUS),
+                    MUTTER_IDLE_PATH,
+                    Some(MUTTER_IDLE_IFACE),
+                    "AddUserActiveWatch",
+                    &(),
+                )
+                .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
+            reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Mutter watch ID: {e}")))
+        }
+
+        fn remove_watch(&self, id: u32) {
+            // Best effort: Mutter may already have dropped a watch that fired.
+            let _ = self.0.call_method(
+                Some(MUTTER_IDLE_BUS),
+                MUTTER_IDLE_PATH,
+                Some(MUTTER_IDLE_IFACE),
+                "RemoveWatch",
+                &(id,),
+            );
+        }
     }
 
     impl LinuxPresenceSource {
@@ -796,30 +832,23 @@ mod linux {
         }
     }
 
+    impl LinuxPresenceSource {
+        fn lock_watches(&self) -> std::sync::MutexGuard<'_, WatchRegistry> {
+            self.watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn release_watches(&self) {
+            self.lock_watches()
+                .release(&MutterWatches(&self.session_conn));
+        }
+    }
+
     impl PresenceSource for LinuxPresenceSource {
         fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.idle_watch_id = None;
-            watches.active_watch_id = None;
-            let reply = self
-                .session_conn
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddIdleWatch",
-                    &(threshold_ms,),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
-            let id: u32 = reply
-                .body()
-                .deserialize()
-                .map_err(|e| Error::new(format!("invalid Mutter idle watch ID: {e}")))?;
-            watches.idle_watch_id = Some(id);
-            Ok(())
+            self.lock_watches()
+                .arm_idle(&MutterWatches(&self.session_conn), threshold_ms)
         }
 
         fn idle_time_ms(&self) -> Option<u64> {
@@ -837,29 +866,8 @@ mod linux {
         }
 
         fn arm_user_active_watch(&self) -> Result<()> {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if watches.active_watch_id.is_some() {
-                return Ok(());
-            }
-            let reply = self
-                .session_conn
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddUserActiveWatch",
-                    &(),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
-            let id: u32 = reply
-                .body()
-                .deserialize()
-                .map_err(|e| Error::new(format!("invalid Mutter watch ID: {e}")))?;
-            watches.active_watch_id = Some(id);
-            Ok(())
+            self.lock_watches()
+                .arm_user_active(&MutterWatches(&self.session_conn))
         }
 
         fn is_idle_inhibited(&self) -> bool {
@@ -885,7 +893,7 @@ mod linux {
             session_conn: session_conn.clone(),
             system_conn: system_conn.clone(),
             own_uid,
-            watches: Mutex::new(WatchIds::default()),
+            watches: Mutex::new(WatchRegistry::default()),
         });
 
         let (tx, rx) = mpsc::channel::<PresenceEvent>();
@@ -917,10 +925,13 @@ mod linux {
         )?;
 
         let clock: Arc<dyn PresenceClock> = Arc::new(MonotonicSystemClock::default());
-        let mut monitor = PresenceMonitor::new(output, source, clock);
+        let mut monitor = PresenceMonitor::new(output, source.clone(), clock);
         let initial_session = query_logind_session(&system_conn, own_uid);
-        monitor.init(initial_session)?;
-        monitor.run_loop(&rx)
+        let result = monitor
+            .init(initial_session)
+            .and_then(|()| monitor.run_loop(&rx));
+        source.release_watches();
+        result
     }
 
     fn add_session_rules(conn: &Connection) -> Result<()> {
@@ -1031,20 +1042,7 @@ mod linux {
                     match (iface.as_str(), member.as_str()) {
                         (MUTTER_IDLE_IFACE, "WatchFired") => {
                             if let Ok(id) = message.body().deserialize::<u32>() {
-                                let event = {
-                                    let mut watches = source
-                                        .watches
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if watches.idle_watch_id == Some(id) {
-                                        Some(PresenceEvent::IdleThresholdReached)
-                                    } else if watches.active_watch_id == Some(id) {
-                                        watches.active_watch_id = None;
-                                        Some(PresenceEvent::UserActive)
-                                    } else {
-                                        None
-                                    }
-                                };
+                                let event = source.lock_watches().fired(id);
                                 if let Some(event) = event {
                                     let _ = tx.send(event);
                                 }
@@ -2191,8 +2189,10 @@ mod tests {
         assert_eq!(resumed.source, SOURCE_RESUME_GRACE);
     }
 
-    #[test]
-    fn resume_reset_after_the_window_is_input() {
+    /// Wake reset at 5 s, then input at 40 s, then quiet. Input past the old
+    /// 30-second window must keep the first-idle bound: the threshold stays 60 s
+    /// and idle comes 60 s after the last input, never five minutes.
+    fn wake_then_input_after_thirty_seconds(by_watch_events: bool) {
         let temp = barge::testing::TempDir::new("barged-presence-after-window").unwrap();
         let out = temp.child("tom.json");
         let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
@@ -2209,19 +2209,60 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        source.idle_thresholds.lock().unwrap().clear();
 
-        // A reset 40 s after resume is past the window: input, with the normal
-        // five-minute threshold.
-        clock.advance(40_000);
-        source.set_idle_ms(Some(1_000));
+        // Wake reset at 5 s: active, the first idle transition 60 s ahead.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Input at 40 s, past the old window: still active, still bounded.
+        clock.advance(35_000);
+        source.set_idle_ms(Some(0));
+        let input = if by_watch_events {
+            PresenceEvent::UserActive
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(input).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Quiet for 50 s after that input: still active.
+        clock.advance(50_000);
+        source.set_idle_ms(Some(50_000));
         monitor.handle_event(PresenceEvent::Refresh).unwrap();
-        let active = read_doc(&out);
-        assert_eq!(active.state, PresenceState::Active);
-        assert_eq!(active.source, SOURCE_IDLE_MONITOR);
-        assert_eq!(
-            source.idle_thresholds.lock().unwrap().last(),
-            Some(&300_000)
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 60 s after that input: the first idle transition.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(60_000));
+        let idle = if by_watch_events {
+            PresenceEvent::IdleThresholdReached
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(idle).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert!(
+            source
+                .idle_thresholds
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|threshold| *threshold == 60_000),
+            "no five-minute threshold is armed before the first idle transition"
         );
+    }
+
+    #[test]
+    fn input_after_30_seconds_keeps_the_first_idle_bound_on_sampled_reads() {
+        wake_then_input_after_thirty_seconds(false);
+    }
+
+    #[test]
+    fn input_after_30_seconds_keeps_the_first_idle_bound_on_watch_events() {
+        wake_then_input_after_thirty_seconds(true);
     }
 
     #[test]
