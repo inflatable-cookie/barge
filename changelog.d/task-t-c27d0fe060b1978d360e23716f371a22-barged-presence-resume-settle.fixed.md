@@ -1,1 +1,1 @@
-Desktop presence no longer reads a wake from sleep as user activity: the counter reset a few seconds after resume is held as idle for 30 seconds, so a machine nobody is using stays offloadable instead of refusing runs for five minutes.
+Desktop presence no longer reads a wake from sleep as user activity: the first idle-counter reset after resume is held as idle, and later input is reported active, so a machine nobody is using stays offloadable instead of refusing runs for five minutes.

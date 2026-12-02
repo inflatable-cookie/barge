@@ -276,16 +276,20 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
   that ordered signal stream before classifying activity. Waking resets Mutter's
-  idle counter a few seconds after that notice (about five seconds on bazzite),
-  so a counter reset within 30 seconds of the notice is the wake, not input:
-  it reads as idle (`resume_grace`), and a machine nobody touches stays idle
-  from resume onward. The latest reset is placed at `elapsed - idle` after the
-  notice. A reset more than 30 seconds after it counts as input (`idle_monitor`),
-  including input before the first state read after resume. Input in the first
-  30 seconds after a wake is therefore held as idle until the next input after
-  that window. Mutter counts the five-minute idle watch from its latest reset,
-  so idle after real input starts from that input. Because resume comes from
-  the signal, clock sampling jitter cannot create a false resume. If Mutter, the resume notice
+  idle counter a few seconds after that notice (about five seconds on bazzite).
+  The first reset within 30 seconds of the notice is taken as the wake: it reads
+  as idle (`resume_grace`), and a machine nobody touches stays idle from resume
+  onward. A later reset more than a second after the wake reset is input
+  (`idle_monitor`), so input after the wake reports `active` on the helper's next
+  event, even inside the 30 seconds. A reset more than 30 seconds after the notice
+  also counts as input. The counter reports only its latest reset, so a single
+  input inside the window with no later input cannot be told from the wake reset
+  and stays idle until another input; that residual case awaits a planner ruling.
+  The in-process classifier applies the same rule on each read, so it recognises
+  input once a read sees a reset later than the wake reset. Mutter counts the
+  five-minute idle watch from its latest reset, so idle after real input starts
+  from that input. Because resume comes from the signal, clock sampling jitter
+  cannot create a false resume. If Mutter, the resume notice
   stream, its barrier or the monotonic clock cannot be read, an active graphical
   session's activity is unknown. The daemon does not fall back to `IdleHint`,
   because logind does not expose whether the desktop's idle delay is non-zero; inactive,

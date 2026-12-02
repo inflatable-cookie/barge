@@ -960,7 +960,16 @@ fn sample_logind_user_activity() -> UserActivity {
         }));
     }
     evaluate_user_activity(&observed, || {
-        (mutter_idle_time_ms(), system_resume_observation())
+        let idle_ms = mutter_idle_time_ms();
+        let resume = system_resume_observation();
+        let resume = match idle_ms {
+            Some(idle_ms) => resume_tracker()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settle_idle(resume, idle_ms),
+            None => resume,
+        };
+        (idle_ms, resume)
     })
 }
 
@@ -1028,11 +1037,20 @@ pub(crate) fn idle_reset_in_resume_settle(elapsed: Duration, idle_ms: u64) -> bo
     elapsed_ms.saturating_sub(idle_ms) <= RESUME_SETTLE_MS
 }
 
+/// Two counter readings closer than this describe the same reset.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const WAKE_RESET_TOLERANCE_MS: u64 = 1_000;
+
 /// Small state seam for tracking the monotonic instant logind reports a resume.
+///
+/// It also remembers the wake reset: the first counter reset inside the settle
+/// window after a resume. Later resets that land later than it are input.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ResumeTracker {
     evidence: ResumeEvidence,
+    /// Offset from the resume of the absorbed wake reset, once one is seen.
+    wake_reset: Option<Duration>,
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -1050,6 +1068,7 @@ impl ResumeTracker {
     const fn new() -> Self {
         Self {
             evidence: ResumeEvidence::NotSeen,
+            wake_reset: None,
         }
     }
 
@@ -1063,6 +1082,36 @@ impl ResumeTracker {
             self.evidence = monotonic
                 .map(ResumeEvidence::ResumedAt)
                 .unwrap_or(ResumeEvidence::Unavailable);
+            self.wake_reset = None;
+        }
+    }
+
+    /// Resolve a resume observation against the counter's latest reset.
+    ///
+    /// The first reset inside the settle window is taken as the wake, and so
+    /// is any reset within the tolerance of it. A reset later than that is
+    /// real input and comes back as `NotSeen`. Readings with no reset since
+    /// the resume, or past the window, pass through for the stateless rule.
+    pub(crate) fn settle_idle(
+        &mut self,
+        observation: ResumeObservation,
+        idle_ms: u64,
+    ) -> ResumeObservation {
+        let ResumeObservation::Since(elapsed) = observation else {
+            return observation;
+        };
+        let tolerance = Duration::from_millis(WAKE_RESET_TOLERANCE_MS);
+        let reset_offset = elapsed.saturating_sub(Duration::from_millis(idle_ms));
+        if reset_offset <= tolerance || reset_offset > Duration::from_millis(RESUME_SETTLE_MS) {
+            return observation;
+        }
+        match self.wake_reset {
+            None => {
+                self.wake_reset = Some(reset_offset);
+                observation
+            }
+            Some(wake) if reset_offset <= wake + tolerance => observation,
+            Some(_) => ResumeObservation::NotSeen,
         }
     }
 
@@ -2279,6 +2328,29 @@ mod tests {
             (Some(1_000), ResumeObservation::Unavailable)
         });
         assert_eq!(clock_error, UserActivity::unknown());
+    }
+
+    #[test]
+    fn settle_idle_absorbs_the_wake_reset_and_flags_later_resets_as_input() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
+
+        // Untouched since resume: no reset, nothing recorded.
+        assert_eq!(tracker.settle_idle(since(3), 3_000), since(3));
+        // Wake reset five seconds after resume: absorbed.
+        assert_eq!(tracker.settle_idle(since(5), 0), since(5));
+        // The same reset read again later is still the wake.
+        assert_eq!(tracker.settle_idle(since(8), 3_000), since(8));
+        // A reset ten seconds after resume is later than the wake: input.
+        assert_eq!(
+            tracker.settle_idle(since(10), 0),
+            ResumeObservation::NotSeen
+        );
+        // A new resume forgets the earlier wake reset.
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(2_000)));
+        assert_eq!(tracker.settle_idle(since(5), 0), since(5));
+        assert_eq!(tracker.settle_idle(since(9), 0), ResumeObservation::NotSeen);
     }
 
     #[test]
