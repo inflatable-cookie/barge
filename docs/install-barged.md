@@ -239,6 +239,21 @@ managed one on the same address. Pair again and approve with
 If granting the [power actions](#5-grant-exactly-the-three-power-actions),
 set the polkit rule's user to `barge`.
 
+To deploy and operate the service account without a password each time, let
+the desktop owner act as `barge` (and only as `barge`, never root). Validate
+the file before installing it:
+
+```sh
+printf '%s ALL=(barge) NOPASSWD: ALL\n' "$USER" > /tmp/50-barge-deploy
+sudo visudo -cf /tmp/50-barge-deploy &&
+  sudo install -m 0440 -o root -g root /tmp/50-barge-deploy /etc/sudoers.d/50-barge-deploy
+```
+
+Routine work then runs as `barge` without a prompt, for example
+`sudo -u barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" systemctl --user restart barged`,
+or `sudo -u barge … podman build …`. Changes to root-owned files (polkit,
+tmpfiles, sudoers) still need the owner's password.
+
 ##### Desktop presence on managed Linux
 
 Because `barged` runs as `barge` and cannot read the desktop user's session bus,
