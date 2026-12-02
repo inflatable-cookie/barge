@@ -709,6 +709,8 @@ mod tests {
             outputs: Vec::new(),
             source_mode: Some(RunSourceMode::Bundle),
             image: None,
+            mode: None,
+            labels: Vec::new(),
         };
         let stage_ev = RunStreamEvent::new(
             1,

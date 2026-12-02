@@ -445,6 +445,8 @@ mod tests {
             outputs: Vec::new(),
             source_mode: None,
             image: None,
+            mode: None,
+            labels: Vec::new(),
         }
     }
 

@@ -21,6 +21,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use barge::run::RunMode;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -70,6 +71,9 @@ pub struct Config {
     /// The tailnet listener of the combined shape.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
+    /// Opaque labels advertised in opt-in machine state and run results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// Remote platform run execution settings; disabled by default.
     #[serde(default)]
     pub runs: RunsConfig,
@@ -98,6 +102,9 @@ pub struct RunsConfig {
     /// Whether remote run endpoints are enabled. Off by default.
     #[serde(default)]
     pub enabled: bool,
+    /// Required when remote runs are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
     /// Name of the registered Barge volume where mirrors, build areas and logs
     /// live. Required when `enabled` is true.
     #[serde(default)]
@@ -139,6 +146,7 @@ impl Default for RunsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: None,
             volume: None,
             barge_state_dir: None,
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
@@ -310,6 +318,7 @@ impl Config {
                 return Err(Error::new("name must not be empty"));
             }
         }
+        self.runs.validate_mode()?;
         if self.runs.enabled
             && self
                 .runs
@@ -447,6 +456,23 @@ impl Config {
             .as_ref()
             .and_then(|block| block.socket.clone())
             .unwrap_or_else(|| self.tailscale_socket.clone())
+    }
+}
+
+impl RunsConfig {
+    pub(crate) fn validate_mode(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        match self.mode {
+            None => Err(Error::new(
+                "runs.enabled requires runs.mode; set it to \"managed\" or \"workstation\"",
+            )),
+            Some(RunMode::Workstation) if self.image.is_some() => Err(Error::new(
+                "runs.image requires runs.mode to be \"managed\"",
+            )),
+            Some(_) => Ok(()),
+        }
     }
 }
 
@@ -635,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn enabled_runs_require_an_explicit_mode() {
+        let mut doc = serde_json::json!({
+            "listen": "127.0.0.1:9777",
+            "mode": "lan",
+            "runs": {"enabled": true, "volume": "Builds"}
+        });
+        let error = Config::parse(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+        assert!(error
+            .message()
+            .contains("set it to \"managed\" or \"workstation\""));
+        doc["runs"]["mode"] = serde_json::json!("workstation");
+        assert_eq!(
+            Config::parse(&serde_json::to_vec(&doc).unwrap())
+                .unwrap()
+                .runs
+                .mode,
+            Some(RunMode::Workstation)
+        );
+        doc["runs"]["image"] = serde_json::json!("localhost/run:test");
+        assert!(Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err());
+    }
+
+    #[test]
     fn runs_is_disabled_by_default_and_requires_a_volume_when_enabled() {
         let minimal_lan = br#"{"listen":"192.0.2.20:9777","mode":"lan"}"#;
         let config = Config::parse(minimal_lan).unwrap();
@@ -646,10 +695,10 @@ mod tests {
         assert_eq!(config.runs.git_https_rewrite_hosts, ["github.com"]);
 
         let missing_volume =
-            br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true}}"#;
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed"}}"#;
         assert!(Config::parse(missing_volume).is_err());
 
-        let enabled = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"volume":"Builds","log_retention_s":3600,"image":"localhost/barge-run:fedora45"}}"#;
+        let enabled = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds","log_retention_s":3600,"image":"localhost/barge-run:fedora45"}}"#;
         let config = Config::parse(enabled).unwrap();
         assert!(config.runs.enabled);
         assert_eq!(config.runs.volume.as_deref(), Some("Builds"));
@@ -663,7 +712,7 @@ mod tests {
             let doc = serde_json::json!({
                 "listen": "192.0.2.20:9777",
                 "mode": "lan",
-                "runs": {"enabled": true, "volume": "Builds", "image": bad_image}
+                "runs": {"enabled": true, "mode": "managed", "volume": "Builds", "image": bad_image}
             });
             assert!(
                 Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
@@ -718,6 +767,7 @@ mod tests {
             "mode": "lan",
             "runs": {
                 "enabled": true,
+                "mode": "managed",
                 "volume": "Builds",
                 "image": "localhost/barge-run:fedora45",
                 "git_credentials": {

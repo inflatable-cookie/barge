@@ -73,6 +73,7 @@ struct Starved;
 impl RemoteStateProbe for Starved {
     fn probe(&self, _machine: &str) -> RemoteLiveState {
         RemoteLiveState::Awake {
+            labels: Vec::new(),
             load: Some(RemoteLoad {
                 mem_available_bytes: Some(GIB),
                 mem_total_bytes: Some(16 * GIB),

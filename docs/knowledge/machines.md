@@ -263,7 +263,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   a run.
 - A build with no power backend, such as macOS, answers `POST /v1/power` and
   `POST /v1/power/cancel` with `501 unsupported` before any countdown starts.
-  The client reports that as a refusal. State still answers.
+  Its opt-in state reports `power_supported: false`. The client reports a
+  power request as a refusal. Wake uses the configured Wake-on-LAN or wake
+  command.
 - Wake-on-LAN goes out on the LAN broadcast. Waking over Tailscale from
   outside the LAN is out of scope until a relay exists, for example another
   always-on device.
@@ -277,15 +279,23 @@ platform runs and execute commands it is sent, strictly within these limits:
   Tailscale `whois` on `allowed_nodes`, as for existing actions. Remote runs are
   guarded by their own config block (`runs.enabled`, off by default) and return
   `403 runs_disabled` when off.
-- **User:** only as `barged`'s own unprivileged user (`barged` is a systemd
-  *user* unit). Never use `sudo`, polkit or root.
+- **User:** commands run as `barged`'s own unprivileged account. The operator
+  must set `runs.mode` to `managed` (dedicated service account) or `workstation`
+  (the owner's account) when enabling runs on any OS. The daemon keeps the
+  account it starts with for all runs.
 - **Command:** explicit `argv` only, with no shell.
-- **Environment:** run phases get the request allowlist, operator
-  [`runs.env`](../install-barged.md#run-environment-runsenv), `HOME`, `PATH`,
-  `USER`, and [places for their request version](runs.md#request-versions).
-  Requests cannot override the executor-managed variables. Source sync Git
-  operations receive only `HOME`, `PATH`, `USER` and `GIT_TERMINAL_PROMPT=0`.
-  Direct runs can also write under the daemon user's `HOME` where permitted.
+- **Environment:** managed runs start with the service account's `HOME`,
+  `USER` and system `PATH`. Workstation runs start with the owner's login
+  shell environment, including `SSH_AUTH_SOCK` when available. The daemon
+  takes that snapshot at startup and refreshes it on the first run after a
+  minute. Request variables, [`runs.env`](../install-barged.md#run-environment-runsenv)
+  and [executor-managed variables](runs.md#request-versions) apply on top.
+  Internal source sync Git operations receive `HOME`, the system `PATH`,
+  `USER` and `GIT_TERMINAL_PROMPT=0`.
+- **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
+  when enabled, operator `labels` when present, and `power_supported`.
+  The additive fields are omitted from ordinary state. The [placement
+  rules](runs.md#resolution-order) define how requests use labels.
 - **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
   phases, `barged` rewrites both
   `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
@@ -305,7 +315,7 @@ platform runs and execute commands it is sent, strictly within these limits:
   in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
-- **Run image:** optional `runs.image` names a local Podman image (such as
+- **Run image:** on managed Linux machines, optional `runs.image` names a local Podman image (such as
   `localhost/barge-run:fedora45`, built from
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in

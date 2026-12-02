@@ -64,9 +64,13 @@ impl RemoteStateProbe for DaemonStateProbe {
         };
         let credentials = registry.credentials(record.name()).ok().flatten();
         let link = MachineLink::for_machine(&record, credentials);
-        match link.run(DaemonClient::state_with_load) {
+        match link.run(DaemonClient::state_with_runs) {
             Ok(reached) => match reached.value.power {
                 PowerState::Awake => RemoteLiveState::Awake {
+                    labels: reached
+                        .value
+                        .mode
+                        .map_or_else(Vec::new, |_| reached.value.labels),
                     load: reached.value.load.map(|load| RemoteLoad {
                         mem_available_bytes: load.mem_available_bytes,
                         mem_total_bytes: load.mem_total_bytes,
@@ -259,6 +263,8 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
         outputs: missing_outputs(&request.outputs),
         source_mode: None,
         image: None,
+        mode: None,
+        labels: Vec::new(),
     }
 }
 
@@ -469,6 +475,7 @@ fn sync(
         start.version = request.version;
         start.prepare.clone_from(&request.prepare);
         start.command_offline = request.command_offline;
+        start.required_labels.clone_from(&request.needs.labels);
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;
         if mode != RunSourceMode::Bundle {

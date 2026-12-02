@@ -67,6 +67,11 @@ fn run(arguments: &[String]) -> Result<()> {
 
     let config_path = parse_config_only(arguments)?;
     let config = Config::load(&config_path)?;
+    if cfg!(not(target_os = "linux")) && config.runs.enabled && config.runs.image.is_some() {
+        return Err(Error::new(
+            "runs.image requires Linux; remove it for native managed runs",
+        ));
+    }
     if config.listen.ip().is_unspecified() {
         eprintln!("barged: warning: listening on all interfaces");
     }

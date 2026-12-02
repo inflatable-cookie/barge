@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::machine_state::{MachineState, Unavailable};
 use super::targets::{RemoteTarget, WhenUserActive};
-use super::DenyReason;
+use super::{Capabilities, DenyReason};
 use crate::os::{HostLoad, MemoryPressure};
 
 /// Linux PSI `some avg10` memory pressure threshold (10%, as a fraction).
@@ -36,7 +36,10 @@ pub struct RemoteLoad {
 pub enum RemoteLiveState {
     /// The daemon answered and is awake; `load` is `None` for older daemons
     /// that omit the `load` block.
-    Awake { load: Option<RemoteLoad> },
+    Awake {
+        load: Option<RemoteLoad>,
+        labels: Vec<String>,
+    },
     /// The machine is asleep or unreachable (no live state; passes filters and
     /// will be woken on execution).
     Asleep,
@@ -58,6 +61,15 @@ pub struct NoRemoteStateProbe;
 impl RemoteStateProbe for NoRemoteStateProbe {
     fn probe(&self, _machine: &str) -> RemoteLiveState {
         RemoteLiveState::Unknown
+    }
+}
+
+impl RemoteLiveState {
+    fn labels(&self) -> &[String] {
+        match self {
+            Self::Awake { labels, .. } => labels,
+            Self::Asleep | Self::Unknown => &[],
+        }
     }
 }
 
@@ -147,14 +159,17 @@ struct EligibleRemote<'a> {
     load_per_core: Option<f64>,
 }
 
-/// Identify matching, unheld remote targets with a free slot that should be
-/// probed for live state outside the account lock. Display runs are never probed.
+/// Identify targets to probe outside the account lock. Labels must be
+/// confirmed before counting a slot or hold toward the placement decision.
 pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
-    display: bool,
+    needs: &Capabilities,
 ) -> Vec<String> {
-    if display {
+    if !needs.labels.is_empty() {
+        return targets.map(|target| target.machine.clone()).collect();
+    }
+    if needs.display {
         return Vec::new();
     }
     let mut machines = Vec::new();
@@ -197,7 +212,7 @@ pub(super) fn evaluate_remotes<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     repo: &str,
-    display: bool,
+    needs: &Capabilities,
     live_states: &BTreeMap<String, RemoteLiveState>,
 ) -> RemoteEvaluation<'a> {
     let mut eligible: Vec<EligibleRemote<'a>> = Vec::new();
@@ -205,9 +220,26 @@ pub(super) fn evaluate_remotes<'a>(
     let mut first_full: Option<String> = None;
     let mut filtered_details: Vec<String> = Vec::new();
     let mut held = false;
+    let display = needs.display;
 
     for (index, target) in targets.enumerate() {
         let machine = target.machine.as_str();
+        let observed = live_states
+            .get(machine)
+            .unwrap_or(&RemoteLiveState::Unknown);
+        let missing: Vec<_> = needs
+            .labels
+            .iter()
+            .filter(|label| !observed.labels().contains(label))
+            .collect();
+        if !missing.is_empty() {
+            candidates.push(CandidateNote {
+                target: machine.to_owned(),
+                status: CandidateStatus::Skipped,
+                note: format!("required labels not confirmed: {missing:?}"),
+            });
+            continue;
+        }
         let record = records.machines.get(machine);
 
         if display
@@ -260,14 +292,11 @@ pub(super) fn evaluate_remotes<'a>(
 
         let free_slots = target.max.saturating_sub(active as u32);
 
-        // Display runs keep their existing slot-only rules.
+        // Display placement checks the labels but still ranks by slots alone.
         let live = if display {
             RemoteLiveState::Unknown
         } else {
-            live_states
-                .get(machine)
-                .cloned()
-                .unwrap_or(RemoteLiveState::Unknown)
+            observed.clone()
         };
 
         if let Some(filter) = check_remote_filter(target, &live) {
@@ -308,7 +337,7 @@ pub(super) fn evaluate_remotes<'a>(
             }
         };
 
-        let has_live_load = matches!(live, RemoteLiveState::Awake { load: Some(_) });
+        let has_live_load = matches!(live, RemoteLiveState::Awake { load: Some(_), .. });
         let (headroom_bytes, load_per_core) = live_metrics(target, &live);
         eligible.push(EligibleRemote {
             target,
@@ -379,7 +408,10 @@ pub(super) fn evaluate_remotes<'a>(
 }
 
 fn check_remote_filter(target: &RemoteTarget, live: &RemoteLiveState) -> Option<RemoteFilter> {
-    let RemoteLiveState::Awake { load: Some(load) } = live else {
+    let RemoteLiveState::Awake {
+        load: Some(load), ..
+    } = live
+    else {
         return None;
     };
     if let (Some(floor), Some(avail)) = (
@@ -413,7 +445,10 @@ fn check_remote_filter(target: &RemoteTarget, live: &RemoteLiveState) -> Option<
 }
 
 fn live_metrics(target: &RemoteTarget, live: &RemoteLiveState) -> (Option<u64>, Option<f64>) {
-    let RemoteLiveState::Awake { load: Some(load) } = live else {
+    let RemoteLiveState::Awake {
+        load: Some(load), ..
+    } = live
+    else {
         return (None, None);
     };
     let floor = target.effective_min_available_bytes().unwrap_or(0);
@@ -475,7 +510,9 @@ fn compare_eligible(
 pub(super) fn remote_summary(free_slots: u32, max_slots: u32, live: &RemoteLiveState) -> String {
     let mut parts = vec![format!("{free_slots} of {max_slots} free")];
     match live {
-        RemoteLiveState::Awake { load: Some(load) } => {
+        RemoteLiveState::Awake {
+            load: Some(load), ..
+        } => {
             if let Some(avail) = load.mem_available_bytes {
                 parts.push(format!("{} available", format_gib(avail)));
             }
@@ -483,7 +520,7 @@ pub(super) fn remote_summary(free_slots: u32, max_slots: u32, live: &RemoteLiveS
         RemoteLiveState::Asleep => {
             parts.push("asleep".to_owned());
         }
-        RemoteLiveState::Awake { load: None } | RemoteLiveState::Unknown => {}
+        RemoteLiveState::Awake { load: None, .. } | RemoteLiveState::Unknown => {}
     }
     parts.join(", ")
 }

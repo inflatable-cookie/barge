@@ -3,8 +3,8 @@
 //!
 //! Tom's limits (docs/knowledge/machines.md):
 //! - Command is argv only, with no shell.
-//! - Environment comes from the request, operator config, executor-managed
-//!   places and a minimal host environment.
+//! - Environment comes from the configured run mode, request, operator
+//!   config and executor-managed places.
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -838,18 +838,18 @@ fn validate_env(env: &BTreeMap<String, String>, is_reserved: impl Fn(&str) -> bo
 /// Build the sanitized environment map for a run inside `build_root`.
 pub(super) fn build_run_env(
     host: &HostEnv,
-    caller_env: &BTreeMap<String, String>,
+    mut env: BTreeMap<String, String>,
     operator_env: &BTreeMap<String, String>,
     build_root: &Path,
     places: Option<&RunPlaces>,
     git_https_rewrite: bool,
     git_https_rewrite_hosts: &[String],
 ) -> Result<BTreeMap<String, String>> {
-    let mut env = caller_env.clone();
     env.insert("HOME".to_string(), host.home.to_string_lossy().into_owned());
     env.insert("USER".to_string(), host.user.clone());
     let tmp_str = if let Some(places) = places {
-        env.insert("PATH".to_string(), host.path.clone());
+        env.entry("PATH".to_string())
+            .or_insert_with(|| host.path.clone());
         for (key, path) in PLACE_VARS
             .into_iter()
             .zip(places.directories(&build_root.join("checkout")))
@@ -868,7 +868,8 @@ pub(super) fn build_run_env(
                 ))
             })?;
         }
-        env.insert("PATH".to_string(), host.path_with_cargo_bin());
+        env.entry("PATH".to_string())
+            .or_insert_with(|| host.path_with_cargo_bin());
         env.insert(
             LEGACY_TARGET_VAR.to_string(),
             target_dir.to_string_lossy().into_owned(),
@@ -1430,7 +1431,7 @@ mod tests {
     ) -> Result<BTreeMap<String, String>> {
         build_run_env(
             host,
-            caller_env,
+            caller_env.clone(),
             &BTreeMap::new(),
             build_root,
             None,

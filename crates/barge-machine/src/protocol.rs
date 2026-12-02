@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use barge::run::{LogRef, OutputSpec, RunOwner, RunResult, RunSourceMode, RunStage, RunVersion};
+use barge::run::{
+    LogRef, OutputSpec, RunMode, RunOwner, RunResult, RunSourceMode, RunStage, RunVersion,
+};
 
 use crate::{
     CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA,
@@ -92,6 +94,15 @@ pub struct State {
     /// requested via additive state opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_image: Option<RunImage>,
+    /// Run mode, when remote runs are enabled and requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
+    /// Operator labels, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// Whether the daemon has a power backend, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_supported: Option<bool>,
 }
 
 impl State {
@@ -109,6 +120,9 @@ impl State {
             tailscale_ip: None,
             load: None,
             run_image: None,
+            mode: None,
+            labels: Vec::new(),
+            power_supported: None,
         }
     }
 
@@ -744,9 +758,12 @@ pub struct RunStartRequest {
     /// Version 2 only. Disable networking for the command in Podman.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_offline: bool,
-    /// Explicit environment allowlist; nothing else is inherited from `barged`.
+    /// Explicit environment overrides, subject to the daemon's reserved names.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Required labels, checked again by the daemon before starting the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_labels: Vec<String>,
     /// Wall-clock execution budget in milliseconds.
     pub budget_ms: u64,
     /// Slot number from the caller's machine lease; concurrent runs on the same
@@ -790,6 +807,7 @@ impl RunStartRequest {
             command,
             command_offline: false,
             env,
+            required_labels: Vec::new(),
             budget_ms,
             slot,
             owner,

@@ -2,5 +2,6 @@
   "listen": "100.101.102.103:9777",
   "allowed_nodes": ["laptop.example.ts.net"],
   "tailscale_socket": "/var/run/tailscale/tailscaled.sock",
-  "runs": {"enabled": false, "log_retention_s": 604800, "outputs_max_bytes": 1073741824, "max_seed_bytes": 536870912, "git_https_rewrite": true, "git_https_rewrite_hosts": ["github.com"], "image": "localhost/barge-run:fedora45", "env": {}}
+  "labels": [],
+  "runs": {"enabled": false, "log_retention_s": 604800, "outputs_max_bytes": 1073741824, "max_seed_bytes": 536870912, "git_https_rewrite": true, "git_https_rewrite_hosts": ["github.com"], "env": {}}
 }

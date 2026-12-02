@@ -141,6 +141,14 @@ pub struct Platform {
     pub arch: String,
 }
 
+/// The account environment configured by the remote machine's operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Managed,
+    Workstation,
+}
+
 /// Lower bounds on a target's resources. Start with `Default::default()`
 /// and set the fields the run needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,11 +160,15 @@ pub struct Capabilities {
     pub gpu: bool,
     pub display: bool,
     pub min_vram_bytes: Option<u64>,
+    /// Exact labels that the remote daemon must report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 impl Capabilities {
     fn met_by_host(&self) -> bool {
-        !self.needs_gpu()
+        self.labels.is_empty()
+            && !self.needs_gpu()
             && self.min_cores.is_none_or(|min| {
                 min == 0
                     || std::thread::available_parallelism()
@@ -392,6 +404,12 @@ pub struct RunResult {
     /// Local podman image reference used for a remote run, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Operator-selected mode of the daemon that executed the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
+    /// Labels configured on the daemon that executed the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +557,7 @@ impl Barge {
         }
         let mut targets = Targets::read(self.state_dir())?;
         if request.needs.display {
-            return self.resolve_display(request, targets, wait, progress, lock, choice);
+            return self.resolve_display(request, targets, wait, progress, lock, choice, probe);
         }
         if let Some(capacity) = capacity.filter(|_| self.host_matches_local(request)) {
             return self.resolve_host_or_remote(
@@ -730,7 +748,7 @@ impl Barge {
         }
         let targets = Targets::read(self.state_dir())?;
         if request.needs.display {
-            return self.preview_display(request, &targets, lock, choice);
+            return self.preview_display(request, &targets, lock, choice, probe);
         }
         let host_matches = self.host_matches_local(request);
         let host_load = self.core.os.host_load();
@@ -822,6 +840,7 @@ impl Barge {
                 progress,
                 lock,
                 choice,
+                &NoRemoteStateProbe,
             );
         }
         Ok(if request.needs.met_by_host() {
@@ -865,7 +884,13 @@ impl Barge {
         }
         if request.needs.display {
             let targets = Targets::read(self.state_dir())?;
-            return self.preview_display(&host_only(request), &targets, lock, choice);
+            return self.preview_display(
+                &host_only(request),
+                &targets,
+                lock,
+                choice,
+                &NoRemoteStateProbe,
+            );
         }
         Ok(if request.needs.met_by_host() {
             let host_load = self.core.os.host_load();
@@ -930,6 +955,11 @@ impl Barge {
         if request.fallback == Fallback::RemoteOnly {
             return Ok(FallbackPlacement::Denied(
                 remote_denial.unwrap_or(DenyReason::FallbackForbidden),
+            ));
+        }
+        if !request.needs.labels.is_empty() {
+            return Ok(FallbackPlacement::Denied(
+                remote_denial.unwrap_or(DenyReason::UnmetCapability),
             ));
         }
         let host_matches = request

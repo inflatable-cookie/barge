@@ -387,19 +387,22 @@ impl Daemon {
         peers: Arc<dyn PeerLookup>,
         clock: Arc<dyn Clock>,
     ) -> crate::Result<Self> {
-        let state = DaemonState::open(
-            config.resolved_state_dir(),
-            config.key_path().as_deref(),
-            clock.now_unix_ms(),
-        )?;
+        let state_dir = config.resolved_state_dir();
         let display_name = config.display_name();
         let mut runs_manager =
             RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
                 .with_power(controller.clone())
-                .with_state_dir(config.resolved_state_dir());
+                .with_state_dir(state_dir.clone())
+                .with_labels(config.labels.clone())
+                .with_service_environment()?;
         if let Some(config_dir) = config.config_dir() {
             runs_manager = runs_manager.with_config_dir(config_dir.to_path_buf());
         }
+        let state = DaemonState::open(
+            state_dir,
+            config.key_path().as_deref(),
+            clock.now_unix_ms(),
+        )?;
         let runs = Arc::new(runs_manager);
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
@@ -798,13 +801,13 @@ impl Daemon {
         let body = &request.body;
         let url = request.url.to_string();
         let path = url.split(['?', '#']).next().unwrap_or("").to_string();
-        let request_load = url
-            .split_once('?')
-            .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == "load=1"));
-        let request_image = request_load
-            || url
-                .split_once('?')
-                .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == "image=1"));
+        let opts_in = |flag| {
+            url.split_once('?')
+                .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == flag))
+        };
+        let request_load = opts_in("load=1");
+        let request_image = request_load || opts_in("image=1");
+        let request_runs = opts_in("runs=1");
         let method = request.method.as_str();
 
         if path == "/v1/pair" {
@@ -889,7 +892,7 @@ impl Daemon {
         }
 
         let answer = match (method, path.as_str()) {
-            ("GET", "/v1/state") => self.state_answer(request_load, request_image),
+            ("GET", "/v1/state") => self.state_answer(request_load, request_image, request_runs),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
             (_, known @ ("/v1/state" | "/v1/power" | "/v1/power/cancel")) => {
@@ -1027,11 +1030,11 @@ impl Daemon {
         sampled
     }
 
-    fn state_answer(&self, include_load: bool, include_image: bool) -> Answer {
+    fn state_answer(&self, include_load: bool, include_image: bool, include_runs: bool) -> Answer {
         let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
         let tailnet = self.tailnet_identity();
-        let state = State::new(PowerState::Awake, now)
+        let mut state = State::new(PowerState::Awake, now)
             .with_pending(self.controller.pending())
             .with_machine_id(self.state.machine_id().to_string())
             .with_mac(info.mac)
@@ -1040,16 +1043,17 @@ impl Daemon {
                 tailnet.as_ref().and_then(|node| node.dns_name.clone()),
                 tailnet.and_then(|node| node.ipv4),
             );
-        let state = if include_load {
-            state.with_load(self.sampled_load(now))
-        } else {
-            state
-        };
-        let state = if include_image {
-            state.with_run_image(self.runs.run_image())
-        } else {
-            state
-        };
+        if include_load {
+            state = state.with_load(self.sampled_load(now));
+        }
+        if include_image {
+            state = state.with_run_image(self.runs.run_image());
+        }
+        if include_runs {
+            state.mode = self.runs.mode();
+            state.labels = self.runs.labels().to_vec();
+            state.power_supported = Some(self.controller.supported());
+        }
         Ok((200, encode(&state)?))
     }
 
@@ -1921,6 +1925,62 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn machine_state_only_reports_run_metadata_on_opt_in() {
+        let temp = barge::testing::TempDir::new("barged-run-state").unwrap();
+        let mut config = tailscale_config(&temp);
+        config.labels = vec!["Xcode".into(), "fast".into()];
+        let clock = Arc::new(crate::SystemClock);
+        #[cfg(not(target_os = "linux"))]
+        let power = crate::Unavailable;
+        #[cfg(target_os = "linux")]
+        let power = NoPower;
+        let daemon = Daemon::new(
+            &config,
+            PowerController::new(Arc::new(power), clock.clone()),
+            Arc::new(FixedLookup(Some(PeerNode::new("id", "mac")))),
+            clock.clone(),
+        )
+        .unwrap()
+        .with_runs(Arc::new(
+            RunManager::new(
+                &crate::RunsConfig {
+                    enabled: true,
+                    mode: Some(barge::run::RunMode::Managed),
+                    ..Default::default()
+                },
+                "test".into(),
+                clock,
+            )
+            .with_labels(config.labels.clone()),
+        ));
+        let get_state = |url: &str| {
+            daemon
+                .route(
+                    &Request {
+                        method: "GET".into(),
+                        url: url.into(),
+                        headers: Vec::new(),
+                        body: String::new(),
+                    },
+                    Some("127.0.0.1:12345".parse().unwrap()),
+                    Surface::Tailnet,
+                )
+                .unwrap()
+                .1
+        };
+        let ordinary = get_state("/v1/state?load=1");
+        let ordinary: serde_json::Value = serde_json::from_str(&ordinary).unwrap();
+        for field in ["mode", "labels", "power_supported"] {
+            assert!(ordinary.get(field).is_none(), "{ordinary}");
+        }
+        let detailed = get_state("/v1/state?runs=1");
+        let detailed: State = serde_json::from_str(&detailed).unwrap();
+        assert_eq!(detailed.mode, Some(barge::run::RunMode::Managed));
+        assert_eq!(detailed.labels, config.labels);
+        assert_eq!(detailed.power_supported, Some(cfg!(target_os = "linux")));
     }
 
     #[test]

@@ -134,9 +134,10 @@ have `bytes: null`.
   [platform strings](../runs.md#platform-strings) section defines the grammar.
   `barge run resolve` and `barge run remote` also take `--platform <string>`,
   which replaces this field.
-- `needs` can include `min_cores`, `min_memory_bytes`, `gpu`, and
-  `min_vram_bytes`, and `display`. Omitted minimums and omitted or false booleans add no
-  requirements. An omitted `needs` is equivalent to `{}`.
+- `needs` can include `min_cores`, `min_memory_bytes`, `gpu`,
+  `min_vram_bytes`, `display` and `labels` (an array of strings). Omitted
+  minimums, false booleans and an empty label list add no requirements.
+  An omitted `needs` is equivalent to `{}`.
 - `source` has string fields `repo` (URL), `base` (commit), and `tree`
   (expected tree ID). The optional `bundle`, `archive`, and `patch` are
   initiator-local path strings (supply at most one of `bundle` and `archive`).
@@ -183,7 +184,8 @@ with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
 `patch_digest`, `tree`, `toolchain`, `command`, `started_ms`, `finished_ms`,
 `waking_ms`, `outcome`, `log` (`digest` and `location`), `area` (`id` and
 `bytes`), `outputs` (one [output record](#shapes) for each declared output),
-and optional `source_mode` (`"bundle"`, `"seed"` or `"archive"`).
+and optional `source_mode` (`"bundle"`, `"seed"` or `"archive"`), `image`,
+`mode` (`"managed"` or `"workstation"`) and `labels` (an array of strings).
 `patch_digest`, `toolchain`, `waking_ms`, and `area` are nullable. `outputs` is
 present only when the request declared some, and `source_mode` is present once
 a remote source mode is selected.
@@ -289,7 +291,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}` |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool` |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |
@@ -305,7 +307,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial`, `why: string`, `candidates?: [run-candidate]` |
 | `run-candidate` | `target: string`, `status: string`, `note: string` |
 | `run-denial` | `kind: string`, `detail?: string` |
-| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `failed_stage?: string`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `failed_stage?: string`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string`, `mode?: string`, `labels?: [string]` |
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |

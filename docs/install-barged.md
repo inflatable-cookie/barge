@@ -3,9 +3,8 @@
 `barged` is the small daemon that lets the Mac's `barge` CLI see a machine's
 state and run work there. On Linux it also puts the machine to sleep, restarts
 it or shuts it down. Steps 1 to 6 set it up on a Linux PC and pair it with the
-Mac. The [macOS guest](#macos-guest) section at the end does the same for a
-macOS VM. The test suite does not run these steps. The design it installs is in
-[machines](knowledge/machines.md#protocol-and-trust).
+Mac. To enable runs, choose a [run mode](#run-modes) before installing the
+service. For a macOS workstation or VM, see [macOS guest](#macos-guest).
 
 On an rpm-ostree image, do not layer a package for this: a user-installed
 binary plus user unit files is enough and survives image updates.
@@ -34,7 +33,7 @@ network connection are needed; no Rust toolchain is installed on the host.
 mkdir -p ~/.local/bin
 podman run --rm -v "$PWD:/src:ro,z" -v "$HOME/.local/bin:/out:Z" \
   docker.io/library/rust:1.100.0 sh -c \
-  'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged && install -m 0755 /tmp/build/release/barged /out/barged'
+  'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged -p barge-cli && install -m 0755 /tmp/build/release/barged /tmp/build/release/barge /out/'
 ```
 
 The explicit container build uses `/tmp/build/release/barged` inside the
@@ -126,8 +125,8 @@ The socket field is optional; inside a `tailscale` block, `"socket"` plays the
 same part. A system tailscaled socket is root-only; grant this account access
 with `sudo tailscale set --operator="$USER"`. A user-run socket can be
 configured instead. Wildcard addresses are refused unless
-`"allow_wildcard": true` is set; doing so logs a warning. Every existing config
-keeps working unchanged.
+`"allow_wildcard": true` is set; doing so logs a warning. If an existing config
+enables runs, add `runs.mode` before restarting with the new binary.
 
 ## 4. Install the systemd user unit
 
@@ -171,13 +170,156 @@ sudo sed -i "s/USER/$USER/" /etc/polkit-1/rules.d/50-barged-power.rules
 The rule grants `org.freedesktop.login1.suspend`, `…reboot` and `…power-off` to
 every process running as that account, not just `barged`, and leaves every
 other action alone. The run sleep lock (`sleep:idle`, block) needs no rule: on
-systemd 262 a sessionless user unit took it without one (2026-11-28). The daemon never runs a shell command; opt-in remote runs
-([machines](knowledge/machines.md#remote-runs)) execute explicit argv directly
+systemd 262 a sessionless user unit took it without one (2026-11-28). Opt-in
+remote runs ([machines](knowledge/machines.md#remote-runs)) execute explicit argv
 as that unprivileged user inside Barge areas on a registered volume. For
 version 1 Rust requests, install user `rustup` in `~/.cargo/bin` so
 `rust-toolchain.toml` is honoured automatically. See the
 [run settings](knowledge/machines.md#remote-runs) for the volume, seed pack
 cap and Git URL rewrites.
+
+### Run modes
+
+Add `"runs": {"enabled": true, "mode": "managed", "volume": "Builds"}` to
+the daemon config for a dedicated service account. Use `"mode": "workstation"`
+inside `runs` for the owner's account. The top-level `mode` controls network
+authentication. Set top-level `labels` to the strings callers can require,
+for example `"labels": ["xcode", "fast"]`.
+
+#### Managed Linux
+
+Use a dedicated volume mount and a fresh Barge root. On Bazzite use
+`/var/home/barge` for the service home. On Fedora, `useradd -F` allocates
+subordinate IDs for rootless Podman. Check both files before starting Podman.
+
+```sh
+service_home=/var/home/barge
+mount=/mnt/barge-runs
+sudo useradd --system --user-group --create-home --home-dir "$service_home" \
+  --shell /usr/sbin/nologin -F barge
+sudo chmod 0700 "$service_home"
+sudo loginctl enable-linger barge
+grep '^barge:' /etc/subuid /etc/subgid
+sudo install -d -m 0700 -o barge -g barge \
+  "$service_home/.local/bin" "$service_home/.config/barged" \
+  "$service_home/.config/systemd/user/barged.service.d"
+mountpoint -q "$mount" &&
+  sudo install -d -m 0700 -o barge -g barge "$mount/.barge" "$mount/managed-runs"
+sudo install -m 0755 ~/.local/bin/barged ~/.local/bin/barge "$service_home/.local/bin/"
+sudo install -m 0644 packaging/barged/barged.service "$service_home/.config/systemd/user/"
+sudo -Hu barge "$service_home/.local/bin/barge" volume register \
+  --name Builds --mount "$mount" --root-dir managed-runs
+```
+
+Save `.config/barged/config.json` in the service home with mode `0600` and
+owner `barge`. Install the [run-path drop-in](#optional-containerized-remote-runs-runsimage)
+under that account, with the dedicated mount substituted. Install rustup in
+the service home for Rust runs.
+
+```sh
+curl -fsSL https://sh.rustup.rs | sudo -Hu barge /bin/sh -s -- -y --no-modify-path
+```
+
+For version 2 native Rust runs, include the service account's `.cargo/bin` in
+[`runs.env.PATH`](#run-environment-runsenv). For Bazzite's Podman runs, build the
+image as `barge` and set `runs.image` to its reference. The service account
+needs read access to the image build context.
+
+```sh
+sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
+  podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+sudo systemctl --user --machine=barge@.host daemon-reload
+sudo systemctl --user --machine=barge@.host enable --now barged
+sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
+```
+
+If replacing a workstation install, stop the old unit before starting the
+managed one on the same address. Pair again and approve with
+`sudo -Hu barge "$service_home/.local/bin/barged" pair --approve --config "$service_home/.config/barged/config.json"`.
+If granting the [power actions](#5-grant-exactly-the-three-power-actions),
+set the polkit rule's user to `barge`.
+
+#### Managed macOS
+
+Install Xcode command-line tools with `xcode-select --install`. Build the
+two binaries as in the [macOS workstation instructions](#1-build-and-install-the-binaries).
+Choose an unused local UID below 500 for the dedicated standard account.
+This example uses 499.
+
+```sh
+dscl . -list /Users UniqueID | sort -nk2
+barge_uid=499
+sudo dscl . -create /Users/barge
+sudo dscl . -create /Users/barge UniqueID "$barge_uid"
+sudo dscl . -create /Users/barge PrimaryGroupID 20
+sudo dscl . -create /Users/barge NFSHomeDirectory /var/lib/barge
+sudo dscl . -create /Users/barge UserShell /usr/bin/false
+sudo dscl . -create /Users/barge Password '*'
+sudo dscl . -create /Users/barge IsHidden 1
+sudo install -d -m 0700 -o barge -g staff /var/lib/barge /var/lib/barge/.config/barged
+sudo install -d -m 0755 /usr/local/bin
+sudo install -o root -g wheel -m 0755 ~/.local/bin/barged ~/.local/bin/barge /usr/local/bin/
+```
+
+Use a dedicated APFS volume mounted at boot. Set `mount` to its actual mount
+point, enable ownership, and register it under the service account.
+
+```sh
+mount=/Volumes/BargeRuns
+sudo diskutil enableOwnership "$mount" &&
+  sudo install -d -m 0700 -o barge -g staff "$mount/.barge" "$mount/managed-runs"
+sudo -Hu barge /usr/local/bin/barge volume register \
+  --name Builds --mount "$mount" --root-dir managed-runs
+curl -fsSL https://sh.rustup.rs | sudo -Hu barge /bin/sh -s -- -y --no-modify-path
+```
+
+Save the daemon config at `/var/lib/barge/.config/barged/config.json` with mode
+`0600` and owner `barge`. For version 2 Rust runs, include
+`/var/lib/barge/.cargo/bin` in `runs.env.PATH`. Leave `runs.image` unset.
+Install the LaunchDaemon in the system domain so it serves before login and
+while the console is locked.
+
+```sh
+plist=/Library/LaunchDaemons/com.barge.barged.managed.plist
+sudo install -o root -g wheel -m 0644 packaging/barged/com.barge.barged.managed.plist "$plist"
+plutil -lint "$plist"
+sudo launchctl bootstrap system "$plist"
+sudo launchctl print system/com.barge.barged.managed
+sudo tail /var/lib/barge/barged.log
+```
+
+Pair by address and approve on the target with
+`sudo -Hu barge /usr/local/bin/barged pair --approve --config /var/lib/barge/.config/barged/config.json`.
+Use the [operator's wake setup](knowledge/machines.md#wake-commands).
+macOS reports `power_supported: false` in opt-in state.
+
+#### Workstation
+
+Install the daemon as the owner using the Linux user unit or the macOS
+LaunchAgent below. The owner sets up tools and credentials. Runs can use
+everything that account can access. Export tool paths in the shell's
+non-interactive login startup files. When using a session SSH agent, start
+the service with the owner's `SSH_AUTH_SOCK` in its environment. Restart the
+service after changing the service manager's environment. Set
+`runs.git_https_rewrite` to `false` to use SSH for Git dependencies.
+
+On Linux, use this workstation drop-in in
+`~/.config/systemd/user/barged.service.d/runs.conf` for the owner's writable
+home, session and tool access.
+
+```ini
+[Service]
+ProtectSystem=false
+ProtectHome=false
+PrivateTmp=false
+NoNewPrivileges=no
+RestrictNamespaces=no
+MemoryDenyWriteExecute=no
+SystemCallFilter=
+RestrictAddressFamilies=
+```
+
+Reload the user units and restart `barged`.
 
 ### Run environment (`runs.env`)
 
@@ -192,7 +334,7 @@ in `runs.env`. Callers can set `CARGO_TARGET_DIR` on v2 requests.
 
 ### Optional: containerized remote runs (`runs.image`)
 
-On read-only hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
+On managed Linux hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
 headers, build the reference Podman image from the repository and point
 `runs.image` at it:
 
@@ -361,12 +503,10 @@ curl http://pc.example.ts.net:9777/v1/state
 
 ## macOS guest
 
-A macOS guest, such as a Tart VM on the host Mac, runs `barged` as a per-user
-launchd agent, the counterpart of the systemd unit above. The host starts and
-stops the guest, so the guest has no power backend: sleep, restart and shutdown
-answer `501 unsupported`. The guest's state, pairing and remote runs work as on
-Linux. Tart appears below as an example only; any logged-in macOS guest on the
-LAN is set up the same way.
+A macOS workstation, including a guest such as a Tart VM, runs `barged` as
+a per-user LaunchAgent. macOS state, pairing and remote runs work without a
+power backend. For a dedicated service account and operation before login,
+see [managed macOS](#managed-macos).
 
 A user agent runs only while its user is logged in. Turn on automatic login for
 the guest's account and turn screen locking off, so the agent is always running
@@ -385,9 +525,8 @@ install -m 0755 target/release/barged target/release/barge ~/.local/bin/
 ```
 
 The steps below call `~/.local/bin/barged` and `~/.local/bin/barge` by full
-path, so they work whether or not that folder is on your `PATH`. The launch
-agent does not read your shell profile; `barged` finds `rustup` through
-`~/.cargo/bin` as the runs executor expects.
+path. Workstation runs read the owner's login environment, so put any tool
+paths, including `~/.cargo/bin` for Rust, in the owner's login profile.
 
 ### 2. Configure the daemon before the agent starts
 
@@ -400,7 +539,7 @@ agent starts: without it `barged` exits at startup and cannot serve or pair.
   "listen": "192.0.2.30:9777",
   "mode": "lan",
   "name": "macOS guest",
-  "runs": {"enabled": true, "volume": "Builds"}
+  "runs": {"enabled": true, "mode": "workstation", "volume": "Builds"}
 }
 ```
 

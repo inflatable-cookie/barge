@@ -238,14 +238,14 @@ impl Barge {
         let to_probe = placement::machines_to_probe(
             &records,
             targets.matching_remote(request),
-            request.needs.display,
+            &request.needs,
         );
         let live_states = placement::sample_remotes(&to_probe, probe);
         let eval = placement::evaluate_remotes(
             &records,
             matching,
             &request.source.repo,
-            request.needs.display,
+            &request.needs,
             &live_states,
         );
         let machine = match eval.selected {
@@ -274,7 +274,7 @@ impl Barge {
         let to_probe = placement::machines_to_probe(
             &records,
             targets.matching_remote(request),
-            request.needs.display,
+            &request.needs,
         );
         Ok(placement::sample_remotes(&to_probe, probe))
     }
@@ -387,7 +387,7 @@ impl Barge {
         let missing: Vec<String> = placement::machines_to_probe(
             &records,
             targets.matching_remote(request),
-            request.needs.display,
+            &request.needs,
         )
         .into_iter()
         .filter(|machine| !live_states.contains_key(machine))
@@ -399,7 +399,7 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.source.repo,
-            request.needs.display,
+            &request.needs,
             live_states,
         );
         let Some(selected) = eval.selected else {

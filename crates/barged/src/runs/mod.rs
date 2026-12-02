@@ -2,6 +2,7 @@
 //! exclusivity, live event streaming, cancellation and bounded log retention.
 
 mod archive;
+mod environment;
 pub mod exec;
 mod git;
 pub mod git_credentials;
@@ -25,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{
-    missing_outputs, validate_outputs, AreaUse, LogRef, OutputRecord, Platform, RunOutcome,
-    RunResult, RunSourceMode, RunStage,
+    missing_outputs, validate_outputs, AreaUse, LogRef, OutputRecord, Platform, RunMode,
+    RunOutcome, RunResult, RunSourceMode, RunStage,
 };
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
@@ -38,6 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{GitCredentialsConfig, RunsConfig};
 use crate::runs::archive::ArchiveBody;
+use crate::runs::environment::LoginEnvironment;
 use crate::runs::exec::{
     ContainerPhase, ContainerRun, ContainerStorage, HostEnv, ToolchainFailure,
 };
@@ -156,6 +158,8 @@ impl StageFailure {
 /// and retained logs.
 pub struct RunManager {
     enabled: bool,
+    mode: Option<RunMode>,
+    labels: Vec<String>,
     volume: Option<String>,
     barge_state_dir: Option<PathBuf>,
     barge_override: Option<Barge>,
@@ -178,6 +182,7 @@ pub struct RunManager {
     exec_helper: PathBuf,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
+    login_env: LoginEnvironment,
     registry: Arc<RunRegistry>,
     power: Option<PowerController>,
 }
@@ -201,6 +206,8 @@ impl RunManager {
     pub fn new(config: &RunsConfig, machine_name: String, clock: Arc<dyn Clock>) -> Self {
         Self {
             enabled: config.enabled,
+            mode: config.mode,
+            labels: Vec::new(),
             volume: config.volume.clone(),
             barge_state_dir: config.barge_state_dir.clone(),
             barge_override: None,
@@ -222,6 +229,7 @@ impl RunManager {
             exec_helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("barged")),
             clock,
             host_env: HostEnv::from_process(),
+            login_env: LoginEnvironment::default(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
             power: None,
         }
@@ -249,6 +257,12 @@ impl RunManager {
         if !self.enabled {
             return Ok(());
         }
+        let mode = self.mode.ok_or_else(|| {
+            crate::Error::new(
+                "runs.enabled requires runs.mode; set it to \"managed\" or \"workstation\"",
+            )
+        })?;
+        self.login_env.snapshot(mode, &self.host_env)?;
         if let Some(image) = self.image.as_deref() {
             // Recorded before any container can start, so a later start that cannot
             // verify cleanup refuses to proceed, whatever the image setting then is.
@@ -308,6 +322,28 @@ impl RunManager {
             reference: reference.clone(),
             id: None,
         })
+    }
+
+    pub(crate) fn mode(&self) -> Option<RunMode> {
+        self.mode.filter(|_| self.enabled)
+    }
+
+    pub(crate) fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    pub(crate) fn with_labels(mut self, labels: Vec<String>) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    pub(crate) fn with_service_environment(mut self) -> crate::Result<Self> {
+        if self.enabled {
+            let (host, shell) = environment::service_environment()?;
+            self.host_env = host;
+            self.login_env = LoginEnvironment::for_shell(shell);
+        }
+        Ok(self)
     }
 
     /// Cancel all active runs and wait up to `timeout` for them to stop (and
@@ -539,6 +575,16 @@ impl RunManager {
         request: RunStartRequest,
     ) -> std::result::Result<RunStartResponse, RunError> {
         let volume = self.require_enabled()?.to_string();
+        if !request
+            .required_labels
+            .iter()
+            .all(|label| self.labels.contains(label))
+        {
+            return Err(RunError::Conflict {
+                code: "labels_mismatch",
+                message: "required run labels are missing on this machine".to_string(),
+            });
+        }
         validate_request_id(&request.request_id)?;
         validate_repo(&request.repo)?;
         git::validate_commit_sha(&request.base).map_err(|e| RunError::BadRequest(e.to_string()))?;
@@ -841,6 +887,8 @@ impl RunManager {
             outputs,
             source_mode: Some(source_mode),
             image: self.image.clone(),
+            mode: self.mode(),
+            labels: self.labels.clone(),
         };
         handle.finish(finished_ms, result);
     }
@@ -992,22 +1040,29 @@ impl RunManager {
         } else {
             Some(RunPlaces::create(&barge, volume, &build_root.path)?)
         };
-        let run_env = exec::build_run_env(
-            &self.host_env,
-            &request.env,
-            &self.env,
-            &build_root.path,
-            places.as_ref(),
-            self.git_https_rewrite,
-            &self.git_https_rewrite_hosts,
-        )
-        .map_err(|e| StageFailure {
-            stage: RunStage::Syncing,
-            reason: e.to_string(),
-            tree: verified_tree.clone(),
-            toolchain: None,
-            area: area_use(&builds_area, &build_root.id),
-        })?;
+        let run_env = self
+            .mode()
+            .ok_or_else(|| crate::Error::new("runs.mode is missing"))
+            .and_then(|mode| self.login_env.snapshot(mode, &self.host_env))
+            .and_then(|mut env| {
+                env.extend(request.env.clone());
+                exec::build_run_env(
+                    &self.host_env,
+                    env,
+                    &self.env,
+                    &build_root.path,
+                    places.as_ref(),
+                    self.git_https_rewrite,
+                    &self.git_https_rewrite_hosts,
+                )
+            })
+            .map_err(|e| StageFailure {
+                stage: RunStage::Syncing,
+                reason: e.to_string(),
+                tree: verified_tree.clone(),
+                toolchain: None,
+                area: area_use(&builds_area, &build_root.id),
+            })?;
 
         let (shared_cargo_home, cargo_home_hold) =
             if request.version.is_legacy() && self.image.is_some() {
@@ -1753,6 +1808,7 @@ mod tests {
         let temp = TempDir::new("barged-prior-run-tools-gone").expect("temp dir");
         let config = RunsConfig {
             enabled: true,
+            mode: Some(RunMode::Managed),
             image: Some("localhost/barge-run:fedora45".to_string()),
             ..RunsConfig::default()
         };
@@ -1791,6 +1847,7 @@ mod tests {
         let temp = TempDir::new("barged-record-use").expect("temp dir");
         let config = RunsConfig {
             enabled: true,
+            mode: Some(RunMode::Managed),
             image: Some("localhost/barge-run:fedora45".to_string()),
             ..RunsConfig::default()
         };

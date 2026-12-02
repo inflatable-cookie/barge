@@ -4,7 +4,7 @@ use std::fs::File;
 use std::time::{Duration, Instant};
 
 use super::machine_state::{self, LeaseRecord, MachineState, SlotRecord};
-use super::placement::{self, CandidateNote, NoRemoteStateProbe};
+use super::placement::{self, CandidateNote, RemoteStateProbe};
 use super::{Resolution, RunPreview, RunRequest, Waiting};
 use crate::lease_owner::{CheckoutLocation, OwnerState};
 use crate::{root, Barge, Error, Result};
@@ -141,12 +141,13 @@ impl Barge {
         targets: &'a super::targets::Targets,
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
     ) -> Result<DisplayPlacement<'a>> {
         let host = self.host_availability(request, targets, lock)?;
         let remote = if request.fallback == super::Fallback::LocalOnly {
             None
         } else {
-            Some(self.preview_remote(request, targets, &NoRemoteStateProbe)?)
+            Some(self.preview_remote(request, targets, probe)?)
         };
         let prefer_host = if request.fallback != super::Fallback::LocalOnly
             && host == HostAvailability::Free
@@ -177,9 +178,10 @@ impl Barge {
         targets: &super::targets::Targets,
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
     ) -> Result<RunPreview> {
         Ok(
-            match self.display_placement(request, targets, lock, choice)? {
+            match self.display_placement(request, targets, lock, choice, probe)? {
                 DisplayPlacement::Host => RunPreview::LocalDisplay {
                     why: "local display".to_owned(),
                     candidates: Vec::new(),
@@ -202,6 +204,7 @@ impl Barge {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_display(
         &self,
         request: &RunRequest,
@@ -210,12 +213,13 @@ impl Barge {
         progress: &mut dyn FnMut(Waiting),
         lock: &dyn DisplayLock,
         choice: &dyn OperatorChoice,
+        probe: &dyn RemoteStateProbe,
     ) -> Result<Resolution> {
         let started = Instant::now();
         let limit = wait.unwrap_or_default();
         loop {
             // Preview and reservation share a decision; the reservation rechecks under the account lock.
-            let placement = self.display_placement(request, &targets, lock, choice)?;
+            let placement = self.display_placement(request, &targets, lock, choice, probe)?;
             if matches!(placement, DisplayPlacement::Host) {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
                     return Ok(Resolution::LocalDisplay {
@@ -234,7 +238,7 @@ impl Barge {
                         &mut targets,
                         Duration::ZERO,
                         progress,
-                        &NoRemoteStateProbe,
+                        probe,
                         false,
                     )?
                     .0,

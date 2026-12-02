@@ -144,6 +144,13 @@ For requests without a display, `local_allowed` uses this order:
    Container placement uses the declared platform and worker capacity.
 4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
 
+`needs.labels` requires every string to appear in the remote daemon's
+configured labels, with exact case and spelling. Placement checks this for
+display runs too. A sleeping, unreachable or older daemon cannot confirm
+labels. Wake the machine first if the request requires them. The native
+host and local containers have no daemon labels. The selected daemon
+checks the required labels again at run start.
+
 `remote_only` stops after the remote attempt and never falls back; when every
 matching remote is dropped by a live-state filter, it is denied as
 `machines_filtered` naming the filter. `local_only` skips directly to
@@ -339,13 +346,10 @@ expiry keep Barge's selected outcome even when collection removes the unit. An
 unexpected transient-unit exit without the helper's command status is an
 infrastructure failure.
 
-The machine needs [`barged` installed](../install-barged.md) with
-`runs.enabled` and `runs.volume` set, and the named Barge volume registered
-and writable by its unprivileged user. A macOS guest runs the daemon as a launchd
-user agent; its [install steps](../install-barged.md#macos-guest) cover the
-volume, which must sit at its own mount point. With the packaged systemd user
-unit, grant write access to the Barge account state and the volume's Barge
-root. The caller must use a paired identity or an allowlisted tailnet node.
+The machine needs [`barged` installed](../install-barged.md#run-modes) with
+runs enabled, a run mode and a writable registered volume. The machine's
+operator selects the mode in the daemon's config. The caller must use a
+paired identity or an allowlisted tailnet node.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
 
@@ -473,7 +477,9 @@ own tree and ignores them.
 A `RunResult` ties the outcome to the machine and actual platform, the
 repository URL, base commit, optional patch digest, optional `source_mode`
 (`bundle`, `seed` or `archive`), optional `image` (the configured `runs.image`
-reference) and resulting tree ID.
+reference) and resulting tree ID. Remote results include the daemon's
+configured `mode` and any `labels`. Local results and older daemon results
+can omit both.
 It records the argument vector, optional toolchain, start and finish timestamps
 in Unix milliseconds, and any wake time in milliseconds. It points to the log
 with its digest and location, and can identify a Barge area and its byte size
