@@ -239,11 +239,12 @@ sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
 If replacing a workstation install, stop the old unit before starting the
 managed one on the same address. Pair again and approve with
 `sudo -Hu barge "$service_home/.local/bin/barged" pair --approve --config "$service_home/.config/barged/config.json"`.
-If granting the [power actions](#5-grant-exactly-the-three-power-actions),
-set the polkit rule's user to `barge`. When the owner is logged in at the
-desktop, logind treats the service account as a second user and checks the
-`-multiple-sessions` variants (`org.freedesktop.login1.suspend-multiple-sessions`
-and the same for reboot and power-off), so add those three ids too.
+Install the [polkit rule](#5-grant-exactly-the-three-power-actions) with
+`USER` set to `barge` so managed runs can take the sleep lock. When the owner
+is logged in at the desktop, logind treats the service account as a second user
+and checks the `-multiple-sessions` variants
+(`org.freedesktop.login1.suspend-multiple-sessions` and the same for reboot and
+power-off), so add those three ids too if granting the power actions.
 
 To deploy and operate the service account without a password each time, let
 the desktop owner act as `barge` (and only as `barge`, never root). Validate

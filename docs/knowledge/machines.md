@@ -576,9 +576,14 @@ disconnect (which cancels the run). A daemon crash releases
 it, since logind drops a lock with its descriptor. A refused lock is logged once
 for the run, and the run goes ahead without it. The lock stops idle suspend
 only; explicit power actions are refused by the daemon, as the protocol
-section above describes. The packaged user unit needs no polkit rule for this:
-logind granted the `sleep:idle` block lock to a sessionless user unit on the
-PC (systemd 262, 2026-11-28).
+section above describes. A desktop-owner workstation unit receives the
+`sleep:idle` block lock without a polkit rule (observed on the PC, systemd 262,
+2026-11-28), whereas a sessionless system service account in managed mode is
+refused the lock without polkit permission (observed on Bazzite, 2026-12-02);
+`packaging/barged/50-barged-power.rules` grants
+`org.freedesktop.login1.inhibit-block-sleep` and
+`org.freedesktop.login1.inhibit-block-idle` for that account (see the
+[install guide](../install-barged.md#5-grant-exactly-the-three-power-actions)).
 
 **V1 machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
 commands require a user `rustup` install in `~/.cargo/bin`. Provisioning

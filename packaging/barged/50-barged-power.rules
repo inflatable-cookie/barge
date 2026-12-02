@@ -6,8 +6,8 @@
 //
 // logind authorises sleep, restart and shutdown through polkit. The daemon
 // calls each with interactive=false, so a rule is the only way to answer: this
-// one answers yes for those three action ids and leaves every other action to
-// polkit's normal handling.
+// one answers yes for the three power action ids plus the two inhibitor action
+// ids below, and leaves every other action to polkit's normal handling.
 //
 // If the machine has a second active session, logind checks the
 // "-multiple-sessions" variant of each action (org.freedesktop.login1.suspend
