@@ -9,12 +9,16 @@
 mod cleanup;
 mod command;
 mod config;
+mod guest;
 mod lock;
+mod pidfiles;
 mod plan;
 mod recovery;
 mod runtime;
 mod ssh_agent;
 mod state;
+#[cfg(any(target_os = "macos", test))]
+mod virtiofs;
 
 #[cfg(test)]
 #[path = "colima/runtime_tests.rs"]
@@ -39,7 +43,12 @@ pub use command::{
 pub use config::{
     colima_profile_mount_inotify_in_config, colima_profile_mounts_in_config, ColimaProfileMount,
 };
+pub use guest::CACHE_DROP_TIMEOUT;
 pub use lock::{colima_profile_lock_path, ColimaProfileBringupGuard};
+pub use pidfiles::{
+    HealthCheckPidFilePrune, HEALTHCHECK_PIDFILE_PATTERN, HEALTHCHECK_PIDFILE_STALE_MINUTES,
+    HEALTHCHECK_TASK_ROOT,
+};
 pub use plan::{ColimaResourcePlan, GibRange, ManagedProfile};
 pub use recovery::{ColimaRecoveryPhase, ColimaRecoveryProgress, ColimaRecoveryReport};
 pub use runtime::{
@@ -204,6 +213,38 @@ impl Colima {
         command
     }
 
+    /// The Lima home the profiles' VMs live under: the configured one, else an
+    /// inherited non-empty `LIMA_HOME`, else `<colima_home>/_lima`.
+    pub(super) fn lima_home_dir(&self) -> PathBuf {
+        self.lima_home
+            .clone()
+            .or_else(|| {
+                std::env::var_os("LIMA_HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| self.home.join("_lima"))
+    }
+
+    /// Refuse a guest operation on a profile the caller did not declare as
+    /// managed. Such a profile is never rewritten, migrated, stopped or
+    /// maintained by Barge.
+    pub(super) fn require_managed(
+        &self,
+        profile: &str,
+        operation: &'static str,
+    ) -> Result<(), ColimaError> {
+        if self.managed_profile(profile).is_some() {
+            return Ok(());
+        }
+        Err(ColimaError::Refused {
+            operation,
+            message: format!(
+                "profile `{profile}` is not declared as managed, so Barge did not touch its guest"
+            ),
+        })
+    }
+
     fn colima_start_process(&self, spec: &CommandSpec) -> Command {
         let mut command = self.colima_command();
         command.args(&spec.args);
@@ -313,6 +354,19 @@ impl Colima {
             managed,
             managed.plan(self.host_memory_bytes(), explicit_disk_gib),
         ))
+    }
+}
+
+/// Map a bounded invocation's error. A missed deadline is a timeout; anything
+/// else is engine I/O.
+pub(super) fn invocation_error(
+    error: Error,
+    operation: &'static str,
+    timeout: Duration,
+) -> ColimaError {
+    match error {
+        Error::Deadline(_) => ColimaError::Timeout { operation, timeout },
+        other => ColimaError::Engine(other),
     }
 }
 

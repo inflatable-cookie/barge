@@ -84,7 +84,7 @@ impl Processes for Host {
     }
 }
 
-fn process_executable(pid: libc::pid_t) -> io::Result<PathBuf> {
+pub(in crate::colima) fn process_executable(pid: libc::pid_t) -> io::Result<PathBuf> {
     let mut bytes = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: `bytes` is live, writable storage of exactly the supplied size.
     let count = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };

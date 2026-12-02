@@ -1,0 +1,1 @@
+Add Colima guest maintenance for managed profiles: VirtioFS cache drop after teardown, a macOS warning for surviving Virtualization.framework handles, and pruning of stale nerdctl health-check pid files.

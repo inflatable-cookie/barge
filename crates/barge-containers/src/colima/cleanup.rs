@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::{colima_profile_force_stop_advice, ColimaAdviceMode};
 
 #[cfg(target_os = "macos")]
-pub(super) use macos::Host;
+pub(super) use macos::{process_executable, Host};
 
 #[derive(Debug, PartialEq, Eq)]
 struct PidFile {

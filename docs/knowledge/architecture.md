@@ -284,7 +284,7 @@ swap marker, lock directory and platform overrides; host Colima operations are
 macOS-only (pure parsing and planning stay portable), and an undeclared profile
 is never rewritten, created, migrated or stopped. Explicit recovery and reset
 hold the configured lifecycle lock and verify Lima pidfiles, process identity
-and hostagent arguments before signalling. [Boundary with Effigy](#boundary-with-effigy)
+and hostagent arguments before signalling. Guest maintenance drops a managed profile's VirtioFS caches after a teardown, reports Virtualization.framework handles that survive it (macOS), and prunes stale nerdctl health-check pid files. Each refuses a profile the caller did not declare as managed. [Boundary with Effigy](#boundary-with-effigy)
 describes the division of responsibilities.
 
 ## Space policy
