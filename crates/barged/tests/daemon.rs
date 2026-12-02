@@ -1354,6 +1354,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
             patch: None,
         },
         command: vec!["check".to_owned()],
+        cwd: None,
         env: Default::default(),
         budget: Duration::from_secs(30),
         fallback: Fallback::LocalAllowed,

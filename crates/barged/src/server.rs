@@ -1137,6 +1137,9 @@ impl Daemon {
             state.labels = self.runs.labels().to_vec();
             state.power_supported = Some(self.controller.supported());
             state.sealing_public_key = Some(self.state.sealing_public_key_hex());
+            if self.runs.is_enabled() {
+                state.run_capabilities = vec!["cwd".to_string()];
+            }
         }
         if include_power {
             state = state.with_keep_awake_until(self.runs.keep_awake_until_unix_ms());

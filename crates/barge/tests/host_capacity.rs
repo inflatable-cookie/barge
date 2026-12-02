@@ -74,6 +74,7 @@ impl RemoteStateProbe for Starved {
     fn probe(&self, _machine: &str) -> RemoteLiveState {
         RemoteLiveState::Awake {
             labels: Vec::new(),
+            run_capabilities: Vec::new(),
             load: Some(RemoteLoad {
                 mem_available_bytes: Some(GIB),
                 mem_total_bytes: Some(16 * GIB),
@@ -99,6 +100,7 @@ fn request(home: &Path, platform: PlatformConstraint, fallback: Fallback) -> Run
             patch: None,
         },
         command: vec!["check".to_owned()],
+        cwd: None,
         env: Default::default(),
         budget: Duration::from_secs(30),
         fallback,

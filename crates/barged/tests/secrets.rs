@@ -470,6 +470,7 @@ test -z "$(git config --env --get-all credential.helper 2>/dev/null || true)"
 echo "command_phase_clean"
 "#,
         ),
+        cwd: None,
         command_offline: false,
         source: RunSource {
             repo: repo.to_string(),

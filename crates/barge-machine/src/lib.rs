@@ -767,6 +767,7 @@ mod tests {
             tree: "b".repeat(40),
             toolchain: Some("rustc 1.100.0".to_string()),
             command: vec!["cargo".to_string(), "test".to_string()],
+            cwd: None,
             started_ms: 1_000,
             finished_ms: 2_500,
             waking_ms: None,

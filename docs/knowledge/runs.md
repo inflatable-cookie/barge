@@ -1,9 +1,10 @@
 # Platform runs
 
 An initiator supplies a platform constraint, minimum capabilities, source
-identity, an argument vector, explicit environment entries, a wall-clock budget,
-a fallback policy, an optional local container project name, and an owner. The
-owner identifies a worktree lease or an absolute checkout path.
+identity, an argument vector, an optional checkout-relative working directory
+(`cwd`), explicit environment entries, a wall-clock budget, a fallback policy,
+an optional local container project name, and an owner. The owner identifies a
+worktree lease or an absolute checkout path.
 
 Barge resolves the request. The initiator executes local work and records the
 result. A remote resolution reserves capacity, and the `barge-machine` client
@@ -203,6 +204,20 @@ labels. Wake the machine first if the request requires them. The native
 host and local containers have no daemon labels. The selected daemon
 checks the required labels again at run start.
 
+When `cwd` is set on the request (after normalising `.` and empty values to
+`None`), placement requires an awake remote daemon to advertise `"cwd"` in
+`run_capabilities` (`GET /v1/state?runs=1`). An awake daemon without that
+capability is skipped with `<machine> skipped (cwd needs a newer barged)` (and
+with `remote_only` is denied as `machines_filtered`). Sleeping or unprobed
+machines pass placement; `barge_machine::run_remote` refuses after waking if
+the daemon lacks `"cwd"`, and older daemons reject unknown fields on
+`POST /v1/runs/start`, so `cwd` is never silently ignored. `Barge::run_local`
+honours `cwd` by resolving it inside the owner's checkout and spawning the
+phases in that directory, enforces `budget` across `prepare` and `command`
+(killing the child process group as `budget_expired` on expiry), and refuses non-empty
+`outputs` (`outputs_max_bytes`), `secrets`, `container_project` or a zero
+`budget` as usage errors.
+
 `remote_only` stops after the remote attempt and never falls back; when every
 matching remote is dropped by a live-state filter, it is denied as
 `machines_filtered` naming the filter. `local_only` skips directly to
@@ -290,11 +305,22 @@ finished. If the initiator disappears, the existing
 ## Remote execution
 
 Build a `RunRequest` with the exact base commit, expected Git tree ID,
-argument vector, environment and execution budget. For dirty source, supply
-an initiator-local binary patch against the base that reproduces the expected
-tree, including any intended new files. The checkout or worktree named by
-`owner` supplies the local Git objects. A supplied bundle or tree archive can be
-used instead (not both).
+argument vector, optional `cwd`, environment and execution budget. For dirty
+source, supply an initiator-local binary patch against the base that reproduces
+the expected tree, including any intended new files. The checkout or worktree
+named by `owner` supplies the local Git objects. A supplied bundle or tree
+archive can be used instead (not both).
+
+`cwd` is an optional relative path with `/` separators inside the checkout.
+Empty values and `.` normalise to `None`. Both the client library and `barged`
+reject a `cwd` with a leading `/`, empty components (including `//` and trailing
+`/`), `.` or `..` components, NUL bytes, `.git` or anything under it, or a
+length above 4096 bytes. After checkout, `barged` resolves `cwd` in the
+materialised tree and refuses the run (naming `cwd`) if the path is missing,
+is not a directory, resolves outside the checkout through a symlink, or
+resolves inside `.git`. Both version 2 phases (`prepare` and `command`) and
+version 1 (`toolchain` probe and `command`) start in that directory.
+`BARGE_WORK_DIR` and declared `outputs` stay anchored at the checkout root.
 
 The command environment contains the request's explicit entries, `HOME`,
 `PATH`, `USER`, and Barge-managed build and temporary directories. By default,
@@ -390,10 +416,12 @@ local fallback is allowed, fall back only on a confirmed `Infrastructure`
 outcome. An unconfirmed result after start is a client error. Treat that as
 an unknown execution outcome and avoid repeating the command automatically.
 
-`barge run remote --json < request.json` resolves a remote slot, forwards
-live output to stderr, prints the result to stdout, and returns the lease.
-Ctrl-C requests cancellation. Pass the result's `log` object as one JSON
-argument to `barge run log <ref>` to retrieve raw log bytes.
+`barge run remote --json [--platform PLATFORM] [--cwd PATH] < request.json`
+resolves a remote slot, forwards live output to stderr, prints the result to
+stdout, and returns the lease. Ctrl-C requests cancellation. Pass the result's
+`log` object as one JSON argument to `barge run log <ref>` to retrieve raw log
+bytes. `--cwd PATH` sets or overrides `request.cwd` on `barge run resolve` and
+`barge run remote`.
 
 Image runs retain command status outside the transient unit, so collection does
 not erase normal results. After successful cleanup, cancellation and budget
@@ -422,7 +450,7 @@ send v1 requests. Its retirement is a separate change.
 
 | Variable | Location and lifetime |
 |---|---|
-| `BARGE_WORK_DIR` | The synced work tree, also the starting directory for both phases |
+| `BARGE_WORK_DIR` | The synced work tree (checkout root); phases start here unless `cwd` is set |
 | `BARGE_SCRATCH_DIR` | A fresh directory removed at the end of the run. `TMPDIR`, `TMP` and `TEMP` point here too |
 | `BARGE_CACHE_DIR` | Kept for the repository and slot, subject to the run volume's eviction budget |
 | `BARGE_SHARED_CACHE_DIR` | Kept across repositories and slots on this machine, subject to the same budget. Callers coordinate concurrent writes |
@@ -616,11 +644,11 @@ repository URL, base commit, optional patch digest, optional `source_mode`
 reference) and resulting tree ID. Remote results include the daemon's
 configured `mode` and any `labels`. Local results and older daemon results
 can omit both.
-It records the argument vector, optional toolchain, start and finish timestamps
-in Unix milliseconds, and any wake time in milliseconds. It points to the log
-with its digest and location, and can identify a Barge area and its byte size
-after the run. It lists one [output record](#declared-outputs) for each declared
-output.
+It records the argument vector, optional `cwd`, optional toolchain, start and
+finish timestamps in Unix milliseconds, and any wake time in milliseconds. It
+points to the log with its digest and location, and can identify a Barge area
+and its byte size after the run. It lists one
+[output record](#declared-outputs) for each declared output.
 
 Initiators can construct the record directly with machine `"local"`. Outcomes
 distinguish a process exit, a signal, an infrastructure failure with its stage,

@@ -10,6 +10,9 @@ description = "Container engine mechanics for Barge consumers"
 
 [dependencies]
 libc.workspace = true
+# Colima profile configs are YAML; this is the crate Effigy writes them with, so
+# the managed files match byte for byte across old and new consumers.
+serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 tempfile.workspace = true
 
 [lints]

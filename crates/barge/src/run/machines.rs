@@ -91,6 +91,8 @@ pub struct MachineLeaseStatus {
     pub slot: u32,
     pub repo: String,
     pub owner: RunOwner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub ended: Option<MachineEndReason>,
 }
 
@@ -194,6 +196,7 @@ impl Barge {
                 slot: 0,
                 repo,
                 owner: lease.owner,
+                cwd: lease.cwd,
                 ended,
             });
         }
@@ -213,6 +216,7 @@ impl Barge {
                         slot,
                         repo: record.repo,
                         owner: lease.owner,
+                        cwd: lease.cwd,
                         ended,
                     });
                 }
@@ -234,11 +238,13 @@ impl Barge {
                 candidates: targets.skipped_remote_candidates(),
             });
         }
+        let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
         let records = MachineState::read(self.state_dir())?;
         let to_probe = placement::machines_to_probe(
             &records,
             targets.matching_remote(request),
             &request.needs,
+            has_cwd,
         );
         let live_states = placement::sample_remotes(&to_probe, probe);
         let eval = placement::evaluate_remotes(
@@ -246,6 +252,7 @@ impl Barge {
             matching,
             &request.source.repo,
             &request.needs,
+            has_cwd,
             &live_states,
         );
         let machine = match eval.selected {
@@ -270,6 +277,7 @@ impl Barge {
         request: &RunRequest,
         probe: &dyn RemoteStateProbe,
     ) -> Result<BTreeMap<String, RemoteLiveState>> {
+        let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
         let state = self.state_dir();
         let targets = Targets::read(state)?;
         let records = MachineState::read(state)?;
@@ -277,6 +285,7 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
+            has_cwd,
         );
         Ok(placement::sample_remotes(&to_probe, probe))
     }
@@ -386,6 +395,8 @@ impl Barge {
         targets: &mut Targets,
         live_states: &BTreeMap<String, RemoteLiveState>,
     ) -> Result<TryLease> {
+        let cwd = super::validate_cwd(request.cwd.as_deref())?;
+        let has_cwd = cwd.is_some();
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
@@ -393,6 +404,7 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
+            has_cwd,
         )
         .into_iter()
         .filter(|machine| !live_states.contains_key(machine))
@@ -405,6 +417,7 @@ impl Barge {
             targets.matching_remote(request),
             &request.source.repo,
             &request.needs,
+            has_cwd,
             live_states,
         );
         let Some(selected) = eval.selected else {
@@ -428,6 +441,7 @@ impl Barge {
             owner: request.owner.clone(),
             checkout_location: CheckoutLocation::capture(&request.owner)?,
             display: request.needs.display,
+            cwd,
         };
         let hold = lease.take_hold(state)?;
         let id = lease.id.clone();

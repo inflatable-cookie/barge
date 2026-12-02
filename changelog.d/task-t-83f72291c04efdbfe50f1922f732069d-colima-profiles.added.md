@@ -1,0 +1,1 @@
+Barge now ports Colima profile config, resource plans, start, status and stop argv, drift and mount reads into `barge-containers` (`colima` module), so a caller can manage its profiles without running `colima` itself.
