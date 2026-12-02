@@ -36,11 +36,7 @@ pub enum GitRelayPolicy {
 /// `git_relay` field is absent.
 pub fn read_git_relay_policy(state: &Path, machine: &str) -> Result<Option<GitRelayPolicy>> {
     let targets = Targets::read(state)?;
-    Ok(targets
-        .remote
-        .into_iter()
-        .find(|target| target.machine == machine)
-        .and_then(|target| target.git_relay.map(|config| config.policy)))
+    Ok(targets.git_relay_policies.get(machine).cloned())
 }
 
 /// Policy for placing runs on a remote machine while an interactive user is active.
@@ -62,6 +58,8 @@ pub(super) struct Targets {
     remote: Vec<RemoteTarget>,
     #[serde(skip)]
     skipped_remote: Vec<CandidateNote>,
+    #[serde(skip)]
+    git_relay_policies: BTreeMap<String, GitRelayPolicy>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -203,6 +201,7 @@ impl Targets {
         let mut machines = BTreeSet::new();
         let mut remote = Vec::with_capacity(targets.remote.len());
         let mut skipped_remote = Vec::new();
+        let mut git_relay_policies = BTreeMap::new();
         for target in targets.remote {
             validate_machine(&target.machine).map_err(|error| invalid(&path, error))?;
             if target.display_only && !target.capabilities.display {
@@ -243,6 +242,14 @@ impl Targets {
                     validate_relay_host(host).map_err(|error| invalid(&path, error))?;
                 }
             }
+            if let Some(config) = &target.git_relay {
+                let policy = if config.unknown_fields.is_empty() {
+                    config.policy.clone()
+                } else {
+                    GitRelayPolicy::Disabled
+                };
+                git_relay_policies.insert(target.machine.clone(), policy);
+            }
             if let Some(field) = target.unknown_field() {
                 skipped_remote.push(CandidateNote {
                     target: target.machine.clone(),
@@ -255,6 +262,7 @@ impl Targets {
         }
         targets.remote = remote;
         targets.skipped_remote = skipped_remote;
+        targets.git_relay_policies = git_relay_policies;
         Ok(targets)
     }
 

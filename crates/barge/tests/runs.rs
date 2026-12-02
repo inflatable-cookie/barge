@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use barge::container::{ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest};
 use barge::run::{
-    AreaUse, CandidateStatus, Capabilities, DenyReason, DisplayUnavailable, Fallback, LogRef,
-    MachineEndReason, MachineLease, Platform, PlatformConstraint, Resolution, RunOutcome, RunOwner,
-    RunPreview, RunRequest, RunResult, RunSource, RunSourceMode, Waiting,
+    read_git_relay_policy, AreaUse, CandidateStatus, Capabilities, DenyReason, DisplayUnavailable,
+    Fallback, GitRelayPolicy, LogRef, MachineEndReason, MachineLease, Platform, PlatformConstraint,
+    Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult, RunSource, RunSourceMode,
+    Waiting,
 };
 use barge::ErrorKind;
 use serde_json::{json, Value};
@@ -1485,6 +1486,55 @@ fn unknown_remote_fields_skip_only_that_target_and_keep_resolution_notes() {
         candidate.target == "future-relay-policy"
             && candidate.status == CandidateStatus::Skipped
             && candidate.note == "run-targets field \"git_relay.future_policy\" needs a newer Barge"
+    }));
+    assert_eq!(
+        read_git_relay_policy(fixture.barge.state_dir(), "future-relay-policy").unwrap(),
+        Some(GitRelayPolicy::Disabled)
+    );
+}
+
+#[test]
+fn skipped_remote_keeps_its_explicit_git_relay_deny_policy() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "remote": [
+                {"machine": "future-deny", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1,
+                 "git_relay": false, "future_field": true},
+                remote("current", 1)
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_git_relay_policy(fixture.barge.state_dir(), "future-deny").unwrap(),
+        Some(GitRelayPolicy::Disabled)
+    );
+
+    let preview = fixture
+        .barge
+        .run_preview(&request(
+            &fixture,
+            format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+        ))
+        .unwrap();
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = preview
+    else {
+        panic!("expected the compatible remote target, got {preview:?}");
+    };
+    assert_eq!(machine, "current");
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "future-deny" && candidate.status == CandidateStatus::Skipped
+    }));
+    assert!(!candidates.iter().any(|candidate| {
+        candidate.target == "future-deny" && candidate.status != CandidateStatus::Skipped
     }));
 }
 

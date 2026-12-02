@@ -35,7 +35,9 @@ entry with an unknown key is skipped as a whole, including when the key is in
 is needed. An unknown key in `host` disables only the host display target, so
 the host remains available as the native floor. Known fields are still
 validated. New target fields must be safe to skip: older Barge clients will not
-use the entry that contains them.
+use the entry that contains them. A remote entry's recognized `git_relay`
+policy still applies when placement skips that entry; unknown keys inside
+`git_relay` disable relay for that machine.
 Each machine has one entry and a concrete `os-arch` platform. Use its
 registry identifier verbatim for the target and the hold commands. A macOS guest
 declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch64`.
