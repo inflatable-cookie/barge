@@ -39,6 +39,161 @@ pub fn read_git_relay_policy(state: &Path, machine: &str) -> Result<Option<GitRe
     Ok(targets.git_relay_policies.get(machine).cloned())
 }
 
+/// An owned, read-only view of the account's declared run targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RunTargetsView {
+    remote: Vec<RemoteRunTargetView>,
+    skipped_remote: Vec<SkippedRemoteTargetView>,
+    local_container: Vec<LocalContainerTargetView>,
+    host_display: bool,
+}
+
+impl RunTargetsView {
+    /// Remote targets Barge can use for placement.
+    pub fn remote_targets(&self) -> &[RemoteRunTargetView] {
+        &self.remote
+    }
+
+    /// Remote targets skipped because they contain fields this Barge cannot read.
+    pub fn skipped_remote_targets(&self) -> &[SkippedRemoteTargetView] {
+        &self.skipped_remote
+    }
+
+    /// Declared local container profiles and their accepted platforms.
+    pub fn local_container_targets(&self) -> &[LocalContainerTargetView] {
+        &self.local_container
+    }
+
+    /// Whether the host is declared available for display runs.
+    pub fn host_display(&self) -> bool {
+        self.host_display
+    }
+}
+
+/// A remote machine target that Barge can use for placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RemoteRunTargetView {
+    machine: String,
+    platform: String,
+    max: u32,
+    display_only: bool,
+    capabilities: RunTargetCapabilitiesView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_relay_enabled: Option<bool>,
+}
+
+impl RemoteRunTargetView {
+    /// The machine identifier from `run-targets.json`.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// The target's canonical `os-arch` platform.
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    /// The number of worker slots declared for this machine.
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
+    /// Whether this target is considered only for display requests.
+    pub fn display_only(&self) -> bool {
+        self.display_only
+    }
+
+    /// The target's declared capability summary.
+    pub fn capabilities(&self) -> &RunTargetCapabilitiesView {
+        &self.capabilities
+    }
+
+    /// Explicit relay policy, if configured; `None` leaves it to the machine-mode default.
+    pub fn git_relay_enabled(&self) -> Option<bool> {
+        self.git_relay_enabled
+    }
+}
+
+/// Resource capabilities declared for a remote run target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct RunTargetCapabilitiesView {
+    cores: u32,
+    memory_gib: u64,
+    gpu: bool,
+    vram_gib: u64,
+    display: bool,
+}
+
+impl RunTargetCapabilitiesView {
+    /// The declared number of CPU cores.
+    pub fn cores(&self) -> u32 {
+        self.cores
+    }
+
+    /// The declared memory in whole GiB.
+    pub fn memory_gib(&self) -> u64 {
+        self.memory_gib
+    }
+
+    /// Whether the target declares a GPU.
+    pub fn gpu(&self) -> bool {
+        self.gpu
+    }
+
+    /// The declared video memory in whole GiB.
+    pub fn vram_gib(&self) -> u64 {
+        self.vram_gib
+    }
+
+    /// Whether the target declares a display.
+    pub fn display(&self) -> bool {
+        self.display
+    }
+}
+
+/// A remote target skipped because it contains an unknown field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct SkippedRemoteTargetView {
+    machine: String,
+    note: String,
+}
+
+impl SkippedRemoteTargetView {
+    /// The machine identifier from the skipped entry.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// Why Barge skipped the entry.
+    pub fn note(&self) -> &str {
+        &self.note
+    }
+}
+
+/// A local container profile and its declared platforms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct LocalContainerTargetView {
+    name: String,
+    platforms: Vec<String>,
+}
+
+impl LocalContainerTargetView {
+    /// The container profile name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The declared platform strings.
+    pub fn platforms(&self) -> &[String] {
+        &self.platforms
+    }
+}
+
 /// Policy for placing runs on a remote machine while an interactive user is active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,12 +343,14 @@ impl RemoteCapabilities {
 
 impl Targets {
     pub(super) fn read(state: &Path) -> Result<Self> {
+        Ok(Self::read_if_present(state)?.unwrap_or_default())
+    }
+
+    pub(super) fn read_if_present(state: &Path) -> Result<Option<Self>> {
         let path = targets_path(state);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::io("cannot read", &path, &error)),
         };
         let mut targets: Self =
@@ -213,8 +370,12 @@ impl Targets {
                     ),
                 ));
             }
-            if let Some(GitRelayPolicy::Configured {
-                phases: Some(phases),
+            if let Some(GitRelayConfig {
+                policy:
+                    GitRelayPolicy::Configured {
+                        phases: Some(phases),
+                        ..
+                    },
                 ..
             }) = &target.git_relay
             {
@@ -278,7 +439,62 @@ impl Targets {
         targets.remote = remote;
         targets.skipped_remote = skipped_remote;
         targets.git_relay_policies = git_relay_policies;
-        Ok(targets)
+        Ok(Some(targets))
+    }
+
+    pub(super) fn view(&self, state: &Path) -> Result<RunTargetsView> {
+        let path = targets_path(state);
+        let remote = self
+            .remote
+            .iter()
+            .map(|target| RemoteRunTargetView {
+                machine: target.machine.clone(),
+                platform: format!("{}-{}", target.platform.os, target.platform.arch),
+                max: target.max,
+                display_only: target.display_only,
+                capabilities: RunTargetCapabilitiesView {
+                    cores: target.capabilities.cores,
+                    memory_gib: target.capabilities.memory_gib,
+                    gpu: target.capabilities.gpu,
+                    vram_gib: target.capabilities.vram_gib,
+                    display: target.capabilities.display,
+                },
+                git_relay_enabled: target
+                    .git_relay
+                    .as_ref()
+                    .map(|config| matches!(&config.policy, GitRelayPolicy::Configured { .. })),
+            })
+            .collect();
+        let skipped_remote = self
+            .skipped_remote
+            .iter()
+            .map(|candidate| SkippedRemoteTargetView {
+                machine: candidate.target.clone(),
+                note: candidate.note.clone(),
+            })
+            .collect();
+        let local_container = self
+            .local_container
+            .iter()
+            .map(|target| {
+                validate_name("container profile", &target.profile)
+                    .map_err(|error| invalid(&path, error))?;
+                for platform in &target.platforms {
+                    container_platform(platform).map_err(|error| invalid(&path, error))?;
+                }
+                Ok(LocalContainerTargetView {
+                    name: target.profile.clone(),
+                    platforms: target.platforms.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(RunTargetsView {
+            remote,
+            skipped_remote,
+            local_container,
+            host_display: self.host_display(),
+        })
     }
 
     pub(super) fn host_display(&self) -> bool {

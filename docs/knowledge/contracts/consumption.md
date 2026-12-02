@@ -49,6 +49,17 @@ A free remote slot still wins over the host. A matching `local_allowed` run is
 never denied when its wait expires. Its progress names `host` while the host is
 what it awaits, or the remote's name while a full remote is.
 
+## Run targets
+
+Use `Barge::run_targets()` instead of reading `run-targets.json`. It returns
+`None` only when the file is absent; a present file with no declarations returns
+an empty view. The view includes usable remote targets, skipped remote entries
+and their notes, local container targets, and host display availability. The
+CLI exposes it as `barge run targets --json` with the `barge.run-targets/1`
+schema. For busy remote routing with local fallback, use `barge_machine::run_resolve`
+or `barge_machine::run_resolve_with_capacity` and its capacity wait; `run_preview`
+is for display only.
+
 ## Success documents
 
 A success document is `{"schema": "...", "data": {...}}` on **stdout**. Every
@@ -116,6 +127,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
 | `barge.run-result/1` | `result: run-result` | run remote |
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
+| `barge.run-targets/1` | `targets: run-targets-view?` | run targets; null when the file is absent |
 | `barge.run-output/1` | `path: string`, `dest: string`, `bytes: int`, `sha256: string` | run output |
 
 Survey items use `bytes: null` by default. The CLI measures non-system items
@@ -323,6 +335,11 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |
+| `run-targets-view` | `remote: [remote-run-target]`, `skipped_remote: [skipped-remote-target]`, `local_container: [local-container-target]`, `host_display: bool` |
+| `remote-run-target` | `machine: string`, `platform: string`, `max: int`, `display_only: bool`, `capabilities: run-target-capabilities`, `git_relay_enabled?: bool` |
+| `run-target-capabilities` | `cores: int`, `memory_gib: int`, `gpu: bool`, `vram_gib: int`, `display: bool` |
+| `skipped-remote-target` | `machine: string`, `note: string` |
+| `local-container-target` | `name: string`, `platforms: [string]` |
 
 `doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
 

@@ -2864,3 +2864,82 @@ fn platform_needs_in_the_string_reach_the_display_placement() {
         RunPreview::LocalDisplay { .. }
     ));
 }
+
+#[test]
+fn run_targets_view_distinguishes_an_absent_file_from_an_empty_file() {
+    let fixture = Fixture::new();
+    assert!(fixture.barge.run_targets().unwrap().is_none());
+
+    fs::write(fixture.barge.state_dir().join("run-targets.json"), "{}").unwrap();
+    let targets = fixture
+        .barge
+        .run_targets()
+        .unwrap()
+        .expect("a present empty file has a view");
+    assert!(targets.remote_targets().is_empty());
+    assert!(targets.skipped_remote_targets().is_empty());
+    assert!(targets.local_container_targets().is_empty());
+    assert!(!targets.host_display());
+}
+
+#[test]
+fn run_targets_view_lists_usable_and_skipped_declarations() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "host": {"display": true},
+            "remote": [
+                {"machine": "future", "platform": "linux-x86_64", "max": 1, "future_field": true},
+                {"machine": "build-pc", "platform": "linux-x86_64", "max": 2,
+                 "display_only": true, "git_relay": true,
+                 "capabilities": {"cores": 16, "memory_gib": 30, "gpu": true,
+                                  "vram_gib": 8, "display": true}}
+            ],
+            "local_container": [
+                {"profile": "apple-container", "platforms": ["linux-any", "darwin-arm64"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let targets = fixture.barge.run_targets().unwrap().unwrap();
+    assert!(targets.host_display());
+    assert_eq!(targets.remote_targets().len(), 1);
+    let remote = &targets.remote_targets()[0];
+    assert_eq!(remote.machine(), "build-pc");
+    assert_eq!(remote.platform(), "linux-x86_64");
+    assert_eq!(remote.max(), 2);
+    assert!(remote.display_only());
+    assert_eq!(remote.git_relay_enabled(), Some(true));
+    assert_eq!(remote.capabilities().cores(), 16);
+    assert_eq!(remote.capabilities().memory_gib(), 30);
+    assert!(remote.capabilities().gpu());
+    assert_eq!(remote.capabilities().vram_gib(), 8);
+    assert!(remote.capabilities().display());
+
+    let skipped = &targets.skipped_remote_targets()[0];
+    assert_eq!(skipped.machine(), "future");
+    assert_eq!(
+        skipped.note(),
+        "run-targets field \"future_field\" needs a newer Barge"
+    );
+    let local = &targets.local_container_targets()[0];
+    assert_eq!(local.name(), "apple-container");
+    assert_eq!(local.platforms(), ["linux-any", "darwin-arm64"]);
+}
+
+#[test]
+fn run_targets_view_rejects_malformed_known_fields() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        r#"{"remote":[{"machine":"build-pc","platform":"linux-x86_64","max":"two"}]}"#,
+    )
+    .unwrap();
+
+    let error = fixture.barge.run_targets().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownState);
+    assert!(error.message().contains("run-targets.json"));
+}

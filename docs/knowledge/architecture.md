@@ -159,7 +159,8 @@ record can be repaired from the authoritative account copy with
 entries separately, so doctor does not treat them as unknown.
 
 The [`run` module](runs.md) resolves platform requests, reserves remote
-machine capacity and defines the shared execution record.
+machine capacity, exposes the validated `Barge::run_targets` view and defines
+the shared execution record.
 
 The names below are indicative; the implementation may adjust them where the
 code reads better, as long as the behaviour holds.
@@ -167,6 +168,7 @@ code reads better, as long as the behaviour holds.
 ```rust
 let barge = Barge::open()?;                       // account state dir
 let preview = Barge::open_read_only()?;           // passive account inspection
+let targets = barge.run_targets()?;                // None if run-targets.json is absent
 barge.register_volume(VolumeRegistration::new("Builds", mount))?;
 let layout = barge.layout()?;                     // account resource placements
 let scratch = barge.resource_path(Class::Scratch, Some("project"))?;
@@ -338,7 +340,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 - `scratch new | scratch sweep`;
 - `worktree lease | lease get | return | run | status | prune` ([worktrees](worktrees.md#on-disk-and-cli));
 - `container status | return <id>` ([containers](containers.md#cli));
-- `run resolve | remote | log | status` ([runs](runs.md));
+- `run resolve | remote | targets | log | status` ([runs](runs.md));
 - `status`;
 - `layout show | layout set`;
 - `path <class> [--project p]`; `env [--shell zsh|bash|fish]`;

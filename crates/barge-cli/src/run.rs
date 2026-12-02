@@ -20,6 +20,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     match arguments.as_slice() {
         [command] if command == "resolve" => resolve(json, platform),
         [command] if command == "remote" => remote(json, platform),
+        [command] if command == "targets" => targets(json),
         _ if platform.is_some() => Err(Error::usage(
             "--platform applies to run resolve and run remote",
         )),
@@ -29,9 +30,85 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
         }
         [command] if command == "status" => status(json),
         _ => Err(Error::usage(
-            "use run resolve, run remote, run log, run output or run status",
+            "use run resolve, run remote, run targets, run log, run output or run status",
         )),
     }
+}
+
+fn targets(json: bool) -> Result<()> {
+    let barge = Barge::open_read_only()?;
+    let targets = barge.run_targets()?;
+    if json {
+        let data = serde_json::to_value(targets).map_err(|error| {
+            Error::unknown_state(format!("cannot serialize run targets: {error}"))
+        })?;
+        return document("barge.run-targets/1", vec![("targets", data)]);
+    }
+
+    let Some(targets) = targets else {
+        println!("run-targets.json is absent");
+        return Ok(());
+    };
+    println!(
+        "{:<17} {:<22} {:<20} {:>4}  details",
+        "kind", "name", "platform", "max"
+    );
+    println!(
+        "{:<17} {:<22} {:<20} {:>4}  display={}",
+        "host",
+        "host",
+        "—",
+        "—",
+        if targets.host_display() { "yes" } else { "no" }
+    );
+    for target in targets.remote_targets() {
+        let capabilities = target.capabilities();
+        let relay = match target.git_relay_enabled() {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "default",
+        };
+        println!(
+            "{:<17} {:<22} {:<20} {:>4}  display_only={} git_relay={} cores={} memory={}GiB gpu={} vram={}GiB display={}",
+            "remote",
+            target.machine(),
+            target.platform(),
+            target.max(),
+            target.display_only(),
+            relay,
+            capabilities.cores(),
+            capabilities.memory_gib(),
+            capabilities.gpu(),
+            capabilities.vram_gib(),
+            capabilities.display()
+        );
+    }
+    for target in targets.local_container_targets() {
+        println!(
+            "{:<17} {:<22} {:<20} {:>4}  local container",
+            "container",
+            target.name(),
+            target.platforms().join(", "),
+            "—"
+        );
+    }
+    for target in targets.skipped_remote_targets() {
+        println!(
+            "{:<17} {:<22} {:<20} {:>4}  {}",
+            "skipped remote",
+            target.machine(),
+            "—",
+            "—",
+            target.note()
+        );
+    }
+    if targets.remote_targets().is_empty()
+        && targets.local_container_targets().is_empty()
+        && targets.skipped_remote_targets().is_empty()
+    {
+        println!("no remote or local container targets");
+    }
+    Ok(())
 }
 
 /// Split a `--platform` option, in either `--platform VALUE` or

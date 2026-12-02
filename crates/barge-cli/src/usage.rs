@@ -85,6 +85,8 @@ usage: barge run resolve [--json] [--platform PLATFORM]
   run resolve                           preview placement for a JSON request on stdin
 usage: barge run remote [--json] [--platform PLATFORM]
   run remote                            run a JSON request from stdin on a remote machine
+usage: barge run targets [--json]
+  run targets                           show declared run targets
 usage: barge run log <ref>
   run log <ref>                         fetch raw log bytes using the JSON log reference
 usage: barge run output [--json] <ref> <path> <dest>
@@ -413,6 +415,7 @@ mod tests {
                 &["run", "remote"],
                 "usage: barge run remote [--json] [--platform PLATFORM]",
             ),
+            (&["run", "targets"], "usage: barge run targets [--json]"),
             (&["run", "log"], "usage: barge run log <ref>"),
             (
                 &["run", "output"],
