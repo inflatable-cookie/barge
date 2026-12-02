@@ -40,6 +40,11 @@ fn main() -> ExitCode {
     if arguments.first().map(String::as_str) == Some(barged::runs::exec::EXEC_WAIT_SUBCOMMAND) {
         return barged::runs::exec::run_exec_wait_cli(&arguments[1..]);
     }
+    if arguments.first().map(String::as_str)
+        == Some(barged::runs::git_credentials::GIT_CREDENTIAL_SUBCOMMAND)
+    {
+        return barged::runs::git_credentials::run_git_credential_cli(&arguments[1..]);
+    }
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

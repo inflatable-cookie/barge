@@ -72,6 +72,22 @@ pub struct Config {
     /// Remote platform run execution settings; disabled by default.
     #[serde(default)]
     pub runs: RunsConfig,
+    /// Directory of the loaded config file (not serialized).
+    #[serde(skip)]
+    config_dir: Option<PathBuf>,
+}
+
+/// Configuration for fetch-phase-only Git credentials (`runs.git_credentials`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitCredentialsConfig {
+    /// Path to the read-only GitHub token file (mode 0600, owned by the
+    /// `barged` user, inside `barged`'s config directory).
+    pub token_file: PathBuf,
+    /// Allowed `<owner>/<repo>` repositories on `github.com` (for example
+    /// `"inflatable-cookie/praxis"`).
+    #[serde(default)]
+    pub repositories: Vec<String>,
 }
 
 /// Configuration for remote platform runs (`runs` block in `config.json`).
@@ -109,6 +125,10 @@ pub struct RunsConfig {
     /// `localhost/barge-run:fedora45`) in which every remote run executes.
     #[serde(default)]
     pub image: Option<String>,
+    /// Optional fetch-phase-only Git credentials for private GitHub
+    /// repositories. Requires `runs.image` to take effect.
+    #[serde(default)]
+    pub git_credentials: Option<GitCredentialsConfig>,
 }
 
 impl Default for RunsConfig {
@@ -126,6 +146,7 @@ impl Default for RunsConfig {
                 .map(|host| (*host).to_string())
                 .collect(),
             image: None,
+            git_credentials: None,
         }
     }
 }
@@ -233,8 +254,14 @@ impl Config {
         let bytes = fs::read(path).map_err(|error| {
             Error::new(format!("cannot read config {}: {error}", path.display()))
         })?;
-        Self::parse(&bytes)
-            .map_err(|error| Error::new(format!("in config {}: {error}", path.display())))
+        let mut config = Self::parse(&bytes)
+            .map_err(|error| Error::new(format!("in config {}: {error}", path.display())))?;
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        config.config_dir = Some(dir.to_path_buf());
+        Ok(config)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -242,6 +269,17 @@ impl Config {
             .map_err(|error| Error::new(format!("cannot parse config: {error}")))?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Directory containing the loaded config file, if loaded from disk.
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    /// Override the config directory (used by tests that parse config bytes in memory).
+    pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
+        self
     }
 
     /// The networks this config serves.
@@ -286,6 +324,20 @@ impl Config {
                 return Err(Error::new(format!(
                     "runs.image {image:?} must be a non-empty image reference without whitespace or leading '-'"
                 )));
+            }
+        }
+        if let Some(creds) = &self.runs.git_credentials {
+            let token_str = creds.token_file.to_string_lossy();
+            if creds.token_file.as_os_str().is_empty()
+                || token_str.trim().is_empty()
+                || token_str.contains('\0')
+            {
+                return Err(Error::new(
+                    "runs.git_credentials.token_file must be a non-empty path",
+                ));
+            }
+            for repo in &creds.repositories {
+                validate_git_repository(repo)?;
             }
         }
         match &self.tailscale {
@@ -397,6 +449,38 @@ fn check_nodes(nodes: &[String]) -> Result<()> {
         if node.trim().is_empty() {
             return Err(Error::new("allowed_nodes contains an empty entry"));
         }
+    }
+    Ok(())
+}
+
+fn validate_git_repository(repo: &str) -> Result<()> {
+    if repo.is_empty()
+        || repo.chars().any(|ch| ch.is_whitespace() || ch == '\0')
+        || repo.contains("://")
+        || repo.contains('?')
+        || repo.contains('#')
+        || repo.contains('\\')
+        || repo.contains("..")
+    {
+        return Err(Error::new(format!(
+            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
+        )));
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(Error::new(format!(
+            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
+        )));
+    };
+    let clean_name = name.strip_suffix(".git").unwrap_or(name);
+    if owner.is_empty()
+        || clean_name.is_empty()
+        || owner == "."
+        || clean_name == "."
+        || name.contains('/')
+    {
+        return Err(Error::new(format!(
+            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
+        )));
     }
     Ok(())
 }
@@ -588,6 +672,78 @@ mod tests {
         let config = Config::parse(bytes).unwrap();
         assert!(!config.runs.git_https_rewrite);
         assert_eq!(config.runs.git_https_rewrite_hosts, ["github.example.com"]);
+    }
+
+    #[test]
+    fn git_credentials_config_parses_and_validates_repositories() {
+        let bytes = br#"{
+            "listen": "192.0.2.20:9777",
+            "mode": "lan",
+            "runs": {
+                "enabled": true,
+                "volume": "Builds",
+                "image": "localhost/barge-run:fedora45",
+                "git_credentials": {
+                    "token_file": "/etc/barged/git-token",
+                    "repositories": ["inflatable-cookie/praxis", "inflatable-cookie/monkey"]
+                }
+            }
+        }"#;
+        let config = Config::parse(bytes).unwrap();
+        let creds = config.runs.git_credentials.unwrap();
+        assert_eq!(creds.token_file, PathBuf::from("/etc/barged/git-token"));
+        assert_eq!(
+            creds.repositories,
+            ["inflatable-cookie/praxis", "inflatable-cookie/monkey"]
+        );
+
+        for bad_repo in [
+            "",
+            "praxis",
+            "inflatable-cookie/",
+            "/praxis",
+            "a/b/c",
+            "https://github.com/a/b",
+            "a/b?x=1",
+            "a/../b",
+            "a/.git",
+        ] {
+            let doc = serde_json::json!({
+                "listen": "192.0.2.20:9777",
+                "mode": "lan",
+                "runs": {
+                    "git_credentials": {
+                        "token_file": "/etc/barged/git-token",
+                        "repositories": [bad_repo]
+                    }
+                }
+            });
+            assert!(
+                Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
+                "expected invalid repository {bad_repo:?} to be rejected"
+            );
+        }
+
+        let empty_token_file = serde_json::json!({
+            "listen": "192.0.2.20:9777",
+            "mode": "lan",
+            "runs": {
+                "git_credentials": {
+                    "token_file": "   ",
+                    "repositories": ["inflatable-cookie/praxis"]
+                }
+            }
+        });
+        assert!(Config::parse(&serde_json::to_vec(&empty_token_file).unwrap()).is_err());
+    }
+
+    #[test]
+    fn config_load_records_config_directory() {
+        let temp = barge::testing::TempDir::new("barged-config-dir").unwrap();
+        let path = temp.child("config.json");
+        fs::write(&path, br#"{"listen":"192.0.2.20:9777","mode":"lan"}"#).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.config_dir(), Some(temp.path()));
     }
 
     #[test]
