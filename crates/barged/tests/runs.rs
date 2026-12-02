@@ -6493,3 +6493,96 @@ test "$(git -C sub rev-parse HEAD)" = "{c2}"
         "{beta_retry_result:?}"
     );
 }
+
+#[test]
+fn v2_submodules_cwd_resolves_inside_materialised_submodule_and_refuses_missing() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-cwd").unwrap();
+
+    let (_sub_work, sub_bare, c_sub) = build_sub_fixture(
+        tmp.path(),
+        "sub-cwd",
+        &[("pkg/hello.txt", "from-sub\n")],
+        &[],
+    );
+    let sub_url = format!("file://{}", sub_bare.display());
+
+    let (head, tree, bundle) = build_super_repo_with_subs(
+        tmp.path(),
+        "super-sub-cwd",
+        &[(&sub_url, "vendor/x", &c_sub)],
+    );
+    let repo = "https://example.invalid/super-sub-cwd.git";
+    let (up_status, up_body) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-super-sub-cwd",
+            repo,
+            Some(base64::encode(&bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_status, 200, "{up_body}");
+
+    let mut ok_req = RunStartRequest::new(
+        "run-sub-cwd-ok",
+        repo,
+        &head,
+        &tree,
+        shell_argv(
+            r#"
+set -eu
+test "$(cat hello.txt)" = "from-sub"
+test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/vendor/x/pkg" && pwd -P)"
+test -f "$BARGE_WORK_DIR/prep.mark"
+"#,
+        ),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-sub-cwd".into()),
+    );
+    ok_req.version = RunVersion::V2;
+    ok_req.submodules = Some(SubmoduleMode::Checkout);
+    ok_req.cwd = Some("vendor/x/pkg".to_owned());
+    ok_req.prepare = Some(shell_argv(
+        r#"
+set -eu
+test "$(cat hello.txt)" = "from-sub"
+test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/vendor/x/pkg" && pwd -P)"
+touch "$BARGE_WORK_DIR/prep.mark"
+"#,
+    ));
+    let ok_result = run_and_wait(&server, &ok_req);
+    assert_eq!(
+        ok_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{ok_result:?}"
+    );
+
+    let mut missing_req = RunStartRequest::new(
+        "run-sub-cwd-missing",
+        repo,
+        &head,
+        &tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-sub-cwd".into()),
+    );
+    missing_req.version = RunVersion::V2;
+    missing_req.submodules = Some(SubmoduleMode::Checkout);
+    missing_req.cwd = Some("vendor/missing".to_owned());
+    let missing_result = run_and_wait(&server, &missing_req);
+    assert!(
+        matches!(
+            missing_result.outcome,
+            RunOutcome::Infrastructure {
+                stage: RunStage::Preparing,
+                ref reason,
+            } if reason.contains("cwd")
+        ),
+        "expected Preparing cwd failure after submodule materialisation, got {missing_result:?}"
+    );
+}

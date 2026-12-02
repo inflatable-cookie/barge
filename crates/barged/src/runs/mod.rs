@@ -1518,7 +1518,7 @@ impl RunManager {
                         format!("barge: {reason}\n").into_bytes(),
                     );
                     submodule_failure = Some(RunOutcome::Infrastructure {
-                        stage: RunStage::Syncing,
+                        stage: RunStage::Preparing,
                         reason,
                     });
                 }

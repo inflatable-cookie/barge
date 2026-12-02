@@ -321,10 +321,11 @@ archive can be used instead (not both).
 Empty values and `.` normalise to `None`. Both the client library and `barged`
 reject a `cwd` with a leading `/`, empty components (including `//` and trailing
 `/`), `.` or `..` components, NUL bytes, `.git` or anything under it, or a
-length above 4096 bytes. After checkout, `barged` resolves `cwd` in the
-materialised tree and refuses the run (naming `cwd`) if the path is missing,
-is not a directory, resolves outside the checkout through a symlink, or
-resolves inside `.git`. Both version 2 phases (`prepare` and `command`) and
+length above 4096 bytes. After checkout (or after submodule materialisation when
+`"submodules": "checkout"` is set, failing at `Preparing` if resolution fails),
+`barged` resolves `cwd` in the materialised tree and refuses the run (naming `cwd`)
+if the path is missing, is not a directory, resolves outside the checkout through
+a symlink, or resolves inside `.git`. Both version 2 phases (`prepare` and `command`) and
 version 1 (`toolchain` probe and `command`) start in that directory.
 `BARGE_WORK_DIR` and declared `outputs` stay anchored at the checkout root.
 
