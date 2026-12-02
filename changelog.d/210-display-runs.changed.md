@@ -1,0 +1,1 @@
+Prefer remote displays, support declared host GPUs, and add the `+remote` platform need. Display placement now probes remotes even without `cwd`. The display choice API and prompt are removed; update consumer call sites before bumping their Barge pins.

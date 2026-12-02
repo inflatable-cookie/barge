@@ -235,7 +235,7 @@ impl Barge {
         if matching.peek().is_none() {
             return Ok(RemotePreviewOutcome {
                 machine: Err(Unavailable::NoMatch),
-                candidates: targets.skipped_remote_candidates(),
+                candidates: targets.unmatched_remote_candidates(request),
             });
         }
         let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
@@ -244,7 +244,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         );
         let live_states = placement::sample_remotes(&to_probe, probe);
@@ -265,7 +264,7 @@ impl Barge {
             None => Err(eval.unavailable),
         };
         let mut candidates = eval.candidates;
-        candidates.extend(targets.skipped_remote_candidates());
+        candidates.extend(targets.unmatched_remote_candidates(request));
         Ok(RemotePreviewOutcome {
             machine,
             candidates,
@@ -279,7 +278,6 @@ impl Barge {
         request: &RunRequest,
         probe: &dyn RemoteStateProbe,
     ) -> Result<BTreeMap<String, RemoteLiveState>> {
-        let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
         let state = self.state_dir();
         let targets = Targets::read(state)?;
         let records = MachineState::read(state)?;
@@ -287,7 +285,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         );
         Ok(placement::sample_remotes(&to_probe, probe))
@@ -338,7 +335,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: targets.skipped_remote_candidates(),
+                    candidates: targets.unmatched_remote_candidates(request),
                 },
                 Duration::ZERO,
             ));
@@ -350,7 +347,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: targets.skipped_remote_candidates(),
+                    candidates: targets.unmatched_remote_candidates(request),
                 },
                 started.elapsed(),
             ));
@@ -386,7 +383,7 @@ impl Barge {
         }
         outcome
             .candidates
-            .extend(targets.skipped_remote_candidates());
+            .extend(targets.unmatched_remote_candidates(request));
         Ok((outcome, started.elapsed()))
     }
 
@@ -407,7 +404,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         )
         .into_iter()

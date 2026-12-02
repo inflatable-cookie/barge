@@ -252,14 +252,10 @@ pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     needs: &Capabilities,
-    has_cwd: bool,
     submodules: bool,
 ) -> Vec<String> {
     if !needs.labels.is_empty() || submodules {
         return targets.map(|target| target.machine.clone()).collect();
-    }
-    if needs.display && !has_cwd {
-        return Vec::new();
     }
     let mut machines = Vec::new();
     for target in targets {
@@ -414,12 +410,7 @@ pub(super) fn evaluate_remotes<'a>(
             continue;
         }
 
-        // Display placement checks labels, cwd, and submodule capability, then ranks by slots alone.
-        let live = if display {
-            RemoteLiveState::Unknown
-        } else {
-            observed.clone()
-        };
+        let live = observed.clone();
 
         if let Some(filter) = check_remote_filter(target, &live) {
             let reason = filter.to_string();

@@ -4,7 +4,6 @@
 mod capacity;
 mod cwd;
 mod display;
-mod display_choice;
 mod machine_state;
 mod machines;
 mod outputs;
@@ -31,11 +30,7 @@ use self::wait::{Queue, Waiter};
 pub use crate::container::ContainerOwner as RunOwner;
 pub use capacity::{HostCapacity, HostReservation};
 pub use cwd::{resolve_cwd, validate_cwd, MAX_CWD_BYTES};
-pub use display::{
-    DefaultDisplay, DisplayChoice, DisplayLease, DisplayLock, DisplayUnavailable, LockState,
-    OperatorChoice,
-};
-pub use display_choice::{AccountDisplayChoice, DisplayAnswer, PendingDisplayChoice};
+pub use display::{DefaultDisplay, DisplayLease, DisplayLock, DisplayUnavailable, LockState};
 pub use machines::{
     MachineEndReason, MachineHold, MachineLease, MachineLeaseStatus, MachineStatus,
 };
@@ -200,6 +195,9 @@ impl RunRequest {
     pub fn set_platform(&mut self, requirement: PlatformRequirement) {
         self.platform = requirement.platform;
         self.needs.merge(&requirement.needs);
+        if requirement.remote {
+            self.fallback = Fallback::RemoteOnly;
+        }
     }
 
     /// Set or clear the checkout-relative working directory after validating
@@ -260,7 +258,11 @@ impl From<RunRequestWire> for RunRequest {
             command_offline: wire.command_offline,
             env: wire.env,
             budget: wire.budget,
-            fallback: wire.fallback,
+            fallback: if wire.platform.remote {
+                Fallback::RemoteOnly
+            } else {
+                wire.fallback
+            },
             container_project: wire.container_project,
             owner: wire.owner,
             outputs: wire.outputs,
@@ -320,9 +322,11 @@ impl Capabilities {
         }
     }
 
-    fn met_by_host(&self) -> bool {
+    fn met_by_host(&self, gpu: bool, vram_gib: u64) -> bool {
         self.labels.is_empty()
-            && !self.needs_gpu()
+            && (!self.needs_gpu() || gpu)
+            && self.min_vram_bytes.unwrap_or_default()
+                <= vram_gib.saturating_mul(1024 * 1024 * 1024)
             && self.min_cores.is_none_or(|min| {
                 min == 0
                     || std::thread::available_parallelism()
@@ -665,39 +669,30 @@ impl Barge {
         progress: &mut dyn FnMut(Waiting),
         probe: &dyn RemoteStateProbe,
     ) -> Result<Resolution> {
-        self.run_resolve_with(
-            request,
-            wait,
-            progress,
-            &DefaultDisplay,
-            &AccountDisplayChoice::new(self.clone()),
-            probe,
-        )
+        self.run_resolve_with(request, wait, progress, &DefaultDisplay, probe)
     }
 
-    /// Resolve using an injected console probe and operator choice provider.
+    /// Resolve using an injected console probe.
     pub fn run_resolve_with_display(
         &self,
         request: &RunRequest,
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
     ) -> Result<Resolution> {
-        self.run_resolve_with(request, wait, progress, lock, choice, &NoRemoteStateProbe)
+        self.run_resolve_with(request, wait, progress, lock, &NoRemoteStateProbe)
     }
 
-    /// Resolve using injected console, operator choice and remote live-state probes.
+    /// Resolve using injected console and remote live-state probes.
     pub fn run_resolve_with(
         &self,
         request: &RunRequest,
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
         probe: &dyn RemoteStateProbe,
     ) -> Result<Resolution> {
-        self.resolve_placement(request, wait, progress, lock, choice, probe, None)
+        self.resolve_placement(request, wait, progress, lock, probe, None)
     }
 
     /// Resolve with the caller's host capacity gating a host placement.
@@ -717,15 +712,7 @@ impl Barge {
         probe: &dyn RemoteStateProbe,
         capacity: Option<&dyn HostCapacity>,
     ) -> Result<Resolution> {
-        self.resolve_placement(
-            request,
-            wait,
-            progress,
-            &DefaultDisplay,
-            &AccountDisplayChoice::new(self.clone()),
-            probe,
-            capacity,
-        )
+        self.resolve_placement(request, wait, progress, &DefaultDisplay, probe, capacity)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -735,20 +722,19 @@ impl Barge {
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
         probe: &dyn RemoteStateProbe,
         capacity: Option<&dyn HostCapacity>,
     ) -> Result<Resolution> {
         let _ = validate_cwd(request.cwd.as_deref())?;
         request.version.validate_submodules(request.submodules)?;
         if request.platform == PlatformConstraint::Local {
-            return self.resolve_local(request, wait, progress, lock, choice);
+            return self.resolve_local(request, wait, progress, lock);
         }
         let mut targets = Targets::read(self.state_dir())?;
         if request.needs.display {
-            return self.resolve_display(request, targets, wait, progress, lock, choice, probe);
+            return self.resolve_display(request, targets, wait, progress, lock, probe);
         }
-        if let Some(capacity) = capacity.filter(|_| self.host_matches_local(request)) {
+        if let Some(capacity) = capacity.filter(|_| self.host_matches_local(request, &targets)) {
             return self.resolve_host_or_remote(
                 request,
                 &mut targets,
@@ -758,7 +744,7 @@ impl Barge {
                 capacity,
             );
         }
-        let host_matches = self.host_matches_local(request);
+        let host_matches = self.host_matches_local(request, &targets);
         let (unavailable, mut candidates, waited) = if request.fallback == Fallback::LocalOnly {
             (Unavailable::NoMatch, Vec::new(), Duration::ZERO)
         } else {
@@ -912,37 +898,35 @@ impl Barge {
         request: &RunRequest,
         probe: &dyn RemoteStateProbe,
     ) -> Result<RunPreview> {
-        self.run_preview_with(request, &DefaultDisplay, &DefaultDisplay, probe)
+        self.run_preview_with(request, &DefaultDisplay, probe)
     }
 
-    /// Preview using an injected console probe and operator choice provider.
+    /// Preview using an injected console probe.
     pub fn run_preview_with_display(
         &self,
         request: &RunRequest,
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
     ) -> Result<RunPreview> {
-        self.run_preview_with(request, lock, choice, &NoRemoteStateProbe)
+        self.run_preview_with(request, lock, &NoRemoteStateProbe)
     }
 
-    /// Preview using injected console, operator choice and remote live-state probes.
+    /// Preview using injected console and remote live-state probes.
     pub fn run_preview_with(
         &self,
         request: &RunRequest,
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
         probe: &dyn RemoteStateProbe,
     ) -> Result<RunPreview> {
         let _ = validate_cwd(request.cwd.as_deref())?;
         request.version.validate_submodules(request.submodules)?;
         if request.platform == PlatformConstraint::Local {
-            return self.preview_local(request, lock, choice);
+            return self.preview_local(request, lock);
         }
         let targets = Targets::read(self.state_dir())?;
         if request.needs.display {
-            return self.preview_display(request, &targets, lock, choice, probe);
+            return self.preview_display(request, &targets, lock, probe);
         }
-        let host_matches = self.host_matches_local(request);
+        let host_matches = self.host_matches_local(request, &targets);
         let host_load = self.core.os.host_load();
         let (unavailable, mut candidates) = if request.fallback == Fallback::LocalOnly {
             (Unavailable::NoMatch, Vec::new())
@@ -1003,16 +987,16 @@ impl Barge {
         )
     }
 
-    /// `local` runs on this machine. Without a display need it takes no lease
-    /// and reads no targets. With one, it considers only the host display, as
-    /// `Fallback::LocalOnly` does. Unlike `LocalOnly`, it never uses a container.
+    /// `local` runs on this machine. Without a display need it takes no lease;
+    /// it reads targets only when GPU capabilities are required. With a display
+    /// need, it considers only the host display, as `Fallback::LocalOnly` does.
+    /// Unlike `LocalOnly`, it never uses a container.
     fn resolve_local(
         &self,
         request: &RunRequest,
         wait: Option<Duration>,
         progress: &mut dyn FnMut(Waiting),
         lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
     ) -> Result<Resolution> {
         if request.fallback == Fallback::RemoteOnly {
             let reason = DenyReason::FallbackForbidden;
@@ -1031,11 +1015,10 @@ impl Barge {
                 wait,
                 progress,
                 lock,
-                choice,
                 &NoRemoteStateProbe,
             );
         }
-        Ok(if request.needs.met_by_host() {
+        Ok(if self.local_host_meets(request)? {
             let host_load = self.core.os.host_load();
             let candidates = vec![CandidateNote {
                 target: "host".to_owned(),
@@ -1059,12 +1042,15 @@ impl Barge {
         })
     }
 
-    fn preview_local(
-        &self,
-        request: &RunRequest,
-        lock: &dyn DisplayLock,
-        choice: &dyn OperatorChoice,
-    ) -> Result<RunPreview> {
+    fn local_host_meets(&self, request: &RunRequest) -> Result<bool> {
+        if request.needs.needs_gpu() {
+            Ok(Targets::read(self.state_dir())?.host_meets(&request.needs))
+        } else {
+            Ok(request.needs.met_by_host(false, 0))
+        }
+    }
+
+    fn preview_local(&self, request: &RunRequest, lock: &dyn DisplayLock) -> Result<RunPreview> {
         if request.fallback == Fallback::RemoteOnly {
             let reason = DenyReason::FallbackForbidden;
             let why = placement::explain_denied(&reason, &[]);
@@ -1076,15 +1062,9 @@ impl Barge {
         }
         if request.needs.display {
             let targets = Targets::read(self.state_dir())?;
-            return self.preview_display(
-                &host_only(request),
-                &targets,
-                lock,
-                choice,
-                &NoRemoteStateProbe,
-            );
+            return self.preview_display(&host_only(request), &targets, lock, &NoRemoteStateProbe);
         }
-        Ok(if request.needs.met_by_host() {
+        Ok(if self.local_host_meets(request)? {
             let host_load = self.core.os.host_load();
             let candidates = vec![CandidateNote {
                 target: "host".to_owned(),
@@ -1121,12 +1101,12 @@ impl Barge {
     }
 
     /// Whether the host matches a `local_allowed` request's platform and capabilities.
-    fn host_matches_local(&self, request: &RunRequest) -> bool {
+    fn host_matches_local(&self, request: &RunRequest, targets: &Targets) -> bool {
         request.fallback == Fallback::LocalAllowed
             && request
                 .platform
                 .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
-            && request.needs.met_by_host()
+            && targets.host_meets(&request.needs)
     }
 
     fn fallback_placement(
@@ -1158,7 +1138,7 @@ impl Barge {
         let host_matches = request
             .platform
             .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH));
-        if host_matches && request.needs.met_by_host() {
+        if host_matches && targets.host_meets(&request.needs) {
             return Ok(FallbackPlacement::Native);
         }
         let container = targets.profile(self.state_dir(), &request.platform)?;

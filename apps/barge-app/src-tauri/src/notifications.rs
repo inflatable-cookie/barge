@@ -60,10 +60,6 @@ mod macos {
     use super::PairNotifier;
 
     const CATEGORY_ID: &str = "barge.pair-request";
-    const DISPLAY_CATEGORY: &str = "barge.display-choice";
-    const ACTION_HOST: &str = "barge.display-host";
-    const ACTION_REMOTE: &str = "barge.display-remote";
-    const ACTION_HOUR: &str = "barge.display-hour";
     const ACTION_APPROVE: &str = "barge.pair-approve";
     const ACTION_DENY: &str = "barge.pair-deny";
 
@@ -103,20 +99,6 @@ mod macos {
                 completion_handler: &block2::DynBlock<dyn Fn()>,
             ) {
                 let action_id = response.actionIdentifier().to_string();
-                let display_answer = match action_id.as_str() {
-                    ACTION_HOST => Some(barge::run::DisplayAnswer::Host),
-                    ACTION_REMOTE => Some(barge::run::DisplayAnswer::Remote),
-                    ACTION_HOUR => Some(barge::run::DisplayAnswer::HostForHour),
-                    _ => None,
-                };
-                if let Some(answer) = display_answer {
-                    let id = response.notification().request().identifier().to_string();
-                    std::thread::spawn(move || {
-                        if let Ok(barge) = barge::Barge::open() {
-                            let _ = barge.answer_display_choice(&id, answer);
-                        }
-                    });
-                }
                 let approve = match action_id.as_str() {
                     ACTION_APPROVE => Some(true),
                     ACTION_DENY => Some(false),
@@ -172,56 +154,6 @@ mod macos {
             }
         }
 
-        pub fn clear_display(&self, id: &str) {
-            if let Some(center) = self.ensure_center() {
-                let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
-                center.removeDeliveredNotificationsWithIdentifiers(&ids);
-                center.removePendingNotificationRequestsWithIdentifiers(&ids);
-            }
-        }
-
-        pub fn notify_display(&self, prompt: &barge::run::PendingDisplayChoice) {
-            if let Some(center) = self.ensure_center() {
-                let content = UNMutableNotificationContent::new();
-                content.setTitle(&NSString::from_str("Use this Mac?"));
-                content.setBody(&NSString::from_str(&format!(
-                    "{} in {}",
-                    prompt.command, prompt.repo
-                )));
-                content.setCategoryIdentifier(&NSString::from_str(DISPLAY_CATEGORY));
-                content.setSound(Some(&UNNotificationSound::defaultSound()));
-                let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                    &NSString::from_str(&prompt.id),
-                    &content,
-                    None,
-                );
-                let block = block2::RcBlock::new(|_err: *mut NSError| {});
-                center.addNotificationRequest_withCompletionHandler(&request, Some(&block));
-            } else {
-                // Development builds have no notification center identity.
-                let prompt = prompt.clone();
-                std::thread::spawn(move || {
-                    let script = "on run argv\nset resultButton to button returned of (display dialog ((item 1 of argv) & \" in \" & (item 2 of argv)) with title \"Use this Mac?\" buttons {\"Use the VM\", \"Use this Mac\", \"Allow this Mac for an hour\"} default button 2 giving up after 30)\nreturn resultButton\nend run";
-                    if let Ok(output) = std::process::Command::new("osascript")
-                        .args(["-e", script, "--", &prompt.command, &prompt.repo])
-                        .output()
-                    {
-                        let answer = match String::from_utf8_lossy(&output.stdout).trim() {
-                            "Use the VM" => Some(barge::run::DisplayAnswer::Remote),
-                            "Use this Mac" => Some(barge::run::DisplayAnswer::Host),
-                            "Allow this Mac for an hour" => {
-                                Some(barge::run::DisplayAnswer::HostForHour)
-                            }
-                            _ => None,
-                        };
-                        if let (Some(answer), Ok(barge)) = (answer, barge::Barge::open()) {
-                            let _ = barge.answer_display_choice(&prompt.id, answer);
-                        }
-                    }
-                });
-            }
-        }
-
         fn ensure_center(&self) -> Option<Retained<UNUserNotificationCenter>> {
             NSBundle::mainBundle().bundleIdentifier()?;
             let center = UNUserNotificationCenter::currentNotificationCenter();
@@ -247,16 +179,7 @@ mod macos {
                     &intents,
                     UNNotificationCategoryOptions::empty(),
                 );
-                let display_actions = [
-                    (ACTION_HOST, "Use this Mac"),
-                    (ACTION_REMOTE, "Use the VM"),
-                    (ACTION_HOUR, "Allow this Mac for an hour"),
-                ].map(|(id, title)| UNNotificationAction::actionWithIdentifier_title_options(
-                    &NSString::from_str(id), &NSString::from_str(title), UNNotificationActionOptions::empty()));
-                let display_category = UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
-                    &NSString::from_str(DISPLAY_CATEGORY), &NSArray::from_retained_slice(&display_actions),
-                    &intents, UNNotificationCategoryOptions::empty());
-                let categories = NSSet::from_retained_slice(&[category, display_category]);
+                let categories = NSSet::from_retained_slice(&[category]);
                 center.setNotificationCategories(&categories);
                 let auth_block = block2::RcBlock::new(|_granted: objc2::runtime::Bool, _err: *mut NSError| {});
                 center.requestAuthorizationWithOptions_completionHandler(

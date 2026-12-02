@@ -149,7 +149,8 @@ have `bytes: null`.
   architecture) or `{"arch":"aarch64"}` (any OS). Omitted means `"local"`. The
   [platform strings](../runs.md#platform-strings) section defines the grammar.
   A string may carry need suffixes, such as `"any+display"` or
-  `"linux-any+cores=8+label=oxide"`; those needs merge into `needs`.
+  `"linux-any+cores=8+label=oxide"`; capability needs merge into `needs`,
+  while `+remote` sets `fallback` to `remote_only`.
   `barge run resolve` and `barge run remote` also take `--platform <string>`,
   which replaces this field and merges its needs the same way.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`,
@@ -178,6 +179,8 @@ have `bytes: null`.
   get it by updating their `barge` pin and sending version `2` requests.
 - `fallback` is `"local_allowed"`, `"remote_only"` or `"local_only"`.
   `local_only` skips remote placement; display requests consider only the host.
+  `+remote` excludes the host and local containers. Native GPU work requires
+  a `host.gpu` declaration, with sufficient `host.vram_gib` for VRAM needs.
 - `container_project`, when supplied, names the project to use for local
   container placement. It adopts the same reservation when profile, project
   and live owner match; another owner cannot adopt it. Omit it to use a generated

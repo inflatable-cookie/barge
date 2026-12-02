@@ -27,13 +27,14 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 /// A platform string with its capability needs: `<platform>[+<need>]...`.
 ///
-/// Needs are `display`, `gpu`, `cores=N`, `memory=SIZE`, `vram=SIZE` and
+/// Needs are `display`, `gpu`, `remote`, `cores=N`, `memory=SIZE`, `vram=SIZE` and
 /// `label=NAME`. Each scalar need may appear once; labels may repeat. `SIZE`
 /// is a whole number with a `g` or `m` suffix, in binary units.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformRequirement {
     pub platform: PlatformConstraint,
     pub needs: Capabilities,
+    pub remote: bool,
 }
 
 impl PlatformRequirement {
@@ -69,6 +70,7 @@ impl<'de> Deserialize<'de> for PlatformRequirement {
                 Ok(Self::Value {
                     platform,
                     needs: Capabilities::default(),
+                    remote: false,
                 })
             }
         }
@@ -169,10 +171,24 @@ fn parse_requirement(input: &str, host: Host) -> Result<PlatformRequirement> {
     }
     let platform = parse_platform(platform_text, host)?;
     let mut needs = Capabilities::default();
+    let mut remote = false;
     for need in parts {
-        apply_need(&mut needs, need, input)?;
+        if need == "remote" {
+            set_flag(&mut remote, "remote", input)?;
+        } else {
+            apply_need(&mut needs, need, input)?;
+        }
     }
-    Ok(PlatformRequirement { platform, needs })
+    if remote && platform == PlatformConstraint::Local {
+        return Err(Error::usage(
+            "local+remote is invalid: local and remote conflict",
+        ));
+    }
+    Ok(PlatformRequirement {
+        platform,
+        needs,
+        remote,
+    })
 }
 
 /// Apply one `+` suffix to the needs. Each scalar need may appear once.
@@ -636,7 +652,11 @@ mod tests {
     }
 
     fn requirement(platform: PlatformConstraint, needs: Capabilities) -> PlatformRequirement {
-        PlatformRequirement { platform, needs }
+        PlatformRequirement {
+            platform,
+            needs,
+            remote: false,
+        }
     }
 
     fn parse_requirement_at(input: &str) -> Result<PlatformRequirement> {
@@ -714,6 +734,15 @@ mod tests {
                 requirement(platform, needs),
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn remote_need_and_conflicts() {
+        let parsed = parse_requirement_at("any+display+remote").unwrap();
+        assert!(parsed.remote && parsed.needs.display);
+        for input in ["local+remote", "any+remote+remote"] {
+            assert!(parse_requirement_at(input).is_err(), "{input}");
         }
     }
 

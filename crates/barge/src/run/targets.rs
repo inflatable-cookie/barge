@@ -221,6 +221,8 @@ pub(super) struct Targets {
 #[serde(default)]
 struct HostTarget {
     display: bool,
+    gpu: bool,
+    vram_gib: u64,
     #[serde(flatten)]
     unknown_fields: UnknownFields,
 }
@@ -497,6 +499,30 @@ impl Targets {
         })
     }
 
+    pub(super) fn host_meets(&self, needs: &Capabilities) -> bool {
+        needs.met_by_host(self.host.gpu, self.host.vram_gib)
+    }
+
+    pub(super) fn host_capability_candidate(&self, needs: &Capabilities) -> Option<CandidateNote> {
+        if needs.needs_gpu() && !self.host.gpu {
+            Some(CandidateNote {
+                target: "host".to_owned(),
+                status: CandidateStatus::Skipped,
+                note: "gpu not declared".to_owned(),
+            })
+        } else if needs.min_vram_bytes.unwrap_or_default()
+            > self.host.vram_gib.saturating_mul(1024 * 1024 * 1024)
+        {
+            Some(CandidateNote {
+                target: "host".to_owned(),
+                status: CandidateStatus::Skipped,
+                note: "insufficient declared vram".to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+
     pub(super) fn host_display(&self) -> bool {
         self.host.display && self.host.unknown_fields.is_empty()
     }
@@ -513,8 +539,35 @@ impl Targets {
             })
     }
 
-    pub(super) fn skipped_remote_candidates(&self) -> Vec<CandidateNote> {
-        self.skipped_remote.clone()
+    pub(super) fn unmatched_remote_candidates(&self, request: &RunRequest) -> Vec<CandidateNote> {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut candidates = self.skipped_remote.clone();
+        candidates.extend(self.remote.iter().filter_map(|target| {
+            if !request.platform.matches(&target.platform)
+                || (target.display_only && !request.needs.display)
+            {
+                return None;
+            }
+            let note = if request.needs.needs_gpu() && !target.capabilities.gpu {
+                "lacks gpu"
+            } else if target.capabilities.vram_gib
+                < request
+                    .needs
+                    .min_vram_bytes
+                    .unwrap_or_default()
+                    .div_ceil(GIB)
+            {
+                "lacks vram"
+            } else {
+                return None;
+            };
+            Some(CandidateNote {
+                target: target.machine.clone(),
+                status: CandidateStatus::Skipped,
+                note: note.to_owned(),
+            })
+        }));
+        candidates
     }
 
     pub(super) fn matching_remote<'a>(
