@@ -47,6 +47,8 @@ const MIRRORS_AREA: &str = "mirrors";
 const BUILDS_AREA: &str = "builds";
 const LOGS_AREA: &str = "logs";
 const LOGS_ROOT_ID: &str = "run-logs";
+const CARGO_HOME_AREA: &str = "cargo-home";
+const CARGO_HOME_ROOT_ID: &str = "shared";
 
 /// Domain errors returned by [`RunManager`]; HTTP status mapping lives in `server.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,8 @@ struct PreparedRun {
     build_root_id: String,
     build_root_path: PathBuf,
     build_hold: Hold,
+    shared_cargo_home: Option<PathBuf>,
+    _cargo_home_hold: Option<Hold>,
     checkout_dir: PathBuf,
     mirror_dir: Option<PathBuf>,
     verified_tree: String,
@@ -857,11 +861,37 @@ impl RunManager {
             area: area_use(&builds_area, &build_root.id),
         })?;
 
+        let (shared_cargo_home, cargo_home_hold) = if self.image.is_some() {
+            let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
+                .map_err(StageFailure::sync_from_run_error)?;
+            let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
+                .map_err(StageFailure::sync_from_run_error)?;
+            let hold = cargo_area
+                .try_hold(&cargo_root.id, Mode::Shared)
+                .map_err(|e| {
+                    StageFailure::sync(format!(
+                        "cannot hold shared cargo home {}: {e}",
+                        cargo_root.id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    StageFailure::sync(format!(
+                        "shared cargo home {} is exclusively held",
+                        cargo_root.id
+                    ))
+                })?;
+            (Some(cargo_root.path), Some(hold))
+        } else {
+            (None, None)
+        };
+
         Ok(PreparedRun {
             builds_area,
             build_root_id: build_root.id,
             build_root_path: build_root.path,
             build_hold,
+            shared_cargo_home,
+            _cargo_home_hold: cargo_home_hold,
             checkout_dir,
             mirror_dir,
             verified_tree,
@@ -881,6 +911,8 @@ impl RunManager {
             build_root_id,
             build_root_path,
             build_hold,
+            shared_cargo_home,
+            _cargo_home_hold,
             checkout_dir,
             mirror_dir,
             verified_tree,
@@ -890,22 +922,32 @@ impl RunManager {
         if self.image.is_some() {
             exec::ensure_cargo_cache_dirs(&self.host_env.home);
         }
-        let toolchain_container = self.image.as_deref().map(|image| ContainerRun {
-            image,
-            name: exec::container_name(&request.request_id, ContainerPhase::Toolchain),
-            host_env: &self.host_env,
-            build_root: &build_root_path,
-            mirror_dir: mirror_dir.as_deref(),
-            exec_helper: &self.exec_helper,
-        });
-        let command_container = self.image.as_deref().map(|image| ContainerRun {
-            image,
-            name: exec::container_name(&request.request_id, ContainerPhase::Command),
-            host_env: &self.host_env,
-            build_root: &build_root_path,
-            mirror_dir: mirror_dir.as_deref(),
-            exec_helper: &self.exec_helper,
-        });
+        let toolchain_container =
+            self.image
+                .as_deref()
+                .zip(shared_cargo_home.as_deref())
+                .map(|(image, cargo_home)| ContainerRun {
+                    image,
+                    name: exec::container_name(&request.request_id, ContainerPhase::Toolchain),
+                    host_env: &self.host_env,
+                    build_root: &build_root_path,
+                    shared_cargo_home: cargo_home,
+                    mirror_dir: mirror_dir.as_deref(),
+                    exec_helper: &self.exec_helper,
+                });
+        let command_container =
+            self.image
+                .as_deref()
+                .zip(shared_cargo_home.as_deref())
+                .map(|(image, cargo_home)| ContainerRun {
+                    image,
+                    name: exec::container_name(&request.request_id, ContainerPhase::Command),
+                    host_env: &self.host_env,
+                    build_root: &build_root_path,
+                    shared_cargo_home: cargo_home,
+                    mirror_dir: mirror_dir.as_deref(),
+                    exec_helper: &self.exec_helper,
+                });
 
         if handle.cancel_flag().load(Ordering::SeqCst) {
             drop(build_hold);

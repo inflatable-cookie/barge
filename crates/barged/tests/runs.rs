@@ -3412,8 +3412,8 @@ exit 1
     assert!(
         lines
             .iter()
-            .any(|l| { l.ends_with(&format!("/.barge-cargo-home:{}", cargo_dir.display())) }),
-        "expected persistent container Cargo-home backing mount: {recorded}"
+            .any(|l| { l.ends_with(&format!("/cargo-home/shared:{}", cargo_dir.display())) }),
+        "expected volume-wide shared Barge Cargo-home mount: {recorded}"
     );
     assert!(
         lines.iter().any(|l| *l
@@ -3494,12 +3494,22 @@ exit 1
         ],
         BTreeMap::new(),
         15_000,
-        0,
-        RunOwner::Worktree("wt-podman".to_string()),
+        1,
+        RunOwner::Worktree("wt-podman-slot1".to_string()),
     );
     assert_eq!(
         run_and_wait(&server, &cargo_read_req).outcome,
         RunOutcome::Exited { code: 0 }
+    );
+    let recorded_after_slot1 = fs::read_to_string(&argv_log).unwrap();
+    let shared_cargo_mounts: std::collections::BTreeSet<&str> = recorded_after_slot1
+        .lines()
+        .filter(|l| l.ends_with(&format!("/cargo-home/shared:{}", cargo_dir.display())))
+        .collect();
+    assert_eq!(
+        shared_cargo_mounts.len(),
+        1,
+        "all slots must mount the single volume-wide shared cargo home: {shared_cargo_mounts:?}"
     );
 
     // Cancelling a running containerized command forwards SIGTERM through
@@ -3984,7 +3994,9 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     assert_eq!(ok_result.outcome, RunOutcome::Exited { code: 0 });
     assert_eq!(ok_result.image.as_deref(), Some(image.as_str()));
 
-    // A subsequent real-container run sees the newly created top-level Cargo file.
+    // A subsequent real-container run in a DIFFERENT slot (slot 1) sees the
+    // newly created top-level Cargo file from slot 0 via the volume-wide shared
+    // Barge Cargo home (`barged/cargo-home/shared`).
     let cargo_read_req = RunStartRequest::new(
         "real-podman-cargo-read",
         repo,
@@ -3997,8 +4009,8 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         ],
         BTreeMap::new(),
         30_000,
-        0,
-        RunOwner::Worktree("wt-real-podman".to_string()),
+        1,
+        RunOwner::Worktree("wt-real-podman-slot1".to_string()),
     );
     assert_eq!(
         run_and_wait(&server, &cargo_read_req).outcome,

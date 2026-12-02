@@ -193,15 +193,16 @@ podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 ```
 
 Rust is not installed in the image; `barged` bind-mounts the host user's
-`~/.rustup` read-write and mounts a persistent Barge-owned directory
-(`build_root/.barge-cargo-home`) read-write at `~/.cargo` with each enumerated
-non-credential host entry (`bin`, `registry`, `git`, `config.toml`, etc.)
-bind-mounted on top (failing closed if `~/.cargo` cannot be read). That keeps
-toolchains, Cargo configuration, warm caches, and newly created top-level Cargo
-files persistent across runs while keeping the host `~/.cargo` directory and
-all `credentials*` files (including atomic replacements or new credential-name
-variants created during a run) completely outside the container's mount
-namespace. `barged` passes `--security-opt=label=disable` so enforcing SELinux
+`~/.rustup` read-write and mounts one volume-wide shared Barge-managed Cargo
+home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`
+with each enumerated non-credential host entry (`bin`, `registry`, `git`,
+`config.toml`, `config`, `.package-cache`, etc.) bind-mounted on top (failing
+closed if `~/.cargo` cannot be read). That keeps toolchains, Cargo
+configuration, warm caches, `.package-cache` locking, and newly created
+top-level Cargo files shared across all repositories and concurrent slots while
+keeping the host `~/.cargo` directory and all `credentials*` files (including
+atomic replacements or new credential-name variants created during a run)
+completely outside the container's mount namespace. `barged` passes `--security-opt=label=disable` so enforcing SELinux
 hosts such as Bazzite can access these bind mounts without relabeling host
 files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
 `SIGTERM`/`SIGINT` across startup and forwards them to the command's process

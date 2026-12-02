@@ -340,10 +340,15 @@ user agent; its [install steps](../install-barged.md#macos-guest) cover the
 volume, which must sit at its own mount point. Rust repositories also need that
 user's `rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
 access to the Barge account state and the volume's Barge root. Toolchain and
-dependency downloads also need writable Rustup and Cargo directories. When
-`runs.image` is set, `barged` runs every remote toolchain probe and command
+dependency downloads also need writable Rustup and Cargo directories. When `runs.image` is set, `barged` runs every remote toolchain probe and command
 inside that Podman image; without it, commands run directly on the host as
-before. The caller must use a paired identity or an allowlisted tailnet node.
+before. Containerized runs mount a single volume-wide shared Barge Cargo home
+at `barged/cargo-home/shared` on `runs.volume` (held `Mode::Shared` so
+concurrent slots share `.package-cache` locking and newly created top-level
+Cargo metadata) read-write at `$HOME/.cargo`, with enumerated non-credential
+host `~/.cargo` entries (`bin`, `registry`, `git`, `config.toml`, `config`,
+`.package-cache`, etc.) bind-mounted on top; `credentials*` are never mounted.
+The caller must use a paired identity or an allowlisted tailnet node.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
 

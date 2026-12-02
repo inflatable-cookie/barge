@@ -298,9 +298,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   entries after them. Set `runs.git_https_rewrite` to `false` to disable the
   behavior. These environment settings do not change the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
-  by repo plus slot) and retained logs (`barged/logs`) live only in Barge areas
-  on the configured registered volume (`runs.volume`), so they count against the
-  volume's budget and never fall back to the internal drive.
+  by repo plus slot), the shared container Cargo home (`barged/cargo-home/shared`,
+  held `Mode::Shared` across concurrent slots when `runs.image` is set) and
+  retained logs (`barged/logs`) live only in Barge areas on the configured
+  registered volume (`runs.volume`), so they count against the volume's budget
+  and never fall back to the internal drive.
 - **Seed cap:** `runs.max_seed_bytes` limits one streamed shallow Git pack,
   in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
   keeping the binary upload endpoint available for bundles and gzip archives.
@@ -321,13 +323,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   `--env` for each run variable. `--security-opt=label=disable` lets enforcing
   SELinux hosts (such as Bazzite) access bind mounts without relabeling host
   files. `barged`'s config directory and the host `~/.cargo` directory itself
-  are never mounted: `barged` mounts a persistent Barge-owned directory
-  (`build_root/.barge-cargo-home`) read-write at `~/.cargo` and bind-mounts
-  only the enumerated non-credential host entries (`bin`, `registry`, `git`,
-  `config.toml`, etc.) on top (failing closed if `~/.cargo` cannot be read),
-  preserving new top-level non-secret Cargo files across runs while keeping
-  existing credentials, atomic replacements, and newly created `credentials.*`
-  variants completely outside the container's mount namespace. Exit codes and
+  are never mounted: `barged` mounts one volume-wide shared Barge-managed Cargo
+  home (`barged/cargo-home/shared` on `runs.volume`, held `Mode::Shared`)
+  read-write at `~/.cargo` and bind-mounts only the enumerated non-credential
+  host entries (`bin`, `registry`, `git`, `config.toml`, `config`,
+  `.package-cache`, etc.) on top (failing closed if `~/.cargo` cannot be read),
+  preserving new top-level non-secret Cargo files and `.package-cache` locking
+  across all repositories and concurrent slots while keeping existing
+  credentials, atomic replacements, and newly created `credentials.*` variants
+  completely outside the container's mount namespace. Exit codes and
   signals are preserved separately through a single-file `/.barge-status` mount
   read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
   unlinking), and cancel, budget expiry and daemon shutdown stop the container

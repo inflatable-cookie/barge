@@ -178,11 +178,6 @@ const CONTAINER_STANDARD_PATHS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"
 /// holding per-container exit-status sidecar files.
 const CONTAINER_STATUS_DIR_NAME: &str = ".barge-status";
 
-/// Persistent container-only Cargo-home backing directory inside `build_root`
-/// mounted at `$HOME/.cargo` so newly created top-level Cargo files persist
-/// across runs without ever bind-mounting the host `~/.cargo` directory itself.
-const CONTAINER_CARGO_HOME_DIR_NAME: &str = ".barge-cargo-home";
-
 /// True when an entry name inside `~/.cargo` is a Cargo credential file that
 /// must never be readable inside a container.
 fn is_cargo_credential_entry(name: &std::ffi::OsStr) -> bool {
@@ -207,6 +202,7 @@ pub(crate) struct ContainerRun<'a> {
     pub(crate) name: String,
     pub(crate) host_env: &'a HostEnv,
     pub(crate) build_root: &'a Path,
+    pub(crate) shared_cargo_home: &'a Path,
     pub(crate) mirror_dir: Option<&'a Path>,
     #[cfg_attr(has_static_exec_helper, allow(dead_code))]
     pub(crate) exec_helper: &'a Path,
@@ -236,10 +232,6 @@ pub(crate) fn ensure_cargo_cache_dirs(home: &Path) {
 
 fn container_status_dir(build_root: &Path) -> PathBuf {
     build_root.join(CONTAINER_STATUS_DIR_NAME)
-}
-
-fn container_cargo_home_dir(build_root: &Path) -> PathBuf {
-    build_root.join(CONTAINER_CARGO_HOME_DIR_NAME)
 }
 
 fn container_status_path(build_root: &Path, container_name: &str) -> PathBuf {
@@ -424,21 +416,22 @@ pub(crate) fn build_podman_run_args(
         push_volume_mount(&mut args, mirror_dir, true);
     }
 
-    // Never bind-mount the host `~/.cargo` directory itself: mount a persistent
-    // Barge-owned directory (`build_root/.barge-cargo-home`) read-write at
-    // `$HOME/.cargo` and bind-mount only the enumerated non-credential host
-    // entries (`bin`, `registry`, `git`, `config.toml`, etc.) on top.
-    // This fails closed on `read_dir` errors, persists newly created top-level
-    // non-secret Cargo files across runs, creates zero mountpoints in host
-    // `~/.cargo`, and keeps atomic credential replacements and newly created
-    // `credentials.*` variants on the host completely outside the container's
-    // mount namespace.
+    // Never bind-mount the host `~/.cargo` directory itself: mount the single
+    // volume-wide Barge-managed Cargo home (`barged/cargo-home/shared`)
+    // read-write at `$HOME/.cargo` and bind-mount only the enumerated
+    // non-credential host entries (`bin`, `registry`, `git`, `config.toml`,
+    // `config`, `.package-cache`, etc.) on top. This fails closed on `read_dir`
+    // errors, shares new top-level Cargo files and `.package-cache` locking
+    // across all repositories and concurrent slots, creates zero mountpoints in
+    // host `~/.cargo`, and keeps existing credentials, atomic replacements, and
+    // newly created `credentials.*` variants outside the container's mount
+    // namespace.
     let cargo_home = container.host_env.home.join(".cargo");
     if cargo_home.is_dir() {
-        let backing_cargo_home = container_cargo_home_dir(container.build_root);
-        fs::create_dir_all(&backing_cargo_home).map_err(|error| {
+        let backing_cargo_home = container.shared_cargo_home;
+        fs::create_dir_all(backing_cargo_home).map_err(|error| {
             Error::new(format!(
-                "cannot create container Cargo home {}: {error}",
+                "cannot create shared container Cargo home {}: {error}",
                 backing_cargo_home.display()
             ))
         })?;
@@ -1313,12 +1306,14 @@ mod tests {
             build_run_env(&host_env, &caller_env, &build_root, false, &[]).expect("build run env");
 
         let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
         let status_path = container_status_path(&build_root, "barge-run-cmd-run_42");
         let container = ContainerRun {
             image: "localhost/barge-run:fedora45",
             name: container_name("run_42", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
             mirror_dir: Some(&mirror_dir),
             exec_helper: &helper,
         };
@@ -1376,9 +1371,8 @@ mod tests {
             .contains(&format!("{}:{CONTAINER_EXEC_HELPER_PATH}:ro", helper.display()).as_str()));
         assert!(volumes
             .contains(&format!("{}:{}:ro", mirror_dir.display(), mirror_dir.display()).as_str()));
-        let backing_cargo = container_cargo_home_dir(&build_root);
         assert!(volumes
-            .contains(&format!("{}:{}", backing_cargo.display(), cargo_home.display()).as_str()));
+            .contains(&format!("{}:{}", shared_cargo.display(), cargo_home.display()).as_str()));
         assert!(
             volumes.contains(&format!("{}:{}", cargo_bin.display(), cargo_bin.display()).as_str())
         );
@@ -1455,12 +1449,14 @@ mod tests {
         let run_env =
             build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
         let status_path = container_status_path(&build_root, "barge-run-cmd-unreadable");
         let container = ContainerRun {
             image: "localhost/barge-run:fedora45",
             name: container_name("unreadable", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
         };
@@ -1816,11 +1812,13 @@ esac
         let run_env =
             build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
         let container = ContainerRun {
             image: "localhost/barge-run:fedora45",
             name: container_name("cancel-1", ContainerPhase::Command),
             host_env: &host_env,
             build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
         };
