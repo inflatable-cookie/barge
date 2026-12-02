@@ -566,25 +566,70 @@ fn interpret_container_exit(
     }
 }
 
-/// Stop a run's container by name, remove it even after a clean stop (the
-/// `--rm` removal can be cut short when its `podman run` client dies), and stop
-/// the run's transient unit, which shares the container's name. Cancel, budget
-/// expiry and daemon shutdown all end here, so no container is left behind.
-fn stop_container(host: &HostEnv, container_name: &str) {
-    let stopped = transient::podman_quiet(
-        host,
-        "stop run container",
-        &["stop", "--time", "2", container_name],
-    );
-    if !stopped {
-        transient::podman_quiet(host, "kill run container", &["kill", container_name]);
+/// How long a containerized run may take to stop before its process group is
+/// killed, and the pause between stop attempts while it winds down.
+const REAP_TIMEOUT: Duration = Duration::from_secs(30);
+const REAP_POLL: Duration = Duration::from_millis(100);
+
+/// End a run whose outcome is decided (cancel, budget, or a failed wait). A
+/// containerized run reports `outcome` only once its container and transient
+/// unit are verified gone; otherwise it reports an infrastructure failure, and
+/// startup reconciliation removes what remains. A direct run is killed as before.
+fn end_run(
+    container: Option<&ContainerRun<'_>>,
+    child: &mut Child,
+    pgid: u32,
+    outcome: RunOutcome,
+) -> RunOutcome {
+    let Some(spec) = container else {
+        kill_process_group(pgid, child);
+        return outcome;
+    };
+    match reap_container(spec.host_env, &spec.name, child, pgid) {
+        Ok(()) => outcome,
+        Err(reason) => RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason,
+        },
     }
-    transient::podman_quiet(
-        host,
-        "remove run container",
-        &["rm", "--force", container_name],
-    );
-    transient::stop_unit(host, container_name);
+}
+
+/// Stop a containerized run and verify both its unit and its container are gone.
+///
+/// The unit is stopped again and again until its `systemd-run` client exits. That
+/// client waits for the unit, so its exit proves the unit has ended, even when
+/// the unit registered late or the cancel arrived before the unit existed. Only
+/// then are the unit's state and the container checked.
+fn reap_container(
+    host: &HostEnv,
+    name: &str,
+    child: &mut Child,
+    pgid: u32,
+) -> std::result::Result<(), String> {
+    // Graceful first: SIGTERM reaches the helper, which forwards it to the command.
+    let _ = transient::podman_exit(host, "stop run container", &["stop", "--time", "2", name]);
+
+    let deadline = Instant::now() + REAP_TIMEOUT;
+    while !child_exited(child) {
+        if Instant::now() >= deadline {
+            sigkill_process_group(pgid);
+            let _ = child.wait();
+            return Err(format!(
+                "run {name} did not stop within {}s",
+                REAP_TIMEOUT.as_secs()
+            ));
+        }
+        transient::stop_unit(host, name);
+        thread::sleep(REAP_POLL);
+    }
+    if transient::unit_active(host, name)? {
+        return Err(format!("run unit {name} is still active after it ended"));
+    }
+    transient::remove_container(host, name)
+}
+
+fn child_exited(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// Environment variables owned by the executor; callers cannot override them.
@@ -610,10 +655,14 @@ pub struct HostEnv {
     pub home: PathBuf,
     pub path: String,
     pub user: String,
+    /// Run podman as transient systemd user units (`systemd-run --user`), which
+    /// keeps it outside `barged`'s sandbox. Off where there is no user manager.
+    pub transient_units: bool,
 }
 
 impl HostEnv {
     /// Capture `HOME`, `PATH` and `USER` from the current unprivileged user.
+    /// Transient units are used on Linux, where the user manager exists.
     pub fn from_process() -> Self {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -621,7 +670,12 @@ impl HostEnv {
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
         let user = std::env::var("USER").unwrap_or_default();
-        Self { home, path, user }
+        Self {
+            home,
+            path,
+            user,
+            transient_units: cfg!(target_os = "linux"),
+        }
     }
 
     /// Build `PATH` with `~/.cargo/bin` prepended so `rustup` honours the
@@ -997,18 +1051,10 @@ where
     let started = Instant::now();
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
-            if let Some(spec) = container {
-                stop_container(spec.host_env, &spec.name);
-            }
-            kill_process_group(pgid, &mut child);
-            break RunOutcome::Cancelled;
+            break end_run(container, &mut child, pgid, RunOutcome::Cancelled);
         }
         if started.elapsed() >= budget {
-            if let Some(spec) = container {
-                stop_container(spec.host_env, &spec.name);
-            }
-            kill_process_group(pgid, &mut child);
-            break RunOutcome::BudgetExpired;
+            break end_run(container, &mut child, pgid, RunOutcome::BudgetExpired);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1028,14 +1074,15 @@ where
             }
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(error) => {
-                if let Some(spec) = container {
-                    stop_container(spec.host_env, &spec.name);
-                }
-                kill_process_group(pgid, &mut child);
-                break RunOutcome::Infrastructure {
-                    stage: RunStage::Running,
-                    reason: format!("cannot wait on child process: {error}"),
-                };
+                break end_run(
+                    container,
+                    &mut child,
+                    pgid,
+                    RunOutcome::Infrastructure {
+                        stage: RunStage::Running,
+                        reason: format!("cannot wait on child process: {error}"),
+                    },
+                );
             }
         }
     };
@@ -1050,19 +1097,11 @@ where
     ) {
         while remaining_readers.load(Ordering::SeqCst) > 0 {
             if cancelled.load(Ordering::SeqCst) {
-                if let Some(spec) = container {
-                    stop_container(spec.host_env, &spec.name);
-                }
-                sigkill_process_group(pgid);
-                outcome = RunOutcome::Cancelled;
+                outcome = end_run(container, &mut child, pgid, RunOutcome::Cancelled);
                 break;
             }
             if started.elapsed() >= budget {
-                if let Some(spec) = container {
-                    stop_container(spec.host_env, &spec.name);
-                }
-                sigkill_process_group(pgid);
-                outcome = RunOutcome::BudgetExpired;
+                outcome = end_run(container, &mut child, pgid, RunOutcome::BudgetExpired);
                 break;
             }
             thread::sleep(POLL_INTERVAL);
@@ -1159,6 +1198,7 @@ mod tests {
             home: temp.child("home"),
             path: "/usr/bin:/bin".to_string(),
             user: "barged-test".to_string(),
+            transient_units: false,
         }
     }
 
@@ -1320,6 +1360,7 @@ mod tests {
             home: home.clone(),
             path: "/custom/bin".to_string(),
             user: "tester".to_string(),
+            transient_units: false,
         };
         let mut caller_env = BTreeMap::new();
         caller_env.insert("FOO".to_string(), "bar".to_string());
@@ -1479,6 +1520,7 @@ mod tests {
             home: home.clone(),
             path: "/usr/bin:/bin".to_string(),
             user: "tester".to_string(),
+            transient_units: false,
         };
         let run_env =
             build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
@@ -1764,26 +1806,46 @@ mod tests {
         );
     }
 
-    /// Stand-ins for the user manager's `systemd-run` (drops its options up to
-    /// `--` and runs the wrapped podman call) and `systemctl` (logs its argv),
-    /// so tests never touch a real user manager.
-    fn write_fake_unit_tools(bin_dir: &Path, log: &Path) {
+    /// Fake podman for a containerized run: `run` starts a long command, `stop`
+    /// fails so the fallback path is exercised, `container exists` reports the
+    /// container gone unless `state/stuck` is present, and every call is logged.
+    fn write_run_podman(bin_dir: &Path, state: &Path) {
         write_script(
             bin_dir,
-            "systemd-run",
+            "podman",
             &format!(
-                "#!/bin/sh\nprintf 'systemd-run %s\\n' \"$*\" >> \"{log}\"\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
-                log = log.display()
+                r#"#!/bin/sh
+printf 'podman %s\n' "$*" >> "{state}/calls.log"
+case "$1" in
+  run)
+    echo "started"
+    sleep 30
+    ;;
+  stop)
+    exit 1
+    ;;
+  kill|rm)
+    exit 0
+    ;;
+  container)
+    if [ -f "{state}/stuck" ]; then exit 0; fi
+    exit 1
+    ;;
+esac
+exit 0
+"#,
+                state = state.display()
             ),
         );
-        write_script(
-            bin_dir,
-            "systemctl",
-            &format!(
-                "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"{log}\"\nexit 0\n",
-                log = log.display()
-            ),
-        );
+    }
+
+    fn run_host(temp: &TempDir, bin_dir: &Path) -> HostEnv {
+        HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+            transient_units: true,
+        }
     }
 
     #[test]
@@ -1791,7 +1853,7 @@ mod tests {
         let temp = barge::testing::TempDir::new("barged-validate-image").expect("temp dir");
         let bin_dir = temp.child("bin");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
-        write_fake_unit_tools(&bin_dir, &temp.child("units.log"));
+        transient::fakes::install(&bin_dir, &temp.child("state"));
         write_script(
             &bin_dir,
             "podman",
@@ -1806,11 +1868,7 @@ fi
 exit 1
 "#,
         );
-        let host_env = HostEnv {
-            home: temp.path().to_path_buf(),
-            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
-            user: "tester".to_string(),
-        };
+        let host_env = run_host(&temp, &bin_dir);
 
         let ok = validate_image(&host_env, "localhost/barge-run:fedora45").expect("present image");
         assert_eq!(ok.reference, "localhost/barge-run:fedora45");
@@ -1827,47 +1885,17 @@ exit 1
     }
 
     #[test]
-    fn cancel_and_budget_expiry_call_podman_stop_and_kill_fallback() {
+    fn cancel_stops_the_unit_then_verifies_the_container_is_gone() {
         let temp = barge::testing::TempDir::new("barged-podman-cancel").expect("temp dir");
         let bin_dir = temp.child("bin");
+        let state = temp.child("state");
         let build_root = temp.child("build");
         let checkout_dir = build_root.join("checkout");
-        let log_file = temp.child("podman.log");
         fs::create_dir_all(&bin_dir).expect("bin dir");
         fs::create_dir_all(&checkout_dir).expect("checkout dir");
-        let units_log = temp.child("units.log");
-        write_fake_unit_tools(&bin_dir, &units_log);
-
-        // Fake podman whose `stop` returns 1 so we verify both `stop` and the
-        // `kill` + `rm --force` fallback are invoked with the container name.
-        write_script(
-            &bin_dir,
-            "podman",
-            &format!(
-                r#"#!/bin/sh
-printf '%s\n' "$*" >> "{log}"
-case "$1" in
-  run)
-    echo "started"
-    sleep 30
-    ;;
-  stop)
-    exit 1
-    ;;
-  kill|rm)
-    exit 0
-    ;;
-esac
-"#,
-                log = log_file.display()
-            ),
-        );
-
-        let host_env = HostEnv {
-            home: temp.path().to_path_buf(),
-            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
-            user: "tester".to_string(),
-        };
+        transient::fakes::install(&bin_dir, &state);
+        write_run_podman(&bin_dir, &state);
+        let host_env = run_host(&temp, &bin_dir);
         let run_env =
             build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
         let helper = temp.child("barged-helper");
@@ -1899,32 +1927,120 @@ esac
         );
         assert_eq!(outcome, RunOutcome::Cancelled);
 
-        let calls = fs::read_to_string(&log_file).expect("read podman log");
+        let calls = fs::read_to_string(state.join("calls.log")).expect("calls");
         assert!(
-            calls.contains("stop --time 2 barge-run-cmd-cancel-1"),
-            "expected podman stop call: {calls}"
+            calls.contains("--unit=barge-run-cmd-cancel-1"),
+            "the run must use its transient unit: {calls}"
         );
         assert!(
-            calls.contains("kill barge-run-cmd-cancel-1"),
-            "expected podman kill fallback: {calls}"
+            calls.contains("stop --time 2 barge-run-cmd-cancel-1")
+                && calls.contains("rm --force barge-run-cmd-cancel-1"),
+            "expected the stop and the verified removal: {calls}"
         );
         assert!(
-            calls.contains("rm --force barge-run-cmd-cancel-1"),
-            "expected podman rm --force fallback: {calls}"
+            calls.contains("systemctl --user stop barge-run-cmd-cancel-1"),
+            "cancel must stop the run unit: {calls}"
         );
+        assert!(
+            calls.contains("container exists barge-run-cmd-cancel-1"),
+            "cancel must verify the container is gone: {calls}"
+        );
+    }
 
-        // On Linux the run goes through its own transient unit, named after the
-        // container, and that unit is stopped with the container.
-        if cfg!(target_os = "linux") {
-            let units = fs::read_to_string(&units_log).expect("read unit log");
-            assert!(
-                units.contains("--unit=barge-run-cmd-cancel-1"),
-                "run must use its transient unit: {units}"
-            );
-            assert!(
-                units.contains("systemctl --user stop --no-block barge-run-cmd-cancel-1"),
-                "cancel must stop the run unit: {units}"
-            );
+    #[test]
+    fn cancel_before_the_unit_registers_still_stops_it_once_it_starts() {
+        let temp = barge::testing::TempDir::new("barged-podman-late").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        transient::fakes::install(&bin_dir, &state);
+        // The unit registers a second late, after the cancel has already been asked for.
+        fs::write(state.join("register-delay"), "").expect("delay marker");
+        write_run_podman(&bin_dir, &state);
+        let host_env = run_host(&temp, &bin_dir);
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("late-1", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let outcome = run_command(
+            &checkout_dir,
+            &["sleep".to_string(), "30".to_string()],
+            &run_env,
+            Duration::from_secs(10),
+            &cancelled,
+            Some(&container),
+            |_stream, _bytes| {},
+        );
+        assert_eq!(outcome, RunOutcome::Cancelled);
+
+        // The command was started after the cancel and then stopped: its pid is gone.
+        let pid = fs::read_to_string(state.join("units/barge-run-cmd-late-1.pid"))
+            .expect("the unit registered once the delay passed");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .expect("kill -0")
+            .success();
+        assert!(!alive, "the late unit must be stopped with the run");
+    }
+
+    #[test]
+    fn cancel_reports_infrastructure_when_the_container_cannot_be_verified_gone() {
+        let temp = barge::testing::TempDir::new("barged-podman-stuck").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        transient::fakes::install(&bin_dir, &state);
+        write_run_podman(&bin_dir, &state);
+        fs::write(state.join("stuck"), "").expect("stuck marker");
+        let host_env = run_host(&temp, &bin_dir);
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("stuck-1", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let outcome = run_command(
+            &checkout_dir,
+            &["sleep".to_string(), "30".to_string()],
+            &run_env,
+            Duration::from_secs(10),
+            &cancelled,
+            Some(&container),
+            |_stream, _bytes| {},
+        );
+        match outcome {
+            RunOutcome::Infrastructure { reason, .. } => assert!(
+                reason.contains("still exists"),
+                "an unverified container must be reported: {reason}"
+            ),
+            other => panic!("expected infrastructure failure, got {other:?}"),
         }
     }
 }

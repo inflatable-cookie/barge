@@ -682,6 +682,7 @@ mod tests {
             home: PathBuf::from("/home/unprivileged"),
             path: "/usr/bin:/bin".to_string(),
             user: "unprivileged".to_string(),
+            transient_units: false,
         };
         let cmd = git_command(&host);
         let envs: BTreeMap<String, Option<String>> = cmd

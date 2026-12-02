@@ -343,10 +343,13 @@ platform runs and execute commands it is sent, strictly within these limits:
   works under `barged`'s own sandbox. A run's unit shares its container's name
   (`barge-run-cmd-<id>` or `barge-run-tc-<id>`), carries `KillMode=mixed`, a
   stop timeout and a description, and no sandbox properties. Cancel, budget
-  expiry and shutdown remove the container, then stop its unit. At startup
-  `barged` stops leftover `barge-run-*` units and removes containers labelled
-  `io.barge.owner=barged` that a crashed daemon left behind. Off Linux, podman
-  runs directly.
+  expiry and shutdown stop the unit until its `systemd-run` client has exited,
+  then check the unit is inactive and remove the container until it is verified
+  gone. A run that cannot be verified reports an infrastructure failure. At every
+  start `barged` stops leftover `barge-run-*` units and removes containers
+  labelled `io.barge.owner=barged` that an earlier daemon left behind. It refuses
+  to start if that cannot be verified, so the service manager retries. Off Linux,
+  podman runs directly and startup does not clear its runs.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,

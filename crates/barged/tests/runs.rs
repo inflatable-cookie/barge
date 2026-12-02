@@ -965,6 +965,7 @@ fn have_upload_patch_apply_stream_log_and_retention() {
         home: PathBuf::from("/tmp/barge-test-home"),
         path: "/usr/bin:/bin".to_string(),
         user: "barge-test-user".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 60, Some(host_env));
     let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
@@ -1548,6 +1549,7 @@ fn missing_rustup_reports_toolchain_infrastructure() {
         home: PathBuf::from("/nonexistent/barge-no-rustup"),
         path: "/usr/bin:/bin".to_string(),
         user: "nobody".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 604_800, Some(empty_env));
     let fixture = GitFixture::new(&[(
@@ -1667,6 +1669,7 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
         home: bin_temp.child("home"),
         path: format!("{}:/usr/bin:/bin", bin_temp.path().display()),
         user: "tester".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 604_800, Some(host_env));
     let fixture = GitFixture::new(&[(
@@ -3122,27 +3125,69 @@ fn write_executable(dir: &Path, name: &str, body: &str) {
 
 fn write_fake_podman(dir: &Path, body: &str) {
     write_executable(dir, "podman", body);
-    // Stand-ins for the user manager, so tests never touch a real one:
-    // `systemd-run` drops its options up to `--` and runs the wrapped podman
-    // call, and `systemctl` only logs. Both append to `units.log` in `dir`.
-    let log = dir.join("units.log");
+    // Stand-ins for the user manager, so tests never touch a real one. A unit's
+    // `systemd-run` records its pid in `units/<unit>.pid` and execs the podman
+    // call; `systemctl stop` terminates that pid and waits, and `is-active`
+    // checks it. Every call is logged to `units.log` in `dir`.
+    let state = dir.display().to_string();
+    fs::create_dir_all(dir.join("units")).unwrap();
     write_executable(
         dir,
         "systemd-run",
-        &format!(
-            "#!/bin/sh\nprintf 'systemd-run %s\\n' \"$*\" >> \"{log}\"\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
-            log = log.display()
-        ),
+        &SYSTEMD_RUN_FAKE.replace("__STATE__", &state),
     );
     write_executable(
         dir,
         "systemctl",
-        &format!(
-            "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"{log}\"\nexit 0\n",
-            log = log.display()
-        ),
+        &SYSTEMCTL_FAKE.replace("__STATE__", &state),
     );
 }
+
+const SYSTEMD_RUN_FAKE: &str = r#"#!/bin/sh
+state="__STATE__"
+unit=""
+for arg in "$@"; do
+  case "$arg" in --unit=*) unit="${arg#--unit=}" ;; esac
+done
+printf 'systemd-run %s\n' "$*" >> "$state/units.log"
+if [ -f "$state/register-delay" ]; then sleep 1; fi
+while [ "$1" != "--" ]; do
+  [ "$#" -gt 0 ] || exit 2
+  shift
+done
+shift
+if [ -n "$unit" ]; then echo $$ > "$state/units/$unit.pid"; fi
+exec "$@"
+"#;
+
+const SYSTEMCTL_FAKE: &str = r#"#!/bin/sh
+state="__STATE__"
+printf 'systemctl %s\n' "$*" >> "$state/units.log"
+alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != "Z" ]; }
+for last; do :; done
+case "$2" in
+  list-units) exit 0 ;;
+  stop)
+    pidfile="$state/units/$last.pid"
+    if [ -f "$pidfile" ]; then
+      pid=$(cat "$pidfile")
+      kill -TERM "$pid" 2>/dev/null
+      i=0
+      while alive "$pid" && [ "$i" -lt 400 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    exit 0
+    ;;
+  is-active)
+    pidfile="$state/units/$last.pid"
+    if [ -f "$pidfile" ] && alive "$(cat "$pidfile")"; then exit 0; fi
+    exit 3
+    ;;
+esac
+exit 0
+"#;
 
 /// Attach to `/v1/runs/<request_id>/stream` and block until `matches` returns
 /// true. Returns the open stream reader so the caller controls when the
@@ -3319,6 +3364,7 @@ case "$1" in
     fi
     exit 0
     ;;
+  ps) exit 0 ;;
   kill|rm)
     exit 0
     ;;
@@ -3334,6 +3380,7 @@ exit 1
         home: home_dir.clone(),
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let server = TestServer::start_with_image(
         true,
@@ -3428,7 +3475,7 @@ exit 1
     );
     assert!(lines.contains(&"--entrypoint="), "{recorded}");
     assert!(lines.contains(&"barge-run-cmd-podman-run-1"), "{recorded}");
-    if cfg!(target_os = "linux") {
+    {
         let units = fs::read_to_string(bin_dir.join("units.log")).unwrap();
         assert!(
             units.contains("--unit=barge-run-cmd-podman-run-1")
@@ -3779,6 +3826,7 @@ case "$1" in
     fi
     exit 0
     ;;
+  ps) exit 0 ;;
   stop|kill|rm)
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
@@ -3796,6 +3844,7 @@ exit 1
         home: home_dir,
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let server = TestServer::start_with_image(
         true,
@@ -3930,6 +3979,7 @@ case "$1" in
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
     ;;
+  ps) exit 0 ;;
   kill|rm)
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
@@ -3945,6 +3995,7 @@ exit 1
         home: home_dir,
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let mut server = TestServer::start_with_image(
         true,
@@ -4055,6 +4106,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         home: home_dir.path().to_path_buf(),
         path: real_host.path,
         user: real_host.user,
+        transient_units: cfg!(target_os = "linux"),
     };
 
     let server = TestServer::start_with_image(

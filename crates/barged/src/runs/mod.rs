@@ -183,16 +183,21 @@ impl RunManager {
         }
     }
 
-    /// Validate runtime prerequisites at daemon startup. When `runs.enabled`
-    /// and `runs.image` are both set, removes leftovers from a crashed daemon,
-    /// verifies the image exists in podman and records its image ID for
-    /// `/v1/state`.
+    /// Validate runtime prerequisites at daemon startup. First removes what an
+    /// earlier daemon left running, whatever this configuration says, and fails
+    /// startup if that cannot be verified. When `runs.enabled` and `runs.image`
+    /// are both set, verifies the image exists in podman and records its image
+    /// ID for `/v1/state`.
     pub fn validate_startup(&self) -> crate::Result<()> {
+        transient::reconcile_leftovers(&self.host_env).map_err(|reason| {
+            crate::Error::new(format!(
+                "cannot clear runs left by an earlier barged: {reason}"
+            ))
+        })?;
         if !self.enabled {
             return Ok(());
         }
         if let Some(image) = self.image.as_deref() {
-            transient::clean_leftovers(&self.host_env);
             let info = exec::validate_image(&self.host_env, image)?;
             *lock(&self.resolved_image) = Some(info);
         }
@@ -1169,4 +1174,81 @@ fn validate_repo(value: &str) -> std::result::Result<(), RunError> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use barge::testing::TempDir;
+
+    use super::*;
+    use crate::power::Clock;
+    use crate::runs::transient;
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_unix_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    #[test]
+    fn restart_clears_leftover_runs_even_when_image_runs_are_disabled() {
+        let temp = TempDir::new("barged-restart-leftovers").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&state).expect("state dir");
+        transient::fakes::install(&bin_dir, &state);
+        // The earlier daemon left a run unit and a labelled container behind.
+        fs::write(
+            state.join("leftover-units"),
+            "barge-run-cmd-old.service loaded active running stale\n",
+        )
+        .expect("units");
+        fs::write(state.join("leftover-containers"), "barge-run-cmd-old\n").expect("containers");
+        let podman = bin_dir.join("podman");
+        fs::write(
+            &podman,
+            format!(
+                "#!/bin/sh\nprintf 'podman %s\\n' \"$*\" >> \"{log}\"\n\
+                 case \"$1\" in\n\
+                 ps) cat \"{state}/leftover-containers\"; exit 0 ;;\n\
+                 esac\nexit 1\n",
+                log = state.join("calls.log").display(),
+                state = state.display(),
+            ),
+        )
+        .expect("podman");
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        // Runs are off and no image is configured: the restart still clears the leftovers.
+        let config = RunsConfig {
+            enabled: false,
+            image: None,
+            ..RunsConfig::default()
+        };
+        let mut runs = RunManager::new(&config, "machine".to_string(), Arc::new(FixedClock));
+        runs.host_env = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+            transient_units: true,
+        };
+
+        runs.validate_startup().expect("restart with runs disabled");
+
+        let calls = fs::read_to_string(state.join("calls.log")).expect("calls");
+        assert!(
+            calls.contains("systemctl --user stop barge-run-cmd-old.service"),
+            "the earlier run unit must be stopped: {calls}"
+        );
+        assert!(
+            calls.contains("podman rm --force barge-run-cmd-old"),
+            "the earlier labelled container must be removed: {calls}"
+        );
+    }
 }
