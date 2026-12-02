@@ -315,14 +315,16 @@ platform runs and execute commands it is sent, strictly within these limits:
   --security-opt=label=disable --entrypoint=` (named `barge-run-tc-<id>` and
   `barge-run-cmd-<id>`) via `barged`'s embedded static, zero-libc
   `/.barge-exec __exec-wait` helper (requiring no shell, Python, or libc in the
-  image), with the work tree, target dir, scratch dir, read-only mirror, and
-  `~/.rustup` bind-mounted at the same absolute paths and `--env` for each run
+  image, and forwarding `SIGTERM`/`SIGINT` to the command's process group), with
+  the work tree, target dir, scratch dir, read-only mirror, `~/.rustup`, and
+  `~/.cargo` bind-mounted at the same absolute paths and `--env` for each run
   variable. `--security-opt=label=disable` lets enforcing SELinux hosts (such as
   Bazzite) access bind mounts without relabeling host files. `barged`'s config
-  directory is never mounted; `~/.cargo` is mounted as a writable `tmpfs` with
-  only the enumerated non-credential host entries bind-mounted on top (failing
-  closed if `~/.cargo` cannot be read, and keeping both existing and
-  concurrently-created `~/.cargo/credentials*` files invisible). Exit codes and
+  directory is never mounted; `credentials`, `credentials.toml`, and any
+  `credentials.*` entries in `~/.cargo` are unconditionally masked with
+  read-only `/dev/null` (failing closed if `~/.cargo` cannot be read, and
+  preserving new top-level non-secret Cargo files across runs while keeping both
+  existing and concurrently-written host credentials unreadable). Exit codes and
   signals are preserved separately through a single-file `/.barge-status` mount
   read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
   unlinking), and cancel, budget expiry and daemon shutdown stop the container

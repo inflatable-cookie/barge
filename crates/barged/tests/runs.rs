@@ -3235,12 +3235,14 @@ case "$1" in
     workdir=""
     helper=""
     status_host=""
+    cname=""
     saw_entrypoint=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --entrypoint=) saw_entrypoint=1; shift ;;
         --rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
-        --name|--tmpfs) shift 2 ;;
+        --name) cname="$2"; shift 2 ;;
+        --tmpfs) shift 2 ;;
         --volume)
           case "$2" in
             *:/.barge-exec:ro) helper="${{2%:/.barge-exec:ro}}" ;;
@@ -3256,6 +3258,9 @@ case "$1" in
     if [ "$saw_entrypoint" != "1" ]; then
       echo "image ENTRYPOINT was not cleared" >&2
       exit 98
+    fi
+    if [ -n "$cname" ]; then
+      echo "$$" > "{pid_dir}/$cname.pid"
     fi
     # $1 is the image reference; remaining args are `/.barge-exec __exec-wait /.barge-status -- ...`.
     shift
@@ -3274,13 +3279,30 @@ case "$1" in
     cd "$workdir"
     exec "$@"
     ;;
-  stop|kill|rm)
+  stop)
+    # Forward SIGTERM to the running helper PID (simulating catatonit) and wait briefly.
+    shift
+    while [ "$#" -gt 1 ]; do shift; done
+    pid_file="{pid_dir}/$1.pid"
+    if [ -f "$pid_file" ]; then
+      pid=$(cat "$pid_file")
+      kill -TERM "$pid" 2>/dev/null || true
+      i=0
+      while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    exit 0
+    ;;
+  kill|rm)
     exit 0
     ;;
 esac
 exit 1
 "#,
-            log = argv_log.display()
+            log = argv_log.display(),
+            pid_dir = bin_dir.display()
         ),
     );
 
@@ -3388,25 +3410,24 @@ exit 1
     assert!(lines.contains(&"CUSTOM_FLAG=yes"), "{recorded}");
     assert!(lines.contains(&"RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
     assert!(
-        lines.contains(&"--tmpfs")
-            && lines
-                .iter()
-                .any(|l| *l == format!("{}:rw,mode=1777", cargo_dir.display())),
-        "expected writable tmpfs at ~/.cargo: {recorded}"
+        lines
+            .iter()
+            .any(|l| *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
+        "expected read-write ~/.cargo bind mount: {recorded}"
     );
     assert!(
         lines.iter().any(|l| *l
             == format!(
-                "{}:{}",
-                cargo_dir.join("config.toml").display(),
-                cargo_dir.join("config.toml").display()
+                "/dev/null:{}:ro",
+                cargo_dir.join("credentials.toml").display()
             )),
-        "expected ~/.cargo/config.toml bind mount: {recorded}"
+        "expected credentials.toml /dev/null mask: {recorded}"
     );
     assert!(
-        !lines.iter().any(|l| l.contains("credentials")
-            || *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
-        "~/.cargo directory itself and credentials* must never be mounted: {recorded}"
+        lines
+            .iter()
+            .any(|l| *l == format!("/dev/null:{}:ro", cargo_dir.join("credentials").display())),
+        "expected credentials /dev/null mask: {recorded}"
     );
     assert!(
         lines.iter().any(|l| l.contains(".rustup:")),
@@ -3434,7 +3455,8 @@ exit 1
         RunOutcome::Exited { code: 0 }
     );
 
-    // Host Cargo config.toml and writable registry cache are both usable inside the run.
+    // New top-level Cargo-home files persist to the host and are visible in a
+    // subsequent run alongside host config.toml.
     let cargo_write_req = RunStartRequest::new(
         "podman-cargo-write",
         repo,
@@ -3443,7 +3465,7 @@ exit 1
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "echo persisted > \"$HOME/.cargo/registry/cached-item.txt\" && grep -q 'retry = 2' \"$HOME/.cargo/config.toml\"".to_string(),
+            "echo persisted > \"$HOME/.cargo/new-top-level.txt\" && grep -q 'retry = 2' \"$HOME/.cargo/config.toml\"".to_string(),
         ],
         BTreeMap::new(),
         15_000,
@@ -3455,10 +3477,74 @@ exit 1
         RunOutcome::Exited { code: 0 }
     );
     assert_eq!(
-        fs::read_to_string(cargo_dir.join("registry/cached-item.txt"))
+        fs::read_to_string(cargo_dir.join("new-top-level.txt"))
             .unwrap()
             .trim(),
         "persisted"
+    );
+    let cargo_read_req = RunStartRequest::new(
+        "podman-cargo-read",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "grep -q persisted \"$HOME/.cargo/new-top-level.txt\"".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &cargo_read_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // Cancelling a running containerized command forwards SIGTERM through
+    // `/.barge-exec` so the command's SIGTERM cleanup handler runs.
+    let trap_marker = cargo_dir.join("cancel-sigterm-seen.txt");
+    let cancel_sigterm_req = RunStartRequest::new(
+        "podman-cancel-sigterm",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo cancel-ready; while true; do sleep 0.05; done",
+                trap_marker.display()
+            ),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&cancel_sigterm_req).unwrap()),
+    );
+    assert_eq!(status, 202);
+    let _cancel_sig_stream =
+        wait_for_stream_output(server.addr, "podman-cancel-sigterm", "cancel-ready");
+    let cancel_body = serde_json::to_vec(&RunCancelRequest::default()).unwrap();
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/podman-cancel-sigterm/cancel",
+        Some(&cancel_body),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        server.wait_for_result("podman-cancel-sigterm").outcome,
+        RunOutcome::Cancelled
+    );
+    assert_eq!(
+        fs::read_to_string(&trap_marker).unwrap().trim(),
+        "got-sigterm"
     );
 
     // Removing $TMPDIR or unlinking the host status path while running must not
@@ -3875,7 +3961,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "grep -q 'retry = 2' \"$HOME/.cargo/config.toml\" && test ! -e \"$HOME/.cargo/credentials.toml\" && test ! -e \"$HOME/.cargo/credentials\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
+            "grep -q 'retry = 2' \"$HOME/.cargo/config.toml\" && test ! -s \"$HOME/.cargo/credentials.toml\" && test ! -s \"$HOME/.cargo/credentials\" && echo persisted > \"$HOME/.cargo/new-top-level.txt\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
         ],
         env,
         30_000,
@@ -3885,9 +3971,37 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     let ok_result = run_and_wait(&server, &ok_req);
     assert_eq!(ok_result.outcome, RunOutcome::Exited { code: 0 });
     assert_eq!(ok_result.image.as_deref(), Some(image.as_str()));
+    assert_eq!(
+        fs::read_to_string(cargo_home.join("new-top-level.txt"))
+            .unwrap()
+            .trim(),
+        "persisted"
+    );
 
-    // Concurrent creation of `~/.cargo/credentials.toml` on the host while a
-    // container is running must NEVER expose the credential file inside the container.
+    // A subsequent real-container run sees the newly created top-level Cargo file.
+    let cargo_read_req = RunStartRequest::new(
+        "real-podman-cargo-read",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "grep -q persisted \"$HOME/.cargo/new-top-level.txt\"".to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &cargo_read_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // Concurrent write to `~/.cargo/credentials.toml` on the host while a
+    // container is running must NEVER expose the secret inside the container
+    // (the container stays masked behind `/dev/null:ro`).
     let gate_file = home_dir.child(".cargo/registry/concurrent-gate");
     let concurrent_req = RunStartRequest::new(
         "real-podman-concurrent-cred",
@@ -3898,7 +4012,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
-                "echo cred-ready; while [ ! -f \"{gate}\" ]; do sleep 0.05; done; test ! -e \"$HOME/.cargo/credentials.toml\"",
+                "echo cred-ready; while [ ! -f \"{gate}\" ]; do sleep 0.05; done; test ! -s \"$HOME/.cargo/credentials.toml\"",
                 gate = gate_file.display()
             ),
         ],
@@ -3991,6 +4105,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         RunOutcome::Signalled { signal: 15 }
     );
 
+    let real_sigterm_marker = cargo_home.join("real-cancel-sigterm-seen.txt");
     let cancel_req = RunStartRequest::new(
         "real-podman-cancel",
         repo,
@@ -3999,7 +4114,10 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "echo ready; sleep 60".to_string(),
+            format!(
+                "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+                real_sigterm_marker.display()
+            ),
         ],
         BTreeMap::new(),
         30_000,
@@ -4026,6 +4144,10 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     assert_eq!(status, 200);
     let cancelled_result = server.wait_for_result("real-podman-cancel");
     assert_eq!(cancelled_result.outcome, RunOutcome::Cancelled);
+    assert_eq!(
+        fs::read_to_string(&real_sigterm_marker).unwrap().trim(),
+        "got-sigterm"
+    );
 
     let ps = Command::new("podman")
         .args([

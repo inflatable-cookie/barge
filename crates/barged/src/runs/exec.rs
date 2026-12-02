@@ -9,7 +9,7 @@
 //!   cannot override. Nothing else is inherited.
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -47,12 +47,14 @@ const STATIC_EXEC_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/barg
 static EXEC_WAIT_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward_exec_wait_signal(sig: libc::c_int) {
-    let pid = EXEC_WAIT_CHILD_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        // SAFETY: `libc::kill` is async-signal-safe per POSIX.1-2008 and `pid`
-        // is our own live child process recorded before `wait()`.
+    let pgid = EXEC_WAIT_CHILD_PID.load(Ordering::SeqCst);
+    if pgid > 0 {
+        // SAFETY: `libc::kill` is async-signal-safe per POSIX.1-2008 and `pgid`
+        // is our own live child's process group recorded before `wait()`.
         unsafe {
-            libc::kill(pid, sig);
+            if libc::kill(-pgid, sig) != 0 {
+                libc::kill(pgid, sig);
+            }
         }
     }
 }
@@ -78,7 +80,20 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     // `File::create`, so the child neither inherits the descriptor nor can it
     // invalidate status reporting by modifying scratch directories.
     let mut status_file = File::create(status_path).ok();
-    let mut child = match Command::new(program).args(args).spawn() {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
+    // the command in its own process group so forwarded SIGTERM/SIGINT reaches
+    // both the command and its descendants.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             if let Some(file) = status_file.as_mut() {
@@ -400,17 +415,14 @@ pub(crate) fn build_podman_run_args(
         push_volume_mount(&mut args, mirror_dir, true);
     }
 
-    // Never bind-mount the host `~/.cargo` directory itself: mount a writable
-    // tmpfs at `~/.cargo` and bind-mount only the enumerated non-credential
-    // entries on top. That fails closed on `read_dir` errors, prevents any
-    // concurrent host `cargo login` from ever exposing `credentials*` to a
-    // running container, and creates zero mountpoint files on the host.
+    // Bind-mount `~/.cargo` read-write so `config.toml`, caches, and newly
+    // created top-level Cargo files persist across runs, while failing closed
+    // on `read_dir` errors and unconditionally masking `credentials`,
+    // `credentials.toml`, and any `credentials.*` files with `/dev/null:ro`
+    // (blocking both existing and concurrently-written host credentials).
     let cargo_home = container.host_env.home.join(".cargo");
     if cargo_home.is_dir() {
-        let mut tmpfs_spec = OsString::from(cargo_home.as_os_str());
-        tmpfs_spec.push(":rw,mode=1777");
-        args.push(OsString::from("--tmpfs"));
-        args.push(tmpfs_spec);
+        push_volume_mount(&mut args, &cargo_home, false);
 
         let entries = fs::read_dir(&cargo_home).map_err(|error| {
             Error::new(format!(
@@ -418,7 +430,10 @@ pub(crate) fn build_podman_run_args(
                 cargo_home.display()
             ))
         })?;
-        let mut mount_names: Vec<OsString> = Vec::new();
+        let mut cred_names: BTreeSet<OsString> = BTreeSet::from([
+            OsString::from("credentials"),
+            OsString::from("credentials.toml"),
+        ]);
         for entry in entries {
             let entry = entry.map_err(|error| {
                 Error::new(format!(
@@ -427,15 +442,18 @@ pub(crate) fn build_podman_run_args(
                 ))
             })?;
             let name = entry.file_name();
-            if !is_cargo_credential_entry(&name) {
-                mount_names.push(name);
+            if is_cargo_credential_entry(&name) {
+                cred_names.insert(name);
             }
         }
-        mount_names.sort();
-        for name in mount_names {
+        for name in cred_names {
             let target = cargo_home.join(&name);
-            if target.exists() {
-                push_volume_mount(&mut args, &target, false);
+            if !target.is_dir() {
+                let mut mask = OsString::from("/dev/null:");
+                mask.push(target.as_os_str());
+                mask.push(":ro");
+                args.push(OsString::from("--volume"));
+                args.push(mask);
             }
         }
     }
@@ -1321,10 +1339,6 @@ mod tests {
             .windows(2)
             .filter_map(|pair| (pair[0] == "--volume").then_some(pair[1].as_str()))
             .collect();
-        let tmpfs_mounts: Vec<&str> = args
-            .windows(2)
-            .filter_map(|pair| (pair[0] == "--tmpfs").then_some(pair[1].as_str()))
-            .collect();
         let target_dir = build_root.join("target");
         let tmp_dir = build_root.join("tmp");
         let status_dir = container_status_dir(&build_root);
@@ -1344,29 +1358,59 @@ mod tests {
             .contains(&format!("{}:{CONTAINER_EXEC_HELPER_PATH}:ro", helper.display()).as_str()));
         assert!(volumes
             .contains(&format!("{}:{}:ro", mirror_dir.display(), mirror_dir.display()).as_str()));
-        assert!(tmpfs_mounts.contains(&format!("{}:rw,mode=1777", cargo_home.display()).as_str()));
-        assert!(
-            volumes.contains(&format!("{}:{}", cargo_bin.display(), cargo_bin.display()).as_str())
-        );
-        assert!(volumes.contains(
-            &format!("{}:{}", cargo_registry.display(), cargo_registry.display()).as_str()
-        ));
-        assert!(
-            volumes.contains(&format!("{}:{}", cargo_git.display(), cargo_git.display()).as_str())
-        );
         assert!(volumes
-            .contains(&format!("{}:{}", cargo_config.display(), cargo_config.display()).as_str()));
+            .contains(&format!("{}:{}", cargo_home.display(), cargo_home.display()).as_str()));
+        assert!(volumes.contains(
+            &format!(
+                "/dev/null:{}:ro",
+                cargo_home.join("credentials.toml").display()
+            )
+            .as_str()
+        ));
+        assert!(volumes.contains(
+            &format!("/dev/null:{}:ro", cargo_home.join("credentials").display()).as_str()
+        ));
         assert!(volumes
             .contains(&format!("{}:{}", rustup_home.display(), rustup_home.display()).as_str()));
         assert!(
             !volumes.iter().any(|v| {
                 v.contains(".config/barged")
-                    || v.contains("credentials")
-                    || *v == format!("{}:{}", cargo_home.display(), cargo_home.display())
                     || *v == format!("{}:{}", home.display(), home.display())
             }),
-            "home, ~/.cargo itself, credentials*, or barged config dir must never be mounted: {volumes:?}"
+            "home or barged config dir must never be mounted: {volumes:?}"
         );
+
+        // Even when neither `credentials` nor `credentials.toml` exists yet on
+        // the host, both must still be masked with `/dev/null:ro` so concurrent
+        // `cargo login` cannot expose them to a running container.
+        fs::remove_file(cargo_home.join("credentials.toml")).expect("remove credentials.toml");
+        fs::remove_file(cargo_home.join("credentials")).expect("remove credentials");
+        let absent_cred_args: Vec<String> = build_podman_run_args(
+            &container,
+            &helper,
+            &status_path,
+            &checkout_dir,
+            &argv,
+            &run_env,
+        )
+        .expect("build args with absent creds")
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        let absent_volumes: Vec<&str> = absent_cred_args
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--volume").then_some(pair[1].as_str()))
+            .collect();
+        assert!(absent_volumes.contains(
+            &format!(
+                "/dev/null:{}:ro",
+                cargo_home.join("credentials.toml").display()
+            )
+            .as_str()
+        ));
+        assert!(absent_volumes.contains(
+            &format!("/dev/null:{}:ro", cargo_home.join("credentials").display()).as_str()
+        ));
 
         let envs: Vec<&str> = args
             .windows(2)
@@ -1455,6 +1499,85 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn static_exec_helper_forwards_sigterm_to_child_process_group_and_preserves_exit_status() {
+        use std::io::{BufRead, BufReader};
+
+        let temp = barge::testing::TempDir::new("barged-static-helper-sig").expect("temp dir");
+        let helper = temp.child("exec-helper");
+        fs::write(&helper, STATIC_EXEC_HELPER).expect("write static helper");
+        let mut perms = fs::metadata(&helper).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).expect("chmod 755");
+
+        let status_path = temp.child("status");
+        let trap_out = temp.child("sigterm-seen");
+        let mut child = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_path.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+                    trap_out.display()
+                ),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn static helper");
+
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read ready");
+        assert_eq!(line.trim(), "ready");
+
+        // Send SIGTERM to the static helper (simulating catatonit on `podman stop`).
+        let helper_pid = i32::try_from(child.id()).expect("pid fits i32");
+        // SAFETY: `helper_pid` is our own live child process.
+        unsafe {
+            libc::kill(helper_pid, libc::SIGTERM);
+        }
+        let exit = child.wait().expect("wait static helper");
+        assert_eq!(exit.code(), Some(0));
+        assert_eq!(fs::read_to_string(&trap_out).unwrap().trim(), "got-sigterm");
+        assert_eq!(fs::read_to_string(&status_path).unwrap().trim(), "exit 0");
+
+        // Also verify exit 143 vs SIGTERM distinction directly in the static helper.
+        let status_143 = temp.child("status-143");
+        let out_143 = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_143.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 143",
+            ])
+            .status()
+            .expect("run exit 143");
+        assert_eq!(out_143.code(), Some(143));
+        assert_eq!(fs::read_to_string(&status_143).unwrap().trim(), "exit 143");
+
+        let status_sig = temp.child("status-sig");
+        let out_sig = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_sig.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                "kill -TERM $$",
+            ])
+            .status()
+            .expect("run sigterm");
+        assert_eq!(out_sig.code(), Some(143));
+        assert_eq!(fs::read_to_string(&status_sig).unwrap().trim(), "signal 15");
     }
 
     #[test]

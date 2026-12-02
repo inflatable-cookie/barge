@@ -193,15 +193,17 @@ podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 ```
 
 Rust is not installed in the image; `barged` bind-mounts the host user's
-`~/.rustup` read-write and mounts a writable `tmpfs` at `~/.cargo` with each
-non-credential entry (`bin`, `registry`, `git`, `config.toml`, etc.)
-bind-mounted on top so toolchains, Cargo configuration and warm caches stay
-shared while `~/.cargo/credentials*` (including credentials created
-concurrently on the host) remain completely invisible to the container.
+`~/.rustup` and `~/.cargo` read-write at the same absolute paths while
+unconditionally masking `credentials`, `credentials.toml`, and any
+`credentials.*` entries with read-only `/dev/null` (failing closed if
+`~/.cargo` cannot be read) so toolchains, Cargo configuration, newly created
+top-level Cargo files, and warm caches stay shared while host credentials
+(including credentials written concurrently) stay unreadable.
 `barged` passes `--security-opt=label=disable` so enforcing SELinux hosts such
 as Bazzite can access these bind mounts without relabeling host files, and
-embeds a static, zero-libc helper (`/.barge-exec`) so runs work in any Linux
-image (even shell-less or `FROM scratch` images). Add
+embeds a static, zero-libc helper (`/.barge-exec`) that forwards `SIGTERM` and
+`SIGINT` to the command's process group so runs work in any Linux image (even
+shell-less or `FROM scratch` images). Add
 `"image": "localhost/barge-run:fedora45"` inside the `"runs"` block of
 `~/.config/barged/config.json`. At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.

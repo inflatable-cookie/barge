@@ -10,6 +10,7 @@
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
@@ -87,8 +88,17 @@ global_asm!(
     "mov rdi, rsp",
     "and rsp, -16",
     "call {entry}",
+    ".global __barge_sigreturn",
+    "__barge_sigreturn:",
+    "mov rax, 15",
+    "syscall",
     entry = sym entry,
 );
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn __barge_sigreturn();
+}
 
 #[cfg(target_arch = "aarch64")]
 global_asm!(
@@ -107,10 +117,13 @@ mod sys {
     pub const WRITE: usize = 1;
     pub const CLOSE: usize = 3;
     pub const LSEEK: usize = 8;
+    pub const RT_SIGACTION: usize = 13;
     pub const CLONE: usize = 56;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
+    pub const KILL: usize = 62;
     pub const FTRUNCATE: usize = 77;
+    pub const SETPGID: usize = 109;
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
     pub const PIPE2: usize = 293;
@@ -155,6 +168,9 @@ mod sys {
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const EXIT_GROUP: usize = 94;
+    pub const KILL: usize = 129;
+    pub const RT_SIGACTION: usize = 134;
+    pub const SETPGID: usize = 154;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const WAIT4: usize = 260;
@@ -342,6 +358,74 @@ unsafe fn exec_with_path(
     last_err
 }
 
+const SIGINT: usize = 2;
+const SIGTERM: usize = 15;
+const SA_RESTART: usize = 0x1000_0000;
+#[cfg(target_arch = "x86_64")]
+const SA_RESTORER: usize = 0x0400_0000;
+
+static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[repr(C)]
+struct KernelSigAction {
+    sa_handler: usize,
+    sa_flags: usize,
+    sa_restorer: usize,
+    sa_mask: u64,
+}
+
+extern "C" fn forward_signal(sig: i32) {
+    let pgid = CHILD_PGID.load(Ordering::SeqCst);
+    if pgid > 0 {
+        unsafe {
+            // Forward to the child's entire process group so both the command
+            // and its descendants receive the termination signal cleanly.
+            let r = sys::syscall6(sys::KILL, (-pgid) as usize, sig as usize, 0, 0, 0, 0);
+            if r < 0 {
+                sys::syscall6(sys::KILL, pgid as usize, sig as usize, 0, 0, 0, 0);
+            }
+        }
+    } else {
+        PENDING_SIGNAL.store(sig, Ordering::SeqCst);
+    }
+}
+
+unsafe fn set_signal_handler(sig: usize, handler: usize) {
+    #[cfg(target_arch = "x86_64")]
+    let act = if handler == 0 {
+        KernelSigAction {
+            sa_handler: 0,
+            sa_flags: 0,
+            sa_restorer: 0,
+            sa_mask: 0,
+        }
+    } else {
+        KernelSigAction {
+            sa_handler: handler,
+            sa_flags: SA_RESTART | SA_RESTORER,
+            sa_restorer: __barge_sigreturn as *const () as usize,
+            sa_mask: 0,
+        }
+    };
+    #[cfg(target_arch = "aarch64")]
+    let act = KernelSigAction {
+        sa_handler: handler,
+        sa_flags: if handler == 0 { 0 } else { SA_RESTART },
+        sa_restorer: 0,
+        sa_mask: 0,
+    };
+    sys::syscall6(
+        sys::RT_SIGACTION,
+        sig,
+        (&act as *const KernelSigAction) as usize,
+        0,
+        8,
+        0,
+        0,
+    );
+}
+
 extern "C" fn entry(stack: *const usize) -> ! {
     unsafe {
         let argc = *stack;
@@ -380,6 +464,12 @@ extern "C" fn entry(stack: *const usize) -> ! {
         let has_pipe =
             sys::syscall6(sys::PIPE2, err_pipe.as_mut_ptr() as usize, O_CLOEXEC, 0, 0, 0, 0) == 0;
 
+        // Install signal forwarding before cloning so a SIGTERM/SIGINT from
+        // `podman stop` (forwarded by catatonit) is never lost in the race window.
+        let handler = forward_signal as *const () as usize;
+        set_signal_handler(SIGTERM, handler);
+        set_signal_handler(SIGINT, handler);
+
         let pid = sys::syscall6(sys::CLONE, SIGCHLD, 0, 0, 0, 0, 0);
         if pid < 0 {
             write_status(status_fd, b"spawn_error errno ", (-pid) as i32);
@@ -387,6 +477,11 @@ extern "C" fn entry(stack: *const usize) -> ! {
         }
 
         if pid == 0 {
+            // Place the command in its own process group and restore default
+            // signal handlers before exec.
+            sys::syscall6(sys::SETPGID, 0, 0, 0, 0, 0, 0);
+            set_signal_handler(SIGTERM, 0);
+            set_signal_handler(SIGINT, 0);
             if has_pipe {
                 sys::syscall6(sys::CLOSE, err_pipe[0] as usize, 0, 0, 0, 0, 0);
             }
@@ -397,6 +492,14 @@ extern "C" fn entry(stack: *const usize) -> ! {
                 write_all(err_pipe[1] as usize, &bytes);
             }
             exit_group(127);
+        }
+
+        // Race-free process group setup and signal forwarding.
+        sys::syscall6(sys::SETPGID, pid as usize, pid as usize, 0, 0, 0, 0);
+        CHILD_PGID.store(pid as i32, Ordering::SeqCst);
+        let pending = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
+        if pending > 0 {
+            forward_signal(pending);
         }
 
         if has_pipe {
@@ -419,6 +522,7 @@ extern "C" fn entry(stack: *const usize) -> ! {
             }
             break;
         }
+        CHILD_PGID.store(0, Ordering::SeqCst);
 
         let mut exec_errno_buf = [0u8; 4];
         let mut exec_failed = false;
