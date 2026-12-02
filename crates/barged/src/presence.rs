@@ -1225,6 +1225,9 @@ mod macos {
     };
     use crate::{Error, Result};
 
+    /// Bounded re-check interval while the unlocked macOS session is idle or
+    /// display-inhibited (allowed by the macOS platform exception; while active
+    /// without an inhibitor, waits adaptively until the 5m threshold).
     const MACOS_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
     const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -2141,6 +2144,32 @@ mod tests {
         let (wait, refresh) = monitor.next_wait();
         assert_eq!(wait, Duration::from_secs(15));
         assert!(refresh);
+
+        // Returning user input flips Idle -> Active on the next Refresh.
+        clock.advance(15_000);
+        source.set_idle_ms(Some(500));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        let active = read_doc(&out);
+        assert_eq!(active.state, PresenceState::Active);
+        assert_eq!(active.source, SOURCE_IDLE_MONITOR);
+
+        // Acquiring a display assertion flips source to Inhibitor and keeps the
+        // 15s re-check; dropping it later while HID-idle flips back to Idle.
+        clock.advance(310_000);
+        source.set_idle_ms(Some(310_000));
+        source.inhibited.store(true, Ordering::SeqCst);
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        let inhibited = read_doc(&out);
+        assert_eq!(inhibited.state, PresenceState::Active);
+        assert_eq!(inhibited.source, SOURCE_INHIBITOR);
+        assert_eq!(monitor.next_wait(), (Duration::from_secs(15), true));
+
+        clock.advance(15_000);
+        source.inhibited.store(false, Ordering::SeqCst);
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        let dropped = read_doc(&out);
+        assert_eq!(dropped.state, PresenceState::Idle);
+        assert_eq!(dropped.source, SOURCE_IDLE_MONITOR);
 
         // When locked, next_wait waits for the full heartbeat (5m).
         monitor

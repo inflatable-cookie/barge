@@ -308,13 +308,24 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   rule, and user `idle` block inhibitors); active idle inhibitors force
   `state: "active"` with `source: "inhibitor"`, and when compositor idle
   watches fail or are unavailable it falls back to logind and removes its file
-  when state is unknown. On macOS it listens to distributed session/lock
-  notifications (`com.apple.screenIsLocked`/`screenIsUnlocked`, screensaver, and
-  console switch notifications), `IORegisterForSystemPower` sleep/wake notices
-  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`,
-  checking `CGEventSourceSecondsSinceLastEventType` and IOKit
-  `PreventUserIdleDisplaySleep`/`NoDisplaySleepAssertion` assertions on adaptive
-  deadlines while unlocked.
+  when state is unknown. As an explicit platform exception (since public macOS
+  APIs offer no unprivileged, zero-TCC push equivalent to `AddUserActiveWatch`
+  or `InhibitorAdded`/`InhibitorRemoved` and no private SPIs or Input
+  Monitoring prompts are used), on macOS it combines event-driven listeners
+  for distributed session/lock notifications (`com.apple.screenIsLocked`/
+  `screenIsUnlocked`, screensaver, and session switch notifications),
+  Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
+  `GUISessionUserChanged`, reading `kCGSSessionOnConsoleKey` and treating
+  missing evidence as unknown), `IORegisterForSystemPower` sleep/wake notices
+  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`, with
+  cheap public snapshot queries (`CGEventSourceSecondsSinceLastEventType` and
+  IOKit `IOPMCopyAssertionsStatus` for `PreventUserIdleDisplaySleep`/
+  `NoDisplaySleepAssertion`) using an adaptive deadline to the 5-minute
+  threshold while active and a bounded 15-second re-check interval while idle
+  or inhibited. Worst-case transition latency on macOS is therefore up to one
+  15-second interval when returning from idle or when a display assertion
+  drops; the presence file itself is still written only on state transitions
+  and the 5-minute heartbeat.
 - **`barged` reader:** when `presence` is set, `barged` ignores its own
   session bus and reads all non-dot `*.json` files in `presence.dir`. Files
   with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh

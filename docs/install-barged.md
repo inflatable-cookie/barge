@@ -356,6 +356,14 @@ persists without an extra boot job):
    to `/var/lib/barge/.config/barged/config.json` and restart the managed
    LaunchDaemon (`sudo launchctl kickstart -k system/com.barge.barged.managed`).
 
+No Input Monitoring permission is required. Lock, console-switch, and
+sleep/wake transitions are event-driven; as an explicit macOS exception (see
+[desktop presence](knowledge/machines.md#desktop-presence-files)), HID idle and
+display-assertion checks use an adaptive deadline while active and at most a
+15-second re-check while idle or inhibited (worst-case latency of one interval
+when returning from idle or when a display assertion drops), still writing only
+on state changes and 5-minute heartbeats.
+
 #### Workstation
 
 Install the daemon as the owner using the Linux user unit or the macOS
