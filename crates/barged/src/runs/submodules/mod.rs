@@ -9,13 +9,13 @@ mod checkout;
 mod fetch;
 mod url;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-use barge::{Barge, Hold, Mode};
+use barge::{Area, Barge, ErrorKind, Hold, Mode};
 
 use crate::runs::exec::HostEnv;
 use crate::runs::git::{self, mirror_dir};
@@ -33,6 +33,13 @@ use url::{
 
 /// Maximum nesting depth for recursive submodule materialisation (1..=4 allowed).
 pub(super) const MAX_SUBMODULE_DEPTH: usize = 4;
+
+/// Poll step while waiting on contended mirror locks or mutexes.
+const MIRROR_HOLD_POLL_STEP: Duration = Duration::from_millis(20);
+
+/// Consecutive transient `UnknownState` errors tolerated from `try_hold_once`
+/// while another thread or process briefly replaces a lock file.
+const MAX_TRANSIENT_HOLD_RETRIES: u32 = 5;
 
 /// Mirror directories and shared holds retained for the run's container phases.
 #[derive(Default)]
@@ -108,6 +115,67 @@ fn check_budget(state: &MaterializeState<'_>) -> std::result::Result<(), Submodu
         return Err(SubmoduleFailure::BudgetExpired);
     }
     Ok(())
+}
+
+fn sleep_for_hold_retry(state: &MaterializeState<'_>) -> std::result::Result<(), SubmoduleFailure> {
+    check_budget(state)?;
+    let remaining = state
+        .cfg
+        .total_budget
+        .saturating_sub(state.cfg.started.elapsed());
+    if remaining.is_zero() {
+        return Err(SubmoduleFailure::BudgetExpired);
+    }
+    std::thread::sleep(remaining.min(MIRROR_HOLD_POLL_STEP));
+    check_budget(state)
+}
+
+fn lock_mirror_mutex_with_budget<'a>(
+    state: &MaterializeState<'_>,
+    mutex: &'a Mutex<()>,
+) -> std::result::Result<MutexGuard<'a, ()>, SubmoduleFailure> {
+    loop {
+        check_budget(state)?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => sleep_for_hold_retry(state)?,
+        }
+    }
+}
+
+fn hold_mirror_with_budget(
+    state: &MaterializeState<'_>,
+    mirrors_area: &Area,
+    root_id: &str,
+    mode: Mode,
+    context: &str,
+) -> std::result::Result<(PathBuf, Hold), SubmoduleFailure> {
+    let mut transient_errors = 0_u32;
+    loop {
+        check_budget(state)?;
+        let mirror_root = ensure_adopted_root(mirrors_area, root_id, "submirror")
+            .map_err(|error| SubmoduleFailure::Failed(format!("{error:?}")))?;
+        match mirrors_area.try_hold_once(&mirror_root.id, mode) {
+            Ok(Some(hold)) => return Ok((mirror_root.path, hold)),
+            Ok(None) => {
+                transient_errors = 0;
+                sleep_for_hold_retry(state)?;
+            }
+            Err(error)
+                if error.kind() == ErrorKind::UnknownState
+                    && transient_errors < MAX_TRANSIENT_HOLD_RETRIES =>
+            {
+                transient_errors += 1;
+                sleep_for_hold_retry(state)?;
+            }
+            Err(error) => {
+                return Err(SubmoduleFailure::Failed(format!(
+                    "cannot hold submodule mirror for {context}: {error}"
+                )));
+            }
+        }
+    }
 }
 
 fn materialize_dir(
@@ -236,8 +304,8 @@ fn materialize_one(
 }
 
 /// Ensure the bare mirror for `root_id` holds `oid` and that `state.held_mirrors`
-/// holds one `Mode::Shared` lock on it without self-deadlocking when two gitlinks
-/// in the same run normalise to the same mirror root.
+/// holds one `Mode::Shared` lock on it without blocking past `cancelled` /
+/// `total_budget` or deadlocking across concurrent runs.
 fn ensure_mirror_has_commit(
     state: &mut MaterializeState<'_>,
     root_id: &str,
@@ -248,25 +316,22 @@ fn ensure_mirror_has_commit(
 ) -> std::result::Result<PathBuf, SubmoduleFailure> {
     let mirrors_area = declare_area(state.cfg.barge, state.cfg.volume, MIRRORS_AREA)
         .map_err(|error| SubmoduleFailure::Failed(format!("{error:?}")))?;
-    let mirror_root = ensure_adopted_root(&mirrors_area, root_id, "submirror")
-        .map_err(|error| SubmoduleFailure::Failed(format!("{error:?}")))?;
+    let context = format!("{sub_path:?} ({safe_url})");
 
-    if !state.held_mirrors.contains_key(root_id) {
-        let shared_hold = mirrors_area
-            .hold(&mirror_root.id, Mode::Shared)
-            .map_err(|error| {
-                SubmoduleFailure::Failed(format!(
-                    "cannot hold submodule mirror for {sub_path:?} ({safe_url}): {error}"
-                ))
-            })?;
+    let mirror_path = if let Some((existing_path, _)) = state.held_mirrors.get(root_id) {
+        existing_path.clone()
+    } else {
+        let (path, shared_hold) =
+            hold_mirror_with_budget(state, &mirrors_area, root_id, Mode::Shared, &context)?;
         state
             .held_mirrors
-            .insert(root_id.to_owned(), (mirror_root.path.clone(), shared_hold));
-    }
+            .insert(root_id.to_owned(), (path.clone(), shared_hold));
+        path
+    };
 
     let present = git::commits_present(
         state.cfg.host,
-        &mirror_root.path,
+        &mirror_path,
         std::slice::from_ref(&oid.to_owned()),
     )
     .map_err(|error| {
@@ -276,29 +341,23 @@ fn ensure_mirror_has_commit(
     })?;
 
     if !present.iter().any(|found| found == oid) {
-        // Release this process's own Shared hold before acquiring Mode::Exclusive so
-        // `flock(LOCK_EX)` cannot deadlock against another fd held by the same process.
-        state.held_mirrors.remove(root_id);
+        // Drop EVERY shared mirror hold kept by this run before waiting on
+        // `mirror_mutex` or `Mode::Exclusive`, then re-acquire shared holds in
+        // sorted `root_id` order once the fetch completes so concurrent runs
+        // cannot deadlock on AB-BA mirror lock cycles.
+        let mut to_reacquire: BTreeSet<String> = state.held_mirrors.keys().cloned().collect();
+        to_reacquire.insert(root_id.to_owned());
+        state.held_mirrors.clear();
 
         {
             let mirror_mutex = state.cfg.registry.mirror_lock(root_id);
-            let _mirror_guard = mirror_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let refreshed = ensure_adopted_root(&mirrors_area, root_id, "submirror")
-                .map_err(|error| SubmoduleFailure::Failed(format!("{error:?}")))?;
-            let _exclusive_hold =
-                mirrors_area
-                    .hold(&refreshed.id, Mode::Exclusive)
-                    .map_err(|error| {
-                        SubmoduleFailure::Failed(format!(
-                            "cannot hold submodule mirror for {sub_path:?} ({safe_url}): {error}"
-                        ))
-                    })?;
+            let _mirror_guard = lock_mirror_mutex_with_budget(state, &mirror_mutex)?;
+            let (refreshed_path, _exclusive_hold) =
+                hold_mirror_with_budget(state, &mirrors_area, root_id, Mode::Exclusive, &context)?;
 
             let recheck = git::commits_present(
                 state.cfg.host,
-                &refreshed.path,
+                &refreshed_path,
                 std::slice::from_ref(&oid.to_owned()),
             )
             .map_err(|error| {
@@ -310,7 +369,7 @@ fn ensure_mirror_has_commit(
             if !recheck.iter().any(|found| found == oid) {
                 fetch_into_mirror(
                     state,
-                    &refreshed.path,
+                    &refreshed_path,
                     sub_path,
                     resolved_url,
                     safe_url,
@@ -319,20 +378,22 @@ fn ensure_mirror_has_commit(
             }
         }
 
-        let refreshed = ensure_adopted_root(&mirrors_area, root_id, "submirror")
-            .map_err(|error| SubmoduleFailure::Failed(format!("{error:?}")))?;
-        let shared_hold = mirrors_area
-            .hold(&refreshed.id, Mode::Shared)
-            .map_err(|error| {
-                SubmoduleFailure::Failed(format!(
-                    "cannot hold submodule mirror for {sub_path:?} ({safe_url}): {error}"
-                ))
-            })?;
-        state
-            .held_mirrors
-            .insert(root_id.to_owned(), (refreshed.path.clone(), shared_hold));
-        return Ok(refreshed.path);
+        let mut target_mirror_path = None;
+        for held_id in to_reacquire {
+            let hold_ctx = if held_id == root_id {
+                context.as_str()
+            } else {
+                held_id.as_str()
+            };
+            let (path, shared_hold) =
+                hold_mirror_with_budget(state, &mirrors_area, &held_id, Mode::Shared, hold_ctx)?;
+            if held_id == root_id {
+                target_mirror_path = Some(path.clone());
+            }
+            state.held_mirrors.insert(held_id, (path, shared_hold));
+        }
+        return Ok(target_mirror_path.unwrap_or(mirror_path));
     }
 
-    Ok(mirror_root.path)
+    Ok(mirror_path)
 }

@@ -6200,3 +6200,294 @@ test "$(cat nested_untracked/keep.txt)" = "keep"
     let res2 = run_and_wait(&server, &r2);
     assert_eq!(res2.outcome, RunOutcome::Exited { code: 0 }, "{res2:?}");
 }
+
+fn build_super_repo_with_subs(
+    root: &Path,
+    name: &str,
+    submodules: &[(&str, &str, &str)],
+) -> (String, String, Vec<u8>) {
+    let work = root.join(format!("{name}-work"));
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "--quiet"]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.invalid"]);
+    fs::write(work.join("root.txt"), format!("{name}\n")).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "root", "--quiet"]);
+    for &(url, path, commit) in submodules {
+        git_file_sub(&work, &["submodule", "add", "--quiet", url, path]);
+        git(
+            &work,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{commit},{path}"),
+            ],
+        );
+    }
+    git(&work, &["commit", "-m", "add submodules", "--quiet"]);
+    let head = git_out(&work, &["rev-parse", "HEAD"]);
+    let tree = git_out(&work, &["write-tree"]);
+    let bundle_path = root.join(format!("{name}.bundle"));
+    git(
+        &work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+    (head, tree, bundle)
+}
+
+#[test]
+fn v2_submodules_shared_mirror_contention_respects_budget_and_cancel() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-contention").unwrap();
+
+    // Secondary mirror fetched and held by Beta/Gamma BEFORE contending on `shared_url`,
+    // proving held shared locks are dropped prior to polling Exclusive and re-acquired cleanly.
+    let (other_work, other_bare, o1) =
+        build_sub_fixture(tmp.path(), "other", &[("o.txt", "o1\n")], &[]);
+    let other_url = format!("file://{}", other_bare.display());
+
+    // Primary shared submodule starting with only `c1`.
+    let (shared_work, shared_bare, c1) =
+        build_sub_fixture(tmp.path(), "shared", &[("ver.txt", "c1\n")], &[]);
+    let shared_url = format!("file://{}", shared_bare.display());
+
+    let (alpha_head, alpha_tree, alpha_bundle) =
+        build_super_repo_with_subs(tmp.path(), "alpha", &[(&shared_url, "sub", &c1)]);
+    let alpha_repo = "https://example.invalid/alpha-contention.git";
+    let (up_alpha, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-alpha-contention",
+            alpha_repo,
+            Some(base64::encode(&alpha_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_alpha, 200);
+
+    let started_marker = tmp.child("alpha.started");
+    let release_marker = tmp.child("alpha.release");
+
+    let mut alpha_req = RunStartRequest::new(
+        "run-alpha-contention",
+        alpha_repo,
+        &alpha_head,
+        &alpha_tree,
+        shell_argv(&format!(
+            r#"
+touch "{started}"
+while [ ! -f "{release}" ]; do
+    sleep 0.05
+done
+test "$(cat sub/ver.txt)" = "c1"
+"#,
+            started = started_marker.display(),
+            release = release_marker.display(),
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-alpha".into()),
+    );
+    alpha_req.version = RunVersion::V2;
+    alpha_req.submodules = Some(SubmoduleMode::Checkout);
+    let (alpha_start_status, alpha_start_body) = server.post_json("/v1/runs/start", &alpha_req);
+    assert_eq!(alpha_start_status, 202, "{alpha_start_body}");
+
+    // Deterministically wait until Alpha holds `Mode::Shared` on `shared_url` and is executing.
+    let marker_deadline = Instant::now() + Duration::from_secs(15);
+    while !started_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "timed out waiting for Alpha started marker"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Add `c2` to `shared_url` now so Beta/Gamma cannot reuse `c1` and must try an exclusive fetch.
+    fs::write(shared_work.join("ver.txt"), "c2\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c2", "--quiet"]);
+    let c2 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    let shared_branch = git_out(&shared_work, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &shared_work,
+        &[
+            "push",
+            "--quiet",
+            shared_bare.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{shared_branch}"),
+        ],
+    );
+
+    let (beta_head, beta_tree, beta_bundle) = build_super_repo_with_subs(
+        tmp.path(),
+        "beta",
+        &[(&other_url, "other", &o1), (&shared_url, "sub", &c2)],
+    );
+    let beta_repo = "https://example.invalid/beta-contention.git";
+    let (up_beta, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-beta-contention",
+            beta_repo,
+            Some(base64::encode(&beta_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_beta, 200);
+
+    // Run Beta on slot 1 with a short budget: it must expire promptly instead of blocking
+    // behind Alpha's Mode::Shared mirror hold.
+    let mut beta_req = RunStartRequest::new(
+        "run-beta-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        2_000,
+        1,
+        RunOwner::Worktree("wt-beta".into()),
+    );
+    beta_req.version = RunVersion::V2;
+    beta_req.submodules = Some(SubmoduleMode::Checkout);
+    let beta_started = Instant::now();
+    let beta_result = run_and_wait(&server, &beta_req);
+    assert_eq!(
+        beta_result.outcome,
+        RunOutcome::BudgetExpired,
+        "{beta_result:?}"
+    );
+    assert!(
+        beta_started.elapsed() < Duration::from_secs(10),
+        "Beta blocked past its 2s budget: {:?}",
+        beta_started.elapsed()
+    );
+    assert!(!release_marker.exists());
+
+    // Run Gamma on slot 2 with a long budget: cancelling while waiting on the mirror must win
+    // immediately rather than hanging in blocking flock.
+    let mut gamma_req = RunStartRequest::new(
+        "run-gamma-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        30_000,
+        2,
+        RunOwner::Worktree("wt-gamma".into()),
+    );
+    gamma_req.version = RunVersion::V2;
+    gamma_req.submodules = Some(SubmoduleMode::Checkout);
+    let (gamma_start_status, gamma_start_body) = server.post_json("/v1/runs/start", &gamma_req);
+    assert_eq!(gamma_start_status, 202, "{gamma_start_body}");
+    thread::sleep(Duration::from_millis(200));
+    let gamma_started = Instant::now();
+    let (cancel_status, cancel_body) =
+        server.request("POST", "/v1/runs/run-gamma-contention/cancel", None);
+    assert_eq!(cancel_status, 200, "{cancel_body}");
+    let gamma_result = server.wait_for_result("run-gamma-contention");
+    assert_eq!(
+        gamma_result.outcome,
+        RunOutcome::Cancelled,
+        "{gamma_result:?}"
+    );
+    assert!(
+        gamma_started.elapsed() < Duration::from_secs(10),
+        "Gamma took too long to cancel while waiting on mirror: {:?}",
+        gamma_started.elapsed()
+    );
+
+    // While Alpha still holds `shared_url`, push `o2` to `other_url` and run Delta needing
+    // Mode::Exclusive(`other_url`), proving Beta and Gamma did not leak `Shared(other_url)`.
+    fs::write(other_work.join("o.txt"), "o2\n").unwrap();
+    git(&other_work, &["add", "."]);
+    git(&other_work, &["commit", "-m", "o2", "--quiet"]);
+    let o2 = git_out(&other_work, &["rev-parse", "HEAD"]);
+    let other_branch = git_out(&other_work, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &other_work,
+        &[
+            "push",
+            "--quiet",
+            other_bare.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{other_branch}"),
+        ],
+    );
+    let (delta_head, delta_tree, delta_bundle) =
+        build_super_repo_with_subs(tmp.path(), "delta", &[(&other_url, "other", &o2)]);
+    let delta_repo = "https://example.invalid/delta-contention.git";
+    let (up_delta, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-delta-contention",
+            delta_repo,
+            Some(base64::encode(&delta_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_delta, 200);
+    let mut delta_req = RunStartRequest::new(
+        "run-delta-contention",
+        delta_repo,
+        &delta_head,
+        &delta_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat other/o.txt)" = "o2"
+test "$(git -C other rev-parse HEAD)" = "{o2}"
+"#
+        )),
+        BTreeMap::new(),
+        15_000,
+        3,
+        RunOwner::Worktree("wt-delta".into()),
+    );
+    delta_req.version = RunVersion::V2;
+    delta_req.submodules = Some(SubmoduleMode::Checkout);
+    let delta_result = run_and_wait(&server, &delta_req);
+    assert_eq!(
+        delta_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{delta_result:?}"
+    );
+
+    // Release Alpha and verify Alpha finishes 0, then retry Beta and verify both mirrors succeed.
+    fs::write(&release_marker, b"go\n").unwrap();
+    let alpha_result = server.wait_for_result("run-alpha-contention");
+    assert_eq!(
+        alpha_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{alpha_result:?}"
+    );
+
+    let mut beta_retry_req = RunStartRequest::new(
+        "run-beta-retry-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat other/o.txt)" = "o1"
+test "$(cat sub/ver.txt)" = "c2"
+test "$(git -C sub rev-parse HEAD)" = "{c2}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        1,
+        RunOwner::Worktree("wt-beta".into()),
+    );
+    beta_retry_req.version = RunVersion::V2;
+    beta_retry_req.submodules = Some(SubmoduleMode::Checkout);
+    let beta_retry_result = run_and_wait(&server, &beta_retry_req);
+    assert_eq!(
+        beta_retry_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{beta_retry_result:?}"
+    );
+}
