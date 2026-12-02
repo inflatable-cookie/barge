@@ -167,10 +167,13 @@ sudo install -m 0644 packaging/barged/50-barged-power.rules \
 sudo sed -i "s/USER/$USER/" /etc/polkit-1/rules.d/50-barged-power.rules
 ```
 
-The rule grants `org.freedesktop.login1.suspend`, `…reboot` and `…power-off` to
-every process running as that account, not just `barged`, and leaves every
-other action alone. The run sleep lock (`sleep:idle`, block) needs no rule: on
-systemd 262 a sessionless user unit took it without one (2026-11-28). Opt-in
+The rule grants `org.freedesktop.login1.suspend`, `…reboot` and `…power-off`,
+plus `…inhibit-block-sleep` and `…inhibit-block-idle` for the run sleep lock
+(`sleep:idle`, block), to every process running as that account, not just
+`barged`, and leaves every other action alone. The desktop owner's own unit gets
+the lock without a rule (systemd 262, 2026-11-28), but a managed service account
+is refused it, and `barged` logs `continues without a sleep lock` for each run.
+Without the lock, the desktop's idle suspend can interrupt a run. Opt-in
 remote runs ([machines](knowledge/machines.md#remote-runs)) execute explicit argv
 as that unprivileged user inside Barge areas on a registered volume. For
 version 1 Rust requests, install user `rustup` in `~/.cargo/bin` so
@@ -237,7 +240,10 @@ If replacing a workstation install, stop the old unit before starting the
 managed one on the same address. Pair again and approve with
 `sudo -Hu barge "$service_home/.local/bin/barged" pair --approve --config "$service_home/.config/barged/config.json"`.
 If granting the [power actions](#5-grant-exactly-the-three-power-actions),
-set the polkit rule's user to `barge`.
+set the polkit rule's user to `barge`. When the owner is logged in at the
+desktop, logind treats the service account as a second user and checks the
+`-multiple-sessions` variants (`org.freedesktop.login1.suspend-multiple-sessions`
+and the same for reboot and power-off), so add those three ids too.
 
 To deploy and operate the service account without a password each time, let
 the desktop owner act as `barge` (and only as `barge`, never root). Validate
@@ -253,6 +259,28 @@ Routine work then runs as `barge` without a prompt, for example
 `sudo -u barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" systemctl --user restart barged`,
 or `sudo -u barge … podman build …`. Changes to root-owned files (polkit,
 tmpfiles, sudoers) still need the owner's password.
+
+##### Keeping toolchains and paths right
+
+- **Toolchains.** Version 2 runs mount the service account's rustup read-only,
+  so a run whose `rust-toolchain.toml` names a toolchain that isn't installed
+  falls back to the Mac at Preparing. Keep every pinned toolchain installed
+  with a daily user timer under `barge` that runs `rustup update stable` and
+  `rustup toolchain install <each pin> --profile minimal --component clippy,rustfmt`.
+  Add a toolchain there when a repository bumps its pin.
+- **One spelling of home.** Version 1 mounts the Cargo home at `$HOME/.cargo`,
+  and `runs.env` applies to version 1 too. Write `runs.mounts` and `runs.env`
+  paths with the same prefix as the account's `$HOME`. On Bazzite, the
+  `barge` account's home is `/var/home/barge`; the desktop user's is `/home/<user>`.
+  A mismatched prefix breaks every version 1 Rust run.
+- **Canaries after any config change.** Run one version 1 and one version 2
+  request (the installed Oxide may still send version 1), and check that
+  clients pinned to older Barge commits still read the machine
+  (`barge machine status`).
+- **Desktop idle suspend.** GNOME suspends the PC after its own idle delay
+  (15 minutes by default on Bazzite). `barged` blocks that only while a run
+  holds its sleep lock, so check the polkit rule above if the PC sleeps during
+  runs.
 
 ##### Desktop presence on managed Linux
 
