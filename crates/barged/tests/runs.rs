@@ -5156,6 +5156,8 @@ fn cwd_runs_both_phases_in_subdirectory_and_refuses_invalid_missing_or_escaped()
     let outside = server._temp.folder("outside-tree").unwrap();
     let repo_dir = server._temp.folder("cwd-git-repo").unwrap();
     git(&repo_dir, &["init", "-q", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
     fs::create_dir_all(repo_dir.join("crates/app")).unwrap();
     fs::write(repo_dir.join("root.txt"), "root\n").unwrap();
     fs::write(repo_dir.join("crates/app/sub.txt"), "sub\n").unwrap();
