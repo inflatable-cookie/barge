@@ -239,6 +239,37 @@ managed one on the same address. Pair again and approve with
 If granting the [power actions](#5-grant-exactly-the-three-power-actions),
 set the polkit rule's user to `barge`.
 
+##### Desktop presence on managed Linux
+
+Because `barged` runs as `barge` and cannot read the desktop user's session bus,
+run `barged presence` in the desktop user's session so it publishes presence
+facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
+
+1. Create `/run/barge-presence` via `systemd-tmpfiles` and add the desktop user
+   to group `barge` (log out and back in for the group membership to apply):
+
+   ```sh
+   printf 'd /run/barge-presence 1770 root barge -\n' |
+     sudo tee /etc/tmpfiles.d/barge-presence.conf >/dev/null
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/barge-presence.conf
+   sudo usermod -aG barge "$USER"
+   ```
+
+2. Install and enable the presence user unit as the desktop user:
+
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   cp packaging/barged/barged-presence.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now barged-presence
+   ```
+
+3. Point `barged`'s config at the shared directory:
+
+   ```json
+   "presence": {"dir": "/run/barge-presence", "max_age_s": 600}
+   ```
+
 #### Managed macOS
 
 Install Xcode command-line tools with `xcode-select --install`. Build the
@@ -292,6 +323,26 @@ Pair by address and approve on the target with
 `sudo -Hu barge /usr/local/bin/barged pair --approve --config /var/lib/barge/.config/barged/config.json`.
 Use the [operator's wake setup](knowledge/machines.md#wake-commands).
 macOS reports `power_supported: false` in opt-in state.
+
+##### Desktop presence on managed macOS
+
+Create the shared group and directory so the `barge` account can read
+`<user>.json` files written by a desktop session helper (note `/var/run` is
+cleared on reboot, so `/Library/Application Support/barge/presence` persists
+without an extra boot job):
+
+```sh
+sudo dseditgroup -o create barge
+sudo dseditgroup -o edit -a barge -t user barge
+sudo dseditgroup -o edit -a "$USER" -t user barge
+sudo install -d -m 1770 -o root -g barge "/Library/Application Support/barge/presence"
+```
+
+Add `"presence": {"dir": "/Library/Application Support/barge/presence", "max_age_s": 600}`
+to `/var/lib/barge/.config/barged/config.json`. Any desktop session agent that
+writes [`barge.presence/1`](knowledge/machines.md#desktop-presence-files)
+files there drives `user_active` (the built-in `barged presence` command
+currently targets Linux GNOME/logind sessions).
 
 #### Workstation
 

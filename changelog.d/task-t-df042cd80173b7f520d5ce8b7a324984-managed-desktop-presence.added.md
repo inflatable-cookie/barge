@@ -1,0 +1,1 @@
+Added event-driven `barged presence` desktop session helper (with idle watches, idle inhibitors and resume grace) and `presence` file-reader configuration for managed `barged` (`user_active_source: "presence_file"`).

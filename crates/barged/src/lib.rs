@@ -21,14 +21,15 @@ pub mod notify;
 pub mod pairing;
 pub mod peer;
 pub mod power;
+pub mod presence;
 pub mod runs;
 pub mod server;
 pub mod state;
 pub mod tailnet;
 
 pub use config::{
-    AuthMode, Config, RunsConfig, Serving, TailnetListen, TailscaleConfig,
-    DEFAULT_RUN_LOG_RETENTION_S,
+    AuthMode, Config, PresenceConfig, RunsConfig, Serving, TailnetListen, TailscaleConfig,
+    DEFAULT_PRESENCE_MAX_AGE_S, DEFAULT_RUN_LOG_RETENTION_S,
 };
 #[cfg(target_os = "linux")]
 pub use mdns::AvahiAdvertiser;
@@ -52,6 +53,11 @@ pub use power::Unavailable;
 pub use power::{
     logind_method, Clock, IdleInhibitor, PowerBackend, PowerController, PowerTransition,
     RequestError, Settled, SystemClock, TransitionEnd, UserActivity,
+};
+pub use presence::{
+    read_presence_dir, run_presence_helper, write_presence_atomic, MonotonicSystemClock,
+    PresenceClock, PresenceDocument, PresenceEvent, PresenceMonitor, PresenceSource, PresenceState,
+    SessionState, PRESENCE_HEARTBEAT_INTERVAL, PRESENCE_SCHEMA,
 };
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};
