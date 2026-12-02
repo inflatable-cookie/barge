@@ -78,6 +78,7 @@ impl RemoteStateProbe for DaemonStateProbe {
                         pressure_level: None,
                         load_per_core: load.load_per_core,
                         user_active: load.user_active,
+                        user_active_source: load.user_active_source,
                     }),
                 },
                 PowerState::Asleep => RemoteLiveState::Asleep,

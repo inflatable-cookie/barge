@@ -42,7 +42,7 @@ pub use outputs::{
 };
 pub use placement::{
     CandidateNote, CandidateStatus, NoRemoteStateProbe, RemoteLiveState, RemoteLoad,
-    RemoteStateProbe,
+    RemoteStateProbe, UserActivitySource,
 };
 pub use platform::PlatformConstraint;
 pub use targets::WhenUserActive;

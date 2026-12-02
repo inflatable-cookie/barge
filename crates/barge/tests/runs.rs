@@ -1693,6 +1693,7 @@ fn user_active_skips_by_default_and_allows_when_configured() {
         awake(RemoteLoad {
             mem_available_bytes: Some(20 * common::GIB),
             user_active: Some(true),
+            user_active_source: barge::run::UserActivitySource::IdleMonitor,
             ..Default::default()
         }),
     )]);
@@ -1713,10 +1714,32 @@ fn user_active_skips_by_default_and_allows_when_configured() {
         .unwrap();
     assert!(matches!(preview, RunPreview::LocalNative { .. }));
     assert!(
-        preview.why().contains("bazzite skipped (user active)"),
+        preview
+            .why()
+            .contains("bazzite skipped (user active, source: idle_monitor)"),
         "unexpected why: {}",
         preview.why()
     );
+
+    // Unknown activity is not a hard filter, so the sleeping machine can be
+    // used when its idle monitor cannot provide a reading.
+    let unknown_activity = MapProbe::from_entries([(
+        "bazzite",
+        awake(RemoteLoad {
+            mem_available_bytes: Some(20 * common::GIB),
+            user_active: None,
+            user_active_source: barge::run::UserActivitySource::Unknown,
+            ..Default::default()
+        }),
+    )]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &unknown_activity)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Remote { ref machine, .. } if machine == "bazzite"
+    ));
 
     // Explicit when_user_active: "allow".
     declare_remotes(
@@ -1942,6 +1965,7 @@ fn remote_only_with_all_remotes_filtered_is_denied_naming_filter() {
         awake(RemoteLoad {
             mem_available_bytes: Some(20 * common::GIB),
             user_active: Some(true),
+            user_active_source: barge::run::UserActivitySource::IdleMonitor,
             ..Default::default()
         }),
     )]);
@@ -1955,8 +1979,10 @@ fn remote_only_with_all_remotes_filtered_is_denied_naming_filter() {
             why,
             ..
         } => {
-            assert!(detail.contains("bazzite") && detail.contains("user active"));
-            assert!(why.contains("denied:") && why.contains("user active"));
+            assert!(
+                detail.contains("bazzite") && detail.contains("user active, source: idle_monitor")
+            );
+            assert!(why.contains("denied:") && why.contains("user active, source: idle_monitor"));
         }
         other => panic!("expected MachinesFiltered denial, got {other:?}"),
     }
@@ -2000,6 +2026,7 @@ fn host_critical_pressure_waits_for_remote_but_never_strands_a_matching_run() {
         awake(RemoteLoad {
             mem_available_bytes: Some(20 * common::GIB),
             user_active: Some(true),
+            user_active_source: barge::run::UserActivitySource::IdleMonitor,
             ..Default::default()
         }),
     )]);
@@ -2309,6 +2336,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
+                        user_active_source: barge::run::UserActivitySource::IdleMonitor,
                         ..Default::default()
                     }),
                 };
@@ -2320,6 +2348,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
+                        user_active_source: barge::run::UserActivitySource::IdleMonitor,
                         ..Default::default()
                     }),
                 };
@@ -2369,7 +2398,8 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
         "expected host fallback after probing newly released bazzite, got {res:?}"
     );
     assert!(
-        res.why().contains("bazzite skipped (user active)"),
+        res.why()
+            .contains("bazzite skipped (user active, source: idle_monitor)"),
         "unexpected why: {}",
         res.why()
     );

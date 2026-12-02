@@ -51,7 +51,7 @@ pub use power::Logind;
 pub use power::Unavailable;
 pub use power::{
     logind_method, Clock, IdleInhibitor, PowerBackend, PowerController, PowerTransition,
-    RequestError, Settled, SystemClock, TransitionEnd,
+    RequestError, Settled, SystemClock, TransitionEnd, UserActivity,
 };
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};

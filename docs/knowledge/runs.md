@@ -116,7 +116,7 @@ For requests without a display, `local_allowed` uses this order:
    - memory pressure is below 10% (`some avg10` < 0.10 on Linux, or neither
      `warn` nor `critical` on macOS);
    - `user_active` is not true when `when_user_active` is `"skip"` (the
-     default).
+     default); unknown activity is not treated as active.
    A sleeping or unreachable machine has no live state, so it passes the
    filters and is woken on execution. An older daemon that omits `load` also
    passes and places by slots alone. Eligible remotes are ranked by: awake over
@@ -160,7 +160,9 @@ positive VRAM requirements unmet.
 
 Every `Resolution` and `RunPreview` carries a short `why` explanation (for
 example `bazzite: 1 of 2 free, 21 GiB available` or `host: bazzite skipped
-(user active), host 9 GiB available`) plus per-candidate notes in JSON.
+(user active, source: idle_monitor), host 9 GiB available`) plus per-candidate notes in
+JSON. The activity source is one of `idle_monitor`, `resume_grace`, `logind` or
+`unknown`; a skipped active machine includes that source in its note.
 `barge run resolve` prints `why` in human output.
 
 When all eligible unheld machines are full or filtered, `run_resolve` waits up

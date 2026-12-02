@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 
 use barge::run::{
     LogRef, OutputSpec, RunMode, RunOwner, RunResult, RunSourceMode, RunStage, RunVersion,
+    UserActivitySource,
 };
 
 use crate::{
@@ -38,6 +39,9 @@ pub struct MachineLoad {
     /// True when a seated graphical session is active, unlocked and not idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_active: Option<bool>,
+    /// Evidence source for `user_active`; `unknown` means the daemon could not determine it.
+    #[serde(default)]
+    pub user_active_source: UserActivitySource,
 }
 
 impl MachineLoad {

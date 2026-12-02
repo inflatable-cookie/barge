@@ -11,6 +11,32 @@ use super::targets::{RemoteTarget, WhenUserActive};
 use super::{Capabilities, DenyReason};
 use crate::os::{HostLoad, MemoryPressure};
 
+/// Evidence source for a daemon's user-activity observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserActivitySource {
+    /// GNOME Mutter reported real input idle time.
+    IdleMonitor,
+    /// The idle counter was reset by a machine resume, rather than by input.
+    ResumeGrace,
+    /// logind established the session state without an idle-time measurement.
+    Logind,
+    /// The daemon could not determine user activity.
+    #[default]
+    Unknown,
+}
+
+impl fmt::Display for UserActivitySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::IdleMonitor => "idle_monitor",
+            Self::ResumeGrace => "resume_grace",
+            Self::Logind => "logind",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 /// Linux PSI `some avg10` memory pressure threshold (10%, as a fraction).
 pub(super) const REMOTE_PRESSURE_THRESHOLD: f64 = 0.10;
 
@@ -29,6 +55,8 @@ pub struct RemoteLoad {
     pub load_per_core: Option<f64>,
     /// True when a seated graphical session is active, unlocked and not idle.
     pub user_active: Option<bool>,
+    /// Source used to classify `user_active`.
+    pub user_active_source: UserActivitySource,
 }
 
 /// Live state of a remote machine as observed by a [`RemoteStateProbe`].
@@ -112,7 +140,9 @@ pub(super) enum RemoteFilter {
     MemoryPressure {
         detail: String,
     },
-    UserActive,
+    UserActive {
+        source: UserActivitySource,
+    },
 }
 
 impl fmt::Display for RemoteFilter {
@@ -128,7 +158,7 @@ impl fmt::Display for RemoteFilter {
                 format_gib(*floor_bytes)
             ),
             Self::MemoryPressure { detail } => write!(f, "memory pressure: {detail}"),
-            Self::UserActive => f.write_str("user active"),
+            Self::UserActive { source } => write!(f, "user active, source: {source}"),
         }
     }
 }
@@ -439,7 +469,9 @@ fn check_remote_filter(target: &RemoteTarget, live: &RemoteLiveState) -> Option<
         });
     }
     if target.when_user_active == WhenUserActive::Skip && load.user_active == Some(true) {
-        return Some(RemoteFilter::UserActive);
+        return Some(RemoteFilter::UserActive {
+            source: load.user_active_source,
+        });
     }
     None
 }
