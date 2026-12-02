@@ -12,7 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::thread;
@@ -96,16 +96,21 @@ const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
 
 /// Starts a private bus and returns its address with the process handle.
 fn start_private_bus(dir: &TempDir) -> Option<(PrivateBus, String)> {
-    let socket = dir.path().join("bus");
     let config = dir.path().join("bus.conf");
+    // Unix-domain filesystem socket paths are limited by sun_path. Use the
+    // short, unique temp-directory basename in Linux's abstract namespace so
+    // a deep TMPDIR cannot make the address too long.
+    let socket_name = dir
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the temp directory has a UTF-8 name");
+    let address = format!("unix:abstract={socket_name}");
     fs::write(
         &config,
         BUS_CONFIG.replace(
             "<auth>EXTERNAL</auth>",
-            &format!(
-                "<listen>unix:path={}</listen>\n  <auth>EXTERNAL</auth>",
-                socket.display()
-            ),
+            &format!("<listen>{address}</listen>\n  <auth>EXTERNAL</auth>"),
         ),
     )
     .expect("the bus config is written");
@@ -115,7 +120,7 @@ fn start_private_bus(dir: &TempDir) -> Option<(PrivateBus, String)> {
         .arg("--nofork")
         .arg("--print-address=1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .ok()?;
     let stdout = child.stdout.take().expect("stdout is piped");
@@ -123,17 +128,60 @@ fn start_private_bus(dir: &TempDir) -> Option<(PrivateBus, String)> {
     BufReader::new(stdout)
         .read_line(&mut first)
         .expect("dbus-daemon prints its address");
-    let address = first.trim().to_string();
-    assert!(
-        address.starts_with("unix:"),
-        "unexpected address {address:?}"
-    );
-    Some((PrivateBus { child }, address))
+    let printed_address = first.trim().to_string();
+    if !printed_address.starts_with("unix:") {
+        let status = match child
+            .try_wait()
+            .expect("dbus-daemon status is available after closing stdout")
+        {
+            Some(status) => status,
+            None => {
+                child.kill().expect("dbus-daemon stops after no address");
+                child.wait().expect("dbus-daemon exits after being stopped")
+            }
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .expect("stderr is piped")
+            .read_to_string(&mut stderr)
+            .expect("dbus-daemon stderr is readable");
+        panic!(
+            "unexpected address {printed_address:?} (exit {status}): {}",
+            stderr.trim()
+        );
+    }
+    Some((PrivateBus { child }, printed_address))
+}
+
+/// Create this test's fixtures beneath a 200-character TMPDIR so socket setup
+/// keeps working when the test runner uses a deep scratch path.
+fn temp_dir_under_long_tmpdir(parent: &TempDir, label: &str) -> TempDir {
+    let parent_path = parent.path();
+    let parent_len = parent_path.to_string_lossy().len();
+    let long_tmpdir = if parent_len < 200 {
+        parent_path.join("x".repeat(200 - parent_len - 1))
+    } else {
+        parent_path.to_path_buf()
+    };
+    fs::create_dir_all(&long_tmpdir).expect("the long temp directory is created");
+    assert!(long_tmpdir.to_string_lossy().len() >= 200);
+
+    let previous_tmpdir = std::env::var_os("TMPDIR");
+    std::env::set_var("TMPDIR", &long_tmpdir);
+    let dir = TempDir::new(label).expect("a temporary directory under the long TMPDIR");
+    match previous_tmpdir {
+        Some(path) => std::env::set_var("TMPDIR", path),
+        None => std::env::remove_var("TMPDIR"),
+    }
+    dir
 }
 
 #[test]
 fn logind_notices_and_the_barrier_work_on_a_real_bus() {
-    let dir = TempDir::new("bus-test").expect("a temporary directory");
+    let temp_root = TempDir::new("bus-parent").expect("a temporary directory");
+    let dir = temp_dir_under_long_tmpdir(&temp_root, "bus-test");
     let Some((_bus, address)) = start_private_bus(&dir) else {
         eprintln!("skipped: dbus-daemon is not installed, so there is no bus to test against");
         return;
