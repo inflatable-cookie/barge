@@ -91,7 +91,7 @@ case "$1" in
     fi
     ;;
   start)
-    printf '%s\n' "$PWD" "${TMPDIR-unset}" "${TMP-unset}" "${TEMP-unset}" "$COLIMA_HOME" > "$root/start-env"
+    printf '%s\n' "$PWD" "${TMPDIR-unset}" "${TMP-unset}" "${TEMP-unset}" "$COLIMA_HOME" "${LIMA_HOME-unset}" > "$root/start-env"
     if [ -f "$root/secret-start-fail" ]; then
       printf 'SECRET_TOKEN=stdout-secret-12345\n'
       printf 'SECRET_TOKEN=stderr-secret-67890\n' >&2
@@ -116,6 +116,12 @@ case "$1" in
       : > "$root/running"; : > "$root/listed"; : > "$root/units-stopped"
       printf '%s\n' '[fatal] error starting vm: VM is DEGRADED' 'ln: /run/host-services/ssh-auth.sock: No such file or directory' 'SECRET_TOKEN=degraded-secret-42' >&2
       exit 1
+    fi
+    if [ -f "$root/empty-runtime-after-first-start" ]; then
+      rm -f "$root/empty-runtime-after-first-start"
+      : > "$root/runtime-empty"
+    elif [ -f "$root/clear-empty-runtime-at-start" ]; then
+      rm -f "$root/runtime-empty"
     fi
     : > "$root/running"; : > "$root/listed"; printf 'started\n' ;;
   stop)
@@ -775,6 +781,18 @@ fn colima_starts_use_neutral_host_environment() {
     assert_eq!(lines[0], fixture.home.to_str().unwrap());
     assert_eq!(&lines[1..4], &["unset", "unset", "unset"]);
     assert_eq!(lines[4], fixture.colima_home.to_str().unwrap());
+
+    fs::remove_file(fixture.root.join("start-env")).unwrap();
+    let recovered = colima.with_lima_home(&fixture.lock_dir);
+    recovered
+        .recover_profile("dev", ColimaAdviceMode::Automated, &mut |_| {})
+        .expect("recover profile");
+    let recovered_env = fs::read_to_string(fixture.root.join("start-env")).unwrap();
+    let lines: Vec<_> = recovered_env.lines().collect();
+    assert_eq!(lines[0], fixture.home.to_str().unwrap());
+    assert_eq!(&lines[1..4], &["unset", "unset", "unset"]);
+    assert_eq!(lines[4], fixture.colima_home.to_str().unwrap());
+    assert_eq!(lines[5], fixture.lock_dir.to_str().unwrap());
 }
 
 #[cfg(target_os = "macos")]
@@ -1971,4 +1989,230 @@ fn non_macos_host_operations_refuse_without_spawning_colima() {
         "non-macOS calls must never spawn colima: {:#?}",
         fixture.calls()
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_repair_and_reset_stop_gracefully_and_report_each_phase() {
+    use super::ColimaRecoveryPhase::*;
+
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("running");
+    let colima = fixture.colima().with_lima_home(fixture.root.join("lima"));
+    let mode = ColimaAdviceMode::Automated;
+    let mut phases = Vec::new();
+    let mut progress = |phase| {
+        assert!(
+            super::lock::ProfileLock::try_acquire_exclusive(&fixture.lock_dir, "dev")
+                .unwrap()
+                .is_none(),
+            "the lifecycle lock covers the {phase:?} phase"
+        );
+        phases.push(phase);
+    };
+    let recovered = colima.recover_profile("dev", mode, &mut progress).unwrap();
+    assert_eq!(recovered.profile, "dev");
+    assert!(recovered.steps.last().unwrap().contains("is healthy"));
+    assert!(fixture.has_state("running"));
+    let reset = colima.reset_profile("dev", mode, &mut progress).unwrap();
+    assert_eq!(reset.profile, "dev");
+    assert!(reset.steps.last().unwrap().contains("fully stopped"));
+    assert!(!fixture.has_state("running"));
+    assert_eq!(
+        phases,
+        [
+            Stopping,
+            TerminatingProcesses,
+            VerifyingStopped,
+            Configuring,
+            Restarting,
+            VerifyingHealth,
+            Stopping,
+            TerminatingProcesses,
+            VerifyingStopped,
+        ]
+    );
+    let calls = fixture.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "stop --profile dev")
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("start --profile dev "))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("--force")),
+        "{calls:?}"
+    );
+    assert!(
+        super::lock::ProfileLock::try_acquire_exclusive(&fixture.lock_dir, "dev")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_recovery_refuses_running_and_reset_refuses_unknown_without_starting() {
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("running");
+    fixture.state("stop-stays-running");
+    let colima = fixture.colima().with_lima_home(fixture.root.join("lima"));
+    let mode = ColimaAdviceMode::Automated;
+    let error = colima
+        .recover_profile("dev", mode, &mut |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("profile is still running"), "{error}");
+    assert!(!error.contains("colima stop"), "{error}");
+
+    fixture.state("status-unknown");
+    let error = colima
+        .reset_profile("dev", mode, &mut |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Colima stop status is unproven"), "{error}");
+    assert!(
+        !error.contains("status unavailable"),
+        "raw subprocess output leaked"
+    );
+
+    fixture.state("runtime-empty");
+    let error = colima
+        .reset_profile("dev", mode, &mut |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("profile status is unavailable (empty runtime)"),
+        "{error}"
+    );
+    assert!(fixture
+        .calls()
+        .iter()
+        .all(|call| !call.starts_with("start ")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_recovery_retries_once_for_an_empty_runtime() {
+    use super::ColimaRecoveryPhase::*;
+
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("empty-runtime-after-first-start");
+    fixture.state("clear-empty-runtime-at-start");
+    let colima = fixture.colima().with_lima_home(fixture.root.join("lima"));
+    let mode = ColimaAdviceMode::Automated;
+    let mut phases = Vec::new();
+    let report = colima
+        .recover_profile("dev", mode, &mut |phase| phases.push(phase))
+        .unwrap();
+    let pass = [
+        Stopping,
+        TerminatingProcesses,
+        VerifyingStopped,
+        Configuring,
+        Restarting,
+        VerifyingHealth,
+    ];
+    assert_eq!(phases, [pass, pass].concat());
+    assert!(report
+        .steps
+        .iter()
+        .any(|step| step.contains("one deeper repair pass")));
+    assert!(report.steps.last().unwrap().contains("is healthy"));
+
+    // Two unhealthy restarts exhaust the recovery budget.
+    fixture.clear_calls();
+    fixture.state("runtime-empty");
+    fs::remove_file(fixture.root.join("clear-empty-runtime-at-start")).unwrap();
+    let error = colima
+        .recover_profile("dev", mode, &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ColimaError::CommandFailed {
+            operation: "colima status",
+            code: Some(1)
+        }
+    ));
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("start "))
+            .count(),
+        2
+    );
+
+    // Other start errors return immediately with raw output omitted.
+    fixture.clear_calls();
+    fixture.state("secret-start-fail");
+    let error = colima
+        .recover_profile("dev", mode, &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.to_string(), "colima start failed (exit code 7)");
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("start "))
+            .count(),
+        1
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn explicit_recovery_checks_management_lock_and_exact_lima_home() {
+    let fixture = ManagedProfileFixture::new();
+    let lima_home = fixture.root.join("lima");
+    let colima = fixture.colima().with_lima_home(&lima_home);
+    let mode = ColimaAdviceMode::Automated;
+    let mut unexpected_progress = |phase| panic!("unexpected recovery phase {phase:?}");
+    let error = colima
+        .reset_profile("custom", mode, &mut unexpected_progress)
+        .unwrap_err();
+    assert!(error.to_string().contains("not declared as managed"));
+
+    let guard = colima.acquire_bringup_guard("dev").unwrap();
+    let error = colima
+        .recover_profile("dev", mode, &mut unexpected_progress)
+        .unwrap_err();
+    assert!(error.to_string().contains("active lifecycle lock"));
+    assert!(fixture.calls().is_empty());
+    drop(guard);
+
+    let instance = lima_home.join("colima-dev");
+    fs::create_dir_all(&instance).unwrap();
+    fs::write(instance.join("ha.pid"), "invalid").unwrap();
+    let error = colima.reset_profile("dev", mode, &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("ha.pid: invalid PID"));
+    assert_eq!(fixture.calls(), ["stop --profile dev"]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn explicit_recovery_is_macos_only() {
+    let fixture = ManagedProfileFixture::new();
+    let colima = fixture.colima();
+    let mode = ColimaAdviceMode::Automated;
+    let mut progress = |phase| panic!("unexpected recovery phase {phase:?}");
+    assert!(matches!(
+        colima.recover_profile("dev", mode, &mut progress),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(matches!(
+        colima.reset_profile("dev", mode, &mut progress),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(fixture.calls().is_empty());
 }

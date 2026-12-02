@@ -992,9 +992,7 @@ impl Colima {
     ) -> Result<ColimaProfileAction, ColimaError> {
         self.prepare(profile, explicit_disk_gib)?;
         let spec = self.start_command(profile, explicit_disk_gib);
-        let mut command = self.colima_command();
-        command.args(&spec.args);
-        configure_colima_start_with_home(&mut command, self.start_home());
+        let command = self.colima_start_process(&spec);
         // A profile that does not exist pays for its first VM image and boot.
         let start_timeout = if action == ColimaProfileAction::Created {
             COLIMA_CREATE_TIMEOUT
@@ -1124,7 +1122,7 @@ impl Colima {
         }
     }
 
-    fn colima_status_output(
+    pub(super) fn colima_status_output(
         &self,
         profile: &str,
         deadline: Option<Instant>,
@@ -1400,12 +1398,21 @@ pub(super) fn wait_for_runtime_readiness(
     ))
 }
 
-enum RawRunError {
+pub(super) enum RawRunError {
     Failed(CapturedCommandFailure),
     Other(ColimaError),
 }
 
-fn run_capture_raw(
+impl RawRunError {
+    pub(super) fn into_redacted(self) -> ColimaError {
+        match self {
+            Self::Failed(failure) => failure.into_redacted(),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+pub(super) fn run_capture_raw(
     command: Command,
     operation: &'static str,
     timeout: Duration,
@@ -1435,11 +1442,7 @@ pub(super) fn run_capture(
     operation: &'static str,
     timeout: Duration,
 ) -> Result<Output, ColimaError> {
-    match run_capture_raw(command, operation, timeout) {
-        Ok(output) => Ok(output),
-        Err(RawRunError::Failed(failure)) => Err(failure.into_redacted()),
-        Err(RawRunError::Other(error)) => Err(error),
-    }
+    run_capture_raw(command, operation, timeout).map_err(RawRunError::into_redacted)
 }
 
 fn run_capture_allow_failure_with_deadline(

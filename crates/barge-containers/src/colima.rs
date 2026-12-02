@@ -5,10 +5,13 @@
 //! or stopped. Commands carry arguments only, never secrets, and every
 //! invocation has a deadline.
 
+#[cfg(any(target_os = "macos", test))]
+mod cleanup;
 mod command;
 mod config;
 mod lock;
 mod plan;
+mod recovery;
 mod runtime;
 mod ssh_agent;
 mod state;
@@ -38,6 +41,7 @@ pub use config::{
 };
 pub use lock::{colima_profile_lock_path, ColimaProfileBringupGuard};
 pub use plan::{ColimaResourcePlan, GibRange, ManagedProfile};
+pub use recovery::{ColimaRecoveryPhase, ColimaRecoveryProgress, ColimaRecoveryReport};
 pub use runtime::{
     colima_buildkit_probe_args, colima_output_looks_like_runtime_state_loss,
     colima_profile_force_stop_advice, colima_profile_recovery_advice, colima_runtime_probe_args,
@@ -66,6 +70,7 @@ pub use state::{
 #[derive(Clone, Debug)]
 pub struct Colima {
     home: PathBuf,
+    lima_home: Option<PathBuf>,
     runtime: String,
     program: PathBuf,
     lock_dir: Option<PathBuf>,
@@ -83,6 +88,7 @@ impl Colima {
     pub fn new(home: impl Into<PathBuf>, runtime: impl Into<String>) -> Self {
         Self {
             home: home.into(),
+            lima_home: None,
             runtime: runtime.into(),
             program: PathBuf::from("colima"),
             lock_dir: None,
@@ -101,6 +107,15 @@ impl Colima {
     #[must_use]
     pub fn with_lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.lock_dir = Some(dir.into());
+        self
+    }
+
+    /// Set `LIMA_HOME` for Colima commands. Recovery otherwise uses the
+    /// inherited `LIMA_HOME` when nonempty, or `<colima_home>/_lima`.
+    #[must_use]
+    pub fn with_lima_home(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        self.lima_home = (!dir.as_os_str().is_empty()).then_some(dir);
         self
     }
 
@@ -183,6 +198,16 @@ impl Colima {
     pub(super) fn colima_command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.env("COLIMA_HOME", &self.home);
+        if let Some(home) = &self.lima_home {
+            command.env("LIMA_HOME", home);
+        }
+        command
+    }
+
+    fn colima_start_process(&self, spec: &CommandSpec) -> Command {
+        let mut command = self.colima_command();
+        command.args(&spec.args);
+        command::configure_colima_start_with_home(&mut command, self.start_home());
         command
     }
 
@@ -274,8 +299,7 @@ impl Colima {
     ) -> Result<Invocation, ColimaError> {
         runtime::require_macos_host(host_os, "colima start")?;
         let spec = self.start_command(profile, explicit_disk_gib);
-        let mut command = spec.command();
-        configure_colima_start(&mut command);
+        let command = self.colima_start_process(&spec);
         Ok(Invocation::new(command, spec.label, timeout))
     }
 

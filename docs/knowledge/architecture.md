@@ -282,9 +282,10 @@ readiness and unit starts, and degraded SSH-agent recovery with in-place
 symlink preflight and repair. The caller names its profiles and supplies the
 swap marker, lock directory and platform overrides; host Colima operations are
 macOS-only (pure parsing and planning stay portable), and an undeclared profile
-is never rewritten, created, migrated or stopped. Recovery/reset, leases and
-adapters for nerdctl and Docker follow in later phases. [Boundary with Effigy](#boundary-with-effigy) describes the
-division of responsibilities.
+is never rewritten, created, migrated or stopped. Explicit recovery and reset
+hold the configured lifecycle lock and verify Lima pidfiles, process identity
+and hostagent arguments before signalling. [Boundary with Effigy](#boundary-with-effigy)
+describes the division of responsibilities.
 
 ## Space policy
 
