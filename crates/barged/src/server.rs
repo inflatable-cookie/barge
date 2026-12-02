@@ -2100,7 +2100,10 @@ mod tests {
         assert_eq!(detailed.mode, Some(barge::run::RunMode::Managed));
         assert_eq!(detailed.labels, config.labels);
         assert!(
-            detailed.run_capabilities.iter().any(|cap| cap == "submodules"),
+            detailed
+                .run_capabilities
+                .iter()
+                .any(|cap| cap == "submodules"),
             "{detailed:?}"
         );
         assert_eq!(

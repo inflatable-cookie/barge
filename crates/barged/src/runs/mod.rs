@@ -1145,7 +1145,9 @@ impl RunManager {
             }
         };
 
-        let work_dir =
+        let work_dir = if allow_submodules {
+            checkout_dir.clone()
+        } else {
             barge::run::resolve_cwd(&checkout_dir, request.cwd.as_deref()).map_err(|error| {
                 StageFailure {
                     stage: RunStage::Syncing,
@@ -1154,7 +1156,8 @@ impl RunManager {
                     toolchain: None,
                     area: area_use(&builds_area, &build_root.id),
                 }
-            })?;
+            })?
+        };
 
         let places = if request.version.is_legacy() {
             None
@@ -1480,7 +1483,7 @@ impl RunManager {
         &self,
         request: &RunStartRequest,
         secrets: Vec<ResolvedSecret>,
-        prepared: PreparedRun,
+        mut prepared: PreparedRun,
         places: RunPlaces,
         handle: &Arc<RunHandle>,
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
@@ -1488,7 +1491,7 @@ impl RunManager {
         let total_budget = Duration::from_millis(request.budget_ms);
         let started = Instant::now();
         let redactor = SecretRedactor::from_secrets(&secrets);
-        let (materialized, prepared_stage_emitted, submodule_failure) = match self
+        let (materialized, prepared_stage_emitted, mut submodule_failure) = match self
             .prepare_submodules(request, &secrets, &prepared, &redactor, started, handle)
         {
             Ok((done, emitted)) => (done, emitted, None),
@@ -1502,6 +1505,25 @@ impl RunManager {
                 (MaterializedSubmodules::default(), true, Some(outcome))
             }
         };
+        if submodule_failure.is_none()
+            && request.submodules == Some(SubmoduleMode::Checkout)
+            && request.cwd.is_some()
+        {
+            match barge::run::resolve_cwd(&prepared.checkout_dir, request.cwd.as_deref()) {
+                Ok(dir) => prepared.work_dir = dir,
+                Err(error) => {
+                    let reason = redactor.redact_str(&error.to_string());
+                    self.stream_output(handle, log_writer)(
+                        RunOutputStream::Stderr,
+                        format!("barge: {reason}\n").into_bytes(),
+                    );
+                    submodule_failure = Some(RunOutcome::Infrastructure {
+                        stage: RunStage::Syncing,
+                        reason,
+                    });
+                }
+            }
+        }
 
         let extra_mirror_dirs = &materialized.mirror_dirs;
         let run_phase = |stage: RunStage,
