@@ -372,7 +372,7 @@ impl Config {
                 let volume = barge
                     .volume(name)
                     .map_err(|e| Error::new(format!("cannot inspect runs volume: {e}")))?;
-                protected.push(volume.spec().mount.clone());
+                protected.push(volume.base());
             }
         }
         let protected: Vec<_> = protected.iter().map(|p| resolved_path(p)).collect();
@@ -397,7 +397,7 @@ impl Config {
                     .any(|p| canonical.starts_with(p) || p.starts_with(&canonical))
             {
                 return Err(Error::new(format!(
-                    "runs.mounts path {} overlaps protected config, state or volume",
+                    "runs.mounts path {} overlaps protected config, state or run volume base",
                     path.display()
                 )));
             }
@@ -841,14 +841,20 @@ mod tests {
     }
 
     #[test]
-    fn operator_mounts_cannot_expose_run_volume() {
+    fn operator_mounts_protect_run_volume_base() {
         use barge::FakeOs;
         use std::sync::Arc;
         let temp = barge::testing::TempDir::new("barged-mount-volume").unwrap();
         let volume = temp.child("volume");
+        let root_dir = "betterthanclay/.local/share/barge-runs";
+        let base = volume.join(root_dir);
+        let sibling = volume.join("betterthanclay/.cargo/bin");
+        let inside = base.join("areas");
         let account = temp.child("barge-state");
         let config = temp.child("config");
-        fs::create_dir_all(&volume).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&inside).unwrap();
         fs::create_dir_all(&config).unwrap();
         let os = Arc::new(FakeOs::with_volume(
             &volume,
@@ -858,15 +864,33 @@ mod tests {
         let barge =
             barge::Barge::open_with(&account, os, Arc::new(barge::SystemClock::new())).unwrap();
         barge
-            .register_volume(barge::VolumeRegistration::new("Builds", &volume))
+            .register_volume(barge::VolumeRegistration::new("Builds", &volume).root_dir(root_dir))
             .unwrap();
-        let doc = serde_json::json!({"listen":"127.0.0.1:0", "mode":"lan", "state_dir":temp.child("daemon"), "runs":{"volume":"Builds", "barge_state_dir":account, "mounts":[{"path":volume}]}});
+        let mut doc = serde_json::json!({
+            "listen": "127.0.0.1:0",
+            "mode": "lan",
+            "state_dir": temp.child("daemon"),
+            "runs": {
+                "volume": "Builds",
+                "barge_state_dir": account,
+                "mounts": [{"path": sibling}]
+            }
+        });
         let path = config.join("config.json");
         fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-        assert!(Config::load(&path)
-            .unwrap_err()
-            .message()
-            .contains("protected"));
+        assert!(
+            Config::load(&path).is_ok(),
+            "rejected sibling under volume mount"
+        );
+
+        for protected_path in [base, inside, volume] {
+            doc["runs"]["mounts"] = serde_json::json!([{"path":protected_path}]);
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert!(Config::load(&path)
+                .unwrap_err()
+                .message()
+                .contains("protected"));
+        }
     }
 
     #[test]

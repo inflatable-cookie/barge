@@ -372,11 +372,13 @@ completely outside the container's mount namespace. For v2, the daemon mounts th
 
 Put these fields inside `runs` and use the account's actual absolute paths.
 Mounts must exist and cannot overlap the daemon's config or state, the run
-volume, or `/`. They default to read-only and apply to every v2 container phase;
-host runs ignore them. A missing path fails the run. Preinstall pinned toolchains
-for read-only mounts. A writable rustup mount lets runs install toolchains, but
-concurrent runs share that state. Mount only paths whose contents may be exposed
-to run commands.
+volume's Barge base (its mount joined with `root_dir`), or `/`. The base itself,
+paths inside it, and its ancestors are refused; sibling paths under the same
+volume mount are allowed. Mounts default to read-only and apply to every v2
+container phase; host runs ignore them. A missing path fails the run. Preinstall
+pinned toolchains for read-only mounts. A writable rustup mount lets runs install
+toolchains, but concurrent runs share that state. Mount only paths whose
+contents may be exposed to run commands.
 
 `barged` passes `--security-opt=label=disable` so enforcing SELinux
 hosts such as Bazzite can access these bind mounts without relabeling host
