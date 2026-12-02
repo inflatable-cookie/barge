@@ -31,9 +31,11 @@ use barge_machine::{
     RUN_OUTPUT_SHA256_HEADER,
 };
 use barged::config::DEFAULT_RUN_MAX_SEED_BYTES;
+use barged::runs::git_credentials::AuditLogger;
 use barged::{
-    Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
-    PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
+    Clock, Config, Daemon, Error, GitCredentialsConfig, HostEnv, IdleInhibitor, PeerError,
+    PeerLookup, PeerNode, PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig,
+    TransitionEnd,
 };
 use sha2::{Digest, Sha256};
 
@@ -187,6 +189,35 @@ impl TestServer {
         max_seed_bytes: u64,
         image: Option<String>,
     ) -> Self {
+        Self::start_with_git_credentials(
+            runs_enabled,
+            log_retention_s,
+            host_env,
+            power,
+            outputs_max_bytes,
+            max_seed_bytes,
+            image,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_git_credentials(
+        runs_enabled: bool,
+        log_retention_s: u64,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        outputs_max_bytes: u64,
+        max_seed_bytes: u64,
+        image: Option<String>,
+        config_dir: Option<PathBuf>,
+        git_credentials: Option<GitCredentialsConfig>,
+        token_owner_uid: Option<u32>,
+        audit_log: Option<AuditLogger>,
+    ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -218,6 +249,7 @@ impl TestServer {
             git_https_rewrite: true,
             git_https_rewrite_hosts: vec!["github.com".to_string()],
             image,
+            git_credentials,
         };
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
@@ -234,6 +266,15 @@ impl TestServer {
             .with_exec_helper(PathBuf::from(env!("CARGO_BIN_EXE_barged")));
         if let Some(env) = host_env {
             run_manager = run_manager.with_host_env(env);
+        }
+        if let Some(dir) = config_dir {
+            run_manager = run_manager.with_config_dir(dir);
+        }
+        if let Some(uid) = token_owner_uid {
+            run_manager = run_manager.with_token_owner_uid(uid);
+        }
+        if let Some(logger) = audit_log {
+            run_manager = run_manager.with_audit_log(logger);
         }
         let daemon = Daemon::new(
             &config,
@@ -4507,4 +4548,690 @@ extern "C" fn entry(stack: *const usize) -> ! {
             );
         }
     }
+}
+
+fn write_fetch_fake_podman(bin_dir: &Path, argv_log: &Path) {
+    write_fake_podman(
+        bin_dir,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  image)
+    if [ "$2" = "exists" ]; then exit 0; fi
+    if [ "$2" = "inspect" ]; then echo "sha256:fetchtest012345"; exit 0; fi
+    exit 1
+    ;;
+  run)
+    for arg in "$@"; do
+      printf '%s\n' "$arg" >> "{log}"
+    done
+    printf '%s\n' "---END-RUN---" >> "{log}"
+    shift
+    workdir=""
+    helper=""
+    status_host=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
+        --name|--tmpfs) shift 2 ;;
+        --volume)
+          case "$2" in
+            *:/.barge-exec:ro) helper="${{2%:/.barge-exec:ro}}" ;;
+            *:/.barge-status) status_host="${{2%:/.barge-status}}" ;;
+          esac
+          shift 2
+          ;;
+        --env) export "$2"; shift 2 ;;
+        --workdir) workdir="$2"; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    shift
+    if [ "$1" = "/.barge-exec" ] && [ -n "$helper" ]; then
+      shift
+      sub="$1"
+      shift
+      st="$1"
+      shift
+      if [ "$st" = "/.barge-status" ] && [ -n "$status_host" ]; then
+        st="$status_host"
+      fi
+      cd "$workdir"
+      exec "$helper" "$sub" "$st" "$@"
+    fi
+    cd "$workdir"
+    exec "$@"
+    ;;
+  stop|kill|rm)
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            log = argv_log.display()
+        ),
+    );
+}
+
+#[test]
+fn fetch_phase_git_credentials_end_to_end_and_command_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_dir = TempDir::new("barged-fetch-e2e").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let config_dir = env_dir.child("barged-config");
+    let argv_log = env_dir.child("podman-argv.log");
+    let fetch_marker = env_dir.child("fetch-checked");
+    for d in [&bin_dir, &home_dir, &config_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let sentinel = "ghp_SENTINEL_E2E_TOKEN_8472";
+    let token_path = config_dir.join("git-token");
+    fs::write(&token_path, format!("{sentinel}\n")).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    write_fetch_fake_podman(&bin_dir, &argv_log);
+    // Fake `cargo` handles `cargo fetch --locked` by exercising real `git`
+    // credential resolution against the listed repo (over SSH-to-HTTPS rewrite)
+    // and against an unlisted repo (which must be refused).
+    let cargo_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "fetch" ] && [ "$2" = "--locked" ]; then
+  if [ "$CARGO_NET_GIT_FETCH_WITH_CLI" != "true" ]; then
+    echo "missing CARGO_NET_GIT_FETCH_WITH_CLI" >&2
+    exit 11
+  fi
+  if [ -n "$CARGO_NET_OFFLINE" ]; then
+    echo "CARGO_NET_OFFLINE must not be set in fetch phase" >&2
+    exit 12
+  fi
+  rewrites=$(git config --get-all url.https://github.com/.insteadOf)
+  case "$rewrites" in
+    *"ssh://git@github.com/"* ) ;;
+    * ) echo "missing ssh://git@github.com/ rewrite" >&2; exit 17 ;;
+  esac
+  out_ok=$(printf 'url=https://github.com/inflatable-cookie/praxis.git\n\n' | git credential fill)
+  rc_ok=$?
+  if [ "$rc_ok" -ne 0 ]; then
+    echo "expected listed repo credential fill to succeed" >&2
+    exit 13
+  fi
+  case "$out_ok" in
+    *"username=x-access-token"* ) ;;
+    * ) echo "missing username in credential output" >&2; exit 14 ;;
+  esac
+  case "$out_ok" in
+    *"password={sentinel}"* ) ;;
+    * ) echo "missing expected password in credential output" >&2; exit 15 ;;
+  esac
+  if printf 'url=https://github.com/inflatable-cookie/unlisted.git\n\n' | git credential fill >/dev/null 2>&1; then
+    echo "expected unlisted repo credential fill to be refused" >&2
+    exit 16
+  fi
+  echo "fetched-ok" > "{marker}"
+  exit 0
+fi
+exit 0
+"#,
+        sentinel = sentinel,
+        marker = fetch_marker.display()
+    );
+    let cargo_path = bin_dir.join("cargo");
+    fs::write(&cargo_path, cargo_script).unwrap();
+    fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let audit_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let audit_sink = Arc::clone(&audit_lines);
+    let audit: AuditLogger = Arc::new(move |line| {
+        audit_sink.lock().unwrap().push(line.to_string());
+    });
+
+    let host_env = HostEnv {
+        home: home_dir,
+        path: format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start_with_git_credentials(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+        Some(config_dir),
+        Some(GitCredentialsConfig {
+            token_file: token_path,
+            repositories: vec!["inflatable-cookie/praxis".to_string()],
+        }),
+        None,
+        Some(audit),
+    );
+
+    let fixture = GitFixture::new(&[("Cargo.lock", "# lock\nversion = 3\n")]);
+    let repo = "https://example.invalid/fetch-e2e.git";
+    let upload_req = RunUploadRequest::new(
+        "fetch-e2e-1",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/upload",
+        Some(&serde_json::to_vec(&upload_req).unwrap()),
+    );
+    assert_eq!(status, 200);
+
+    let start_req = RunStartRequest::new(
+        "fetch-e2e-1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "env; echo command-done".to_string(),
+        ],
+        BTreeMap::new(),
+        20_000,
+        0,
+        RunOwner::Worktree("wt-fetch-e2e".to_string()),
+    );
+    let (status, body) = server.post_json("/v1/runs/start", &start_req);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (stream_status, events) = server.stream_events(&started.stream_path);
+    assert_eq!(stream_status, 200);
+
+    let finished = events
+        .iter()
+        .find_map(|e| match &e.event {
+            RunStreamEventKind::Finished { result } => Some((**result).clone()),
+            _ => None,
+        })
+        .expect("stream ends with Finished");
+    let stages: Vec<RunStage> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunStreamEventKind::Stage { stage } => Some(*stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            RunStage::Syncing,
+            RunStage::Toolchain,
+            RunStage::Fetching,
+            RunStage::Running
+        ],
+        "outcome: {:?}",
+        finished.outcome
+    );
+    assert_eq!(finished.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(
+        fs::read_to_string(&fetch_marker).unwrap().trim(),
+        "fetched-ok"
+    );
+
+    let (status, log_body) = server.request("GET", &finished.log.location, None);
+    assert_eq!(status, 200);
+    let log_doc: RunLogResponse = serde_json::from_str(&log_body).unwrap();
+    let log_text = String::from_utf8(base64::decode(&log_doc.content_base64).unwrap()).unwrap();
+    assert!(log_text.contains("CARGO_NET_OFFLINE=true"), "{log_text}");
+    assert!(log_text.contains("command-done"), "{log_text}");
+    assert!(
+        !log_text.contains(sentinel),
+        "token must never appear in run log: {log_text}"
+    );
+    assert!(
+        !log_text.contains("credential.helper"),
+        "command phase must have no credential helper configured: {log_text}"
+    );
+
+    let recorded = fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        !recorded.contains(sentinel),
+        "token must never appear in podman argv/env: {recorded}"
+    );
+    let cmd_block = recorded
+        .split("---END-RUN---")
+        .find(|block| block.contains("barge-run-cmd-fetch-e2e-1"))
+        .expect("command container invocation recorded");
+    assert!(
+        cmd_block.contains("CARGO_NET_OFFLINE=true"),
+        "CARGO_NET_OFFLINE must be set in command container env: {cmd_block}"
+    );
+    assert!(
+        !cmd_block.contains("credential.helper") && !cmd_block.contains(".sock"),
+        "command container must not carry credential helper or cred socket: {cmd_block}"
+    );
+
+    let result_json = serde_json::to_string(&finished).unwrap();
+    assert!(!result_json.contains(sentinel));
+
+    let audit_recorded = audit_lines.lock().unwrap();
+    assert!(
+        audit_recorded.iter().any(|l| l.contains("run=fetch-e2e-1")
+            && l.contains("inflatable-cookie/praxis")
+            && l.contains("decision=allowed")),
+        "expected allowed audit line: {audit_recorded:?}"
+    );
+    assert!(
+        audit_recorded.iter().any(|l| l.contains("run=fetch-e2e-1")
+            && l.contains("inflatable-cookie/unlisted")
+            && l.contains("decision=refused")),
+        "expected refused audit line: {audit_recorded:?}"
+    );
+    for line in audit_recorded.iter() {
+        assert!(
+            !line.contains(sentinel),
+            "token leaked to audit log: {line}"
+        );
+    }
+}
+
+#[test]
+fn fetch_phase_failure_reports_at_fetching_and_scrubs_token_from_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_dir = TempDir::new("barged-fetch-fail").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let config_dir = env_dir.child("barged-config");
+    let argv_log = env_dir.child("podman-argv.log");
+    let cmd_ran = env_dir.child("command-ran");
+    for d in [&bin_dir, &home_dir, &config_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let sentinel = "ghp_SENTINEL_FAIL_SCRUB_5555";
+    let token_path = config_dir.join("git-token");
+    fs::write(&token_path, format!("{sentinel}\n")).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    write_fetch_fake_podman(&bin_dir, &argv_log);
+    let cargo_script = format!(
+        r#"#!/bin/sh
+echo "fatal: remote git error containing {sentinel} inside stderr" >&2
+exit 128
+"#
+    );
+    let cargo_path = bin_dir.join("cargo");
+    fs::write(&cargo_path, cargo_script).unwrap();
+    fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_env = HostEnv {
+        home: home_dir,
+        path: format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start_with_git_credentials(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+        Some(config_dir),
+        Some(GitCredentialsConfig {
+            token_file: token_path,
+            repositories: vec!["inflatable-cookie/praxis".to_string()],
+        }),
+        None,
+        None,
+    );
+
+    let fixture = GitFixture::new(&[("Cargo.lock", "# lock\nversion = 3\n")]);
+    let repo = "https://example.invalid/fetch-fail.git";
+    let upload_req = RunUploadRequest::new(
+        "fetch-fail-1",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    assert_eq!(
+        server
+            .request(
+                "POST",
+                "/v1/runs/upload",
+                Some(&serde_json::to_vec(&upload_req).unwrap()),
+            )
+            .0,
+        200
+    );
+
+    let start_req = RunStartRequest::new(
+        "fetch-fail-1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec!["touch".to_string(), cmd_ran.to_string_lossy().into_owned()],
+        BTreeMap::new(),
+        20_000,
+        0,
+        RunOwner::Worktree("wt-fetch-fail".to_string()),
+    );
+    let result = run_and_wait(&server, &start_req);
+    assert!(
+        !cmd_ran.exists(),
+        "command must not run after fetch failure"
+    );
+
+    match &result.outcome {
+        RunOutcome::Infrastructure { stage, reason } => {
+            assert_eq!(*stage, RunStage::Fetching);
+            assert!(reason.contains("[REDACTED]"), "reason: {reason}");
+            assert!(
+                !reason.contains(sentinel),
+                "token leaked in reason: {reason}"
+            );
+        }
+        other => panic!("expected Fetching Infrastructure failure, got {other:?}"),
+    }
+
+    let (status, log_body) = server.request("GET", &result.log.location, None);
+    assert_eq!(status, 200);
+    let log_doc: RunLogResponse = serde_json::from_str(&log_body).unwrap();
+    let log_text = String::from_utf8(base64::decode(&log_doc.content_base64).unwrap()).unwrap();
+    assert!(
+        log_text.contains("fatal: remote git error containing [REDACTED]"),
+        "{log_text}"
+    );
+    assert!(
+        !log_text.contains(sentinel),
+        "token leaked in run log: {log_text}"
+    );
+}
+
+#[test]
+fn wrong_mode_owner_or_location_disables_git_credentials_and_runs_carry_on() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_dir = TempDir::new("barged-cred-disabled").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let config_dir = env_dir.child("barged-config");
+    let argv_log = env_dir.child("podman-argv.log");
+    for d in [&bin_dir, &home_dir, &config_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_fetch_fake_podman(&bin_dir, &argv_log);
+
+    let sentinel = "ghp_SENTINEL_DISABLED_1111";
+    let bad_mode_file = config_dir.join("bad-mode-token");
+    fs::write(&bad_mode_file, format!("{sentinel}\n")).unwrap();
+    fs::set_permissions(&bad_mode_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let good_file = config_dir.join("good-token");
+    fs::write(&good_file, format!("{sentinel}\n")).unwrap();
+    fs::set_permissions(&good_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let outside_file = env_dir.child("outside-token");
+    fs::write(&outside_file, format!("{sentinel}\n")).unwrap();
+    fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    struct DisabledCase<'a> {
+        label: &'a str,
+        token_file: PathBuf,
+        image: Option<String>,
+        owner_uid: Option<u32>,
+        expected_log: &'a str,
+    }
+
+    let cases = [
+        DisabledCase {
+            label: "wrong-mode",
+            token_file: bad_mode_file,
+            image: Some("localhost/barge-run:fedora45".to_string()),
+            owner_uid: None,
+            expected_log: "expected 0600",
+        },
+        DisabledCase {
+            label: "wrong-owner",
+            token_file: good_file.clone(),
+            image: Some("localhost/barge-run:fedora45".to_string()),
+            owner_uid: Some(999_999_999),
+            expected_log: "owned by uid",
+        },
+        DisabledCase {
+            label: "outside-config-dir",
+            token_file: outside_file,
+            image: Some("localhost/barge-run:fedora45".to_string()),
+            owner_uid: None,
+            expected_log: "inside barged config directory",
+        },
+        DisabledCase {
+            label: "without-image",
+            token_file: good_file,
+            image: None,
+            owner_uid: None,
+            expected_log: "runs.image is not configured",
+        },
+    ];
+
+    let fixture = GitFixture::new(&[("Cargo.lock", "# lock\nversion = 3\n")]);
+    for (
+        idx,
+        DisabledCase {
+            label,
+            token_file,
+            image,
+            owner_uid,
+            expected_log,
+        },
+    ) in cases.into_iter().enumerate()
+    {
+        let audit_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let audit_sink = Arc::clone(&audit_lines);
+        let audit: AuditLogger = Arc::new(move |line| {
+            audit_sink.lock().unwrap().push(line.to_string());
+        });
+        let host_env = HostEnv {
+            home: home_dir.clone(),
+            path: format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+            user: "tester".to_string(),
+        };
+        let server = TestServer::start_with_git_credentials(
+            true,
+            3600,
+            Some(host_env),
+            Arc::new(NoPower),
+            1 << 30,
+            DEFAULT_RUN_MAX_SEED_BYTES,
+            image,
+            Some(config_dir.clone()),
+            Some(GitCredentialsConfig {
+                token_file,
+                repositories: vec!["inflatable-cookie/praxis".to_string()],
+            }),
+            owner_uid,
+            Some(audit),
+        );
+
+        let logs = audit_lines.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("git_credentials disabled") && l.contains(expected_log)),
+            "case {label}: expected startup log containing {expected_log:?}, got {logs:?}"
+        );
+        for line in &logs {
+            assert!(!line.contains(sentinel));
+        }
+
+        let repo = format!("https://example.invalid/disabled-{idx}.git");
+        let run_id = format!("disabled-{idx}");
+        let upload_req =
+            RunUploadRequest::new(&run_id, &repo, Some(base64::encode(&fixture.bundle)), None);
+        assert_eq!(
+            server
+                .request(
+                    "POST",
+                    "/v1/runs/upload",
+                    Some(&serde_json::to_vec(&upload_req).unwrap()),
+                )
+                .0,
+            200
+        );
+
+        let start_req = RunStartRequest::new(
+            &run_id,
+            &repo,
+            &fixture.head,
+            &fixture.tree,
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "test -z \"$CARGO_NET_OFFLINE\" && echo carried-on".to_string(),
+            ],
+            BTreeMap::new(),
+            15_000,
+            0,
+            RunOwner::Worktree(format!("wt-disabled-{idx}")),
+        );
+        let (status, body) = server.post_json("/v1/runs/start", &start_req);
+        assert_eq!(status, 202, "{body}");
+        let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+        let (stream_status, events) = server.stream_events(&started.stream_path);
+        assert_eq!(stream_status, 200);
+        let stages: Vec<RunStage> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                RunStreamEventKind::Stage { stage } => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !stages.contains(&RunStage::Fetching),
+            "case {label}: Fetching must not run when disabled: {stages:?}"
+        );
+        let finished = events
+            .iter()
+            .find_map(|e| match &e.event {
+                RunStreamEventKind::Finished { result } => Some((**result).clone()),
+                _ => None,
+            })
+            .expect("Finished event");
+        assert_eq!(finished.outcome, RunOutcome::Exited { code: 0 });
+    }
+}
+
+#[test]
+fn no_cargo_lock_skips_fetch_phase_and_does_not_set_offline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env_dir = TempDir::new("barged-no-lock").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let config_dir = env_dir.child("barged-config");
+    let argv_log = env_dir.child("podman-argv.log");
+    for d in [&bin_dir, &home_dir, &config_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_fetch_fake_podman(&bin_dir, &argv_log);
+
+    let token_path = config_dir.join("git-token");
+    fs::write(&token_path, "ghp_SENTINEL_NO_LOCK_2222\n").unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let host_env = HostEnv {
+        home: home_dir,
+        path: format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start_with_git_credentials(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+        Some(config_dir),
+        Some(GitCredentialsConfig {
+            token_file: token_path,
+            repositories: vec!["inflatable-cookie/praxis".to_string()],
+        }),
+        None,
+        None,
+    );
+
+    let fixture = GitFixture::new(&[("README.md", "no Cargo.lock here\n")]);
+    let repo = "https://example.invalid/no-lock.git";
+    let upload_req = RunUploadRequest::new(
+        "no-lock-1",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    assert_eq!(
+        server
+            .request(
+                "POST",
+                "/v1/runs/upload",
+                Some(&serde_json::to_vec(&upload_req).unwrap()),
+            )
+            .0,
+        200
+    );
+
+    let start_req = RunStartRequest::new(
+        "no-lock-1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "test -z \"$CARGO_NET_OFFLINE\" && echo ok".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-no-lock".to_string()),
+    );
+    let (status, body) = server.post_json("/v1/runs/start", &start_req);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (stream_status, events) = server.stream_events(&started.stream_path);
+    assert_eq!(stream_status, 200);
+    let stages: Vec<RunStage> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            RunStreamEventKind::Stage { stage } => Some(*stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        vec![RunStage::Syncing, RunStage::Toolchain, RunStage::Running]
+    );
+    let finished = events
+        .iter()
+        .find_map(|e| match &e.event {
+            RunStreamEventKind::Finished { result } => Some((**result).clone()),
+            _ => None,
+        })
+        .expect("Finished event");
+    assert_eq!(finished.outcome, RunOutcome::Exited { code: 0 });
 }

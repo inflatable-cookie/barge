@@ -27,7 +27,7 @@ pub mod state;
 pub mod tailnet;
 
 pub use config::{
-    AuthMode, Config, RunsConfig, Serving, TailnetListen, TailscaleConfig,
+    AuthMode, Config, GitCredentialsConfig, RunsConfig, Serving, TailnetListen, TailscaleConfig,
     DEFAULT_RUN_LOG_RETENTION_S,
 };
 #[cfg(target_os = "linux")]

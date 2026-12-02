@@ -4,6 +4,7 @@
 mod archive;
 pub mod exec;
 mod git;
+pub mod git_credentials;
 mod logs;
 mod outputs;
 pub(crate) mod registry;
@@ -33,9 +34,12 @@ use barge_machine::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::config::RunsConfig;
+use crate::config::{GitCredentialsConfig, RunsConfig};
 use crate::runs::archive::ArchiveBody;
 use crate::runs::exec::{ContainerPhase, ContainerRun, HostEnv, ToolchainFailure};
+use crate::runs::git_credentials::{
+    scrub_str, AuditLogger, CredentialServer, GitCredentialsPolicy,
+};
 use crate::runs::logs::{LogStore, LogWriter};
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
 use crate::{Clock, IdleInhibitor, PowerController};
@@ -65,6 +69,7 @@ struct StageFailure {
     stage: RunStage,
     reason: String,
     tree: String,
+    toolchain: Option<String>,
     area: Option<AreaUse>,
 }
 
@@ -105,6 +110,7 @@ impl StageFailure {
             stage: RunStage::Syncing,
             reason: reason.into(),
             tree: String::new(),
+            toolchain: None,
             area: None,
         }
     }
@@ -118,6 +124,22 @@ impl StageFailure {
             stage: RunStage::Toolchain,
             reason: reason.into(),
             tree,
+            toolchain: None,
+            area,
+        }
+    }
+
+    fn fetching(
+        reason: impl Into<String>,
+        tree: String,
+        toolchain: Option<String>,
+        area: Option<AreaUse>,
+    ) -> Self {
+        Self {
+            stage: RunStage::Fetching,
+            reason: reason.into(),
+            tree,
+            toolchain,
             area,
         }
     }
@@ -137,6 +159,11 @@ pub struct RunManager {
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
+    config_dir: Option<PathBuf>,
+    git_credentials: Option<GitCredentialsConfig>,
+    active_git_credentials: Mutex<Option<GitCredentialsPolicy>>,
+    token_owner_uid_override: Option<u32>,
+    audit_log: AuditLogger,
     resolved_image: Mutex<Option<RunImage>>,
     exec_helper: PathBuf,
     clock: Arc<dyn Clock>,
@@ -155,6 +182,7 @@ impl fmt::Debug for RunManager {
             .field("git_https_rewrite", &self.git_https_rewrite)
             .field("git_https_rewrite_hosts", &self.git_https_rewrite_hosts)
             .field("image", &self.image)
+            .field("git_credentials_enabled", &self.git_credentials_enabled())
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +201,11 @@ impl RunManager {
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
+            config_dir: None,
+            git_credentials: config.git_credentials.clone(),
+            active_git_credentials: Mutex::new(None),
+            token_owner_uid_override: None,
+            audit_log: git_credentials::default_audit_logger(),
             resolved_image: Mutex::new(None),
             exec_helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("barged")),
             clock,
@@ -184,7 +217,9 @@ impl RunManager {
 
     /// Validate runtime prerequisites at daemon startup. When `runs.enabled`
     /// and `runs.image` are both set, verifies the image exists in podman and
-    /// records its image ID for `/v1/state`.
+    /// records its image ID for `/v1/state`. Also validates `runs.git_credentials`
+    /// when configured; if invalid or without `runs.image`, logs why and keeps
+    /// the credential feature disabled so runs carry on without it.
     pub fn validate_startup(&self) -> crate::Result<()> {
         if !self.enabled {
             return Ok(());
@@ -193,7 +228,40 @@ impl RunManager {
             let info = exec::validate_image(&self.host_env, image)?;
             *lock(&self.resolved_image) = Some(info);
         }
+        self.validate_git_credentials_startup();
         Ok(())
+    }
+
+    fn validate_git_credentials_startup(&self) {
+        *lock(&self.active_git_credentials) = None;
+        let Some(creds) = &self.git_credentials else {
+            return;
+        };
+        if self.image.is_none() {
+            (self.audit_log)("barged: git_credentials disabled: runs.image is not configured");
+            return;
+        }
+        let expected_uid = self
+            .token_owner_uid_override
+            .unwrap_or_else(git_credentials::current_euid);
+        match git_credentials::resolve_and_validate(
+            creds,
+            self.config_dir.as_deref(),
+            &self.host_env.home,
+            expected_uid,
+        ) {
+            Ok(policy) => {
+                *lock(&self.active_git_credentials) = Some(policy);
+            }
+            Err(error) => {
+                (self.audit_log)(&format!("barged: git_credentials disabled: {error}"));
+            }
+        }
+    }
+
+    /// Whether fetch-phase-only Git credentials are active after startup checks.
+    pub fn git_credentials_enabled(&self) -> bool {
+        lock(&self.active_git_credentials).is_some()
     }
 
     /// The configured remote-run podman image and its inspected ID, when
@@ -252,6 +320,24 @@ impl RunManager {
     /// `__exec-wait` (tests pass `CARGO_BIN_EXE_barged`).
     pub fn with_exec_helper(mut self, path: PathBuf) -> Self {
         self.exec_helper = path;
+        self
+    }
+
+    /// Set the daemon config directory used to validate `runs.git_credentials.token_file`.
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.config_dir = Some(dir);
+        self
+    }
+
+    /// Override the expected owner UID for `runs.git_credentials.token_file` (for tests).
+    pub fn with_token_owner_uid(mut self, uid: u32) -> Self {
+        self.token_owner_uid_override = Some(uid);
+        self
+    }
+
+    /// Override the journal audit log sink (for tests).
+    pub fn with_audit_log(mut self, logger: AuditLogger) -> Self {
+        self.audit_log = logger;
         self
     }
 
@@ -654,7 +740,7 @@ impl RunManager {
                     reason: failure.reason,
                 },
                 tree: failure.tree,
-                toolchain: None,
+                toolchain: failure.toolchain,
                 area: failure.area,
                 outputs: missing_outputs(&request.outputs),
             },
@@ -786,6 +872,7 @@ impl RunManager {
                 stage: RunStage::Syncing,
                 reason: "run staged a tree archive but requested a mirror checkout".to_string(),
                 tree: String::new(),
+                toolchain: None,
                 area: area_use(&builds_area, &build_root.id),
             });
         }
@@ -798,6 +885,7 @@ impl RunManager {
                         request.request_id
                     ),
                     tree: String::new(),
+                    toolchain: None,
                     area: area_use(&builds_area, &build_root.id),
                 })?;
                 let tree = git::sync_archive_checkout(
@@ -813,6 +901,7 @@ impl RunManager {
                     stage: RunStage::Syncing,
                     reason: e.to_string(),
                     tree: String::new(),
+                    toolchain: None,
                     area: area_use(&builds_area, &build_root.id),
                 })?;
                 (tree, None)
@@ -841,6 +930,7 @@ impl RunManager {
                     stage: RunStage::Syncing,
                     reason: e.to_string(),
                     tree: String::new(),
+                    toolchain: None,
                     area: area_use(&builds_area, &build_root.id),
                 })?;
                 (tree, Some(mirror_root.path))
@@ -858,6 +948,7 @@ impl RunManager {
             stage: RunStage::Syncing,
             reason: e.to_string(),
             tree: verified_tree.clone(),
+            toolchain: None,
             area: area_use(&builds_area, &build_root.id),
         })?;
 
@@ -934,6 +1025,7 @@ impl RunManager {
                     shared_cargo_home: cargo_home,
                     mirror_dir: mirror_dir.as_deref(),
                     exec_helper: &self.exec_helper,
+                    cred_socket: None,
                 });
         let command_container =
             self.image
@@ -947,6 +1039,7 @@ impl RunManager {
                     shared_cargo_home: cargo_home,
                     mirror_dir: mirror_dir.as_deref(),
                     exec_helper: &self.exec_helper,
+                    cred_socket: None,
                 });
 
         if handle.cancel_flag().load(Ordering::SeqCst) {
@@ -997,7 +1090,59 @@ impl RunManager {
             }
         };
 
+        let active_policy = lock(&self.active_git_credentials).clone();
+        let has_cargo_lock =
+            fs::symlink_metadata(checkout_dir.join("Cargo.lock")).is_ok_and(|meta| meta.is_file());
+        let did_fetch = if let (Some(policy), Some(image), Some(cargo_home), true) = (
+            active_policy,
+            self.image.as_deref(),
+            shared_cargo_home.as_deref(),
+            has_cargo_lock,
+        ) {
+            let remaining_budget = total_budget.saturating_sub(budget_started.elapsed());
+            match self.run_fetch_phase(FetchInput {
+                request,
+                policy: &policy,
+                image,
+                build_root: &build_root_path,
+                cargo_home,
+                checkout_dir: &checkout_dir,
+                mirror_dir: mirror_dir.as_deref(),
+                run_env: &run_env,
+                remaining_budget,
+                handle,
+                log_writer,
+            }) {
+                Ok(FetchPhaseOutcome::Completed) => true,
+                Ok(FetchPhaseOutcome::Cancelled) => {
+                    drop(build_hold);
+                    return Ok(PipelineOutput {
+                        outcome: RunOutcome::Cancelled,
+                        tree: verified_tree,
+                        toolchain,
+                        area: area_use(&builds_area, &build_root_id),
+                        outputs: missing_outputs(&request.outputs),
+                    });
+                }
+                Err(reason) => {
+                    drop(build_hold);
+                    return Err(StageFailure::fetching(
+                        reason,
+                        verified_tree,
+                        toolchain,
+                        area_use(&builds_area, &build_root_id),
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+
         let remaining_budget = total_budget.saturating_sub(budget_started.elapsed());
+        let mut command_env = run_env;
+        if did_fetch {
+            command_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+        }
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
@@ -1010,20 +1155,17 @@ impl RunManager {
         let outcome = exec::run_command(
             &checkout_dir,
             &request.command,
-            &run_env,
+            &command_env,
             remaining_budget,
             handle.cancel_flag(),
             command_container.as_ref(),
             move |stream: RunOutputStream, bytes: Vec<u8>| {
-                if let Some(writer) = lock(&writer_for_output).as_mut() {
-                    writer.append(&bytes);
-                }
-                handle_for_output.push_event(
-                    clock_for_output.now_unix_ms(),
-                    RunStreamEventKind::Output {
-                        stream,
-                        data_base64: base64::encode(&bytes),
-                    },
+                append_stream_output(
+                    &writer_for_output,
+                    &handle_for_output,
+                    &clock_for_output,
+                    stream,
+                    &bytes,
                 );
             },
         );
@@ -1041,6 +1183,196 @@ impl RunManager {
             outputs,
         })
     }
+
+    fn run_fetch_phase(
+        &self,
+        input: FetchInput<'_>,
+    ) -> std::result::Result<FetchPhaseOutcome, String> {
+        let FetchInput {
+            request,
+            policy,
+            image,
+            build_root,
+            cargo_home,
+            checkout_dir,
+            mirror_dir,
+            run_env,
+            remaining_budget,
+            handle,
+            log_writer,
+        } = input;
+
+        if handle.cancel_flag().load(Ordering::SeqCst) {
+            return Ok(FetchPhaseOutcome::Cancelled);
+        }
+
+        handle.push_event(
+            self.clock.now_unix_ms(),
+            RunStreamEventKind::Stage {
+                stage: RunStage::Fetching,
+            },
+        );
+
+        let token = git_credentials::read_validated_token(policy).map_err(|error| {
+            let line = format!("barge: {error}\n");
+            append_stream_output(
+                log_writer,
+                handle,
+                &self.clock,
+                RunOutputStream::Stderr,
+                line.as_bytes(),
+            );
+            error.to_string()
+        })?;
+
+        let cred_server = CredentialServer::start(
+            request.request_id.clone(),
+            token.clone(),
+            policy.repositories.clone(),
+            build_root,
+            Arc::clone(&self.audit_log),
+        )
+        .map_err(|error| error.to_string())?;
+
+        let fetch_container = ContainerRun {
+            image,
+            name: exec::container_name(&request.request_id, ContainerPhase::Fetching),
+            host_env: &self.host_env,
+            build_root,
+            shared_cargo_home: cargo_home,
+            mirror_dir,
+            exec_helper: &self.exec_helper,
+            cred_socket: Some(cred_server.socket_path()),
+        };
+
+        let helper_path = exec::prepare_exec_helper(&fetch_container)
+            .map_err(|error| scrub_str(error.message(), token.as_str()))?;
+        let fetch_env = build_fetch_env(run_env, &helper_path, cred_server.socket_path())
+            .map_err(|error| scrub_str(error.message(), token.as_str()))?;
+
+        let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let err_capture = Arc::clone(&stderr_buf);
+        let clock_for_output = Arc::clone(&self.clock);
+        let handle_for_output = Arc::clone(handle);
+        let writer_for_output = Arc::clone(log_writer);
+        let fetch_argv = vec![
+            "cargo".to_string(),
+            "fetch".to_string(),
+            "--locked".to_string(),
+        ];
+
+        let outcome = exec::run_command_with_redaction(
+            checkout_dir,
+            &fetch_argv,
+            &fetch_env,
+            remaining_budget,
+            handle.cancel_flag(),
+            Some(&fetch_container),
+            Some(token.as_bytes()),
+            move |stream: RunOutputStream, bytes: Vec<u8>| {
+                append_stream_output(
+                    &writer_for_output,
+                    &handle_for_output,
+                    &clock_for_output,
+                    stream,
+                    &bytes,
+                );
+                if matches!(stream, RunOutputStream::Stderr) {
+                    const MAX_STDERR_CAPTURE: usize = 32 * 1024;
+                    let mut guard = lock(&err_capture);
+                    if guard.len() < MAX_STDERR_CAPTURE {
+                        let room = MAX_STDERR_CAPTURE - guard.len();
+                        guard.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    }
+                }
+            },
+        );
+        drop(cred_server);
+
+        match outcome {
+            RunOutcome::Exited { code: 0 } => Ok(FetchPhaseOutcome::Completed),
+            RunOutcome::Cancelled => Ok(FetchPhaseOutcome::Cancelled),
+            RunOutcome::BudgetExpired => {
+                Err("cargo fetch --locked exceeded run budget".to_string())
+            }
+            RunOutcome::Exited { code } => {
+                let captured = lock(&stderr_buf);
+                let detail = String::from_utf8_lossy(&captured).trim().to_string();
+                let clean = scrub_str(&detail, token.as_str());
+                if clean.is_empty() {
+                    Err(format!("cargo fetch --locked failed with exit code {code}"))
+                } else {
+                    Err(format!("cargo fetch --locked failed: {clean}"))
+                }
+            }
+            RunOutcome::Signalled { signal } => Err(format!(
+                "cargo fetch --locked terminated by signal {signal}"
+            )),
+            RunOutcome::Infrastructure { reason, .. } => Err(scrub_str(&reason, token.as_str())),
+        }
+    }
+}
+
+struct FetchInput<'a> {
+    request: &'a RunStartRequest,
+    policy: &'a GitCredentialsPolicy,
+    image: &'a str,
+    build_root: &'a Path,
+    cargo_home: &'a Path,
+    checkout_dir: &'a Path,
+    mirror_dir: Option<&'a Path>,
+    run_env: &'a BTreeMap<String, String>,
+    remaining_budget: Duration,
+    handle: &'a Arc<RunHandle>,
+    log_writer: &'a Arc<Mutex<Option<LogWriter>>>,
+}
+
+enum FetchPhaseOutcome {
+    Completed,
+    Cancelled,
+}
+
+fn build_fetch_env(
+    run_env: &BTreeMap<String, String>,
+    helper_path: &Path,
+    cred_socket: &Path,
+) -> crate::Result<BTreeMap<String, String>> {
+    let mut env = run_env.clone();
+    env.insert(
+        "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
+        "true".to_string(),
+    );
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.remove("CARGO_NET_OFFLINE");
+    let helper_cmd = git_credentials::helper_command(helper_path, cred_socket)?;
+    exec::append_git_config(
+        &mut env,
+        &[
+            ("credential.helper".to_string(), String::new()),
+            ("credential.useHttpPath".to_string(), "true".to_string()),
+            ("credential.helper".to_string(), helper_cmd),
+        ],
+    )?;
+    Ok(env)
+}
+
+fn append_stream_output(
+    log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    handle: &Arc<RunHandle>,
+    clock: &Arc<dyn Clock>,
+    stream: RunOutputStream,
+    bytes: &[u8],
+) {
+    if let Some(writer) = lock(log_writer).as_mut() {
+        writer.append(bytes);
+    }
+    handle.push_event(
+        clock.now_unix_ms(),
+        RunStreamEventKind::Output {
+            stream,
+            data_base64: base64::encode(bytes),
+        },
+    );
 }
 
 /// Collects the request's declared outputs from the finished checkout. Without

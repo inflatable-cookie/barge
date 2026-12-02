@@ -348,6 +348,7 @@ pub enum RunStage {
     Waking,
     Syncing,
     Toolchain,
+    Fetching,
     Running,
 }
 
