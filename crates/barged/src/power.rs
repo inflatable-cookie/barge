@@ -11,13 +11,31 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use barge::run::UserActivitySource;
 use barge_machine::{Pending, PowerActionKind, MAX_POWER_DELAY_S};
 
 use crate::{Error, Result};
+
+/// A user-activity reading and the evidence used to classify it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserActivity {
+    /// Whether a seated graphical user is active, when known.
+    pub user_active: Option<bool>,
+    /// Evidence source for the reading.
+    pub source: UserActivitySource,
+}
+
+impl UserActivity {
+    fn unknown() -> Self {
+        Self::default()
+    }
+}
 
 /// What the daemon performs when a countdown fires, and the idle-sleep lock it
 /// can hold while a run is active.
@@ -43,6 +61,20 @@ pub trait PowerBackend: Send + Sync + 'static {
     /// unreachable logind).
     fn user_active(&self) -> Option<bool> {
         None
+    }
+
+    /// User activity with the source used to classify it. Backends that only
+    /// implement the older `user_active` hook are treated as logind sources.
+    fn user_activity(&self) -> UserActivity {
+        let user_active = self.user_active();
+        UserActivity {
+            user_active,
+            source: if user_active.is_some() {
+                UserActivitySource::Logind
+            } else {
+                UserActivitySource::Unknown
+            },
+        }
     }
 }
 
@@ -407,7 +439,12 @@ impl PowerController {
 
     /// Whether a seated graphical session is active, unlocked and not idle.
     pub fn user_active(&self) -> Option<bool> {
-        self.backend.user_active()
+        self.backend.user_activity().user_active
+    }
+
+    /// Whether a seated graphical user is active, including its evidence source.
+    pub fn user_activity(&self) -> UserActivity {
+        self.backend.user_activity()
     }
 
     /// Fire the pending action if its deadline has passed, and say which one
@@ -805,56 +842,75 @@ impl PowerBackend for Logind {
     }
 
     fn user_active(&self) -> Option<bool> {
-        let connection = zbus::blocking::Connection::system().ok()?;
-        let reply = connection
-            .call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some(LOGIND_MANAGER),
-                "ListSessions",
-                &(),
-            )
-            .ok()?;
-        let sessions: Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)> =
-            reply.body().deserialize().ok()?;
-        // SAFETY: geteuid has no preconditions and returns this process's effective UID.
-        let own_uid = unsafe { libc::geteuid() };
-        let mut observed = Vec::new();
-        for (_id, uid, _user, seat, path) in sessions {
-            if seat.is_empty() {
-                continue;
-            }
-            let Ok(props_reply) = connection.call_method(
-                Some("org.freedesktop.login1"),
-                path.as_str(),
-                Some("org.freedesktop.DBus.Properties"),
-                "GetAll",
-                &("org.freedesktop.login1.Session",),
-            ) else {
-                observed.push(None);
-                continue;
-            };
-            let Ok(props): std::result::Result<
-                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-                _,
-            > = props_reply.body().deserialize() else {
-                observed.push(None);
-                continue;
-            };
-            observed.push(Some(ObservedSession {
-                session_type: props
-                    .get("Type")
-                    .and_then(|v| <&str>::try_from(v).ok())
-                    .map(str::to_owned),
-                active: props.get("Active").and_then(|v| bool::try_from(v).ok()),
-                idle_hint: props.get("IdleHint").and_then(|v| bool::try_from(v).ok()),
-                locked_hint: props.get("LockedHint").and_then(|v| bool::try_from(v).ok()),
-                own_user: uid == own_uid,
-            }));
-        }
-        evaluate_user_active(&observed, mutter_idle_time_ms)
+        sample_logind_user_activity().user_active
+    }
+
+    fn user_activity(&self) -> UserActivity {
+        sample_logind_user_activity()
     }
 }
+
+#[cfg(target_os = "linux")]
+fn sample_logind_user_activity() -> UserActivity {
+    let Ok(connection) = zbus::blocking::Connection::system() else {
+        return UserActivity::unknown();
+    };
+    let Ok(reply) = connection.call_method(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1",
+        Some(LOGIND_MANAGER),
+        "ListSessions",
+        &(),
+    ) else {
+        return UserActivity::unknown();
+    };
+    let Ok(sessions): std::result::Result<
+        Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)>,
+        _,
+    > = reply.body().deserialize() else {
+        return UserActivity::unknown();
+    };
+    // SAFETY: geteuid has no preconditions and returns this process's effective UID.
+    let own_uid = unsafe { libc::geteuid() };
+    let mut observed = Vec::new();
+    for (_id, uid, _user, seat, path) in sessions {
+        if seat.is_empty() {
+            continue;
+        }
+        let Ok(props_reply) = connection.call_method(
+            Some("org.freedesktop.login1"),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &(LOGIND_SESSION,),
+        ) else {
+            observed.push(None);
+            continue;
+        };
+        let Ok(props): std::result::Result<
+            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            _,
+        > = props_reply.body().deserialize() else {
+            observed.push(None);
+            continue;
+        };
+        observed.push(Some(ObservedSession {
+            session_type: props
+                .get("Type")
+                .and_then(|v| <&str>::try_from(v).ok())
+                .map(str::to_owned),
+            active: props.get("Active").and_then(|v| bool::try_from(v).ok()),
+            locked_hint: props.get("LockedHint").and_then(|v| bool::try_from(v).ok()),
+            own_user: uid == own_uid,
+        }));
+    }
+    evaluate_user_activity(&observed, || {
+        (mutter_idle_time_ms(), system_resume_observation())
+    })
+}
+
+#[cfg(target_os = "linux")]
+const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
 
 /// Query GNOME Mutter's `IdleMonitor` on the user session bus for real input
 /// idle time in milliseconds. Returns `None` when Mutter or the session bus is
@@ -881,13 +937,94 @@ fn mutter_idle_time_ms() -> Option<u64> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const USER_ACTIVE_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
 
+/// Timing tolerance for Mutter's idle counter around resume (2 seconds).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const RESUME_IDLE_SLACK_MS: u64 = 2_000;
+
+/// Whether the process can compare its current idle counter with a known resume.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeObservation {
+    /// The clock sample failed, so activity from a low idle value is unknown.
+    Unavailable,
+    /// No resume has been observed since this daemon began sampling.
+    NotSeen,
+    /// Time elapsed since the most recently observed resume.
+    Since(Duration),
+}
+
+/// Small state seam for recognizing suspend time from the two Linux clocks.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Default)]
+pub(crate) struct ResumeTracker {
+    previous_suspended: Option<Duration>,
+    resumed_at: Option<Duration>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+impl ResumeTracker {
+    /// Record the current CLOCK_BOOTTIME and CLOCK_MONOTONIC readings.
+    pub(crate) fn observe(&mut self, boottime: Duration, monotonic: Duration) -> ResumeObservation {
+        let suspended = boottime.saturating_sub(monotonic);
+        let Some(previous) = self.previous_suspended else {
+            self.previous_suspended = Some(suspended);
+            return ResumeObservation::NotSeen;
+        };
+        if suspended > previous {
+            self.previous_suspended = Some(suspended);
+            self.resumed_at = Some(monotonic);
+        } else {
+            self.previous_suspended = Some(previous.max(suspended));
+        }
+        self.resumed_at
+            .map(|resumed| ResumeObservation::Since(monotonic.saturating_sub(resumed)))
+            .unwrap_or(ResumeObservation::NotSeen)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static RESUME_TRACKER: OnceLock<Mutex<ResumeTracker>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn system_resume_observation() -> ResumeObservation {
+    let Some(monotonic_before) = clock_time(libc::CLOCK_MONOTONIC) else {
+        return ResumeObservation::Unavailable;
+    };
+    let Some(boottime) = clock_time(libc::CLOCK_BOOTTIME) else {
+        return ResumeObservation::Unavailable;
+    };
+    let Some(monotonic_after) = clock_time(libc::CLOCK_MONOTONIC) else {
+        return ResumeObservation::Unavailable;
+    };
+    let monotonic = monotonic_before + monotonic_after.saturating_sub(monotonic_before) / 2;
+    let tracker = RESUME_TRACKER.get_or_init(|| Mutex::new(ResumeTracker::default()));
+    let mut tracker = tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracker.observe(boottime, monotonic)
+}
+
+#[cfg(target_os = "linux")]
+fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `value` points to a writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(clock, &mut value) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(value.tv_sec).ok()?;
+    let nanoseconds = u32::try_from(value.tv_nsec).ok()?;
+    (nanoseconds < 1_000_000_000).then(|| Duration::new(seconds, nanoseconds))
+}
+
 /// Raw properties observed for one seated logind session.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedSession {
     pub(crate) session_type: Option<String>,
     pub(crate) active: Option<bool>,
-    pub(crate) idle_hint: Option<bool>,
     pub(crate) locked_hint: Option<bool>,
     pub(crate) own_user: bool,
 }
@@ -904,61 +1041,88 @@ pub(crate) enum SessionActivity {
     Unknown,
 }
 
-/// Classify a seated logind session from its `Type`, `Active`, `IdleHint`,
-/// `LockedHint`, and optional real input idle time (`idle_time_ms` from
-/// `org.gnome.Mutter.IdleMonitor`).
+/// Classify a seated logind session using Mutter's idle time when available.
 ///
-/// When `idle_time_ms` is present it takes precedence over `IdleHint`, because
-/// desktops with screen blanking disabled (`idle-delay = 0`) never set
-/// `IdleHint = true`. When `idle_time_ms` is absent, `IdleHint` is used.
-/// Missing or unreadable properties preserve [`SessionActivity::Unknown`].
+/// `IdleHint` is deliberately not used as a fallback: logind does not expose
+/// whether the desktop has a non-zero idle delay, so an active session with a
+/// missing Mutter reading remains unknown.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn classify_session(
     session_type: Option<&str>,
     active: Option<bool>,
-    idle_hint: Option<bool>,
     locked_hint: Option<bool>,
     idle_time_ms: Option<u64>,
-) -> SessionActivity {
+    resume: ResumeObservation,
+) -> SessionObservation {
     let Some(session_type) = session_type else {
-        return SessionActivity::Unknown;
+        return SessionObservation::unknown();
     };
     if !matches!(session_type, "x11" | "wayland") {
-        return SessionActivity::Inactive;
+        return SessionObservation::inactive(UserActivitySource::Logind);
     }
     if active == Some(false) || locked_hint == Some(true) {
-        return SessionActivity::Inactive;
+        return SessionObservation::inactive(UserActivitySource::Logind);
     }
-    if let Some(ms) = idle_time_ms {
-        if ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
-            return SessionActivity::Inactive;
+    if active != Some(true) || locked_hint != Some(false) {
+        return SessionObservation::unknown();
+    }
+    let Some(idle_time_ms) = idle_time_ms else {
+        return SessionObservation::unknown();
+    };
+    if let ResumeObservation::Since(elapsed) = resume {
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if idle_time_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
+            return SessionObservation::inactive(UserActivitySource::ResumeGrace);
         }
-        return match (active, locked_hint) {
-            (Some(true), Some(false)) => SessionActivity::Active,
-            _ => SessionActivity::Unknown,
-        };
     }
-    if idle_hint == Some(true) {
-        return SessionActivity::Inactive;
+    if idle_time_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
+        SessionObservation::inactive(UserActivitySource::IdleMonitor)
+    } else if resume == ResumeObservation::Unavailable {
+        SessionObservation::unknown()
+    } else {
+        SessionObservation {
+            activity: SessionActivity::Active,
+            source: UserActivitySource::IdleMonitor,
+        }
     }
-    match (active, idle_hint, locked_hint) {
-        (Some(true), Some(false), Some(false)) => SessionActivity::Active,
-        _ => SessionActivity::Unknown,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionObservation {
+    pub(crate) activity: SessionActivity,
+    pub(crate) source: UserActivitySource,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+impl SessionObservation {
+    fn unknown() -> Self {
+        Self {
+            activity: SessionActivity::Unknown,
+            source: UserActivitySource::Unknown,
+        }
+    }
+
+    fn inactive(source: UserActivitySource) -> Self {
+        Self {
+            activity: SessionActivity::Inactive,
+            source,
+        }
     }
 }
 
 /// Evaluate `user_active` across all seated sessions, lazily querying
 /// `idle_time_ms` at most once for graphical sessions owned by this user.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn evaluate_user_active(
+pub(crate) fn evaluate_user_activity(
     sessions: &[Option<ObservedSession>],
-    mut idle_time_ms: impl FnMut() -> Option<u64>,
-) -> Option<bool> {
-    let mut cached_idle: Option<Option<u64>> = None;
+    mut idle_observation: impl FnMut() -> (Option<u64>, ResumeObservation),
+) -> UserActivity {
+    let mut cached_idle: Option<(Option<u64>, ResumeObservation)> = None;
     let mut activities = Vec::with_capacity(sessions.len());
     for entry in sessions {
         let Some(session) = entry else {
-            activities.push(SessionActivity::Unknown);
+            activities.push(SessionObservation::unknown());
             continue;
         };
         let is_graphical = session
@@ -970,41 +1134,54 @@ pub(crate) fn evaluate_user_active(
             && session.active != Some(false)
             && session.locked_hint != Some(true)
         {
-            *cached_idle.get_or_insert_with(&mut idle_time_ms)
+            *cached_idle.get_or_insert_with(&mut idle_observation)
         } else {
-            None
+            (None, ResumeObservation::NotSeen)
         };
         activities.push(classify_session(
             session.session_type.as_deref(),
             session.active,
-            session.idle_hint,
             session.locked_hint,
-            session_idle,
+            session_idle.0,
+            session_idle.1,
         ));
     }
-    aggregate_session_activity(activities)
+    aggregate_user_activity(activities)
 }
 
-/// Combine seated session observations into `user_active`:
-/// - `Some(true)` if any session is confirmed active;
-/// - `None` if no session is confirmed active and any session is unknown;
-/// - `Some(false)` only when every seated session is confirmed inactive.
+/// Combine seated session observations and retain the source that decided them.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn aggregate_session_activity(
-    sessions: impl IntoIterator<Item = SessionActivity>,
-) -> Option<bool> {
+pub(crate) fn aggregate_user_activity(
+    sessions: impl IntoIterator<Item = SessionObservation>,
+) -> UserActivity {
     let mut saw_unknown = false;
-    for state in sessions {
-        match state {
-            SessionActivity::Active => return Some(true),
+    let mut source = UserActivitySource::Logind;
+    for session in sessions {
+        match session.activity {
+            SessionActivity::Active => {
+                return UserActivity {
+                    user_active: Some(true),
+                    source: session.source,
+                };
+            }
             SessionActivity::Unknown => saw_unknown = true,
-            SessionActivity::Inactive => {}
+            SessionActivity::Inactive => match session.source {
+                UserActivitySource::ResumeGrace => source = UserActivitySource::ResumeGrace,
+                UserActivitySource::IdleMonitor if source != UserActivitySource::ResumeGrace => {
+                    source = UserActivitySource::IdleMonitor;
+                }
+                UserActivitySource::Logind | UserActivitySource::Unknown => {}
+                UserActivitySource::IdleMonitor => {}
+            },
         }
     }
     if saw_unknown {
-        None
+        UserActivity::unknown()
     } else {
-        Some(false)
+        UserActivity {
+            user_active: Some(false),
+            source,
+        }
     }
 }
 
@@ -1787,72 +1964,200 @@ mod tests {
     }
 
     #[test]
-    fn session_user_active_requires_graphical_active_unlocked_and_not_idle() {
+    fn session_user_active_requires_graphical_active_unlocked_and_idle_measurement() {
+        let idle_session = classify_session(
+            Some("wayland"),
+            Some(true),
+            Some(false),
+            Some(1_000),
+            ResumeObservation::NotSeen,
+        );
+        assert_eq!(idle_session.activity, SessionActivity::Active);
+        assert_eq!(idle_session.source, UserActivitySource::IdleMonitor);
         assert_eq!(
-            classify_session(Some("wayland"), Some(true), Some(false), Some(false), None),
+            classify_session(
+                Some("x11"),
+                Some(true),
+                Some(false),
+                Some(1_000),
+                ResumeObservation::NotSeen,
+            )
+            .activity,
             SessionActivity::Active
         );
         assert_eq!(
-            classify_session(Some("x11"), Some(true), Some(false), Some(false), None),
-            SessionActivity::Active
-        );
-        assert_eq!(
-            classify_session(Some("tty"), None, None, None, None),
+            classify_session(Some("tty"), None, None, None, ResumeObservation::NotSeen).activity,
             SessionActivity::Inactive
         );
         assert_eq!(
-            classify_session(Some("wayland"), Some(false), None, None, None),
+            classify_session(
+                Some("wayland"),
+                Some(false),
+                None,
+                None,
+                ResumeObservation::NotSeen,
+            )
+            .activity,
             SessionActivity::Inactive
         );
         assert_eq!(
-            classify_session(Some("wayland"), Some(true), Some(true), None, None),
-            SessionActivity::Inactive
-        );
-        assert_eq!(
-            classify_session(Some("wayland"), Some(true), None, Some(true), None),
+            classify_session(
+                Some("wayland"),
+                Some(true),
+                Some(true),
+                Some(1_000),
+                ResumeObservation::NotSeen,
+            )
+            .activity,
             SessionActivity::Inactive
         );
 
-        // Missing or unreadable properties preserve Unknown instead of false.
+        // Missing or unreadable properties and idle time remain unknown.
         assert_eq!(
-            classify_session(None, Some(true), Some(false), Some(false), None),
+            classify_session(
+                None,
+                Some(true),
+                Some(false),
+                Some(1_000),
+                ResumeObservation::NotSeen
+            )
+            .activity,
             SessionActivity::Unknown
         );
         assert_eq!(
-            classify_session(Some("wayland"), None, Some(false), Some(false), None),
+            classify_session(
+                Some("wayland"),
+                None,
+                Some(false),
+                Some(1_000),
+                ResumeObservation::NotSeen,
+            )
+            .activity,
             SessionActivity::Unknown
         );
         assert_eq!(
-            classify_session(Some("wayland"), Some(true), None, Some(false), None),
-            SessionActivity::Unknown
-        );
-        assert_eq!(
-            classify_session(Some("wayland"), Some(true), Some(false), None, None),
+            classify_session(
+                Some("wayland"),
+                Some(true),
+                Some(false),
+                None,
+                ResumeObservation::NotSeen,
+            )
+            .activity,
             SessionActivity::Unknown
         );
 
-        // Aggregation: any Active -> Some(true); any Unknown without Active -> None;
-        // all Inactive (or empty) -> Some(false).
-        assert_eq!(aggregate_session_activity([]), Some(false));
+        // Any active session wins; unknown prevents a false inactive result.
         assert_eq!(
-            aggregate_session_activity([SessionActivity::Inactive, SessionActivity::Inactive]),
-            Some(false)
+            aggregate_user_activity([]),
+            UserActivity {
+                user_active: Some(false),
+                source: UserActivitySource::Logind,
+            }
         );
         assert_eq!(
-            aggregate_session_activity([SessionActivity::Inactive, SessionActivity::Unknown]),
-            None
+            aggregate_user_activity([
+                SessionObservation::inactive(UserActivitySource::Logind),
+                SessionObservation::inactive(UserActivitySource::IdleMonitor),
+            ]),
+            UserActivity {
+                user_active: Some(false),
+                source: UserActivitySource::IdleMonitor,
+            }
         );
         assert_eq!(
-            aggregate_session_activity([SessionActivity::Unknown, SessionActivity::Active]),
-            Some(true)
+            aggregate_user_activity([
+                SessionObservation::inactive(UserActivitySource::Logind),
+                SessionObservation::unknown(),
+            ]),
+            UserActivity::unknown()
+        );
+        assert_eq!(
+            aggregate_user_activity([
+                SessionObservation::unknown(),
+                SessionObservation {
+                    activity: SessionActivity::Active,
+                    source: UserActivitySource::IdleMonitor,
+                },
+            ]),
+            UserActivity {
+                user_active: Some(true),
+                source: UserActivitySource::IdleMonitor,
+            }
         );
     }
 
     #[test]
-    fn gnome_idle_monitor_overrides_idle_delay_zero_and_falls_back_to_idle_hint() {
+    fn resume_reset_idle_is_not_activity_but_new_input_is() {
+        let session = Some(ObservedSession {
+            session_type: Some("wayland".to_owned()),
+            active: Some(true),
+            locked_hint: Some(false),
+            own_user: true,
+        });
+
+        // A Mutter counter that advanced with time since resume is its reset,
+        // not user activity.
+        let resumed = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (
+                Some(8_000),
+                ResumeObservation::Since(Duration::from_secs(8)),
+            )
+        });
+        assert_eq!(resumed.user_active, Some(false));
+        assert_eq!(resumed.source, UserActivitySource::ResumeGrace);
+
+        // Fresh input makes idle time materially shorter than elapsed time.
+        let input_after_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (
+                Some(1_000),
+                ResumeObservation::Since(Duration::from_secs(8)),
+            )
+        });
+        assert_eq!(input_after_resume.user_active, Some(true));
+        assert_eq!(input_after_resume.source, UserActivitySource::IdleMonitor);
+
+        // Before any resume is observed, current idle-monitor behavior holds.
+        let no_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (Some(16_870), ResumeObservation::NotSeen)
+        });
+        assert_eq!(no_resume.user_active, Some(true));
+        assert_eq!(no_resume.source, UserActivitySource::IdleMonitor);
+
+        // Missing idle time or an unavailable resume clock stays unknown.
+        let idle_error = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (None, ResumeObservation::NotSeen)
+        });
+        assert_eq!(idle_error, UserActivity::unknown());
+        let clock_error = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (Some(1_000), ResumeObservation::Unavailable)
+        });
+        assert_eq!(clock_error, UserActivity::unknown());
+    }
+
+    #[test]
+    fn resume_tracker_detects_only_growth_in_suspended_time() {
+        let mut tracker = ResumeTracker::default();
+        assert_eq!(
+            tracker.observe(Duration::from_secs(1_000), Duration::from_secs(1_000)),
+            ResumeObservation::NotSeen
+        );
+        assert_eq!(
+            tracker.observe(Duration::from_secs(1_060), Duration::from_secs(1_000)),
+            ResumeObservation::Since(Duration::ZERO)
+        );
+        assert_eq!(
+            tracker.observe(Duration::from_secs(1_075), Duration::from_secs(1_015)),
+            ResumeObservation::Since(Duration::from_secs(15))
+        );
+    }
+
+    #[test]
+    fn active_session_without_idle_monitor_is_unknown() {
         struct FakeLogind {
             sessions: Vec<Option<ObservedSession>>,
             idle_time_ms: Option<u64>,
+            resume: ResumeObservation,
         }
         impl PowerBackend for FakeLogind {
             fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
@@ -1861,60 +2166,58 @@ mod tests {
             fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
                 Err(Error::new("unused"))
             }
-            fn user_active(&self) -> Option<bool> {
-                evaluate_user_active(&self.sessions, || self.idle_time_ms)
+            fn user_activity(&self) -> UserActivity {
+                evaluate_user_activity(&self.sessions, || (self.idle_time_ms, self.resume))
             }
         }
 
-        let gnome_session = |locked: bool, idle_hint: bool| {
+        let gnome_session = |locked: bool| {
             Some(ObservedSession {
                 session_type: Some("wayland".to_owned()),
                 active: Some(true),
-                idle_hint: Some(idle_hint),
                 locked_hint: Some(locked),
                 own_user: true,
             })
         };
 
-        // 1. GNOME idle-delay = 0 (IdleHint stays false) with old input (>= 5 min) -> not active.
         let old_input = FakeLogind {
-            sessions: vec![gnome_session(false, false)],
+            sessions: vec![gnome_session(false)],
             idle_time_ms: Some(USER_ACTIVE_IDLE_THRESHOLD_MS),
+            resume: ResumeObservation::NotSeen,
         };
-        assert_eq!(old_input.user_active(), Some(false));
+        assert_eq!(old_input.user_activity().user_active, Some(false));
+        assert_eq!(
+            old_input.user_activity().source,
+            UserActivitySource::IdleMonitor
+        );
 
-        // 2. GNOME idle-delay = 0 (IdleHint stays false) with recent input (< 5 min) -> active.
         let recent_input = FakeLogind {
-            sessions: vec![gnome_session(false, false)],
+            sessions: vec![gnome_session(false)],
             idle_time_ms: Some(16_870),
+            resume: ResumeObservation::NotSeen,
         };
-        assert_eq!(recent_input.user_active(), Some(true));
+        assert_eq!(recent_input.user_activity().user_active, Some(true));
 
-        // 3. Locked session with recent input -> not active.
         let locked = FakeLogind {
-            sessions: vec![gnome_session(true, false)],
+            sessions: vec![gnome_session(true)],
             idle_time_ms: Some(1_000),
+            resume: ResumeObservation::NotSeen,
         };
-        assert_eq!(locked.user_active(), Some(false));
+        assert_eq!(locked.user_activity().user_active, Some(false));
+        assert_eq!(locked.user_activity().source, UserActivitySource::Logind);
 
-        // 4. No Mutter IdleMonitor available -> falls back to logind IdleHint.
-        let no_monitor_active = FakeLogind {
-            sessions: vec![gnome_session(false, false)],
+        let no_monitor = FakeLogind {
+            sessions: vec![gnome_session(false)],
             idle_time_ms: None,
+            resume: ResumeObservation::NotSeen,
         };
-        assert_eq!(no_monitor_active.user_active(), Some(true));
+        assert_eq!(no_monitor.user_activity(), UserActivity::unknown());
 
-        let no_monitor_idle = FakeLogind {
-            sessions: vec![gnome_session(false, true)],
-            idle_time_ms: None,
-        };
-        assert_eq!(no_monitor_idle.user_active(), Some(false));
-
-        // 5. Failed GetAll alongside no active session -> None (omitted).
         let failed_read = FakeLogind {
             sessions: vec![None],
             idle_time_ms: Some(1_000),
+            resume: ResumeObservation::NotSeen,
         };
-        assert_eq!(failed_read.user_active(), None);
+        assert_eq!(failed_read.user_activity(), UserActivity::unknown());
     }
 }

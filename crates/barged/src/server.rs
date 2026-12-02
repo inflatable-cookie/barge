@@ -67,20 +67,22 @@ pub trait LoadProbe: Send + Sync + 'static {
     fn sample(&self, controller: &PowerController) -> Option<MachineLoad>;
 }
 
-/// Default probe: reads OS memory, PSI pressure and loadavg, plus logind
-/// `user_active` through the power controller's backend.
+/// Default probe: reads OS memory, PSI pressure and loadavg, plus user
+/// activity and its evidence source through the power controller's backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemLoadProbe;
 
 impl LoadProbe for SystemLoadProbe {
     fn sample(&self, controller: &PowerController) -> Option<MachineLoad> {
         let host = barge::os::host_load();
+        let activity = controller.user_activity();
         let load = MachineLoad {
             mem_available_bytes: host.mem_available_bytes,
             mem_total_bytes: host.mem_total_bytes,
             mem_pressure: host.mem_pressure,
             load_per_core: host.load_per_core,
-            user_active: controller.user_active(),
+            user_active: activity.user_active,
+            user_active_source: activity.source,
         };
         (!load.is_empty()).then_some(load)
     }

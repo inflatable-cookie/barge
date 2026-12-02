@@ -958,6 +958,10 @@ mod tests {
                 deadline_unix_ms: 15042
             })
         );
+        assert_eq!(
+            state.load.unwrap().user_active_source,
+            crate::UserActivitySource::Unknown
+        );
         let requests = seen.lock().unwrap();
         assert!(requests[0].starts_with("GET /v1/state "), "{}", requests[0]);
     }

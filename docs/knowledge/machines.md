@@ -225,17 +225,25 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   shape. The `load` block
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
-  divided by online cores) and `user_active`. `user_active` is true when a
-  seated graphical logind session is active, unlocked (`LockedHint` false), and
-  not idle: when `org.gnome.Mutter.IdleMonitor` (`GetIdletime` on
-  `/org/gnome/Mutter/IdleMonitor/Core` over the user session bus) is available,
-  real input idle time under five minutes is authoritative (handling GNOME
-  sessions with `idle-delay = 0` where logind `IdleHint` never flips true);
-  otherwise `barged` falls back to logind `IdleHint` false. Any unreadable field
-  is omitted, and `load` is omitted when empty or on older daemons. Responses
-  are additive: clients ignore unknown fields. Requests remain strict, and a
-  breaking protocol change uses a new schema name. The daemon's default port
-  is `9777`, and a registered machine records its own `daemon_port`.
+  divided by online cores), `user_active` and `user_active_source`. The source
+  is `idle_monitor`, `resume_grace`, `logind` or `unknown`. User activity is
+  true only when a seated graphical logind session is active and unlocked
+  (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
+  minutes. Barge compares `CLOCK_BOOTTIME - CLOCK_MONOTONIC` on activity reads;
+  this avoids another logind signal subscription. When the suspended-time offset
+  grows, an idle counter at least the time since resume minus two seconds is
+  treated as the resume reset (`resume_grace`), not new input. An idle counter
+  materially below that elapsed time still counts as input (`idle_monitor`). If
+  Mutter or the resume clocks cannot be read, an active graphical session's
+  activity is unknown. The daemon does not fall back to `IdleHint`, because
+  logind does not expose whether the desktop's idle delay is non-zero; inactive,
+  non-graphical and locked sessions can still be established from logind
+  (`logind`). Missing or unreadable activity omits `user_active` and reports
+  source `unknown`. `user_active_source` is present only in the same opt-in
+  `load` block. `load` is omitted when empty or on older daemons. Responses are
+  additive: clients ignore unknown fields. Requests remain strict, and a
+  breaking protocol change uses a new schema name. The daemon's default port is
+  `9777`, and a registered machine records its own `daemon_port`.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.

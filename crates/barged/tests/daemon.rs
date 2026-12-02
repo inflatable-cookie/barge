@@ -1134,7 +1134,9 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
         fn sample(&self, controller: &PowerController) -> Option<barge_machine::MachineLoad> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut load = self.load.lock().unwrap().clone()?;
-            load.user_active = controller.user_active();
+            let activity = controller.user_activity();
+            load.user_active = activity.user_active;
+            load.user_active_source = activity.source;
             Some(load)
         }
     }
@@ -1162,6 +1164,7 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
             mem_pressure: Some(0.02),
             load_per_core: Some(0.5),
             user_active: None,
+            ..Default::default()
         })),
     });
     let daemon = Arc::new(
@@ -1217,6 +1220,10 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     assert_eq!(load.mem_pressure, Some(0.02));
     assert_eq!(load.load_per_core, Some(0.5));
     assert_eq!(load.user_active, Some(true));
+    assert_eq!(
+        load.user_active_source,
+        barge_machine::UserActivitySource::Logind
+    );
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
 
     // Within 5 s, cached value is returned without re-probing.
@@ -1284,6 +1291,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
             mem_pressure: Some(0.01),
             load_per_core: Some(0.25),
             user_active: Some(true),
+            user_active_source: barge_machine::UserActivitySource::Logind,
         },
     ))));
     let daemon = Arc::new(
@@ -1357,7 +1365,9 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     // 1. User active on bazzite -> skipped, falls back to host.
     let preview = barge_machine::run_preview(&barge, &request).unwrap();
     assert!(matches!(preview, RunPreview::LocalNative { .. }));
-    assert!(preview.why().contains("bazzite skipped (user active)"));
+    assert!(preview
+        .why()
+        .contains("bazzite skipped (user active, source: logind)"));
     let resolution = barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap();
     assert!(matches!(resolution, Resolution::LocalNative { .. }));
 
@@ -1368,6 +1378,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
         mem_pressure: Some(0.01),
         load_per_core: Some(0.25),
         user_active: Some(false),
+        ..Default::default()
     });
     clock.advance(5_000);
     let preview = barge_machine::run_preview(&barge, &request).unwrap();
@@ -1381,6 +1392,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
         mem_pressure: Some(0.01),
         load_per_core: Some(0.25),
         user_active: Some(false),
+        ..Default::default()
     });
     clock.advance(5_000);
     let preview = barge_machine::run_preview(&barge, &request).unwrap();
