@@ -363,8 +363,9 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   session bus and reads all non-dot `*.json` files in `presence.dir`. Files
   with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh
   `"active"` file makes `user_active: true`, fresh `"idle"`/`"locked"` files
-  without an active or unreadable file make `user_active: false`, both with
-  `user_active_source: "presence_file"`. Missing, empty, unreadable or
+  without an active or unreadable file make `user_active: false`, with
+  `user_active_source: "idle_monitor"` and `user_active_via: "presence_file"`.
+  Missing, empty, unreadable or
   stale-only directories report `unknown` (`user_active` omitted). Without
   `presence`, `barged` reads its own session directly as before.
 - Power never names a method: a request carries one of sleep, restart or

@@ -1180,7 +1180,7 @@ impl RunLogResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barge::run::RunOutcome;
+    use barge::run::{OutputStatus, RunOutcome};
 
     #[test]
     fn response_enums_tolerate_future_values() {
@@ -1234,6 +1234,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RunStreamEventKind>(r#"{"kind":"future_event"}"#).unwrap(),
             RunStreamEventKind::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<OutputStatus>("\"future_output_status\"").unwrap(),
+            OutputStatus::Unknown
         );
         assert_eq!(
             serde_json::from_str::<RunStreamEventKind>(
