@@ -440,6 +440,23 @@ pub(crate) fn inherit_on_spawn(command: &mut Command, file: File) {
     }
 }
 
+/// Send `SIGKILL` to the spawned child's process group (including descendants)
+/// and reap the direct child. Must be called before the child is reaped so its
+/// PID/PGID cannot be reused before killing its group.
+pub(crate) fn kill_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        if pgid > 0 {
+            // SAFETY: `child` was spawned with `process_group(0)` and has not
+            // been reaped yet, so `pgid` still identifies its process group.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.wait();
+}
+
 /// Open a persistent lock file without truncating it.
 pub(crate) fn open_lock(path: &Path, context: &str) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;

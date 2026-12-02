@@ -42,6 +42,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
             patch: None,
         },
         command: vec!["check".to_owned()],
+        cwd: None,
         env: Default::default(),
         budget: Duration::from_secs(30),
         fallback: Fallback::LocalAllowed,
@@ -778,6 +779,7 @@ fn local_result_round_trips_as_a_signalled_run() {
         tree: "tree".to_owned(),
         toolchain: None,
         command: vec!["check".to_owned()],
+        cwd: None,
         started_ms: 100,
         finished_ms: 200,
         waking_ms: None,
@@ -1827,6 +1829,7 @@ fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
     barge::run::RemoteLiveState::Awake {
         load: Some(load),
         labels: Vec::new(),
+        run_capabilities: vec!["cwd".to_owned()],
     }
 }
 
@@ -1849,6 +1852,7 @@ fn placement_requires_every_label_even_for_display_runs() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: vec!["Clang".into(), "fast".into()],
+                run_capabilities: Vec::new(),
             },
         ),
         ("asleep", RemoteLiveState::Asleep),
@@ -1857,6 +1861,7 @@ fn placement_requires_every_label_even_for_display_runs() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: vec!["fast".into(), "clang".into(), "extra".into()],
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2299,6 +2304,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         (
@@ -2306,6 +2312,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2479,6 +2486,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
             self.release.wait();
             RemoteLiveState::Awake {
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
                 load: Some(RemoteLoad {
                     mem_available_bytes: Some(20 * common::GIB),
                     ..Default::default()
@@ -2574,6 +2582,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         (
@@ -2581,6 +2590,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2710,6 +2720,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 self.other_release.wait();
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
+                    run_capabilities: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2722,6 +2733,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 self.bazzite_probes.fetch_add(1, Ordering::SeqCst);
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
+                    run_capabilities: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2807,6 +2819,7 @@ fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         ("sleeper", RemoteLiveState::Asleep),
@@ -2969,4 +2982,350 @@ fn run_targets_view_rejects_malformed_known_fields() {
     let error = fixture.barge.run_targets().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnknownState);
     assert!(error.message().contains("run-targets.json"));
+}
+
+#[test]
+fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
+    use barge::run::{CandidateStatus, RemoteLiveState};
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-pc", 1), remote("new-pc", 1)]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.cwd = Some("crates/app".to_owned());
+
+    let probe_old_only = MapProbe::from_entries([(
+        "old-pc",
+        RemoteLiveState::Awake {
+            load: None,
+            labels: Vec::new(),
+            run_capabilities: Vec::new(),
+        },
+    )]);
+    // Declare only `old-pc` first so fallback to host shows the skip note.
+    declare_remotes(&fixture, &[remote("old-pc", 1)]);
+    let host_fallback = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe_old_only)
+        .unwrap();
+    assert!(matches!(host_fallback, RunPreview::LocalNative { .. }));
+    assert!(
+        host_fallback
+            .why()
+            .contains("old-pc skipped (cwd needs a newer barged)"),
+        "unexpected why: {}",
+        host_fallback.why()
+    );
+    assert!(host_fallback.candidates().iter().any(|c| {
+        c.target == "old-pc"
+            && c.status == CandidateStatus::Skipped
+            && c.note == "cwd needs a newer barged"
+    }));
+
+    // With RemoteOnly, skipping an old daemon denies with MachinesFiltered.
+    let mut remote_only = requested.clone();
+    remote_only.fallback = Fallback::RemoteOnly;
+    let denied = fixture
+        .barge
+        .run_preview_with_probe(&remote_only, &probe_old_only)
+        .unwrap();
+    assert!(
+        matches!(
+            denied,
+            RunPreview::Denied {
+                reason: DenyReason::MachinesFiltered { ref detail },
+                ..
+            } if detail.contains("old-pc: cwd needs a newer barged")
+        ),
+        "unexpected denial: {denied:?}"
+    );
+
+    // When both old and new daemons are present, the capable daemon wins and
+    // machine_status shows `cwd` on the lease.
+    declare_remotes(&fixture, &[remote("old-pc", 1), remote("new-pc", 1)]);
+    let probe_both = MapProbe::from_entries([
+        (
+            "old-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: Vec::new(),
+            },
+        ),
+        (
+            "new-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["cwd".to_owned()],
+            },
+        ),
+    ]);
+    let Resolution::Remote {
+        lease, candidates, ..
+    } = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe_both)
+        .unwrap()
+    else {
+        panic!("expected new-pc to be selected");
+    };
+    assert_eq!(lease.machine(), "new-pc");
+    assert!(candidates.iter().any(|c| {
+        c.target == "old-pc"
+            && c.status == CandidateStatus::Skipped
+            && c.note == "cwd needs a newer barged"
+    }));
+
+    let status = fixture.barge.machine_status().unwrap();
+    assert_eq!(status.leases.len(), 1);
+    assert_eq!(status.leases[0].cwd.as_deref(), Some("crates/app"));
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn cwd_normalises_dot_and_empty_and_rejects_invalid_before_placement() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-pc", 1)]);
+    let probe = MapProbe::from_entries([(
+        "old-pc",
+        RemoteLiveState::Awake {
+            load: None,
+            labels: Vec::new(),
+            run_capabilities: Vec::new(),
+        },
+    )]);
+
+    for raw in ["", "."] {
+        let json = serde_json::json!({
+            "platform": "any",
+            "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+            "command": ["check"],
+            "cwd": raw,
+            "budget": {"secs": 30, "nanos": 0},
+            "fallback": "remote_only",
+            "owner": {"checkout": fixture.home}
+        });
+        let parsed: RunRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.cwd, None, "raw {raw:?} should normalise to None");
+        let preview = fixture
+            .barge
+            .run_preview_with_probe(&parsed, &probe)
+            .unwrap();
+        assert!(
+            matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "old-pc"),
+            "normalised None cwd should not require cwd capability: {preview:?}"
+        );
+    }
+
+    for invalid in ["/abs", "../escape", "a//b", ".git", ".git/hooks"] {
+        let mut bad = request(&fixture, PlatformConstraint::Local);
+        bad.cwd = Some(invalid.to_owned());
+        let err = fixture.barge.run_preview(&bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "invalid {invalid:?}");
+    }
+}
+
+#[test]
+fn local_native_honours_cwd_and_refuses_missing_or_escaped_dir() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let outside = fixture.temp.folder("outside").unwrap();
+    let sub = checkout.join("crates/sub");
+    fs::create_dir_all(&sub).unwrap();
+    symlink(&outside, checkout.join("escape")).unwrap();
+
+    let prep_pwd = fixture.temp.child("prep.pwd");
+    let cmd_pwd = fixture.temp.child("cmd.pwd");
+
+    let mut req = request(&fixture, PlatformConstraint::Local);
+    req.owner = RunOwner::Checkout(checkout.clone());
+    req.version = barge::run::RunVersion::V2;
+    req.cwd = Some("crates/sub".to_owned());
+    req.prepare = Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("pwd -P > {}", prep_pwd.display()),
+    ]);
+    req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("pwd -P > {}", cmd_pwd.display()),
+    ];
+
+    let resolved = resolve(&fixture, &req);
+    assert!(matches!(resolved, Resolution::LocalNative { .. }));
+
+    let result = fixture.barge.run_local(&req).unwrap();
+    assert_eq!(result.machine, "local");
+    assert_eq!(result.cwd.as_deref(), Some("crates/sub"));
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    let canonical_sub = fs::canonicalize(&sub).unwrap();
+    assert_eq!(
+        fs::read_to_string(&prep_pwd).unwrap().trim(),
+        canonical_sub.to_string_lossy()
+    );
+    assert_eq!(
+        fs::read_to_string(&cmd_pwd).unwrap().trim(),
+        canonical_sub.to_string_lossy()
+    );
+
+    req.cwd = Some("missing".to_owned());
+    let err = fixture.barge.run_local(&req).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.message().contains("cwd"), "{err}");
+
+    req.cwd = Some("escape".to_owned());
+    let err = fixture.barge.run_local(&req).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.message().contains("outside checkout"), "{err}");
+}
+
+#[test]
+fn local_native_enforces_budget_and_kills_expired_child() {
+    use barge::run::RunStage;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+
+    // Command exceeding budget is killed and reported as BudgetExpired.
+    let mut cmd_req = request(&fixture, PlatformConstraint::Local);
+    cmd_req.owner = RunOwner::Checkout(checkout.clone());
+    cmd_req.budget = Duration::from_millis(120);
+    cmd_req.command = vec!["/bin/sleep".to_owned(), "10".to_owned()];
+
+    let started = Instant::now();
+    let result = fixture.barge.run_local(&cmd_req).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert_eq!(result.failed_stage, None);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "run_local waited past budget expiry: {elapsed:?}"
+    );
+
+    // Prepare exceeding budget ends at Preparing without running command.
+    let marker = fixture.temp.child("command-ran");
+    let mut prep_req = request(&fixture, PlatformConstraint::Local);
+    prep_req.owner = RunOwner::Checkout(checkout);
+    prep_req.version = barge::run::RunVersion::V2;
+    prep_req.budget = Duration::from_millis(120);
+    prep_req.prepare = Some(vec!["/bin/sleep".to_owned(), "10".to_owned()]);
+    prep_req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("touch {}", marker.display()),
+    ];
+
+    let started = Instant::now();
+    let prep_result = fixture.barge.run_local(&prep_req).unwrap();
+    let prep_elapsed = started.elapsed();
+    assert_eq!(prep_result.outcome, RunOutcome::BudgetExpired);
+    assert_eq!(prep_result.failed_stage, Some(RunStage::Preparing));
+    assert!(!marker.exists(), "command ran after prepare budget expired");
+    assert!(
+        prep_elapsed < Duration::from_secs(3),
+        "prepare waited past budget expiry: {prep_elapsed:?}"
+    );
+}
+
+#[test]
+fn local_native_refuses_unsupported_fields_and_zero_budget() {
+    use barge::run::OutputSpec;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let mut base = request(&fixture, PlatformConstraint::Local);
+    base.owner = RunOwner::Checkout(checkout);
+    base.command = vec!["true".to_owned()];
+
+    let mut zero_budget = base.clone();
+    zero_budget.budget = Duration::ZERO;
+    let err = fixture.barge.run_local(&zero_budget).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_outputs = base.clone();
+    with_outputs.outputs = vec![OutputSpec {
+        path: "out.txt".to_owned(),
+        max_bytes: 64,
+    }];
+    with_outputs.outputs_max_bytes = Some(64);
+    let err = fixture.barge.run_local(&with_outputs).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_outputs_cap = base.clone();
+    with_outputs_cap.outputs_max_bytes = Some(64);
+    let err = fixture.barge.run_local(&with_outputs_cap).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_secrets = base.clone();
+    with_secrets.secrets = vec!["NPM_TOKEN".to_owned()];
+    let err = fixture.barge.run_local(&with_secrets).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut with_project = base;
+    with_project.container_project = Some("proj".to_owned());
+    let err = fixture.barge.run_local(&with_project).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+}
+
+#[test]
+fn local_native_budget_expiry_kills_descendants() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let pid_file = fixture.temp.child("descendant.pid");
+    let pid_tmp = fixture.temp.child("descendant.pid.tmp");
+
+    let mut req = request(&fixture, PlatformConstraint::Local);
+    req.owner = RunOwner::Checkout(checkout);
+    req.budget = Duration::from_millis(350);
+    req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "/bin/sleep 30 & printf '%s' \"$!\" > \"$1\" && /bin/mv \"$1\" \"$2\" && wait".to_owned(),
+        "_".to_owned(),
+        pid_tmp.display().to_string(),
+        pid_file.display().to_string(),
+    ];
+
+    let started = Instant::now();
+    let result = fixture.barge.run_local(&req).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "run_local waited past budget expiry: {elapsed:?}"
+    );
+
+    let pid_text = fs::read_to_string(&pid_file).expect("descendant pid file must exist");
+    let pid: u32 = pid_text.trim().parse().expect("numeric descendant pid");
+    let pid_arg = pid.to_string();
+
+    // Reparenting to init and reaping after SIGKILL can take a brief moment; poll briefly.
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    let mut alive = true;
+    while Instant::now() < reap_deadline {
+        let status = Command::new("kill")
+            .args(["-0", &pid_arg])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if !status.success() {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if alive {
+        let _ = Command::new("kill").args(["-KILL", &pid_arg]).status();
+    }
+    assert!(
+        !alive,
+        "background descendant {pid} survived local run budget expiry"
+    );
 }

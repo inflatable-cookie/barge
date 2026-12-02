@@ -592,6 +592,7 @@ mod tests {
             tree: "b".repeat(40),
             toolchain: None,
             command: vec!["/bin/true".to_string()],
+            cwd: None,
             started_ms: 1,
             finished_ms: 2,
             waking_ms: None,

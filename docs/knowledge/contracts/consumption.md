@@ -138,7 +138,7 @@ have `bytes: null`.
 ## Run documents
 
 `barge run resolve` and `barge run remote` read a bare request object from stdin. The fields are
-`platform`, `needs`, `source`, `command`, `env`, `budget`, `fallback`, optional
+`platform`, `needs`, `source`, `command`, optional `cwd`, `env`, `budget`, `fallback`, optional
 `container_project`, `owner`, and the optional `outputs` and `outputs_max_bytes`.
 
 - `platform` is a platform string such as `"linux-x86_64"`, `"linux-any"`,
@@ -158,7 +158,11 @@ have `bytes: null`.
 - `source` has string fields `repo` (URL), `base` (commit), and `tree`
   (expected tree ID). The optional `bundle`, `archive`, and `patch` are
   initiator-local path strings (supply at most one of `bundle` and `archive`).
-- `command` is an array of argument strings. `env` maps names to string
+- `command` is an array of argument strings. Optional `cwd` is a relative path
+  with `/` separators inside the checkout (no leading `/`, empty parts, `.`,
+  `..`, NUL bytes, or `.git`, up to 4096 bytes; `.` and `""` normalise to
+  unset). `barge run resolve` and `barge run remote` also take `--cwd <path>`
+  to set or override `cwd`. `env` maps names to string
   values and defaults to `{}`. `budget` is an object with integer `secs`
   and `nanos`.
 - For [remote execution](../runs.md#request-versions), `version` is `1`
@@ -196,14 +200,15 @@ also report `"profile_full"` with `profile`, `max`, and `active`. Display
 denials use `"no_display_available"` with `detail` equal to `"host_locked"`,
 `"host_busy"`, or `"no_display_target"`.
 
-In run status, `slot` starts at zero. A lease's `ended` is `"owner_ended"`,
+In run status, `slot` starts at zero. `cwd` is included when set on the
+request. A lease's `ended` is `"owner_ended"`,
 `"hold_released"`, or null when an ending has not been established. A hold's
 `reason` is null when omitted. The host display reservation uses machine `"host display"`, slot 0. Other machine identifiers match the strings in
 [`run-targets.json`](../runs.md#targets).
 
 Initiators store the [result record](../runs.md#result-record) as a bare object
 with `machine`, `platform` (an `os` and `arch` object), `repo`, `base`,
-`patch_digest`, `tree`, `toolchain`, `command`, `started_ms`, `finished_ms`,
+`patch_digest`, `tree`, `toolchain`, `command`, optional `cwd`, `started_ms`, `finished_ms`,
 `waking_ms`, `outcome`, `log` (`digest` and `location`), `area` (`id` and
 `bytes`), `outputs` (one [output record](#shapes) for each declared output),
 and optional `source_mode` (`"bundle"`, `"seed"` or `"archive"`), `image`,
@@ -315,7 +320,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string` |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]` |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |
@@ -326,12 +331,12 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |
 | `container-owner` | `worktree?: string`, `checkout?: string` |
 | `container-ending` | `reason: string`, `remove_volumes: bool` |
-| `machine-lease-status` | `id: string`, `machine: string`, `slot: int`, `repo: string`, `owner: container-owner`, `ended: string?` |
+| `machine-lease-status` | `id: string`, `machine: string`, `slot: int`, `repo: string`, `owner: container-owner`, `cwd?: string`, `ended: string?` |
 | `machine-hold` | `machine: string`, `reason: string?` |
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial`, `why: string`, `candidates?: [run-candidate]` |
 | `run-candidate` | `target: string`, `status: string`, `note: string` |
 | `run-denial` | `kind: string`, `detail?: string` |
-| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `failed_stage?: string`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string`, `mode?: string`, `labels?: [string]` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `cwd?: string`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `failed_stage?: string`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string`, `mode?: string`, `labels?: [string]` |
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |

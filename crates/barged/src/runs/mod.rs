@@ -98,6 +98,7 @@ struct PreparedRun {
     shared_cargo_home: Option<PathBuf>,
     _cargo_home_hold: Option<Hold>,
     checkout_dir: PathBuf,
+    work_dir: PathBuf,
     mirror_dir: Option<PathBuf>,
     verified_tree: String,
     run_env: BTreeMap<String, String>,
@@ -554,6 +555,8 @@ impl RunManager {
             .version
             .validate_phases(request.prepare.as_deref(), request.command_offline)
             .map_err(|error| RunError::BadRequest(error.to_string()))?;
+        request.cwd = barge::run::validate_cwd(request.cwd.as_deref())
+            .map_err(|error| RunError::BadRequest(error.to_string()))?;
         if request.version.is_legacy()
             && (request.sealed_secrets.is_some() || !request.git_relay_phases.is_empty())
         {
@@ -929,6 +932,7 @@ impl RunManager {
             tree: output.tree,
             toolchain: output.toolchain,
             command: request.command,
+            cwd: request.cwd,
             started_ms,
             finished_ms,
             waking_ms: None,
@@ -1090,6 +1094,17 @@ impl RunManager {
             }
         };
 
+        let work_dir =
+            barge::run::resolve_cwd(&checkout_dir, request.cwd.as_deref()).map_err(|error| {
+                StageFailure {
+                    stage: RunStage::Syncing,
+                    reason: error.to_string(),
+                    tree: verified_tree.clone(),
+                    toolchain: None,
+                    area: area_use(&builds_area, &build_root.id),
+                }
+            })?;
+
         let places = if request.version.is_legacy() {
             None
         } else {
@@ -1153,6 +1168,7 @@ impl RunManager {
             shared_cargo_home,
             _cargo_home_hold: cargo_home_hold,
             checkout_dir,
+            work_dir,
             mirror_dir,
             verified_tree,
             run_env,
@@ -1181,6 +1197,7 @@ impl RunManager {
             shared_cargo_home,
             _cargo_home_hold,
             checkout_dir,
+            work_dir,
             mirror_dir,
             verified_tree,
             run_env,
@@ -1244,6 +1261,7 @@ impl RunManager {
         let budget_started = Instant::now();
         let toolchain = match exec::check_toolchain(
             &checkout_dir,
+            &work_dir,
             &request.command,
             &run_env,
             total_budget,
@@ -1279,13 +1297,15 @@ impl RunManager {
                 stage: RunStage::Running,
             },
         );
-        let outcome = exec::run_command(
+        let outcome = exec::run_command_with_redaction(
             &checkout_dir,
+            &work_dir,
             &request.command,
             &run_env,
             remaining_budget,
             handle.cancel_flag(),
             command_container.as_ref(),
+            None,
             self.stream_output(handle, log_writer),
         );
 
@@ -1410,6 +1430,7 @@ impl RunManager {
             }
             let mut outcome = exec::run_command_with_redaction(
                 &prepared.checkout_dir,
+                &prepared.work_dir,
                 argv,
                 &phase_env,
                 remaining,
