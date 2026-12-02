@@ -3425,6 +3425,15 @@ exit 1
         "expected ~/.cargo/config.toml bind mount: {recorded}"
     );
     assert!(
+        lines.iter().any(|l| *l
+            == format!(
+                "{}:{}",
+                cargo_dir.join(".package-cache").display(),
+                cargo_dir.join(".package-cache").display()
+            )),
+        "expected ~/.cargo/.package-cache bind mount: {recorded}"
+    );
+    assert!(
         !lines.iter().any(|l| l.contains("credentials")
             || *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
         "host ~/.cargo directory itself and credentials* must never be mounted: {recorded}"
@@ -3510,6 +3519,73 @@ exit 1
         shared_cargo_mounts.len(),
         1,
         "all slots must mount the single volume-wide shared cargo home: {shared_cargo_mounts:?}"
+    );
+
+    // Concurrent lock exclusion across slots + host: start slot 0 before host
+    // `.package-cache` exists, touch `.package-cache` on the host while slot 0
+    // holds an exclusive flock, and confirm slot 1 cannot acquire a separate lock.
+    let _ = fs::remove_file(cargo_dir.join(".package-cache"));
+    let lock_release_gate = cargo_dir.join("registry/lock-release-gate");
+    let slot0_lock_req = RunStartRequest::new(
+        "podman-lock-slot0",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            format!(
+                "import fcntl, os, time\np = os.path.join(os.environ['HOME'], '.cargo', '.package-cache')\nf = open(p, 'a+b')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\nprint('lock-held', flush=True)\nwhile not os.path.exists({gate:?}):\n    time.sleep(0.05)\n",
+                gate = lock_release_gate.to_string_lossy()
+            ),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-lock-0".to_string()),
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&slot0_lock_req).unwrap()),
+    );
+    assert_eq!(status, 202);
+    let _lock_stream = wait_for_stream_output(server.addr, "podman-lock-slot0", "lock-held");
+
+    // Simulate a host Cargo process opening/creating `.package-cache` while slot 0 holds it.
+    let host_lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(cargo_dir.join(".package-cache"))
+        .unwrap();
+    drop(host_lock_file);
+
+    // Slot 1 must observe slot 0's lock on the exact same inode and fail LOCK_NB.
+    let slot1_lock_req = RunStartRequest::new(
+        "podman-lock-slot1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            "import fcntl, os, sys\np = os.path.join(os.environ['HOME'], '.cargo', '.package-cache')\nf = open(p, 'a+b')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    sys.exit(1)\nexcept BlockingIOError:\n    sys.exit(0)\n"
+                .to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        1,
+        RunOwner::Worktree("wt-lock-1".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &slot1_lock_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+    fs::write(&lock_release_gate, b"release").unwrap();
+    assert_eq!(
+        server.wait_for_result("podman-lock-slot0").outcome,
+        RunOutcome::Exited { code: 0 }
     );
 
     // Cancelling a running containerized command forwards SIGTERM through
@@ -4014,6 +4090,69 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     );
     assert_eq!(
         run_and_wait(&server, &cargo_read_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // Concurrent real-container lock exclusion: start slot 0 before host
+    // `.package-cache` exists, touch host `.package-cache` while slot 0 holds
+    // an exclusive flock, and confirm slot 1 cannot acquire a separate lock.
+    let _ = fs::remove_file(cargo_home.join(".package-cache"));
+    let real_lock_gate = cargo_home.join("registry/real-lock-release");
+    let real_slot0_lock = RunStartRequest::new(
+        "real-podman-lock-slot0",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            format!(
+                "import fcntl, os, time\np = os.path.join(os.environ['HOME'], '.cargo', '.package-cache')\nf = open(p, 'a+b')\nfcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\nprint('real-lock-held', flush=True)\nwhile not os.path.exists({gate:?}):\n    time.sleep(0.05)\n",
+                gate = real_lock_gate.to_string_lossy()
+            ),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-lock-0".to_string()),
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&real_slot0_lock).unwrap()),
+    );
+    assert_eq!(status, 202);
+    let _real_lock_stream =
+        wait_for_stream_output(server.addr, "real-podman-lock-slot0", "real-lock-held");
+    let _host_touch = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(cargo_home.join(".package-cache"))
+        .unwrap();
+    let real_slot1_lock = RunStartRequest::new(
+        "real-podman-lock-slot1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            "import fcntl, os, sys\np = os.path.join(os.environ['HOME'], '.cargo', '.package-cache')\nf = open(p, 'a+b')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    sys.exit(1)\nexcept BlockingIOError:\n    sys.exit(0)\n"
+                .to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        1,
+        RunOwner::Worktree("wt-real-lock-1".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &real_slot1_lock).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+    fs::write(&real_lock_gate, b"release").unwrap();
+    assert_eq!(
+        server.wait_for_result("real-podman-lock-slot0").outcome,
         RunOutcome::Exited { code: 0 }
     );
 

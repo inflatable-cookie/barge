@@ -9,7 +9,7 @@
 //!   cannot override. Nothing else is inherited.
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -218,14 +218,30 @@ pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String 
     }
 }
 
-/// Ensure `~/.cargo/registry` and `~/.cargo/git` exist when `~/.cargo` exists
-/// on the host so fresh rustup installs can bind-mount writable Cargo caches
-/// without mounting `~/.cargo` itself (and any `credentials.toml`).
+/// Host Cargo lock files ensured and bind-mounted on top of the shared Barge
+/// Cargo home so concurrent container slots AND host Cargo processes always
+/// share the exact same lock inodes for the shared `registry` and `git` caches.
+const CARGO_SHARED_LOCK_FILES: &[&str] =
+    &[".package-cache", ".package-cache-mutate", ".global-cache"];
+
+/// Ensure `~/.cargo/registry`, `~/.cargo/git`, and Cargo's cache lock files
+/// exist when `~/.cargo` exists on the host so concurrent container slots and
+/// host Cargo always bind-mount and lock the same inodes.
 pub(crate) fn ensure_cargo_cache_dirs(home: &Path) {
     let cargo_home = home.join(".cargo");
     if cargo_home.is_dir() {
         for sub in ["registry", "git"] {
             let _ = fs::create_dir_all(cargo_home.join(sub));
+        }
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let path = cargo_home.join(lock_file);
+            if !path.is_dir() {
+                let _ = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path);
+            }
         }
     }
 }
@@ -447,7 +463,7 @@ pub(crate) fn build_podman_run_args(
                 cargo_home.display()
             ))
         })?;
-        let mut mount_names: Vec<OsString> = Vec::new();
+        let mut mount_names: BTreeSet<OsString> = BTreeSet::new();
         for entry in entries {
             let entry = entry.map_err(|error| {
                 Error::new(format!(
@@ -457,10 +473,39 @@ pub(crate) fn build_podman_run_args(
             })?;
             let name = entry.file_name();
             if !is_cargo_credential_entry(&name) {
-                mount_names.push(name);
+                mount_names.insert(name);
             }
         }
-        mount_names.sort();
+        // Always ensure and mount the shared host cache dirs and lock files so
+        // concurrent slots and host Cargo share one stable lock inode even if
+        // a run starts before host Cargo has created `.package-cache`.
+        for sub in ["registry", "git"] {
+            let dir = cargo_home.join(sub);
+            fs::create_dir_all(&dir).map_err(|error| {
+                Error::new(format!(
+                    "cannot create Cargo cache dir {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            mount_names.insert(OsString::from(sub));
+        }
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let path = cargo_home.join(lock_file);
+            if !path.is_dir() {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|error| {
+                        Error::new(format!(
+                            "cannot ensure Cargo lock file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                mount_names.insert(OsString::from(lock_file));
+            }
+        }
         for name in mount_names {
             let target = cargo_home.join(&name);
             if target.exists() {
@@ -1384,6 +1429,18 @@ mod tests {
         );
         assert!(volumes
             .contains(&format!("{}:{}", cargo_config.display(), cargo_config.display()).as_str()));
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let lock_path = cargo_home.join(lock_file);
+            assert!(
+                lock_path.is_file(),
+                "expected {lock_file} to be pre-created on host"
+            );
+            assert!(
+                volumes
+                    .contains(&format!("{}:{}", lock_path.display(), lock_path.display()).as_str()),
+                "expected {lock_file} bind mount for cross-slot/host lock sharing: {volumes:?}"
+            );
+        }
         assert!(volumes
             .contains(&format!("{}:{}", rustup_home.display(), rustup_home.display()).as_str()));
         assert!(

@@ -194,12 +194,14 @@ podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 
 Rust is not installed in the image; `barged` bind-mounts the host user's
 `~/.rustup` read-write and mounts one volume-wide shared Barge-managed Cargo
-home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`
-with each enumerated non-credential host entry (`bin`, `registry`, `git`,
-`config.toml`, `config`, `.package-cache`, etc.) bind-mounted on top (failing
-closed if `~/.cargo` cannot be read). That keeps toolchains, Cargo
-configuration, warm caches, `.package-cache` locking, and newly created
-top-level Cargo files shared across all repositories and concurrent slots while
+home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`,
+pre-creating and bind-mounting host `~/.cargo`'s cache directories (`registry`,
+`git`), cache lock files (`.package-cache`, `.package-cache-mutate`,
+`.global-cache`), and other enumerated non-credential entries (`bin`,
+`config.toml`, `config`, etc.) on top (failing closed if `~/.cargo` cannot be
+read). That keeps toolchains, Cargo configuration, warm caches, shared
+`.package-cache` lock inodes (across both concurrent container slots and host
+Cargo), and newly created top-level Cargo files shared across runs while
 keeping the host `~/.cargo` directory and all `credentials*` files (including
 atomic replacements or new credential-name variants created during a run)
 completely outside the container's mount namespace. `barged` passes `--security-opt=label=disable` so enforcing SELinux

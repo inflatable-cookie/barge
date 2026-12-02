@@ -344,10 +344,13 @@ dependency downloads also need writable Rustup and Cargo directories. When `runs
 inside that Podman image; without it, commands run directly on the host as
 before. Containerized runs mount a single volume-wide shared Barge Cargo home
 at `barged/cargo-home/shared` on `runs.volume` (held `Mode::Shared` so
-concurrent slots share `.package-cache` locking and newly created top-level
-Cargo metadata) read-write at `$HOME/.cargo`, with enumerated non-credential
-host `~/.cargo` entries (`bin`, `registry`, `git`, `config.toml`, `config`,
-`.package-cache`, etc.) bind-mounted on top; `credentials*` are never mounted.
+concurrent slots share newly created top-level Cargo metadata) read-write at
+`$HOME/.cargo`, and pre-create and bind-mount host `~/.cargo`'s cache
+directories (`registry`, `git`), cache lock files (`.package-cache`,
+`.package-cache-mutate`, `.global-cache`), and other enumerated non-credential
+entries (`bin`, `config.toml`, `config`, etc.) on top so concurrent slots and
+host Cargo always share one stable lock inode for the shared caches;
+`credentials*` are never mounted.
 The caller must use a paired identity or an allowlisted tailnet node.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
