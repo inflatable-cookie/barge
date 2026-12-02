@@ -217,5 +217,6 @@ fn status_name(status: OutputStatus) -> &'static str {
         OutputStatus::NotRegular => "not_regular",
         OutputStatus::OutsideTree => "outside_tree",
         OutputStatus::Unreadable => "unreadable",
+        OutputStatus::Unknown => "unknown",
     }
 }

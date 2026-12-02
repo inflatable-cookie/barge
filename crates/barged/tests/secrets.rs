@@ -719,6 +719,7 @@ printf 'got=%s\n' "$out"
                 break;
             }
             RunStreamEventKind::Stage { .. } => {}
+            RunStreamEventKind::Unknown => {}
         }
     }
     assert!(saw_relay_req, "expected on-demand GitCredentialRequest");

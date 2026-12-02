@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use barge::run::UserActivitySource;
 use barge_machine::{
     auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
     MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
@@ -124,7 +125,12 @@ impl LoadProbe for SystemLoadProbe {
             mem_pressure: host.mem_pressure,
             load_per_core: host.load_per_core,
             user_active: activity.user_active,
-            user_active_source: activity.source,
+            user_active_source: match activity.source {
+                UserActivitySource::PresenceFile => UserActivitySource::IdleMonitor,
+                source => source,
+            },
+            user_active_via: (activity.source == UserActivitySource::PresenceFile)
+                .then(|| "presence_file".to_string()),
         };
         (!load.is_empty()).then_some(load)
     }
@@ -1159,6 +1165,9 @@ impl Daemon {
                 Err((409, failure("pending", error.to_string())))
             }
             Err(error @ RequestError::DelayTooLong { .. }) => {
+                Err((400, failure("bad_request", error.to_string())))
+            }
+            Err(error @ RequestError::UnknownAction) => {
                 Err((400, failure("bad_request", error.to_string())))
             }
             Err(error @ RequestError::Unsupported) => {

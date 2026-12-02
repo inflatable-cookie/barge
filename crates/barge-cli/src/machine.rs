@@ -649,6 +649,12 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
                     machine.name()
                 )));
             }
+            PairStatus::Unknown => {
+                return Err(Error::new(
+                    ErrorKind::UnknownState,
+                    "daemon returned an unknown pairing status",
+                ));
+            }
         }
     };
 

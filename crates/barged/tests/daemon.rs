@@ -1292,6 +1292,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
             load_per_core: Some(0.25),
             user_active: Some(true),
             user_active_source: barge_machine::UserActivitySource::Logind,
+            user_active_via: None,
         },
     ))));
     let daemon = Arc::new(
@@ -1419,6 +1420,41 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
 fn state_with_load_reads_presence_directory_when_configured() {
     use barged::{write_presence_atomic, PresenceDocument, PresenceState, PRESENCE_SCHEMA};
 
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Pre196PowerState {
+        Awake,
+        Asleep,
+        Unknown,
+    }
+
+    #[derive(Debug, Default, serde::Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum Pre196UserActivitySource {
+        IdleMonitor,
+        ResumeGrace,
+        Logind,
+        #[default]
+        Unknown,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Pre196Load {
+        #[serde(default)]
+        user_active: Option<bool>,
+        #[serde(default)]
+        user_active_source: Pre196UserActivitySource,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct Pre196State {
+        schema: String,
+        power: Pre196PowerState,
+        observed_at_unix_ms: u64,
+        machine_id: String,
+        load: Option<Pre196Load>,
+    }
+
     let temp = barge::testing::TempDir::new("barged-presence-http").unwrap();
     let state_dir = temp.folder("state").unwrap();
     let presence_dir = temp.folder("presence").unwrap();
@@ -1466,7 +1502,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::Unknown
     );
 
-    // 2. Fresh active file -> user_active: true, source: presence_file.
+    // Fresh presence is reported through the old source enum plus a new field.
     write_presence_atomic(
         &presence_dir.join("tom.json"),
         &PresenceDocument {
@@ -1483,10 +1519,41 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert_eq!(active.user_active, Some(true));
     assert_eq!(
         active.user_active_source,
-        barge_machine::UserActivitySource::PresenceFile
+        barge_machine::UserActivitySource::IdleMonitor
     );
+    assert_eq!(active.user_active_via.as_deref(), Some("presence_file"));
 
-    // 3. Fresh idle file -> user_active: false, source: presence_file.
+    let (status, body) = raw_at(
+        addr,
+        "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    let current: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(current["load"]["user_active_source"], "idle_monitor");
+    assert_eq!(current["load"]["user_active_via"], "presence_file");
+    let legacy: Pre196State = serde_json::from_str(&body).unwrap();
+    let old_load = legacy.load.unwrap();
+    assert_eq!(old_load.user_active, Some(true));
+    assert_eq!(
+        old_load.user_active_source,
+        Pre196UserActivitySource::IdleMonitor
+    );
+    assert_eq!(legacy.schema, STATE_SCHEMA);
+    assert!(matches!(legacy.power, Pre196PowerState::Awake));
+    for (wire, expected) in [
+        ("\"awake\"", Pre196PowerState::Awake),
+        ("\"asleep\"", Pre196PowerState::Asleep),
+        ("\"unknown\"", Pre196PowerState::Unknown),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Pre196PowerState>(wire).unwrap(),
+            expected
+        );
+    }
+    assert!(legacy.observed_at_unix_ms > 0);
+    assert!(!legacy.machine_id.is_empty());
+
+    // Fresh idle presence uses the same compatible source representation.
     write_presence_atomic(
         &presence_dir.join("tom.json"),
         &PresenceDocument {
@@ -1503,8 +1570,9 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert_eq!(idle.user_active, Some(false));
     assert_eq!(
         idle.user_active_source,
-        barge_machine::UserActivitySource::PresenceFile
+        barge_machine::UserActivitySource::IdleMonitor
     );
+    assert_eq!(idle.user_active_via.as_deref(), Some("presence_file"));
 
     // 4. Multiple files, active wins over idle.
     write_presence_atomic(
@@ -1523,8 +1591,9 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert_eq!(multi.user_active, Some(true));
     assert_eq!(
         multi.user_active_source,
-        barge_machine::UserActivitySource::PresenceFile
+        barge_machine::UserActivitySource::IdleMonitor
     );
+    assert_eq!(multi.user_active_via.as_deref(), Some("presence_file"));
 
     // 5. After max_age_s (600s) passes without heartbeats -> stale -> unknown.
     clock.advance(605_000);
@@ -1534,6 +1603,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         stale.user_active_source,
         barge_machine::UserActivitySource::Unknown
     );
+    assert_eq!(stale.user_active_via, None);
 
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();

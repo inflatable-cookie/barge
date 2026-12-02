@@ -48,6 +48,9 @@ pub enum OutputStatus {
     OutsideTree,
     /// Present but could not be read, or could not be retained.
     Unreadable,
+    /// A newer daemon reported a status this client does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One `missing` record for each declared output, for a run whose command

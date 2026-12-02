@@ -213,6 +213,21 @@ impl Targets {
                     ),
                 ));
             }
+            if let Some(GitRelayPolicy::Configured {
+                phases: Some(phases),
+                ..
+            }) = &target.git_relay
+            {
+                if phases.contains(&RunPhase::Unknown) {
+                    return Err(invalid(
+                        &path,
+                        format_args!(
+                            "machine {:?} has an unknown git_relay phase",
+                            target.machine
+                        ),
+                    ));
+                }
+            }
             if let Some(gib) = target.min_available_gib {
                 if !gib.is_finite() || gib < 0.0 {
                     return Err(invalid(

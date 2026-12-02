@@ -1000,6 +1000,7 @@ pub(crate) fn check_toolchain(
                     .unwrap_or_else(PoisonError::into_inner)
                     .extend_from_slice(&bytes);
             }
+            RunOutputStream::Unknown => {}
         },
     );
 
@@ -1030,6 +1031,9 @@ pub(crate) fn check_toolchain(
                 "rust toolchain unavailable (ensure rustup is installed in ~/.cargo/bin): {reason}"
             )))
         }
+        RunOutcome::Unknown => Err(ToolchainFailure::Infrastructure(
+            "rust toolchain returned an unknown run outcome".to_string(),
+        )),
     }
 }
 

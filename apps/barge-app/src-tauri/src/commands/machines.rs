@@ -356,6 +356,7 @@ pub fn pair_poll_in(
                 machine_name: saved_name,
             })
         }
+        PairStatus::Unknown => Err("Daemon returned an unknown pairing status".to_string()),
     }
 }
 

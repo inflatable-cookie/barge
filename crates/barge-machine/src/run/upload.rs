@@ -67,6 +67,9 @@ impl Transfer {
                     RunSourceMode::Seed => receipt.seed_digest = Some(source_digest),
                     RunSourceMode::Archive => receipt.archive_digest = Some(source_digest),
                     RunSourceMode::Bundle => receipt.bundle_applied = true,
+                    RunSourceMode::Unknown => {
+                        return Err(Error::refused("cannot upload an unknown source mode"));
+                    }
                 }
                 (Body::Binary(body), mode, event)
             }

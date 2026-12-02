@@ -24,6 +24,7 @@ pub enum UserActivitySource {
     /// A desktop session helper's presence file supplied the state.
     PresenceFile,
     /// The daemon could not determine user activity.
+    #[serde(other)]
     #[default]
     Unknown,
 }
@@ -60,6 +61,40 @@ pub struct RemoteLoad {
     pub user_active: Option<bool>,
     /// Source used to classify `user_active`.
     pub user_active_source: UserActivitySource,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        check_remote_filter, RemoteFilter, RemoteLiveState, RemoteLoad, UserActivitySource,
+    };
+    use crate::run::targets::RemoteTarget;
+
+    #[test]
+    fn unknown_user_activity_source_still_skips_an_active_target() {
+        let target: RemoteTarget = serde_json::from_value(serde_json::json!({
+            "machine": "pc",
+            "max": 1,
+            "platform": "linux-x86_64",
+            "when_user_active": "skip"
+        }))
+        .unwrap();
+        let live = RemoteLiveState::Awake {
+            load: Some(RemoteLoad {
+                user_active: Some(true),
+                user_active_source: UserActivitySource::Unknown,
+                ..RemoteLoad::default()
+            }),
+            labels: Vec::new(),
+        };
+
+        assert_eq!(
+            check_remote_filter(&target, &live),
+            Some(RemoteFilter::UserActive {
+                source: UserActivitySource::Unknown
+            })
+        );
+    }
 }
 
 /// Live state of a remote machine as observed by a [`RemoteStateProbe`].

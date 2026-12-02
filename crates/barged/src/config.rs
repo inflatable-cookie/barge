@@ -546,6 +546,11 @@ impl Config {
 
 impl RunsConfig {
     pub(crate) fn validate_mode(&self) -> Result<()> {
+        if self.mode == Some(RunMode::Unknown) {
+            return Err(Error::new(
+                "runs.mode must be \"managed\" or \"workstation\"",
+            ));
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -735,6 +740,8 @@ mod tests {
         assert!(error
             .message()
             .contains("set it to \"managed\" or \"workstation\""));
+        doc["runs"]["mode"] = serde_json::json!("future_mode");
+        assert!(Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err());
         doc["runs"]["mode"] = serde_json::json!("workstation");
         assert_eq!(
             Config::parse(&serde_json::to_vec(&doc).unwrap())

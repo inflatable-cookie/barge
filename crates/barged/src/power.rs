@@ -167,6 +167,7 @@ fn signal_kind(action: PowerActionKind) -> PowerActionKind {
     match action {
         PowerActionKind::Sleep => PowerActionKind::Sleep,
         PowerActionKind::Restart | PowerActionKind::Shutdown => PowerActionKind::Shutdown,
+        PowerActionKind::Unknown => PowerActionKind::Unknown,
     }
 }
 
@@ -223,6 +224,9 @@ pub(crate) fn settle(
                         "logind ended the {} without stopping the daemon",
                         action.as_str()
                     ))
+                }
+                PowerActionKind::Unknown => {
+                    TransitionEnd::Failed("logind ended an unknown power action".to_string())
                 }
             };
         }
@@ -297,6 +301,8 @@ impl Clock for SystemClock {
 /// Why a power request was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestError {
+    /// The daemon does not recognize the requested power action.
+    UnknownAction,
     /// One action is already counting down.
     Pending(Pending),
     /// The delay is longer than the daemon accepts.
@@ -308,6 +314,7 @@ pub enum RequestError {
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnknownAction => write!(f, "unknown power action"),
             Self::Pending(pending) => write!(
                 f,
                 "a {} is already pending until {}",
@@ -326,13 +333,13 @@ impl fmt::Display for RequestError {
     }
 }
 
-/// The logind method for an action. The match is exhaustive, so the daemon can
-/// only ever ask logind for these three.
-pub fn logind_method(action: PowerActionKind) -> &'static str {
+/// The logind method for a supported action; unknown actions have no method.
+pub fn logind_method(action: PowerActionKind) -> Option<&'static str> {
     match action {
-        PowerActionKind::Sleep => "Suspend",
-        PowerActionKind::Restart => "Reboot",
-        PowerActionKind::Shutdown => "PowerOff",
+        PowerActionKind::Sleep => Some("Suspend"),
+        PowerActionKind::Restart => Some("Reboot"),
+        PowerActionKind::Shutdown => Some("PowerOff"),
+        PowerActionKind::Unknown => None,
     }
 }
 
@@ -387,6 +394,9 @@ impl PowerController {
         action: PowerActionKind,
         delay_s: u32,
     ) -> std::result::Result<Pending, RequestError> {
+        if action == PowerActionKind::Unknown {
+            return Err(RequestError::UnknownAction);
+        }
         if !self.supported() {
             return Err(RequestError::Unsupported);
         }
@@ -840,7 +850,8 @@ impl PowerBackend for Logind {
         // notice logind sent earlier, even one this daemon has not yet read, is
         // before the marker, so it cannot be this action's.
         let base = notices.boundary_after_barrier()?;
-        let method = logind_method(action);
+        let method = logind_method(action)
+            .ok_or_else(|| Error::new("cannot perform an unknown power action"))?;
         notices
             .connection
             .call_method(
@@ -2014,7 +2025,7 @@ mod tests {
 
     #[test]
     fn only_the_three_actions_have_a_logind_method() {
-        let methods: Vec<&str> = [
+        let methods: Vec<Option<&str>> = [
             PowerActionKind::Sleep,
             PowerActionKind::Restart,
             PowerActionKind::Shutdown,
@@ -2022,7 +2033,11 @@ mod tests {
         .into_iter()
         .map(logind_method)
         .collect();
-        assert_eq!(methods, vec!["Suspend", "Reboot", "PowerOff"]);
+        assert_eq!(
+            methods,
+            vec![Some("Suspend"), Some("Reboot"), Some("PowerOff")]
+        );
+        assert_eq!(logind_method(PowerActionKind::Unknown), None);
     }
 
     #[test]
