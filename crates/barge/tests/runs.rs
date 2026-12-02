@@ -787,6 +787,7 @@ fn local_result_round_trips_as_a_signalled_run() {
         }),
         outputs: Vec::new(),
         source_mode: Some(RunSourceMode::Bundle),
+        image: None,
     };
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(

@@ -340,9 +340,20 @@ user agent; its [install steps](../install-barged.md#macos-guest) cover the
 volume, which must sit at its own mount point. Rust repositories also need that
 user's `rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
 access to the Barge account state and the volume's Barge root. Toolchain and
-dependency downloads also need writable Rustup and Cargo directories. The
-caller must use a paired identity or an allowlisted tailnet node. See
-[daemon trust and execution limits](machines.md#remote-runs).
+dependency downloads also need writable Rustup and Cargo directories. When `runs.image` is set, `barged` runs every remote toolchain probe and command
+inside that Podman image; without it, commands run directly on the host as
+before. Containerized runs mount a single volume-wide shared Barge Cargo home
+at `barged/cargo-home/shared` on `runs.volume` (held `Mode::Shared` so
+concurrent slots share newly created top-level Cargo metadata) read-write at
+`$HOME/.cargo`, and pre-create and bind-mount host `~/.cargo`'s cache
+directories (`registry`, `git`), cache lock files (`.package-cache`,
+`.package-cache-mutate`, `.global-cache`), and other enumerated non-credential
+entries (`bin`, `config.toml`, `config`, etc.) on top so concurrent slots and
+host Cargo always share one stable lock inode for the shared caches;
+`credentials*` are never mounted.
+The caller must use a paired identity or an allowlisted tailnet node.
+See [daemon trust and execution limits](machines.md#remote-runs) for the
+container mount, credential-exclusion and cleanup contract.
 
 While a run is active the machine does not idle-suspend, because `barged` holds
 a logind sleep lock for it, and explicit sleep, restart or shutdown is refused
@@ -397,7 +408,8 @@ own tree and ignores them.
 
 A `RunResult` ties the outcome to the machine and actual platform, the
 repository URL, base commit, optional patch digest, optional `source_mode`
-(`bundle`, `seed` or `archive`) and resulting tree ID.
+(`bundle`, `seed` or `archive`), optional `image` (the configured `runs.image`
+reference) and resulting tree ID.
 It records the argument vector, optional toolchain, start and finish timestamps
 in Unix milliseconds, and any wake time in milliseconds. It points to the log
 with its digest and location, and can identify a Barge area and its byte size

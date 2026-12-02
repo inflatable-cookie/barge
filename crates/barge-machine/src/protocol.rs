@@ -49,6 +49,16 @@ impl MachineLoad {
     }
 }
 
+/// Configured podman image for remote runs, reported by `barged`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunImage {
+    /// Configured local image reference (for example `localhost/barge-run:fedora45`).
+    pub reference: String,
+    /// Image ID or digest reported by `podman image inspect`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// Machine state reported by `barged`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -78,6 +88,10 @@ pub struct State {
     /// Live memory, CPU load and interactive session state, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<MachineLoad>,
+    /// Configured podman image for remote runs, when `runs.image` is set and
+    /// requested via additive state opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_image: Option<RunImage>,
 }
 
 impl State {
@@ -94,12 +108,19 @@ impl State {
             tailscale_name: None,
             tailscale_ip: None,
             load: None,
+            run_image: None,
         }
     }
 
     /// Record live memory, load and user-activity metrics.
     pub fn with_load(mut self, load: Option<MachineLoad>) -> Self {
         self.load = load.filter(|entry| !entry.is_empty());
+        self
+    }
+
+    /// Record the configured remote-run podman image.
+    pub fn with_run_image(mut self, run_image: Option<RunImage>) -> Self {
+        self.run_image = run_image;
         self
     }
 

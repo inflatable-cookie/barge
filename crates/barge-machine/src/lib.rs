@@ -27,7 +27,7 @@ pub use protocol::{
     PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
     PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
     PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunSourceEncoding,
+    RunHaveRequest, RunHaveResponse, RunImage, RunLogResponse, RunOutputStream, RunSourceEncoding,
     RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
     RunUploadRequest, RunUploadResponse, State,
 };
@@ -661,6 +661,7 @@ mod tests {
             }),
             outputs: Vec::new(),
             source_mode: Some(RunSourceMode::Bundle),
+            image: None,
         };
         let stage_ev = RunStreamEvent::new(
             1,

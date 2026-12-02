@@ -27,7 +27,7 @@ use barge::run::{
 };
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
-    auth, base64, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse,
+    auth, base64, RunCancelResponse, RunFinishResponse, RunHaveRequest, RunHaveResponse, RunImage,
     RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind,
     RunUploadRequest, RunUploadResponse,
 };
@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::RunsConfig;
 use crate::runs::archive::ArchiveBody;
-use crate::runs::exec::{HostEnv, ToolchainFailure};
+use crate::runs::exec::{ContainerPhase, ContainerRun, HostEnv, ToolchainFailure};
 use crate::runs::logs::{LogStore, LogWriter};
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
 use crate::{Clock, IdleInhibitor, PowerController};
@@ -47,6 +47,8 @@ const MIRRORS_AREA: &str = "mirrors";
 const BUILDS_AREA: &str = "builds";
 const LOGS_AREA: &str = "logs";
 const LOGS_ROOT_ID: &str = "run-logs";
+const CARGO_HOME_AREA: &str = "cargo-home";
+const CARGO_HOME_ROOT_ID: &str = "shared";
 
 /// Domain errors returned by [`RunManager`]; HTTP status mapping lives in `server.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +79,12 @@ struct PipelineOutput {
 struct PreparedRun {
     builds_area: Area,
     build_root_id: String,
+    build_root_path: PathBuf,
     build_hold: Hold,
+    shared_cargo_home: Option<PathBuf>,
+    _cargo_home_hold: Option<Hold>,
     checkout_dir: PathBuf,
+    mirror_dir: Option<PathBuf>,
     verified_tree: String,
     run_env: BTreeMap<String, String>,
 }
@@ -130,6 +136,9 @@ pub struct RunManager {
     max_seed_bytes: u64,
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
+    image: Option<String>,
+    resolved_image: Mutex<Option<RunImage>>,
+    exec_helper: PathBuf,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
     registry: Arc<RunRegistry>,
@@ -145,6 +154,7 @@ impl fmt::Debug for RunManager {
             .field("log_retention_s", &self.log_retention_s)
             .field("git_https_rewrite", &self.git_https_rewrite)
             .field("git_https_rewrite_hosts", &self.git_https_rewrite_hosts)
+            .field("image", &self.image)
             .finish_non_exhaustive()
     }
 }
@@ -162,10 +172,55 @@ impl RunManager {
             max_seed_bytes: config.max_seed_bytes,
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
+            image: config.image.clone(),
+            resolved_image: Mutex::new(None),
+            exec_helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("barged")),
             clock,
             host_env: HostEnv::from_process(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
             power: None,
+        }
+    }
+
+    /// Validate runtime prerequisites at daemon startup. When `runs.enabled`
+    /// and `runs.image` are both set, verifies the image exists in podman and
+    /// records its image ID for `/v1/state`.
+    pub fn validate_startup(&self) -> crate::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if let Some(image) = self.image.as_deref() {
+            let info = exec::validate_image(&self.host_env, image)?;
+            *lock(&self.resolved_image) = Some(info);
+        }
+        Ok(())
+    }
+
+    /// The configured remote-run podman image and its inspected ID, when
+    /// `runs.enabled` and `runs.image` are set.
+    pub fn run_image(&self) -> Option<RunImage> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(info) = lock(&self.resolved_image).clone() {
+            return Some(info);
+        }
+        self.image.as_ref().map(|reference| RunImage {
+            reference: reference.clone(),
+            id: None,
+        })
+    }
+
+    /// Cancel all active runs and wait up to `timeout` for them to stop (and
+    /// clean up any running podman containers) before daemon exit.
+    pub fn shutdown(&self, timeout: Duration) {
+        let cancelled = self.registry.cancel_all();
+        if cancelled == 0 && self.registry.active_count() == 0 {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        while self.registry.active_count() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -190,6 +245,13 @@ impl RunManager {
     /// Inject `HOME`, `PATH` and `USER` for deterministic tests.
     pub fn with_host_env(mut self, host_env: HostEnv) -> Self {
         self.host_env = host_env;
+        self
+    }
+
+    /// Override the `barged` executable bind-mounted into containers for
+    /// `__exec-wait` (tests pass `CARGO_BIN_EXE_barged`).
+    pub fn with_exec_helper(mut self, path: PathBuf) -> Self {
+        self.exec_helper = path;
         self
     }
 
@@ -642,6 +704,7 @@ impl RunManager {
             area: output.area,
             outputs,
             source_mode: Some(source_mode),
+            image: self.image.clone(),
         };
         handle.finish(finished_ms, result);
     }
@@ -726,7 +789,7 @@ impl RunManager {
                 area: area_use(&builds_area, &build_root.id),
             });
         }
-        let verified_tree = match source_mode {
+        let (verified_tree, mirror_dir) = match source_mode {
             RunSourceMode::Archive => {
                 let archive = staged_upload.archive.as_ref().ok_or_else(|| StageFailure {
                     stage: RunStage::Syncing,
@@ -737,7 +800,7 @@ impl RunManager {
                     tree: String::new(),
                     area: area_use(&builds_area, &build_root.id),
                 })?;
-                git::sync_archive_checkout(
+                let tree = git::sync_archive_checkout(
                     &self.host_env,
                     &request.request_id,
                     &checkout_dir,
@@ -746,6 +809,13 @@ impl RunManager {
                     staged_patch,
                     &request.expected_tree,
                 )
+                .map_err(|e| StageFailure {
+                    stage: RunStage::Syncing,
+                    reason: e.to_string(),
+                    tree: String::new(),
+                    area: area_use(&builds_area, &build_root.id),
+                })?;
+                (tree, None)
             }
             RunSourceMode::Bundle | RunSourceMode::Seed => {
                 let mirrors_area = declare_area(&barge, volume, MIRRORS_AREA)
@@ -759,7 +829,7 @@ impl RunManager {
                 })?;
                 let mirror_mutex = self.registry.mirror_lock(repo_hash);
                 let _mirror_guard = lock(&mirror_mutex);
-                git::sync_checkout(
+                let tree = git::sync_checkout(
                     &self.host_env,
                     &mirror_root.path,
                     &checkout_dir,
@@ -767,14 +837,15 @@ impl RunManager {
                     staged_patch,
                     &request.expected_tree,
                 )
+                .map_err(|e| StageFailure {
+                    stage: RunStage::Syncing,
+                    reason: e.to_string(),
+                    tree: String::new(),
+                    area: area_use(&builds_area, &build_root.id),
+                })?;
+                (tree, Some(mirror_root.path))
             }
-        }
-        .map_err(|e| StageFailure {
-            stage: RunStage::Syncing,
-            reason: e.to_string(),
-            tree: String::new(),
-            area: area_use(&builds_area, &build_root.id),
-        })?;
+        };
 
         let run_env = exec::build_run_env(
             &self.host_env,
@@ -790,11 +861,39 @@ impl RunManager {
             area: area_use(&builds_area, &build_root.id),
         })?;
 
+        let (shared_cargo_home, cargo_home_hold) = if self.image.is_some() {
+            let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
+                .map_err(StageFailure::sync_from_run_error)?;
+            let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
+                .map_err(StageFailure::sync_from_run_error)?;
+            let hold = cargo_area
+                .try_hold(&cargo_root.id, Mode::Shared)
+                .map_err(|e| {
+                    StageFailure::sync(format!(
+                        "cannot hold shared cargo home {}: {e}",
+                        cargo_root.id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    StageFailure::sync(format!(
+                        "shared cargo home {} is exclusively held",
+                        cargo_root.id
+                    ))
+                })?;
+            (Some(cargo_root.path), Some(hold))
+        } else {
+            (None, None)
+        };
+
         Ok(PreparedRun {
             builds_area,
             build_root_id: build_root.id,
+            build_root_path: build_root.path,
             build_hold,
+            shared_cargo_home,
+            _cargo_home_hold: cargo_home_hold,
             checkout_dir,
+            mirror_dir,
             verified_tree,
             run_env,
         })
@@ -810,11 +909,45 @@ impl RunManager {
         let PreparedRun {
             builds_area,
             build_root_id,
+            build_root_path,
             build_hold,
+            shared_cargo_home,
+            _cargo_home_hold,
             checkout_dir,
+            mirror_dir,
             verified_tree,
             run_env,
         } = prepared;
+
+        if self.image.is_some() {
+            exec::ensure_cargo_cache_dirs(&self.host_env.home);
+        }
+        let toolchain_container =
+            self.image
+                .as_deref()
+                .zip(shared_cargo_home.as_deref())
+                .map(|(image, cargo_home)| ContainerRun {
+                    image,
+                    name: exec::container_name(&request.request_id, ContainerPhase::Toolchain),
+                    host_env: &self.host_env,
+                    build_root: &build_root_path,
+                    shared_cargo_home: cargo_home,
+                    mirror_dir: mirror_dir.as_deref(),
+                    exec_helper: &self.exec_helper,
+                });
+        let command_container =
+            self.image
+                .as_deref()
+                .zip(shared_cargo_home.as_deref())
+                .map(|(image, cargo_home)| ContainerRun {
+                    image,
+                    name: exec::container_name(&request.request_id, ContainerPhase::Command),
+                    host_env: &self.host_env,
+                    build_root: &build_root_path,
+                    shared_cargo_home: cargo_home,
+                    mirror_dir: mirror_dir.as_deref(),
+                    exec_helper: &self.exec_helper,
+                });
 
         if handle.cancel_flag().load(Ordering::SeqCst) {
             drop(build_hold);
@@ -841,6 +974,7 @@ impl RunManager {
             &run_env,
             total_budget,
             handle.cancel_flag(),
+            toolchain_container.as_ref(),
         ) {
             Ok(toolchain) => toolchain,
             Err(ToolchainFailure::Cancelled) => {
@@ -879,6 +1013,7 @@ impl RunManager {
             &run_env,
             remaining_budget,
             handle.cancel_flag(),
+            command_container.as_ref(),
             move |stream: RunOutputStream, bytes: Vec<u8>| {
                 if let Some(writer) = lock(&writer_for_output).as_mut() {
                     writer.append(&bytes);

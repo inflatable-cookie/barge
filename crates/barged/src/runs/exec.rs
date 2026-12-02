@@ -9,21 +9,610 @@
 //!   cannot override. Nothing else is inherited.
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{RunOutcome, RunStage};
-use barge_machine::RunOutputStream;
+use barge_machine::{RunImage, RunOutputStream};
 
 use crate::{Error, Result};
+
+/// Internal subcommand used inside Podman containers (`/.barge-exec __exec-wait`)
+/// so `barged` captures the child's exact `waitpid` exit-vs-signal status
+/// without requiring Python, `/bin/sh`, or any other interpreter in the image.
+pub const EXEC_WAIT_SUBCOMMAND: &str = "__exec-wait";
+
+/// Read-only mount path of the static container exec helper inside each run container.
+const CONTAINER_EXEC_HELPER_PATH: &str = "/.barge-exec";
+
+/// Single-file bind-mount path of the exit-status channel inside each run container.
+const CONTAINER_STATUS_PATH: &str = "/.barge-status";
+
+/// On Linux (`x86_64` / `aarch64`), `build.rs` compiles `exec_helper_linux.rs`
+/// into a static, zero-libc ELF binary so containers work even in shell-less or
+/// `FROM scratch` images without glibc or Python.
+#[cfg(has_static_exec_helper)]
+const STATIC_EXEC_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/barged-exec-static"));
+
+/// PID of the child currently supervised by `run_exec_wait_cli`, for signal forwarding.
+static EXEC_WAIT_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_exec_wait_signal(sig: libc::c_int) {
+    let pgid = EXEC_WAIT_CHILD_PID.load(Ordering::SeqCst);
+    if pgid > 0 {
+        // SAFETY: `libc::kill` is async-signal-safe per POSIX.1-2008 and `pgid`
+        // is our own live child's process group recorded before `wait()`.
+        unsafe {
+            if libc::kill(-pgid, sig) != 0 {
+                libc::kill(pgid, sig);
+            }
+        }
+    }
+}
+
+/// Execute `arguments` (`<status-path> -- <program> [args...]`) directly without
+/// a shell and record the exact `waitpid` exit code or signal into the status
+/// file opened before spawning the child.
+pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
+    let Some((status_path, rest)) = arguments.split_first() else {
+        return ExitCode::from(127);
+    };
+    let Some((sep, argv)) = rest.split_first() else {
+        return ExitCode::from(127);
+    };
+    if sep != "--" {
+        return ExitCode::from(127);
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return ExitCode::from(127);
+    };
+
+    // Open the status file before spawning the child. Rust sets O_CLOEXEC on
+    // `File::create`, so the child neither inherits the descriptor nor can it
+    // invalidate status reporting by modifying scratch directories.
+    let mut status_file = File::create(status_path).ok();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
+    // the command in its own process group so forwarded SIGTERM/SIGINT reaches
+    // both the command and its descendants.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(file) = status_file.as_mut() {
+                let _ = writeln!(file, "spawn_error cannot spawn {program:?}: {error}");
+                let _ = file.flush();
+            }
+            return ExitCode::from(127);
+        }
+    };
+
+    if let Ok(pid) = i32::try_from(child.id()) {
+        EXEC_WAIT_CHILD_PID.store(pid, Ordering::SeqCst);
+        // SAFETY: `forward_exec_wait_signal` only performs an atomic load and
+        // an async-signal-safe `kill(2)` call.
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                forward_exec_wait_signal as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                forward_exec_wait_signal as *const () as libc::sighandler_t,
+            );
+        }
+    }
+
+    let status = child.wait();
+    EXEC_WAIT_CHILD_PID.store(0, Ordering::SeqCst);
+
+    match status {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                if let Some(file) = status_file.as_mut() {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.set_len(0);
+                    let _ = writeln!(file, "exit {code}");
+                    let _ = file.flush();
+                }
+                ExitCode::from(u8::try_from(code & 0xff).unwrap_or(1))
+            } else if let Some(signal) = status.signal() {
+                if let Some(file) = status_file.as_mut() {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.set_len(0);
+                    let _ = writeln!(file, "signal {signal}");
+                    let _ = file.flush();
+                }
+                ExitCode::from(u8::try_from((128 + signal) & 0xff).unwrap_or(128))
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            if let Some(file) = status_file.as_mut() {
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "spawn_error cannot wait on {program:?}: {error}");
+                let _ = file.flush();
+            }
+            ExitCode::from(127)
+        }
+    }
+}
+
+/// Host environment variables forwarded to the `podman` CLI process itself
+/// (never passed into the container) so rootless podman can locate its runtime
+/// dir, storage and session bus.
+const PODMAN_HOST_PASSTHROUGH_VARS: &[&str] = &[
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CONTAINER_HOST",
+    "CONTAINER_SSHKEY",
+];
+
+/// Standard container PATH entries ensured inside the run image so image-level
+/// tools (`cargo-nextest`, compilers, `pkg-config`, `node`) are always found.
+const CONTAINER_STANDARD_PATHS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
+/// Dedicated directory inside `build_root` (separate from `tmp` / `TMPDIR`)
+/// holding per-container exit-status sidecar files.
+const CONTAINER_STATUS_DIR_NAME: &str = ".barge-status";
+
+/// True when an entry name inside `~/.cargo` is a Cargo credential file that
+/// must never be readable inside a container.
+fn is_cargo_credential_entry(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    s == "credentials" || s == "credentials.toml" || s.starts_with("credentials.")
+}
+
+/// Which phase of a run a container belongs to, used to derive a unique
+/// container name from the run ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerPhase {
+    Toolchain,
+    Command,
+}
+
+/// Container execution settings for one `podman run` invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct ContainerRun<'a> {
+    pub(crate) image: &'a str,
+    pub(crate) name: String,
+    pub(crate) host_env: &'a HostEnv,
+    pub(crate) build_root: &'a Path,
+    pub(crate) shared_cargo_home: &'a Path,
+    pub(crate) mirror_dir: Option<&'a Path>,
+    #[cfg_attr(has_static_exec_helper, allow(dead_code))]
+    pub(crate) exec_helper: &'a Path,
+}
+
+/// Derive an unambiguous podman container name from a validated run ID and
+/// phase. The phase prefix precedes the run ID so IDs ending in `-toolchain`
+/// can never collide with another run's toolchain probe.
+pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String {
+    match phase {
+        ContainerPhase::Command => format!("barge-run-cmd-{request_id}"),
+        ContainerPhase::Toolchain => format!("barge-run-tc-{request_id}"),
+    }
+}
+
+/// Host Cargo lock files ensured and bind-mounted on top of the shared Barge
+/// Cargo home so concurrent container slots AND host Cargo processes always
+/// share the exact same lock inodes for the shared `registry` and `git` caches.
+const CARGO_SHARED_LOCK_FILES: &[&str] =
+    &[".package-cache", ".package-cache-mutate", ".global-cache"];
+
+/// Ensure `~/.cargo/registry`, `~/.cargo/git`, and Cargo's cache lock files
+/// exist when `~/.cargo` exists on the host so concurrent container slots and
+/// host Cargo always bind-mount and lock the same inodes.
+pub(crate) fn ensure_cargo_cache_dirs(home: &Path) {
+    let cargo_home = home.join(".cargo");
+    if cargo_home.is_dir() {
+        for sub in ["registry", "git"] {
+            let _ = fs::create_dir_all(cargo_home.join(sub));
+        }
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let path = cargo_home.join(lock_file);
+            if !path.is_dir() {
+                let _ = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path);
+            }
+        }
+    }
+}
+
+fn container_status_dir(build_root: &Path) -> PathBuf {
+    build_root.join(CONTAINER_STATUS_DIR_NAME)
+}
+
+fn container_status_path(build_root: &Path, container_name: &str) -> PathBuf {
+    container_status_dir(build_root).join(container_name)
+}
+
+/// Validate that `image` exists locally in podman and inspect its image ID.
+pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
+    let exists = podman_command(host)
+        .args(["image", "exists", image])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| {
+            Error::new(format!(
+                "runs.image {image:?} is configured, but podman could not be run: {error}"
+            ))
+        })?;
+    if !exists.status.success() {
+        return Err(Error::new(format!(
+            "configured runs.image {image:?} is missing; build it with: podman build -t {image} packaging/barged/run-image"
+        )));
+    }
+
+    let id = podman_command(host)
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            raw.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    Ok(RunImage {
+        reference: image.to_string(),
+        id,
+    })
+}
+
+fn podman_command(host: &HostEnv) -> Command {
+    let mut cmd = Command::new("podman");
+    cmd.env_clear()
+        .env("HOME", &host.home)
+        .env("PATH", &host.path)
+        .env("USER", &host.user);
+    for key in PODMAN_HOST_PASSTHROUGH_VARS {
+        if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+fn container_path(base: &str) -> String {
+    let mut entries: Vec<&str> = base.split(':').filter(|s| !s.is_empty()).collect();
+    for standard in CONTAINER_STANDARD_PATHS {
+        if !entries.contains(standard) {
+            entries.push(standard);
+        }
+    }
+    entries.join(":")
+}
+
+fn push_volume_mount(args: &mut Vec<OsString>, path: &Path, read_only: bool) {
+    let mut spec = OsString::from(path.as_os_str());
+    spec.push(":");
+    spec.push(path.as_os_str());
+    if read_only {
+        spec.push(":ro");
+    }
+    args.push(OsString::from("--volume"));
+    args.push(spec);
+}
+
+/// Materialize the embedded static Linux exec helper inside `build_root/.barge-status`
+/// so containers never depend on host glibc or `/bin/sh`. On non-Linux hosts
+/// (unit/integration tests), returns `container.exec_helper` directly.
+fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBuf> {
+    #[cfg(has_static_exec_helper)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = container_status_dir(container.build_root);
+        fs::create_dir_all(&dir).map_err(|error| {
+            Error::new(format!(
+                "cannot create container status dir {}: {error}",
+                dir.display()
+            ))
+        })?;
+        let helper_path = dir.join("exec-helper");
+        if fs::metadata(&helper_path)
+            .is_ok_and(|meta| meta.len() == STATIC_EXEC_HELPER.len() as u64)
+        {
+            return Ok(helper_path);
+        }
+        let tmp_path = dir.join(format!("exec-helper.{}.tmp", container.name));
+        fs::write(&tmp_path, STATIC_EXEC_HELPER).map_err(|error| {
+            Error::new(format!(
+                "cannot write static exec helper {}: {error}",
+                tmp_path.display()
+            ))
+        })?;
+        let mut perms = fs::metadata(&tmp_path)
+            .map_err(|error| {
+                Error::new(format!(
+                    "cannot stat static exec helper {}: {error}",
+                    tmp_path.display()
+                ))
+            })?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp_path, perms).map_err(|error| {
+            Error::new(format!(
+                "cannot chmod static exec helper {}: {error}",
+                tmp_path.display()
+            ))
+        })?;
+        fs::rename(&tmp_path, &helper_path).map_err(|error| {
+            let _ = fs::remove_file(&tmp_path);
+            Error::new(format!(
+                "cannot install static exec helper {}: {error}",
+                helper_path.display()
+            ))
+        })?;
+        Ok(helper_path)
+    }
+    #[cfg(not(has_static_exec_helper))]
+    {
+        Ok(container.exec_helper.to_path_buf())
+    }
+}
+
+/// Build the `podman run` argument vector for a containerized run.
+pub(crate) fn build_podman_run_args(
+    container: &ContainerRun<'_>,
+    exec_helper: &Path,
+    status_path: &Path,
+    checkout_dir: &Path,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<OsString>> {
+    let mut args = vec![
+        OsString::from("run"),
+        OsString::from("--rm"),
+        OsString::from("--init"),
+        OsString::from("--userns=keep-id"),
+        OsString::from("--network=host"),
+        OsString::from("--security-opt=label=disable"),
+        OsString::from("--entrypoint="),
+        OsString::from("--name"),
+        OsString::from(&container.name),
+        OsString::from("--workdir"),
+        OsString::from(checkout_dir.as_os_str()),
+    ];
+
+    push_volume_mount(&mut args, checkout_dir, false);
+    push_volume_mount(&mut args, &container.build_root.join("target"), false);
+    push_volume_mount(&mut args, &container.build_root.join("tmp"), false);
+
+    let mut status_spec = OsString::from(status_path.as_os_str());
+    status_spec.push(":");
+    status_spec.push(CONTAINER_STATUS_PATH);
+    args.push(OsString::from("--volume"));
+    args.push(status_spec);
+
+    let mut helper_spec = OsString::from(exec_helper.as_os_str());
+    helper_spec.push(":");
+    helper_spec.push(CONTAINER_EXEC_HELPER_PATH);
+    helper_spec.push(":ro");
+    args.push(OsString::from("--volume"));
+    args.push(helper_spec);
+
+    if let Some(mirror_dir) = container.mirror_dir {
+        push_volume_mount(&mut args, mirror_dir, true);
+    }
+
+    // Never bind-mount the host `~/.cargo` directory itself: mount the single
+    // volume-wide Barge-managed Cargo home (`barged/cargo-home/shared`)
+    // read-write at `$HOME/.cargo` and bind-mount only the enumerated
+    // non-credential host entries (`bin`, `registry`, `git`, `config.toml`,
+    // `config`, `.package-cache`, etc.) on top. This fails closed on `read_dir`
+    // errors, shares new top-level Cargo files and `.package-cache` locking
+    // across all repositories and concurrent slots, creates zero mountpoints in
+    // host `~/.cargo`, and keeps existing credentials, atomic replacements, and
+    // newly created `credentials.*` variants outside the container's mount
+    // namespace.
+    let cargo_home = container.host_env.home.join(".cargo");
+    if cargo_home.is_dir() {
+        let backing_cargo_home = container.shared_cargo_home;
+        fs::create_dir_all(backing_cargo_home).map_err(|error| {
+            Error::new(format!(
+                "cannot create shared container Cargo home {}: {error}",
+                backing_cargo_home.display()
+            ))
+        })?;
+        let mut cargo_root_spec = OsString::from(backing_cargo_home.as_os_str());
+        cargo_root_spec.push(":");
+        cargo_root_spec.push(cargo_home.as_os_str());
+        args.push(OsString::from("--volume"));
+        args.push(cargo_root_spec);
+
+        let entries = fs::read_dir(&cargo_home).map_err(|error| {
+            Error::new(format!(
+                "cannot read {} to filter Cargo credentials: {error}",
+                cargo_home.display()
+            ))
+        })?;
+        let mut mount_names: BTreeSet<OsString> = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                Error::new(format!(
+                    "cannot enumerate {} to filter Cargo credentials: {error}",
+                    cargo_home.display()
+                ))
+            })?;
+            let name = entry.file_name();
+            if !is_cargo_credential_entry(&name) {
+                mount_names.insert(name);
+            }
+        }
+        // Always ensure and mount the shared host cache dirs and lock files so
+        // concurrent slots and host Cargo share one stable lock inode even if
+        // a run starts before host Cargo has created `.package-cache`.
+        for sub in ["registry", "git"] {
+            let dir = cargo_home.join(sub);
+            fs::create_dir_all(&dir).map_err(|error| {
+                Error::new(format!(
+                    "cannot create Cargo cache dir {}: {error}",
+                    dir.display()
+                ))
+            })?;
+            mount_names.insert(OsString::from(sub));
+        }
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let path = cargo_home.join(lock_file);
+            if !path.is_dir() {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(|error| {
+                        Error::new(format!(
+                            "cannot ensure Cargo lock file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                mount_names.insert(OsString::from(lock_file));
+            }
+        }
+        for name in mount_names {
+            let target = cargo_home.join(&name);
+            if target.exists() {
+                push_volume_mount(&mut args, &target, false);
+            }
+        }
+    }
+
+    let rustup_home = container.host_env.home.join(".rustup");
+    if rustup_home.exists() {
+        push_volume_mount(&mut args, &rustup_home, false);
+    }
+
+    for (key, value) in env {
+        let effective = if key == "PATH" {
+            container_path(value)
+        } else {
+            value.clone()
+        };
+        args.push(OsString::from("--env"));
+        args.push(OsString::from(format!("{key}={effective}")));
+    }
+
+    args.push(OsString::from(container.image));
+    args.push(OsString::from(CONTAINER_EXEC_HELPER_PATH));
+    args.push(OsString::from(EXEC_WAIT_SUBCOMMAND));
+    args.push(OsString::from(CONTAINER_STATUS_PATH));
+    args.push(OsString::from("--"));
+    for arg in argv {
+        args.push(OsString::from(arg));
+    }
+    Ok(args)
+}
+
+/// Interpret the finished wait status of a containerized command using the
+/// parent's pre-opened status file handle written by `/.barge-exec`, falling
+/// back to the Podman process status if the container was killed externally.
+fn interpret_container_exit(
+    status_file: &mut File,
+    status_path: &Path,
+    status: std::process::ExitStatus,
+) -> RunOutcome {
+    let mut text = String::new();
+    let read_ok = status_file.seek(SeekFrom::Start(0)).is_ok()
+        && status_file.read_to_string(&mut text).is_ok();
+    let _ = fs::remove_file(status_path);
+    if read_ok {
+        let trimmed = text.trim();
+        if let Some(rest) = trimmed.strip_prefix("exit ") {
+            if let Ok(code) = rest.parse::<i32>() {
+                return RunOutcome::Exited { code };
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("signal ") {
+            if let Ok(signal) = rest.parse::<i32>() {
+                if (1..=64).contains(&signal) {
+                    return RunOutcome::Signalled { signal };
+                }
+            }
+        }
+        if let Some(reason) = trimmed.strip_prefix("spawn_error ") {
+            return RunOutcome::Infrastructure {
+                stage: RunStage::Running,
+                reason: reason.to_string(),
+            };
+        }
+    }
+    if let Some(signal) = status.signal() {
+        return RunOutcome::Signalled { signal };
+    }
+    if let Some(code) = status.code() {
+        if (129..=192).contains(&code) {
+            return RunOutcome::Signalled { signal: code - 128 };
+        }
+        return RunOutcome::Exited { code };
+    }
+    RunOutcome::Infrastructure {
+        stage: RunStage::Running,
+        reason: format!("container process ended with unknown status {status}"),
+    }
+}
+
+/// Stop and remove a running container by name so cancel, budget expiry and
+/// daemon shutdown leave no container behind.
+fn stop_container(host: &HostEnv, container_name: &str) {
+    let stopped = podman_command(host)
+        .args(["stop", "--time", "2", container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !stopped {
+        let _ = podman_command(host)
+            .args(["kill", container_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = podman_command(host)
+            .args(["rm", "--force", container_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 /// Environment variables owned by the executor; callers cannot override them.
 pub(crate) const RESERVED_ENV_VARS: &[&str] = &[
@@ -202,6 +791,7 @@ pub(crate) fn check_toolchain(
     env: &BTreeMap<String, String>,
     budget: Duration,
     cancelled: &Arc<AtomicBool>,
+    container: Option<&ContainerRun<'_>>,
 ) -> std::result::Result<Option<String>, ToolchainFailure> {
     let has_toolchain_file = checkout_dir.join("rust-toolchain.toml").exists()
         || checkout_dir.join("rust-toolchain").exists();
@@ -231,6 +821,7 @@ pub(crate) fn check_toolchain(
         env,
         budget,
         cancelled,
+        container,
         move |stream, bytes| match stream {
             RunOutputStream::Stdout => {
                 out_capture
@@ -277,16 +868,17 @@ pub(crate) fn check_toolchain(
     }
 }
 
-/// Spawn `argv` (no shell) in its own process group, stream stdout/stderr via
-/// `on_output`, and enforce `budget` and `cancelled` both while the leader is
-/// running and while any descendant in the process group holds stdout/stderr
-/// open.
+/// Spawn `argv` (no shell) in its own process group (or inside the configured
+/// podman container), stream stdout/stderr via `on_output`, and enforce
+/// `budget` and `cancelled` both while the leader is running and while any
+/// descendant in the process group holds stdout/stderr open.
 pub(crate) fn run_command<F>(
     checkout_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
     budget: Duration,
     cancelled: &Arc<AtomicBool>,
+    container: Option<&ContainerRun<'_>>,
     on_output: F,
 ) -> RunOutcome
 where
@@ -299,14 +891,84 @@ where
         };
     };
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(checkout_dir)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let (mut status_channel, mut cmd, spawn_label) = match container {
+        Some(spec) => {
+            let dir = container_status_dir(spec.build_root);
+            if let Err(error) = fs::create_dir_all(&dir) {
+                return RunOutcome::Infrastructure {
+                    stage: RunStage::Running,
+                    reason: format!(
+                        "cannot create container status dir {}: {error}",
+                        dir.display()
+                    ),
+                };
+            }
+            let status_path = container_status_path(spec.build_root, &spec.name);
+            let _ = fs::remove_file(&status_path);
+            let status_file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&status_path)
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    return RunOutcome::Infrastructure {
+                        stage: RunStage::Running,
+                        reason: format!(
+                            "cannot open container status file {}: {error}",
+                            status_path.display()
+                        ),
+                    };
+                }
+            };
+            let helper_path = match prepare_exec_helper(spec) {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = fs::remove_file(&status_path);
+                    return RunOutcome::Infrastructure {
+                        stage: RunStage::Running,
+                        reason: error.to_string(),
+                    };
+                }
+            };
+            let podman_args = match build_podman_run_args(
+                spec,
+                &helper_path,
+                &status_path,
+                checkout_dir,
+                argv,
+                env,
+            ) {
+                Ok(args) => args,
+                Err(error) => {
+                    let _ = fs::remove_file(&status_path);
+                    return RunOutcome::Infrastructure {
+                        stage: RunStage::Running,
+                        reason: error.to_string(),
+                    };
+                }
+            };
+            let mut cmd = podman_command(spec.host_env);
+            cmd.args(podman_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            (Some((status_file, status_path)), cmd, "podman")
+        }
+        None => {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .current_dir(checkout_dir)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            (None, cmd, program.as_str())
+        }
+    };
 
     // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
     // the child in a new process group whose pgid equals its pid so budget
@@ -323,9 +985,12 @@ where
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
+            if let Some((_, path)) = &status_channel {
+                let _ = fs::remove_file(path);
+            }
             return RunOutcome::Infrastructure {
                 stage: RunStage::Running,
-                reason: format!("cannot spawn {program:?}: {error}"),
+                reason: format!("cannot spawn {spawn_label:?}: {error}"),
             };
         }
     };
@@ -355,15 +1020,24 @@ where
     let started = Instant::now();
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
+            if let Some(spec) = container {
+                stop_container(spec.host_env, &spec.name);
+            }
             kill_process_group(pgid, &mut child);
             break RunOutcome::Cancelled;
         }
         if started.elapsed() >= budget {
+            if let Some(spec) = container {
+                stop_container(spec.host_env, &spec.name);
+            }
             kill_process_group(pgid, &mut child);
             break RunOutcome::BudgetExpired;
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                if let Some((file, path)) = status_channel.as_mut() {
+                    break interpret_container_exit(file, path, status);
+                }
                 if let Some(code) = status.code() {
                     break RunOutcome::Exited { code };
                 }
@@ -377,6 +1051,9 @@ where
             }
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(error) => {
+                if let Some(spec) = container {
+                    stop_container(spec.host_env, &spec.name);
+                }
                 kill_process_group(pgid, &mut child);
                 break RunOutcome::Infrastructure {
                     stage: RunStage::Running,
@@ -396,11 +1073,17 @@ where
     ) {
         while remaining_readers.load(Ordering::SeqCst) > 0 {
             if cancelled.load(Ordering::SeqCst) {
+                if let Some(spec) = container {
+                    stop_container(spec.host_env, &spec.name);
+                }
                 sigkill_process_group(pgid);
                 outcome = RunOutcome::Cancelled;
                 break;
             }
             if started.elapsed() >= budget {
+                if let Some(spec) = container {
+                    stop_container(spec.host_env, &spec.name);
+                }
                 sigkill_process_group(pgid);
                 outcome = RunOutcome::BudgetExpired;
                 break;
@@ -424,6 +1107,9 @@ where
         if let Some(handle) = stderr_thread {
             let _ = handle.join();
         }
+    }
+    if let Some((_, path)) = &status_channel {
+        let _ = fs::remove_file(path);
     }
     outcome
 }
@@ -486,11 +1172,10 @@ fn kill_process_group(pgid: u32, child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     use barge::testing::TempDir;
-
-    use super::{build_run_env, HostEnv};
 
     fn host_env(temp: &TempDir) -> HostEnv {
         HostEnv {
@@ -605,5 +1290,625 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("GIT_CONFIG_COUNT"));
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        let mut perms = fs::metadata(&path).expect("script metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod script");
+        path
+    }
+
+    #[test]
+    fn podman_run_args_mount_expected_paths_and_exclude_credentials_and_config_dir() {
+        let temp = barge::testing::TempDir::new("barged-podman-args").expect("temp dir");
+        let home = temp.child("home");
+        let cargo_home = home.join(".cargo");
+        let cargo_bin = cargo_home.join("bin");
+        let cargo_registry = cargo_home.join("registry");
+        let cargo_git = cargo_home.join("git");
+        let rustup_home = home.join(".rustup");
+        let config_dir = home.join(".config/barged");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        let mirror_dir = temp.child("mirror");
+        for dir in [
+            &cargo_bin,
+            &cargo_registry,
+            &cargo_git,
+            &rustup_home,
+            &config_dir,
+            &checkout_dir,
+            &mirror_dir,
+        ] {
+            fs::create_dir_all(dir).expect("create dir");
+        }
+        fs::write(config_dir.join("clients.json"), "{}").expect("write config");
+        fs::write(
+            cargo_home.join("credentials.toml"),
+            "[registry]\ntoken = \"secret-token\"\n",
+        )
+        .expect("write credentials.toml");
+        let cargo_config = cargo_home.join("config.toml");
+        fs::write(&cargo_config, "[net]\nretry = 2\n").expect("write cargo config.toml");
+        fs::write(
+            cargo_home.join("credentials"),
+            "[registry]\ntoken = \"legacy-secret\"\n",
+        )
+        .expect("write legacy credentials");
+
+        let host_env = HostEnv {
+            home: home.clone(),
+            path: "/custom/bin".to_string(),
+            user: "tester".to_string(),
+        };
+        let mut caller_env = BTreeMap::new();
+        caller_env.insert("FOO".to_string(), "bar".to_string());
+        caller_env.insert("RUSTUP_TOOLCHAIN".to_string(), "1.97.1".to_string());
+        let run_env =
+            build_run_env(&host_env, &caller_env, &build_root, false, &[]).expect("build run env");
+
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let status_path = container_status_path(&build_root, "barge-run-cmd-run_42");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("run_42", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: Some(&mirror_dir),
+            exec_helper: &helper,
+        };
+        let argv = vec!["cargo".to_string(), "test".to_string()];
+        let args: Vec<String> = build_podman_run_args(
+            &container,
+            &helper,
+            &status_path,
+            &checkout_dir,
+            &argv,
+            &run_env,
+        )
+        .expect("build podman run args")
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+
+        assert_eq!(
+            &args[..11],
+            &[
+                "run",
+                "--rm",
+                "--init",
+                "--userns=keep-id",
+                "--network=host",
+                "--security-opt=label=disable",
+                "--entrypoint=",
+                "--name",
+                "barge-run-cmd-run_42",
+                "--workdir",
+                checkout_dir.to_str().expect("utf8 checkout"),
+            ]
+        );
+
+        let volumes: Vec<&str> = args
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--volume").then_some(pair[1].as_str()))
+            .collect();
+        let target_dir = build_root.join("target");
+        let tmp_dir = build_root.join("tmp");
+        let status_dir = container_status_dir(&build_root);
+        assert!(volumes
+            .contains(&format!("{}:{}", checkout_dir.display(), checkout_dir.display()).as_str()));
+        assert!(volumes
+            .contains(&format!("{}:{}", target_dir.display(), target_dir.display()).as_str()));
+        assert!(volumes.contains(&format!("{}:{}", tmp_dir.display(), tmp_dir.display()).as_str()));
+        assert!(volumes
+            .contains(&format!("{}:{CONTAINER_STATUS_PATH}", status_path.display()).as_str()));
+        assert!(
+            !volumes
+                .contains(&format!("{}:{}", status_dir.display(), status_dir.display()).as_str()),
+            "status directory itself must not be mounted into the container: {volumes:?}"
+        );
+        assert!(volumes
+            .contains(&format!("{}:{CONTAINER_EXEC_HELPER_PATH}:ro", helper.display()).as_str()));
+        assert!(volumes
+            .contains(&format!("{}:{}:ro", mirror_dir.display(), mirror_dir.display()).as_str()));
+        assert!(volumes
+            .contains(&format!("{}:{}", shared_cargo.display(), cargo_home.display()).as_str()));
+        assert!(
+            volumes.contains(&format!("{}:{}", cargo_bin.display(), cargo_bin.display()).as_str())
+        );
+        assert!(volumes.contains(
+            &format!("{}:{}", cargo_registry.display(), cargo_registry.display()).as_str()
+        ));
+        assert!(
+            volumes.contains(&format!("{}:{}", cargo_git.display(), cargo_git.display()).as_str())
+        );
+        assert!(volumes
+            .contains(&format!("{}:{}", cargo_config.display(), cargo_config.display()).as_str()));
+        for lock_file in CARGO_SHARED_LOCK_FILES {
+            let lock_path = cargo_home.join(lock_file);
+            assert!(
+                lock_path.is_file(),
+                "expected {lock_file} to be pre-created on host"
+            );
+            assert!(
+                volumes
+                    .contains(&format!("{}:{}", lock_path.display(), lock_path.display()).as_str()),
+                "expected {lock_file} bind mount for cross-slot/host lock sharing: {volumes:?}"
+            );
+        }
+        assert!(volumes
+            .contains(&format!("{}:{}", rustup_home.display(), rustup_home.display()).as_str()));
+        assert!(
+            !volumes.iter().any(|v| {
+                v.contains(".config/barged")
+                    || v.contains("credentials")
+                    || *v == format!("{}:{}", cargo_home.display(), cargo_home.display())
+                    || *v == format!("{}:{}", home.display(), home.display())
+            }),
+            "home, host ~/.cargo itself, credentials*, or barged config dir must never be mounted: {volumes:?}"
+        );
+
+        let envs: Vec<&str> = args
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "--env").then_some(pair[1].as_str()))
+            .collect();
+        assert!(envs.contains(&"FOO=bar"));
+        assert!(envs.contains(&"RUSTUP_TOOLCHAIN=1.97.1"));
+        assert!(envs.contains(&format!("HOME={}", home.display()).as_str()));
+        assert!(envs.contains(&format!("CARGO_TARGET_DIR={}", target_dir.display()).as_str()));
+        assert!(envs.contains(&format!("TMPDIR={}", tmp_dir.display()).as_str()));
+        let path_env = envs
+            .iter()
+            .find(|e| e.starts_with("PATH="))
+            .expect("PATH env present");
+        assert!(path_env.contains(&cargo_bin.to_string_lossy().into_owned()));
+        assert!(path_env.contains("/usr/local/bin"));
+        assert!(path_env.contains("/usr/bin"));
+
+        let image_pos = args
+            .iter()
+            .position(|a| a == "localhost/barge-run:fedora45")
+            .expect("image arg present");
+        assert_eq!(
+            &args[image_pos + 1..image_pos + 4],
+            &[
+                CONTAINER_EXEC_HELPER_PATH,
+                EXEC_WAIT_SUBCOMMAND,
+                CONTAINER_STATUS_PATH,
+            ]
+        );
+        assert_eq!(&args[args.len() - 3..], &["--", "cargo", "test"]);
+    }
+
+    #[test]
+    fn podman_run_args_fail_closed_when_cargo_home_is_unreadable() {
+        let temp = barge::testing::TempDir::new("barged-podman-unreadable-cargo").expect("temp");
+        let home = temp.child("home");
+        let cargo_home = home.join(".cargo");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        fs::create_dir_all(&cargo_home).expect("create cargo_home");
+        fs::create_dir_all(&checkout_dir).expect("create checkout");
+        let mut perms = fs::metadata(&cargo_home).expect("meta").permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&cargo_home, perms).expect("chmod 000");
+
+        let host_env = HostEnv {
+            home: home.clone(),
+            path: "/usr/bin:/bin".to_string(),
+            user: "tester".to_string(),
+        };
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let status_path = container_status_path(&build_root, "barge-run-cmd-unreadable");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("unreadable", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+        };
+
+        let result = build_podman_run_args(
+            &container,
+            &helper,
+            &status_path,
+            &checkout_dir,
+            &["true".to_string()],
+            &run_env,
+        );
+
+        let mut restore = fs::metadata(&cargo_home).expect("meta").permissions();
+        restore.set_mode(0o755);
+        fs::set_permissions(&cargo_home, restore).expect("restore perms");
+
+        // Running as root ignores chmod 000; otherwise fail closed.
+        // SAFETY: `geteuid()` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            let err = result.expect_err("unreadable ~/.cargo must fail closed");
+            assert!(
+                err.message().contains("filter Cargo credentials"),
+                "unexpected error: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn static_exec_helper_forwards_sigterm_to_child_process_group_and_preserves_exit_status() {
+        use std::io::{BufRead, BufReader};
+
+        let temp = barge::testing::TempDir::new("barged-static-helper-sig").expect("temp dir");
+        let helper = temp.child("exec-helper");
+        fs::write(&helper, STATIC_EXEC_HELPER).expect("write static helper");
+        let mut perms = fs::metadata(&helper).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).expect("chmod 755");
+
+        let status_path = temp.child("status");
+        let trap_out = temp.child("sigterm-seen");
+        let mut child = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_path.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+                    trap_out.display()
+                ),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn static helper");
+
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read ready");
+        assert_eq!(line.trim(), "ready");
+
+        // Send SIGTERM to the static helper (simulating catatonit on `podman stop`).
+        let helper_pid = i32::try_from(child.id()).expect("pid fits i32");
+        // SAFETY: `helper_pid` is our own live child process.
+        unsafe {
+            libc::kill(helper_pid, libc::SIGTERM);
+        }
+        let exit = child.wait().expect("wait static helper");
+        assert_eq!(exit.code(), Some(0));
+        assert_eq!(fs::read_to_string(&trap_out).unwrap().trim(), "got-sigterm");
+        assert_eq!(fs::read_to_string(&status_path).unwrap().trim(), "exit 0");
+
+        // Also verify exit 143 vs SIGTERM distinction directly in the static helper.
+        let status_143 = temp.child("status-143");
+        let out_143 = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_143.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 143",
+            ])
+            .status()
+            .expect("run exit 143");
+        assert_eq!(out_143.code(), Some(143));
+        assert_eq!(fs::read_to_string(&status_143).unwrap().trim(), "exit 143");
+
+        let status_sig = temp.child("status-sig");
+        let out_sig = Command::new(&helper)
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_sig.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sh",
+                "-c",
+                "kill -TERM $$",
+            ])
+            .status()
+            .expect("run sigterm");
+        assert_eq!(out_sig.code(), Some(143));
+        assert_eq!(fs::read_to_string(&status_sig).unwrap().trim(), "signal 15");
+
+        // Deterministic startup-race test: block SIGTERM and queue it as
+        // pending BEFORE `execve` of the static helper so SIGTERM is already
+        // pending before `clone`. The helper must keep it blocked across clone
+        // and child setup, then forward it to the child's process group so
+        // `sleep 30` terminates immediately with `signal 15`.
+        let status_race = temp.child("status-race");
+        let mut race_cmd = Command::new(&helper);
+        race_cmd
+            .args([
+                EXEC_WAIT_SUBCOMMAND,
+                status_race.to_str().expect("utf8 status"),
+                "--",
+                "/bin/sleep",
+                "30",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `sigemptyset`, `sigaddset`, `sigprocmask`, `getpid`, and
+        // `kill` are all async-signal-safe per POSIX.1-2008.
+        unsafe {
+            race_cmd.pre_exec(|| {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::kill(libc::getpid(), libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let race_start = Instant::now();
+        let race_status = race_cmd.status().expect("run startup-race helper");
+        assert!(
+            race_start.elapsed() < Duration::from_secs(5),
+            "pending startup SIGTERM was lost (took {:?})",
+            race_start.elapsed()
+        );
+        assert_eq!(race_status.code(), Some(143));
+        assert_eq!(
+            fs::read_to_string(&status_race).unwrap().trim(),
+            "signal 15"
+        );
+    }
+
+    #[test]
+    fn exec_wait_helper_distinguishes_exit_143_from_sigterm_without_shell_or_python() {
+        let temp = barge::testing::TempDir::new("barged-exec-wait").expect("temp dir");
+        let status_dir = temp.child("status");
+        let tmp_dir = temp.child("tmp");
+        fs::create_dir_all(&status_dir).expect("status dir");
+        fs::create_dir_all(&tmp_dir).expect("tmp dir");
+
+        // 1. Direct binary execution with zero shell / zero Python.
+        let ok_status = status_dir.join("ok");
+        let code = run_exec_wait_cli(&[
+            ok_status.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "/usr/bin/true".to_string(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(&ok_status).unwrap().trim(), "exit 0");
+
+        // 2. Explicit exit 143 stays `exit 143`, not `signal 15`.
+        let exit143_status = status_dir.join("exit143");
+        let code = run_exec_wait_cli(&[
+            exit143_status.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 143".to_string(),
+        ]);
+        assert_eq!(code, ExitCode::from(143));
+        assert_eq!(
+            fs::read_to_string(&exit143_status).unwrap().trim(),
+            "exit 143"
+        );
+
+        // 3. SIGTERM writes `signal 15`.
+        let sig_status = status_dir.join("sigterm");
+        let code = run_exec_wait_cli(&[
+            sig_status.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "kill -TERM $$".to_string(),
+        ]);
+        assert_eq!(code, ExitCode::from(143));
+        assert_eq!(fs::read_to_string(&sig_status).unwrap().trim(), "signal 15");
+
+        // 4. Removing TMPDIR does not affect the status file outside TMPDIR.
+        let rmdir_status = status_dir.join("rmdir");
+        let code = run_exec_wait_cli(&[
+            rmdir_status.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "/bin/rmdir".to_string(),
+            tmp_dir.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(fs::read_to_string(&rmdir_status).unwrap().trim(), "exit 0");
+    }
+
+    #[test]
+    fn container_names_never_collide_across_phases() {
+        assert_ne!(
+            container_name("foo", ContainerPhase::Toolchain),
+            container_name("foo-toolchain", ContainerPhase::Command),
+        );
+        assert_ne!(
+            container_name("foo", ContainerPhase::Command),
+            container_name("foo", ContainerPhase::Toolchain),
+        );
+    }
+
+    #[test]
+    fn interpret_container_exit_distinguishes_exit_143_from_sigterm_even_if_unlinked() {
+        let temp = barge::testing::TempDir::new("barged-status-parse").expect("temp dir");
+        let path = temp.child("status");
+        let status_143 = std::os::unix::process::ExitStatusExt::from_raw(143 << 8);
+
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open status");
+        fs::write(&path, "exit 143\n").expect("write exit 143");
+        // Unlink the pathname before reading: parent's pre-opened handle must still read it.
+        fs::remove_file(&path).expect("unlink status path");
+        assert_eq!(
+            interpret_container_exit(&mut handle, &path, status_143),
+            RunOutcome::Exited { code: 143 }
+        );
+
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open status");
+        fs::write(&path, "signal 15\n").expect("write signal 15");
+        assert_eq!(
+            interpret_container_exit(&mut handle, &path, status_143),
+            RunOutcome::Signalled { signal: 15 }
+        );
+        assert!(!path.exists(), "status file should be removed after read");
+
+        // Empty status file falls back to Podman's 128+sig convention.
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open empty status");
+        assert_eq!(
+            interpret_container_exit(&mut handle, &path, status_143),
+            RunOutcome::Signalled { signal: 15 }
+        );
+    }
+
+    #[test]
+    fn validate_image_succeeds_with_id_and_reports_build_command_when_missing() {
+        let temp = barge::testing::TempDir::new("barged-validate-image").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        write_script(
+            &bin_dir,
+            "podman",
+            r#"#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "exists" ]; then
+    [ "$3" = "localhost/barge-run:fedora45" ] && exit 0 || exit 1
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo "sha256:0123456789abcdef"
+    exit 0
+fi
+exit 1
+"#,
+        );
+        let host_env = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+        };
+
+        let ok = validate_image(&host_env, "localhost/barge-run:fedora45").expect("present image");
+        assert_eq!(ok.reference, "localhost/barge-run:fedora45");
+        assert_eq!(ok.id.as_deref(), Some("sha256:0123456789abcdef"));
+
+        let err = validate_image(&host_env, "localhost/barge-run:missing")
+            .expect_err("missing image must fail");
+        assert!(
+            err.message()
+                .contains("podman build -t localhost/barge-run:missing packaging/barged/run-image"),
+            "missing image error should name the build command: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn cancel_and_budget_expiry_call_podman_stop_and_kill_fallback() {
+        let temp = barge::testing::TempDir::new("barged-podman-cancel").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        let log_file = temp.child("podman.log");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&checkout_dir).expect("checkout dir");
+
+        // Fake podman whose `stop` returns 1 so we verify both `stop` and the
+        // `kill` + `rm --force` fallback are invoked with the container name.
+        write_script(
+            &bin_dir,
+            "podman",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  run)
+    echo "started"
+    sleep 30
+    ;;
+  stop)
+    exit 1
+    ;;
+  kill|rm)
+    exit 0
+    ;;
+esac
+"#,
+                log = log_file.display()
+            ),
+        );
+
+        let host_env = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+        };
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("cancel-1", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancelled);
+        let outcome = run_command(
+            &checkout_dir,
+            &["sleep".to_string(), "30".to_string()],
+            &run_env,
+            Duration::from_secs(10),
+            &cancelled,
+            Some(&container),
+            move |_stream, bytes| {
+                if String::from_utf8_lossy(&bytes).contains("started") {
+                    cancel_trigger.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(outcome, RunOutcome::Cancelled);
+
+        let calls = fs::read_to_string(&log_file).expect("read podman log");
+        assert!(
+            calls.contains("stop --time 2 barge-run-cmd-cancel-1"),
+            "expected podman stop call: {calls}"
+        );
+        assert!(
+            calls.contains("kill barge-run-cmd-cancel-1"),
+            "expected podman kill fallback: {calls}"
+        );
+        assert!(
+            calls.contains("rm --force barge-run-cmd-cancel-1"),
+            "expected podman rm --force fallback: {calls}"
+        );
     }
 }

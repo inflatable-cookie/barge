@@ -204,7 +204,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `allow_wildcard` and produces a warning.
 - Endpoints: `GET /v1/state` (`barge.machine-state/2`, reporting `machine_id`,
   the bound interface's `mac` and `broadcast` when known), `GET /v1/state?load=1`
-  to additionally request the optional `load` block cached for five seconds,
+  to additionally request the optional `load` block cached for five seconds
+  (and `run_image` when `runs.image` is configured; `?image=1` requests
+  `run_image` alone),
   `POST /v1/power`
   (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
@@ -296,13 +298,46 @@ platform runs and execute commands it is sent, strictly within these limits:
   entries after them. Set `runs.git_https_rewrite` to `false` to disable the
   behavior. These environment settings do not change the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
-  by repo plus slot) and retained logs (`barged/logs`) live only in Barge areas
-  on the configured registered volume (`runs.volume`), so they count against the
-  volume's budget and never fall back to the internal drive.
+  by repo plus slot), the shared container Cargo home (`barged/cargo-home/shared`,
+  held `Mode::Shared` across concurrent slots when `runs.image` is set) and
+  retained logs (`barged/logs`) live only in Barge areas on the configured
+  registered volume (`runs.volume`), so they count against the volume's budget
+  and never fall back to the internal drive.
 - **Seed cap:** `runs.max_seed_bytes` limits one streamed shallow Git pack,
   in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
+- **Run image:** optional `runs.image` names a local Podman image (such as
+  `localhost/barge-run:fedora45`, built from
+  `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
+  `podman image exists` at startup, reports `{reference, id}` as `run_image` in
+  opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
+  reference in `RunResult.image`. Every run's toolchain probe and command execute
+  inside `podman run --rm --init --userns=keep-id --network=host
+  --security-opt=label=disable --entrypoint=` (named `barge-run-tc-<id>` and
+  `barge-run-cmd-<id>`) via `barged`'s embedded static, zero-libc
+  `/.barge-exec __exec-wait` helper (requiring no shell, Python, or libc in the
+  image, blocking `SIGTERM`/`SIGINT` across clone/setup, and forwarding them to
+  the command's process group), with the work tree, target dir, scratch dir,
+  read-only mirror, and `~/.rustup` bind-mounted at the same absolute paths and
+  `--env` for each run variable. `--security-opt=label=disable` lets enforcing
+  SELinux hosts (such as Bazzite) access bind mounts without relabeling host
+  files. `barged`'s config directory and the host `~/.cargo` directory itself
+  are never mounted: `barged` mounts one volume-wide shared Barge-managed Cargo
+  home (`barged/cargo-home/shared` on `runs.volume`, held `Mode::Shared`)
+  read-write at `~/.cargo`, pre-creates host `~/.cargo`'s cache directories
+  (`registry`, `git`) and lock files (`.package-cache`, `.package-cache-mutate`,
+  `.global-cache`), and bind-mounts those plus all other enumerated
+  non-credential host entries (`bin`, `config.toml`, `config`, etc.) on top
+  (failing closed if `~/.cargo` cannot be read). That preserves new top-level
+  non-secret Cargo files across all repositories and slots and guarantees one
+  stable lock inode across concurrent slots and host Cargo, while keeping
+  existing credentials, atomic replacements, and newly created `credentials.*`
+  variants completely outside the container's mount namespace. Exit codes and
+  signals are preserved separately through a single-file `/.barge-status` mount
+  read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
+  unlinking), and cancel, budget expiry and daemon shutdown stop the container
+  by name so no container is left behind.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,

@@ -37,6 +37,9 @@ usage:
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().map(String::as_str) == Some(barged::runs::exec::EXEC_WAIT_SUBCOMMAND) {
+        return barged::runs::exec::run_exec_wait_cli(&arguments[1..]);
+    }
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -68,6 +71,7 @@ fn run(arguments: &[String]) -> Result<()> {
     let network = Arc::new(SystemNetworkLookup);
     let daemon =
         Daemon::new(&config, controller.clone(), peers, clock)?.with_network(network.clone());
+    daemon.validate_startup()?;
     let listeners = daemon.bind_all()?;
     let bound_addr = listeners
         .first()

@@ -253,6 +253,7 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
         area: None,
         outputs: missing_outputs(&request.outputs),
         source_mode: None,
+        image: None,
     }
 }
 

@@ -55,6 +55,9 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
 /// How long a sampled `load` block is cached on `GET /v1/state` (5 seconds).
 const LOAD_CACHE_TTL_MS: u64 = 5_000;
+/// Maximum time `serve_all` waits for cancelled runs (and podman containers) to
+/// stop when the daemon shuts down.
+const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
 /// Seam for sampling live memory, load and user-activity metrics when a caller
 /// opts in to them on `GET /v1/state?load=1`.
@@ -493,6 +496,12 @@ impl Daemon {
         self
     }
 
+    /// Validate runtime prerequisites (such as a configured `runs.image` in
+    /// podman) before binding listeners.
+    pub fn validate_startup(&self) -> crate::Result<()> {
+        self.runs.validate_startup()
+    }
+
     pub fn listen(&self) -> SocketAddr {
         self.listen
     }
@@ -585,6 +594,7 @@ impl Daemon {
                 std::thread::sleep(ACCEPT_POLL);
             }
         }
+        self.runs.shutdown(RUN_SHUTDOWN_WAIT);
         Ok(())
     }
 
@@ -786,6 +796,10 @@ impl Daemon {
         let request_load = url
             .split_once('?')
             .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == "load=1"));
+        let request_image = request_load
+            || url
+                .split_once('?')
+                .is_some_and(|(_, query)| query.split(['&', '#']).any(|item| item == "image=1"));
         let method = request.method.as_str();
 
         if path == "/v1/pair" {
@@ -870,7 +884,7 @@ impl Daemon {
         }
 
         let answer = match (method, path.as_str()) {
-            ("GET", "/v1/state") => self.state_answer(request_load),
+            ("GET", "/v1/state") => self.state_answer(request_load, request_image),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
             (_, known @ ("/v1/state" | "/v1/power" | "/v1/power/cancel")) => {
@@ -1008,7 +1022,7 @@ impl Daemon {
         sampled
     }
 
-    fn state_answer(&self, include_load: bool) -> Answer {
+    fn state_answer(&self, include_load: bool, include_image: bool) -> Answer {
         let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
         let tailnet = self.tailnet_identity();
@@ -1023,6 +1037,11 @@ impl Daemon {
             );
         let state = if include_load {
             state.with_load(self.sampled_load(now))
+        } else {
+            state
+        };
+        let state = if include_image {
+            state.with_run_image(self.runs.run_image())
         } else {
             state
         };
