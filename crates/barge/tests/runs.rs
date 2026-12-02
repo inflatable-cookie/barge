@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 
 use barge::container::{ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest};
 use barge::run::{
-    AreaUse, Capabilities, DenyReason, DisplayUnavailable, Fallback, LogRef, MachineEndReason,
-    MachineLease, Platform, PlatformConstraint, Resolution, RunOutcome, RunOwner, RunPreview,
-    RunRequest, RunResult, RunSource, RunSourceMode, Waiting,
+    read_git_relay_policy, AreaUse, CandidateStatus, Capabilities, DenyReason, DisplayUnavailable,
+    Fallback, GitRelayPolicy, LogRef, MachineEndReason, MachineLease, Platform, PlatformConstraint,
+    Resolution, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult, RunSource, RunSourceMode,
+    Waiting,
 };
 use barge::ErrorKind;
 use serde_json::{json, Value};
@@ -1409,7 +1410,7 @@ fn display_only_remote_is_excluded_from_ordinary_runs_and_serves_display_runs() 
 
     let mut display = ordinary;
     display.needs.display = true;
-    let lease = match fixture
+    let (lease, candidates) = match fixture
         .barge
         .run_resolve_with_display(
             &display,
@@ -1420,11 +1421,266 @@ fn display_only_remote_is_excluded_from_ordinary_runs_and_serves_display_runs() 
         )
         .unwrap()
     {
-        Resolution::Remote { lease, .. } => lease,
+        Resolution::Remote {
+            lease, candidates, ..
+        } => (lease, candidates),
         other => panic!("expected the display remote while the host is locked: {other:?}"),
     };
     assert_eq!(lease.machine(), "display-vm");
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "display-vm" && candidate.status == CandidateStatus::Selected
+    }));
+    assert!(!candidates.iter().any(|candidate| {
+        candidate.status == CandidateStatus::Skipped
+            && candidate.note.contains("needs a newer Barge")
+    }));
     fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn unknown_remote_fields_skip_only_that_target_and_keep_resolution_notes() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "remote": [
+                {"machine": "future-field", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1, "future_flag": true},
+                {"machine": "future-capability", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1,
+                 "capabilities": {"future": true}},
+                {"machine": "future-relay-policy", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1,
+                 "git_relay": {"future_policy": true}},
+                remote("current", 1)
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let preview = fixture
+        .barge
+        .run_preview(&request(
+            &fixture,
+            format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+        ))
+        .unwrap();
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = preview
+    else {
+        panic!("expected the compatible remote target, got {preview:?}");
+    };
+    assert_eq!(machine, "current");
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "future-field"
+            && candidate.status == CandidateStatus::Skipped
+            && candidate.note == "run-targets field \"future_flag\" needs a newer Barge"
+    }));
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "future-capability"
+            && candidate.status == CandidateStatus::Skipped
+            && candidate.note == "run-targets field \"capabilities.future\" needs a newer Barge"
+    }));
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "future-relay-policy"
+            && candidate.status == CandidateStatus::Skipped
+            && candidate.note == "run-targets field \"git_relay.future_policy\" needs a newer Barge"
+    }));
+    assert_eq!(
+        read_git_relay_policy(fixture.barge.state_dir(), "future-relay-policy").unwrap(),
+        Some(GitRelayPolicy::Disabled)
+    );
+}
+
+#[test]
+fn skipped_remote_keeps_its_explicit_git_relay_deny_policy() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "remote": [
+                {"machine": "future-deny", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1,
+                 "git_relay": false, "future_field": true},
+                remote("current", 1)
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_git_relay_policy(fixture.barge.state_dir(), "future-deny").unwrap(),
+        Some(GitRelayPolicy::Disabled)
+    );
+
+    let preview = fixture
+        .barge
+        .run_preview(&request(
+            &fixture,
+            format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+        ))
+        .unwrap();
+    let RunPreview::Remote {
+        machine,
+        candidates,
+        ..
+    } = preview
+    else {
+        panic!("expected the compatible remote target, got {preview:?}");
+    };
+    assert_eq!(machine, "current");
+    assert!(candidates.iter().any(|candidate| {
+        candidate.target == "future-deny" && candidate.status == CandidateStatus::Skipped
+    }));
+    assert!(!candidates.iter().any(|candidate| {
+        candidate.target == "future-deny" && candidate.status != CandidateStatus::Skipped
+    }));
+}
+
+#[test]
+fn unknown_top_level_run_target_field_is_ignored() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "future_setting": {"enabled": true},
+            "remote": [remote("current", 1)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview(&request(
+                &fixture,
+                format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+            ))
+            .unwrap(),
+        RunPreview::Remote { ref machine, .. } if machine == "current"
+    ));
+}
+
+#[test]
+fn unknown_host_field_disables_only_host_display() {
+    use barge::run::LockState;
+
+    struct LockedConsole;
+    impl barge::run::DisplayLock for LockedConsole {
+        fn lock_state(&self) -> LockState {
+            LockState::Locked
+        }
+    }
+
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({"host": {"display": true, "future_display": true}}).to_string(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview(&request(
+                &fixture,
+                PlatformConstraint::Exact {
+                    os: OS.to_owned(),
+                    arch: ARCH.to_owned(),
+                },
+            ))
+            .unwrap(),
+        RunPreview::LocalNative { ref candidates, .. }
+            if candidates.iter().any(|candidate| candidate.target == "host"
+                && candidate.status == CandidateStatus::Selected)
+    ));
+
+    let mut display = request(
+        &fixture,
+        PlatformConstraint::Exact {
+            os: OS.to_owned(),
+            arch: ARCH.to_owned(),
+        },
+    );
+    display.needs.display = true;
+    let preview = fixture
+        .barge
+        .run_preview_with_display(&display, &LockedConsole, &barge::run::DefaultDisplay)
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::Denied {
+            reason: DenyReason::NoDisplayAvailable {
+                detail: DisplayUnavailable::NoDisplayTarget
+            },
+            ref candidates,
+            ..
+        } if candidates.iter().any(|candidate| candidate.target == "host"
+            && candidate.status == CandidateStatus::Skipped
+            && candidate.note == "run-targets field \"future_display\" needs a newer Barge")
+    ));
+}
+
+#[test]
+fn unknown_local_container_field_skips_that_profile_and_keeps_notes() {
+    let fixture = Fixture::new();
+    declare_profile(&fixture);
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "local_container": [
+                {"profile": "future-profile", "platforms": [format!("{CONTAINER_OS}-amd64")], "future": true},
+                {"profile": PROFILE, "platforms": [format!("{CONTAINER_OS}-amd64")]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let preview = fixture
+        .barge
+        .run_preview(&request(
+            &fixture,
+            format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        preview,
+        RunPreview::LocalContainer { ref profile, ref candidates, .. }
+            if profile == PROFILE
+                && candidates.iter().any(|candidate| candidate.target == "future-profile"
+                    && candidate.status == CandidateStatus::Skipped
+                    && candidate.note == "run-targets field \"future\" needs a newer Barge")
+    ));
+}
+
+#[test]
+fn malformed_known_run_target_field_still_fails_with_unknown_fields() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({
+            "remote": [{
+                "machine": "broken",
+                "platform": format!("{CONTAINER_OS}-amd64"),
+                "max": "one",
+                "future_field": true
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let error = fixture
+        .barge
+        .run_preview(&request(
+            &fixture,
+            format!("{CONTAINER_OS}-amd64").parse().unwrap(),
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownState);
 }
 
 #[test]

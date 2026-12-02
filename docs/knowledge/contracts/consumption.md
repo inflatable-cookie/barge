@@ -10,7 +10,10 @@ barge = { git = "https://github.com/inflatable-cookie/barge", rev = "<40-hex-com
 Commit the consumer's lockfile. Offline builds need the locked Git commit and
 its locked dependencies seeded in the consumer's Cargo cache in advance. A
 missing candidate is an offline failure, not permission to resolve a moving
-ref. Tags and releases are operator-gated.
+ref. Tags and releases are operator-gated. Consumers pinned to older commits
+skip `run-targets.json` entries they cannot read, so new target fields must be
+safe to skip. Machine registry fields must also be safe for older clients to
+ignore; this client preserves unknown fields when it rewrites `machines.json`.
 
 Non-Rust consumers use the CLI's `barge.<kind>/<n>` JSON documents. The
 document schema name and integer version identify the contract; consumers must

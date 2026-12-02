@@ -412,6 +412,49 @@ mod tests {
     }
 
     #[test]
+    fn unknown_registry_fields_are_ignored_and_survive_a_rewrite() {
+        let (temp, registry) = registry();
+        let mut machine: serde_json::Value =
+            serde_json::from_str(&machine_json("pc", "00:11:22:33:44:ff")).unwrap();
+        machine["wake_timeout_s"] = serde_json::json!(150);
+        machine["future_machine_option"] = serde_json::json!({"mode": "new"});
+        write_document(
+            &temp,
+            &serde_json::json!({
+                "schema": REGISTRY_SCHEMA,
+                "machines": [machine],
+                "future_registry_option": {"mode": "new"}
+            })
+            .to_string(),
+        );
+
+        let loaded = registry.get("pc").unwrap();
+        assert_eq!(loaded.wake_timeout_s(), Some(150));
+
+        registry
+            .add(Machine::new("workstation", "workstation.local", "00:11:22:33:44:55").unwrap())
+            .unwrap();
+
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(temp.child("machines.json")).unwrap()).unwrap();
+        assert_eq!(
+            rewritten["future_registry_option"],
+            serde_json::json!({"mode": "new"})
+        );
+        let saved_machine = rewritten["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "pc")
+            .unwrap();
+        assert_eq!(saved_machine["wake_timeout_s"], 150);
+        assert_eq!(
+            saved_machine["future_machine_option"],
+            serde_json::json!({"mode": "new"})
+        );
+    }
+
+    #[test]
     fn get_and_remove_of_a_missing_name_are_not_found() {
         let (_temp, registry) = registry();
         assert_eq!(
