@@ -56,6 +56,9 @@ pub enum RunPhase {
     Prepare,
     /// The main command phase (`RunRequest.command`).
     Command,
+    /// A phase introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RunPhase {
@@ -64,6 +67,7 @@ impl RunPhase {
         match self {
             Self::Prepare => "prepare",
             Self::Command => "command",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -239,6 +243,9 @@ pub struct Platform {
 pub enum RunMode {
     Managed,
     Workstation,
+    /// A mode introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Lower bounds on a target's resources. Start with `Default::default()`
@@ -301,6 +308,9 @@ pub enum RunSourceMode {
     Seed,
     /// Uploaded and unpacked as a tree archive without `.git` (shallow checkout fallback).
     Archive,
+    /// A source mode introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,11 +532,21 @@ pub struct RunResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunOutcome {
-    Exited { code: i32 },
-    Signalled { signal: i32 },
-    Infrastructure { stage: RunStage, reason: String },
+    Exited {
+        code: i32,
+    },
+    Signalled {
+        signal: i32,
+    },
+    Infrastructure {
+        stage: RunStage,
+        reason: String,
+    },
     Cancelled,
     BudgetExpired,
+    /// An outcome introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,6 +559,9 @@ pub enum RunStage {
     Fetching,
     Preparing,
     Running,
+    /// A stage introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -227,12 +227,14 @@ pub fn label(status: &Status, now_ms: u64) -> String {
         Phase::Restarting => "Restarting…".into(),
         Phase::GoingDown => match status.action {
             Some(PowerActionKind::Shutdown) => "Shutting down…".into(),
+            Some(PowerActionKind::Unknown) => "Power action in progress…".into(),
             _ => "Going to sleep…".into(),
         },
         Phase::Pending => {
             let verb = match status.action {
                 Some(PowerActionKind::Restart) => "Restarting",
                 Some(PowerActionKind::Shutdown) => "Shutting down",
+                Some(PowerActionKind::Unknown) => "Power action",
                 _ => "Sleeping",
             };
             let seconds = status

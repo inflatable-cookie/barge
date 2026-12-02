@@ -263,7 +263,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
   divided by online cores), `user_active` and `user_active_source`. The source
-  is `idle_monitor`, `resume_grace`, `logind`, `presence_file` or `unknown`. User activity is
+  is `idle_monitor`, `resume_grace`, `logind` or `unknown`. With configured presence,
+  the daemon reports `user_active_source: "idle_monitor"` to stay within the
+  existing enum set and adds `user_active_via: "presence_file"` for the
+  precise origin. User activity is
   true only when a seated graphical logind session is active and unlocked
   (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
   minutes (or when `presence` is configured and a fresh presence file reports
@@ -280,10 +283,22 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   because logind does not expose whether the desktop's idle delay is non-zero; inactive,
   non-graphical and locked sessions can still be established from logind
   (`logind`). Missing or unreadable activity omits `user_active` and reports
-  source `unknown`. `user_active_source` is present only in the same opt-in
-  `load` block. `load` is omitted when empty or on older daemons. Responses are
-  additive: clients ignore unknown fields. Requests remain strict, and a
-  breaking protocol change uses a new schema name. The daemon's default port is
+  source `unknown`. `user_active_source` and `user_active_via` are present
+  only in the same opt-in `load` block. `load` is omitted when empty or on
+  older daemons. The presence file's `state` values belong to the separate
+  `barge.presence/1` input; they are not values in the machine-state response.
+  Responses are additive: clients ignore unknown fields. Requests remain
+  strict, and a breaking protocol change uses a new schema name.
+
+  **Enum compatibility:** add a more precise or new concept through a new
+  field, or expand an existing enum only after every supported consumer pin
+  tolerates unknown values. Current `barge-machine` response enums map unknown
+  values to `unknown`; placement treats an unknown activity source like any
+  other source when filtering an active user. Keep server output within the
+  values older pins already know until those pins are retired. The daemon's
+  optional run-mode field keeps the existing `managed` and `workstation`
+  values known to pre-#196 clients; newer clients treat later values as
+  `unknown`. The daemon's default port is
   `9777`, and a registered machine records its own `daemon_port`.
 
 ### Desktop presence files

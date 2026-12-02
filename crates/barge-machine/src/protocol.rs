@@ -43,6 +43,9 @@ pub struct MachineLoad {
     /// Evidence source for `user_active`; `unknown` means the daemon could not determine it.
     #[serde(default)]
     pub user_active_source: UserActivitySource,
+    /// More precise origin of `user_active_source`, such as `presence_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_active_via: Option<String>,
 }
 
 impl MachineLoad {
@@ -213,6 +216,7 @@ pub enum PowerState {
     /// The machine is asleep.
     Asleep,
     /// The state could not be observed.
+    #[serde(other)]
     Unknown,
 }
 
@@ -226,6 +230,9 @@ pub enum PowerActionKind {
     Restart,
     /// Power the machine off.
     Shutdown,
+    /// An action introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 impl PowerActionKind {
@@ -235,6 +242,7 @@ impl PowerActionKind {
             Self::Sleep => "sleep",
             Self::Restart => "restart",
             Self::Shutdown => "shutdown",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -309,9 +317,23 @@ pub struct PowerRequest {
     /// The document's schema, [`POWER_REQUEST_SCHEMA`].
     pub schema: String,
     /// The action requested.
+    #[serde(deserialize_with = "deserialize_known_power_action")]
     pub action: PowerActionKind,
     /// The countdown length in seconds.
     pub delay_s: u32,
+}
+
+fn deserialize_known_power_action<'de, D>(
+    deserializer: D,
+) -> std::result::Result<PowerActionKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let action = PowerActionKind::deserialize(deserializer)?;
+    if action == PowerActionKind::Unknown {
+        return Err(serde::de::Error::custom("unknown power action"));
+    }
+    Ok(action)
 }
 
 impl PowerRequest {
@@ -405,6 +427,9 @@ pub enum PairStatus {
     Denied,
     /// Timed out after two minutes.
     Expired,
+    /// A status introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `barged`'s response to `GET /v1/pair/<id>`.
@@ -803,14 +828,48 @@ pub struct RunStartRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs_max_bytes: Option<u64>,
     /// How the source tree was uploaded. Omitted for the default bundle mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_known_run_source_mode"
+    )]
     pub source_mode: Option<RunSourceMode>,
     /// Sealed named secrets bound to this run ID, machine ID and request digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_secrets: Option<SealedPayload>,
     /// Phases for which the initiator offers on-demand Git credential relay.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_known_run_phases"
+    )]
     pub git_relay_phases: Vec<RunPhase>,
+}
+
+fn deserialize_known_run_source_mode<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<RunSourceMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let source_mode = Option::<RunSourceMode>::deserialize(deserializer)?;
+    if source_mode == Some(RunSourceMode::Unknown) {
+        return Err(serde::de::Error::custom("unknown run source mode"));
+    }
+    Ok(source_mode)
+}
+
+fn deserialize_known_run_phases<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<RunPhase>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let phases = Vec::<RunPhase>::deserialize(deserializer)?;
+    if phases.contains(&RunPhase::Unknown) {
+        return Err(serde::de::Error::custom("unknown run phase"));
+    }
+    Ok(phases)
 }
 
 impl RunStartRequest {
@@ -898,6 +957,9 @@ pub enum RunOutputStream {
     Stdout,
     /// Standard error.
     Stderr,
+    /// A stream introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One event emitted on the chunked NDJSON stream `GET /v1/runs/<id>/stream`.
@@ -960,6 +1022,9 @@ pub enum RunStreamEventKind {
         /// Final run result, outcome and log reference.
         result: Box<RunResult>,
     },
+    /// An event introduced by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Request sent to `POST /v1/runs/<id>/git-credential` answering one
@@ -1109,5 +1174,107 @@ impl RunLogResponse {
             log,
             content_base64: content_base64.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barge::run::RunOutcome;
+
+    #[test]
+    fn response_enums_tolerate_future_values() {
+        let state: State = serde_json::from_str(
+            r#"{
+                "schema":"barge.machine-state/2",
+                "power":"future_power",
+                "observed_at_unix_ms":42,
+                "pending":{"action":"future_action","deadline_unix_ms":50},
+                "machine_id":"m1",
+                "load":{"user_active":true,"user_active_source":"future_source"},
+                "mode":"future_mode"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(state.power, PowerState::Unknown);
+        assert_eq!(state.pending.unwrap().action, PowerActionKind::Unknown);
+        let load = state.load.unwrap();
+        assert_eq!(load.user_active_source, UserActivitySource::Unknown);
+        assert_eq!(load.user_active_via, None);
+        assert_eq!(state.mode, Some(RunMode::Unknown));
+
+        assert_eq!(
+            serde_json::from_str::<PairStatus>("\"future_status\"").unwrap(),
+            PairStatus::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunMode>("\"future_mode\"").unwrap(),
+            RunMode::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunPhase>("\"future_phase\"").unwrap(),
+            RunPhase::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunSourceMode>("\"future_source\"").unwrap(),
+            RunSourceMode::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunStage>("\"future_stage\"").unwrap(),
+            RunStage::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunOutcome>(r#"{"kind":"future_outcome"}"#).unwrap(),
+            RunOutcome::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunOutputStream>("\"future_stream\"").unwrap(),
+            RunOutputStream::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunStreamEventKind>(r#"{"kind":"future_event"}"#).unwrap(),
+            RunStreamEventKind::Unknown
+        );
+        assert_eq!(
+            serde_json::from_str::<RunStreamEventKind>(
+                r#"{"kind":"stage","stage":"future_stage"}"#
+            )
+            .unwrap(),
+            RunStreamEventKind::Stage {
+                stage: RunStage::Unknown
+            }
+        );
+    }
+
+    #[test]
+    fn request_enums_remain_strict() {
+        assert!(serde_json::from_str::<PowerRequest>(
+            r#"{"schema":"barge.power-request/1","action":"future_action","delay_s":1}"#
+        )
+        .is_err());
+
+        let mut request = RunStartRequest::new(
+            "run-1",
+            "repo",
+            "base",
+            "tree",
+            vec!["true".into()],
+            BTreeMap::new(),
+            1_000,
+            0,
+            RunOwner::Worktree("lease-1".into()),
+        );
+        request.source_mode = Some(RunSourceMode::Unknown);
+        assert!(
+            serde_json::from_str::<RunStartRequest>(&serde_json::to_string(&request).unwrap())
+                .is_err()
+        );
+
+        request.source_mode = None;
+        request.git_relay_phases = vec![RunPhase::Unknown];
+        assert!(
+            serde_json::from_str::<RunStartRequest>(&serde_json::to_string(&request).unwrap())
+                .is_err()
+        );
     }
 }

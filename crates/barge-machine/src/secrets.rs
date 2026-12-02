@@ -100,10 +100,24 @@ pub struct SecretEntry {
     #[serde(default)]
     pub machines: Vec<String>,
     /// Phases allowed to receive this secret (`["prepare"]` by default).
-    #[serde(default = "default_secret_phases")]
+    #[serde(
+        default = "default_secret_phases",
+        deserialize_with = "deserialize_known_phases"
+    )]
     pub phases: Vec<RunPhase>,
     /// How `barged` presents this secret.
     pub present: SecretPresentation,
+}
+
+fn deserialize_known_phases<'de, D>(deserializer: D) -> std::result::Result<Vec<RunPhase>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let phases = Vec::<RunPhase>::deserialize(deserializer)?;
+    if phases.contains(&RunPhase::Unknown) {
+        return Err(serde::de::Error::custom("unknown phase"));
+    }
+    Ok(phases)
 }
 
 fn default_secret_phases() -> Vec<RunPhase> {
@@ -153,6 +167,12 @@ impl SecretsConfig {
                 return Err(invalid_config(
                     path,
                     format!("secret {name:?} must allow at least one phase"),
+                ));
+            }
+            if entry.phases.contains(&RunPhase::Unknown) {
+                return Err(invalid_config(
+                    path,
+                    format!("secret {name:?} has an unknown phase"),
                 ));
             }
             entry
@@ -227,6 +247,7 @@ pub struct ResolvedSecret {
     /// Secret name (used for redaction markers and audit logs).
     pub name: String,
     /// Phases allowed to receive this secret.
+    #[serde(deserialize_with = "deserialize_known_phases")]
     pub phases: Vec<RunPhase>,
     /// How `barged` presents this secret.
     pub present: SecretPresentation,
@@ -408,7 +429,7 @@ impl EffectiveGitRelay {
                     phases: vec![RunPhase::Prepare],
                     hosts: default_hosts(),
                 },
-                Some(RunMode::Workstation) | None => Self {
+                Some(RunMode::Workstation) | Some(RunMode::Unknown) | None => Self {
                     phases: Vec::new(),
                     hosts: Vec::new(),
                 },

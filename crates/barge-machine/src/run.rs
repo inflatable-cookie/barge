@@ -1170,6 +1170,7 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
                         finished = Some(*result);
                         return Ok(true);
                     }
+                    RunStreamEventKind::Unknown => {}
                 }
                 Ok(false)
             },

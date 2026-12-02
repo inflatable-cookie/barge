@@ -1085,6 +1085,9 @@ impl RunManager {
                 })?;
                 (tree, Some(mirror_root.path))
             }
+            RunSourceMode::Unknown => {
+                return Err(StageFailure::sync("run request has an unknown source mode"));
+            }
         };
 
         let places = if request.version.is_legacy() {

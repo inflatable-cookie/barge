@@ -761,7 +761,10 @@ impl Confirmation for AssumeYes {
 
 /// Whether the action needs explicit confirmation (sleep does not).
 pub fn needs_confirmation(action: PowerActionKind) -> bool {
-    matches!(action, PowerActionKind::Restart | PowerActionKind::Shutdown)
+    matches!(
+        action,
+        PowerActionKind::Restart | PowerActionKind::Shutdown | PowerActionKind::Unknown
+    )
 }
 
 /// Confirm a restart or shutdown, then send the request.
