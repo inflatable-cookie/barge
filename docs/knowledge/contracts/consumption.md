@@ -85,7 +85,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.survey/1` | `volume_name: string`, `items: [survey-item]` | survey |
 | `barge.binding-list/1` | `bindings: [binding-record]` | bind list |
 | `barge.bind-plan/2` | `plan: link-plan` | bind plan |
-| `barge.binding/1` | `action: string`, `binding: binding-record` | bind apply, bind adopt, bind undo |
+| `barge.binding/1` | `action: string`, `binding: binding-record`, `previous_identity?: entry-identity?` | bind apply, bind adopt, bind undo |
 | `barge.move/1` | `report: move-report` | move apply |
 | `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` | doctor |
 | `barge.init/1` | `project: string`, `path: string`, `action: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `warnings: [string]` | init |
@@ -284,7 +284,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `volume-report` | `name: string`, `mount: string`, `state: volume-state`, `layout: layout-report?` |
 | `layout-report` | `agrees: bool`, `classes: [class-folder]`, `unknown: [string]` |
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
-| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string` |
+| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity` |
 | `misplaced-area` | `area: string`, `recorded: string`, `found: string` |
 | `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` |
 | `move-report` | `plan: move-plan`, `doctor: doctor-report?`, `doctor_error: string?` |

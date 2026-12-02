@@ -159,8 +159,10 @@ The `link` kind's rules:
   and Barge never creates it. A VM disk is a regular file, so both are
   destinations; the value is resolved first, so a link that leaves the class
   folder is refused rather than followed. See the [VM disk startup warning](machines.md#vm-disks).
-- a destination is recorded with its device and inode, so doctor reports one
-  that was replaced at the same path, and an apply refuses a destination that
+- a destination is recorded with its device and inode. If a link still resolves
+  to that recorded path inside the class folder but the entry's identity changed,
+  doctor reports a note, not a problem; `barge bind adopt` refreshes the identity
+  for that same consumer and link. An apply still refuses a destination that
   changed since its plan;
 - deleting a link removes the link itself and never follows it.
 
@@ -210,8 +212,9 @@ data:
   rebuilds them.
 - A **kept placement** does the same for data that must never be pruned, such
   as VM disks. When the volume is absent the data is unavailable. Barge never
-  recreates the folder empty and never falls back to the internal drive, so a
-  tool can't start writing a fresh empty copy in the wrong place.
+  recreates the folder empty and never falls back to the internal drive. A
+  tool's startup behaviour with a dangling link varies; see the
+  [VM disk startup warning](machines.md#vm-disks).
 
 **VM stores** (Q-009, Tom 2026-12-02) are kept placements under `vms/<tool>`,
 reached through a `link` at the tool's own path: one disk link per Colima
@@ -354,6 +357,7 @@ large:
 
 | Location | Path | Consumer an adoption uses |
 |---|---|---|
+| `tart-home` | `~/.tart` | `tart-home` |
 | `colima-disk` | `~/.colima/_lima/*/disk` | `colima-<profile>-disk` |
 | `cargo-registry` | `~/.cargo/registry` | `cargo-registry` |
 | `cargo-git` | `~/.cargo/git` | `cargo-git` |

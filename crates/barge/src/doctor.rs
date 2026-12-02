@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::bindings::{observe, BindingKind, BindingRecord, BindingTarget, Observed};
+use crate::bindings::{
+    observe, BindingKind, BindingRecord, BindingTarget, EntryIdentity, Observed,
+};
 use crate::error::Result;
 use crate::layout::{Class, Layout};
 use crate::volume::{Volume, VolumeState};
@@ -115,6 +117,12 @@ pub struct BindingReport {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum BindingState {
     Ok,
+    /// The link still reaches its recorded value inside the class folder, but
+    /// the consumer replaced that entry in place. `bind adopt` refreshes it.
+    IdentityChanged {
+        expected_identity: EntryIdentity,
+        observed_identity: EntryIdentity,
+    },
     /// The target or its value moved away from what Barge applied.
     Drifted {
         observed: Option<PathBuf>,
@@ -135,7 +143,7 @@ pub enum BindingState {
 
 impl BindingState {
     pub fn is_ok(&self) -> bool {
-        matches!(self, Self::Ok)
+        matches!(self, Self::Ok | Self::IdentityChanged { .. })
     }
 }
 
@@ -307,12 +315,6 @@ fn binding_report(
                     expected: record.applied.value.clone(),
                     reason: "the link points somewhere else".to_string(),
                 }
-            } else if destination_replaced(record) {
-                BindingState::Drifted {
-                    observed: resolved,
-                    expected: record.applied.value.clone(),
-                    reason: "the destination was replaced".to_string(),
-                }
             } else {
                 match fs::canonicalize(&class_folder) {
                     Ok(folder) if !record.applied.value.starts_with(&folder) => {
@@ -322,7 +324,8 @@ fn binding_report(
                             reason: "the applied value is outside the class folder".to_string(),
                         }
                     }
-                    _ => BindingState::Ok,
+                    Ok(_) => changed_identity(record).unwrap_or(BindingState::Ok),
+                    Err(_) => BindingState::Ok,
                 }
             }
         }
@@ -330,18 +333,16 @@ fn binding_report(
     Ok(report(state))
 }
 
-/// Whether the destination entry is no longer the one Barge linked. A record
-/// written before identities were captured cannot tell, and is compared by path
-/// alone, which is what doctor did before.
-fn destination_replaced(record: &BindingRecord) -> bool {
-    let Some(expected) = record.applied.identity else {
-        return false;
-    };
+/// Whether the consumer replaced the destination while the link still resolves
+/// to the recorded path. Legacy records without an identity remain path-only.
+fn changed_identity(record: &BindingRecord) -> Option<BindingState> {
+    let expected = record.applied.identity?;
     match crate::bindings::entry_identity(&record.applied.value) {
-        Ok(current) => current != expected,
-        // The link resolved, so an entry is there; a race that removed it since
-        // is reported by the next doctor run rather than guessed at here.
-        Err(_) => false,
+        Ok(observed) if observed != expected => Some(BindingState::IdentityChanged {
+            expected_identity: expected,
+            observed_identity: observed,
+        }),
+        _ => None,
     }
 }
 

@@ -843,7 +843,7 @@ fn apply_refuses_a_file_destination_replaced_since_the_plan() {
 }
 
 #[test]
-fn doctor_reports_a_replaced_file_destination_as_drift() {
+fn doctor_notes_a_replaced_file_destination_and_adopt_refreshes_it() {
     let fixture = Fixture::new();
     fixture.register();
     let vms = vms_layout(&fixture);
@@ -854,7 +854,7 @@ fn doctor_reports_a_replaced_file_destination_as_drift() {
     let bindings = fixture.barge.bindings();
     let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
     let plan = bindings.plan(&binding).unwrap();
-    bindings
+    let record = bindings
         .apply(&binding, &plan, ApplyOptions::default())
         .unwrap();
     assert!(fixture.barge.doctor().unwrap().ok);
@@ -863,20 +863,118 @@ fn doctor_reports_a_replaced_file_destination_as_drift() {
     // but not the one Barge linked.
     replace_file(&disk, b"a fresh disk");
     let report = fixture.barge.doctor().unwrap();
-    assert!(!report.ok);
-    assert_eq!(report.problems(), 1);
+    assert!(
+        report.ok,
+        "a same-path replacement is a note, not a problem"
+    );
+    assert_eq!(report.problems(), 0);
     match &report.binding_reports[0].state {
-        BindingState::Drifted {
-            observed,
-            expected,
-            reason,
+        BindingState::IdentityChanged {
+            expected_identity,
+            observed_identity,
         } => {
-            assert_eq!(observed.as_deref(), Some(canonical(&disk).as_path()));
-            assert_eq!(expected, &canonical(&disk));
-            assert!(reason.contains("replaced"), "{reason}");
+            assert_eq!(*expected_identity, record.applied.identity.unwrap());
+            assert_eq!(*observed_identity, identity(&disk));
+            assert_ne!(expected_identity, observed_identity);
         }
-        other => panic!("expected drifted, got {other:?}"),
+        other => panic!("expected identity note, got {other:?}"),
     }
+
+    let refreshed = bindings.adopt(&binding).unwrap();
+    assert_eq!(refreshed.applied.value, canonical(&disk));
+    assert_eq!(refreshed.applied.identity, Some(identity(&disk)));
+    assert_eq!(refreshed.prior, record.prior, "refresh keeps undo history");
+    assert!(fixture.barge.doctor().unwrap().ok);
+}
+
+#[test]
+fn adopt_refresh_refuses_a_consumer_recorded_at_a_different_target_or_class() {
+    let fixture = Fixture::new();
+    fixture.register();
+    layout(&fixture);
+    let vms = vms_layout(&fixture);
+    fs::create_dir_all(fixture.base().join("caches")).unwrap();
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let different_target = Binding::link("colima-disk", Class::Vms, home(&fixture).join("other"));
+    let refused = bindings.adopt(&different_target).unwrap_err();
+    assert!(refused.message().contains("different target or class"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record.clone()]);
+
+    let different_class = Binding::link("colima-disk", Class::Caches, &link);
+    let refused = bindings.adopt(&different_class).unwrap_err();
+    assert!(refused.message().contains("different target or class"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
+}
+
+#[test]
+fn adopt_refresh_refuses_a_link_that_now_resolves_to_another_destination() {
+    let fixture = Fixture::new();
+    fixture.register();
+    let vms = vms_layout(&fixture);
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let alternate = vms.join("colima/other-disk");
+    fs::write(&alternate, b"another disk").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&alternate, &link).unwrap();
+
+    let refused = bindings.adopt(&binding).unwrap_err();
+    assert!(refused.message().contains("not its recorded destination"));
+    assert_eq!(fs::read_link(&link).unwrap(), alternate);
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
+}
+
+#[test]
+fn adopt_refresh_refuses_a_different_requested_destination() {
+    let fixture = Fixture::new();
+    fixture.register();
+    let vms = vms_layout(&fixture);
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let alternate = vms.join("colima/other-disk");
+    fs::write(&alternate, b"another disk").unwrap();
+    let requested = Binding::link("colima-disk", Class::Vms, &link).to(&alternate);
+    let refused = bindings.adopt(&requested).unwrap_err();
+    assert!(refused.message().contains("not the requested"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
 }
 
 #[test]

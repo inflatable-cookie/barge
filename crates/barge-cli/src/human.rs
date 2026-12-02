@@ -201,6 +201,16 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
 pub(crate) fn describe_binding(state: &BindingState) -> String {
     match state {
         BindingState::Ok => "ok".to_string(),
+        BindingState::IdentityChanged {
+            expected_identity,
+            observed_identity,
+        } => format!(
+            "note: destination identity changed (expected device {} inode {}, observed device {} inode {}); refresh with `barge bind adopt`",
+            expected_identity.dev,
+            expected_identity.ino,
+            observed_identity.dev,
+            observed_identity.ino
+        ),
         BindingState::Missing => "missing: nothing is at the target".to_string(),
         BindingState::Unavailable { reason } => format!("unavailable: {reason}"),
         BindingState::Stale { reason } => format!("stale: {reason}"),

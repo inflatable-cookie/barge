@@ -711,8 +711,99 @@ fn bindings_record_drift_and_doctor_report_it() {
     assert_eq!(adopted["schema"], "barge.binding/1");
     assert_eq!(adopted["data"]["action"], "adopted");
 
+    let old_identity = adopted["data"]["binding"]["applied"]["identity"].clone();
+    let away = fixture.mount.join("caches/cargo/registry-old");
+    std::fs::rename(&destination, &away).unwrap();
+    std::fs::create_dir_all(&destination).unwrap();
+
+    let doctor = fixture.json(&["doctor"]);
+    assert!(doctor.status.success(), "{}", stderr(&doctor));
+    let doctor = parse_document(&doctor);
+    assert_eq!(doctor["data"]["ok"], true);
+    assert_eq!(
+        doctor["data"]["binding_reports"][0]["state"],
+        "identity_changed"
+    );
+    assert_eq!(
+        doctor["data"]["binding_reports"][0]["expected_identity"],
+        old_identity
+    );
+    let new_identity = doctor["data"]["binding_reports"][0]["observed_identity"].clone();
+    let doctor = fixture.run(&["doctor"]);
+    assert!(doctor.status.success(), "{}", stderr(&doctor));
+    assert!(stdout(&doctor).contains("note: destination identity changed"));
+
+    let refreshed = fixture.run(&[
+        "bind",
+        "adopt",
+        "--consumer",
+        "cargo-registry",
+        "--class",
+        "caches",
+        "--link",
+        link_text,
+        "--to",
+        destination_text,
+    ]);
+    assert!(refreshed.status.success(), "{}", stderr(&refreshed));
+    let refreshed_text = stdout(&refreshed);
+    assert!(
+        refreshed_text.contains(&format!(
+            "identity device {} inode {} -> device {} inode {}",
+            old_identity["dev"], old_identity["ino"], new_identity["dev"], new_identity["ino"]
+        )),
+        "{refreshed_text}"
+    );
+
+    let refreshed = fixture.json(&[
+        "bind",
+        "adopt",
+        "--consumer",
+        "cargo-registry",
+        "--class",
+        "caches",
+        "--link",
+        link_text,
+        "--to",
+        destination_text,
+    ]);
+    assert!(refreshed.status.success(), "{}", stderr(&refreshed));
+    let refreshed = parse_document(&refreshed);
+    assert_eq!(refreshed["data"]["action"], "refreshed");
+    assert_eq!(refreshed["data"]["previous_identity"], new_identity);
+    assert_eq!(
+        refreshed["data"]["binding"]["applied"]["identity"],
+        new_identity
+    );
+
     let doctor = fixture.json(&["doctor"]);
     assert_eq!(doctor.status.code(), Some(0), "{}", stderr(&doctor));
+}
+
+#[test]
+fn move_plan_lists_an_unrecorded_tart_home_link() {
+    let fixture = Fixture::new();
+    assert!(register(&fixture).status.success());
+    let set = fixture.json(&[
+        "layout", "set", "vms", "--volume", "Builds", "--path", "vms",
+    ]);
+    assert!(set.status.success(), "{}", stderr(&set));
+    let tart_home = fixture.mount.join("vms/tart");
+    std::fs::create_dir_all(&tart_home).unwrap();
+    let link = fixture.home.join(".tart");
+    std::os::unix::fs::symlink(&tart_home, &link).unwrap();
+
+    let plan = fixture.run(&["move", "vms", "machines", "--plan"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["unrecorded_links"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["unrecorded_links"][0]["location"], "tart-home");
+    assert_eq!(plan["unrecorded_links"][0]["consumer"], "tart-home");
+    assert_eq!(plan["unrecorded_links"][0]["link"], link.to_str().unwrap());
+    assert_eq!(
+        plan["unrecorded_links"][0]["after"],
+        fixture.mount.join("machines/tart").to_str().unwrap()
+    );
 }
 
 #[test]

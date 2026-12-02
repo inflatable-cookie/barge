@@ -118,9 +118,11 @@ A virtual machine's disk is kept data, the `vms` class, and the tool reaches it
 through a link the tool owns, such as `~/.colima/_lima/<profile>/disk`
 ([resources](resources.md#known-link-locations)). Retarget that link before the
 VM starts: Lima recreates a missing disk, so a VM started with a dangling link
-boots a blank machine instead of failing. `barge move --plan` lists such a link
-when it points inside the moved folder, and refuses to apply until the move is
-asked to retarget it ([moving a class](resources.md#moving-a-class)).
+boots a blank machine instead of failing. Tart stores its whole home at
+`~/.tart`; when that link dangles, Tart fails safely rather than creating a new
+empty store. `barge move --plan` lists both locations when they point inside the
+moved folder, and refuses to apply until the move is asked to retarget them
+([moving a class](resources.md#moving-a-class)).
 
 ## Registry state
 
