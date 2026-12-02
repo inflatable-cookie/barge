@@ -378,30 +378,23 @@ platform runs and execute commands it is sent, strictly within these limits:
   down. With the marker, a tool missing from `PATH` or a failed check refuses
   startup. Off Linux, podman runs directly
   and startup does not clear its runs.
-- **V1 fetch-phase Git credentials:** optional `runs.git_credentials`
-  (`{token_file, repositories}`) lets containerized runs fetch private
-  `github.com/<owner>/<repo>` Cargo Git dependencies during `Fetching` when
-  `runs.image` is set and the work tree has a `Cargo.lock`. At startup `barged`
-  checks `token_file` is a non-symlink regular file with mode `0600`, owned by
-  the `barged` user, inside `barged`'s config directory (otherwise logging why
-  and disabling the feature while runs carry on without it). During `Fetching`,
-  `barged` runs `cargo fetch --locked` inside the run image with `GIT_CONFIG_*`
-  pointing `credential.helper` at `__git-credential` over an ephemeral per-fetch
-  Unix socket. The socket sits under the build root when that path fits the Unix
-  socket limit (96 bytes here). A deep build root falls back to `RUNTIME_DIRECTORY`
-  (`/run/user/<uid>/barged` on the transient-unit path, since `PrivateTmp` hides
-  `/tmp` from that unit). If even that path is too long, the fetch fails. `barged`
-  answers only listed `https://github.com/<owner>/<repo>`
-  requests, logs each request (run ID, repository, allowed or refused) to its
-  journal, and scrubs the token from stderr and logs. The command phase runs
-  afterwards with no credential helper, no socket, no token, and
-  `CARGO_NET_OFFLINE=true`. Without `runs.image`, `git_credentials` is
-  disabled.
+- **Sealed secrets and Git credential relay:** `barged` persists a static X25519
+  sealing key (`sealing.key`, mode `0600`) in its state directory and advertises
+  its public key in `GET /v1/state?runs=1`. Version 2 runs accept optional
+  `sealed_secrets` (X25519 + HKDF-SHA256 + XChaCha20-Poly1305 bound to the run
+  ID, machine ID and request digest, with replay refusal) and `git_relay_phases`.
+  `barged` decrypts secrets into memory only, presents each secret only in its
+  granted phases (`env`, `0600` files in a `0700` phase runtime dir, or an
+  ephemeral `0600` Unix-socket Git credential helper), answers on-demand Git
+  relay requests over `POST /v1/runs/<id>/git-credential`, redacts secret values
+  and their base64 encodings as `[secret:NAME]` on a best-effort basis, and
+  removes phase files and sockets as each phase ends. See
+  [secrets and Git credential relay](runs.md#secrets-and-git-credential-relay).
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,
-`barge.run-stream-event/1`, `barge.run-cancel-request/1`, `barge.run-finish/1`,
-`barge.run-log/1`):
+`barge.run-stream-event/1`, `barge.run-git-credential-request/1`,
+`barge.run-cancel-request/1`, `barge.run-finish/1`, `barge.run-log/1`):
 
 1. `POST /v1/runs/have` checks which commits the repo's bare mirror has.
    Clients opt in to binary source uploads with `POST /v1/runs/have?source=1`.

@@ -57,6 +57,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         owner: RunOwner::Checkout(tmp.path().to_owned()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        secrets: Vec::new(),
     };
     let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
@@ -1305,7 +1306,7 @@ fn cancels_on_unwind_or_a_flag_after_start() {
         });
         assert_eq!(
             active
-                .finish(Duration::from_secs(5), true, &mut |_| {}, Some(flag))
+                .finish(Duration::from_secs(5), true, None, &mut |_| {}, Some(flag))
                 .unwrap()
                 .outcome,
             RunOutcome::Cancelled
@@ -1328,7 +1329,7 @@ fn cancelled_lost_stream_attempts_cancel_once_before_result() {
         armed: false,
     };
     let error = active
-        .finish(Duration::from_secs(1), true, &mut |_| {}, Some(&flag))
+        .finish(Duration::from_secs(1), true, None, &mut |_| {}, Some(&flag))
         .unwrap_err();
     assert!(error.message().contains("unconfirmed"));
     assert_eq!(fake.cancel_calls.load(Ordering::Relaxed), 1);
@@ -1790,7 +1791,7 @@ fn http_stream_idle_recovery_and_compatibility() {
         };
         let mut active = ActiveRun::new(&transport, "quiet");
         let before = Instant::now();
-        let result = active.finish(Duration::from_secs(3), keepalive, &mut |_| {}, None);
+        let result = active.finish(Duration::from_secs(3), keepalive, None, &mut |_| {}, None);
         let elapsed = before.elapsed();
         active.armed = false;
         if lose_result {
@@ -2086,4 +2087,106 @@ fn run_source_rejects_both_bundle_and_archive() {
         .err()
         .expect("both bundle and archive must fail");
     assert_eq!(error.kind(), ErrorKind::Usage);
+}
+
+#[test]
+fn initiator_relay_handler_enforces_host_and_phase_policy_seals_and_audits_without_values() {
+    use crate::{unseal_json, KeyPair, RelayedGitCredential};
+    use barge::run::RunPhase;
+    use zeroize::Zeroizing;
+
+    struct StubFiller {
+        calls: Mutex<usize>,
+        secret: String,
+    }
+    impl GitCredentialFiller for StubFiller {
+        fn fill(
+            &self,
+            _protocol: &str,
+            _host: &str,
+            _path: Option<&str>,
+        ) -> Result<Option<RelayedGitCredential>> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(Some(RelayedGitCredential {
+                username: Zeroizing::new("x-access-token".into()),
+                password: Zeroizing::new(self.secret.clone()),
+            }))
+        }
+    }
+
+    let daemon_key = KeyPair::generate().unwrap();
+    let policy = EffectiveGitRelay::resolve(
+        None,
+        Some(RunMode::Managed),
+        "ssh://git@git.internal.example/org/app.git",
+    );
+    let filler = StubFiller {
+        calls: Mutex::new(0),
+        secret: "INITIATOR_RELAY_SENTINEL_404".into(),
+    };
+    let audit_lines = Mutex::new(Vec::<String>::new());
+    let audit = |line: &str| audit_lines.lock().unwrap().push(line.to_owned());
+
+    let ctx = RelayContext {
+        run_id: "run-99",
+        machine_id: "mid-99",
+        request_digest: "sha256:deadbeef",
+        sealing_public_key: daemon_key.public_key_bytes(),
+        policy: &policy,
+        filler: &filler,
+        audit: &audit,
+    };
+
+    // 1. Disallowed host is refused without calling git credential fill.
+    let refused_host = ctx.handle(
+        "cred-1".into(),
+        RunPhase::Prepare,
+        "https",
+        "evil.example",
+        Some("org/repo.git"),
+    );
+    assert!(refused_host.sealed.is_none());
+    assert!(refused_host.refused_reason.is_some());
+    assert_eq!(*filler.calls.lock().unwrap(), 0);
+
+    // 2. Command phase is refused by default prepare-only policy.
+    let refused_phase = ctx.handle(
+        "cred-2".into(),
+        RunPhase::Command,
+        "https",
+        "github.com",
+        Some("org/repo.git"),
+    );
+    assert!(refused_phase.sealed.is_none());
+    assert_eq!(*filler.calls.lock().unwrap(), 0);
+
+    // 3. Allowed host in prepare phase calls filler, seals with binding, and audits without value.
+    let allowed = ctx.handle(
+        "cred-3".into(),
+        RunPhase::Prepare,
+        "https",
+        "github.com",
+        Some("inflatable-cookie/praxis.git"),
+    );
+    assert_eq!(*filler.calls.lock().unwrap(), 1);
+    let sealed = allowed.sealed.expect("sealed credential");
+    let purpose = git_relay_seal_purpose("cred-3");
+    let opened: RelayedGitCredential = unseal_json(
+        &daemon_key,
+        &SealContext {
+            purpose: &purpose,
+            run_id: "run-99",
+            machine_id: "mid-99",
+            request_digest: "sha256:deadbeef",
+        },
+        &sealed,
+    )
+    .unwrap();
+    assert_eq!(opened.username.as_str(), "x-access-token");
+    assert_eq!(opened.password.as_str(), "INITIATOR_RELAY_SENTINEL_404");
+
+    let logs = audit_lines.lock().unwrap().join("\n");
+    assert!(logs.contains("decision=refused"), "{logs}");
+    assert!(logs.contains("decision=allowed"), "{logs}");
+    assert!(!logs.contains("INITIATOR_RELAY_SENTINEL_404"), "{logs}");
 }

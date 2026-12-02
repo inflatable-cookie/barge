@@ -22,6 +22,7 @@ httparse.workspace = true
 libc.workspace = true
 flate2.workspace = true
 tempfile.workspace = true
+zeroize.workspace = true
 
 # logind over D-Bus, Linux only (see the workspace manifest).
 [target.'cfg(target_os = "linux")'.dependencies]

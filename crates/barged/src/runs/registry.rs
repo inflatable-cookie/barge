@@ -1,14 +1,14 @@
 //! In-memory registry of active runs, slot exclusivity, staged patches,
 //! per-repo mirror locks, and bounded retention eviction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use barge::run::RunResult;
-use barge_machine::{RunStreamEvent, RunStreamEventKind};
+use barge::run::{RunPhase, RunResult};
+use barge_machine::{auth, RelayedGitCredential, RunStreamEvent, RunStreamEventKind};
 
 use crate::runs::archive::ArchiveBody;
 use crate::runs::RunError;
@@ -16,12 +16,41 @@ use crate::runs::RunError;
 /// Staged patches for uploads that are never started expire after 10 minutes
 /// (or the configured log retention, whichever is shorter).
 const MAX_STAGED_PATCH_TTL_MS: u64 = 10 * 60 * 1000;
+/// Maximum number of sealed payload digests retained for replay protection.
+const MAX_USED_SEALED_PAYLOADS: usize = 16_384;
+
+/// Pending on-demand Git credential relay request waiting for the initiator's answer.
+struct PendingGitCredential {
+    reply: Mutex<Option<std::result::Result<RelayedGitCredential, String>>>,
+    notify: Condvar,
+}
+
+impl PendingGitCredential {
+    fn new() -> Self {
+        Self {
+            reply: Mutex::new(None),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn deliver(&self, answer: std::result::Result<RelayedGitCredential, String>) -> bool {
+        let mut guard = lock(&self.reply);
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(answer);
+        self.notify.notify_all();
+        true
+    }
+}
 
 /// Live state and bounded event buffer of one run.
 pub(crate) struct RunHandle {
+    request_digest: String,
     state: Mutex<RunStreamState>,
     notify: Condvar,
     cancelled: Arc<AtomicBool>,
+    pending_credentials: Mutex<HashMap<String, Arc<PendingGitCredential>>>,
 }
 
 struct RunStreamState {
@@ -72,19 +101,27 @@ impl StreamGuard {
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        let mut guard = lock(&self.handle.state);
-        guard.active_streams = guard.active_streams.saturating_sub(1);
-        if guard.active_streams == 0 && guard.result.is_some() {
-            guard.events.clear();
-            guard.events.shrink_to_fit();
-            guard.events_dropped = true;
+        let disconnected = {
+            let mut guard = lock(&self.handle.state);
+            guard.active_streams = guard.active_streams.saturating_sub(1);
+            if guard.active_streams == 0 && guard.result.is_some() {
+                guard.events.clear();
+                guard.events.shrink_to_fit();
+                guard.events_dropped = true;
+            }
+            guard.active_streams == 0
+        };
+        if disconnected {
+            self.handle
+                .abort_pending_credentials("initiator stream disconnected");
         }
     }
 }
 
 impl RunHandle {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(request_digest: String) -> Self {
         Self {
+            request_digest,
             state: Mutex::new(RunStreamState {
                 events: Vec::new(),
                 events_dropped: false,
@@ -94,7 +131,12 @@ impl RunHandle {
             }),
             notify: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            pending_credentials: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn request_digest(&self) -> &str {
+        &self.request_digest
     }
 
     pub(crate) fn cancel_flag(&self) -> &Arc<AtomicBool> {
@@ -109,7 +151,105 @@ impl RunHandle {
             return false;
         }
         self.cancelled.store(true, Ordering::SeqCst);
+        self.abort_pending_credentials("run cancelled");
         true
+    }
+
+    fn abort_pending_credentials(&self, reason: &str) {
+        let pending: Vec<Arc<PendingGitCredential>> = {
+            let mut map = lock(&self.pending_credentials);
+            map.drain().map(|(_, waiter)| waiter).collect()
+        };
+        for waiter in pending {
+            waiter.deliver(Err(reason.to_owned()));
+        }
+    }
+
+    /// Emit a [`RunStreamEventKind::GitCredentialRequest`] on this run's live
+    /// stream and wait up to `timeout` for the initiator's sealed answer.
+    /// Fails fast if no stream is attached, the stream disconnects, or the run
+    /// is cancelled.
+    pub(crate) fn request_git_credential(
+        &self,
+        now_unix_ms: u64,
+        phase: RunPhase,
+        protocol: String,
+        host: String,
+        path: Option<String>,
+        timeout: Duration,
+    ) -> std::result::Result<RelayedGitCredential, String> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err("run cancelled".to_owned());
+        }
+        let credential_id = auth::hex(
+            &auth::random(16)
+                .map_err(|error| format!("cannot generate credential request ID: {error}"))?,
+        );
+        let waiter = Arc::new(PendingGitCredential::new());
+        {
+            let mut pending = lock(&self.pending_credentials);
+            pending.insert(credential_id.clone(), Arc::clone(&waiter));
+        }
+        {
+            let mut state = lock(&self.state);
+            if state.result.is_some() {
+                lock(&self.pending_credentials).remove(&credential_id);
+                return Err("run has already finished".to_owned());
+            }
+            if state.active_streams == 0 {
+                lock(&self.pending_credentials).remove(&credential_id);
+                return Err("initiator stream is not connected".to_owned());
+            }
+            let seq = (state.events.len() as u64) + 1;
+            state.events.push(RunStreamEvent::new(
+                seq,
+                now_unix_ms,
+                RunStreamEventKind::GitCredentialRequest {
+                    credential_id: credential_id.clone(),
+                    phase,
+                    protocol,
+                    host,
+                    path,
+                },
+            ));
+            self.notify.notify_all();
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut reply = lock(&waiter.reply);
+        let outcome = loop {
+            if let Some(answer) = reply.take() {
+                break answer;
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                break Err("run cancelled".to_owned());
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break Err("git credential relay timed out waiting for initiator".to_owned());
+            };
+            let (next, _) = waiter
+                .notify
+                .wait_timeout(reply, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            reply = next;
+        };
+        drop(reply);
+        lock(&self.pending_credentials).remove(&credential_id);
+        outcome
+    }
+
+    /// Deliver an initiator's answer to a pending Git credential request.
+    /// Returns `true` if a waiting request received the answer.
+    pub(crate) fn deliver_git_credential(
+        &self,
+        credential_id: &str,
+        answer: std::result::Result<RelayedGitCredential, String>,
+    ) -> bool {
+        let waiter = lock(&self.pending_credentials).remove(credential_id);
+        match waiter {
+            Some(waiter) => waiter.deliver(answer),
+            None => false,
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -172,6 +312,7 @@ impl RunHandle {
     }
 
     pub(crate) fn finish(&self, timestamp_unix_ms: u64, result: RunResult) {
+        self.abort_pending_credentials("run finished");
         let mut guard = lock(&self.state);
         guard.result = Some(result.clone());
         guard.finished_unix_ms = Some(timestamp_unix_ms);
@@ -213,6 +354,8 @@ struct State {
     runs: HashMap<String, Arc<RunHandle>>,
     staged_patches: HashMap<String, StagedBlob<Vec<u8>>>,
     staged_archives: HashMap<String, StagedBlob<ArchiveBody>>,
+    used_sealed_payloads: HashSet<String>,
+    used_sealed_order: VecDeque<String>,
 }
 
 /// Thread-safe registry for active slots, run handles, staged patches/archives
@@ -280,6 +423,22 @@ impl RunRegistry {
         }
     }
 
+    /// Record `digest` as used, returning `false` if this sealed payload has
+    /// already been accepted by this daemon (replay protection).
+    pub(crate) fn claim_sealed_payload(&self, digest: String) -> bool {
+        let mut state = lock(&self.state);
+        if !state.used_sealed_payloads.insert(digest.clone()) {
+            return false;
+        }
+        state.used_sealed_order.push_back(digest);
+        while state.used_sealed_order.len() > MAX_USED_SEALED_PAYLOADS {
+            if let Some(oldest) = state.used_sealed_order.pop_front() {
+                state.used_sealed_payloads.remove(&oldest);
+            }
+        }
+        true
+    }
+
     /// Reserve `(repo_hash, slot)` and register `request_id`, returning the
     /// new handle and any staged patch/archive for `request_id`.
     ///
@@ -288,6 +447,7 @@ impl RunRegistry {
     pub(crate) fn register_run(
         &self,
         request_id: &str,
+        request_digest: String,
         repo: &str,
         repo_hash: &str,
         slot: u32,
@@ -327,7 +487,7 @@ impl RunRegistry {
             patch: state.staged_patches.remove(request_id),
             archive: state.staged_archives.remove(request_id),
         };
-        let handle = Arc::new(RunHandle::new());
+        let handle = Arc::new(RunHandle::new(request_digest));
         state.active_slots.insert(slot_key);
         state
             .runs
@@ -452,7 +612,7 @@ mod tests {
 
     #[test]
     fn finishing_releases_event_buffer_immediately_or_after_last_stream_drops() {
-        let handle = Arc::new(RunHandle::new());
+        let handle = Arc::new(RunHandle::new("sha256:test".to_owned()));
         handle.push_event(
             1,
             RunStreamEventKind::Stage {

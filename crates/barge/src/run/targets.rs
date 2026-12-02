@@ -6,12 +6,40 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Capabilities, Platform, PlatformConstraint, RunRequest};
+use super::{Capabilities, Platform, PlatformConstraint, RunPhase, RunRequest};
 use crate::container::read_profiles;
 use crate::state::validate_name;
 use crate::{Error, Result};
 
 const GIB_F64: f64 = 1_073_741_824.0;
+
+/// Operator policy for the on-demand Git credential relay on a remote target,
+/// declared as `git_relay` in `run-targets.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRelayPolicy {
+    /// Explicitly disabled (`"git_relay": false`).
+    Disabled,
+    /// Enabled with optional overrides (`"git_relay": true` or
+    /// `{"hosts": [...], "phases": [...]}`).
+    Configured {
+        /// Allowed hosts; `None` defaults to the source repository host plus `github.com`.
+        hosts: Option<Vec<String>>,
+        /// Allowed phases; `None` defaults to `["prepare"]`.
+        phases: Option<Vec<RunPhase>>,
+    },
+}
+
+/// Read the operator-configured `git_relay` policy for `machine` from
+/// `run-targets.json` in `state`. Returns `Ok(None)` when the file, machine, or
+/// `git_relay` field is absent.
+pub fn read_git_relay_policy(state: &Path, machine: &str) -> Result<Option<GitRelayPolicy>> {
+    let targets = Targets::read(state)?;
+    Ok(targets
+        .remote
+        .into_iter()
+        .find(|target| target.machine == machine)
+        .and_then(|target| target.git_relay))
+}
 
 /// Policy for placing runs on a remote machine while an interactive user is active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +86,8 @@ pub(super) struct RemoteTarget {
     pub(super) min_available_gib: Option<f64>,
     #[serde(default)]
     pub(super) when_user_active: WhenUserActive,
+    #[serde(default, deserialize_with = "deserialize_git_relay")]
+    pub(super) git_relay: Option<GitRelayPolicy>,
 }
 
 impl RemoteTarget {
@@ -137,6 +167,14 @@ impl Targets {
                     &path,
                     format_args!("machine {:?} is declared twice", target.machine),
                 ));
+            }
+            if let Some(GitRelayPolicy::Configured {
+                hosts: Some(hosts), ..
+            }) = &target.git_relay
+            {
+                for host in hosts {
+                    validate_relay_host(host).map_err(|error| invalid(&path, error))?;
+                }
             }
         }
         Ok(targets)
@@ -238,4 +276,51 @@ fn remote_platform<'de, D: serde::Deserializer<'de>>(
         )),
         Err(error) => Err(serde::de::Error::custom(error)),
     }
+}
+
+fn validate_relay_host(host: &str) -> Result<()> {
+    if host.is_empty()
+        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || host.contains("://")
+        || host.contains('/')
+        || host.contains('@')
+    {
+        return Err(Error::usage(format!(
+            "git_relay host {host:?} must be a bare hostname (optionally with :port)"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitRelayObject {
+    #[serde(default)]
+    hosts: Option<Vec<String>>,
+    #[serde(default)]
+    phases: Option<Vec<RunPhase>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GitRelayRaw {
+    Flag(bool),
+    Object(GitRelayObject),
+}
+
+fn deserialize_git_relay<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<GitRelayPolicy>, D::Error> {
+    let raw = Option::<GitRelayRaw>::deserialize(input)?;
+    Ok(raw.map(|value| match value {
+        GitRelayRaw::Flag(false) => GitRelayPolicy::Disabled,
+        GitRelayRaw::Flag(true) => GitRelayPolicy::Configured {
+            hosts: None,
+            phases: None,
+        },
+        GitRelayRaw::Object(obj) => GitRelayPolicy::Configured {
+            hosts: obj.hosts,
+            phases: obj.phases,
+        },
+    }))
 }

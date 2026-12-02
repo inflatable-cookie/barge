@@ -5,19 +5,20 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
 use barge::run::{
-    LogRef, OutputSpec, RunMode, RunOwner, RunResult, RunSourceMode, RunStage, RunVersion,
-    UserActivitySource,
+    LogRef, OutputSpec, RunMode, RunOwner, RunPhase, RunResult, RunSourceMode, RunStage,
+    RunVersion, UserActivitySource,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
-    CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA,
-    DAEMON_ERROR_SCHEMA, PAIR_APPROVED_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_DENIED_SCHEMA,
-    PAIR_PENDING_SCHEMA, PAIR_REQUEST_SCHEMA, PAIR_RESPONSE_SCHEMA, PAIR_STATUS_SCHEMA,
-    POWER_REQUEST_SCHEMA, POWER_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
-    RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_HAVE_RESPONSE_SCHEMA, RUN_LOG_RESPONSE_SCHEMA, RUN_START_REQUEST_SCHEMA,
-    RUN_START_RESPONSE_SCHEMA, RUN_STREAM_EVENT_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
-    RUN_UPLOAD_RESPONSE_SCHEMA, STATE_SCHEMA,
+    auth, SealedPayload, CANCEL_RESULT_SCHEMA, CANCEL_SCHEMA, CLIENTS_SCHEMA,
+    CLIENT_REVOKED_SCHEMA, DAEMON_ERROR_SCHEMA, PAIR_APPROVED_SCHEMA, PAIR_DECISION_SCHEMA,
+    PAIR_DENIED_SCHEMA, PAIR_PENDING_SCHEMA, PAIR_REQUEST_SCHEMA, PAIR_RESPONSE_SCHEMA,
+    PAIR_STATUS_SCHEMA, POWER_REQUEST_SCHEMA, POWER_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
+    RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA,
+    RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA, RUN_HAVE_REQUEST_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
+    RUN_LOG_RESPONSE_SCHEMA, RUN_START_REQUEST_SCHEMA, RUN_START_RESPONSE_SCHEMA,
+    RUN_STREAM_EVENT_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA, STATE_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +108,10 @@ pub struct State {
     /// Whether the daemon has a power backend, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_supported: Option<bool>,
+    /// Daemon's static X25519 public key (64 lowercase hex chars) for sealing
+    /// run secrets and relayed Git credentials, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealing_public_key: Option<String>,
 }
 
 impl State {
@@ -127,6 +132,7 @@ impl State {
             mode: None,
             labels: Vec::new(),
             power_supported: None,
+            sealing_public_key: None,
         }
     }
 
@@ -784,6 +790,12 @@ pub struct RunStartRequest {
     /// How the source tree was uploaded. Omitted for the default bundle mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_mode: Option<RunSourceMode>,
+    /// Sealed named secrets bound to this run ID, machine ID and request digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_secrets: Option<SealedPayload>,
+    /// Phases for which the initiator offers on-demand Git credential relay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_relay_phases: Vec<RunPhase>,
 }
 
 impl RunStartRequest {
@@ -818,7 +830,19 @@ impl RunStartRequest {
             outputs: Vec::new(),
             outputs_max_bytes: None,
             source_mode: None,
+            sealed_secrets: None,
+            git_relay_phases: Vec::new(),
         }
+    }
+
+    /// Canonical SHA-256 digest (`sha256:<hex>`) of all non-secret fields of
+    /// this request, used as associated data when sealing secrets and Git
+    /// credential relay answers.
+    pub fn request_digest(&self) -> String {
+        let mut canonical = self.clone();
+        canonical.sealed_secrets = None;
+        let encoded = serde_json::to_vec(&canonical).unwrap_or_default();
+        format!("sha256:{}", auth::hex(&Sha256::digest(&encoded)))
     }
 }
 
@@ -902,11 +926,93 @@ pub enum RunStreamEventKind {
         /// Base64-encoded raw output bytes.
         data_base64: String,
     },
+    /// On-demand Git credential request emitted during a relay-enabled phase.
+    GitCredentialRequest {
+        /// Unique ID of this credential request, bound into the sealed answer.
+        credential_id: String,
+        /// Phase requesting the credential.
+        phase: RunPhase,
+        /// Git credential protocol (for example `"https"`).
+        protocol: String,
+        /// Git credential host (for example `"github.com"`).
+        host: String,
+        /// Optional Git credential path (for example `"owner/repo.git"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
     /// Terminal event carrying the complete [`RunResult`].
     Finished {
         /// Final run result, outcome and log reference.
         result: Box<RunResult>,
     },
+}
+
+/// Request sent to `POST /v1/runs/<id>/git-credential` answering one
+/// [`RunStreamEventKind::GitCredentialRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunGitCredentialRequest {
+    /// The document's schema, [`RUN_GIT_CREDENTIAL_REQUEST_SCHEMA`].
+    pub schema: String,
+    /// The credential request ID from the stream event.
+    pub credential_id: String,
+    /// Sealed [`crate::RelayedGitCredential`], or `None` when refused or unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<SealedPayload>,
+    /// Human-readable refusal reason when `sealed` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_reason: Option<String>,
+}
+
+impl RunGitCredentialRequest {
+    /// Build an allowed credential relay answer carrying `sealed`.
+    pub fn allow(credential_id: impl Into<String>, sealed: SealedPayload) -> Self {
+        Self {
+            schema: RUN_GIT_CREDENTIAL_REQUEST_SCHEMA.to_string(),
+            credential_id: credential_id.into(),
+            sealed: Some(sealed),
+            refused_reason: None,
+        }
+    }
+
+    /// Build a refused credential relay answer.
+    pub fn refuse(credential_id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            schema: RUN_GIT_CREDENTIAL_REQUEST_SCHEMA.to_string(),
+            credential_id: credential_id.into(),
+            sealed: None,
+            refused_reason: Some(reason.into()),
+        }
+    }
+}
+
+/// `barged`'s response to `POST /v1/runs/<id>/git-credential`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunGitCredentialResponse {
+    /// The document's schema, [`RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA`].
+    pub schema: String,
+    /// The run request ID.
+    pub request_id: String,
+    /// The credential request ID that was answered.
+    pub credential_id: String,
+    /// True when the answer was delivered to a waiting credential request.
+    pub accepted: bool,
+}
+
+impl RunGitCredentialResponse {
+    /// Build a git-credential relay response.
+    pub fn new(
+        request_id: impl Into<String>,
+        credential_id: impl Into<String>,
+        accepted: bool,
+    ) -> Self {
+        Self {
+            schema: RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA.to_string(),
+            request_id: request_id.into(),
+            credential_id: credential_id.into(),
+            accepted,
+        }
+    }
 }
 
 /// Request sent to `POST /v1/runs/<id>/cancel`.

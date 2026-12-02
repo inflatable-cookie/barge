@@ -10,6 +10,8 @@ pub mod pair;
 mod protocol;
 mod registry;
 mod run;
+pub mod seal;
+pub mod secrets;
 mod state;
 mod wol;
 pub use barge::run::UserActivitySource;
@@ -28,9 +30,20 @@ pub use protocol::{
     PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
     PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
     PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunHaveRequest, RunHaveResponse, RunImage, RunLogResponse, RunOutputStream, RunSourceEncoding,
-    RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
-    RunUploadRequest, RunUploadResponse, State,
+    RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
+    RunLogResponse, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    State,
+};
+pub use seal::{
+    git_relay_seal_purpose, seal, seal_json, unseal, unseal_json, SealContext, SealedPayload,
+    SEAL_PURPOSE_RUN_SECRETS,
+};
+pub use secrets::{
+    default_relay_hosts, extract_repo_host, parse_git_credential_fill, validate_secret_env_name,
+    validate_secret_file_name, EffectiveGitRelay, GitCredentialFiller, RelayedGitCredential,
+    ResolvedSecret, SecretEntry, SecretPresentation, SecretResolver, SecretSource, SecretsConfig,
+    SystemGitCredentialFiller, SystemSecretResolver, SECRET_COMMAND_TIMEOUT,
 };
 
 /// Endpoint, metadata schema and limits shared by the binary upload peers.
@@ -111,6 +124,10 @@ pub const RUN_STREAM_EVENT_SCHEMA: &str = "barge.run-stream-event/1";
 pub const RUN_CANCEL_REQUEST_SCHEMA: &str = "barge.run-cancel-request/1";
 /// The schema of `barged`'s response to `POST /v1/runs/<id>/cancel`.
 pub const RUN_CANCEL_RESPONSE_SCHEMA: &str = "barge.run-cancel-response/1";
+/// The schema of a `POST /v1/runs/<id>/git-credential` request.
+pub const RUN_GIT_CREDENTIAL_REQUEST_SCHEMA: &str = "barge.run-git-credential-request/1";
+/// The schema of `barged`'s response to `POST /v1/runs/<id>/git-credential`.
+pub const RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA: &str = "barge.run-git-credential-response/1";
 /// The schema of `barged`'s response to `GET /v1/runs/<id>/result`.
 pub const RUN_FINISH_RESPONSE_SCHEMA: &str = "barge.run-finish/1";
 /// The schema of `barged`'s response to `GET /v1/runs/logs/<id>`.

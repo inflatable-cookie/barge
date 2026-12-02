@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use barge::run::{RunOutcome, RunStage, RunVersion};
 use barge_machine::{RunImage, RunOutputStream};
 
-use crate::runs::git_credentials::{scrub_str, TokenScrubber};
+use crate::runs::git_credentials::SecretRedactor;
 use crate::runs::places::{RunPlaces, PLACE_VARS};
 use crate::runs::transient;
 use crate::{Error, Result};
@@ -180,7 +180,6 @@ fn is_cargo_credential_entry(name: &std::ffi::OsStr) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContainerPhase {
     Toolchain,
-    Fetching,
     Prepare,
     Command,
 }
@@ -204,8 +203,10 @@ pub(crate) struct ContainerRun<'a> {
     pub(crate) mirror_dir: Option<&'a Path>,
     #[cfg_attr(has_static_exec_helper, allow(dead_code))]
     pub(crate) exec_helper: &'a Path,
-    /// Ephemeral host credential socket mounted only during `ContainerPhase::Fetching`.
+    /// Ephemeral host credential socket mounted only during phases with Git credentials.
     pub(crate) cred_socket: Option<&'a Path>,
+    /// Run-private secrets directory mounted read-only only during phases with file secrets.
+    pub(crate) secrets_dir: Option<&'a Path>,
 }
 
 /// Derive an unambiguous podman container name from a validated run ID and
@@ -214,7 +215,6 @@ pub(crate) struct ContainerRun<'a> {
 pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String {
     match phase {
         ContainerPhase::Command => format!("barge-run-cmd-{request_id}"),
-        ContainerPhase::Fetching => format!("barge-run-fetch-{request_id}"),
         ContainerPhase::Prepare => format!("barge-run-prep-{request_id}"),
         ContainerPhase::Toolchain => format!("barge-run-tc-{request_id}"),
     }
@@ -438,11 +438,14 @@ pub(crate) fn build_podman_run_args(
     }
     if let Some(cred_socket) = container.cred_socket {
         // Expose the helper and ephemeral credential socket at their exact host
-        // paths during `ContainerPhase::Fetching` only.
+        // paths only for phases that carry Git credentials or relay access.
         if exec_helper != Path::new(CONTAINER_EXEC_HELPER_PATH) {
             push_volume_mount(&mut args, exec_helper, true);
         }
         push_volume_mount(&mut args, cred_socket, false);
+    }
+    if let Some(secrets_dir) = container.secrets_dir {
+        push_volume_mount(&mut args, secrets_dir, true);
     }
 
     if let ContainerStorage::Legacy(cargo_home) = container.storage {
@@ -1049,8 +1052,8 @@ where
     )
 }
 
-/// Like [`run_command`], scrubbing `redact` across pipe read boundaries from
-/// stdout, stderr and infrastructure failure messages.
+/// Like [`run_command`], redacting any registered secret values across pipe
+/// read boundaries from stdout, stderr and infrastructure failure messages.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_command_with_redaction<F>(
     checkout_dir: &Path,
@@ -1059,7 +1062,7 @@ pub(crate) fn run_command_with_redaction<F>(
     budget: Duration,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
-    redact: Option<&[u8]>,
+    redactor: Option<SecretRedactor>,
     on_output: F,
 ) -> RunOutcome
 where
@@ -1072,17 +1075,14 @@ where
         budget,
         cancelled,
         container,
-        redact,
+        redactor.clone(),
         on_output,
     );
-    match (
-        outcome,
-        redact.and_then(|bytes| std::str::from_utf8(bytes).ok()),
-    ) {
-        (RunOutcome::Infrastructure { stage, reason }, Some(secret)) if !secret.is_empty() => {
+    match (outcome, redactor) {
+        (RunOutcome::Infrastructure { stage, reason }, Some(redactor)) => {
             RunOutcome::Infrastructure {
                 stage,
-                reason: scrub_str(&reason, secret),
+                reason: redactor.redact_str(&reason),
             }
         }
         (outcome, _) => outcome,
@@ -1097,7 +1097,7 @@ fn run_command_inner<F>(
     budget: Duration,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
-    redact: Option<&[u8]>,
+    redactor: Option<SecretRedactor>,
     on_output: F,
 ) -> RunOutcome
 where
@@ -1221,7 +1221,6 @@ where
     let pgid = child.id();
     let remaining_readers = Arc::new(AtomicUsize::new(0));
     let on_output = Arc::new(on_output);
-    let redact_arc: Option<Arc<[u8]>> = redact.filter(|bytes| !bytes.is_empty()).map(Arc::from);
     let stdout_thread = child.stdout.take().map(|pipe| {
         remaining_readers.fetch_add(1, Ordering::SeqCst);
         spawn_pipe_reader(
@@ -1229,7 +1228,7 @@ where
             RunOutputStream::Stdout,
             Arc::clone(&on_output),
             Arc::clone(&remaining_readers),
-            redact_arc.clone(),
+            redactor.clone(),
         )
     });
     let stderr_thread = child.stderr.take().map(|pipe| {
@@ -1239,7 +1238,7 @@ where
             RunOutputStream::Stderr,
             Arc::clone(&on_output),
             Arc::clone(&remaining_readers),
-            redact_arc,
+            redactor,
         )
     });
 
@@ -1339,7 +1338,7 @@ fn spawn_pipe_reader<R, F>(
     stream: RunOutputStream,
     on_output: Arc<F>,
     remaining: Arc<AtomicUsize>,
-    redact: Option<Arc<[u8]>>,
+    redactor: Option<SecretRedactor>,
 ) -> thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
@@ -1347,7 +1346,7 @@ where
 {
     thread::spawn(move || {
         let mut buf = [0_u8; OUTPUT_CHUNK_BYTES];
-        let mut scrubber = redact.as_deref().map(TokenScrubber::new);
+        let mut scrubber = redactor.map(|r| r.stream());
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -1627,6 +1626,7 @@ mod tests {
             mirror_dir: Some(&mirror_dir),
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
         let argv = vec!["cargo".to_string(), "test".to_string()];
         let args: Vec<String> = build_podman_run_args(
@@ -1785,6 +1785,7 @@ mod tests {
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
 
         let result = build_podman_run_args(
@@ -2002,15 +2003,15 @@ mod tests {
             container_name("foo-toolchain", ContainerPhase::Command),
         );
         assert_ne!(
-            container_name("foo", ContainerPhase::Fetching),
-            container_name("foo-fetch", ContainerPhase::Command),
+            container_name("foo", ContainerPhase::Prepare),
+            container_name("foo-prep", ContainerPhase::Command),
         );
         assert_ne!(
             container_name("foo", ContainerPhase::Command),
             container_name("foo", ContainerPhase::Toolchain),
         );
         assert_ne!(
-            container_name("foo", ContainerPhase::Fetching),
+            container_name("foo", ContainerPhase::Prepare),
             container_name("foo", ContainerPhase::Toolchain),
         );
     }
@@ -2201,6 +2202,7 @@ exit 1
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
 
         let cancel_after_output = matches!(scenario, ReapScenario::Cancel);
@@ -2304,6 +2306,7 @@ exit 1
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2356,6 +2359,7 @@ exit 1
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2381,8 +2385,11 @@ exit 1
     #[test]
     fn static_exec_helper_git_credential_relays_get_and_ignores_store() {
         use crate::runs::git_credentials::{
-            default_audit_logger, CredentialServer, SecretToken, GIT_CREDENTIAL_SUBCOMMAND,
+            default_audit_logger, PhaseSecrets, GIT_CREDENTIAL_SUBCOMMAND,
         };
+        use barge::run::RunPhase;
+        use barge_machine::{ResolvedSecret, SecretPresentation};
+        use zeroize::Zeroizing;
 
         let temp = barge::testing::TempDir::new("barged-static-git-cred").expect("temp dir");
         let helper = temp.child("exec-helper");
@@ -2393,20 +2400,31 @@ exit 1
 
         let build_root = temp.folder("build").expect("build dir");
         let sentinel = "ghp_STATIC_HELPER_SECRET_777";
-        let server = CredentialServer::start(
-            "static-cred-1".to_string(),
-            SecretToken::new(sentinel),
-            vec!["inflatable-cookie/praxis".to_string()],
+        let secret = ResolvedSecret {
+            name: "praxis".to_string(),
+            phases: vec![RunPhase::Prepare],
+            present: SecretPresentation::Git {
+                host: "github.com".to_string(),
+                paths: vec!["inflatable-cookie/praxis".to_string()],
+            },
+            value: Zeroizing::new(sentinel.to_string()),
+        };
+        let phase_secrets = PhaseSecrets::prepare(
+            "static-cred-1",
+            RunPhase::Prepare,
+            &[secret],
+            None,
             &build_root,
             None,
             default_audit_logger(),
         )
         .expect("start cred server");
+        let sock_path = phase_secrets.cred_socket().expect("cred socket");
 
         let mut get_ok = Command::new(&helper)
             .args([
                 GIT_CREDENTIAL_SUBCOMMAND,
-                server.socket_path().to_str().expect("utf8 sock"),
+                sock_path.to_str().expect("utf8 sock"),
                 "get",
             ])
             .stdin(Stdio::piped())
@@ -2430,7 +2448,7 @@ exit 1
         let mut get_denied = Command::new(&helper)
             .args([
                 GIT_CREDENTIAL_SUBCOMMAND,
-                server.socket_path().to_str().expect("utf8 sock"),
+                sock_path.to_str().expect("utf8 sock"),
                 "get",
             ])
             .stdin(Stdio::piped())
@@ -2451,7 +2469,7 @@ exit 1
         let store_status = Command::new(&helper)
             .args([
                 GIT_CREDENTIAL_SUBCOMMAND,
-                server.socket_path().to_str().expect("utf8 sock"),
+                sock_path.to_str().expect("utf8 sock"),
                 "store",
             ])
             .stdin(Stdio::null())
@@ -2526,6 +2544,7 @@ exit 0
             mirror_dir: None,
             exec_helper: &helper,
             cred_socket: None,
+            secrets_dir: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));

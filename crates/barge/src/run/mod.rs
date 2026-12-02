@@ -45,7 +45,28 @@ pub use placement::{
     RemoteStateProbe, UserActivitySource,
 };
 pub use platform::PlatformConstraint;
-pub use targets::WhenUserActive;
+pub use targets::{read_git_relay_policy, GitRelayPolicy, WhenUserActive};
+
+/// Execution phase of a version 2 remote run, used to scope secrets and Git
+/// credential relay access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPhase {
+    /// The pre-command preparation phase (`RunRequest.prepare`).
+    Prepare,
+    /// The main command phase (`RunRequest.command`).
+    Command,
+}
+
+impl RunPhase {
+    /// Stable snake_case name used in config, wire documents and audit logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Command => "command",
+        }
+    }
+}
 
 /// Remote execution semantics selected by the caller.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +154,9 @@ pub struct RunRequest {
     /// The cap on all collected output bytes together. Required with `outputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs_max_bytes: Option<u64>,
+    /// Named secrets to resolve on the initiator and deliver sealed to a remote run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

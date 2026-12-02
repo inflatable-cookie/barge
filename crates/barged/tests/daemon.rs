@@ -1360,6 +1360,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
         owner: RunOwner::Checkout(checkout_dir),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        secrets: Vec::new(),
     };
 
     // 1. User active on bazzite -> skipped, falls back to host.

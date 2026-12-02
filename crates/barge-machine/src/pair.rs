@@ -70,6 +70,25 @@ impl KeyPair {
         auth::hex(self.public.as_bytes())
     }
 
+    /// Raw 32-byte X25519 secret scalar wrapped in [`zeroize::Zeroizing`], for
+    /// persisting a daemon's static sealing key to a `0600` file.
+    pub fn secret_key_bytes(&self) -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new(self.secret.to_bytes())
+    }
+
+    /// Compute the X25519 shared secret with `peer_public`, refusing low-order points.
+    pub(crate) fn diffie_hellman(
+        &self,
+        peer_public: &[u8; 32],
+    ) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        let peer = PublicKey::from(*peer_public);
+        let shared = self.secret.diffie_hellman(&peer);
+        if !shared.was_contributory() {
+            return Err(Error::refused("invalid X25519 public key"));
+        }
+        Ok(zeroize::Zeroizing::new(*shared.as_bytes()))
+    }
+
     /// Derive the shared 256-bit HMAC key and 6-digit verification code with
     /// the peer's 32-byte X25519 public key.
     pub fn derive(&self, peer_public: &[u8; 32], role: PairRole) -> Result<DerivedPairing> {

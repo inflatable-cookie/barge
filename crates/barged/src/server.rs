@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 use barge_machine::{
     auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
     MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
-    PowerResult, PowerState, RunCancelRequest, RunHaveRequest, RunOutputStream, RunStartRequest,
-    RunStreamEvent, RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA,
-    PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
-    RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER,
-    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
+    PowerResult, PowerState, RunCancelRequest, RunGitCredentialRequest, RunHaveRequest,
+    RunOutputStream, RunStartRequest, RunStreamEvent, RunStreamEventKind, RunUploadRequest, State,
+    CANCEL_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA,
+    RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
+    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
+    RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use sha2::{Digest, Sha256};
@@ -38,6 +39,9 @@ use crate::{Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerControll
 
 /// The largest request body the daemon reads for control endpoints.
 const MAX_BODY: u64 = 16 * 1024;
+/// The largest request body accepted on `POST /v1/runs/start` and
+/// `POST /v1/runs/<id>/git-credential` (leaving headroom for sealed secrets).
+const MAX_RUN_CONTROL_BODY: u64 = 256 * 1024;
 /// The largest request body accepted on `POST /v1/runs/upload` (64 MiB).
 const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024;
 /// Maximum concurrent off-loop `/v1/runs/upload` and `/v1/runs/have` handlers.
@@ -391,17 +395,20 @@ impl Daemon {
     ) -> crate::Result<Self> {
         let state_dir = config.resolved_state_dir();
         let display_name = config.display_name();
-        let mut runs_manager =
-            RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
-                .with_power(controller.clone())
-                .with_state_dir(state_dir.clone())
-                .with_labels(config.labels.clone())
-                .with_service_environment()?;
-        if let Some(config_dir) = config.config_dir() {
-            runs_manager = runs_manager.with_config_dir(config_dir.to_path_buf());
-        }
-        let state =
-            DaemonState::open(state_dir, config.key_path().as_deref(), clock.now_unix_ms())?;
+        let state = DaemonState::open(
+            state_dir.clone(),
+            config.key_path().as_deref(),
+            clock.now_unix_ms(),
+        )?;
+        let runs_manager = RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
+            .with_power(controller.clone())
+            .with_state_dir(state_dir)
+            .with_sealing_key(
+                state.machine_id().to_string(),
+                Arc::clone(state.sealing_key()),
+            )
+            .with_labels(config.labels.clone())
+            .with_service_environment()?;
         let runs = Arc::new(runs_manager);
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
@@ -706,8 +713,16 @@ impl Daemon {
             return;
         }
 
+        let max_body = if head.method == "POST"
+            && (path == "/v1/runs/start"
+                || (path.starts_with("/v1/runs/") && path.ends_with("/git-credential")))
+        {
+            MAX_RUN_CONTROL_BODY
+        } else {
+            MAX_BODY
+        };
         let deadline = head.deadline;
-        let result = read_request_body(&mut stream, head, MAX_BODY, deadline)
+        let result = read_request_body(&mut stream, head, max_body, deadline)
             .and_then(|request| self.dispatch(&request, Some(peer), surface));
         match result {
             Ok(Handled::Stream(request_id, attach)) => {
@@ -963,6 +978,16 @@ impl Daemon {
                     });
                 }
             }
+            if let Some(id) = rest.strip_suffix("/git-credential") {
+                if valid_segment(id) {
+                    return Some(match method {
+                        "POST" => self
+                            .runs_git_credential(id, body)
+                            .map(|(s, b)| Handled::Json(s, b)),
+                        _ => Err(method_not_allowed(path.to_string(), method)),
+                    });
+                }
+            }
             if let Some(id) = rest.strip_suffix("/result") {
                 if valid_segment(id) {
                     return Some(match method {
@@ -1052,6 +1077,7 @@ impl Daemon {
             state.mode = self.runs.mode();
             state.labels = self.runs.labels().to_vec();
             state.power_supported = Some(self.controller.supported());
+            state.sealing_public_key = Some(self.state.sealing_public_key_hex());
         }
         Ok((200, encode(&state)?))
     }
@@ -1262,6 +1288,21 @@ impl Daemon {
             }
         }
         let response = self.runs.cancel(request_id).map_err(run_refusal)?;
+        Ok((200, encode(&response)?))
+    }
+
+    fn runs_git_credential(&self, request_id: &str, body: &str) -> Answer {
+        let document: RunGitCredentialRequest = self.document(body)?;
+        if document.schema != RUN_GIT_CREDENTIAL_REQUEST_SCHEMA {
+            return Err(schema_mismatch(
+                RUN_GIT_CREDENTIAL_REQUEST_SCHEMA,
+                &document.schema,
+            ));
+        }
+        let response = self
+            .runs
+            .answer_git_credential(request_id, &document)
+            .map_err(run_refusal)?;
         Ok((200, encode(&response)?))
     }
 

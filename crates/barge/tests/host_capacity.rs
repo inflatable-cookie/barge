@@ -106,6 +106,7 @@ fn request(home: &Path, platform: PlatformConstraint, fallback: Fallback) -> Run
         owner: RunOwner::Checkout(home.to_owned()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        secrets: Vec::new(),
     }
 }
 
