@@ -41,6 +41,7 @@ a module and an ordinary test, not a framework.
 
 Rust runs through `oxide` (see the block below).
 
+- Optional offload selectors in Effigy: `machine:check`, `machine:test`, `daemon:check` and `daemon:test`; the full gate stays `rust:*`.
 - `effigy rust:compile` — `oxide check --workspace --all-targets --all-features --locked`.
 - `effigy rust:test` — the unit and integration suites through `oxide test`.
 - `effigy rust:lint` — clippy with the workspace lints in `Cargo.toml`.

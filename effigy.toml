@@ -47,6 +47,30 @@ visibility = "public"
 # this task composes it so one name selects it.
 run = [{ task = "test rust" }]
 
+[tasks."machine:check"]
+description = "Checks the portable Barge machine client crate."
+group = "rust"
+platform = "any"
+run = "oxide check -p barge-machine --all-targets --locked"
+
+[tasks."machine:test"]
+description = "Tests the portable Barge machine client crate."
+group = "rust"
+platform = "any"
+run = "oxide test --admission-budget 300s --execution-budget 600s -p barge-machine --all-targets --locked"
+
+[tasks."daemon:check"]
+description = "Checks the Linux Barge machine daemon crate."
+group = "rust"
+platform = "linux-x86_64"
+run = "oxide check -p barged --all-targets --locked"
+
+[tasks."daemon:test"]
+description = "Tests the Linux Barge machine daemon crate."
+group = "rust"
+platform = "linux-x86_64"
+run = "oxide test --admission-budget 300s --execution-budget 600s -p barged --all-targets --locked"
+
 [tasks."app:check"]
 description = "Typechecks the Svelte renderer with bun."
 group = "app"
