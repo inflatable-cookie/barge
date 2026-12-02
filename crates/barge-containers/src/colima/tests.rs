@@ -801,10 +801,22 @@ fn profile_mounts_parse_both_forms() {
         ])
     );
     // A guest path other than the host path is refused, not guessed at.
-    assert_eq!(
-        colima_profile_mounts_in_config("mounts:\n  - location: /a\n    mountPoint: /b\n"),
-        None
-    );
+    let remapped = "mounts:\n  - location: /a\n    mountPoint: /b\n";
+    assert_eq!(colima_profile_mounts_in_config(remapped), None);
+    let mut profile = dev_profile();
+    profile.mounts = Some(vec![ColimaProfileMount {
+        location: PathBuf::from("/a"),
+        writable: false,
+    }]);
+    let colima = Colima::new("/unused-home", "containerd")
+        .with_managed(profile)
+        .expect("profile with declared mounts");
+    for unreadable in [remapped, "mounts: /a\n"] {
+        assert_eq!(
+            colima.drift_in_config("dev", Some(unreadable)),
+            Some(ManagedColimaProfileDrift::MountsUnreadable),
+        );
+    }
     // No `mounts` key is an empty list, and an unreadable config is unknown.
     assert_eq!(
         colima_profile_mounts_in_config("memory: 2\n"),

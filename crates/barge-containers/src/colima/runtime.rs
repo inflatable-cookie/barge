@@ -15,7 +15,9 @@ use super::command::{
 };
 use super::lock::{ColimaProfileBringupGuard, ProfileLock};
 use super::ssh_agent::SshAgentSymlinkRepair;
-use super::state::{classify_colima_observation, parse_colima_running, ColimaObservation};
+use super::state::{
+    classify_colima_observation, parse_colima_running, ColimaObservation, ManagedColimaProfileDrift,
+};
 use super::{validate_profile_name, Colima};
 use crate::{Error, Invocation};
 
@@ -216,7 +218,10 @@ pub enum ColimaAdviceMode {
 }
 
 /// Caller environment signals used to choose [`ColimaAdviceMode`].
+///
+/// Start with [`Self::default`] and set the signals available to the caller.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CallerContext {
     /// Whether standard input is a terminal.
     pub stdin_is_terminal: bool,
@@ -689,11 +694,20 @@ impl Colima {
                 ),
             ));
         }
-        if self.drift(profile).is_some() {
-            return Err(refusal(
-                "has managed settings that differ from the declared plan",
-                format!("restart it deliberately with `colima restart {profile}` or run without no-change mode"),
-            ));
+        match self.drift(profile) {
+            Some(ManagedColimaProfileDrift::MountsUnreadable) => {
+                return Err(refusal(
+                    "has a mount configuration that needs review",
+                    "check the mounts in colima.yaml against the declared list".to_owned(),
+                ));
+            }
+            Some(_) => {
+                return Err(refusal(
+                    "has managed settings that differ from the declared plan",
+                    format!("restart it deliberately with `colima restart {profile}` or run without no-change mode"),
+                ));
+            }
+            None => {}
         }
         ensure_running_profile_runtime_ready(
             profile,
@@ -844,36 +858,14 @@ impl Colima {
         advice_mode: ColimaAdviceMode,
         exclusive_held: bool,
     ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
-        let mut warnings = Vec::new();
-        let migration = self.maybe_migrate_running_profile_mount_inotify(
+        let (action, warnings) = self.reconcile_running_profile_config(
             profile,
             explicit_disk_gib,
             advice_mode,
             exclusive_held,
         )?;
-        if migration == MountInotifyMigration::Migrated {
-            return Ok((ColimaProfileAction::Started, warnings));
-        }
-        if let MountInotifyMigration::Deferred(reason) = migration {
-            warnings.push(format!(
-                "Colima profile `{profile}` is still running with global mountInotify: true; deferring migration {reason}"
-            ));
-        }
-        if let Some(drift) = self.drift(profile) {
-            // While mountInotify is live, writing false without a restart hides
-            // the drift from later callers. A held shared lock or failed idle
-            // check also leaves the file as it was.
-            let disposition = if migration.is_deferred() {
-                "leaving colima.yaml untouched while mountInotify migration is deferred".to_owned()
-            } else if let Some(reason) = self.profile_change_blocker(profile, exclusive_held) {
-                format!("leaving colima.yaml untouched {reason}")
-            } else {
-                match self.prepare(profile, explicit_disk_gib) {
-                    Ok(()) => "managed settings written to colima.yaml".to_owned(),
-                    Err(error) => format!("failed to write managed config: {error}"),
-                }
-            };
-            warnings.push(format!("{} ({disposition})", drift.warning(profile)));
+        if action == ColimaProfileAction::Started {
+            return Ok((action, warnings));
         }
         if let Some(resources) = self.resources(profile, explicit_disk_gib) {
             if let Some(entry) = self.profile_entry(profile) {
@@ -898,6 +890,53 @@ impl Colima {
             |timeout| self.wait_for_runtime_ready_detail(profile, timeout),
             || self.start_runtime_units_detail(profile),
         )?;
+        Ok((action, warnings))
+    }
+
+    fn reconcile_running_profile_config(
+        &self,
+        profile: &str,
+        explicit_disk_gib: Option<u64>,
+        advice_mode: ColimaAdviceMode,
+        exclusive_held: bool,
+    ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
+        let drift = self.drift(profile);
+        // Both the ordinary merge and migration prepare would replace these
+        // mounts. Leave the guest paths intact until the caller can review them.
+        if let Some(drift @ ManagedColimaProfileDrift::MountsUnreadable) = drift {
+            return Ok((ColimaProfileAction::Reused, vec![drift.warning(profile)]));
+        }
+        let mut warnings = Vec::new();
+        let migration = self.maybe_migrate_running_profile_mount_inotify(
+            profile,
+            explicit_disk_gib,
+            advice_mode,
+            exclusive_held,
+        )?;
+        if migration == MountInotifyMigration::Migrated {
+            return Ok((ColimaProfileAction::Started, warnings));
+        }
+        if let MountInotifyMigration::Deferred(reason) = migration {
+            warnings.push(format!(
+                "Colima profile `{profile}` is still running with global mountInotify: true; deferring migration {reason}"
+            ));
+        }
+        if let Some(drift) = drift {
+            // While mountInotify is live, writing false without a restart hides
+            // the drift from later callers. A held shared lock or failed idle
+            // check also leaves the file as it was.
+            let disposition = if migration.is_deferred() {
+                "leaving colima.yaml untouched while mountInotify migration is deferred".to_owned()
+            } else if let Some(reason) = self.profile_change_blocker(profile, exclusive_held) {
+                format!("leaving colima.yaml untouched {reason}")
+            } else {
+                match self.prepare(profile, explicit_disk_gib) {
+                    Ok(()) => "managed settings written to colima.yaml".to_owned(),
+                    Err(error) => format!("failed to write managed config: {error}"),
+                }
+            };
+            warnings.push(format!("{} ({disposition})", drift.warning(profile)));
+        }
         Ok((ColimaProfileAction::Reused, warnings))
     }
 

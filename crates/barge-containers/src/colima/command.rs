@@ -6,6 +6,7 @@ use std::process::Command;
 /// The argv of one Colima command. A spec holds no secret, and diagnostics
 /// use only its static label.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CommandSpec {
     /// Executable name, resolved on the caller's PATH.
     pub program: String,

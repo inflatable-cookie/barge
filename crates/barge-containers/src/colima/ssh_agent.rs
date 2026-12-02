@@ -35,6 +35,7 @@ const GUEST_FORWARDED_AGENT_GLOB: &str = "/tmp/ssh-*/agent.*";
 
 /// Health of the forwarded SSH-agent socket inside the Colima VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSocketHealth {
     /// Source resolves to a live socket — the bind mount will work.
     Healthy,
@@ -85,6 +86,7 @@ pub fn classify_ssh_agent_probe_output(stdout: &str) -> SshAgentSocketHealth {
 
 /// Outcome of repairing the forwarded SSH-agent symlink inside a running VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSymlinkRepair {
     /// The forwarded path was a broken symlink, or absent, and now resolves to
     /// a live guest agent socket.
@@ -328,6 +330,7 @@ pub fn compose_service_mounts_host_ssh_agent(content: &str, service: &str) -> Op
 
 /// What a bring-up does with the forwarded SSH-agent socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSocketOutcome {
     /// Bring-up continues. `relinked` names the live socket when Barge
     /// repaired the link.

@@ -284,10 +284,14 @@ swap marker, lock directory and platform overrides; host Colima operations are
 macOS-only (pure parsing and planning stay portable), and an undeclared profile
 is never rewritten, created, migrated or stopped. Explicit recovery and reset
 hold the configured lifecycle lock and verify Lima pidfiles, process identity
-and hostagent arguments before signalling. Guest maintenance drops a managed profile's VirtioFS caches after a teardown, reports Virtualization.framework handles that survive it (macOS), and prunes stale nerdctl health-check pid files. Each refuses a profile the caller did not declare as managed.
+and hostagent arguments before signalling. Guest maintenance drops a managed
+profile's VirtioFS caches after a teardown, reports surviving
+Virtualization.framework handles, and prunes stale nerdctl health-check pid
+files. Each requires a managed profile.
 
-The standalone `Colima` API exposes ensure, stop, recover, reset, status and guest maintenance. Ensure adopts a ready running profile under a shared lock. Merging config drift into a running profile requires an exclusive lock and a successful idle check. [Boundary with Effigy](#boundary-with-effigy)
-describes the division of responsibilities.
+The standalone `Colima` API adopts ready profiles under a shared lock.
+Merging drift requires an exclusive lock, an idle profile, and a readable mount
+list when the caller declares mounts. See [Boundary with Effigy](#boundary-with-effigy).
 
 ## Space policy
 

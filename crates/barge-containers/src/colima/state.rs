@@ -90,9 +90,7 @@ fn colima_output_is_explicitly_stopped(stdout: &str, stderr: &str) -> bool {
         || stderr_lower.contains("profile does not exist")
 }
 
-/// A managed setting the profile's config lacks. A running profile is shared
-/// with other callers, so the repair is always a deliberate restart, never one
-/// Barge makes on its own.
+/// A difference from the managed settings or a mount list Barge cannot compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ManagedColimaProfileDrift {
@@ -108,11 +106,12 @@ pub enum ManagedColimaProfileDrift {
     },
     /// The config's mounts differ from the caller's explicit mount list.
     MountsDiffer,
+    /// The config's mounts cannot be compared to the caller's explicit list.
+    MountsUnreadable,
 }
 
 impl ManagedColimaProfileDrift {
-    /// One line naming the profile, the setting it lacks and the command that
-    /// applies it.
+    /// One line naming the profile, the drift and the operator's next step.
     pub fn warning(self, profile: &str) -> String {
         match self {
             Self::SshAgentForwardingDisabled => format!(
@@ -126,6 +125,9 @@ impl ManagedColimaProfileDrift {
             ),
             Self::MountsDiffer => format!(
                 "Colima profile `{profile}` has mounts that differ from its managed plan. Apply the desired mounts with a deliberate `colima restart {profile}` after updating the config."
+            ),
+            Self::MountsUnreadable => format!(
+                "Barge could not compare the mounts in colima.yaml for Colima profile `{profile}` with the declared list. Review the mount entries before updating the profile."
             ),
         }
     }

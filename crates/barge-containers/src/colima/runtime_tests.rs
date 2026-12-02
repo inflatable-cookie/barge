@@ -206,13 +206,17 @@ impl ManagedProfileFixture {
         }
     }
 
-    fn colima(&self) -> Colima {
+    fn base_colima(&self) -> Colima {
         Colima::new(&self.colima_home, "containerd")
             .with_program(&self.fake_colima)
             .with_lock_dir(&self.lock_dir)
             .with_start_home(&self.home)
             .with_dns(["1.1.1.1", "8.8.8.8"])
             .with_host_memory_bytes(128 * GIB)
+    }
+
+    fn colima(&self) -> Colima {
+        self.base_colima()
             .with_managed(dev_profile())
             .and_then(|c| c.with_managed(release_profile()))
             .expect("managed profiles")
@@ -1391,6 +1395,52 @@ fn running_profile_already_mount_inotify_false_skips_ps_with_zero_extra_calls() 
             .expect("read unmanaged config"),
         unmanaged_cfg
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unreadable_declared_mounts_warn_without_rewriting_or_restarting() {
+    for (inotify, forwarding) in [(false, true), (false, false), (true, false)] {
+        let fixture = ManagedProfileFixture::new();
+        fixture.state("listed");
+        fixture.state("running");
+        let original = format!(
+            "memory: 32\nforwardAgent: {forwarding}\nmountInotify: {inotify}\nmounts:\n  - location: /work\n    mountPoint: /srv/work\n    writable: true\n"
+        );
+        fixture.write_colima_config(&original);
+        let mut profile = dev_profile();
+        profile.mounts = Some(vec![super::ColimaProfileMount {
+            location: "/work".into(),
+            writable: true,
+        }]);
+        let colima = fixture.base_colima().with_managed(profile).unwrap();
+        let (report, _guard) = colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Interactive)
+            .expect("reuse the running VM");
+
+        assert!(!report.started);
+        assert!(
+            report.warnings.iter().any(|warning| {
+                warning.contains("colima.yaml") && warning.contains("compare the mounts")
+            }),
+            "{:?}",
+            report.warnings
+        );
+        let error = colima
+            .verify_profile_no_change("dev", ColimaAdviceMode::Automated)
+            .expect_err("unreadable mounts cannot be verified");
+        assert!(error
+            .to_string()
+            .contains("check the mounts in colima.yaml"));
+        assert_eq!(
+            fs::read_to_string(colima.config_path("dev").unwrap()).unwrap(),
+            original,
+        );
+        assert!(fixture
+            .calls()
+            .iter()
+            .all(|call| { !call.starts_with("stop ") && !call.starts_with("start ") }));
+    }
 }
 
 #[cfg(target_os = "macos")]

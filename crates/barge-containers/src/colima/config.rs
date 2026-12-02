@@ -97,8 +97,9 @@ impl Colima {
 
     /// Managed drift in a config's text. Only a declared profile can drift.
     /// An absent memory or agent-forwarding key may belong to a profile Colima
-    /// has yet to rewrite. An explicit mount list is compared to valid mounts
-    /// in the config, including an empty list when the key is absent.
+    /// has yet to rewrite. When the caller specifies mounts, a mount list
+    /// Barge cannot interpret takes precedence over other drift. An absent
+    /// mounts key is read as an empty list.
     pub fn drift_in_config(
         &self,
         profile: &str,
@@ -107,6 +108,14 @@ impl Colima {
         let managed = self.managed_profile(profile)?;
         let parsed = serde_yaml::from_str::<Value>(config?).ok()?;
         let root = parsed.as_mapping()?;
+        let mounts_differ = if let Some(expected) = &managed.mounts {
+            let Some(actual) = profile_mounts(&parsed) else {
+                return Some(ManagedColimaProfileDrift::MountsUnreadable);
+            };
+            &actual != expected
+        } else {
+            false
+        };
         if let Some(actual) = root.get(key("memory")).and_then(Value::as_u64) {
             let planned = managed.plan(self.host_memory_bytes(), None).memory_gib;
             if actual < planned {
@@ -122,13 +131,7 @@ impl Colima {
         if forwarding == Some(false) {
             return Some(ManagedColimaProfileDrift::SshAgentForwardingDisabled);
         }
-        if let Some(expected) = &managed.mounts {
-            let actual = profile_mounts(&parsed)?;
-            if &actual != expected {
-                return Some(ManagedColimaProfileDrift::MountsDiffer);
-            }
-        }
-        None
+        mounts_differ.then_some(ManagedColimaProfileDrift::MountsDiffer)
     }
 
     /// The host directories the profile's config shares, or `None` when the
