@@ -533,11 +533,13 @@ pub(crate) fn build_podman_run_args(
 
 /// Interpret the finished wait status of a containerized command using the
 /// parent's pre-opened status file handle written by `/.barge-exec`, falling
-/// back to the Podman process status if the container was killed externally.
+/// back to the Podman process status for direct launches when the container was
+/// killed externally. A transient unit without a valid report is infrastructure.
 fn interpret_container_exit(
     status_file: &mut File,
     status_path: &Path,
     status: std::process::ExitStatus,
+    transient_unit: bool,
 ) -> RunOutcome {
     let mut text = String::new();
     let read_ok = status_file.seek(SeekFrom::Start(0)).is_ok()
@@ -563,6 +565,14 @@ fn interpret_container_exit(
                 reason: reason.to_string(),
             };
         }
+    }
+    if transient_unit {
+        return RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason: format!(
+                "transient run unit ended without a valid command status report (systemd-run status {status})"
+            ),
+        };
     }
     if let Some(signal) = status.signal() {
         return RunOutcome::Signalled { signal };
@@ -603,7 +613,8 @@ fn end_run(
         kill_process_group(pgid, child);
         return outcome;
     };
-    match reap_container(spec.host_env, &spec.name, child, pgid) {
+    let expected_unit_stop = matches!(&outcome, RunOutcome::Cancelled | RunOutcome::BudgetExpired);
+    match reap_container(spec.host_env, &spec.name, child, pgid, expected_unit_stop) {
         Ok(()) => outcome,
         Err(reason) => RunOutcome::Infrastructure {
             stage: RunStage::Running,
@@ -623,6 +634,7 @@ fn reap_container(
     name: &str,
     child: &mut Child,
     pgid: u32,
+    expected_unit_stop: bool,
 ) -> std::result::Result<(), String> {
     // Graceful first: SIGTERM reaches the helper, which forwards it to the command.
     let stopped =
@@ -656,7 +668,10 @@ fn reap_container(
         }
         thread::sleep(REAP_POLL);
     }
-    if transient::unit_active(host, name)? {
+    // With --collect, a cancellation or budget stop can remove the unit before
+    // systemctl gets to inspect it. The --wait client has exited, so trust the
+    // outcome Barge initiated instead of treating that collection as a failure.
+    if !expected_unit_stop && transient::unit_active(host, name)? {
         return Err(format!("run unit {name} is still active after it ended"));
     }
     transient::remove_container(host, name)
@@ -1162,7 +1177,12 @@ where
         match child.try_wait() {
             Ok(Some(status)) => {
                 if let Some((file, path)) = status_channel.as_mut() {
-                    break interpret_container_exit(file, path, status);
+                    break interpret_container_exit(
+                        file,
+                        path,
+                        status,
+                        container.is_some_and(|spec| spec.host_env.transient_units),
+                    );
                 }
                 if let Some(code) = status.code() {
                     break RunOutcome::Exited { code };
@@ -1903,7 +1923,7 @@ mod tests {
         // Unlink the pathname before reading: parent's pre-opened handle must still read it.
         fs::remove_file(&path).expect("unlink status path");
         assert_eq!(
-            interpret_container_exit(&mut handle, &path, status_143),
+            interpret_container_exit(&mut handle, &path, status_143, false),
             RunOutcome::Exited { code: 143 }
         );
 
@@ -1916,7 +1936,7 @@ mod tests {
             .expect("open status");
         fs::write(&path, "signal 15\n").expect("write signal 15");
         assert_eq!(
-            interpret_container_exit(&mut handle, &path, status_143),
+            interpret_container_exit(&mut handle, &path, status_143, false),
             RunOutcome::Signalled { signal: 15 }
         );
         assert!(!path.exists(), "status file should be removed after read");
@@ -1930,7 +1950,7 @@ mod tests {
             .open(&path)
             .expect("open empty status");
         assert_eq!(
-            interpret_container_exit(&mut handle, &path, status_143),
+            interpret_container_exit(&mut handle, &path, status_143, false),
             RunOutcome::Signalled { signal: 15 }
         );
     }
@@ -2023,6 +2043,7 @@ exit 1
         fs::create_dir_all(&bin_dir).expect("bin dir");
         fs::create_dir_all(&checkout_dir).expect("checkout dir");
         transient::fakes::install(&bin_dir, &state);
+        fs::write(state.join("collect-after-stop"), "").expect("collect marker");
         write_run_podman(&bin_dir, &state);
         let host_env = run_host(&temp, &bin_dir);
         let run_env =
@@ -2074,6 +2095,70 @@ exit 1
         assert!(
             calls.contains("ps --all --filter name=^barge-run-cmd-cancel-1$"),
             "cancel must verify the container is gone: {calls}"
+        );
+        assert!(
+            !calls.contains("systemctl --user is-active barge-run-cmd-cancel-1"),
+            "cancel must not inspect a unit after --collect removes it: {calls}"
+        );
+        let missing = transient::unit_active(&host_env, &container.name)
+            .expect_err("the fake reports a collected unit with systemctl exit 4");
+        assert!(
+            missing.contains("no longer knows run unit"),
+            "unit disappearance should have a clear reason: {missing}"
+        );
+    }
+
+    #[test]
+    fn budget_expiry_survives_transient_unit_collection() {
+        let temp = barge::testing::TempDir::new("barged-podman-budget").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        transient::fakes::install(&bin_dir, &state);
+        fs::write(state.join("collect-after-stop"), "").expect("collect marker");
+        write_run_podman(&bin_dir, &state);
+        let host_env = run_host(&temp, &bin_dir);
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("budget-1", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+            cred_socket: None,
+        };
+
+        let outcome = run_command(
+            &checkout_dir,
+            &["sleep".to_string(), "30".to_string()],
+            &run_env,
+            Duration::ZERO,
+            &Arc::new(AtomicBool::new(false)),
+            Some(&container),
+            |_stream, _bytes| {},
+        );
+        assert_eq!(outcome, RunOutcome::BudgetExpired);
+
+        let calls = fs::read_to_string(state.join("calls.log")).expect("calls");
+        assert!(
+            calls.contains("systemctl --user stop barge-run-cmd-budget-1"),
+            "budget expiry must stop its unit: {calls}"
+        );
+        assert!(
+            calls.contains("ps --all --filter name=^barge-run-cmd-budget-1$"),
+            "budget expiry must verify the container is gone: {calls}"
+        );
+        assert!(
+            !calls.contains("systemctl --user is-active barge-run-cmd-budget-1"),
+            "budget expiry must not inspect a collected unit: {calls}"
         );
     }
 
@@ -2375,10 +2460,30 @@ exit 0
             .open(&path)
             .expect("open status");
         let status_1 = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
-        match interpret_container_exit(&mut handle, &path, status_1) {
+        match interpret_container_exit(&mut handle, &path, status_1, false) {
             RunOutcome::Infrastructure { reason, .. } => {
                 assert!(reason.contains("without reporting its status"), "{reason}");
             }
+            other => panic!("expected infrastructure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_transient_unit_without_a_command_status_is_an_infrastructure_failure() {
+        let temp = barge::testing::TempDir::new("barged-transient-status-less").expect("temp dir");
+        let path = temp.child("status");
+        fs::write(&path, "").expect("empty status");
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open status");
+        let status_143 = std::os::unix::process::ExitStatusExt::from_raw(143 << 8);
+        match interpret_container_exit(&mut handle, &path, status_143, true) {
+            RunOutcome::Infrastructure { reason, .. } => assert!(
+                reason.contains("without a valid command status report"),
+                "unexpected-unit disappearance should be clear: {reason}"
+            ),
             other => panic!("expected infrastructure, got {other:?}"),
         }
     }

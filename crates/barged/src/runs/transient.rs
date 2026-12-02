@@ -121,6 +121,9 @@ pub(crate) fn unit_active(host: &HostEnv, unit: &str) -> std::result::Result<boo
     match status.code() {
         Some(0) => Ok(true),
         Some(3) => Ok(false),
+        Some(4) => Err(format!(
+            "systemd no longer knows run unit {unit} (systemctl is-active exit 4)"
+        )),
         other => Err(format!("systemctl could not report on {unit}: {other:?}")),
     }
 }
@@ -443,11 +446,13 @@ case "$2" in
         i=$((i + 1))
       done
     fi
+    if [ -f "$state/collect-after-stop" ]; then rm -f "$pidfile"; fi
     exit 0
     ;;
   is-active)
     pidfile="$state/units/$last.pid"
     if [ -f "$pidfile" ] && alive "$(cat "$pidfile")"; then exit 0; fi
+    if [ -f "$state/collect-after-stop" ]; then exit 4; fi
     exit 3
     ;;
 esac

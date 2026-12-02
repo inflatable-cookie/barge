@@ -333,6 +333,12 @@ live output to stderr, prints the result to stdout, and returns the lease.
 Ctrl-C requests cancellation. Pass the result's `log` object as one JSON
 argument to `barge run log <ref>` to retrieve raw log bytes.
 
+Image runs retain command status outside the transient unit, so collection does
+not erase normal results. After successful cleanup, cancellation and budget
+expiry keep Barge's selected outcome even when collection removes the unit. An
+unexpected transient-unit exit without the helper's command status is an
+infrastructure failure.
+
 The machine needs [`barged` installed](../install-barged.md) with
 `runs.enabled` and `runs.volume` set, and the named Barge volume registered
 and writable by its unprivileged user. A macOS guest runs the daemon as a launchd
