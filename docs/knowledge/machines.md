@@ -58,11 +58,27 @@ barge machine add --name barge-display --hostname localhost \
 The command runs directly without a shell, with only the caller's `PATH` and
 `HOME` in its environment. Barge returns once the command is still running
 after one second; a command that exits non-zero within that first second is a
-wake error, and its exit status is logged. If there is no wake command, Barge
-sends the existing Wake-on-LAN packet and requires a MAC address. A wake
-command can wake a registered machine that has no MAC. The registry stores it
-as `wake_command: string[]?`, and `machine status --json` includes the same
-field.
+wake error, and its exit status is logged. For a remote run only, Barge probes
+once more after that error and continues with a note if the machine answers
+awake. If there is no wake command, Barge sends the existing Wake-on-LAN packet
+and requires a MAC address. A wake command can wake a registered machine that
+has no MAC. The registry stores it as `wake_command: string[]?`, and
+`machine status --json` includes the same field.
+
+An optional `wake_timeout_s` sets how long Barge waits for this machine to
+answer after wake. It accepts 10–600 seconds. Remote runs default to 60 seconds
+when it is unset; the app's Wake uses this value when set and keeps its 120
+second default otherwise. Set it when registering or editing a machine:
+
+```sh
+barge machine add --name barge-display --hostname localhost \
+  --wake-command '["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]' \
+  --wake-timeout 150
+barge machine set barge-display --wake-timeout 150
+```
+
+The registry stores it as `wake_timeout_s: integer?`, and
+`machine status --json` includes it as `wake_timeout_s` (null when unset).
 
 ## Editing a registered machine
 
@@ -76,10 +92,11 @@ barge machine set barge-display --hostname 192.0.2.30 --mac 00:11:22:33:44:55
 barge machine set barge-display --no-wake-command
 ```
 
-The command accepts `--hostname`, `--mac`, `--tailscale-name`, and either
+The command accepts `--hostname`, `--mac`, `--tailscale-name`,
+`--wake-timeout SECONDS` or `--no-wake-timeout`, and either
 `--wake-command '<json argv>'` or `--no-wake-command`. Only supplied fields
-change. Pairing credentials stay in place. The resulting record must have a
-MAC address or a wake command; clearing the only wake method is refused.
+change. Pairing credentials stay in place. The resulting record must have a MAC
+address or a wake command; clearing the only wake method is refused.
 
 ## States
 
@@ -101,8 +118,9 @@ sent. Each state shows what was observed and offers only the actions below.
 | Still on (a sleep, shutdown or restart timed out) | Still on | the awake set |
 
 - A waiting state ends at its target or its timeout, measured from when the
-  action was sent: Wake 120 s, Restart 180 s, sleep or shutdown 60 s. Restart
-  passes through unreachable and finishes when the daemon answers again.
+  action was sent: Wake uses `wake_timeout_s` when set (otherwise 120 s),
+  Restart 180 s, sleep or shutdown 60 s. Restart passes through unreachable and
+  finishes when the daemon answers again.
 - A machine waiting on an action is polled every 2 s until the state settles,
   then at the refresh interval.
 - A countdown's end is placed on the Mac's clock from the daemon's own
@@ -118,9 +136,11 @@ A virtual machine's disk is kept data, the `vms` class, and the tool reaches it
 through a link the tool owns, such as `~/.colima/_lima/<profile>/disk`
 ([resources](resources.md#known-link-locations)). Retarget that link before the
 VM starts: Lima recreates a missing disk, so a VM started with a dangling link
-boots a blank machine instead of failing. `barge move --plan` lists such a link
-when it points inside the moved folder, and refuses to apply until the move is
-asked to retarget it ([moving a class](resources.md#moving-a-class)).
+boots a blank machine instead of failing. Tart stores its whole home at
+`~/.tart`; when that link dangles, Tart fails safely rather than creating a new
+empty store. `barge move --plan` lists both locations when they point inside the
+moved folder, and refuses to apply until the move is asked to retarget them
+([moving a class](resources.md#moving-a-class)).
 
 ## Registry state
 
@@ -246,10 +266,11 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
   divided by online cores), `user_active` and `user_active_source`. The source
-  is `idle_monitor`, `resume_grace`, `logind` or `unknown`. User activity is
+  is `idle_monitor`, `resume_grace`, `logind`, `presence_file` or `unknown`. User activity is
   true only when a seated graphical logind session is active and unlocked
   (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
-  minutes. Barge records the monotonic instant from logind's existing
+  minutes (or when `presence` is configured and a fresh presence file reports
+  `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
   that ordered signal stream before classifying activity. An idle counter at
   least the time since that notice minus two seconds is treated as the resume
@@ -267,6 +288,73 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   additive: clients ignore unknown fields. Requests remain strict, and a
   breaking protocol change uses a new schema name. The daemon's default port is
   `9777`, and a registered machine records its own `daemon_port`.
+
+### Desktop presence files
+
+In managed mode (`runs.mode: "managed"`), `barged` runs as a separate service
+account with no access to the desktop user's session bus. Configure
+`presence: {"dir": "/run/barge-presence", "max_age_s": 600}` in `config.json`
+to read presence files written by `barged presence --output <dir>/<user>.json`
+(or another desktop's helper).
+
+- **File format (`barge.presence/1`):** one JSON object per desktop user
+  (`<user>.json`), written atomically via a hidden sibling temp file and rename
+  with mode `0644` inside a `1770` group-`barge` directory:
+
+  ```json
+  {
+    "schema": "barge.presence/1",
+    "state": "active",
+    "since_unix_ms": 1733134547000,
+    "refreshed_at_unix_ms": 1733134547000,
+    "source": "idle_monitor"
+  }
+  ```
+
+  - `state`: `"active"`, `"idle"`, or `"locked"`.
+  - `since_unix_ms`: Unix milliseconds when `state` last changed.
+  - `refreshed_at_unix_ms`: Unix milliseconds of the last transition write or
+    liveness heartbeat (every 5 minutes so `barged` distinguishes a dead helper
+    from an unchanged state).
+  - `source`: non-empty string naming the helper's evidence source (for example
+    `"idle_monitor"`, `"inhibitor"`, `"resume_grace"`, `"logind"`, or another
+    desktop's source name).
+
+- **Helper behaviour (`barged presence`):** writes only on state changes and
+  5-minute heartbeats. On Linux it is purely event-driven with no polling,
+  subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
+  `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
+  (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
+  (`LockedHint`/`Active`, `PrepareForSleep` with the 2-second resume grace
+  rule, and user `idle` block inhibitors); active idle inhibitors force
+  `state: "active"` with `source: "inhibitor"`, and when compositor idle
+  watches fail or are unavailable it falls back to logind and removes its file
+  when state is unknown. As an explicit platform exception (since public macOS
+  APIs offer no unprivileged, zero-TCC push equivalent to `AddUserActiveWatch`
+  or `InhibitorAdded`/`InhibitorRemoved` and no private SPIs or Input
+  Monitoring prompts are used), on macOS it combines event-driven listeners
+  for distributed session/lock notifications (`com.apple.screenIsLocked`/
+  `screenIsUnlocked`, screensaver, and session switch notifications),
+  Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
+  `GUISessionUserChanged`, reading `kCGSSessionOnConsoleKey` and treating
+  missing evidence as unknown), `IORegisterForSystemPower` sleep/wake notices
+  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`, with
+  cheap public snapshot queries (`CGEventSourceSecondsSinceLastEventType` and
+  IOKit `IOPMCopyAssertionsStatus` for `PreventUserIdleDisplaySleep`/
+  `NoDisplaySleepAssertion`) using an adaptive deadline to the 5-minute
+  threshold while active and a bounded 15-second re-check interval while idle
+  or inhibited. Worst-case transition latency on macOS is therefore up to one
+  15-second interval when returning from idle or when a display assertion
+  drops; the presence file itself is still written only on state transitions
+  and the 5-minute heartbeat.
+- **`barged` reader:** when `presence` is set, `barged` ignores its own
+  session bus and reads all non-dot `*.json` files in `presence.dir`. Files
+  with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh
+  `"active"` file makes `user_active: true`, fresh `"idle"`/`"locked"` files
+  without an active or unreadable file make `user_active: false`, both with
+  `user_active_source: "presence_file"`. Missing, empty, unreadable or
+  stale-only directories report `unknown` (`user_active` omitted). Without
+  `presence`, `barged` reads its own session directly as before.
 - Power never names a method: a request carries one of sleep, restart or
   shutdown, and the daemon maps that closed set onto logind's `Suspend`,
   `Reboot` and `PowerOff`. Countdowns are bounded at one hour.
@@ -347,7 +435,7 @@ platform runs and execute commands it is sent, strictly within these limits:
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
 - **Run image:** on managed Linux machines, optional `runs.image` names a local Podman image (such as
-  `localhost/barge-run:fedora45`, built from
+  `localhost/barge-run:ubuntu24.04`, built from
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the

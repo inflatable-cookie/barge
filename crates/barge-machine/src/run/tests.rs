@@ -494,6 +494,120 @@ fn configured_wake_command_runs_in_the_run_waking_stage_without_wol() {
     assert!(waking_ms.is_some());
 }
 
+#[test]
+fn a_failed_wake_command_is_a_note_when_the_machine_answers_awake() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("wake");
+    std::fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let machine = Machine::new_without_mac("vm", "localhost")
+        .unwrap()
+        .with_wake_command(Some(vec![script.display().to_string()]))
+        .unwrap();
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let mut events = Vec::new();
+
+    let connection = connect(
+        "vm",
+        || match probes.replace(probes.get() + 1) {
+            0 => Err::<(PowerState, &str), _>(Error::unsent("offline")),
+            1 => Ok((PowerState::Awake, "ready")),
+            _ => panic!("unexpected extra wake probe"),
+        },
+        || wake_configured(&machine, &NoPackets).map(|_| ()),
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |event| events.push(event),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(connection.client, "ready");
+    assert_eq!(probes.get(), 2);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        RunEvent::Note(message)
+            if message.contains("exit status: 2") && message.contains("answered awake")
+    )));
+}
+
+#[test]
+fn a_failed_wake_command_keeps_its_error_when_the_machine_stays_unreachable() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("wake");
+    std::fs::write(&script, "#!/bin/sh\nexit 2\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let machine = Machine::new_without_mac("vm", "localhost")
+        .unwrap()
+        .with_wake_command(Some(vec![script.display().to_string()]))
+        .unwrap();
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let mut events = Vec::new();
+
+    let outcome = connect(
+        "vm",
+        || {
+            probes.set(probes.get() + 1);
+            Err::<(PowerState, ()), _>(Error::unsent("offline"))
+        },
+        || wake_configured(&machine, &NoPackets).map(|_| ()),
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |event| events.push(event),
+        None,
+    )
+    .unwrap_err();
+
+    assert_eq!(probes.get(), 2);
+    assert!(matches!(
+        outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason.contains("wake command for \"vm\" exited with exit status: 2")
+    ));
+    assert_eq!(events, [RunEvent::Stage(RunStage::Waking)]);
+}
+
+#[test]
+fn a_wake_on_lan_error_does_not_trigger_the_wake_command_retry_probe() {
+    let probes = Cell::new(0);
+    let mut waking_ms = None;
+    let outcome = connect(
+        "pc",
+        || {
+            probes.set(probes.get() + 1);
+            Err::<(PowerState, ()), _>(Error::unsent("offline"))
+        },
+        || Err(Error::new(ErrorKind::Io, "Wake-on-LAN send failed")),
+        WAKE_TIMEOUT,
+        &mut waking_ms,
+        &mut |_| {},
+        None,
+    )
+    .unwrap_err();
+
+    assert_eq!(probes.get(), 1);
+    assert!(matches!(
+        outcome,
+        RunOutcome::Infrastructure {
+            stage: RunStage::Waking,
+            ref reason,
+        } if reason == "Wake-on-LAN send failed"
+    ));
+}
+
+#[test]
+fn a_machine_wake_timeout_overrides_the_remote_default() {
+    let machine = Machine::new("pc", "pc.local", "00:11:22:33:44:55").unwrap();
+    assert_eq!(wake_timeout(&machine), WAKE_TIMEOUT);
+
+    let machine = machine.with_wake_timeout_s(Some(150)).unwrap();
+    assert_eq!(wake_timeout(&machine), Duration::from_secs(150));
+}
+
 struct NoPackets;
 
 impl crate::DatagramSender for NoPackets {

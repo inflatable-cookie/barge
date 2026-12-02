@@ -1,0 +1,37 @@
+# barged desktop presence helper as a systemd *user* unit in the desktop
+# user's graphical session.
+#
+# Install (docs/install-barged.md):
+#   ~/.local/bin/barged exists and /run/barge-presence exists (mode 1770, group barge)
+#   cp packaging/barged/barged-presence.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now barged-presence
+[Unit]
+Description=Barge desktop presence publisher (barged presence)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/barged presence --output /run/barge-presence/%u.json
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=-/run/barge-presence
+PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=graphical-session.target

@@ -13,8 +13,9 @@
 //!
 //! A link may point at a folder or at a regular file, which is how a tool's disk
 //! image is reached. Both kinds of destination are recorded with the device and
-//! inode Barge linked, so doctor reports a destination that was replaced, not
-//! just one the link no longer reaches.
+//! inode Barge linked, so doctor can distinguish a replaced destination from one
+//! the link no longer reaches. `adopt` refreshes that identity for an unchanged
+//! recorded link after its consumer replaces the destination in place.
 //!
 //! The `workflow` kind records the scratch file `barge init` writes into a
 //! repository (`AGENTS.local.md`), so `barge doctor` can report it as current,
@@ -451,13 +452,39 @@ impl Bindings {
 
     /// Record a symlink that already points into a class folder, without changing
     /// it. This is how today's `~/.cargo/{registry,git}` links become bindings.
+    /// For the same recorded consumer, class and link path, refreshes the
+    /// destination identity when the link still resolves to its recorded value.
     pub fn adopt(&self, binding: &Binding) -> Result<BindingRecord> {
         self.core.ensure_writable()?;
         binding.validate()?;
         let folder = canonical_dir(&self.class_folder(binding.class)?)?;
         let _lock = self.core.state.lock()?;
         let mut records = read(&self.core)?;
-        self.check_free_among(&records, &binding.consumer, &binding.link)?;
+        let existing = records
+            .iter()
+            .position(|record| record.consumer == binding.consumer);
+        if let Some(index) = existing {
+            let record = &records[index];
+            let same_link = matches!(
+                &record.target,
+                BindingTarget::Link { path } if same_target(path, &binding.link)
+            );
+            if record.kind != BindingKind::Link || record.class != binding.class || !same_link {
+                return Err(Error::refused(format!(
+                    "consumer {} is already bound at a different target or class; undo it first",
+                    binding.consumer
+                )));
+            }
+        }
+        if let Some(record) = records.iter().find(|record| {
+            record.consumer != binding.consumer && same_target(&record.owned_path(), &binding.link)
+        }) {
+            return Err(Error::refused(format!(
+                "target {} is already recorded for consumer {}; undo it first",
+                binding.link.display(),
+                record.consumer
+            )));
+        }
         let observed = observe(&binding.link)?;
         let Observed::Link { destination } = observed else {
             return Err(Error::refused(format!(
@@ -476,6 +503,32 @@ impl Bindings {
                 binding.class.name(),
                 folder.display()
             )));
+        }
+        if let Some(index) = existing {
+            let mut record = records[index].clone();
+            if record.applied.value != resolved {
+                return Err(Error::refused(format!(
+                    "the link at {} resolves to {}, not its recorded destination {}; refusing to refresh it",
+                    binding.link.display(),
+                    resolved.display(),
+                    record.applied.value.display()
+                )));
+            }
+            if let Some(value) = &binding.value {
+                let requested = self.destination(binding.class, value)?;
+                if requested != record.applied.value {
+                    return Err(Error::refused(format!(
+                        "the link at {} points at its recorded destination {}, not the requested {}",
+                        binding.link.display(),
+                        record.applied.value.display(),
+                        requested.display()
+                    )));
+                }
+            }
+            record.applied.identity = Some(entry_identity(&resolved)?);
+            records[index] = record.clone();
+            write(&self.core, &records)?;
+            return Ok(record);
         }
         if let Some(value) = &binding.value {
             let requested = self.destination(binding.class, value)?;

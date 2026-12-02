@@ -135,6 +135,8 @@ pub fn run_preview(barge: &barge::Barge, request: &RunRequest) -> barge::Result<
 pub enum RunEvent {
     /// The run entered this stage.
     Stage(RunStage),
+    /// A non-fatal note about initiating or continuing the run.
+    Note(String),
     /// A chunk of raw bytes from a remote output pipe.
     Output {
         /// The originating remote pipe.
@@ -250,7 +252,7 @@ fn run(
             .map(|reached| reached.value)
         },
         || wake_configured(&machine, &UdpSender).map(|_| ()),
-        WAKE_TIMEOUT,
+        wake_timeout(&machine),
         &mut result.waking_ms,
         events,
         cancelled,
@@ -484,6 +486,12 @@ fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)>
     Ok((machine, link))
 }
 
+fn wake_timeout(machine: &Machine) -> Duration {
+    machine
+        .wake_timeout_s()
+        .map_or(WAKE_TIMEOUT, Duration::from_secs)
+}
+
 #[derive(Debug)]
 struct Connection<T> {
     client: T,
@@ -534,7 +542,25 @@ fn connect<T>(
         if is_cancelled(cancelled) {
             return Err(Error::refused("wake cancelled"));
         }
-        wake()?;
+        match wake() {
+            Ok(()) => {}
+            Err(error) if error.is_wake_command_exit() => {
+                if is_cancelled(cancelled) {
+                    return Err(Error::refused("wake cancelled"));
+                }
+                match probe() {
+                    Ok((PowerState::Awake, client)) => {
+                        events(RunEvent::Note(format!(
+                            "{}; machine answered awake",
+                            error.message()
+                        )));
+                        return Ok(client);
+                    }
+                    _ => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
         wait_until_awake(
             &mut probe,
             WakeWait::after_wake(machine, wake_window, waking_ms, cancelled),

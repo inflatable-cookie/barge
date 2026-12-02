@@ -168,13 +168,17 @@ impl Entry {
 
     fn view(&self, now: u64) -> MachineView {
         let machine = &self.machine;
-        let status = machine_state::status(&Input {
+        let input = Input {
             now_ms: now,
             reachable: self.reachable,
             observation: self.state.as_ref(),
             seen_at_ms: self.seen_at,
             last_action: self.action,
-        });
+        };
+        let status = machine.wake_timeout_s().map_or_else(
+            || machine_state::status(&input),
+            |seconds| machine_state::status_with_wake_timeout(&input, seconds * 1000),
+        );
         MachineView {
             name: machine.name().to_owned(),
             hostname: machine.hostname().to_owned(),
@@ -606,6 +610,23 @@ mod tests {
 
     fn sleep_action(sent_at_ms: u64) -> LastAction {
         LastAction::power(PowerActionKind::Sleep, sent_at_ms, 15)
+    }
+
+    #[test]
+    fn registered_wake_timeout_controls_the_wake_state() {
+        let machine = pc().with_wake_timeout_s(Some(150)).unwrap();
+        let mut observations = Observations::default();
+        observations.sync_registry(vec![(machine, true)]);
+        observations.sent("pc", LastAction::wake(T0));
+
+        assert_eq!(
+            observations.snapshot(T0 + 120_000)[0].status.phase,
+            machine_state::Phase::Waking
+        );
+        assert_eq!(
+            observations.snapshot(T0 + 150_000)[0].status.phase,
+            machine_state::Phase::DidNotWake
+        );
     }
 
     #[test]

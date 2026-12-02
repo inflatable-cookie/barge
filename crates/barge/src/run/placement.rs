@@ -21,6 +21,8 @@ pub enum UserActivitySource {
     ResumeGrace,
     /// logind established the session state without an idle-time measurement.
     Logind,
+    /// A desktop session helper's presence file supplied the state.
+    PresenceFile,
     /// The daemon could not determine user activity.
     #[default]
     Unknown,
@@ -32,6 +34,7 @@ impl fmt::Display for UserActivitySource {
             Self::IdleMonitor => "idle_monitor",
             Self::ResumeGrace => "resume_grace",
             Self::Logind => "logind",
+            Self::PresenceFile => "presence_file",
             Self::Unknown => "unknown",
         })
     }

@@ -157,6 +157,7 @@ pub struct Error {
     not_sent: bool,
     /// True when an HTTP response had arrived before this error occurred.
     response_received: bool,
+    wake_command_exit: bool,
 }
 
 impl Error {
@@ -166,6 +167,7 @@ impl Error {
             message: message.into(),
             not_sent: false,
             response_received: false,
+            wake_command_exit: false,
         }
     }
 
@@ -175,6 +177,7 @@ impl Error {
             message: message.into(),
             not_sent: false,
             response_received: true,
+            wake_command_exit: false,
         }
     }
 
@@ -185,7 +188,17 @@ impl Error {
             message: message.into(),
             not_sent: true,
             response_received: false,
+            wake_command_exit: false,
         }
+    }
+
+    pub(crate) fn wake_command_exit(mut self) -> Self {
+        self.wake_command_exit = true;
+        self
+    }
+
+    pub(crate) fn is_wake_command_exit(&self) -> bool {
+        self.wake_command_exit
     }
 
     pub(crate) fn response_received(&self) -> bool {
@@ -404,6 +417,7 @@ mod tests {
         let mut machine: serde_json::Value =
             serde_json::from_str(&machine_json("pc", "00:11:22:33:44:ff")).unwrap();
         machine["wake_timeout_s"] = serde_json::json!(150);
+        machine["future_machine_option"] = serde_json::json!({"mode": "new"});
         write_document(
             &temp,
             &serde_json::json!({
@@ -415,7 +429,7 @@ mod tests {
         );
 
         let loaded = registry.get("pc").unwrap();
-        assert_eq!(loaded.daemon_port(), DEFAULT_DAEMON_PORT);
+        assert_eq!(loaded.wake_timeout_s(), Some(150));
 
         registry
             .add(Machine::new("workstation", "workstation.local", "00:11:22:33:44:55").unwrap())
@@ -434,6 +448,10 @@ mod tests {
             .find(|entry| entry["name"] == "pc")
             .unwrap();
         assert_eq!(saved_machine["wake_timeout_s"], 150);
+        assert_eq!(
+            saved_machine["future_machine_option"],
+            serde_json::json!({"mode": "new"})
+        );
     }
 
     #[test]

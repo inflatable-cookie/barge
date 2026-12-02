@@ -88,7 +88,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.survey/1` | `volume_name: string`, `items: [survey-item]` | survey |
 | `barge.binding-list/1` | `bindings: [binding-record]` | bind list |
 | `barge.bind-plan/2` | `plan: link-plan` | bind plan |
-| `barge.binding/1` | `action: string`, `binding: binding-record` | bind apply, bind adopt, bind undo |
+| `barge.binding/1` | `action: string`, `binding: binding-record`, `previous_identity?: entry-identity?` | bind apply, bind adopt, bind undo |
 | `barge.move/1` | `report: move-report` | move apply |
 | `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` | doctor |
 | `barge.init/1` | `project: string`, `path: string`, `action: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `warnings: [string]` | init |
@@ -102,7 +102,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine-unpaired/1` | `machine_name: string` | machine unpair |
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
 | `barge.machine-client-revoked/1` | `machine_name: string`, `client_id: string` | machine revoke |
-| `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?` | machine status; null when Wake-on-LAN is used |
+| `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?`, `wake_timeout_s: int?` | machine status; wake fields are null when no override is configured |
 | `barge.machine-held/1` | `machine_id: string`, `reason: string?` | machine hold |
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |
@@ -135,8 +135,10 @@ have `bytes: null`.
   `{"exact":{"os":"linux","arch":"aarch64"}}`, `{"os":"linux"}` (any
   architecture) or `{"arch":"aarch64"}` (any OS). Omitted means `"local"`. The
   [platform strings](../runs.md#platform-strings) section defines the grammar.
+  A string may carry need suffixes, such as `"any+display"` or
+  `"linux-any+cores=8+label=oxide"`; those needs merge into `needs`.
   `barge run resolve` and `barge run remote` also take `--platform <string>`,
-  which replaces this field.
+  which replaces this field and merges its needs the same way.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`,
   `min_vram_bytes`, `display` and `labels` (an array of strings). Omitted
   minimums, false booleans and an empty label list add no requirements.
@@ -287,7 +289,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `volume-report` | `name: string`, `mount: string`, `state: volume-state`, `layout: layout-report?` |
 | `layout-report` | `agrees: bool`, `classes: [class-folder]`, `unknown: [string]` |
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
-| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string` |
+| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity` |
 | `misplaced-area` | `area: string`, `recorded: string`, `found: string` |
 | `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` |
 | `move-report` | `plan: move-plan`, `doctor: doctor-report?`, `doctor_error: string?` |
@@ -298,7 +300,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `move-layout` | `class: string`, `before: placement`, `after: placement` |
 | `move-area` | `before: area-record`, `after: area-record` |
 | `area-record` | `schema: string`, `namespace: string`, `name: string`, `volume: string`, `folder?: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool` |
-| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]` |
+| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
 | `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string` |

@@ -1,0 +1,1 @@
+Switch the `barged` reference run image (`packaging/barged/run-image/Containerfile`) from Fedora 45 to Ubuntu 24.04 LTS (`localhost/barge-run:ubuntu24.04`) with Tauri's Linux dependencies plus pinned, checksummed Node 22 LTS, Corepack (`pnpm`/`yarn`), and `bun`, and document v2 JS cache placement under `$BARGE_SHARED_CACHE_DIR`.

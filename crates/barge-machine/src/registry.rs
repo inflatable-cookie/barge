@@ -36,6 +36,9 @@ pub struct Machine {
     /// Optional operator command used instead of Wake-on-LAN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_command: Option<Vec<String>>,
+    /// Optional timeout, in seconds, for waiting for this machine after wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_timeout_s: Option<u64>,
     #[serde(default, flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -96,6 +99,7 @@ impl Machine {
             daemon_port: DEFAULT_DAEMON_PORT,
             last_path: None,
             wake_command: None,
+            wake_timeout_s: None,
             extra: BTreeMap::new(),
         })
     }
@@ -134,6 +138,7 @@ impl Machine {
             daemon_port,
             last_path: None,
             wake_command: None,
+            wake_timeout_s: None,
             extra: BTreeMap::new(),
         })
     }
@@ -176,6 +181,25 @@ impl Machine {
     /// The operator-configured argv used instead of Wake-on-LAN, when set.
     pub fn wake_command(&self) -> Option<&[String]> {
         self.wake_command.as_deref()
+    }
+
+    /// The configured wait for this machine to answer after wake, in seconds.
+    pub fn wake_timeout_s(&self) -> Option<u64> {
+        self.wake_timeout_s
+    }
+
+    /// Set the wait for this machine to answer after wake, in seconds.
+    ///
+    /// `None` keeps the caller's default. Configured values must be between
+    /// 10 and 600 seconds, inclusive.
+    pub fn with_wake_timeout_s(mut self, value: Option<u64>) -> Result<Self> {
+        if value.is_some_and(|seconds| !(10..=600).contains(&seconds)) {
+            return Err(Error::usage(
+                "wake timeout must be between 10 and 600 seconds",
+            ));
+        }
+        self.wake_timeout_s = value;
+        Ok(self)
     }
 
     /// Set the operator-configured wake argv. The first argument must name a
@@ -675,6 +699,12 @@ fn fault(machine: &Machine) -> Option<&'static str> {
     if validate_wake_command(machine.wake_command.as_deref()).is_err() {
         return Some("wake command must contain a non-empty program as its first argument");
     }
+    if machine
+        .wake_timeout_s
+        .is_some_and(|seconds| !(10..=600).contains(&seconds))
+    {
+        return Some("wake timeout must be between 10 and 600 seconds");
+    }
     if let Some(mac) = &machine.mac {
         match parse_mac(mac) {
             Ok(bytes) if format_mac(bytes) == *mac => {}
@@ -785,5 +815,47 @@ mod discovery_tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn wake_timeout_is_optional_validated_and_persisted() {
+        let temp = TempDir::new("machine-wake-timeout").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        let machine = Machine::new("vm", "localhost", "00:11:22:33:44:55").unwrap();
+        registry.add(machine).unwrap();
+        assert_eq!(registry.get("vm").unwrap().wake_timeout_s(), None);
+
+        let updated = registry
+            .update("vm", |machine| {
+                *machine = machine.clone().with_wake_timeout_s(Some(150))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(updated.wake_timeout_s(), Some(150));
+        assert_eq!(registry.get("vm").unwrap().wake_timeout_s(), Some(150));
+
+        for seconds in [9, 601] {
+            let error = updated
+                .clone()
+                .with_wake_timeout_s(Some(seconds))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Usage);
+            assert!(error.message().contains("10 and 600 seconds"));
+        }
+    }
+
+    #[test]
+    fn invalid_stored_wake_timeout_is_unknown_state() {
+        let temp = TempDir::new("machine-invalid-wake-timeout").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        std::fs::write(
+            temp.child("machines.json"),
+            format!(
+                r#"{{"schema":"{REGISTRY_SCHEMA}","machines":[{{"name":"vm","hostname":"localhost","tailscale_name":null,"mac":"00:11:22:33:44:55","broadcast":"255.255.255.255","port":9,"daemon_port":9777,"wake_timeout_s":9}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(registry.list().unwrap_err().kind(), ErrorKind::UnknownState);
     }
 }

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  barged presence helper as a launchd user agent on managed macOS.
+
+  launchd does not expand "~", $HOME, or $USER, so the install step substitutes
+  both placeholders (docs/install-barged.md#managed-macos):
+    sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$USER|g" \
+      packaging/barged/com.barge.barged-presence.plist \
+      > ~/Library/LaunchAgents/com.barge.barged-presence.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.barge.barged-presence</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/barged</string>
+    <string>presence</string>
+    <string>--output</string>
+    <string>/Library/Application Support/barge/presence/__USER__.json</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/barged-presence.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/barged-presence.log</string>
+</dict>
+</plist>

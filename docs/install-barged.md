@@ -227,7 +227,7 @@ needs read access to the image build context.
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
-  podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+  podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
 sudo systemctl --user --machine=barge@.host daemon-reload
 sudo systemctl --user --machine=barge@.host enable --now barged
 sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
@@ -238,6 +238,37 @@ managed one on the same address. Pair again and approve with
 `sudo -Hu barge "$service_home/.local/bin/barged" pair --approve --config "$service_home/.config/barged/config.json"`.
 If granting the [power actions](#5-grant-exactly-the-three-power-actions),
 set the polkit rule's user to `barge`.
+
+##### Desktop presence on managed Linux
+
+Because `barged` runs as `barge` and cannot read the desktop user's session bus,
+run `barged presence` in the desktop user's session so it publishes presence
+facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
+
+1. Create `/run/barge-presence` via `systemd-tmpfiles` and add the desktop user
+   to group `barge` (log out and back in for the group membership to apply):
+
+   ```sh
+   printf 'd /run/barge-presence 1770 root barge -\n' |
+     sudo tee /etc/tmpfiles.d/barge-presence.conf >/dev/null
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/barge-presence.conf
+   sudo usermod -aG barge "$USER"
+   ```
+
+2. Install and enable the presence user unit as the desktop user:
+
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   cp packaging/barged/barged-presence.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now barged-presence
+   ```
+
+3. Point `barged`'s config at the shared directory:
+
+   ```json
+   "presence": {"dir": "/run/barge-presence", "max_age_s": 600}
+   ```
 
 #### Managed macOS
 
@@ -293,6 +324,46 @@ Pair by address and approve on the target with
 Use the [operator's wake setup](knowledge/machines.md#wake-commands).
 macOS reports `power_supported: false` in opt-in state.
 
+##### Desktop presence on managed macOS
+
+Create the shared `barge` group and directory so the `barge` account can read
+`<user>.json` files written by the desktop user's `barged presence` LaunchAgent
+(note `/var/run` is cleared on reboot, so `/Library/Application Support/barge/presence`
+persists without an extra boot job):
+
+1. Create the group, add both `barge` and the desktop user, and create the
+   shared directory:
+
+   ```sh
+   sudo dseditgroup -o create barge
+   sudo dseditgroup -o edit -a barge -t user barge
+   sudo dseditgroup -o edit -a "$USER" -t user barge
+   sudo install -d -m 1770 -o root -g barge "/Library/Application Support/barge/presence"
+   ```
+
+2. Install and start the presence LaunchAgent in the desktop user's GUI session:
+
+   ```sh
+   mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+   sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$USER|g" \
+     packaging/barged/com.barge.barged-presence.plist \
+     > ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   plutil -lint ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   ```
+
+3. Add `"presence": {"dir": "/Library/Application Support/barge/presence", "max_age_s": 600}`
+   to `/var/lib/barge/.config/barged/config.json` and restart the managed
+   LaunchDaemon (`sudo launchctl kickstart -k system/com.barge.barged.managed`).
+
+No Input Monitoring permission is required. Lock, console-switch, and
+sleep/wake transitions are event-driven; as an explicit macOS exception (see
+[desktop presence](knowledge/machines.md#desktop-presence-files)), HID idle and
+display-assertion checks use an adaptive deadline while active and at most a
+15-second re-check while idle or inhibited (worst-case latency of one interval
+when returning from idle or when a display assertion drops), still writing only
+on state changes and 5-minute heartbeats.
+
 #### Workstation
 
 Install the daemon as the owner using the Linux user unit or the macOS
@@ -335,11 +406,11 @@ in `runs.env`. Callers can set `CARGO_TARGET_DIR` on v2 requests.
 ### Optional: containerized remote runs (`runs.image`)
 
 On managed Linux hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
-headers, build the reference Podman image from the repository and point
-`runs.image` at it:
+headers or JS tooling, build the Ubuntu 24.04 LTS reference Podman image from
+the repository and point `runs.image` at it:
 
 ```sh
-podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
 ```
 
 The reference image leaves Rust installation to the operator. For v1,
@@ -386,8 +457,9 @@ files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
 `SIGTERM`/`SIGINT` across startup and forwards them to the command's process
 group so runs work in any Linux image (even shell-less or `FROM scratch`
 images). Add
-`"image": "localhost/barge-run:fedora45"` inside the `"runs"` block of
-`~/.config/barged/config.json`. At startup `barged` checks
+`"image": "localhost/barge-run:ubuntu24.04"` inside the `"runs"` block of
+`~/.config/barged/config.json` (after validating the image with a canary run if
+upgrading from an older tag). At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.
 
 `barged` does not run podman inside its own sandbox. Each podman call starts as
@@ -417,8 +489,14 @@ systemctl --user restart barged
 ```
 
 Replace `/path/to/barge-volume` with the mount point of the volume named in
-`runs.volume`. To update the image later, rebuild with `podman build` and
-restart `barged` so `/v1/state` reports the new image ID.
+`runs.volume`. To update the image later, rebuild with `--pull=newer --no-cache`
+(under the `barge` account on a managed install) and restart `barged` so
+`/v1/state` reports the new image ID:
+
+```sh
+podman build --pull=newer --no-cache -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
+systemctl --user restart barged
+```
 
 ### Private Git dependencies and run secrets
 
