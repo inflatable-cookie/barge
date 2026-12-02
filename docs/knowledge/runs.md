@@ -559,8 +559,11 @@ from `barged`'s `config.json` when upgrading.
 While a run is active the machine does not idle-suspend, because `barged` holds
 a logind sleep lock for it, and explicit sleep, restart or shutdown is refused
 until the run ends. A run is refused while a power countdown runs, and until
-that action has ended: a sleep resumes, or a restart or shutdown fails. No
-polkit rule is needed for the lock.
+that action has ended: a sleep resumes, or a restart or shutdown fails. A
+desktop-owner workstation unit needs no polkit rule for the lock, whereas a
+managed service account needs the inhibitor actions in
+[the polkit rule](../install-barged.md#5-grant-exactly-the-three-power-actions)
+([machines](machines.md#remote-runs)).
 
 ## Declared outputs
 
