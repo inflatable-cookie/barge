@@ -618,3 +618,65 @@ fn mounting_workload_refuses_when_the_repair_cannot_run() {
     );
     assert!(matches!(outcome, SshAgentSocketOutcome::Refuse(_)));
 }
+
+#[test]
+fn repair_failure_never_exposes_secret_bearing_stderr() {
+    let root = socket_fixture_tempdir();
+    let forwarded = root.path().join("run/host-services/ssh-auth.sock");
+    let colima = root.path().join("colima-secret-fail");
+    std::fs::write(
+        &colima,
+        "#!/bin/sh\nprintf 'SSH_PRIVATE_KEY=secret-repair-leak-777\\n' >&2\nexit 23\n",
+    )
+    .expect("secret-failing colima");
+    std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod secret-failing colima");
+    let forwarded_text = forwarded.to_string_lossy().into_owned();
+    let candidates = root
+        .path()
+        .join("ssh-*/agent.*")
+        .to_string_lossy()
+        .into_owned();
+    let error = repair_colima_ssh_agent_symlink_with(
+        "dev",
+        None,
+        RepairRun {
+            program: colima.as_os_str(),
+            forwarded: &forwarded_text,
+            candidates: &candidates,
+            privilege: "",
+            timeout: Duration::from_secs(5),
+            hooks: NO_RACE_HOOKS,
+        },
+    )
+    .expect_err("failing colima ssh must return Err");
+    assert!(error.contains("exit code 23"), "{error}");
+    assert!(
+        !error.contains("secret-repair-leak-777") && !error.contains("SSH_PRIVATE_KEY"),
+        "repair diagnostics must never leak raw stderr: {error}"
+    );
+}
+
+#[test]
+fn non_macos_ssh_agent_operations_do_not_invoke_colima() {
+    let root = socket_fixture_tempdir();
+    let calls = root.path().join("calls");
+    let colima_bin = fake_colima(root.path());
+    let colima = super::Colima::new(root.path(), "containerd").with_program(&colima_bin);
+
+    assert_eq!(
+        colima.inspect_ssh_agent_socket_for_os("linux", "dev", None),
+        SshAgentSocketHealth::Unknown
+    );
+    let repair_err = colima
+        .repair_ssh_agent_symlink_for_os("linux", "dev")
+        .expect_err("repair must refuse outside macOS");
+    assert!(
+        repair_err.contains("only supported on macOS"),
+        "{repair_err}"
+    );
+    assert!(
+        !calls.exists(),
+        "non-macOS SSH-agent operations must never invoke colima"
+    );
+}

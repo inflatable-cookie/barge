@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use super::runtime::{
     ensure_running_profile_runtime_ready, is_degraded_ssh_auth_start_failure,
-    recover_degraded_ssh_auth_start, run_capture, wait_for_runtime_readiness,
+    recover_degraded_ssh_auth_start, require_macos_host, run_capture, wait_for_runtime_readiness,
+    CapturedCommandFailure,
 };
 use super::{
     colima_buildkit_probe_args, colima_profile_force_stop_advice, colima_profile_lock_path,
@@ -72,21 +73,32 @@ case "$1" in
     fi
     ;;
   list)
+    if [ -f "$root/list-fails" ]; then
+      printf 'SECRET_TOKEN=list-secret-999\n' >&2
+      exit 1
+    fi
     if [ -f "$root/listed" ]; then
       if [ -f "$root/running" ]; then state=Running; else state=Stopped; fi
       if [ -f "$root/under-floor" ]; then memory=2147483648; disk=1073741824
       elif [ -f "$root/small" ]; then memory=8589934592; disk=1073741824
       else memory=34359738368; disk=322122547200; fi
-      if [ -f "$root/release-profile" ]; then profile=release; else profile=dev; fi
+      if [ -f "$root/release-profile" ]; then profile=release
+      elif [ -f "$root/custom-profile" ]; then profile=custom
+      else profile=dev; fi
       printf '{"name":"%s","status":"%s","cpus":2,"memory":%s,"disk":%s}\n' "$profile" "$state" "$memory" "$disk"
     fi
     ;;
   start)
     printf '%s\n' "$PWD" "${TMPDIR-unset}" "${TMP-unset}" "${TEMP-unset}" "$COLIMA_HOME" > "$root/start-env"
+    if [ -f "$root/secret-start-fail" ]; then
+      printf 'SECRET_TOKEN=stdout-secret-12345\n'
+      printf 'SECRET_TOKEN=stderr-secret-67890\n' >&2
+      exit 7
+    fi
     if [ -f "$root/degraded-start" ]; then
       rm -f "$root/degraded-start"
       : > "$root/running"; : > "$root/listed"; : > "$root/units-stopped"
-      printf '%s\n' '[fatal] error starting vm: VM is DEGRADED' 'ln: /run/host-services/ssh-auth.sock: No such file or directory' >&2
+      printf '%s\n' '[fatal] error starting vm: VM is DEGRADED' 'ln: /run/host-services/ssh-auth.sock: No such file or directory' 'SECRET_TOKEN=degraded-secret-42' >&2
       exit 1
     fi
     : > "$root/running"; : > "$root/listed"; printf 'started\n' ;;
@@ -294,8 +306,8 @@ fn colima_profile_discovery_skips_explicit_non_containerd_runtimes() {
     );
 }
 
-fn degraded_failure(stderr: &str) -> ColimaError {
-    ColimaError::CommandFailed {
+fn degraded_failure(stderr: &str) -> CapturedCommandFailure {
+    CapturedCommandFailure {
         operation: "colima start",
         code: Some(1),
         stdout: String::new(),
@@ -314,10 +326,6 @@ fn degraded_start_detection_needs_the_degraded_exit_and_the_agent_socket() {
     assert!(!is_degraded_ssh_auth_start_failure(&degraded_failure(
         "VM is DEGRADED: buildkit failed"
     )));
-    assert!(!is_degraded_ssh_auth_start_failure(&ColimaError::Refused {
-        operation: "colima start",
-        message: "DEGRADED ssh-auth.sock".to_owned(),
-    }));
 }
 
 #[test]
@@ -737,6 +745,7 @@ fn buildkit_readiness_probe_uses_profile_scoped_buildctl_workers() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn colima_starts_use_neutral_host_environment() {
     let fixture = ManagedProfileFixture::new();
@@ -752,6 +761,7 @@ fn colima_starts_use_neutral_host_environment() {
     assert_eq!(lines[4], fixture.colima_home.to_str().unwrap());
 }
 
+#[cfg(target_os = "macos")]
 fn stop_fixture_profile_for_degraded_start(
     fixture: &ManagedProfileFixture,
     colima: &Colima,
@@ -763,6 +773,7 @@ fn stop_fixture_profile_for_degraded_start(
     fixture.calls().len()
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn degraded_managed_start_repairs_the_socket_then_starts_units_in_place() {
     let fixture = ManagedProfileFixture::new();
@@ -812,6 +823,7 @@ fn degraded_managed_start_repairs_the_socket_then_starts_units_in_place() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn degraded_managed_start_without_a_live_agent_refuses_without_restarting_the_vm() {
     let fixture = ManagedProfileFixture::new();
@@ -850,6 +862,7 @@ fn degraded_managed_start_without_a_live_agent_refuses_without_restarting_the_vm
     assert!(fixture.has_state("units-stopped"));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
     let fixture = ManagedProfileFixture::new();
@@ -893,25 +906,39 @@ fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
     );
 
     // Phase 3: a drifted running profile is never stopped or restarted,
-    // and its config is rewritten to the managed settings so the
-    // operator's own `colima restart dev` applies them.
+    // its config is rewritten to the managed settings so the operator's own
+    // `colima restart dev` applies them, and an actionable warning is returned.
     fixture.write_colima_config("forwardAgent: false\n");
     let (report, _guard) = colima
         .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect("reuse profile");
     assert!(!report.started);
     assert!(!report.profile_created_or_restarted);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SSH agent forwarding")
+                && warning.contains("colima restart dev")),
+        "drifted running profile must return an actionable warning: {:?}",
+        report.warnings
+    );
     let config =
         fs::read_to_string(fixture.colima_home.join("dev/colima.yaml")).expect("managed config");
     assert!(config.contains("forwardAgent: true"), "{config}");
 
     // Phase 4: with the config now aligned, a further ensure reuses the
-    // running profile without a restart.
+    // running profile without a restart or warnings.
     let (report, _guard) = colima
         .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
         .expect("reuse profile");
     assert!(!report.started);
     assert!(!report.profile_created_or_restarted);
+    assert!(
+        report.warnings.is_empty(),
+        "aligned profile emits no warnings: {:?}",
+        report.warnings
+    );
 
     let calls = fixture.calls();
     let starts: Vec<_> = calls
@@ -925,6 +952,7 @@ fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn colima_running_release_profile_with_empty_runtime_reports_remedy() {
     let fixture = ManagedProfileFixture::new();
@@ -951,6 +979,7 @@ fn colima_running_release_profile_with_empty_runtime_reports_remedy() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn running_release_profile_passes_at_8_gib_and_refuses_at_2_gib() {
     let fixture = ManagedProfileFixture::new();
@@ -978,6 +1007,7 @@ fn running_release_profile_passes_at_8_gib_and_refuses_at_2_gib() {
     assert!(message.contains("did not restart"), "{message}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn running_default_profile_passes_at_its_plan_and_refuses_below_it() {
     let fixture = ManagedProfileFixture::new();
@@ -1011,6 +1041,7 @@ fn running_default_profile_passes_at_its_plan_and_refuses_below_it() {
     assert!(message.contains("did not restart"), "{message}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn no_change_verifies_without_touching_anything() {
     let fixture = ManagedProfileFixture::new();
@@ -1086,6 +1117,7 @@ fn no_change_verifies_without_touching_anything() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn colima_liveness_probes_colima_status_and_respects_expired_deadline() {
     let fixture = ManagedProfileFixture::new();
@@ -1118,6 +1150,7 @@ fn colima_liveness_probes_colima_status_and_respects_expired_deadline() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn interactive_idle_running_managed_profile_migrates_mount_inotify_false() {
     let fixture = ManagedProfileFixture::new();
@@ -1159,6 +1192,7 @@ fn interactive_idle_running_managed_profile_migrates_mount_inotify_false() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn interactive_busy_or_unlisted_running_profile_skips_mount_inotify_migration() {
     let original = "memory: 32\nforwardAgent: true\nmountInotify: true\n";
@@ -1197,6 +1231,7 @@ fn interactive_busy_or_unlisted_running_profile_skips_mount_inotify_migration() 
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn pty_opt_out_defers_running_profile_mount_inotify_migration() {
     let fixture = ManagedProfileFixture::new();
@@ -1242,6 +1277,7 @@ fn pty_opt_out_defers_running_profile_mount_inotify_migration() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn running_profile_already_mount_inotify_false_skips_ps_with_zero_extra_calls() {
     let fixture = ManagedProfileFixture::new();
@@ -1305,6 +1341,7 @@ fn running_profile_already_mount_inotify_false_skips_ps_with_zero_extra_calls() 
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn deferred_mount_inotify_migration_preserves_colima_yaml_on_concurrent_drift() {
     // Concurrent SSH-agent drift (`forwardAgent: false`) with `mountInotify: true`:
@@ -1366,6 +1403,7 @@ fn deferred_mount_inotify_migration_preserves_colima_yaml_on_concurrent_drift() 
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn concurrent_bringup_guard_prevents_interactive_mount_inotify_stop() {
     let fixture = ManagedProfileFixture::new();
@@ -1403,6 +1441,7 @@ fn concurrent_bringup_guard_prevents_interactive_mount_inotify_stop() {
     drop(bringup_guard);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn interactive_migration_serializes_concurrent_bringup_until_restart_completes() {
     let fixture = ManagedProfileFixture::new();
@@ -1485,6 +1524,7 @@ fn interactive_migration_serializes_concurrent_bringup_until_restart_completes()
 /// (`<colima_home>/.effigy-profile-locks/<profile>.lock`) blocks Barge's
 /// `acquire_bringup_guard` and `ensure_profile_running` until the second
 /// process releases the lock.
+#[cfg(target_os = "macos")]
 #[test]
 fn second_process_holding_legacy_lock_blocks_barge_until_released() {
     const CHILD_LOCK_PATH: &str = "BARGE_TEST_LEGACY_LOCK_HOLDER";
@@ -1580,4 +1620,285 @@ fn second_process_holding_legacy_lock_blocks_barge_until_released() {
     assert!(!report.started);
     assert!(guard.is_locked());
     waiter.join().expect("waiter thread");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unknown_status_on_running_profile_refuses_without_rewriting_colima_yaml() {
+    let original = "memory: 32\nforwardAgent: true\nmountInotify: true\n";
+
+    // Case 1: status probe fails with unknown output while `colima list` shows Running.
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("running");
+    fixture.state("status-unknown");
+    fixture.write_colima_config(original);
+    let colima = fixture.colima();
+
+    let error = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect_err("unknown status on a running profile must refuse");
+    assert!(
+        matches!(error, ColimaError::Refused { .. }),
+        "expected Refused, got {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.colima_home.join("dev/colima.yaml")).expect("read config"),
+        original,
+        "unknown status must never rewrite colima.yaml"
+    );
+    let calls = fixture.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
+        "unknown status must never start or stop the VM: {calls:#?}"
+    );
+
+    // Case 2: both status probe and `colima list` fail.
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("status-unknown");
+    fixture.state("list-fails");
+    fixture.write_colima_config(original);
+    let colima = fixture.colima();
+
+    let error = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Interactive)
+        .expect_err("unknown status with failing list must refuse");
+    assert!(
+        matches!(error, ColimaError::Refused { .. }),
+        "expected Refused, got {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.colima_home.join("dev/colima.yaml")).expect("read config"),
+        original,
+        "unproven status must leave colima.yaml untouched"
+    );
+    let calls = fixture.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
+        "unproven status must never start or stop the VM: {calls:#?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stopped_unmanaged_profile_starts_without_configuration_overrides_and_absent_refuses() {
+    // Existing stopped unmanaged profile starts with bare `colima start --profile custom`
+    // and leaves its `colima.yaml` untouched.
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("custom-profile");
+    let original = "memory: 4\nforwardAgent: false\nmountInotify: true\n";
+    fixture.write_colima_profile_config("custom", original);
+    let colima = fixture.colima();
+
+    let (report, _guard) = colima
+        .ensure_profile_running("custom", None, ColimaAdviceMode::Interactive)
+        .expect("stopped unmanaged profile starts cleanly");
+    assert!(report.started);
+    assert!(!report.profile_created_or_restarted);
+    let calls = fixture.calls();
+    assert!(
+        calls.contains(&"start --profile custom".to_owned()),
+        "unmanaged profile must start without configuration flags: {calls:#?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.starts_with("start ")
+            && (call.contains("--ssh-agent")
+                || call.contains("--runtime")
+                || call.contains("--dns")
+                || call.contains("--memory")
+                || call.contains("--mount-inotify"))),
+        "unmanaged start must never pass config-mutating flags: {calls:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.colima_home.join("custom/colima.yaml")).expect("read config"),
+        original,
+        "unmanaged colima.yaml must remain untouched"
+    );
+
+    // Absent unmanaged profile refuses without calling `colima start` or creating config.
+    let fixture = ManagedProfileFixture::new();
+    let colima = fixture.colima();
+    let error = colima
+        .ensure_profile_running("custom", None, ColimaAdviceMode::Interactive)
+        .expect_err("absent unmanaged profile must refuse");
+    assert!(
+        matches!(error, ColimaError::Refused { .. }),
+        "expected Refused, got {error:?}"
+    );
+    assert!(
+        !fixture
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("start ")),
+        "absent unmanaged profile must never run start: {:#?}",
+        fixture.calls()
+    );
+    assert!(!fixture.colima_home.join("custom/colima.yaml").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deferred_migration_and_unwritable_config_surface_actionable_warnings() {
+    // Deferred migration + concurrent SSH drift returns both deferral and drift warnings.
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("running");
+    let drifted = "memory: 32\nforwardAgent: false\nmountInotify: true\n";
+    fixture.write_colima_config(drifted);
+    let colima = fixture.colima();
+
+    let (report, _guard) = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect("deferred migration with drift reuses safely");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("deferring migration") && w.contains("mountInotify: true")),
+        "expected deferral warning: {:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("SSH agent forwarding")
+                && w.contains("leaving colima.yaml untouched")),
+        "expected deferred drift warning: {:?}",
+        report.warnings
+    );
+
+    // Managed drift where writing `colima.yaml` fails surfaces the write failure in warnings.
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("running");
+    fixture.write_colima_config("memory: 32\nforwardAgent: false\nmountInotify: false\n");
+    let config_path = fixture.colima_home.join("dev/colima.yaml");
+    let mut perms = fs::metadata(&config_path).expect("metadata").permissions();
+    perms.set_mode(0o444);
+    fs::set_permissions(&config_path, perms).expect("chmod read-only");
+    let colima = fixture.colima();
+
+    let (report, _guard) = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect("read-only config still reuses running profile with warning");
+    // Restore write permission so tempdir cleanup succeeds cleanly.
+    let mut restore = fs::metadata(&config_path).expect("metadata").permissions();
+    restore.set_mode(0o644);
+    fs::set_permissions(&config_path, restore).expect("restore writable");
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("SSH agent forwarding")
+                && w.contains("failed to write managed config")),
+        "unwritable config must report both drift and write failure: {:?}",
+        report.warnings
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn failed_colima_commands_never_expose_secret_bearing_stdout_or_stderr() {
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("secret-start-fail");
+    let colima = fixture.colima();
+
+    let error = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect_err("failing start must return error");
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    assert!(display.contains("exit code 7"), "{display}");
+    for secret in ["SECRET_TOKEN", "stdout-secret-12345", "stderr-secret-67890"] {
+        assert!(
+            !display.contains(secret),
+            "Display leaked {secret}: {display}"
+        );
+        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+    }
+
+    // Failing `colima list` also redacts stderr.
+    fixture.state("list-fails");
+    let list_err = colima
+        .list_profiles()
+        .expect_err("failing list returns error");
+    let list_display = list_err.to_string();
+    let list_debug = format!("{list_err:?}");
+    assert!(!list_display.contains("list-secret-999"), "{list_display}");
+    assert!(!list_debug.contains("list-secret-999"), "{list_debug}");
+
+    // Degraded start still detects DEGRADED + ssh-auth.sock alongside a secret,
+    // and if recovery refuses, the secret still never leaks.
+    let fixture = ManagedProfileFixture::new();
+    let colima = fixture.colima();
+    let _ = stop_fixture_profile_for_degraded_start(&fixture, &colima);
+    fixture.state("degraded-start");
+    fixture.state("no-live-agent");
+    let degraded_err = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect_err("degraded start without live agent refuses");
+    let degraded_display = degraded_err.to_string();
+    let degraded_debug = format!("{degraded_err:?}");
+    assert!(
+        degraded_display.contains("no live forwarded SSH-agent socket exists"),
+        "{degraded_display}"
+    );
+    assert!(
+        !degraded_display.contains("degraded-secret-42")
+            && !degraded_debug.contains("degraded-secret-42"),
+        "degraded refusal must never leak secret output"
+    );
+}
+
+#[test]
+fn non_macos_host_gate_refuses_operations() {
+    assert!(require_macos_host("macos", "colima ensure").is_ok());
+    let err = require_macos_host("linux", "colima ensure")
+        .expect_err("linux must be rejected by the macOS-only host gate");
+    assert!(
+        matches!(
+            err,
+            ColimaError::UnsupportedPlatform {
+                operation: "colima ensure"
+            }
+        ),
+        "expected UnsupportedPlatform, got {err:?}"
+    );
+    assert_eq!(err.to_string(), "colima ensure is only supported on macOS");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_host_operations_refuse_without_spawning_colima() {
+    let fixture = ManagedProfileFixture::new();
+    let colima = fixture.colima();
+    assert!(matches!(
+        colima.ensure_profile_running("dev", None, ColimaAdviceMode::Automated),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(matches!(
+        colima.list_profiles(),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(matches!(
+        colima.is_running("dev"),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(matches!(
+        colima.acquire_bringup_guard("dev"),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(
+        fixture.calls().is_empty(),
+        "non-macOS calls must never spawn colima: {:#?}",
+        fixture.calls()
+    );
 }

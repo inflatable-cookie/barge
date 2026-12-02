@@ -15,7 +15,9 @@ use std::ffi::OsStr;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::runtime::{colima_profile_recovery_advice, ColimaAdviceMode, ColimaError};
+use super::runtime::{
+    colima_profile_recovery_advice, require_macos_host, ColimaAdviceMode, ColimaError,
+};
 use super::Colima;
 use crate::{Error, Invocation};
 
@@ -184,8 +186,9 @@ pub(super) struct RepairRun<'a> {
 
 impl Colima {
     /// Probe the forwarded SSH-agent socket inside a running Colima VM, bounded
-    /// by [`SSH_AGENT_PROBE_TIMEOUT`]. Any probe failure resolves to
-    /// [`SshAgentSocketHealth::Unknown`] so a flaky check never blocks bring-up.
+    /// by [`SSH_AGENT_PROBE_TIMEOUT`]. Any probe failure (or non-macOS host)
+    /// resolves to [`SshAgentSocketHealth::Unknown`] so a flaky or unsupported
+    /// check never blocks bring-up. macOS only.
     pub fn inspect_ssh_agent_socket(&self, profile: &str) -> SshAgentSocketHealth {
         self.inspect_ssh_agent_socket_with_deadline(
             profile,
@@ -194,12 +197,25 @@ impl Colima {
     }
 
     /// Deadline-aware probe of the forwarded SSH-agent socket. An expired
-    /// deadline never spawns and resolves to [`SshAgentSocketHealth::Unknown`].
+    /// deadline or non-macOS host never spawns and resolves to
+    /// [`SshAgentSocketHealth::Unknown`]. macOS only.
     pub fn inspect_ssh_agent_socket_with_deadline(
         &self,
         profile: &str,
         deadline: Option<Instant>,
     ) -> SshAgentSocketHealth {
+        self.inspect_ssh_agent_socket_for_os(std::env::consts::OS, profile, deadline)
+    }
+
+    pub(super) fn inspect_ssh_agent_socket_for_os(
+        &self,
+        host_os: &str,
+        profile: &str,
+        deadline: Option<Instant>,
+    ) -> SshAgentSocketHealth {
+        if require_macos_host(host_os, "colima SSH-agent socket probe").is_err() {
+            return SshAgentSocketHealth::Unknown;
+        }
         let timeout = match deadline {
             Some(limit) => {
                 let remaining = limit.saturating_duration_since(Instant::now());
@@ -231,8 +247,18 @@ impl Colima {
 
     /// Repair the forwarded SSH-agent symlink inside a running Colima VM
     /// without stopping or restarting it. Runs through `colima ssh`, bounded by
-    /// [`SSH_AGENT_REPAIR_TIMEOUT`].
+    /// [`SSH_AGENT_REPAIR_TIMEOUT`]. macOS only.
     pub fn repair_ssh_agent_symlink(&self, profile: &str) -> Result<SshAgentSymlinkRepair, String> {
+        self.repair_ssh_agent_symlink_for_os(std::env::consts::OS, profile)
+    }
+
+    pub(super) fn repair_ssh_agent_symlink_for_os(
+        &self,
+        host_os: &str,
+        profile: &str,
+    ) -> Result<SshAgentSymlinkRepair, String> {
+        require_macos_host(host_os, "colima SSH-agent symlink repair")
+            .map_err(|error| error.to_string())?;
         repair_colima_ssh_agent_symlink_with(
             profile,
             Some(self.home()),
@@ -279,10 +305,10 @@ pub(super) fn repair_colima_ssh_agent_symlink_with(
             other => other.to_string(),
         })?;
     if !output.status.success() {
-        return Err(format!(
-            "colima ssh exited unsuccessfully: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Err(match output.status.code() {
+            Some(code) => format!("colima ssh exited unsuccessfully (exit code {code})"),
+            None => "colima ssh exited unsuccessfully (ended on a signal)".to_owned(),
+        });
     }
     Ok(classify_ssh_agent_repair_output(&String::from_utf8_lossy(
         &output.stdout,
