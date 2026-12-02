@@ -441,7 +441,7 @@ maps `CARGO_HOME`):
 - `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` (and `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`)
 - `BUN_INSTALL_CACHE_DIR=$BARGE_SHARED_CACHE_DIR/bun`
 - `npm_config_cache=$BARGE_SHARED_CACHE_DIR/npm`
-- `PNPM_STORE_DIR=$BARGE_SHARED_CACHE_DIR/pnpm`
+- For pnpm's content-addressable store, set both `pnpm_config_store_dir=$BARGE_SHARED_CACHE_DIR/pnpm` (pnpm 11+) and `npm_config_store_dir=$BARGE_SHARED_CACHE_DIR/pnpm` (pnpm 10 and earlier), or pass `--store-dir "$BARGE_SHARED_CACHE_DIR/pnpm"` (pnpm does not read `PNPM_STORE_DIR`). Verify with `pnpm store path`
 - `COREPACK_HOME=$BARGE_SHARED_CACHE_DIR/corepack` (so Corepack stores downloaded `pnpm` or `yarn` archives in the shared cache rather than `$HOME`)
 
 See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2).
