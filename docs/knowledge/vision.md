@@ -71,8 +71,10 @@ Tom's rulings of 2026-11-18 set the next steps:
   built with Poodle and Longhorn, covering machines and storage. See
   [machines](machines.md) and [app](app.md).
 
-Compute scheduling across machines (Tailscale, Nomad) follows machine control
-as a spike.
+- **Barge runs work on other machines.** Platform runs (Tom, 2026-11-27) send
+  a run to a matching machine through `barged`, over Tailscale or the LAN, with
+  wake on demand and placement by free slots and live load. No external
+  scheduler such as Nomad is used. See [runs](runs.md).
 
 ## Authority
 
