@@ -1,7 +1,7 @@
 # Reference podman image for barged remote runs (runs.image).
 #
 # Ubuntu 24.04 LTS image providing Linux C/C++/GTK/WebKitGTK/audio/udev/D-Bus/
-# Wayland/X11/OpenSSL/appindicator/rsvg development packages (including Tauri's
+# Wayland/X11/OpenSSL/appindicator/rsvg/protobuf development packages (including Tauri's
 # Linux prerequisites), Python 3, Node.js 22 LTS, Corepack (pnpm/yarn), bun,
 # and cargo-nextest. Rust itself is not installed here: v1 mounts the host
 # toolchain; v2 can use operator-configured runs.mounts and runs.env to expose
@@ -30,6 +30,8 @@ RUN apt-get update \
         build-essential \
         clang \
         cmake \
+        protobuf-compiler \
+        libprotobuf-dev \
         pkg-config \
         git \
         python3 \
