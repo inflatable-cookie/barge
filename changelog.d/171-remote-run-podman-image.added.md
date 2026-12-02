@@ -1,0 +1,1 @@
+Add `runs.image` support to `barged` so remote runs execute inside an operator-configured Podman image, with startup validation, opt-in `/v1/state` reporting, `RunResult.image`, container cleanup on cancel/budget/shutdown, and a Fedora 45 reference `Containerfile` in `packaging/barged/run-image/`.

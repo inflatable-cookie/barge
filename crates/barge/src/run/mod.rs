@@ -326,6 +326,9 @@ pub struct RunResult {
     /// How a remote run's source tree was synced (`bundle` or `archive`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_mode: Option<RunSourceMode>,
+    /// Local podman image reference used for a remote run, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

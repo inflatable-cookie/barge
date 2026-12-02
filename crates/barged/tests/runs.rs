@@ -167,6 +167,26 @@ impl TestServer {
         outputs_max_bytes: u64,
         max_seed_bytes: u64,
     ) -> Self {
+        Self::start_with_image(
+            runs_enabled,
+            log_retention_s,
+            host_env,
+            power,
+            outputs_max_bytes,
+            max_seed_bytes,
+            None,
+        )
+    }
+
+    fn start_with_image(
+        runs_enabled: bool,
+        log_retention_s: u64,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        outputs_max_bytes: u64,
+        max_seed_bytes: u64,
+        image: Option<String>,
+    ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -197,6 +217,7 @@ impl TestServer {
             max_seed_bytes,
             git_https_rewrite: true,
             git_https_rewrite_hosts: vec!["github.com".to_string()],
+            image,
         };
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
@@ -221,6 +242,7 @@ impl TestServer {
         )
         .unwrap()
         .with_runs(Arc::new(run_manager));
+        daemon.validate_startup().unwrap();
 
         let listener = daemon.bind().unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3086,4 +3108,791 @@ fn mirror_for(server: &TestServer, repo: &str) -> PathBuf {
         .volume_mount
         .join("barged/mirrors")
         .join(format!("mirror-{repo_hash}/mirror.git"))
+}
+
+fn write_fake_podman(dir: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("podman");
+    fs::write(&path, body).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).unwrap();
+}
+
+/// Attach to `/v1/runs/<request_id>/stream` and block until `matches` returns
+/// true. Returns the open stream reader so the caller controls when the
+/// connection closes (closing a live stream requests cancellation on `barged`).
+fn wait_for_stream_event<F>(
+    addr: SocketAddr,
+    request_id: &str,
+    mut matches: F,
+) -> BufReader<TcpStream>
+where
+    F: FnMut(&RunStreamEventKind) -> bool,
+{
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /v1/runs/{request_id}/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        if let Ok(ev) = serde_json::from_str::<RunStreamEvent>(line.trim()) {
+            if matches(&ev.event) {
+                return reader;
+            }
+            if let RunStreamEventKind::Finished { result } = ev.event {
+                panic!(
+                    "run {request_id:?} finished before expected stream event: {:?}",
+                    result.outcome
+                );
+            }
+        }
+        line.clear();
+    }
+    panic!("stream for run {request_id:?} closed before expected event");
+}
+
+fn wait_for_stream_output(
+    addr: SocketAddr,
+    request_id: &str,
+    needle: &str,
+) -> BufReader<TcpStream> {
+    wait_for_stream_event(addr, request_id, |kind| {
+        let RunStreamEventKind::Output { data_base64, .. } = kind else {
+            return false;
+        };
+        base64::decode(data_base64)
+            .is_some_and(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
+    })
+}
+
+#[test]
+fn remote_run_with_podman_image_reports_state_result_and_argv() {
+    let env_dir = TempDir::new("barged-fake-podman").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let cargo_dir = home_dir.join(".cargo");
+    let cargo_bin = cargo_dir.join("bin");
+    let cargo_registry = cargo_dir.join("registry");
+    let cargo_git = cargo_dir.join("git");
+    let rustup_dir = home_dir.join(".rustup");
+    let config_dir = home_dir.join(".config/barged");
+    let argv_log = env_dir.child("podman-argv.log");
+    for d in [
+        &bin_dir,
+        &cargo_bin,
+        &cargo_registry,
+        &cargo_git,
+        &rustup_dir,
+        &config_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(config_dir.join("clients.json"), "{}").unwrap();
+    fs::write(cargo_dir.join("config.toml"), "[net]\nretry = 2\n").unwrap();
+    fs::write(
+        cargo_dir.join("credentials.toml"),
+        "[registry]\ntoken = \"secret\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cargo_dir.join("credentials"),
+        "[registry]\ntoken = \"legacy\"\n",
+    )
+    .unwrap();
+
+    // Fake podman validates the image, verifies `--entrypoint=` is cleared,
+    // records `podman run` argv, exports `--env` entries, and executes the
+    // trailing command inside --workdir.
+    write_fake_podman(
+        &bin_dir,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  image)
+    if [ "$2" = "exists" ] && [ "$3" = "localhost/barge-run:fedora45" ]; then
+      exit 0
+    fi
+    if [ "$2" = "inspect" ]; then
+      echo "sha256:feedface01234567"
+      exit 0
+    fi
+    exit 1
+    ;;
+  run)
+    for arg in "$@"; do
+      printf '%s\n' "$arg" >> "{log}"
+    done
+    shift
+    workdir=""
+    saw_entrypoint=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --entrypoint=) saw_entrypoint=1; shift ;;
+        --rm|--init|--userns=*|--network=*) shift ;;
+        --name|--volume) shift 2 ;;
+        --env) export "$2"; shift 2 ;;
+        --workdir) workdir="$2"; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    if [ "$saw_entrypoint" != "1" ]; then
+      echo "image ENTRYPOINT was not cleared" >&2
+      exit 98
+    fi
+    # $1 is the image reference; remaining args are the command.
+    shift
+    cd "$workdir"
+    exec "$@"
+    ;;
+  stop|kill|rm)
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            log = argv_log.display()
+        ),
+    );
+
+    let host_env = HostEnv {
+        home: home_dir.clone(),
+        path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start_with_image(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+    );
+
+    // Plain /v1/state omits run_image to stay compatible with older clients.
+    let (status, plain_body) = server.request("GET", "/v1/state", None);
+    assert_eq!(status, 200);
+    let plain_json: serde_json::Value = serde_json::from_str(&plain_body).unwrap();
+    assert!(
+        plain_json.get("run_image").is_none(),
+        "plain /v1/state must omit run_image: {plain_body}"
+    );
+
+    // /v1/state?load=1 and /v1/state?image=1 both report run_image with its ID.
+    for query in ["/v1/state?load=1", "/v1/state?image=1"] {
+        let (status, body) = server.request("GET", query, None);
+        assert_eq!(status, 200);
+        let state: barge_machine::State = serde_json::from_str(&body).unwrap();
+        let img = state.run_image.expect("run_image present on opt-in state");
+        assert_eq!(img.reference, "localhost/barge-run:fedora45");
+        assert_eq!(img.id.as_deref(), Some("sha256:feedface01234567"));
+    }
+
+    let fixture = GitFixture::new(&[("README.md", "hello\n")]);
+    let repo = "https://example.invalid/podman-repo.git";
+    let upload_req = RunUploadRequest::new(
+        "podman-run-1",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/upload",
+        Some(&serde_json::to_vec(&upload_req).unwrap()),
+    );
+    assert_eq!(status, 200);
+
+    let mut env = BTreeMap::new();
+    env.insert("CUSTOM_FLAG".to_string(), "yes".to_string());
+    env.insert("RUSTUP_TOOLCHAIN".to_string(), "1.97.1".to_string());
+    let start_req = RunStartRequest::new(
+        "podman-run-1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo in-image:$RUSTUP_TOOLCHAIN".to_string(),
+        ],
+        env,
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    let result = run_and_wait(&server, &start_req);
+    let (status, log_body) = server.request("GET", &result.log.location, None);
+    assert_eq!(status, 200);
+    let log_doc: RunLogResponse = serde_json::from_str(&log_body).unwrap();
+    let log_text = String::from_utf8(base64::decode(&log_doc.content_base64).unwrap()).unwrap();
+    assert_eq!(
+        result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "log:\n{log_text}"
+    );
+    assert_eq!(
+        result.image.as_deref(),
+        Some("localhost/barge-run:fedora45")
+    );
+    assert!(
+        log_text.contains("in-image:1.97.1"),
+        "RUSTUP_TOOLCHAIN must reach the container command: {log_text:?}"
+    );
+
+    let recorded = fs::read_to_string(&argv_log).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert!(lines.contains(&"--rm"), "{recorded}");
+    assert!(lines.contains(&"--init"), "{recorded}");
+    assert!(lines.contains(&"--userns=keep-id"), "{recorded}");
+    assert!(lines.contains(&"--network=host"), "{recorded}");
+    assert!(lines.contains(&"--entrypoint="), "{recorded}");
+    assert!(lines.contains(&"barge-run-cmd-podman-run-1"), "{recorded}");
+    assert!(lines.contains(&"CUSTOM_FLAG=yes"), "{recorded}");
+    assert!(lines.contains(&"RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
+    assert!(
+        lines.iter().any(|l| l.contains(".cargo/bin:")),
+        "expected .cargo/bin bind mount: {recorded}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(".cargo/registry:")),
+        "expected .cargo/registry bind mount: {recorded}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(".cargo/git:")),
+        "expected .cargo/git bind mount: {recorded}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(".cargo/config.toml:")),
+        "expected .cargo/config.toml bind mount: {recorded}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains(".rustup:")),
+        "expected .rustup bind mount: {recorded}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains(".cargo:") || l.contains("credentials")),
+        "~/.cargo root and credential files must never be mounted: {recorded}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains(".config/barged")),
+        "barged config dir must never be mounted: {recorded}"
+    );
+
+    // Removing $TMPDIR inside the command must not invalidate exit status reporting.
+    let rmdir_tmp_req = RunStartRequest::new(
+        "podman-rmdir-tmp",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "rmdir \"$TMPDIR\" && exit 0".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &rmdir_tmp_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // Explicit exit 143 stays Exited { code: 143 }, whereas SIGTERM is Signalled { signal: 15 }.
+    let exit_143_req = RunStartRequest::new(
+        "podman-exit-143",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 143".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &exit_143_req).outcome,
+        RunOutcome::Exited { code: 143 }
+    );
+
+    let sigterm_req = RunStartRequest::new(
+        "podman-sigterm",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "kill -TERM $$".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &sigterm_req).outcome,
+        RunOutcome::Signalled { signal: 15 }
+    );
+}
+
+#[test]
+fn concurrent_colliding_request_ids_use_distinct_containers_and_cancel_independently() {
+    let env_dir = TempDir::new("barged-podman-collide").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let foo_started = env_dir.child("foo-tc-started");
+    let release_other = env_dir.child("release-other");
+    let stop_log = env_dir.child("stop.log");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    // Fake podman distinguishes containers by `--name`: `barge-run-tc-foo`
+    // blocks until cancelled while `barge-run-cmd-foo-toolchain` emits a ready
+    // line on stdout, waits for `release_other`, and exits 0.
+    write_fake_podman(
+        &bin_dir,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  image)
+    if [ "$2" = "exists" ]; then exit 0; fi
+    if [ "$2" = "inspect" ]; then echo "sha256:1234"; exit 0; fi
+    exit 1
+    ;;
+  run)
+    shift
+    cname=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --entrypoint=|--rm|--init|--userns=*|--network=*) shift ;;
+        --volume|--env|--workdir) shift 2 ;;
+        --name) cname="$2"; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    if [ "$cname" = "barge-run-tc-foo" ]; then
+      touch "{foo_started}"
+      sleep 60
+      exit 0
+    fi
+    if [ "$cname" = "barge-run-cmd-foo-toolchain" ]; then
+      echo "ready-cmd-other"
+      while [ ! -f "{release_other}" ]; do
+        sleep 0.05
+      done
+      exit 0
+    fi
+    exit 0
+    ;;
+  stop|kill|rm)
+    printf '%s\n' "$*" >> "{stop_log}"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            foo_started = foo_started.display(),
+            release_other = release_other.display(),
+            stop_log = stop_log.display(),
+        ),
+    );
+
+    let host_env = HostEnv {
+        home: home_dir,
+        path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+        user: "tester".to_string(),
+    };
+    let server = TestServer::start_with_image(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+    );
+
+    // Repo with rust-toolchain.toml so `foo` enters the toolchain probe
+    // (`barge-run-tc-foo`) while `foo-toolchain` runs its command
+    // (`barge-run-cmd-foo-toolchain`) in slot 1.
+    let fixture = GitFixture::new(&[(
+        "rust-toolchain.toml",
+        "[toolchain]\nchannel = \"1.100.0\"\n",
+    )]);
+    let repo = "https://example.invalid/collide-repo.git";
+    let upload_req =
+        RunUploadRequest::new("foo", repo, Some(base64::encode(&fixture.bundle)), None);
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/upload",
+        Some(&serde_json::to_vec(&upload_req).unwrap()),
+    );
+    assert_eq!(status, 200);
+
+    let foo_req = RunStartRequest::new(
+        "foo",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec!["/bin/true".to_string()],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-foo".to_string()),
+    );
+    let other_req = RunStartRequest::new(
+        "foo-toolchain",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec!["/bin/true".to_string()],
+        BTreeMap::new(),
+        30_000,
+        1,
+        RunOwner::Worktree("wt-other".to_string()),
+    );
+    let (s1, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&foo_req).unwrap()),
+    );
+    assert_eq!(s1, 202);
+    let (s2, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&other_req).unwrap()),
+    );
+    assert_eq!(s2, 202);
+
+    // Synchronize on explicit stream events so slow Git preparation under host
+    // contention cannot cause spurious timeouts. Keep both streams open until
+    // each run finishes so closing a stream does not trigger disconnect-cancel.
+    let _foo_stream = wait_for_stream_event(server.addr, "foo", |kind| {
+        matches!(
+            kind,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Toolchain
+            }
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !foo_started.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        foo_started.exists(),
+        "foo toolchain container did not start"
+    );
+    let _other_stream = wait_for_stream_output(server.addr, "foo-toolchain", "ready-cmd-other");
+
+    // Cancel `foo`; `foo-toolchain` must stay unaffected and complete cleanly.
+    let cancel_body = serde_json::to_vec(&RunCancelRequest::default()).unwrap();
+    let (status, _) = server.request("POST", "/v1/runs/foo/cancel", Some(&cancel_body));
+    assert_eq!(status, 200);
+    assert_eq!(server.wait_for_result("foo").outcome, RunOutcome::Cancelled);
+
+    fs::write(&release_other, b"go").unwrap();
+    assert_eq!(
+        server.wait_for_result("foo-toolchain").outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    let stops = fs::read_to_string(&stop_log).unwrap_or_default();
+    assert!(
+        stops.contains("barge-run-tc-foo"),
+        "expected stop for barge-run-tc-foo: {stops:?}"
+    );
+    assert!(
+        !stops.contains("barge-run-cmd-foo-toolchain"),
+        "cancelling foo must never stop foo-toolchain: {stops:?}"
+    );
+}
+
+#[test]
+fn daemon_shutdown_cancels_active_podman_run_and_stops_container() {
+    let env_dir = TempDir::new("barged-podman-shutdown").unwrap();
+    let bin_dir = env_dir.child("bin");
+    let home_dir = env_dir.child("home");
+    let stop_log = env_dir.child("stop.log");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    write_fake_podman(
+        &bin_dir,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  image)
+    if [ "$2" = "exists" ]; then exit 0; fi
+    if [ "$2" = "inspect" ]; then echo "sha256:aaaabbbb"; exit 0; fi
+    exit 1
+    ;;
+  run)
+    echo "ready-shutdown"
+    sleep 60
+    ;;
+  stop)
+    printf '%s\n' "$*" >> "{stop_log}"
+    exit 0
+    ;;
+  kill|rm)
+    printf '%s\n' "$*" >> "{stop_log}"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            stop_log = stop_log.display(),
+        ),
+    );
+
+    let host_env = HostEnv {
+        home: home_dir,
+        path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+        user: "tester".to_string(),
+    };
+    let mut server = TestServer::start_with_image(
+        true,
+        3600,
+        Some(host_env),
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some("localhost/barge-run:fedora45".to_string()),
+    );
+
+    let fixture = GitFixture::new(&[("README.md", "hello\n")]);
+    let repo = "https://example.invalid/shutdown-repo.git";
+    let upload_req = RunUploadRequest::new(
+        "shutdown-run-1",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/upload",
+        Some(&serde_json::to_vec(&upload_req).unwrap()),
+    );
+    assert_eq!(status, 200);
+
+    let start_req = RunStartRequest::new(
+        "shutdown-run-1",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec!["sleep".to_string(), "30".to_string()],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-shutdown".to_string()),
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&start_req).unwrap()),
+    );
+    assert_eq!(status, 202);
+
+    let _shutdown_stream = wait_for_stream_output(server.addr, "shutdown-run-1", "ready-shutdown");
+
+    // Shut down the daemon and wait for serve_all to return.
+    server.running.store(false, Ordering::SeqCst);
+    server.handle.take().unwrap().join().unwrap();
+
+    let stops = fs::read_to_string(&stop_log).unwrap_or_default();
+    assert!(
+        stops.contains("stop --time 2 barge-run-cmd-shutdown-run-1"),
+        "daemon shutdown must stop active container by name: {stops:?}"
+    );
+}
+
+#[test]
+fn real_podman_run_and_cancel_leaves_no_container_behind() {
+    let image = std::env::var("BARGE_TEST_PODMAN_IMAGE")
+        .unwrap_or_else(|_| "localhost/barge-run:fedora45".to_string());
+    let has_podman = Command::new("podman")
+        .args(["image", "exists", &image])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_podman {
+        eprintln!("skipping real podman test: podman or image {image:?} is unavailable");
+        return;
+    }
+
+    let server = TestServer::start_with_image(
+        true,
+        3600,
+        None,
+        Arc::new(NoPower),
+        1 << 30,
+        DEFAULT_RUN_MAX_SEED_BYTES,
+        Some(image.clone()),
+    );
+
+    let fixture = GitFixture::new(&[("README.md", "hello\n")]);
+    let repo = "https://example.invalid/real-podman.git";
+    let upload_req = RunUploadRequest::new(
+        "real-podman-ok",
+        repo,
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/upload",
+        Some(&serde_json::to_vec(&upload_req).unwrap()),
+    );
+    assert_eq!(status, 200);
+
+    let mut env = BTreeMap::new();
+    env.insert("RUSTUP_TOOLCHAIN".to_string(), "1.97.1".to_string());
+    let ok_req = RunStartRequest::new(
+        "real-podman-ok",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "test ! -e \"$HOME/.cargo/credentials.toml\" && test ! -e \"$HOME/.cargo/credentials\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
+        ],
+        env,
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    let ok_result = run_and_wait(&server, &ok_req);
+    assert_eq!(ok_result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(ok_result.image.as_deref(), Some(image.as_str()));
+
+    let rmdir_tmp_req = RunStartRequest::new(
+        "real-podman-rmdir-tmp",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "rmdir \"$TMPDIR\" && exit 0".to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &rmdir_tmp_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    let exit_143_req = RunStartRequest::new(
+        "real-podman-exit-143",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "exit 143".to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &exit_143_req).outcome,
+        RunOutcome::Exited { code: 143 }
+    );
+
+    let sigterm_req = RunStartRequest::new(
+        "real-podman-sigterm",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "kill -TERM $$".to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &sigterm_req).outcome,
+        RunOutcome::Signalled { signal: 15 }
+    );
+
+    let cancel_req = RunStartRequest::new(
+        "real-podman-cancel",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo ready; sleep 60".to_string(),
+        ],
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-real-podman".to_string()),
+    );
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/start",
+        Some(&serde_json::to_vec(&cancel_req).unwrap()),
+    );
+    assert_eq!(status, 202);
+
+    // Wait deterministically for the container command to emit "ready" before
+    // requesting cancellation.
+    let _cancel_stream = wait_for_stream_output(server.addr, "real-podman-cancel", "ready");
+
+    let cancel_body = serde_json::to_vec(&RunCancelRequest::default()).unwrap();
+    let (status, _) = server.request(
+        "POST",
+        "/v1/runs/real-podman-cancel/cancel",
+        Some(&cancel_body),
+    );
+    assert_eq!(status, 200);
+    let cancelled_result = server.wait_for_result("real-podman-cancel");
+    assert_eq!(cancelled_result.outcome, RunOutcome::Cancelled);
+
+    let ps = Command::new("podman")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "name=barge-run-cmd-real-podman-cancel",
+            "--format",
+            "{{.Names}}",
+        ])
+        .output()
+        .unwrap();
+    assert!(ps.status.success());
+    let leftovers = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        leftovers.trim().is_empty(),
+        "cancelled run left container behind: {leftovers}"
+    );
 }

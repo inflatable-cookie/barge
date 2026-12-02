@@ -344,6 +344,12 @@ impl RunRegistry {
             .count()
     }
 
+    /// Signal cancellation on every active run and return how many were active.
+    pub(crate) fn cancel_all(&self) -> usize {
+        let handles: Vec<Arc<RunHandle>> = lock(&self.state).runs.values().cloned().collect();
+        handles.into_iter().filter(|handle| handle.cancel()).count()
+    }
+
     pub(crate) fn release_slot(&self, repo_hash: &str, slot: u32) {
         let mut state = lock(&self.state);
         state.active_slots.remove(&(repo_hash.to_string(), slot));
@@ -437,6 +443,7 @@ mod tests {
             area: None,
             outputs: Vec::new(),
             source_mode: None,
+            image: None,
         }
     }
 

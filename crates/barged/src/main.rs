@@ -68,6 +68,7 @@ fn run(arguments: &[String]) -> Result<()> {
     let network = Arc::new(SystemNetworkLookup);
     let daemon =
         Daemon::new(&config, controller.clone(), peers, clock)?.with_network(network.clone());
+    daemon.validate_startup()?;
     let listeners = daemon.bind_all()?;
     let bound_addr = listeners
         .first()

@@ -120,6 +120,7 @@ impl Fake {
                 area: None,
                 outputs: Vec::new(),
                 source_mode: None,
+                image: None,
             },
         )
     }
@@ -1642,6 +1643,7 @@ fn final_result_shell() -> RunResult {
         area: None,
         outputs: Vec::new(),
         source_mode: None,
+        image: None,
     }
 }
 

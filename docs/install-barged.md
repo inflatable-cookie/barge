@@ -180,7 +180,50 @@ run commands also fetch public GitHub dependencies pinned with SSH URLs over
 anonymous HTTPS. Set `runs.git_https_rewrite` to `false` to disable this, or
 configure `runs.git_https_rewrite_hosts` to add Git hosts. See the
 [run settings](knowledge/machines.md#remote-runs) for the volume, seed pack cap,
-and Git URL rewrite settings.
+Git URL rewrite settings and optional Podman run image.
+
+### Optional: containerized remote runs (`runs.image`)
+
+On read-only hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
+headers, build the reference Podman image from the repository and point
+`runs.image` at it:
+
+```sh
+podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+```
+
+Rust is not installed in the image; `barged` bind-mounts the host user's
+`~/.rustup` and the non-credential entries of `~/.cargo` (such as `bin`,
+`registry`, `git` and `config.toml`, excluding `credentials` and
+`credentials.toml`) at the same absolute paths so toolchains, configuration and
+warm caches stay shared. Add `"image": "localhost/barge-run:fedora45"` inside
+the `"runs"` block of `~/.config/barged/config.json`. At startup `barged`
+checks `podman image exists` and exits with the build command if the image is
+missing.
+
+The packaged unit already includes `ReadWritePaths=-%h/.local/share/containers
+-%t/containers` for Podman's storage and runtime directory. Because rootless
+Podman needs user namespaces and `newuidmap`/`newgidmap`, and remote runs write
+to the run volume and `~/.cargo`/`~/.rustup`, add a user drop-in when enabling
+`runs.enabled` with `runs.image`:
+
+```sh
+mkdir -p ~/.config/systemd/user/barged.service.d
+cat > ~/.config/systemd/user/barged.service.d/runs.conf <<'EOF'
+[Service]
+NoNewPrivileges=no
+RestrictNamespaces=no
+MemoryDenyWriteExecute=no
+SystemCallFilter=
+ReadWritePaths=%h/.cargo %h/.rustup %h/.local/state/barge /path/to/barge-volume
+EOF
+systemctl --user daemon-reload
+systemctl --user restart barged
+```
+
+Replace `/path/to/barge-volume` with the mount point of the volume named in
+`runs.volume`. To update the image later, rebuild with `podman build` and
+restart `barged` so `/v1/state` reports the new image ID.
 
 ## 6. Register and pair the machine on the Mac
 

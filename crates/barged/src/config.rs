@@ -105,6 +105,10 @@ pub struct RunsConfig {
     /// Git hosts rewritten when `git_https_rewrite` is enabled.
     #[serde(default = "default_run_git_https_rewrite_hosts")]
     pub git_https_rewrite_hosts: Vec<String>,
+    /// Optional local podman image reference (for example
+    /// `localhost/barge-run:fedora45`) in which every remote run executes.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 impl Default for RunsConfig {
@@ -121,6 +125,7 @@ impl Default for RunsConfig {
                 .iter()
                 .map(|host| (*host).to_string())
                 .collect(),
+            image: None,
         }
     }
 }
@@ -272,6 +277,16 @@ impl Config {
             return Err(Error::new(
                 "runs.volume is required when runs.enabled is true",
             ));
+        }
+        if let Some(image) = &self.runs.image {
+            if image.is_empty()
+                || image.starts_with('-')
+                || image.chars().any(|ch| ch.is_whitespace() || ch == '\0')
+            {
+                return Err(Error::new(format!(
+                    "runs.image {image:?} must be a non-empty image reference without whitespace or leading '-'"
+                )));
+            }
         }
         match &self.tailscale {
             Some(block) => self.validate_both(block),
@@ -544,11 +559,27 @@ mod tests {
             br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true}}"#;
         assert!(Config::parse(missing_volume).is_err());
 
-        let enabled = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"volume":"Builds","log_retention_s":3600}}"#;
+        let enabled = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"volume":"Builds","log_retention_s":3600,"image":"localhost/barge-run:fedora45"}}"#;
         let config = Config::parse(enabled).unwrap();
         assert!(config.runs.enabled);
         assert_eq!(config.runs.volume.as_deref(), Some("Builds"));
         assert_eq!(config.runs.log_retention_s, 3600);
+        assert_eq!(
+            config.runs.image.as_deref(),
+            Some("localhost/barge-run:fedora45")
+        );
+
+        for bad_image in ["", "   ", "-flag", "localhost/barge run:1", "img\0x"] {
+            let doc = serde_json::json!({
+                "listen": "192.0.2.20:9777",
+                "mode": "lan",
+                "runs": {"enabled": true, "volume": "Builds", "image": bad_image}
+            });
+            assert!(
+                Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
+                "expected invalid runs.image {bad_image:?} to be rejected"
+            );
+        }
     }
 
     #[test]

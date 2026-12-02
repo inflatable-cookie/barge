@@ -204,7 +204,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `allow_wildcard` and produces a warning.
 - Endpoints: `GET /v1/state` (`barge.machine-state/2`, reporting `machine_id`,
   the bound interface's `mac` and `broadcast` when known), `GET /v1/state?load=1`
-  to additionally request the optional `load` block cached for five seconds,
+  to additionally request the optional `load` block cached for five seconds
+  (and `run_image` when `runs.image` is configured; `?image=1` requests
+  `run_image` alone),
   `POST /v1/power`
   (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
@@ -303,6 +305,21 @@ platform runs and execute commands it is sent, strictly within these limits:
   in bytes. The default is 536870912 (512 MiB). Zero disables seeding while
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
+- **Run image:** optional `runs.image` names a local Podman image (such as
+  `localhost/barge-run:fedora45`, built from
+  `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
+  `podman image exists` at startup, reports `{reference, id}` as `run_image` in
+  opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
+  reference in `RunResult.image`. Every run's toolchain probe and command execute
+  inside `podman run --rm --init --userns=keep-id --network=host --entrypoint=`
+  (named `barge-run-tc-<id>` and `barge-run-cmd-<id>`) with the work tree,
+  target dir, scratch dir, read-only mirror, `~/.rustup`, and the non-credential
+  entries of `~/.cargo` (such as `bin`, `registry`, `git` and `config.toml`)
+  bind-mounted at the same absolute paths and `--env` for each run variable.
+  `barged`'s config directory and `~/.cargo/credentials*` are never mounted.
+  Exit codes and signals are preserved separately without depending on `TMPDIR`,
+  and cancel, budget expiry and daemon shutdown stop the container by name so no
+  container is left behind.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,
