@@ -17,12 +17,12 @@ use barge::run::UserActivitySource;
 use barge_machine::{
     auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
     MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
-    PowerResult, PowerState, RunCancelRequest, RunGitCredentialRequest, RunHaveRequest,
-    RunOutputStream, RunStartRequest, RunStreamEvent, RunStreamEventKind, RunUploadRequest, State,
-    CANCEL_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA,
-    RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
-    RUN_UPLOAD_REQUEST_SCHEMA,
+    PowerResult, PowerState, PresenceHold, PresenceResult, RunCancelRequest,
+    RunGitCredentialRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
+    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
+    PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
+    RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER,
+    RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use sha2::{Digest, Sha256};
@@ -131,6 +131,7 @@ impl LoadProbe for SystemLoadProbe {
             },
             user_active_via: (activity.source == UserActivitySource::PresenceFile)
                 .then(|| "presence_file".to_string()),
+            presence_hold: None,
         };
         (!load.is_empty()).then_some(load)
     }
@@ -173,6 +174,7 @@ pub struct Daemon {
     offloop_in_flight: Arc<AtomicUsize>,
     load_probe: Arc<dyn LoadProbe>,
     load_cache: Mutex<Option<CachedLoad>>,
+    presence_holds: Mutex<HashMap<String, PresenceHold>>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -480,6 +482,7 @@ impl Daemon {
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
             load_probe,
             load_cache: Mutex::new(None),
+            presence_holds: Mutex::new(HashMap::new()),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -959,11 +962,18 @@ impl Daemon {
             ("GET", "/v1/state") => {
                 self.state_answer(request_load, request_image, request_runs, request_power)
             }
+            ("POST", "/v1/presence/hold") => self.presence_hold(body, &caller),
+            ("POST", "/v1/presence/release") => self.presence_release(body, &caller),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
-            (_, known @ ("/v1/state" | "/v1/power" | "/v1/power/cancel")) => {
-                Err(method_not_allowed(known.to_string(), method))
-            }
+            (
+                _,
+                known @ ("/v1/state"
+                | "/v1/power"
+                | "/v1/power/cancel"
+                | "/v1/presence/hold"
+                | "/v1/presence/release"),
+            ) => Err(method_not_allowed(known.to_string(), method)),
             (_, other) => Err((
                 404,
                 failure("not_found", format!("{other} is not an endpoint")),
@@ -1126,7 +1136,17 @@ impl Daemon {
                 tailnet.and_then(|node| node.ipv4),
             );
         if include_load {
-            state = state.with_load(self.sampled_load(now));
+            let mut load = self.sampled_load(now);
+            let mut holds = lock(&self.presence_holds);
+            holds.retain(|_, hold| hold.until_unix_ms > now);
+            if let Some(hold) = holds.values().max_by_key(|hold| hold.until_unix_ms) {
+                let load = load.get_or_insert_with(MachineLoad::default);
+                load.user_active = Some(true);
+                load.user_active_source = UserActivitySource::IdleMonitor;
+                load.user_active_via = Some("hold".to_string());
+                load.presence_hold = Some(hold.clone());
+            }
+            state = state.with_load(load);
         }
         if include_image {
             state = state.with_run_image(self.runs.run_image());
@@ -1145,6 +1165,67 @@ impl Daemon {
             state = state.with_keep_awake_until(self.runs.keep_awake_until_unix_ms());
         }
         Ok((200, encode(&state)?))
+    }
+
+    fn presence_hold(&self, body: &str, caller: &PeerNode) -> Answer {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            ttl_s: u64,
+            reason: String,
+        }
+        let request: Request = self.document(body)?;
+        if !(30..=900).contains(&request.ttl_s) {
+            return Err((
+                400,
+                failure("bad_request", "ttl_s must be between 30 and 900"),
+            ));
+        }
+        if request.reason.len() > 200 || request.reason.chars().any(char::is_control) {
+            return Err((
+                400,
+                failure(
+                    "bad_request",
+                    "reason must be at most 200 bytes and contain no control characters",
+                ),
+            ));
+        }
+        let until = self
+            .clock
+            .now_unix_ms()
+            .saturating_add(request.ttl_s * 1000);
+        let mut holds = lock(&self.presence_holds);
+        holds.retain(|_, hold| hold.until_unix_ms > self.clock.now_unix_ms());
+        holds.insert(
+            caller.stable_id.clone(),
+            PresenceHold {
+                until_unix_ms: until,
+                reason: request.reason,
+                client: caller.name.clone(),
+            },
+        );
+        Ok((
+            200,
+            encode(&PresenceResult {
+                schema: PRESENCE_RESULT_SCHEMA.to_string(),
+                until_unix_ms: Some(until),
+            })?,
+        ))
+    }
+
+    fn presence_release(&self, body: &str, caller: &PeerNode) -> Answer {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {}
+        let _: Request = self.document(body)?;
+        lock(&self.presence_holds).remove(&caller.stable_id);
+        Ok((
+            200,
+            encode(&PresenceResult {
+                schema: PRESENCE_RESULT_SCHEMA.to_string(),
+                until_unix_ms: None,
+            })?,
+        ))
     }
 
     fn power(&self, body: &str, caller: &PeerNode) -> Answer {
@@ -2034,6 +2115,95 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn presence_holds_refresh_expire_and_remain_independent() {
+        #[derive(Default)]
+        struct FakeClock(std::sync::atomic::AtomicU64);
+        impl Clock for FakeClock {
+            fn now_unix_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let temp = barge::testing::TempDir::new("presence-hold").unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let daemon = Daemon::new(
+            &tailscale_config(&temp),
+            PowerController::new(Arc::new(NoPower), clock.clone()),
+            Arc::new(FixedLookup(None)),
+            clock.clone(),
+        )
+        .unwrap();
+        let first = PeerNode::new("one", "deck");
+        let second = PeerNode::new("two", "phone");
+        for ttl in [29, 901] {
+            assert_eq!(
+                daemon
+                    .presence_hold(&format!(r#"{{"ttl_s":{ttl},"reason":"game"}}"#), &first)
+                    .unwrap_err()
+                    .0,
+                400
+            );
+        }
+        let unauthorized = Request {
+            method: "POST".into(),
+            url: "/v1/presence/hold".into(),
+            headers: vec![],
+            body: r#"{"ttl_s":30,"reason":"game"}"#.into(),
+        };
+        assert!(matches!(
+            daemon.route(
+                &unauthorized,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                Surface::Tailnet
+            ),
+            Err((401 | 403, _))
+        ));
+        daemon
+            .presence_hold(r#"{"ttl_s":30,"reason":"game"}"#, &first)
+            .unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&daemon.state_answer(true, false, false, false).unwrap().1)
+                .unwrap()
+        };
+        let state = read();
+        assert_eq!(state["load"]["user_active"], true);
+        assert_eq!(state["load"]["user_active_via"], "hold");
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum OldSource {
+            IdleMonitor,
+            ResumeGrace,
+            Logind,
+            Unknown,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldLoad {
+            user_active: bool,
+            user_active_source: OldSource,
+        }
+        let old: OldLoad = serde_json::from_value(state["load"].clone()).unwrap();
+        assert!(old.user_active && matches!(old.user_active_source, OldSource::IdleMonitor));
+        clock.0.store(10_000, Ordering::SeqCst);
+        daemon
+            .presence_hold(r#"{"ttl_s":30,"reason":"refreshed"}"#, &first)
+            .unwrap();
+        daemon
+            .presence_hold(r#"{"ttl_s":60,"reason":"other"}"#, &second)
+            .unwrap();
+        assert_eq!(read()["load"]["presence_hold"]["client"], "phone");
+        daemon.presence_release("{}", &second).unwrap();
+        assert_eq!(read()["load"]["presence_hold"]["reason"], "refreshed");
+        clock.0.store(30_000, Ordering::SeqCst);
+        assert_eq!(read()["load"]["user_active_via"], "hold");
+        clock.0.store(40_000, Ordering::SeqCst);
+        assert!(read()["load"].get("presence_hold").is_none());
+        daemon
+            .presence_hold(r#"{"ttl_s":30,"reason":"again"}"#, &first)
+            .unwrap();
+        daemon.presence_release("{}", &first).unwrap();
+        assert!(read()["load"].get("presence_hold").is_none());
     }
 
     #[test]

@@ -736,6 +736,40 @@ fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
     let client2 = DaemonClient::at(format!("http://{}", harness.address))
         .with_client_key(&cid2, derived2.key().to_vec());
     assert_eq!(client2.state().unwrap().power, PowerState::Awake);
+    assert!(harness
+        .client
+        .presence_hold(Duration::from_secs(30), "unauthorized")
+        .is_err());
+    client1
+        .presence_hold(Duration::from_secs(30), "first")
+        .unwrap();
+    client2
+        .presence_hold(Duration::from_secs(60), "streaming")
+        .unwrap();
+    assert_eq!(
+        client1
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_hold
+            .unwrap()
+            .client,
+        "Steam Deck"
+    );
+    client2.presence_release().unwrap();
+    assert_eq!(
+        client1
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_hold
+            .unwrap()
+            .client,
+        "MacBook"
+    );
+    client1.presence_release().unwrap();
 
     // 3. Pair third client and deny via notification action callback.
     let keys3 = KeyPair::generate().unwrap();
@@ -1293,6 +1327,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
             user_active: Some(true),
             user_active_source: barge_machine::UserActivitySource::Logind,
             user_active_via: None,
+            presence_hold: None,
         },
     ))));
     let daemon = Arc::new(
@@ -1404,6 +1439,21 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
         RunPreview::Remote { ref machine, .. } if machine == "bazzite"
     ));
     assert_eq!(preview.why(), "bazzite: 2 of 2 free, 21 GiB available");
+
+    let client = DaemonClient::at(format!("http://{addr}"));
+    client
+        .presence_hold(Duration::from_secs(30), "streaming")
+        .unwrap();
+    let held = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(held, RunPreview::LocalNative { .. }));
+    assert!(held
+        .why()
+        .contains("bazzite skipped (user active, source: idle_monitor)"));
+    assert!(matches!(
+        barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap(),
+        Resolution::LocalNative { .. }
+    ));
+    client.presence_release().unwrap();
 
     let resolution = barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap();
     let Resolution::Remote { lease, why, .. } = resolution else {
@@ -1608,4 +1658,29 @@ fn state_with_load_reads_presence_directory_when_configured() {
 
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();
+}
+
+#[test]
+fn presence_client_round_trip() {
+    let harness = Harness::with_identity(&["mac"], Some(PeerNode::new("id", "mac")));
+    let result = harness
+        .client
+        .presence_hold(Duration::from_secs(180), "streaming")
+        .unwrap();
+    assert_eq!(result.until_unix_ms, Some(1_180_000));
+    let load = harness.client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(load.user_active, Some(true));
+    assert_eq!(load.user_active_via.as_deref(), Some("hold"));
+    assert_eq!(load.presence_hold.unwrap().client, "mac");
+    assert_eq!(
+        harness.client.presence_release().unwrap().until_unix_ms,
+        None
+    );
+    assert!(harness
+        .client
+        .state_with_load()
+        .unwrap()
+        .load
+        .and_then(|l| l.presence_hold)
+        .is_none());
 }

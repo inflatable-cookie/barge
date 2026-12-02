@@ -109,6 +109,10 @@ usage: barge machine <command>
   machine pair <name> [--client-name N] | unpair <name>
   machine clients <name> | revoke <name> <client-id>
   machine status <name>                   what barged on that machine reports
+usage: barge machine presence hold [--json] <name> [--for 3m] [--reason TEXT]
+  machine presence hold <name>          report the user active temporarily
+usage: barge machine presence release [--json] <name>
+  machine presence release <name>       release this client's presence hold
 usage: barge machine hold [--json] <id> [--reason TEXT]
   machine hold <id> [--reason TEXT]       stop new run leases on a machine
 usage: barge machine release [--json] <id>

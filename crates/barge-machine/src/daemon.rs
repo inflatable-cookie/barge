@@ -18,10 +18,11 @@ use ureq::Timeout;
 use crate::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, Error, ErrorKind, Machine,
     PairApproved, PairDecision, PairDenied, PairRequest, PairResponse, PairStatusResponse,
-    PendingPairList, PowerActionKind, PowerRequest, PowerResult, Result, State,
+    PendingPairList, PowerActionKind, PowerRequest, PowerResult, PresenceResult, Result, State,
     CANCEL_RESULT_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA, MAX_POWER_DELAY_S,
     PAIR_APPROVED_SCHEMA, PAIR_DENIED_SCHEMA, PAIR_PENDING_SCHEMA, PAIR_RESPONSE_SCHEMA,
-    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, RUN_OUTPUT_SHA256_HEADER, STATE_SCHEMA,
+    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, PRESENCE_RESULT_SCHEMA, RUN_OUTPUT_SHA256_HEADER,
+    STATE_SCHEMA,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -223,6 +224,24 @@ impl DaemonClient {
     pub fn state_with_power(&self) -> Result<State> {
         let (status, body) = self.get("/v1/state?power=1", true)?;
         self.decode(status, &body, STATE_SCHEMA)
+    }
+
+    /// Set or refresh this client's bounded presence hold.
+    pub fn presence_hold(&self, ttl: Duration, reason: &str) -> Result<PresenceResult> {
+        if ttl.subsec_nanos() != 0 || !(30..=900).contains(&ttl.as_secs()) {
+            return Err(Error::usage(
+                "presence hold duration must be 30-900 whole seconds",
+            ));
+        }
+        let body = serde_json::json!({"ttl_s": ttl.as_secs(), "reason": reason});
+        let (status, body) = self.post("/v1/presence/hold", &body, true)?;
+        self.decode(status, &body, PRESENCE_RESULT_SCHEMA)
+    }
+
+    /// Release this client's presence hold.
+    pub fn presence_release(&self) -> Result<PresenceResult> {
+        let (status, body) = self.post("/v1/presence/release", &serde_json::json!({}), true)?;
+        self.decode(status, &body, PRESENCE_RESULT_SCHEMA)
     }
 
     /// `POST /v1/power`.

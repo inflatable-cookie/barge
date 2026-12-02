@@ -29,11 +29,11 @@ pub use protocol::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, MachineLoad, PairApproved,
     PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
     PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
-    PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
-    RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
-    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
-    State,
+    PowerResult, PowerState, PresenceHold, PresenceResult, RunCancelRequest, RunCancelResponse,
+    RunFinishResponse, RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest,
+    RunHaveResponse, RunImage, RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding,
+    RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
+    RunUploadRequest, RunUploadResponse, State,
 };
 pub use seal::{
     git_relay_seal_purpose, seal, seal_json, unseal, unseal_json, SealContext, SealedPayload,
@@ -78,6 +78,8 @@ pub use wol::{
 pub const REGISTRY_SCHEMA: &str = "barge.machines/1";
 /// The schema of the state `barged` reports.
 pub const STATE_SCHEMA: &str = "barge.machine-state/2";
+/// Schema for presence hold and release responses.
+pub const PRESENCE_RESULT_SCHEMA: &str = "barge.presence-result/1";
 /// The schema of a power request sent to `barged`.
 pub const POWER_REQUEST_SCHEMA: &str = "barge.power-request/1";
 /// The schema of `barged`'s acceptance of a power request.
