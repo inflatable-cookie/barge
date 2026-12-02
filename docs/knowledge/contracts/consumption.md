@@ -143,6 +143,10 @@ have `bytes: null`.
 - `command` is an array of argument strings. `env` maps names to string
   values and defaults to `{}`. `budget` is an object with integer `secs`
   and `nanos`.
+- For [remote execution](../runs.md#request-versions), `version` is `1`
+  by default. Version `2` accepts an optional `prepare` argv and
+  `command_offline` (default `false`). Local execution remains the caller's
+  responsibility.
 - `fallback` is `"local_allowed"`, `"remote_only"` or `"local_only"`.
   `local_only` skips remote placement; display requests consider only the host.
 - `container_project`, when supplied, names the project to use for local
@@ -186,7 +190,10 @@ a remote source mode is selected.
 The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
 or `"budget_expired"`. The infrastructure stage is `"connecting"`,
-`"waking"`, `"syncing"`, `"toolchain"`, `"fetching"`, or `"running"`.
+`"waking"`, `"syncing"`, `"toolchain"`, `"fetching"`, `"preparing"`, or
+`"running"`. The optional `failed_stage` is `"preparing"` when the prepare
+phase ended the run. Read `outcome` for that phase's exit status, signal, or
+other outcome.
 
 `run remote` returns the result envelope for any confirmed outcome, including
 a nonzero command exit. Its retrievable log locations have the form
@@ -199,6 +206,29 @@ path. It writes the collected bytes to `dest` only once they match the recorded
 size and digest, and returns a `barge.run-output/1` document with the `path`,
 `dest`, `bytes` and `sha256` of the file it wrote. A failed fetch leaves no file
 at `dest`.
+
+### Migrating remote runs to v2
+
+Upgrade `barged` first, then set `"version": 2` in requests. Provision tools in
+the run image or on the host. Put preflight and dependency fetching in
+`prepare` and read `failed_stage` alongside the outcome. Map
+[Barge's places](../runs.md#version-2-places-and-phases) to your tools in both
+phases.
+
+For Cargo, export `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target` and
+`CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo`. Use `["cargo","fetch","--locked"]`
+as the prepare argv once those variables are set. The JSON `env` map holds
+literal values. To expand remote paths, use a launcher for each phase. For
+example, this prepare argv uses an explicit shell:
+
+```json
+["sh", "-c", "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\"; exec \"$@\"", "sh", "cargo", "fetch", "--locked"]
+```
+
+Use the same exports for the command phase. Set
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` when Cargo should use Barge's Git URL
+rewrite via the Git CLI. The daemon's fetch credential applies to v1 only,
+so migrate requests that depend on it once their credential source is ready.
 
 ## Error documents
 
@@ -275,7 +305,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `run-resolution` | `kind: string`, `machine?: string`, `profile?: string`, `reason?: run-denial`, `why: string`, `candidates?: [run-candidate]` |
 | `run-candidate` | `target: string`, `status: string`, `note: string` |
 | `run-denial` | `kind: string`, `detail?: string` |
-| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string` |
+| `run-result` | `machine: string`, `platform: {os: string, arch: string}`, `repo: string`, `base: string`, `patch_digest: string?`, `tree: string`, `toolchain: string?`, `command: [string]`, `started_ms: int`, `finished_ms: int`, `waking_ms: int?`, `outcome: run-outcome`, `failed_stage?: string`, `log: {digest: string, location: string}`, `area: run-area?`, `outputs?: [run-output-record]`, `source_mode?: string`, `image?: string` |
 | `run-output-record` | `path: string`, `status: string`, `bytes?: int`, `sha256?: string` |
 | `run-outcome` | `kind: string`, `code?: int`, `signal?: int`, `stage?: string`, `reason?: string` |
 | `run-area` | `id: string`, `bytes: int` |

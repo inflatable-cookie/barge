@@ -1333,6 +1333,9 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Capabilities::default(),
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
         source: RunSource {
             repo: "https://example.test/project.git".to_owned(),
             base: "base".to_owned(),

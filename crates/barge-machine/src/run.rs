@@ -187,6 +187,10 @@ fn run(
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
     // A bad declaration is the caller's error: refuse it before any contact.
+    request
+        .version
+        .validate_phases(request.prepare.as_deref(), request.command_offline)
+        .map_err(|error| Error::usage(error.to_string()))?;
     validate_outputs(&request.outputs, request.outputs_max_bytes)
         .map_err(|error| Error::usage(error.to_string()))?;
     let mut result = initial_result(lease, request);
@@ -246,6 +250,7 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
         finished_ms: 0,
         waking_ms: None,
         outcome: RunOutcome::Cancelled,
+        failed_stage: None,
         log: LogRef {
             digest: String::new(),
             location: String::new(),
@@ -461,6 +466,9 @@ fn sync(
             lease.slot(),
             request.owner.clone(),
         );
+        start.version = request.version;
+        start.prepare.clone_from(&request.prepare);
+        start.command_offline = request.command_offline;
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;
         if mode != RunSourceMode::Bundle {

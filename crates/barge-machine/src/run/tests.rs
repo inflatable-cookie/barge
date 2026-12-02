@@ -38,6 +38,9 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
         source: RunSource {
             repo: REPO.to_owned(),
             base: BASE.to_owned(),
@@ -112,6 +115,7 @@ impl Fake {
                 started_ms: 1,
                 finished_ms: 2,
                 waking_ms: None,
+                failed_stage: None,
                 outcome,
                 log: LogRef {
                     digest: digest(b"stdout\xff"),
@@ -1165,6 +1169,31 @@ fn malformed_log_references_never_reach_the_transport() {
 }
 
 #[test]
+fn forwards_the_v2_phase_options_to_the_daemon() {
+    use barge::run::RunVersion;
+    let (_tmp, lease, mut request) = fixture();
+    request.version = RunVersion::V2;
+    request.prepare = Some(vec!["fetch".into(), "--locked".into()]);
+    request.command_offline = true;
+    let fake = Fake::default();
+    execute(
+        &fake,
+        &lease,
+        &request,
+        initial_result(&lease, &request),
+        None,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+    let start = fake.started.lock().unwrap();
+    let start = start.as_ref().unwrap();
+    assert_eq!(start.version, RunVersion::V2);
+    assert_eq!(start.prepare, request.prepare);
+    assert!(start.command_offline);
+}
+
+#[test]
 fn preserves_remote_stages_raw_output_and_command_exit() {
     let mut events = Vec::new();
     let result = execute_fake(&Fake::default(), &mut |event| events.push(event), None).unwrap();
@@ -1638,6 +1667,7 @@ fn final_result_shell() -> RunResult {
         started_ms: 1,
         finished_ms: 2,
         waking_ms: None,
+        failed_stage: None,
         outcome: RunOutcome::Exited { code: 0 },
         log: output_ref(),
         area: None,

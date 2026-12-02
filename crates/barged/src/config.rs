@@ -15,6 +15,7 @@
 //! `allow_wildcard` is true, the opt-in for a LAN install that listens on every
 //! interface.
 
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fs;
 use std::net::SocketAddr;
@@ -125,7 +126,10 @@ pub struct RunsConfig {
     /// `localhost/barge-run:fedora45`) in which every remote run executes.
     #[serde(default)]
     pub image: Option<String>,
-    /// Optional fetch-phase-only Git credentials for private GitHub
+    /// Fixed environment for remote run phases. Overrides caller values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional version 1 fetch-phase-only Git credentials for private GitHub
     /// repositories. Requires `runs.image` to take effect.
     #[serde(default)]
     pub git_credentials: Option<GitCredentialsConfig>,
@@ -146,6 +150,7 @@ impl Default for RunsConfig {
                 .map(|host| (*host).to_string())
                 .collect(),
             image: None,
+            env: BTreeMap::new(),
             git_credentials: None,
         }
     }
@@ -316,6 +321,7 @@ impl Config {
                 "runs.volume is required when runs.enabled is true",
             ));
         }
+        crate::runs::exec::validate_operator_env(&self.runs.env)?;
         if let Some(image) = &self.runs.image {
             if image.is_empty()
                 || image.starts_with('-')
@@ -663,6 +669,37 @@ mod tests {
                 Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
                 "expected invalid runs.image {bad_image:?} to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn runs_env_accepts_an_operator_path_and_refuses_managed_names() {
+        let mut doc = serde_json::json!({
+            "listen": "192.0.2.20:9777",
+            "mode": "lan",
+            "runs": {"env": {"PATH": "/opt/tools:/usr/bin", "LANG": "C"}}
+        });
+        let config = Config::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(config.runs.env["PATH"], "/opt/tools:/usr/bin");
+        assert_eq!(config.runs.env["LANG"], "C");
+
+        for name in [
+            "BARGE_WORK_DIR",
+            "BARGE_SCRATCH_DIR",
+            "BARGE_CACHE_DIR",
+            "BARGE_SHARED_CACHE_DIR",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "HOME",
+            "USER",
+            "CARGO_TARGET_DIR",
+            "BAD=KEY",
+        ] {
+            doc["runs"]["env"] = serde_json::json!({name: "override"});
+            let error = Config::parse(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
+            assert!(error.message().contains("runs.env"));
+            assert!(error.message().contains(name));
         }
     }
 

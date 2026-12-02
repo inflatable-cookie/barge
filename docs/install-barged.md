@@ -173,14 +173,22 @@ every process running as that account, not just `barged`, and leaves every
 other action alone. The run sleep lock (`sleep:idle`, block) needs no rule: on
 systemd 262 a sessionless user unit took it without one (2026-11-28). The daemon never runs a shell command; opt-in remote runs
 ([machines](knowledge/machines.md#remote-runs)) execute explicit argv directly
-as that unprivileged user inside Barge areas on a registered volume. If you
-enable `runs.enabled` for Rust repositories, install user `rustup` in
-`~/.cargo/bin` so `rust-toolchain.toml` is honoured automatically. By default,
-run commands also fetch public GitHub dependencies pinned with SSH URLs over
-anonymous HTTPS. Set `runs.git_https_rewrite` to `false` to disable this, or
-configure `runs.git_https_rewrite_hosts` to add Git hosts. See the
-[run settings](knowledge/machines.md#remote-runs) for the volume, seed pack cap,
-Git URL rewrite settings and optional Podman run image.
+as that unprivileged user inside Barge areas on a registered volume. For
+version 1 Rust requests, install user `rustup` in `~/.cargo/bin` so
+`rust-toolchain.toml` is honoured automatically. See the
+[run settings](knowledge/machines.md#remote-runs) for the volume, seed pack
+cap and Git URL rewrites.
+
+### Run environment (`runs.env`)
+
+Set fixed variables for both request versions in the `runs.env` object, for
+example `"env": {"PATH": "/opt/run-tools/bin:/usr/bin:/bin", "LANG": "C"}`.
+Values are strings and override caller values. `PATH` selects tools for
+the run phases. Podman adds its standard binary directories to the path.
+
+Startup refuses `HOME`, `USER`, `TMPDIR`, `TMP`, `TEMP`, `CARGO_TARGET_DIR`
+and the four [Barge place variables](knowledge/runs.md#version-2-places-and-phases)
+in `runs.env`. Callers can set `CARGO_TARGET_DIR` on v2 requests.
 
 ### Optional: containerized remote runs (`runs.image`)
 
@@ -192,7 +200,8 @@ headers, build the reference Podman image from the repository and point
 podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 ```
 
-Rust is not installed in the image; `barged` bind-mounts the host user's
+The reference image leaves Rust installation to the operator. For v1,
+`barged` bind-mounts the host user's
 `~/.rustup` read-write and mounts one volume-wide shared Barge-managed Cargo
 home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`,
 pre-creating and bind-mounting host `~/.cargo`'s cache directories (`registry`,
@@ -204,7 +213,11 @@ read). That keeps toolchains, Cargo configuration, warm caches, shared
 Cargo), and newly created top-level Cargo files shared across runs while
 keeping the host `~/.cargo` directory and all `credentials*` files (including
 atomic replacements or new credential-name variants created during a run)
-completely outside the container's mount namespace. `barged` passes `--security-opt=label=disable` so enforcing SELinux
+completely outside the container's mount namespace. For v2, install or
+provision the tools the run needs in the image. The daemon mounts the
+[generic places](knowledge/runs.md#version-2-places-and-phases).
+
+`barged` passes `--security-opt=label=disable` so enforcing SELinux
 hosts such as Bazzite can access these bind mounts without relabeling host
 files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
 `SIGTERM`/`SIGINT` across startup and forwards them to the command's process
@@ -223,10 +236,10 @@ order to map user IDs, so the packaged unit keeps every sandbox setting
 environment so `systemd-run` can reach it. If remote runs cannot start, check
 that `systemctl --user show-environment` lists `XDG_RUNTIME_DIR`.
 
-Remote runs still write to the run volume, Barge's state, `~/.cargo` and
-`~/.rustup` (direct runs need Rustup and Cargo writable), which the sandbox
-blocks by default. When enabling `runs.enabled`, add a user drop-in for those
-paths. A leading `-` skips a path that does not exist on the machine:
+Grant the daemon write access to the run volume and Barge's state. Legacy
+Rust runs also need writable `~/.cargo` and `~/.rustup`. When enabling
+`runs.enabled`, add a user drop-in for the paths your runs need. A leading
+`-` skips a path that does not exist on the machine:
 
 ```sh
 mkdir -p ~/.config/systemd/user/barged.service.d
@@ -246,7 +259,7 @@ restart `barged` so `/v1/state` reports the new image ID.
 
 ### Optional: private Git dependencies (`runs.git_credentials`)
 
-When remote runs build crates with private `inflatable-cookie` Git dependencies,
+When version 1 runs build crates with private `inflatable-cookie` Git dependencies,
 configure `runs.git_credentials` alongside `runs.image`. Without `runs.image`,
 the feature stays off because host runs cannot isolate `barged`'s config
 directory or the fetch phase from user commands and build scripts.

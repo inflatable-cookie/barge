@@ -1,0 +1,1 @@
+Remote run requests can opt into version 2 for generic work, scratch and cache directories, an optional prepare phase and Podman command network isolation. Operators can set fixed run environment variables in both versions.

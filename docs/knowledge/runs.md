@@ -343,25 +343,60 @@ The machine needs [`barged` installed](../install-barged.md) with
 `runs.enabled` and `runs.volume` set, and the named Barge volume registered
 and writable by its unprivileged user. A macOS guest runs the daemon as a launchd
 user agent; its [install steps](../install-barged.md#macos-guest) cover the
-volume, which must sit at its own mount point. Rust repositories also need that
-user's `rustup` in `~/.cargo/bin`. With the packaged systemd user unit, grant write
-access to the Barge account state and the volume's Barge root. Toolchain and
-dependency downloads also need writable Rustup and Cargo directories. When `runs.image` is set, `barged` runs every remote toolchain probe and command
-inside that Podman image; without it, commands run directly on the host as
-before. Containerized runs mount a single volume-wide shared Barge Cargo home
-at `barged/cargo-home/shared` on `runs.volume` (held `Mode::Shared` so
-concurrent slots share newly created top-level Cargo metadata) read-write at
-`$HOME/.cargo`, and pre-create and bind-mount host `~/.cargo`'s cache
-directories (`registry`, `git`), cache lock files (`.package-cache`,
-`.package-cache-mutate`, `.global-cache`), and other enumerated non-credential
-entries (`bin`, `config.toml`, `config`, etc.) on top so concurrent slots and
-host Cargo always share one stable lock inode for the shared caches;
-`credentials*` are never mounted.
-The caller must use a paired identity or an allowlisted tailnet node.
+volume, which must sit at its own mount point. With the packaged systemd user
+unit, grant write access to the Barge account state and the volume's Barge
+root. The caller must use a paired identity or an allowlisted tailnet node.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
 
-Remote runs progress through `Connecting`, `Waking`, `Syncing`, `Toolchain`,
+### Request versions
+
+`RunRequest.version` is a number in CLI JSON and on the wire. Omit it or use
+`1` for the legacy run environment. Use `2` for generic places and phases.
+Rust callers set `barge::run::RunVersion::V2`. Older daemons refuse v2
+requests, so upgrade the daemon before using the new version. The start
+endpoint and schema stay the same. Version 1 remains available until both
+Oxide and Effigy have switched to v2 and their deployed clients no longer
+send v1 requests. Its retirement is a separate change.
+
+### Version 2 places and phases
+
+| Variable | Location and lifetime |
+|---|---|
+| `BARGE_WORK_DIR` | The synced work tree, also the starting directory for both phases |
+| `BARGE_SCRATCH_DIR` | A fresh directory removed at the end of the run. `TMPDIR`, `TMP` and `TEMP` point here too |
+| `BARGE_CACHE_DIR` | Kept for the repository and slot, subject to the run volume's eviction budget |
+| `BARGE_SHARED_CACHE_DIR` | Kept across repositories and slots on this machine, subject to the same budget. Callers coordinate concurrent writes |
+
+These names and the three temporary directory variables are reserved. The run
+holds both caches against eviction while it uses them. Podman mounts all four
+places at their exported paths. The operator provisions tools in the image
+or on the host.
+
+An optional `prepare` argv runs at `Preparing` before `Running`, in the same
+work tree and with the same places as `command`. Both phases run directly or
+in separate containers using the configured image. Output from prepare
+appears before command output in the stream and log. Both phases share the
+execution budget, which starts after sync. Cancellation stops the active
+phase. If prepare ends the run, the result carries its outcome and
+`failed_stage: "preparing"`. The command never starts in that case.
+
+Prepare has network access. Set `command_offline: true` to launch the command
+with Podman's `--network=none`. The daemon refuses this option without
+`runs.image`. Both phases receive the [configured run
+environment](../install-barged.md#run-environment-runsenv) and Git URL
+rewrites. Callers own tool-specific setup, including any Cargo variables and
+preflight commands. See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2).
+
+### Version 1 Rust and Cargo integration
+
+Legacy Rust runs use `rustup` in `~/.cargo/bin`. The daemon supplies
+`CARGO_TARGET_DIR`, its legacy temporary directory, and
+`CARGO_NET_GIT_FETCH_WITH_CLI` when Git URL rewriting is enabled. The
+[legacy Podman mounts](machines.md#remote-runs) provide the shared Cargo home
+and host toolchains when an image is configured.
+
+Version 1 progresses through `Connecting`, `Waking`, `Syncing`, `Toolchain`,
 optional `Fetching`, and `Running`. When `runs.image` and `runs.git_credentials`
 are both configured (and `token_file` passes `0600`, owner, non-symlink, and
 config-directory containment checks) and the synced work tree contains a

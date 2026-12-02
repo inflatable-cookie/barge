@@ -86,6 +86,9 @@ fn request(home: &Path, platform: PlatformConstraint, fallback: Fallback) -> Run
     RunRequest {
         platform,
         needs: Capabilities::default(),
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
         source: RunSource {
             repo: "https://example.test/project.git".to_owned(),
             base: "base".to_owned(),
