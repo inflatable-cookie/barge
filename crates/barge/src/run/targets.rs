@@ -213,8 +213,12 @@ impl Targets {
                     ),
                 ));
             }
-            if let Some(GitRelayPolicy::Configured {
-                phases: Some(phases),
+            if let Some(GitRelayConfig {
+                policy:
+                    GitRelayPolicy::Configured {
+                        phases: Some(phases),
+                        ..
+                    },
                 ..
             }) = &target.git_relay
             {
