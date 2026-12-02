@@ -193,13 +193,13 @@ podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
 ```
 
 Rust is not installed in the image; `barged` bind-mounts the host user's
-`~/.rustup` and the non-credential entries of `~/.cargo` (such as `bin`,
-`registry`, `git` and `config.toml`, excluding `credentials` and
-`credentials.toml`) at the same absolute paths so toolchains, configuration and
-warm caches stay shared. Add `"image": "localhost/barge-run:fedora45"` inside
-the `"runs"` block of `~/.config/barged/config.json`. At startup `barged`
-checks `podman image exists` and exits with the build command if the image is
-missing.
+`~/.rustup` and `~/.cargo` read-write at the same absolute paths (masking any
+`credentials` or `credentials.toml` files with read-only `/dev/null`) so
+toolchains, Cargo configuration, newly written Cargo metadata and warm caches
+stay shared while credentials stay unreadable. Add
+`"image": "localhost/barge-run:fedora45"` inside the `"runs"` block of
+`~/.config/barged/config.json`. At startup `barged` checks
+`podman image exists` and exits with the build command if the image is missing.
 
 The packaged unit already includes `ReadWritePaths=-%h/.local/share/containers
 -%t/containers` for Podman's storage and runtime directory. Because rootless

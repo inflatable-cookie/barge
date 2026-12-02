@@ -134,6 +134,7 @@ pub struct RunManager {
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
     resolved_image: Mutex<Option<RunImage>>,
+    exec_helper: PathBuf,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
     registry: Arc<RunRegistry>,
@@ -169,6 +170,7 @@ impl RunManager {
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
             resolved_image: Mutex::new(None),
+            exec_helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("barged")),
             clock,
             host_env: HostEnv::from_process(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
@@ -239,6 +241,13 @@ impl RunManager {
     /// Inject `HOME`, `PATH` and `USER` for deterministic tests.
     pub fn with_host_env(mut self, host_env: HostEnv) -> Self {
         self.host_env = host_env;
+        self
+    }
+
+    /// Override the `barged` executable bind-mounted into containers for
+    /// `__exec-wait` (tests pass `CARGO_BIN_EXE_barged`).
+    pub fn with_exec_helper(mut self, path: PathBuf) -> Self {
+        self.exec_helper = path;
         self
     }
 
@@ -887,6 +896,7 @@ impl RunManager {
             host_env: &self.host_env,
             build_root: &build_root_path,
             mirror_dir: mirror_dir.as_deref(),
+            exec_helper: &self.exec_helper,
         });
         let command_container = self.image.as_deref().map(|image| ContainerRun {
             image,
@@ -894,6 +904,7 @@ impl RunManager {
             host_env: &self.host_env,
             build_root: &build_root_path,
             mirror_dir: mirror_dir.as_deref(),
+            exec_helper: &self.exec_helper,
         });
 
         if handle.cancel_flag().load(Ordering::SeqCst) {

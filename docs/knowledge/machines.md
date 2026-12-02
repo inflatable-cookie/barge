@@ -312,11 +312,12 @@ platform runs and execute commands it is sent, strictly within these limits:
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
   reference in `RunResult.image`. Every run's toolchain probe and command execute
   inside `podman run --rm --init --userns=keep-id --network=host --entrypoint=`
-  (named `barge-run-tc-<id>` and `barge-run-cmd-<id>`) with the work tree,
-  target dir, scratch dir, read-only mirror, `~/.rustup`, and the non-credential
-  entries of `~/.cargo` (such as `bin`, `registry`, `git` and `config.toml`)
-  bind-mounted at the same absolute paths and `--env` for each run variable.
-  `barged`'s config directory and `~/.cargo/credentials*` are never mounted.
+  (named `barge-run-tc-<id>` and `barge-run-cmd-<id>`) via `barged`'s read-only
+  `/.barge-exec __exec-wait` helper (requiring no shell or Python in the image),
+  with the work tree, target dir, scratch dir, read-only mirror, `~/.rustup`,
+  and `~/.cargo` bind-mounted read-write at the same absolute paths and `--env`
+  for each run variable. `barged`'s config directory is never mounted, and any
+  `~/.cargo/credentials*` files are masked with read-only `/dev/null`.
   Exit codes and signals are preserved separately without depending on `TMPDIR`,
   and cancel, budget expiry and daemon shutdown stop the container by name so no
   container is left behind.

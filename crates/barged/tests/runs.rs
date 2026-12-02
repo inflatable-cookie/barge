@@ -230,7 +230,8 @@ impl TestServer {
         let controller = PowerController::new(power, clock.clone());
         let mut run_manager = RunManager::new(&config.runs, "test-pc".to_string(), clock.clone())
             .with_barge(barge)
-            .with_power(controller.clone());
+            .with_power(controller.clone())
+            .with_exec_helper(PathBuf::from(env!("CARGO_BIN_EXE_barged")));
         if let Some(env) = host_env {
             run_manager = run_manager.with_host_env(env);
         }
@@ -3208,8 +3209,9 @@ fn remote_run_with_podman_image_reports_state_result_and_argv() {
     .unwrap();
 
     // Fake podman validates the image, verifies `--entrypoint=` is cleared,
-    // records `podman run` argv, exports `--env` entries, and executes the
-    // trailing command inside --workdir.
+    // records `podman run` argv, maps `/.barge-exec` to the bind-mounted
+    // `barged` binary, exports `--env` entries, and executes the command
+    // inside `--workdir`.
     write_fake_podman(
         &bin_dir,
         &format!(
@@ -3231,12 +3233,19 @@ case "$1" in
     done
     shift
     workdir=""
+    helper=""
     saw_entrypoint=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --entrypoint=) saw_entrypoint=1; shift ;;
         --rm|--init|--userns=*|--network=*) shift ;;
-        --name|--volume) shift 2 ;;
+        --name) shift 2 ;;
+        --volume)
+          case "$2" in
+            *:/.barge-exec:ro) helper="${{2%:/.barge-exec:ro}}" ;;
+          esac
+          shift 2
+          ;;
         --env) export "$2"; shift 2 ;;
         --workdir) workdir="$2"; shift 2 ;;
         *) break ;;
@@ -3246,8 +3255,13 @@ case "$1" in
       echo "image ENTRYPOINT was not cleared" >&2
       exit 98
     fi
-    # $1 is the image reference; remaining args are the command.
+    # $1 is the image reference; remaining args are `/.barge-exec __exec-wait ...`.
     shift
+    if [ "$1" = "/.barge-exec" ] && [ -n "$helper" ]; then
+      shift
+      cd "$workdir"
+      exec "$helper" "$@"
+    fi
     cd "$workdir"
     exec "$@"
     ;;
@@ -3355,37 +3369,101 @@ exit 1
     assert!(lines.contains(&"--network=host"), "{recorded}");
     assert!(lines.contains(&"--entrypoint="), "{recorded}");
     assert!(lines.contains(&"barge-run-cmd-podman-run-1"), "{recorded}");
+    assert!(lines.contains(&"/.barge-exec"), "{recorded}");
+    assert!(lines.contains(&"__exec-wait"), "{recorded}");
     assert!(lines.contains(&"CUSTOM_FLAG=yes"), "{recorded}");
     assert!(lines.contains(&"RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
     assert!(
-        lines.iter().any(|l| l.contains(".cargo/bin:")),
-        "expected .cargo/bin bind mount: {recorded}"
+        lines
+            .iter()
+            .any(|l| *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
+        "expected read-write ~/.cargo bind mount: {recorded}"
     );
     assert!(
-        lines.iter().any(|l| l.contains(".cargo/registry:")),
-        "expected .cargo/registry bind mount: {recorded}"
+        lines.iter().any(|l| *l
+            == format!(
+                "/dev/null:{}:ro",
+                cargo_dir.join("credentials.toml").display()
+            )),
+        "expected credentials.toml /dev/null mask: {recorded}"
     );
     assert!(
-        lines.iter().any(|l| l.contains(".cargo/git:")),
-        "expected .cargo/git bind mount: {recorded}"
-    );
-    assert!(
-        lines.iter().any(|l| l.contains(".cargo/config.toml:")),
-        "expected .cargo/config.toml bind mount: {recorded}"
+        lines
+            .iter()
+            .any(|l| *l == format!("/dev/null:{}:ro", cargo_dir.join("credentials").display())),
+        "expected credentials /dev/null mask: {recorded}"
     );
     assert!(
         lines.iter().any(|l| l.contains(".rustup:")),
         "expected .rustup bind mount: {recorded}"
     );
     assert!(
-        !lines
-            .iter()
-            .any(|l| l.contains(".cargo:") || l.contains("credentials")),
-        "~/.cargo root and credential files must never be mounted: {recorded}"
-    );
-    assert!(
         !lines.iter().any(|l| l.contains(".config/barged")),
         "barged config dir must never be mounted: {recorded}"
+    );
+
+    // Direct binary execution with no shell or Python wrapper (shell-less image path).
+    let direct_req = RunStartRequest::new(
+        "podman-direct-bin",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec!["/usr/bin/true".to_string()],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &direct_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+
+    // New top-level Cargo-home files persist to the host and are visible in a
+    // subsequent run alongside host config.toml.
+    let cargo_write_req = RunStartRequest::new(
+        "podman-cargo-write",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo persisted > \"$HOME/.cargo/new-top-level.txt\" && grep -q 'retry = 2' \"$HOME/.cargo/config.toml\"".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &cargo_write_req).outcome,
+        RunOutcome::Exited { code: 0 }
+    );
+    assert_eq!(
+        fs::read_to_string(cargo_dir.join("new-top-level.txt"))
+            .unwrap()
+            .trim(),
+        "persisted"
+    );
+    let cargo_read_req = RunStartRequest::new(
+        "podman-cargo-read",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "grep -q persisted \"$HOME/.cargo/new-top-level.txt\"".to_string(),
+        ],
+        BTreeMap::new(),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    assert_eq!(
+        run_and_wait(&server, &cargo_read_req).outcome,
+        RunOutcome::Exited { code: 0 }
     );
 
     // Removing $TMPDIR inside the command must not invalidate exit status reporting.
@@ -3771,7 +3849,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "test ! -e \"$HOME/.cargo/credentials.toml\" && test ! -e \"$HOME/.cargo/credentials\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
+            "test ! -s \"$HOME/.cargo/credentials.toml\" && test ! -s \"$HOME/.cargo/credentials\" && echo podman-ok:$RUSTUP_TOOLCHAIN".to_string(),
         ],
         env,
         30_000,
@@ -3782,15 +3860,18 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
     assert_eq!(ok_result.outcome, RunOutcome::Exited { code: 0 });
     assert_eq!(ok_result.image.as_deref(), Some(image.as_str()));
 
-    let rmdir_tmp_req = RunStartRequest::new(
-        "real-podman-rmdir-tmp",
+    // Cleaning all entries inside the bind-mounted $TMPDIR (permitted on Linux;
+    // removing the mount point itself returns EBUSY) must leave status reporting intact.
+    let clean_tmp_req = RunStartRequest::new(
+        "real-podman-clean-tmp",
         repo,
         &fixture.head,
         &fixture.tree,
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "rmdir \"$TMPDIR\" && exit 0".to_string(),
+            "touch \"$TMPDIR/a\" \"$TMPDIR/.b\" && find \"$TMPDIR\" -mindepth 1 -delete && exit 0"
+                .to_string(),
         ],
         BTreeMap::new(),
         30_000,
@@ -3798,7 +3879,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         RunOwner::Worktree("wt-real-podman".to_string()),
     );
     assert_eq!(
-        run_and_wait(&server, &rmdir_tmp_req).outcome,
+        run_and_wait(&server, &clean_tmp_req).outcome,
         RunOutcome::Exited { code: 0 }
     );
 

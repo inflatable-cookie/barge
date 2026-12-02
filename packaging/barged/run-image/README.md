@@ -7,10 +7,10 @@ udev/systemd, D-Bus, Wayland, X11, OpenSSL, Perl, Python 3, Node.js/npm and
 `cargo-nextest`) that read-only hosts such as Bazzite do not ship.
 
 Rust is intentionally omitted from the image: `barged` bind-mounts the host
-user's `~/.rustup` and the non-credential entries of `~/.cargo` (such as `bin`,
-`registry`, `git` and `config.toml`, excluding `credentials` and
-`credentials.toml`) at the same absolute paths so toolchains, Cargo
-configuration and warm caches stay shared across runs.
+user's `~/.rustup` and `~/.cargo` read-write at the same absolute paths
+(masking any `credentials` or `credentials.toml` files with read-only
+`/dev/null`) so toolchains, Cargo configuration and warm caches stay shared
+across runs while credentials remain unreadable.
 
 ## Build
 
