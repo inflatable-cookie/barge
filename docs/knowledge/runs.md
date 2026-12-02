@@ -29,6 +29,13 @@ The operator puts `run-targets.json` in the account state directory beside
 ```
 
 The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
+Unknown keys at the file's top level are ignored. A remote or local-container
+entry with an unknown key is skipped as a whole, including when the key is in
+`capabilities`; its candidate note names the field and says that a newer Barge
+is needed. An unknown key in `host` disables only the host display target, so
+the host remains available as the native floor. Known fields are still
+validated. New target fields must be safe to skip: older Barge clients will not
+use the entry that contains them.
 Each machine has one entry and a concrete `os-arch` platform. Use its
 registry identifier verbatim for the target and the hold commands. A macOS guest
 declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch64`.

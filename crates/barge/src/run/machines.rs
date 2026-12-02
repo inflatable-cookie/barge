@@ -231,7 +231,7 @@ impl Barge {
         if matching.peek().is_none() {
             return Ok(RemotePreviewOutcome {
                 machine: Err(Unavailable::NoMatch),
-                candidates: Vec::new(),
+                candidates: targets.skipped_remote_candidates(),
             });
         }
         let records = MachineState::read(self.state_dir())?;
@@ -255,9 +255,11 @@ impl Barge {
             }
             None => Err(eval.unavailable),
         };
+        let mut candidates = eval.candidates;
+        candidates.extend(targets.skipped_remote_candidates());
         Ok(RemotePreviewOutcome {
             machine,
-            candidates: eval.candidates,
+            candidates,
         })
     }
 
@@ -324,7 +326,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: Vec::new(),
+                    candidates: targets.skipped_remote_candidates(),
                 },
                 Duration::ZERO,
             ));
@@ -336,7 +338,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: Vec::new(),
+                    candidates: targets.skipped_remote_candidates(),
                 },
                 started.elapsed(),
             ));
@@ -370,6 +372,9 @@ impl Barge {
                 outcome = next;
             }
         }
+        outcome
+            .candidates
+            .extend(targets.skipped_remote_candidates());
         Ok((outcome, started.elapsed()))
     }
 

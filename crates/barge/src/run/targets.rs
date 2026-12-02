@@ -1,11 +1,13 @@
 //! Operator-declared remote machines and local container profiles.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
+use super::placement::{CandidateNote, CandidateStatus};
 use super::{Capabilities, Platform, PlatformConstraint, RunPhase, RunRequest};
 use crate::container::read_profiles;
 use crate::state::validate_name;
@@ -38,7 +40,7 @@ pub fn read_git_relay_policy(state: &Path, machine: &str) -> Result<Option<GitRe
         .remote
         .into_iter()
         .find(|target| target.machine == machine)
-        .and_then(|target| target.git_relay))
+        .and_then(|target| target.git_relay.map(|config| config.policy)))
 }
 
 /// Policy for placing runs on a remote machine while an interactive user is active.
@@ -53,28 +55,32 @@ pub enum WhenUserActive {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct Targets {
     host: HostTarget,
     local_container: Vec<ContainerTarget>,
     remote: Vec<RemoteTarget>,
+    #[serde(skip)]
+    skipped_remote: Vec<CandidateNote>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct HostTarget {
     display: bool,
+    #[serde(flatten)]
+    unknown_fields: UnknownFields,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ContainerTarget {
     profile: String,
     platforms: Vec<String>,
+    #[serde(flatten)]
+    unknown_fields: UnknownFields,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RemoteTarget {
     pub(super) machine: String,
     pub(super) max: u32,
@@ -89,8 +95,43 @@ pub(super) struct RemoteTarget {
     pub(super) min_available_gib: Option<f64>,
     #[serde(default)]
     pub(super) when_user_active: WhenUserActive,
-    #[serde(default, deserialize_with = "deserialize_git_relay")]
-    pub(super) git_relay: Option<GitRelayPolicy>,
+    #[serde(default)]
+    git_relay: Option<GitRelayConfig>,
+    #[serde(flatten)]
+    unknown_fields: UnknownFields,
+}
+
+type UnknownFields = BTreeMap<String, IgnoredAny>;
+
+impl RemoteTarget {
+    fn unknown_field(&self) -> Option<String> {
+        self.unknown_fields
+            .keys()
+            .next()
+            .cloned()
+            .or_else(|| {
+                self.capabilities
+                    .unknown_fields
+                    .keys()
+                    .next()
+                    .map(|key| format!("capabilities.{key}"))
+            })
+            .or_else(|| {
+                self.git_relay.as_ref().and_then(|config| {
+                    config
+                        .unknown_fields
+                        .keys()
+                        .next()
+                        .map(|key| format!("git_relay.{key}"))
+                })
+            })
+    }
+}
+
+impl ContainerTarget {
+    fn unknown_field(&self) -> Option<&str> {
+        self.unknown_fields.keys().next().map(String::as_str)
+    }
 }
 
 impl RemoteTarget {
@@ -119,13 +160,21 @@ impl RemoteTarget {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct RemoteCapabilities {
     pub(super) cores: u32,
     pub(super) memory_gib: u64,
     pub(super) gpu: bool,
     pub(super) vram_gib: u64,
     pub(super) display: bool,
+    #[serde(flatten)]
+    unknown_fields: UnknownFields,
+}
+
+#[derive(Debug)]
+struct GitRelayConfig {
+    policy: GitRelayPolicy,
+    unknown_fields: UnknownFields,
 }
 
 impl RemoteCapabilities {
@@ -149,10 +198,12 @@ impl Targets {
             }
             Err(error) => return Err(Error::io("cannot read", &path, &error)),
         };
-        let targets: Self =
+        let mut targets: Self =
             serde_json::from_slice(&bytes).map_err(|error| invalid(&path, error))?;
         let mut machines = BTreeSet::new();
-        for target in &targets.remote {
+        let mut remote = Vec::with_capacity(targets.remote.len());
+        let mut skipped_remote = Vec::new();
+        for target in targets.remote {
             validate_machine(&target.machine).map_err(|error| invalid(&path, error))?;
             if target.display_only && !target.capabilities.display {
                 return Err(invalid(
@@ -174,26 +225,57 @@ impl Targets {
                     ));
                 }
             }
-            if !machines.insert(&target.machine) {
+            if !machines.insert(target.machine.clone()) {
                 return Err(invalid(
                     &path,
                     format_args!("machine {:?} is declared twice", target.machine),
                 ));
             }
-            if let Some(GitRelayPolicy::Configured {
-                hosts: Some(hosts), ..
+            if let Some(GitRelayConfig {
+                policy:
+                    GitRelayPolicy::Configured {
+                        hosts: Some(hosts), ..
+                    },
+                ..
             }) = &target.git_relay
             {
                 for host in hosts {
                     validate_relay_host(host).map_err(|error| invalid(&path, error))?;
                 }
             }
+            if let Some(field) = target.unknown_field() {
+                skipped_remote.push(CandidateNote {
+                    target: target.machine.clone(),
+                    status: CandidateStatus::Skipped,
+                    note: skipped_field_note(&field),
+                });
+            } else {
+                remote.push(target);
+            }
         }
+        targets.remote = remote;
+        targets.skipped_remote = skipped_remote;
         Ok(targets)
     }
 
     pub(super) fn host_display(&self) -> bool {
-        self.host.display
+        self.host.display && self.host.unknown_fields.is_empty()
+    }
+
+    pub(super) fn host_display_candidate(&self) -> Option<CandidateNote> {
+        self.host
+            .unknown_fields
+            .keys()
+            .next()
+            .map(|field| CandidateNote {
+                target: "host".to_owned(),
+                status: CandidateStatus::Skipped,
+                note: skipped_field_note(field),
+            })
+    }
+
+    pub(super) fn skipped_remote_candidates(&self) -> Vec<CandidateNote> {
+        self.skipped_remote.clone()
     }
 
     pub(super) fn matching_remote<'a>(
@@ -218,9 +300,10 @@ impl Targets {
         &self,
         state: &Path,
         constraint: &PlatformConstraint,
-    ) -> Result<Option<String>> {
+    ) -> Result<ContainerSelection> {
         let path = targets_path(state);
         let mut matching = Vec::new();
+        let mut candidates = Vec::new();
         for target in &self.local_container {
             validate_name("container profile", &target.profile)
                 .map_err(|error| invalid(&path, error))?;
@@ -234,18 +317,40 @@ impl Targets {
                 matches |= constraint.matches_target(&os, arch.as_deref());
             }
             if matches {
-                matching.push(&target.profile);
+                if let Some(field) = target.unknown_field() {
+                    candidates.push(CandidateNote {
+                        target: target.profile.clone(),
+                        status: CandidateStatus::Skipped,
+                        note: skipped_field_note(field),
+                    });
+                } else {
+                    matching.push(&target.profile);
+                }
             }
         }
-        if matching.is_empty() {
-            return Ok(None);
-        }
-        let managed = read_profiles(state)?;
-        Ok(matching
-            .into_iter()
-            .find(|profile| managed.contains_key(*profile))
-            .cloned())
+        let profile = if matching.is_empty() {
+            None
+        } else {
+            let managed = read_profiles(state)?;
+            matching
+                .into_iter()
+                .find(|profile| managed.contains_key(*profile))
+                .cloned()
+        };
+        Ok(ContainerSelection {
+            profile,
+            candidates,
+        })
     }
+}
+
+pub(super) struct ContainerSelection {
+    pub(super) profile: Option<String>,
+    pub(super) candidates: Vec<CandidateNote>,
+}
+
+fn skipped_field_note(field: &str) -> String {
+    format!("run-targets field {field:?} needs a newer Barge")
 }
 
 pub(super) fn validate_machine(machine: &str) -> Result<()> {
@@ -308,12 +413,13 @@ fn validate_relay_host(host: &str) -> Result<()> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct GitRelayObject {
     #[serde(default)]
     hosts: Option<Vec<String>>,
     #[serde(default)]
     phases: Option<Vec<RunPhase>>,
+    #[serde(flatten)]
+    unknown_fields: UnknownFields,
 }
 
 #[derive(Deserialize)]
@@ -323,19 +429,31 @@ enum GitRelayRaw {
     Object(GitRelayObject),
 }
 
-fn deserialize_git_relay<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> std::result::Result<Option<GitRelayPolicy>, D::Error> {
-    let raw = Option::<GitRelayRaw>::deserialize(input)?;
-    Ok(raw.map(|value| match value {
-        GitRelayRaw::Flag(false) => GitRelayPolicy::Disabled,
-        GitRelayRaw::Flag(true) => GitRelayPolicy::Configured {
-            hosts: None,
-            phases: None,
-        },
-        GitRelayRaw::Object(obj) => GitRelayPolicy::Configured {
-            hosts: obj.hosts,
-            phases: obj.phases,
-        },
-    }))
+impl<'de> Deserialize<'de> for GitRelayConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let (policy, unknown_fields) = match GitRelayRaw::deserialize(deserializer)? {
+            GitRelayRaw::Flag(false) => (GitRelayPolicy::Disabled, UnknownFields::new()),
+            GitRelayRaw::Flag(true) => (
+                GitRelayPolicy::Configured {
+                    hosts: None,
+                    phases: None,
+                },
+                UnknownFields::new(),
+            ),
+            GitRelayRaw::Object(object) => (
+                GitRelayPolicy::Configured {
+                    hosts: object.hosts,
+                    phases: object.phases,
+                },
+                object.unknown_fields,
+            ),
+        };
+        Ok(Self {
+            policy,
+            unknown_fields,
+        })
+    }
 }

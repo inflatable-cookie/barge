@@ -635,38 +635,39 @@ impl Barge {
                 Err(unavailable) => (unavailable, candidates, waited),
             }
         };
-        let profile = match self.fallback_placement(request, &targets, unavailable)? {
-            FallbackPlacement::Native => {
-                // Only `local_allowed` waits on host critical memory pressure;
-                // `local_only` preserves immediate resolution semantics.
-                let host_load = match wait {
-                    Some(limit) if request.fallback == Fallback::LocalAllowed => {
-                        self.wait_for_host_pressure_clear(limit.saturating_sub(waited))
-                    }
-                    _ => self.core.os.host_load(),
-                };
-                candidates.push(CandidateNote {
-                    target: "host".to_owned(),
-                    status: CandidateStatus::Selected,
-                    note: placement::host_summary(&host_load),
-                });
-                let why = placement::explain_host(&candidates, &host_load);
-                return Ok(Resolution::LocalNative {
-                    why,
-                    candidates,
-                    reservation: None,
-                });
-            }
-            FallbackPlacement::Denied(reason) => {
-                let why = placement::explain_denied(&reason, &candidates);
-                return Ok(Resolution::Denied {
-                    reason,
-                    why,
-                    candidates,
-                });
-            }
-            FallbackPlacement::Container(profile) => profile,
-        };
+        let profile =
+            match self.fallback_placement(request, &targets, unavailable, &mut candidates)? {
+                FallbackPlacement::Native => {
+                    // Only `local_allowed` waits on host critical memory pressure;
+                    // `local_only` preserves immediate resolution semantics.
+                    let host_load = match wait {
+                        Some(limit) if request.fallback == Fallback::LocalAllowed => {
+                            self.wait_for_host_pressure_clear(limit.saturating_sub(waited))
+                        }
+                        _ => self.core.os.host_load(),
+                    };
+                    candidates.push(CandidateNote {
+                        target: "host".to_owned(),
+                        status: CandidateStatus::Selected,
+                        note: placement::host_summary(&host_load),
+                    });
+                    let why = placement::explain_host(&candidates, &host_load);
+                    return Ok(Resolution::LocalNative {
+                        why,
+                        candidates,
+                        reservation: None,
+                    });
+                }
+                FallbackPlacement::Denied(reason) => {
+                    let why = placement::explain_denied(&reason, &candidates);
+                    return Ok(Resolution::Denied {
+                        reason,
+                        why,
+                        candidates,
+                    });
+                }
+                FallbackPlacement::Container(profile) => profile,
+            };
         let lease_request = ContainerLeaseRequest {
             profile,
             project: match &request.container_project {
@@ -800,7 +801,7 @@ impl Barge {
             }
         };
         Ok(
-            match self.fallback_placement(request, &targets, unavailable)? {
+            match self.fallback_placement(request, &targets, unavailable, &mut candidates)? {
                 FallbackPlacement::Native => {
                     candidates.push(CandidateNote {
                         target: "host".to_owned(),
@@ -966,6 +967,7 @@ impl Barge {
         request: &RunRequest,
         targets: &Targets,
         unavailable: Unavailable,
+        candidates: &mut Vec<CandidateNote>,
     ) -> Result<FallbackPlacement> {
         let remote_denial = if request.fallback == Fallback::LocalOnly {
             None
@@ -993,7 +995,8 @@ impl Barge {
             return Ok(FallbackPlacement::Native);
         }
         let container = targets.profile(self.state_dir(), &request.platform)?;
-        let reason = match container {
+        candidates.extend(container.candidates);
+        let reason = match container.profile {
             Some(profile) if !request.needs.needs_gpu() => {
                 return Ok(FallbackPlacement::Container(profile));
             }

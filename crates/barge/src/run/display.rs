@@ -92,9 +92,9 @@ impl HostAvailability {
 }
 
 enum DisplayPlacement<'a> {
-    Host,
+    Host(Vec<CandidateNote>),
     Remote(&'a str, String, Vec<CandidateNote>),
-    Denied(DisplayUnavailable),
+    Denied(DisplayUnavailable, Vec<CandidateNote>),
 }
 
 impl Barge {
@@ -144,11 +144,19 @@ impl Barge {
         probe: &dyn RemoteStateProbe,
     ) -> Result<DisplayPlacement<'a>> {
         let host = self.host_availability(request, targets, lock)?;
-        let remote = if request.fallback == super::Fallback::LocalOnly {
+        let host_candidate = targets.host_display_candidate();
+        let mut candidates: Vec<CandidateNote> = host_candidate.iter().cloned().collect();
+        let mut remote = if request.fallback == super::Fallback::LocalOnly {
             None
         } else {
             Some(self.preview_remote(request, targets, probe)?)
         };
+        if let Some(remote) = &mut remote {
+            if let Some(candidate) = host_candidate {
+                remote.candidates.push(candidate);
+            }
+            candidates.clone_from(&remote.candidates);
+        }
         let prefer_host = if request.fallback != super::Fallback::LocalOnly
             && host == HostAvailability::Free
             && targets.matching_remote(request).next().is_some()
@@ -162,14 +170,19 @@ impl Barge {
         };
         let remote_ok = remote.as_ref().is_some_and(|r| r.machine.is_ok());
         if host == HostAvailability::Free && (prefer_host || !remote_ok) {
-            return Ok(DisplayPlacement::Host);
+            let candidates = if request.fallback == super::Fallback::LocalOnly {
+                Vec::new()
+            } else {
+                targets.skipped_remote_candidates()
+            };
+            return Ok(DisplayPlacement::Host(candidates));
         }
         if let Some(remote) = remote {
             if let Ok((machine, why)) = remote.machine {
                 return Ok(DisplayPlacement::Remote(machine, why, remote.candidates));
             }
         }
-        Ok(DisplayPlacement::Denied(host.denial()))
+        Ok(DisplayPlacement::Denied(host.denial(), candidates))
     }
 
     pub(super) fn preview_display(
@@ -182,22 +195,22 @@ impl Barge {
     ) -> Result<RunPreview> {
         Ok(
             match self.display_placement(request, targets, lock, choice, probe)? {
-                DisplayPlacement::Host => RunPreview::LocalDisplay {
+                DisplayPlacement::Host(candidates) => RunPreview::LocalDisplay {
                     why: "local display".to_owned(),
-                    candidates: Vec::new(),
+                    candidates,
                 },
                 DisplayPlacement::Remote(machine, why, candidates) => RunPreview::Remote {
                     machine: machine.to_owned(),
                     why,
                     candidates,
                 },
-                DisplayPlacement::Denied(detail) => {
+                DisplayPlacement::Denied(detail, candidates) => {
                     let reason = super::DenyReason::NoDisplayAvailable { detail };
-                    let why = placement::explain_denied(&reason, &[]);
+                    let why = placement::explain_denied(&reason, &candidates);
                     RunPreview::Denied {
                         reason,
                         why,
-                        candidates: Vec::new(),
+                        candidates,
                     }
                 }
             },
@@ -220,12 +233,17 @@ impl Barge {
         loop {
             // Preview and reservation share a decision; the reservation rechecks under the account lock.
             let placement = self.display_placement(request, &targets, lock, choice, probe)?;
-            if matches!(placement, DisplayPlacement::Host) {
+            let mut candidates = match &placement {
+                DisplayPlacement::Host(candidates) => candidates.clone(),
+                DisplayPlacement::Remote(_, _, candidates)
+                | DisplayPlacement::Denied(_, candidates) => candidates.clone(),
+            };
+            if matches!(placement, DisplayPlacement::Host(_)) {
                 if let Some(lease) = self.try_display_lease(request, lock)? {
                     return Ok(Resolution::LocalDisplay {
                         lease,
                         why: "local display".to_owned(),
-                        candidates: Vec::new(),
+                        candidates,
                     });
                 }
             }
@@ -245,11 +263,15 @@ impl Barge {
                 )
             };
             if let Some(remote) = remote {
+                candidates = remote.candidates;
+                if let Some(candidate) = targets.host_display_candidate() {
+                    candidates.push(candidate);
+                }
                 if let Ok((lease, why)) = remote.lease {
                     return Ok(Resolution::Remote {
                         lease,
                         why,
-                        candidates: remote.candidates,
+                        candidates,
                     });
                 }
             }
@@ -260,18 +282,18 @@ impl Barge {
                     return Ok(Resolution::LocalDisplay {
                         lease,
                         why: "local display".to_owned(),
-                        candidates: Vec::new(),
+                        candidates,
                     });
                 }
             }
             if started.elapsed() >= limit {
                 let detail = self.host_availability(request, &targets, lock)?.denial();
                 let reason = super::DenyReason::NoDisplayAvailable { detail };
-                let why = placement::explain_denied(&reason, &[]);
+                let why = placement::explain_denied(&reason, &candidates);
                 return Ok(Resolution::Denied {
                     reason,
                     why,
-                    candidates: Vec::new(),
+                    candidates,
                 });
             }
             std::thread::sleep(POLL.min(limit.saturating_sub(started.elapsed())));
