@@ -1,0 +1,297 @@
+//! Non-interactive subprocesses with an execution budget and group teardown.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::Error;
+
+const POLL: Duration = Duration::from_millis(10);
+
+/// A prepared command with its private input file and execution budget.
+#[must_use = "a prepared invocation must be started"]
+pub struct Invocation {
+    command: Command,
+    operation: &'static str,
+    timeout: Duration,
+    input: Option<File>,
+}
+
+impl fmt::Debug for Invocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invocation")
+            .field("operation", &self.operation)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Invocation {
+    /// Wrap a local command, such as a service-manager control call. The
+    /// supplied operation is a static label safe to include in diagnostics.
+    pub fn new(command: Command, operation: &'static str, timeout: Duration) -> Self {
+        Self {
+            command,
+            operation,
+            timeout,
+            input: None,
+        }
+    }
+
+    pub(crate) fn with_input(mut self, input: Option<File>) -> Self {
+        self.input = input;
+        self
+    }
+
+    /// The executable path.
+    pub fn program(&self) -> &OsStr {
+        self.command.get_program()
+    }
+
+    /// Rendered arguments. Workload environment values are held separately.
+    pub fn arguments(&self) -> impl Iterator<Item = &OsStr> {
+        self.command.get_args()
+    }
+
+    /// Start a process with piped stdout and stderr and no terminal. Stdin is
+    /// null or a pre-staged input file. Its group is killed at the deadline.
+    pub fn spawn(self) -> Result<Running, Error> {
+        let mut running = self.start(Stdio::piped(), Stdio::piped())?;
+        running.arm_deadline()?;
+        Ok(running)
+    }
+
+    /// Run to completion or deadline and capture stdout and stderr.
+    /// Output is the subprocess's data and may contain workload output.
+    pub fn output(self) -> Result<Output, Error> {
+        self.capture(true)
+    }
+
+    /// Run to completion or deadline, discarding output.
+    pub fn status(self) -> Result<ExitStatus, Error> {
+        self.start(Stdio::null(), Stdio::null())?.wait()
+    }
+
+    pub(crate) fn capture(self, stderr: bool) -> Result<Output, Error> {
+        // Regular files let the child write freely while we wait and let us
+        // finish even if a descendant keeps an output descriptor open.
+        let mut stdout_file = tempfile::tempfile().map_err(|source| self.io(source))?;
+        let mut stderr_file = stderr
+            .then(tempfile::tempfile)
+            .transpose()
+            .map_err(|source| self.io(source))?;
+        let stdout = stdout_file.try_clone().map_err(|source| self.io(source))?;
+        let stderr = stderr_file
+            .as_ref()
+            .map(std::fs::File::try_clone)
+            .transpose()
+            .map_err(|source| self.io(source))?;
+        let operation = self.operation;
+        let status = self
+            .start(
+                Stdio::from(stdout),
+                stderr.map_or_else(Stdio::null, Stdio::from),
+            )?
+            .wait()?;
+        let read = |file: &mut std::fs::File| -> io::Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        Ok(Output {
+            status,
+            stdout: read(&mut stdout_file).map_err(|source| Error::Io { operation, source })?,
+            stderr: stderr_file
+                .as_mut()
+                .map(read)
+                .transpose()
+                .map_err(|source| Error::Io { operation, source })?
+                .unwrap_or_default(),
+        })
+    }
+
+    fn start(mut self, stdout: Stdio, stderr: Stdio) -> Result<Running, Error> {
+        let stdin = self.input.take().map_or_else(Stdio::null, Stdio::from);
+        self.command.stdin(stdin).stdout(stdout).stderr(stderr);
+        // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
+        // new process group and detaches the child from any controlling TTY.
+        unsafe {
+            self.command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let started = Instant::now();
+        let child = self.command.spawn().map_err(|source| self.io(source))?;
+        Ok(Running {
+            child,
+            operation: self.operation,
+            started,
+            timeout: self.timeout,
+            status: None,
+            watchdog: None,
+            group_closed: false,
+        })
+    }
+
+    fn io(&self, source: io::Error) -> Error {
+        Error::Io {
+            operation: self.operation,
+            source,
+        }
+    }
+}
+
+/// An owned subprocess group. The deadline kills the client group, and
+/// dropping the handle closes and reaps it. Use the engine to stop or remove
+/// an engine-managed container explicitly.
+#[derive(Debug)]
+pub struct Running {
+    child: Child,
+    operation: &'static str,
+    started: Instant,
+    timeout: Duration,
+    status: Option<ExitStatus>,
+    watchdog: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    group_closed: bool,
+}
+
+impl Running {
+    /// Take the pipe carrying subprocess stdout, if requested.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the pipe carrying subprocess stderr, if requested.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Poll client status while keeping its process group reserved for
+    /// teardown. A missed deadline closes the group and returns an error.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        if self.started.elapsed() >= self.timeout {
+            self.kill_group();
+            return Err(Error::Deadline(self.operation));
+        }
+        self.status = self.peek_status()?;
+        Ok(self.status)
+    }
+
+    /// Wait to completion or deadline. Pipes taken with `spawn` must be drained
+    /// concurrently if the subprocess produces output.
+    pub fn wait(mut self) -> Result<ExitStatus, Error> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(POLL.min(self.timeout.saturating_sub(self.started.elapsed())));
+        }
+    }
+
+    /// Ask the client group to stop, then kill and reap any stragglers.
+    pub fn terminate_group(&mut self, grace: Duration) {
+        if self.group_closed {
+            return;
+        }
+        signal_group(self.child.id(), libc::SIGTERM);
+        let start = Instant::now();
+        while start.elapsed() < grace && matches!(self.peek_status(), Ok(None)) {
+            thread::sleep(POLL);
+        }
+        self.kill_group();
+    }
+
+    /// Kill and reap the subprocess group, including descendants that
+    /// outlived the immediate child.
+    pub fn kill_group(&mut self) {
+        if self.group_closed {
+            return;
+        }
+        if let Some((cancel, watchdog)) = self.watchdog.take() {
+            let _ = cancel.send(());
+            let _ = watchdog.join();
+        }
+        signal_group(self.child.id(), libc::SIGKILL);
+        self.status = self.child.wait().ok();
+        self.group_closed = true;
+    }
+
+    fn arm_deadline(&mut self) -> Result<(), Error> {
+        let pgid = self.child.id();
+        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        let (cancel, receiver) = mpsc::channel();
+        let watchdog = thread::Builder::new()
+            .spawn(move || {
+                if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    signal_group(pgid, libc::SIGKILL);
+                }
+            })
+            .map_err(|source| Error::Io {
+                operation: self.operation,
+                source,
+            })?;
+        self.watchdog = Some((cancel, watchdog));
+        Ok(())
+    }
+
+    fn peek_status(&self) -> Result<Option<ExitStatus>, Error> {
+        // SAFETY: waitid only writes to the provided siginfo. WNOWAIT keeps
+        // the child waitable so its PID cannot be reused before group teardown.
+        let raw = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                self.child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) != 0
+            {
+                let source = io::Error::last_os_error();
+                return if source.kind() == io::ErrorKind::Interrupted {
+                    Ok(None)
+                } else {
+                    Err(Error::Io {
+                        operation: self.operation,
+                        source,
+                    })
+                };
+            }
+            if info.si_pid() == 0 {
+                return Ok(None);
+            }
+            let status = info.si_status();
+            match info.si_code {
+                libc::CLD_EXITED => status << 8,
+                libc::CLD_DUMPED => status | 0x80,
+                _ => status,
+            }
+        };
+        Ok(Some(ExitStatus::from_raw(raw)))
+    }
+}
+
+fn signal_group(id: u32, signal: libc::c_int) {
+    if let Ok(pgid) = i32::try_from(id) {
+        // SAFETY: setsid(2) created this group and its leader remains waitable.
+        unsafe { libc::kill(-pgid, signal) };
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}

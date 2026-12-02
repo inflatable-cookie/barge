@@ -289,6 +289,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "barge-containers"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "barge-machine"
 version = "0.1.0"
 dependencies = [
@@ -313,6 +321,7 @@ name = "barged"
 version = "0.1.0"
 dependencies = [
  "barge",
+ "barge-containers",
  "barge-machine",
  "flate2",
  "httparse",

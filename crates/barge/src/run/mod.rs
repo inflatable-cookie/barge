@@ -45,7 +45,10 @@ pub use placement::{
     RemoteStateProbe, UserActivitySource,
 };
 pub use platform::{PlatformConstraint, PlatformRequirement};
-pub use targets::{read_git_relay_policy, GitRelayPolicy, WhenUserActive};
+pub use targets::{
+    read_git_relay_policy, GitRelayPolicy, LocalContainerTargetView, RemoteRunTargetView,
+    RunTargetCapabilitiesView, RunTargetsView, SkippedRemoteTargetView, WhenUserActive,
+};
 
 /// Execution phase of a version 2 remote run, used to scope secrets and Git
 /// credential relay access.
@@ -585,6 +588,20 @@ fn host_only(request: &RunRequest) -> RunRequest {
 }
 
 impl Barge {
+    /// Read the account's validated run targets without changing account state.
+    ///
+    /// Returns `Ok(None)` only when `run-targets.json` is absent. A present file
+    /// with no targets returns an empty [`RunTargetsView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be read or contains malformed known fields.
+    pub fn run_targets(&self) -> Result<Option<RunTargetsView>> {
+        Targets::read_if_present(self.state_dir())?
+            .map(|targets| targets.view(self.state_dir()))
+            .transpose()
+    }
+
     /// Resolve a run and hold a worker lease for a remote machine or local
     /// container. `None` returns immediately when full.
     ///

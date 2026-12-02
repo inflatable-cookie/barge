@@ -475,7 +475,10 @@ platform runs and execute commands it is sent, strictly within these limits:
   the command's process group). The read-only source mirror and
   [v2 places](runs.md#version-2-places-and-phases) are mounted at the same
   absolute paths, as are operator-configured `runs.mounts` for v2 (read-only
-  by default), with `--env` for each run variable. V1 mounts its work tree,
+  by default). Podman reads the run environment from a private input descriptor.
+  The exec helper reads the same descriptor when values need a format that
+  preserves newlines. Run images are used locally without registry pulls.
+  V1 mounts its work tree,
   target dir, temporary directory and `~/.rustup` at their host paths.
   `--security-opt=label=disable` lets enforcing
   SELinux hosts (such as Bazzite) access bind mounts without relabeling host
@@ -500,8 +503,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   On Linux every podman call (image checks, `run`, `stop`/`kill`/`rm`) runs as a
   transient user unit, `systemd-run --user --pipe --wait`, so rootless podman
   works under `barged`'s own sandbox. A run's unit shares its container's name
-  and carries `KillMode=mixed`, a
-  stop timeout and a description, and no sandbox properties. Cancel, budget
+  and carries `KillMode=mixed`, a runtime deadline, a stop timeout and a
+  description. It runs outside the daemon's sandbox. Cancel, budget
   expiry and shutdown stop the unit until its `systemd-run` client has exited,
   then check the unit is inactive and remove the container until it is verified
   gone. A run that cannot be verified reports an infrastructure failure. At every

@@ -14,7 +14,7 @@ Repository: `inflatable-cookie/barge`. Who plans, owns and may change Barge is r
   [architecture](docs/knowledge/architecture.md) uses cooperative holds and
   trash-then-delete, with no process scanning, journals, capture harnesses or
   native proof ladders. Container and VM mechanics belong in the separate
-  `crates/barge-containers` workspace crate (planned), approved by Tom on
+  `crates/barge-containers` workspace crate, approved by Tom on
   2026-12-02.
 - No Oxide coupling: no Oxide-specific modules, formats or adapters in Barge. Do not change Oxide from this repository.
 - No Effigy coupling: no Effigy-specific formats in Barge. Effigy passes typed specs.
@@ -29,8 +29,8 @@ Repository: `inflatable-cookie/barge`. Who plans, owns and may change Barge is r
 `crates/barge-cli` is the thin binary named `barge`: argument parsing, JSON
 output, exit codes and the human summary. `crates/barge-machine` contains
 machine registry, Wake-on-LAN, daemon protocol types and the `barged` client,
-separate from storage. `crates/barge-containers` is planned for VM and container
-mechanics; see [architecture](docs/knowledge/architecture.md#boundary-with-effigy).
+separate from storage. `crates/barge-containers` contains the standalone
+container engine library. See [architecture](docs/knowledge/architecture.md#container-crate).
 `crates/barged` is the machine daemon: state and power over HTTP, with
 Tailscale `whois` and logind behind seams; `packaging/barged/` holds its unit,
 polkit rule and example config. Its platform limits are

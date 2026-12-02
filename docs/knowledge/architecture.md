@@ -3,19 +3,12 @@
 Barge is a small Rust workspace with one job per crate: `crates/barge` is the
 storage library, `crates/barge-cli` the thin `barge` binary over it,
 `crates/barge-machine` the machine registry, Wake-on-LAN and `barged` client,
+`crates/barge-containers` the container engine library,
 `crates/barged` the machine daemon ([machines](machines.md)), and
 `apps/barge-app` the menu-bar app ([app](app.md)). Oxide links the storage
 library and works with nothing else installed. Other tools use the
 CLI and its JSON output. Storage needs no daemon: state lives in small files,
 guarded by file locks.
-
-The planned `crates/barge-containers` crate will hold engine adapters for
-podman, nerdctl and Docker; Colima and Tart VM lifecycle; container specs,
-compose mechanics, health primitives, labels, records, reconcile and garbage
-collection, leases and sweeps. It depends on storage for leases and state, but
-the storage library and Oxide never depend on it. It works as a bare library,
-without `barged`, `barge init` or the CLI, using default state paths, so an
-Effigy-only install keeps its container features.
 
 The `crates/barge` storage library follows the lean design adopted on
 2026-11-17 ([vision](vision.md#authority)). It replaces the earlier design,
@@ -159,7 +152,8 @@ record can be repaired from the authoritative account copy with
 entries separately, so doctor does not treat them as unknown.
 
 The [`run` module](runs.md) resolves platform requests, reserves remote
-machine capacity and defines the shared execution record.
+machine capacity, exposes the validated `Barge::run_targets` view and defines
+the shared execution record.
 
 The names below are indicative; the implementation may adjust them where the
 code reads better, as long as the behaviour holds.
@@ -167,6 +161,7 @@ code reads better, as long as the behaviour holds.
 ```rust
 let barge = Barge::open()?;                       // account state dir
 let preview = Barge::open_read_only()?;           // passive account inspection
+let targets = barge.run_targets()?;                // None if run-targets.json is absent
 barge.register_volume(VolumeRegistration::new("Builds", mount))?;
 let layout = barge.layout()?;                     // account resource placements
 let scratch = barge.resource_path(Class::Scratch, Some("project"))?;
@@ -269,6 +264,18 @@ wants takes an exclusive hold on it and reuses it, contents and all. Barge
 mints a new root only when asked to create one. Barge never decides
 compatibility, freshness or what a root contains.
 
+## Container crate
+
+`barge-containers` owns the container spec, the Podman adapter and bounded
+subprocess execution. It runs with a local image and needs no Barge
+configuration, CLI or daemon. The storage library and its Oxide consumers
+have no dependency on it. Barged supplies mount selection, credentials and
+run lifecycle policy, including verification that cancelled containers are gone.
+
+Phases 3 to 5 extend the crate with Colima lifecycle, leases and state, and
+adapters for nerdctl and Docker. [Boundary with Effigy](#boundary-with-effigy)
+describes the division of responsibilities.
+
 ## Space policy
 
 - A volume's **reserve** triggers pruning, it doesn't stop work. Below it,
@@ -338,7 +345,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 - `scratch new | scratch sweep`;
 - `worktree lease | lease get | return | run | status | prune` ([worktrees](worktrees.md#on-disk-and-cli));
 - `container status | return <id>` ([containers](containers.md#cli));
-- `run resolve | remote | log | status` ([runs](runs.md));
+- `run resolve | remote | targets | log | status` ([runs](runs.md));
 - `status`;
 - `layout show | layout set`;
 - `path <class> [--project p]`; `env [--shell zsh|bash|fish]`;
@@ -469,8 +476,8 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
-- **Shared container layer:** (1) move the podman adapter and `barged` run
-  container, (2) put Effigy builder placement and remote builds on Barge's run
+- **Shared container layer:** the Podman adapter and barged cutover are in the
+  [container crate](#container-crate). (2) Put Effigy builder placement and remote builds on Barge's run
   layer, (3) port Colima lifecycle with typed mounts and adoption, (4) move leases, waits,
   sweeps and process transport, (5) add nerdctl/Docker, compose, health,
   scopes, records and reconcile/GC, and (6) remove Effigy duplicates and update

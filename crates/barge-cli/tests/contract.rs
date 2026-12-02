@@ -318,6 +318,71 @@ fn run_platform_flag_resolves_a_display_target() {
     );
 }
 
+fn check_run_targets_document() {
+    let fixture = Fixture::new();
+    let absent = fixture.json(&["run", "targets"]);
+    assert!(absent.status.success(), "{}", stderr(&absent));
+    let absent_document = parse_document(&absent);
+    assert_eq!(absent_document["schema"], "barge.run-targets/1");
+    assert!(absent_document["data"]["targets"].is_null());
+
+    fs::write(
+        fixture.state.join("run-targets.json"),
+        json!({
+            "host": {"display": true},
+            "remote": [
+                {"machine": "future", "platform": "linux-x86_64", "max": 1, "future_field": true},
+                {"machine": "build-pc", "platform": "linux-x86_64", "max": 2,
+                 "display_only": true, "git_relay": true,
+                 "capabilities": {"cores": 16, "memory_gib": 30, "gpu": true,
+                                  "vram_gib": 8, "display": true}}
+            ],
+            "local_container": [
+                {"profile": "future-container", "platforms": ["linux-any"], "future_policy": true},
+                {"profile": "apple-container", "platforms": ["linux-any", "darwin-arm64"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = fixture.json(&["run", "targets"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document = parse_document(&output);
+    assert_eq!(document["schema"], "barge.run-targets/1");
+    let targets = &document["data"]["targets"];
+    assert!(targets["host_display"].as_bool().unwrap());
+    assert_eq!(targets["remote"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        targets["remote"][0],
+        json!({
+            "machine": "build-pc",
+            "platform": "linux-x86_64",
+            "max": 2,
+            "display_only": true,
+            "git_relay_enabled": true,
+            "capabilities": {
+                "cores": 16,
+                "memory_gib": 30,
+                "gpu": true,
+                "vram_gib": 8,
+                "display": true
+            }
+        })
+    );
+    assert_eq!(
+        targets["skipped_remote"][0],
+        json!({
+            "machine": "future",
+            "note": "run-targets field \"future_field\" needs a newer Barge"
+        })
+    );
+    assert_eq!(targets["local_container"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        targets["local_container"][0],
+        json!({"name": "apple-container", "platforms": ["linux-any", "darwin-arm64"]})
+    );
+}
+
 fn check_remote_run_documents(
     fixture: &Fixture,
     request: &Value,
@@ -782,6 +847,7 @@ fn every_documented_success_document_matches_its_commands_output() {
     check_run_resolution_documents();
     check_platform_flag_carries_needs();
     run_platform_flag_resolves_a_display_target();
+    check_run_targets_document();
     check_run_output_document();
 
     // The other direction: a documented schema no command produced would let a
@@ -1050,7 +1116,7 @@ fn run_resolve_platform_flag_replaces_the_request_platform() {
 #[test]
 fn run_platform_flag_rejects_bad_use_as_usage() {
     let fixture = Fixture::new();
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (
             &["run", "resolve", "--json", "--platform"],
             "needs a platform",
@@ -1073,6 +1139,10 @@ fn run_platform_flag_rejects_bad_use_as_usage() {
         ),
         (
             &["run", "status", "--platform", "any"],
+            "--platform applies to",
+        ),
+        (
+            &["run", "targets", "--platform", "linux-x86_64"],
             "--platform applies to",
         ),
     ];

@@ -13,6 +13,10 @@ executes the request on that machine.
 
 The operator puts `run-targets.json` in the account state directory beside
 [`container-profiles.json`](containers.md#profiles).
+Rust consumers should use [`Barge::run_targets`](contracts/consumption.md#run-targets)
+instead of reading this file. It returns `None` only when the file is absent;
+an empty file is a present view with no declared targets. `barge run targets
+--json` exposes the same view to non-Rust consumers.
 
 ```json
 {
