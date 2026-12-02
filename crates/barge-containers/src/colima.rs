@@ -255,17 +255,28 @@ impl Colima {
 
     /// A deadline-bound `colima start` that runs from a neutral directory with
     /// the scratch variables removed. Call [`Colima::prepare`] first so the
-    /// profile config is written.
+    /// profile config is written. macOS only.
     pub fn start_invocation(
         &self,
         profile: &str,
         explicit_disk_gib: Option<u64>,
         timeout: Duration,
-    ) -> Invocation {
+    ) -> Result<Invocation, ColimaError> {
+        self.start_invocation_for_os(std::env::consts::OS, profile, explicit_disk_gib, timeout)
+    }
+
+    pub(super) fn start_invocation_for_os(
+        &self,
+        host_os: &str,
+        profile: &str,
+        explicit_disk_gib: Option<u64>,
+        timeout: Duration,
+    ) -> Result<Invocation, ColimaError> {
+        runtime::require_macos_host(host_os, "colima start")?;
         let spec = self.start_command(profile, explicit_disk_gib);
         let mut command = spec.command();
         configure_colima_start(&mut command);
-        Invocation::new(command, spec.label, timeout)
+        Ok(Invocation::new(command, spec.label, timeout))
     }
 
     fn plan_for(

@@ -177,8 +177,22 @@ fn colima_command_cases() {
         assert_eq!(command.allow_failure, allow_failure, "{name}");
     }
 
-    let invocation = colima.start_invocation("myprofile", None, Duration::from_secs(1));
-    assert_eq!(invocation.program(), OsStr::new("colima"));
+    #[cfg(target_os = "macos")]
+    {
+        let invocation = colima
+            .start_invocation("myprofile", None, Duration::from_secs(1))
+            .expect("macOS start invocation");
+        assert_eq!(invocation.program(), OsStr::new("colima"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(matches!(
+            colima.start_invocation("myprofile", None, Duration::from_secs(1)),
+            Err(super::ColimaError::UnsupportedPlatform {
+                operation: "colima start"
+            })
+        ));
+    }
 }
 
 #[test]
@@ -373,6 +387,7 @@ fn colima_start_passes_disk_only_for_an_explicit_target() {
         .any(|args| args == ["--disk", "220"]));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn prepare_managed_colima_profile_writes_memory_and_swap_provision() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -419,6 +434,7 @@ fn prepare_managed_colima_profile_writes_memory_and_swap_provision() {
     assert!(!script.contains("swapon /swapfile 2>/dev/null || true"));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn preparing_existing_profiles_never_changes_their_disk() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -448,6 +464,7 @@ fn preparing_existing_profiles_never_changes_their_disk() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn new_release_profile_gets_the_modest_plan_disk() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -584,6 +601,7 @@ fn managed_profile_notices_name_the_profile_and_what_a_deletion_lost() {
     assert!(drift.contains("not restarted"), "{drift}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn managed_profile_prepare_writes_both_agent_forwarding_keys() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -673,6 +691,7 @@ fn colima_start_configuration_uses_home_or_root_and_clears_temp_overrides() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn prepare_managed_colima_profile_sets_mount_inotify_false_and_skips_unmanaged() {
     let fixture = tempfile::tempdir().expect("tempdir");
@@ -822,4 +841,32 @@ fn managed_profiles_are_validated() {
         "declared twice"
     );
     assert!(colima.config_path("a/b").is_err());
+}
+
+#[test]
+fn non_macos_prepare_and_start_invocation_refuse_without_writing_config() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let colima = handle(temp.path(), "containerd", 128);
+
+    let err = colima
+        .prepare_for_os("linux", "dev", None)
+        .expect_err("prepare must refuse outside macOS");
+    assert!(err.to_string().contains("only supported on macOS"), "{err}");
+    assert!(
+        !temp.path().join("dev").exists(),
+        "refused prepare must not create profile directory or colima.yaml"
+    );
+
+    let err = colima
+        .start_invocation_for_os("linux", "dev", None, Duration::from_secs(1))
+        .expect_err("start_invocation must refuse outside macOS");
+    assert!(
+        matches!(
+            err,
+            super::ColimaError::UnsupportedPlatform {
+                operation: "colima start"
+            }
+        ),
+        "expected UnsupportedPlatform, got {err:?}"
+    );
 }

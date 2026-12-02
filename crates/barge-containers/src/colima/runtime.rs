@@ -1017,15 +1017,16 @@ impl Colima {
 
     /// Start an existing, stopped unmanaged profile without any configuration
     /// flags (`--runtime`, `--ssh-agent`, `--dns`, resources, or platform
-    /// overrides) and without calling `prepare`, so Colima never rewrites or
-    /// persists new settings into the operator's unmanaged profile.
+    /// overrides), with `--save-config=false` so Colima's pre-run hook does
+    /// not rewrite `colima.yaml` (Colima defaults `--save-config` to true),
+    /// and without calling `prepare`.
     fn start_unmanaged_colima_profile(
         &self,
         profile: &str,
         advice_mode: ColimaAdviceMode,
     ) -> Result<ColimaProfileAction, ColimaError> {
         let mut command = self.colima_command();
-        command.args(["start", "--profile", profile]);
+        command.args(["start", "--profile", profile, "--save-config=false"]);
         configure_colima_start_with_home(&mut command, self.start_home());
         match run_capture_raw(command, "colima start", COLIMA_START_TIMEOUT) {
             Ok(_) => {}
@@ -1084,17 +1085,19 @@ impl Colima {
             ColimaObservation::Stopped => Ok(false),
             ColimaObservation::Unavailable => {
                 // Status probe was inconclusive. Only proceed to start if
-                // `colima list` positively confirms the profile is stopped or
-                // absent; never assume stopped when inventory says running or
-                // is itself unreadable.
+                // `colima list` positively confirms the profile is explicitly
+                // `Stopped` or absent; refuse `Running`, transitional, or
+                // unrecognized inventory states so a live or starting profile
+                // can never have its config rewritten.
                 match self.list_profiles() {
                     Ok(entries) => match entries.into_iter().find(|entry| entry.name == profile) {
                         None => Ok(false),
-                        Some(entry) if !entry.status.eq_ignore_ascii_case("running") => Ok(false),
-                        Some(_) => Err(ColimaError::Refused {
+                        Some(entry) if entry.status.eq_ignore_ascii_case("stopped") => Ok(false),
+                        Some(entry) => Err(ColimaError::Refused {
                             operation: "colima status",
                             message: format!(
-                                "Colima profile `{profile}` is listed as running but status probe was unavailable; refusing to prepare or start. {}",
+                                "Colima profile `{profile}` status probe was unavailable and inventory reported `{}` (not stopped); refusing to prepare or start. {}",
+                                entry.status,
                                 colima_profile_recovery_advice(profile, advice_mode)
                             ),
                         }),

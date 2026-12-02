@@ -24,7 +24,22 @@ impl Colima {
     /// Write the managed settings into the profile's config, keeping whatever
     /// else it holds. An undeclared profile is left alone. A new profile gets
     /// its disk. An existing one keeps its disk, because a disk can only grow.
+    /// macOS only.
     pub fn prepare(&self, profile: &str, explicit_disk_gib: Option<u64>) -> Result<(), Error> {
+        self.prepare_for_os(std::env::consts::OS, profile, explicit_disk_gib)
+    }
+
+    pub(super) fn prepare_for_os(
+        &self,
+        host_os: &str,
+        profile: &str,
+        explicit_disk_gib: Option<u64>,
+    ) -> Result<(), Error> {
+        if host_os != "macos" {
+            return Err(Error::InvalidSpec(
+                "Colima profile preparation is only supported on macOS",
+            ));
+        }
         let Some(managed) = self.managed_profile(profile) else {
             return Ok(());
         };

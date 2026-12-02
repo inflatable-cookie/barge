@@ -78,7 +78,9 @@ case "$1" in
       exit 1
     fi
     if [ -f "$root/listed" ]; then
-      if [ -f "$root/running" ]; then state=Running; else state=Stopped; fi
+      if [ -f "$root/list-status" ]; then state=$(cat "$root/list-status")
+      elif [ -f "$root/running" ]; then state=Running
+      else state=Stopped; fi
       if [ -f "$root/under-floor" ]; then memory=2147483648; disk=1073741824
       elif [ -f "$root/small" ]; then memory=8589934592; disk=1073741824
       else memory=34359738368; disk=322122547200; fi
@@ -94,6 +96,20 @@ case "$1" in
       printf 'SECRET_TOKEN=stdout-secret-12345\n'
       printf 'SECRET_TOKEN=stderr-secret-67890\n' >&2
       exit 7
+    fi
+    # Simulate Colima 0.10.3's default `--save-config=true` pre-run hook:
+    # unless `--save-config=false` is passed, starting a profile saves merged
+    # config back to `$COLIMA_HOME/<profile>/colima.yaml`.
+    if ! printf '%s\n' "$*" | grep -q -- '--save-config=false'; then
+      start_profile=""
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--profile" ]; then start_profile="$arg"; break; fi
+        prev="$arg"
+      done
+      if [ -n "$start_profile" ] && [ -f "$COLIMA_HOME/$start_profile/colima.yaml" ]; then
+        printf '# saved-by-colima-default\n' >> "$COLIMA_HOME/$start_profile/colima.yaml"
+      fi
     fi
     if [ -f "$root/degraded-start" ]; then
       rm -f "$root/degraded-start"
@@ -1681,13 +1697,46 @@ fn unknown_status_on_running_profile_refuses_without_rewriting_colima_yaml() {
             .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
         "unproven status must never start or stop the VM: {calls:#?}"
     );
+
+    // Case 3: status probe fails and `colima list` reports a transitional or
+    // unrecognized state (neither `Stopped` nor absent) -> must refuse without
+    // touching `colima.yaml` or starting/stopping the VM.
+    for state in ["Starting", "Unknown", "Broken"] {
+        let fixture = ManagedProfileFixture::new();
+        fixture.state("listed");
+        fixture.state("status-unknown");
+        fs::write(fixture.root.join("list-status"), state).expect("write list status");
+        fixture.write_colima_config(original);
+        let colima = fixture.colima();
+
+        let error = colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Interactive)
+            .expect_err("unrecognized inventory state must refuse");
+        assert!(
+            matches!(error, ColimaError::Refused { .. }),
+            "{state}: expected Refused, got {error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.colima_home.join("dev/colima.yaml")).expect("read config"),
+            original,
+            "{state}: unrecognized inventory state must leave colima.yaml untouched"
+        );
+        let calls = fixture.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.starts_with("start ") || call.starts_with("stop ")),
+            "{state}: unrecognized inventory state must never start or stop: {calls:#?}"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn stopped_unmanaged_profile_starts_without_configuration_overrides_and_absent_refuses() {
-    // Existing stopped unmanaged profile starts with bare `colima start --profile custom`
-    // and leaves its `colima.yaml` untouched.
+    // Existing stopped unmanaged profile starts with bare
+    // `colima start --profile custom --save-config=false` so Colima's default
+    // config-save pre-run hook does not rewrite `colima.yaml`.
     let fixture = ManagedProfileFixture::new();
     fixture.state("listed");
     fixture.state("custom-profile");
@@ -1702,8 +1751,8 @@ fn stopped_unmanaged_profile_starts_without_configuration_overrides_and_absent_r
     assert!(!report.profile_created_or_restarted);
     let calls = fixture.calls();
     assert!(
-        calls.contains(&"start --profile custom".to_owned()),
-        "unmanaged profile must start without configuration flags: {calls:#?}"
+        calls.contains(&"start --profile custom --save-config=false".to_owned()),
+        "unmanaged profile must start with --save-config=false and no configuration flags: {calls:#?}"
     );
     assert!(
         !calls.iter().any(|call| call.starts_with("start ")
@@ -1896,6 +1945,12 @@ fn non_macos_host_operations_refuse_without_spawning_colima() {
         colima.acquire_bringup_guard("dev"),
         Err(ColimaError::UnsupportedPlatform { .. })
     ));
+    assert!(colima.prepare("dev", None).is_err());
+    assert!(matches!(
+        colima.start_invocation("dev", None, Duration::from_secs(1)),
+        Err(ColimaError::UnsupportedPlatform { .. })
+    ));
+    assert!(!fixture.colima_home.join("dev/colima.yaml").exists());
     assert!(
         fixture.calls().is_empty(),
         "non-macOS calls must never spawn colima: {:#?}",
