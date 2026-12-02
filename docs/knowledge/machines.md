@@ -230,15 +230,16 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   true only when a seated graphical logind session is active and unlocked
   (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
   minutes. Barge records the monotonic instant from logind's existing
-  `PrepareForSleep(false)` notice when the machine resumes. An idle counter at
+  `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
+  that ordered signal stream before classifying activity. An idle counter at
   least the time since that notice minus two seconds is treated as the resume
   reset (`resume_grace`), not new input. An idle counter materially below that
   elapsed time still counts as input (`idle_monitor`), including input before
   the first state read after resume. Because resume comes from the signal, clock
-  sampling jitter cannot create a false resume. If Mutter, the resume notice or
-  the monotonic clock cannot be read, an active graphical session's
-  activity is unknown. The daemon does not fall back to `IdleHint`, because
-  logind does not expose whether the desktop's idle delay is non-zero; inactive,
+  sampling jitter cannot create a false resume. If Mutter, the resume notice
+  stream, its barrier or the monotonic clock cannot be read, an active graphical
+  session's activity is unknown. The daemon does not fall back to `IdleHint`,
+  because logind does not expose whether the desktop's idle delay is non-zero; inactive,
   non-graphical and locked sessions can still be established from logind
   (`logind`). Missing or unreadable activity omits `user_active` and reports
   source `unknown`. `user_active_source` is present only in the same opt-in

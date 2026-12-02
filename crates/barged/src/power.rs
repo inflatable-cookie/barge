@@ -549,7 +549,6 @@ impl PowerController {
 #[cfg(target_os = "linux")]
 struct Notices {
     log: Mutex<Vec<Notice>>,
-    resume: Mutex<ResumeTracker>,
     /// Signalled when a notice or a barrier is recorded, or the stream ends.
     changed: Condvar,
     /// Set when the stream ends. Notices from a lost subscription cannot be
@@ -594,21 +593,25 @@ impl Notices {
             return;
         };
         let notice = match (interface.as_str(), member.as_str()) {
-            (LOGIND_MANAGER, "PrepareForSleep") => {
-                message.body().deserialize::<bool>().ok().map(|starting| {
+            (LOGIND_MANAGER, "PrepareForSleep") => match message.body().deserialize::<bool>() {
+                Ok(starting) => {
                     let monotonic = (!starting)
                         .then(|| clock_time(libc::CLOCK_MONOTONIC))
                         .flatten();
-                    self.resume
+                    resume_tracker()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .observe_prepare_for_sleep(starting, monotonic);
-                    Notice::Logind {
+                    Some(Notice::Logind {
                         action: PowerActionKind::Sleep,
                         starting,
-                    }
-                })
-            }
+                    })
+                }
+                Err(_) => {
+                    mark_resume_unavailable();
+                    None
+                }
+            },
             (LOGIND_MANAGER, "PrepareForShutdown") => message
                 .body()
                 .deserialize::<bool>()
@@ -672,13 +675,6 @@ impl Notices {
     fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
         notices_since(&self.lock(), base, action)
     }
-
-    fn resume_observation(&self, monotonic: Duration) -> ResumeObservation {
-        self.resume
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observation(monotonic)
-    }
 }
 
 /// The live subscription, if there is one. A lost one is replaced by the next
@@ -687,15 +683,41 @@ impl Notices {
 static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
 
 #[cfg(target_os = "linux")]
+static RESUME_TRACKER: Mutex<ResumeTracker> = Mutex::new(ResumeTracker::new());
+
+#[cfg(target_os = "linux")]
+fn resume_tracker() -> &'static Mutex<ResumeTracker> {
+    &RESUME_TRACKER
+}
+
+#[cfg(target_os = "linux")]
+fn mark_resume_unavailable() {
+    resume_tracker()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .mark_unavailable();
+}
+
+#[cfg(target_os = "linux")]
 fn notices() -> Result<Arc<Notices>> {
     let mut slot = NOTICES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    live_or_subscribe(
+    if slot
+        .as_ref()
+        .is_some_and(|notices| notices.lost.load(Ordering::SeqCst))
+    {
+        mark_resume_unavailable();
+    }
+    let result = live_or_subscribe(
         &mut slot,
         |notices| notices.lost.load(Ordering::SeqCst),
         subscribe,
-    )
+    );
+    if result.is_err() {
+        mark_resume_unavailable();
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -716,7 +738,6 @@ fn subscribe() -> Result<Arc<Notices>> {
     let messages = zbus::blocking::MessageIterator::from(&connection);
     let notices = Arc::new(Notices {
         log: Mutex::new(Vec::new()),
-        resume: Mutex::new(ResumeTracker::default()),
         changed: Condvar::new(),
         lost: AtomicBool::new(false),
         connection,
@@ -732,6 +753,7 @@ fn subscribe() -> Result<Arc<Notices>> {
                     Err(_) => break,
                 }
             }
+            mark_resume_unavailable();
             watcher.lost.store(true, Ordering::SeqCst);
             watcher.changed.notify_all();
             eprintln!("barged: the logind notice stream has ended; the next power action subscribes again");
@@ -968,7 +990,7 @@ pub(crate) const RESUME_IDLE_SLACK_MS: u64 = 2_000;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeObservation {
-    /// The clock sample failed, so activity from a low idle value is unknown.
+    /// Resume evidence or synchronization is unavailable, so activity is unknown.
     Unavailable,
     /// No resume has been observed since this daemon began sampling.
     NotSeen,
@@ -980,11 +1002,27 @@ pub(crate) enum ResumeObservation {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ResumeTracker {
-    resumed_at: Option<Duration>,
+    evidence: ResumeEvidence,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+enum ResumeEvidence {
+    #[default]
+    NotSeen,
+    ResumedAt(Duration),
+    Unavailable,
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 impl ResumeTracker {
+    #[cfg(target_os = "linux")]
+    const fn new() -> Self {
+        Self {
+            evidence: ResumeEvidence::NotSeen,
+        }
+    }
+
     /// Record the monotonic timestamp only for logind's end-of-sleep notice.
     pub(crate) fn observe_prepare_for_sleep(
         &mut self,
@@ -992,16 +1030,24 @@ impl ResumeTracker {
         monotonic: Option<Duration>,
     ) {
         if !starting {
-            if let Some(monotonic) = monotonic {
-                self.resumed_at = Some(monotonic);
-            }
+            self.evidence = monotonic
+                .map(ResumeEvidence::ResumedAt)
+                .unwrap_or(ResumeEvidence::Unavailable);
         }
     }
 
+    fn mark_unavailable(&mut self) {
+        self.evidence = ResumeEvidence::Unavailable;
+    }
+
     pub(crate) fn observation(&self, monotonic: Duration) -> ResumeObservation {
-        self.resumed_at
-            .map(|resumed| ResumeObservation::Since(monotonic.saturating_sub(resumed)))
-            .unwrap_or(ResumeObservation::NotSeen)
+        match self.evidence {
+            ResumeEvidence::NotSeen => ResumeObservation::NotSeen,
+            ResumeEvidence::ResumedAt(resumed) => {
+                ResumeObservation::Since(monotonic.saturating_sub(resumed))
+            }
+            ResumeEvidence::Unavailable => ResumeObservation::Unavailable,
+        }
     }
 }
 
@@ -1010,10 +1056,37 @@ fn system_resume_observation() -> ResumeObservation {
     let Ok(notices) = notices() else {
         return ResumeObservation::Unavailable;
     };
-    let Some(monotonic) = clock_time(libc::CLOCK_MONOTONIC) else {
+    synchronized_resume_observation(
+        || notices.boundary_after_barrier().map(|_| ()),
+        || clock_time(libc::CLOCK_MONOTONIC),
+        resume_tracker(),
+    )
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn synchronized_resume_observation(
+    synchronize: impl FnOnce() -> Result<()>,
+    monotonic: impl FnOnce() -> Option<Duration>,
+    tracker: &Mutex<ResumeTracker>,
+) -> ResumeObservation {
+    if synchronize().is_err() {
+        tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_unavailable();
+        return ResumeObservation::Unavailable;
+    }
+    let Some(monotonic) = monotonic() else {
+        tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_unavailable();
         return ResumeObservation::Unavailable;
     };
-    notices.resume_observation(monotonic)
+    tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observation(monotonic)
 }
 
 #[cfg(target_os = "linux")]
@@ -1566,18 +1639,26 @@ mod tests {
     #[test]
     fn a_failed_subscription_is_tried_again_on_the_next_request() {
         let mut slot: Option<Arc<Live>> = None;
+        let tracker = Mutex::new(ResumeTracker::default());
         let first = live_or_subscribe(&mut slot, is_lost, || {
             Err(Error::new("the system bus is unavailable"))
         });
         assert!(first.is_err());
         assert!(slot.is_none(), "a failed attempt leaves nothing behind");
+        tracker.lock().unwrap().mark_unavailable();
         let second = live_or_subscribe(&mut slot, is_lost, || Ok(live()));
         assert!(second.is_ok(), "the next request subscribes");
+        assert_eq!(
+            tracker.lock().unwrap().observation(Duration::from_secs(8)),
+            ResumeObservation::Unavailable,
+            "a new stream cannot recover notices missed while disconnected"
+        );
     }
 
     #[test]
     fn a_live_subscription_is_kept_and_a_lost_one_is_replaced() {
         let mut slot = None;
+        let tracker = Mutex::new(ResumeTracker::default());
         let first = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
         let same = live_or_subscribe(&mut slot, is_lost, || {
             Err(Error::new("a live subscription is not made again"))
@@ -1585,8 +1666,14 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(&first, &same));
         first.lost.store(true, Ordering::SeqCst);
+        tracker.lock().unwrap().mark_unavailable();
         let replaced = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
         assert!(!Arc::ptr_eq(&first, &replaced));
+        assert_eq!(
+            tracker.lock().unwrap().observation(Duration::from_secs(8)),
+            ResumeObservation::Unavailable,
+            "replacing a lost stream preserves uncertainty about missed resumes"
+        );
     }
 
     /// Settles the logs in turn, counting from the barrier `serial`. Once every
@@ -2186,6 +2273,68 @@ mod tests {
         );
         assert_eq!(session.activity, SessionActivity::Active);
         assert_eq!(session.source, UserActivitySource::IdleMonitor);
+    }
+
+    #[test]
+    fn synchronized_resume_read_processes_a_queued_notice_first() {
+        let tracker = Mutex::new(ResumeTracker::default());
+        let queued = Mutex::new(std::collections::VecDeque::from([(
+            false,
+            Some(Duration::ZERO),
+        )]));
+        assert_eq!(
+            tracker.lock().unwrap().observation(Duration::from_secs(8)),
+            ResumeObservation::NotSeen
+        );
+
+        let resume = synchronized_resume_observation(
+            || {
+                let mut tracker = tracker.lock().unwrap();
+                for (starting, monotonic) in queued.lock().unwrap().drain(..) {
+                    tracker.observe_prepare_for_sleep(starting, monotonic);
+                }
+                Ok(())
+            },
+            || Some(Duration::from_secs(8)),
+            &tracker,
+        );
+        assert_eq!(resume, ResumeObservation::Since(Duration::from_secs(8)));
+        let activity = classify_session(
+            Some("wayland"),
+            Some(true),
+            Some(false),
+            Some(8_000),
+            resume,
+        );
+        assert_eq!(activity.activity, SessionActivity::Inactive);
+        assert_eq!(activity.source, UserActivitySource::ResumeGrace);
+    }
+
+    #[test]
+    fn failed_resume_timestamp_or_barrier_makes_evidence_unavailable() {
+        let tracker = Mutex::new(ResumeTracker::default());
+        tracker
+            .lock()
+            .unwrap()
+            .observe_prepare_for_sleep(false, None);
+        assert_eq!(
+            tracker.lock().unwrap().observation(Duration::from_secs(8)),
+            ResumeObservation::Unavailable
+        );
+
+        let tracker = Mutex::new(ResumeTracker::default());
+        assert_eq!(
+            synchronized_resume_observation(
+                || Err(Error::new("barrier failed")),
+                || Some(Duration::from_secs(8)),
+                &tracker,
+            ),
+            ResumeObservation::Unavailable
+        );
+        assert_eq!(
+            synchronized_resume_observation(|| Ok(()), || None, &tracker),
+            ResumeObservation::Unavailable
+        );
     }
 
     #[test]
