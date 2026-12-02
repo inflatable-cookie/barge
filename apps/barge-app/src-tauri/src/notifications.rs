@@ -7,6 +7,8 @@
 //! notification` while the window carries Approve and Deny.
 
 use crate::machines::PendingPairPrompt;
+#[cfg(not(target_os = "macos"))]
+use std::sync::Arc;
 
 /// Delivers native notifications for newly discovered pending pairing requests.
 pub trait PairNotifier: Send + Sync + 'static {
@@ -16,6 +18,14 @@ pub trait PairNotifier: Send + Sync + 'static {
 /// No-op notifier for tests and non-macOS builds.
 #[derive(Default)]
 pub struct NoopNotifier;
+
+#[cfg(not(target_os = "macos"))]
+impl NoopNotifier {
+    /// Constructs a no-op notifier, ignoring the callback used by native platforms.
+    pub fn new(_on_action: Arc<dyn Fn(&str, &str, bool) + Send + Sync>) -> Self {
+        Self
+    }
+}
 
 impl PairNotifier for NoopNotifier {
     fn notify(&self, _prompt: &PendingPairPrompt) {}
