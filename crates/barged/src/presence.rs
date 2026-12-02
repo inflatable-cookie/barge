@@ -19,8 +19,8 @@ use barge::run::UserActivitySource;
 use serde::{Deserialize, Serialize};
 
 use crate::power::{
-    Clock, ResumeObservation, ResumeTracker, SystemClock, UserActivity, RESUME_IDLE_SLACK_MS,
-    USER_ACTIVE_IDLE_THRESHOLD_MS,
+    idle_reset_in_resume_settle, Clock, ResumeObservation, ResumeTracker, SystemClock,
+    UserActivity, USER_ACTIVE_IDLE_THRESHOLD_MS,
 };
 use crate::{Error, Result};
 
@@ -572,8 +572,7 @@ impl PresenceMonitor {
             return;
         }
         if let ResumeObservation::Since(elapsed) = resume {
-            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            if idle_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
+            if idle_reset_in_resume_settle(elapsed, idle_ms) {
                 self.input_active = Some(false);
                 self.in_resume_grace = true;
                 if self.source.arm_user_active_watch().is_err() {
@@ -603,9 +602,8 @@ impl PresenceMonitor {
                 self.in_resume_grace = false;
             }
             ResumeObservation::Since(elapsed) => {
-                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
                 let idle_ms = self.source.idle_time_ms().unwrap_or(0);
-                if idle_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
+                if idle_reset_in_resume_settle(elapsed, idle_ms) {
                     self.input_active = Some(false);
                     self.in_resume_grace = true;
                     if self.source.arm_user_active_watch().is_err() {
@@ -1997,7 +1995,7 @@ mod tests {
         assert_eq!(resume_doc.source, SOURCE_RESUME_GRACE);
         assert_eq!(source.armed_count.load(Ordering::SeqCst), 1);
 
-        // User-active watch fires 1s after resume (inside the 2s grace window):
+        // User-active watch fires 1s after resume (inside the settle window):
         // ignored, state stays Idle (resume_grace), watch is re-armed, no rewrite.
         clock.advance(1_000);
         source.set_idle_ms(Some(1_000));
@@ -2007,14 +2005,129 @@ mod tests {
         assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
         assert_eq!(source.armed_count.load(Ordering::SeqCst), 2);
 
-        // After the grace window (>2s since resume), real input (idle_ms = 50ms)
-        // transitions to Active (idle_monitor).
+        // Mutter's counter reset five seconds after resume (bazzite's observed
+        // wake reset) is still the wake, not input.
         clock.advance(4_000);
+        source.set_idle_ms(Some(50));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(inode(&out), resume_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // Past the settle window, real input (idle_ms = 50ms, reset 40s after
+        // resume) transitions to Active (idle_monitor).
+        clock.advance(35_000);
         source.set_idle_ms(Some(50));
         monitor.handle_event(PresenceEvent::UserActive).unwrap();
         let active_doc = read_doc(&out);
         assert_eq!(active_doc.state, PresenceState::Active);
         assert_eq!(active_doc.source, SOURCE_IDLE_MONITOR);
+    }
+
+    #[test]
+    fn sleep_while_idle_then_resume_without_input_stays_idle() {
+        let temp = barge::testing::TempDir::new("barged-presence-idle-resume").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        // Idle for 20 minutes before suspend.
+        let source = Arc::new(FakeSource::new(Some(1_200_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        let idle_inode = inode(&out);
+
+        // Resume: the counter has not been reset yet, so it reads the full
+        // time since the last input. Idle stays idle, now as resume_grace.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_210_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // Five seconds after resume, Mutter's counter resets (no one touched
+        // the machine), and the user-active watch fires. That is the wake.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // A later refresh on the same counter is still the wake reset. The file
+        // keeps its state (no rewrite for a source-only change); the monitor's
+        // current source is resume_grace.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(5_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert_eq!(monitor.latest_source, Some(SOURCE_RESUME_GRACE));
+    }
+
+    #[test]
+    fn sleep_while_active_then_resume_without_input_becomes_idle_at_once() {
+        let temp = barge::testing::TempDir::new("barged-presence-active-resume").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Resume with nobody at the desk: idle is idle right away, not after
+        // the five-minute idle watch.
+        clock.advance(20_000);
+        source.set_idle_ms(Some(20_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        let resumed = read_doc(&out);
+        assert_eq!(resumed.state, PresenceState::Idle);
+        assert_eq!(resumed.source, SOURCE_RESUME_GRACE);
+
+        // The wake reset five seconds later must not flip it back to active.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
+    }
+
+    #[test]
+    fn resume_reset_outside_the_settle_window_is_input_on_every_path() {
+        let temp = barge::testing::TempDir::new("barged-presence-settle-input").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // Input 40s after resume is past the window: Refresh sees a counter
+        // reset that is more than 30s after resume and reports active.
+        clock.advance(40_000);
+        source.set_idle_ms(Some(1_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        let active = read_doc(&out);
+        assert_eq!(active.state, PresenceState::Active);
+        assert_eq!(active.source, SOURCE_IDLE_MONITOR);
     }
 
     #[test]

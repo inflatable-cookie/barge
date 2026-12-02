@@ -275,12 +275,17 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   minutes (or when `presence` is configured and a fresh presence file reports
   `"active"`). Barge records the monotonic instant from logind's existing
   `PrepareForSleep(false)` notice when the machine resumes and synchronizes with
-  that ordered signal stream before classifying activity. An idle counter at
-  least the time since that notice minus two seconds is treated as the resume
-  reset (`resume_grace`), not new input. An idle counter materially below that
-  elapsed time still counts as input (`idle_monitor`), including input before
-  the first state read after resume. Because resume comes from the signal, clock
-  sampling jitter cannot create a false resume. If Mutter, the resume notice
+  that ordered signal stream before classifying activity. Waking resets Mutter's
+  idle counter a few seconds after that notice (about five seconds on bazzite),
+  so a counter reset within 30 seconds of the notice is the wake, not input:
+  it reads as idle (`resume_grace`), and a machine nobody touches stays idle
+  from resume onward. The latest reset is placed at `elapsed - idle` after the
+  notice. A reset more than 30 seconds after it counts as input (`idle_monitor`),
+  including input before the first state read after resume. Input in the first
+  30 seconds after a wake is therefore held as idle until the next input after
+  that window. Mutter counts the five-minute idle watch from its latest reset,
+  so idle after real input starts from that input. Because resume comes from
+  the signal, clock sampling jitter cannot create a false resume. If Mutter, the resume notice
   stream, its barrier or the monotonic clock cannot be read, an active graphical
   session's activity is unknown. The daemon does not fall back to `IdleHint`,
   because logind does not expose whether the desktop's idle delay is non-zero; inactive,
@@ -340,8 +345,8 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
   `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
   (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
-  (`LockedHint`/`Active`, `PrepareForSleep` with the 2-second resume grace
-  rule, and user `idle` block inhibitors); active idle inhibitors force
+  (`LockedHint`/`Active`, `PrepareForSleep` with the 30-second resume settle
+  window, and user `idle` block inhibitors); active idle inhibitors force
   `state: "active"` with `source: "inhibitor"`, and when compositor idle
   watches fail or are unavailable it falls back to logind and removes its file
   when state is unknown. As an explicit platform exception (since public macOS
@@ -353,7 +358,7 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
   `GUISessionUserChanged`, reading `kCGSSessionOnConsoleKey` and treating
   missing evidence as unknown), `IORegisterForSystemPower` sleep/wake notices
-  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`, with
+  (with the same 30-second resume settle window), and `SystemLoadAdvisory`, with
   cheap public snapshot queries (`CGEventSourceSecondsSinceLastEventType` and
   IOKit `IOPMCopyAssertionsStatus` for `PreventUserIdleDisplaySleep`/
   `NoDisplaySleepAssertion`) using an adaptive deadline to the 5-minute

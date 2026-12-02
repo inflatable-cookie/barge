@@ -920,10 +920,9 @@ fn sample_logind_user_activity() -> UserActivity {
     ) else {
         return UserActivity::unknown();
     };
-    let Ok(sessions): std::result::Result<
-        Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)>,
-        _,
-    > = reply.body().deserialize() else {
+    // (id, uid, user, seat, object path) for each logind session.
+    type SessionRow = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
+    let Ok(sessions): std::result::Result<Vec<SessionRow>, _> = reply.body().deserialize() else {
         return UserActivity::unknown();
     };
     // SAFETY: geteuid has no preconditions and returns this process's effective UID.
@@ -993,9 +992,17 @@ fn mutter_idle_time_ms() -> Option<u64> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const USER_ACTIVE_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
 
-/// Timing tolerance for Mutter's idle counter around resume (2 seconds).
+/// How long after a resume an idle-counter reset is still taken as the wake
+/// itself rather than as input (30 seconds).
+///
+/// Waking the desktop resets Mutter's idle counter a few seconds after logind
+/// reports the resume: bazzite's reset came about five seconds after it. A
+/// two-second window read that reset as input and reported the machine active
+/// for five minutes with nobody at it. Input inside this window is
+/// indistinguishable from that reset, so it counts from the first input after
+/// the window.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const RESUME_IDLE_SLACK_MS: u64 = 2_000;
+pub(crate) const RESUME_SETTLE_MS: u64 = 30_000;
 
 /// Whether the process can compare its current idle counter with a known resume.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -1007,6 +1014,18 @@ pub(crate) enum ResumeObservation {
     NotSeen,
     /// Time elapsed since the most recently observed resume.
     Since(Duration),
+}
+
+/// Whether the idle counter's latest reset falls inside the resume settle
+/// window, so it is the wake itself rather than input.
+///
+/// The counter was last reset `idle_ms` ago, which is `elapsed - idle_ms` after
+/// the resume. A counter untouched since the resume reads at least `elapsed`,
+/// which gives a zero offset.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn idle_reset_in_resume_settle(elapsed: Duration, idle_ms: u64) -> bool {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    elapsed_ms.saturating_sub(idle_ms) <= RESUME_SETTLE_MS
 }
 
 /// Small state seam for tracking the monotonic instant logind reports a resume.
@@ -1166,8 +1185,7 @@ pub(crate) fn classify_session(
         return SessionObservation::unknown();
     };
     if let ResumeObservation::Since(elapsed) = resume {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if idle_time_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
+        if idle_reset_in_resume_settle(elapsed, idle_time_ms) {
             return SessionObservation::inactive(UserActivitySource::ResumeGrace);
         }
     }
@@ -2223,11 +2241,23 @@ mod tests {
         assert_eq!(resumed.user_active, Some(false));
         assert_eq!(resumed.source, UserActivitySource::ResumeGrace);
 
-        // Fresh input makes idle time materially shorter than elapsed time.
-        let input_after_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
+        // A reset five seconds after resume is the wake's own reset (bazzite
+        // saw one about five seconds after logind's notice), not input.
+        let wake_reset = evaluate_user_activity(std::slice::from_ref(&session), || {
             (
                 Some(1_000),
                 ResumeObservation::Since(Duration::from_secs(8)),
+            )
+        });
+        assert_eq!(wake_reset.user_active, Some(false));
+        assert_eq!(wake_reset.source, UserActivitySource::ResumeGrace);
+
+        // Fresh input after the settle window makes idle time materially
+        // shorter than elapsed time.
+        let input_after_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (
+                Some(1_000),
+                ResumeObservation::Since(Duration::from_secs(60)),
             )
         });
         assert_eq!(input_after_resume.user_active, Some(true));
@@ -2277,10 +2307,26 @@ mod tests {
     }
 
     #[test]
+    fn settle_window_edges_separate_wake_resets_from_input() {
+        let window = Duration::from_millis(RESUME_SETTLE_MS);
+        // An untouched counter reads at least the elapsed time: no reset since resume.
+        assert!(idle_reset_in_resume_settle(Duration::from_secs(90), 90_000));
+        // A reset exactly at the window's end is still the wake.
+        assert!(idle_reset_in_resume_settle(window, 0));
+        // One millisecond later it is input.
+        assert!(!idle_reset_in_resume_settle(
+            window + Duration::from_millis(1),
+            0
+        ));
+        // A reset just after resume counts as the wake, whatever the idle value.
+        assert!(idle_reset_in_resume_settle(Duration::from_secs(5), 50));
+    }
+
+    #[test]
     fn input_before_the_first_post_resume_read_still_counts_as_activity() {
         let mut tracker = ResumeTracker::default();
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let resume = tracker.observation(Duration::from_secs(1_016));
+        let resume = tracker.observation(Duration::from_secs(1_060));
         let session = classify_session(
             Some("wayland"),
             Some(true),
