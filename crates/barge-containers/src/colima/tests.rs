@@ -26,6 +26,7 @@ fn dev_profile() -> ManagedProfile {
         default_disk_gib: 300,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn build_profile() -> ManagedProfile {
         default_disk_gib: 100,
         configured_disk_gib: None,
         swap_marker: "# managed-swap".to_owned(),
+        mounts: None,
     }
 }
 
@@ -543,7 +545,6 @@ fn below_plan_running_release_profile_gets_deliberate_restart_advisory() {
     let advisory = drift.warning("build");
     assert!(advisory.contains("running with 2GiB RAM"));
     assert!(advisory.contains("requires 8GiB"));
-    assert!(advisory.contains("not restarted"));
     assert!(advisory.contains("colima restart build"));
 }
 
@@ -598,7 +599,7 @@ fn managed_profile_notices_name_the_profile_and_what_a_deletion_lost() {
     let drift = ManagedColimaProfileDrift::SshAgentForwardingDisabled.warning("dev");
     assert!(drift.contains("`dev`"), "{drift}");
     assert!(drift.contains("`colima restart dev`"), "{drift}");
-    assert!(drift.contains("not restarted"), "{drift}");
+    assert!(drift.contains("Restarting stops every stack"), "{drift}");
 }
 
 #[cfg(target_os = "macos")]
@@ -800,10 +801,22 @@ fn profile_mounts_parse_both_forms() {
         ])
     );
     // A guest path other than the host path is refused, not guessed at.
-    assert_eq!(
-        colima_profile_mounts_in_config("mounts:\n  - location: /a\n    mountPoint: /b\n"),
-        None
-    );
+    let remapped = "mounts:\n  - location: /a\n    mountPoint: /b\n";
+    assert_eq!(colima_profile_mounts_in_config(remapped), None);
+    let mut profile = dev_profile();
+    profile.mounts = Some(vec![ColimaProfileMount {
+        location: PathBuf::from("/a"),
+        writable: false,
+    }]);
+    let colima = Colima::new("/unused-home", "containerd")
+        .with_managed(profile)
+        .expect("profile with declared mounts");
+    for unreadable in [remapped, "mounts: /a\n"] {
+        assert_eq!(
+            colima.drift_in_config("dev", Some(unreadable)),
+            Some(ManagedColimaProfileDrift::MountsUnreadable),
+        );
+    }
     // No `mounts` key is an empty list, and an unreadable config is unknown.
     assert_eq!(
         colima_profile_mounts_in_config("memory: 2\n"),

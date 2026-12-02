@@ -11,15 +11,14 @@
 //! The socket lives inside the VM, so the probe and repair run VM-side via
 //! `colima ssh`, each bounded by a monotonic deadline.
 
-use std::ffi::OsStr;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::runtime::{
-    colima_profile_recovery_advice, require_macos_host, ColimaAdviceMode, ColimaError,
+    colima_profile_recovery_advice, require_macos_host, run_capture, ColimaAdviceMode, ColimaError,
 };
-use super::Colima;
-use crate::{Error, Invocation};
+use super::{validate_profile_name, Colima};
+use crate::Invocation;
 
 /// Path inside the Colima VM where Colima forwards the host SSH-agent socket.
 pub const FORWARDED_SSH_AGENT_SOCKET: &str = "/run/host-services/ssh-auth.sock";
@@ -36,6 +35,7 @@ const GUEST_FORWARDED_AGENT_GLOB: &str = "/tmp/ssh-*/agent.*";
 
 /// Health of the forwarded SSH-agent socket inside the Colima VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSocketHealth {
     /// Source resolves to a live socket — the bind mount will work.
     Healthy,
@@ -86,6 +86,7 @@ pub fn classify_ssh_agent_probe_output(stdout: &str) -> SshAgentSocketHealth {
 
 /// Outcome of repairing the forwarded SSH-agent symlink inside a running VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSymlinkRepair {
     /// The forwarded path was a broken symlink, or absent, and now resolves to
     /// a live guest agent socket.
@@ -173,10 +174,9 @@ pub fn classify_ssh_agent_repair_output(stdout: &str) -> SshAgentSymlinkRepair {
     }
 }
 
-/// One repair invocation: the command, the paths, and its bounded time.
+/// Guest repair inputs and its command deadline.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RepairRun<'a> {
-    pub(super) program: &'a OsStr,
     pub(super) forwarded: &'a str,
     pub(super) candidates: &'a str,
     pub(super) privilege: &'a str,
@@ -248,7 +248,14 @@ impl Colima {
     /// Repair the forwarded SSH-agent symlink inside a running Colima VM
     /// without stopping or restarting it. Runs through `colima ssh`, bounded by
     /// [`SSH_AGENT_REPAIR_TIMEOUT`]. macOS only.
-    pub fn repair_ssh_agent_symlink(&self, profile: &str) -> Result<SshAgentSymlinkRepair, String> {
+    ///
+    /// # Errors
+    /// Returns a typed error when the command fails, times out, or is
+    /// unavailable on this platform.
+    pub fn repair_ssh_agent_symlink(
+        &self,
+        profile: &str,
+    ) -> Result<SshAgentSymlinkRepair, ColimaError> {
         self.repair_ssh_agent_symlink_for_os(std::env::consts::OS, profile)
     }
 
@@ -256,17 +263,16 @@ impl Colima {
         &self,
         host_os: &str,
         profile: &str,
-    ) -> Result<SshAgentSymlinkRepair, String> {
-        require_macos_host(host_os, "colima SSH-agent symlink repair")
-            .map_err(|error| error.to_string())?;
+    ) -> Result<SshAgentSymlinkRepair, ColimaError> {
+        require_macos_host(host_os, "colima SSH-agent symlink repair")?;
+        validate_profile_name(profile)?;
         repair_colima_ssh_agent_symlink_with(
             profile,
-            Some(self.home()),
+            self.colima_command(),
             RepairRun {
-                program: self.program(),
                 forwarded: FORWARDED_SSH_AGENT_SOCKET,
                 candidates: GUEST_FORWARDED_AGENT_GLOB,
-                privilege: "sudo ",
+                privilege: "sudo -n ",
                 timeout: SSH_AGENT_REPAIR_TIMEOUT,
                 hooks: NO_RACE_HOOKS,
             },
@@ -276,15 +282,11 @@ impl Colima {
 
 pub(super) fn repair_colima_ssh_agent_symlink_with(
     profile: &str,
-    colima_home: Option<&std::path::Path>,
+    mut command: Command,
     run: RepairRun<'_>,
-) -> Result<SshAgentSymlinkRepair, String> {
+) -> Result<SshAgentSymlinkRepair, ColimaError> {
     let script =
         ssh_agent_symlink_repair_script(run.forwarded, run.candidates, run.privilege, run.hooks);
-    let mut command = Command::new(run.program);
-    if let Some(home) = colima_home {
-        command.env("COLIMA_HOME", home);
-    }
     command.args([
         "ssh",
         "--profile",
@@ -294,22 +296,7 @@ pub(super) fn repair_colima_ssh_agent_symlink_with(
         "-c",
         script.as_str(),
     ]);
-    let output = Invocation::new(command, "colima SSH-agent symlink repair", run.timeout)
-        .output()
-        .map_err(|error| match error {
-            Error::Deadline(operation) => ColimaError::Timeout {
-                operation,
-                timeout: run.timeout,
-            }
-            .to_string(),
-            other => other.to_string(),
-        })?;
-    if !output.status.success() {
-        return Err(match output.status.code() {
-            Some(code) => format!("colima ssh exited unsuccessfully (exit code {code})"),
-            None => "colima ssh exited unsuccessfully (ended on a signal)".to_owned(),
-        });
-    }
+    let output = run_capture(command, "colima SSH-agent symlink repair", run.timeout)?;
     Ok(classify_ssh_agent_repair_output(&String::from_utf8_lossy(
         &output.stdout,
     )))
@@ -343,6 +330,7 @@ pub fn compose_service_mounts_host_ssh_agent(content: &str, service: &str) -> Op
 
 /// What a bring-up does with the forwarded SSH-agent socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SshAgentSocketOutcome {
     /// Bring-up continues. `relinked` names the live socket when Barge
     /// repaired the link.
@@ -365,7 +353,7 @@ pub fn ssh_agent_bring_up_decision(
     profile: &str,
     mounts_agent: bool,
     probe: impl FnOnce() -> SshAgentSocketHealth,
-    repair: impl FnOnce() -> Result<SshAgentSymlinkRepair, String>,
+    repair: impl FnOnce() -> Result<SshAgentSymlinkRepair, ColimaError>,
     advice_mode: ColimaAdviceMode,
 ) -> SshAgentSocketOutcome {
     if !mounts_agent {

@@ -10,17 +10,35 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use super::runtime::ColimaError;
+use super::{Colima, ColimaError};
 use crate::Error;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Held shared advisory lock guarding a Colima profile against concurrent idle
-/// `mountInotify` stop/restart while a container bring-up or activation is in
-/// flight. Dropping the guard releases the lock and closes the descriptor.
+/// Held shared advisory lock guarding a profile during workload activation.
+/// Dropping the guard releases the lock and closes the descriptor.
+#[must_use = "hold the guard until workload activation is complete"]
 pub struct ColimaProfileBringupGuard {
     lock: Option<ProfileLock>,
+}
+
+impl Colima {
+    pub(super) fn exclusive_profile_lock(
+        &self,
+        profile: &str,
+        operation: &'static str,
+    ) -> Result<Option<ProfileLock>, ColimaError> {
+        let Some(dir) = self.lock_dir() else {
+            return Ok(None);
+        };
+        let lock =
+            ProfileLock::try_acquire_exclusive(dir, profile)?.ok_or_else(|| ColimaError::Busy {
+                operation,
+                profile: profile.to_owned(),
+            })?;
+        Ok(Some(lock))
+    }
 }
 
 impl fmt::Debug for ColimaProfileBringupGuard {
