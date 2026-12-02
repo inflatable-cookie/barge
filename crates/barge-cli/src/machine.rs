@@ -220,6 +220,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             "id",
             "timeout",
             "wake-command",
+            "wake-timeout",
         ],
         &[],
     )?;
@@ -231,7 +232,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
         || options.get("daemon-port").is_some()
         || options.get("wake-command").is_some();
 
-    let machine = if manual {
+    let mut machine = if manual {
         expect_no_positionals(&options)?;
         if options.get("id").is_some() || options.get("timeout").is_some() {
             return Err(Error::usage(
@@ -258,6 +259,15 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
         // is invoked with no arguments.
         machine_from_options(&options)?
     };
+
+    if let Some(value) = options.get("wake-timeout") {
+        let seconds = value
+            .parse::<u64>()
+            .map_err(|_| Error::usage("--wake-timeout must be between 10 and 600 seconds"))?;
+        machine = machine
+            .with_wake_timeout_s(Some(seconds))
+            .map_err(machine_error)?;
+    }
 
     let registry = (env.discover)()?;
     registry.add(machine.clone()).map_err(machine_error)?;
@@ -409,14 +419,27 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
 ) -> Result<()> {
     let options = Options::parse(
         rest,
-        &["hostname", "mac", "tailscale-name", "wake-command"],
-        &["no-wake-command"],
+        &[
+            "hostname",
+            "mac",
+            "tailscale-name",
+            "wake-command",
+            "wake-timeout",
+        ],
+        &["no-wake-command", "no-wake-timeout"],
     )?;
     let name = options.single("machine set", "name")?;
-    let has_field = ["hostname", "mac", "tailscale-name", "wake-command"]
-        .iter()
-        .any(|field| options.get(field).is_some())
-        || options.flag("no-wake-command");
+    let has_field = [
+        "hostname",
+        "mac",
+        "tailscale-name",
+        "wake-command",
+        "wake-timeout",
+    ]
+    .iter()
+    .any(|field| options.get(field).is_some())
+        || options.flag("no-wake-command")
+        || options.flag("no-wake-timeout");
     if !has_field {
         return Err(Error::usage(
             "machine set needs at least one field to change",
@@ -425,6 +448,11 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
     if options.get("wake-command").is_some() && options.flag("no-wake-command") {
         return Err(Error::usage(
             "--wake-command and --no-wake-command cannot be combined",
+        ));
+    }
+    if options.get("wake-timeout").is_some() && options.flag("no-wake-timeout") {
+        return Err(Error::usage(
+            "--wake-timeout and --no-wake-timeout cannot be combined",
         ));
     }
     let wake_command = options
@@ -441,6 +469,15 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
     let mac = options.get("mac");
     let tailscale_name = options.get("tailscale-name");
     let no_wake_command = options.flag("no-wake-command");
+    let no_wake_timeout = options.flag("no-wake-timeout");
+    let wake_timeout_s = options
+        .get("wake-timeout")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| Error::usage("--wake-timeout must be between 10 and 600 seconds"))
+        })
+        .transpose()?;
 
     let registry = (env.discover)()?;
     let updated = registry
@@ -461,6 +498,11 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
                 edited = edited.with_wake_command(Some(wake_command))?;
             } else if no_wake_command {
                 edited = edited.with_wake_command(None)?;
+            }
+            if let Some(seconds) = wake_timeout_s {
+                edited = edited.with_wake_timeout_s(Some(seconds))?;
+            } else if no_wake_timeout {
+                edited = edited.with_wake_timeout_s(None)?;
             }
             if edited.mac().is_none() && edited.wake_command().is_none() {
                 return Err(barge_machine::Error::usage(
@@ -764,6 +806,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
                 ("machine_state", json!(state)),
                 ("mode", json!(mode)),
                 ("wake_command", json!(machine.wake_command())),
+                ("wake_timeout_s", json!(machine.wake_timeout_s())),
             ],
         )?;
     } else {
@@ -1150,6 +1193,8 @@ mod tests {
                 "vm.tailnet",
                 "--wake-command",
                 command,
+                "--wake-timeout",
+                "150",
             ]),
             true,
             &registry,
@@ -1162,6 +1207,7 @@ mod tests {
         assert_eq!(updated.hostname(), "new.local");
         assert_eq!(updated.mac(), Some("00:11:22:33:44:55"));
         assert_eq!(updated.tailscale_name(), Some("vm.tailnet"));
+        assert_eq!(updated.wake_timeout_s(), Some(150));
         assert_eq!(
             updated.wake_command().unwrap(),
             &[
@@ -1172,6 +1218,16 @@ mod tests {
             ]
         );
         assert_eq!(registry.credentials("vm").unwrap(), credentials);
+
+        machine_with(
+            &arguments(&["set", "vm", "--no-wake-timeout"]),
+            false,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap();
+        assert_eq!(registry.get("vm").unwrap().wake_timeout_s(), None);
 
         machine_with(
             &arguments(&["set", "vm", "--no-wake-command"]),

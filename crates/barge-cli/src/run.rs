@@ -150,6 +150,7 @@ fn write_event(event: RunEvent) {
     let mut stderr = std::io::stderr().lock();
     let _ = match event {
         RunEvent::Stage(stage) => writeln!(stderr, "barge: {stage:?}"),
+        RunEvent::Note(message) => writeln!(stderr, "barge: note: {message}"),
         RunEvent::Output { data, .. } => stderr.write_all(&data).and_then(|()| stderr.flush()),
         RunEvent::Uploaded {
             bundle_bytes,

@@ -411,6 +411,8 @@ fn a_machine_without_a_mac_can_use_a_wake_command_and_status_reports_it() {
         &port,
         "--wake-command",
         "[\"/usr/bin/true\"]",
+        "--wake-timeout",
+        "150",
     ]);
     assert!(added.status.success(), "{}", stderr(&added));
     let machine = parse_document(&added);
@@ -419,6 +421,7 @@ fn a_machine_without_a_mac_can_use_a_wake_command_and_status_reports_it() {
         machine["data"]["machine"]["wake_command"],
         serde_json::json!(["/usr/bin/true"])
     );
+    assert_eq!(machine["data"]["machine"]["wake_timeout_s"], 150);
 
     let wake = fixture.json(&["machine", "wake", "vm"]);
     assert!(wake.status.success(), "{}", stderr(&wake));
@@ -430,6 +433,7 @@ fn a_machine_without_a_mac_can_use_a_wake_command_and_status_reports_it() {
         parse_document(&status)["data"]["wake_command"],
         serde_json::json!(["/usr/bin/true"])
     );
+    assert_eq!(parse_document(&status)["data"]["wake_timeout_s"], 150);
 }
 
 #[test]
@@ -465,6 +469,36 @@ fn machine_add_rejects_bad_wake_argv_and_missing_mac() {
                 "[]",
             ],
             "non-empty program",
+        ),
+        (
+            vec![
+                "machine",
+                "add",
+                "--name",
+                "vm",
+                "--hostname",
+                "localhost",
+                "--mac",
+                "00:11:22:33:44:55",
+                "--wake-timeout",
+                "9",
+            ],
+            "10 and 600 seconds",
+        ),
+        (
+            vec![
+                "machine",
+                "add",
+                "--name",
+                "vm",
+                "--hostname",
+                "localhost",
+                "--mac",
+                "00:11:22:33:44:55",
+                "--wake-timeout",
+                "601",
+            ],
+            "10 and 600 seconds",
         ),
     ] {
         let result = fixture.run(&arguments);

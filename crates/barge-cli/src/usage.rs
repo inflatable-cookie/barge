@@ -99,9 +99,10 @@ usage: barge machine <command>
   machine add <id-or-name> [--name N] [--timeout SECONDS]
   machine add --name N --hostname H [--mac MAC] [--tailscale-name N]
     [--broadcast IPv4] [--port PORT] [--daemon-port PORT]
-    [--wake-command '<json argv>']
+    [--wake-command '<json argv>'] [--wake-timeout SECONDS]
   machine set <name> [--hostname H] [--mac MAC] [--tailscale-name N]
     [--wake-command '<json argv>' | --no-wake-command]
+    [--wake-timeout SECONDS | --no-wake-timeout]
   machine list | remove <name> | wake <name>
   machine pair <name> [--client-name N] | unpair <name>
   machine clients <name> | revoke <name> <client-id>
@@ -137,6 +138,7 @@ const VALUELESS_OPTIONS: &[&str] = &[
     "json",
     "no-bytes",
     "no-wake-command",
+    "no-wake-timeout",
     "plan",
     "replace",
     "retarget-unrecorded",

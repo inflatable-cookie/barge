@@ -157,6 +157,7 @@ pub struct Error {
     not_sent: bool,
     /// True when an HTTP response had arrived before this error occurred.
     response_received: bool,
+    wake_command_exit: bool,
 }
 
 impl Error {
@@ -166,6 +167,7 @@ impl Error {
             message: message.into(),
             not_sent: false,
             response_received: false,
+            wake_command_exit: false,
         }
     }
 
@@ -175,6 +177,7 @@ impl Error {
             message: message.into(),
             not_sent: false,
             response_received: true,
+            wake_command_exit: false,
         }
     }
 
@@ -185,7 +188,17 @@ impl Error {
             message: message.into(),
             not_sent: true,
             response_received: false,
+            wake_command_exit: false,
         }
+    }
+
+    pub(crate) fn wake_command_exit(mut self) -> Self {
+        self.wake_command_exit = true;
+        self
+    }
+
+    pub(crate) fn is_wake_command_exit(&self) -> bool {
+        self.wake_command_exit
     }
 
     pub(crate) fn response_received(&self) -> bool {

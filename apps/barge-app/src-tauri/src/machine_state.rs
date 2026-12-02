@@ -124,6 +124,10 @@ const AWAKE_OFFERS: [Offer; 4] = [
 ];
 
 pub fn status(input: &Input) -> Status {
+    status_with_wake_timeout(input, WAKE_TIMEOUT_MS)
+}
+
+pub(crate) fn status_with_wake_timeout(input: &Input, wake_timeout_ms: u64) -> Status {
     let now = input.now_ms;
     let seen = input.seen_at_ms.unwrap_or(now);
     if let Some(state) = input.observation {
@@ -159,7 +163,7 @@ pub fn status(input: &Input) -> Status {
         Sent::Wake => {
             if awake {
                 settled(input)
-            } else if elapsed < WAKE_TIMEOUT_MS {
+            } else if elapsed < wake_timeout_ms {
                 waiting(Phase::Waking, input)
             } else if input.reachable {
                 settled(input)
@@ -418,6 +422,22 @@ mod tests {
         let timed_out = status(&input(T0 + WAKE_TIMEOUT_MS, false, None, Some(sent)));
         assert_eq!(timed_out.phase, Phase::DidNotWake);
         assert_eq!(timed_out.offers, vec![Offer::Wake]);
+    }
+
+    #[test]
+    fn a_machine_wake_timeout_overrides_the_app_default() {
+        let sent = LastAction::wake(T0);
+        let at_default = status_with_wake_timeout(
+            &input(T0 + WAKE_TIMEOUT_MS, false, None, Some(sent)),
+            150_000,
+        );
+        assert_eq!(at_default.phase, Phase::Waking);
+        assert!(at_default.waiting);
+
+        let at_machine_timeout =
+            status_with_wake_timeout(&input(T0 + 150_000, false, None, Some(sent)), 150_000);
+        assert_eq!(at_machine_timeout.phase, Phase::DidNotWake);
+        assert_eq!(at_machine_timeout.offers, vec![Offer::Wake]);
     }
 
     #[test]
