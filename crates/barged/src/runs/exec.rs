@@ -188,7 +188,7 @@ pub(crate) enum ContainerPhase {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ContainerStorage<'a> {
     Legacy(&'a Path),
-    Generic(&'a RunPlaces),
+    Generic(&'a RunPlaces, &'a [barge_machine::RunMount]),
 }
 
 /// Container execution settings for one `podman run` invocation.
@@ -413,9 +413,18 @@ pub(crate) fn build_podman_run_args(
             push_volume_mount(&mut args, &container.build_root.join("target"), false);
             push_volume_mount(&mut args, &container.build_root.join("tmp"), false);
         }
-        ContainerStorage::Generic(places) => {
+        ContainerStorage::Generic(places, mounts) => {
             for path in places.directories(checkout_dir) {
                 push_volume_mount(&mut args, path, false);
+            }
+            for mount in mounts {
+                fs::metadata(&mount.path).map_err(|e| {
+                    crate::Error::new(format!(
+                        "runs.mounts path {} is unavailable: {e}",
+                        mount.path.display()
+                    ))
+                })?;
+                push_volume_mount(&mut args, &mount.path, !mount.writable);
             }
         }
     }
@@ -1561,6 +1570,93 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).expect("chmod script");
         path
+    }
+
+    #[test]
+    fn generic_podman_mounts_operator_tools_and_fails_if_one_disappears() {
+        use barge::FakeOs;
+        use barge::{Barge, VolumeRegistration};
+        let temp = TempDir::new("barged-generic-mounts").unwrap();
+        let volume = temp.child("volume");
+        let build = temp.child("build");
+        let checkout = build.join("checkout");
+        let read_only = temp.child("tools-ro");
+        let writable = temp.child("tools-rw");
+        for path in [&volume, &checkout, &read_only, &writable] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let os = Arc::new(FakeOs::with_volume(
+            &volume,
+            "11111111-2222-3333-4444-555555555555",
+            50 << 30,
+        ));
+        let barge =
+            Barge::open_with(temp.child("state"), os, Arc::new(barge::SystemClock::new())).unwrap();
+        barge
+            .register_volume(
+                VolumeRegistration::new("Builds", &volume)
+                    .reserve_bytes(1 << 30)
+                    .floor_bytes(64 << 20),
+            )
+            .unwrap();
+        let places = RunPlaces::create(&barge, "Builds", &build)
+            .unwrap_or_else(|error| panic!("{}", error.reason));
+        let mounts = vec![
+            barge_machine::RunMount {
+                path: read_only.clone(),
+                writable: false,
+            },
+            barge_machine::RunMount {
+                path: writable.clone(),
+                writable: true,
+            },
+        ];
+        let host = host_env(&temp);
+        let helper = temp.child("helper");
+        let status = temp.child("status");
+        let container = ContainerRun {
+            image: "image",
+            name: "test".into(),
+            host_env: &host,
+            build_root: &build,
+            storage: ContainerStorage::Generic(&places, &mounts),
+            offline: false,
+            mirror_dir: None,
+            exec_helper: &helper,
+            cred_socket: None,
+            secrets_dir: None,
+        };
+        let args = build_podman_run_args(
+            &container,
+            &helper,
+            &status,
+            &checkout,
+            &[],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(args.contains(&OsString::from(format!(
+            "{}:{}:ro",
+            read_only.display(),
+            read_only.display()
+        ))));
+        assert!(args.contains(&OsString::from(format!(
+            "{}:{}",
+            writable.display(),
+            writable.display()
+        ))));
+        fs::remove_dir(&read_only).unwrap();
+        assert!(build_podman_run_args(
+            &container,
+            &helper,
+            &status,
+            &checkout,
+            &[],
+            &BTreeMap::new()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("runs.mounts"));
     }
 
     #[test]

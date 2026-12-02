@@ -153,6 +153,7 @@ pub struct RunManager {
     outputs_max_bytes: u64,
     max_seed_bytes: u64,
     env: BTreeMap<String, String>,
+    mounts: Vec<barge_machine::RunMount>,
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
@@ -199,6 +200,7 @@ impl RunManager {
             outputs_max_bytes: config.outputs_max_bytes,
             max_seed_bytes: config.max_seed_bytes,
             env: config.env.clone(),
+            mounts: config.mounts.clone(),
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
@@ -353,6 +355,10 @@ impl RunManager {
     pub fn with_audit_log(mut self, logger: AuditLogger) -> Self {
         self.audit_log = logger;
         self
+    }
+
+    pub fn mounts(&self) -> &[barge_machine::RunMount] {
+        &self.mounts
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1370,7 +1376,7 @@ impl RunManager {
                 name: exec::container_name(&request.request_id, container_phase),
                 host_env: &self.host_env,
                 build_root: &prepared.build_root_path,
-                storage: ContainerStorage::Generic(&places),
+                storage: ContainerStorage::Generic(&places, &self.mounts),
                 offline,
                 mirror_dir: prepared.mirror_dir.as_deref(),
                 exec_helper: &self.exec_helper,

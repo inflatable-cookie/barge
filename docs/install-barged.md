@@ -355,9 +355,28 @@ read). That keeps toolchains, Cargo configuration, warm caches, shared
 Cargo), and newly created top-level Cargo files shared across runs while
 keeping the host `~/.cargo` directory and all `credentials*` files (including
 atomic replacements or new credential-name variants created during a run)
-completely outside the container's mount namespace. For v2, install or
-provision the tools the run needs in the image. The daemon mounts the
-[generic places](knowledge/runs.md#version-2-places-and-phases).
+completely outside the container's mount namespace. For v2, the daemon mounts the
+[generic places](knowledge/runs.md#version-2-places-and-phases) and the operator's
+`runs.mounts` at their host paths. For example, with the Bazzite `barge` account:
+
+```json
+"mounts": [
+  {"path": "/var/lib/barge/.rustup", "writable": false},
+  {"path": "/var/lib/barge/.cargo/bin", "writable": false}
+],
+"env": {
+  "PATH": "/var/lib/barge/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
+  "RUSTUP_HOME": "/var/lib/barge/.rustup"
+}
+```
+
+Put these fields inside `runs` and use the account's actual absolute paths.
+Mounts must exist and cannot overlap the daemon's config or state, the run
+volume, or `/`. They default to read-only and apply to every v2 container phase;
+host runs ignore them. A missing path fails the run. Preinstall pinned toolchains
+for read-only mounts. A writable rustup mount lets runs install toolchains, but
+concurrent runs share that state. Mount only paths whose contents may be exposed
+to run commands.
 
 `barged` passes `--security-opt=label=disable` so enforcing SELinux
 hosts such as Bazzite can access these bind mounts without relabeling host

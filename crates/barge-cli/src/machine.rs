@@ -673,7 +673,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
     let registry = (env.discover)()?;
     let machine = registry.get(&name).map_err(machine_error)?;
     let reached = machine_link(&registry, &machine)?
-        .run(|client| client.state_with_load())
+        .run(|client| client.state_with_runs())
         .map_err(machine_error)?;
     let (state, mode) = (reached.value, reached.path.as_str());
     record_reported(&registry, machine.name(), &state);
@@ -697,6 +697,17 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
             human::age_text(now, state.observed_at_unix_ms),
             human::local_clock(state.observed_at_unix_ms),
         );
+        for mount in &state.run_mounts {
+            println!(
+                "  run mount: {} ({})",
+                mount.path.display(),
+                if mount.writable {
+                    "writable"
+                } else {
+                    "read-only"
+                }
+            );
+        }
         if let Some(pending) = state.pending {
             println!(
                 "  {} pending until {} local ({})",

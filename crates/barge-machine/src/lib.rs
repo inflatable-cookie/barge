@@ -31,7 +31,7 @@ pub use protocol::{
     PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
     PowerResult, PowerState, RunCancelRequest, RunCancelResponse, RunFinishResponse,
     RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
-    RunLogResponse, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
+    RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
     RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
     State,
 };

@@ -2,8 +2,8 @@
 #
 # Provides Linux C/C++/GTK/WebKitGTK/audio/udev/D-Bus/Wayland/X11/OpenSSL
 # development packages, Node.js, Python and cargo-nextest. Rust itself is not
-# installed here: barged bind-mounts the host user's ~/.rustup and ~/.cargo so
-# toolchains and warm caches stay shared across runs.
+# installed here: v1 mounts the host toolchain; v2 can use operator-configured
+# runs.mounts and runs.env to expose host tools.
 #
 # Build:
 #   podman build -t localhost/barge-run:fedora45 packaging/barged/run-image

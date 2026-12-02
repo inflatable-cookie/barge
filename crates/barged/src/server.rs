@@ -1074,6 +1074,7 @@ impl Daemon {
             state = state.with_run_image(self.runs.run_image());
         }
         if include_runs {
+            state.run_mounts = self.runs.mounts().to_vec();
             state.mode = self.runs.mode();
             state.labels = self.runs.labels().to_vec();
             state.power_supported = Some(self.controller.supported());
@@ -1989,6 +1990,10 @@ mod tests {
                 &crate::RunsConfig {
                     enabled: true,
                     mode: Some(barge::run::RunMode::Managed),
+                    mounts: vec![barge_machine::RunMount {
+                        path: "/opt/tools".into(),
+                        writable: false,
+                    }],
                     ..Default::default()
                 },
                 "test".into(),
@@ -2013,13 +2018,20 @@ mod tests {
         };
         let ordinary = get_state("/v1/state?load=1");
         let ordinary: serde_json::Value = serde_json::from_str(&ordinary).unwrap();
-        for field in ["mode", "labels", "power_supported"] {
+        for field in ["mode", "labels", "power_supported", "run_mounts"] {
             assert!(ordinary.get(field).is_none(), "{ordinary}");
         }
         let detailed = get_state("/v1/state?runs=1");
         let detailed: State = serde_json::from_str(&detailed).unwrap();
         assert_eq!(detailed.mode, Some(barge::run::RunMode::Managed));
         assert_eq!(detailed.labels, config.labels);
+        assert_eq!(
+            detailed.run_mounts,
+            vec![barge_machine::RunMount {
+                path: "/opt/tools".into(),
+                writable: false
+            }]
+        );
         assert_eq!(detailed.power_supported, Some(cfg!(target_os = "linux")));
     }
 
