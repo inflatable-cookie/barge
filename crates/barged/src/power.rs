@@ -1037,9 +1037,12 @@ pub(crate) fn idle_reset_in_resume_settle(elapsed: Duration, idle_ms: u64) -> bo
     elapsed_ms.saturating_sub(idle_ms) <= RESUME_SETTLE_MS
 }
 
-/// Two counter readings closer than this describe the same reset.
+/// Resolution of the counter-based reset estimate: an offset this small is
+/// jitter, so it reads as no reset. Two estimates closer than this describe
+/// the same reset. A quarter second keeps early wake resets recordable while
+/// leaving room for read latency.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const WAKE_RESET_TOLERANCE_MS: u64 = 1_000;
+pub(crate) const RESET_RESOLUTION_MS: u64 = 250;
 
 /// Small state seam for tracking the monotonic instant logind reports a resume.
 ///
@@ -1089,9 +1092,11 @@ impl ResumeTracker {
     /// Resolve a resume observation against the counter's latest reset.
     ///
     /// The first reset inside the settle window is taken as the wake, and so
-    /// is any reset within the tolerance of it. A reset later than that is
+    /// is any reset within the resolution of it. A reset later than that is
     /// real input and comes back as `NotSeen`. Readings with no reset since
     /// the resume, or past the window, pass through for the stateless rule.
+    /// A reading only sees the latest reset, so a reset that is followed by
+    /// another before any reading is never seen separately.
     pub(crate) fn settle_idle(
         &mut self,
         observation: ResumeObservation,
@@ -1100,9 +1105,9 @@ impl ResumeTracker {
         let ResumeObservation::Since(elapsed) = observation else {
             return observation;
         };
-        let tolerance = Duration::from_millis(WAKE_RESET_TOLERANCE_MS);
+        let resolution = Duration::from_millis(RESET_RESOLUTION_MS);
         let reset_offset = elapsed.saturating_sub(Duration::from_millis(idle_ms));
-        if reset_offset <= tolerance || reset_offset > Duration::from_millis(RESUME_SETTLE_MS) {
+        if reset_offset <= resolution || reset_offset > Duration::from_millis(RESUME_SETTLE_MS) {
             return observation;
         }
         match self.wake_reset {
@@ -1110,7 +1115,7 @@ impl ResumeTracker {
                 self.wake_reset = Some(reset_offset);
                 observation
             }
-            Some(wake) if reset_offset <= wake + tolerance => observation,
+            Some(wake) if reset_offset <= wake + resolution => observation,
             Some(_) => ResumeObservation::NotSeen,
         }
     }
@@ -2351,6 +2356,64 @@ mod tests {
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(2_000)));
         assert_eq!(tracker.settle_idle(since(5), 0), since(5));
         assert_eq!(tracker.settle_idle(since(9), 0), ResumeObservation::NotSeen);
+    }
+
+    #[test]
+    fn an_early_wake_reset_is_recorded_and_later_input_is_seen() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let since = |millis: u64| ResumeObservation::Since(Duration::from_millis(millis));
+
+        // A wake reset at half a second is recorded, not mistaken for no reset.
+        assert_eq!(tracker.settle_idle(since(500), 0), since(500));
+        // Input ten seconds after resume is later than that wake: input.
+        assert_eq!(
+            tracker.settle_idle(since(10_000), 0),
+            ResumeObservation::NotSeen
+        );
+    }
+
+    #[test]
+    fn a_jitter_sized_offset_does_not_take_the_wake_slot() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let since = |millis: u64| ResumeObservation::Since(Duration::from_millis(millis));
+
+        // An offset within the resolution reads as no reset and records nothing.
+        assert_eq!(tracker.settle_idle(since(200), 0), since(200));
+        // So a real wake reset later on is the first one recorded, not input.
+        assert_eq!(tracker.settle_idle(since(5_000), 0), since(5_000));
+    }
+
+    #[test]
+    fn sampled_reads_follow_the_latest_reset_after_the_wake() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
+
+        // Read at 6 s sees the wake reset at 5 s: absorbed.
+        assert_eq!(tracker.settle_idle(since(6), 1_000), since(6));
+        // Read at 12 s sees a reset at 10 s, later than the wake: input.
+        assert_eq!(
+            tracker.settle_idle(since(12), 2_000),
+            ResumeObservation::NotSeen
+        );
+        // Read at 20 s still sees that input's reset: still input.
+        assert_eq!(
+            tracker.settle_idle(since(20), 10_000),
+            ResumeObservation::NotSeen
+        );
+    }
+
+    #[test]
+    fn a_first_read_after_wake_and_input_cannot_tell_them_apart() {
+        // Residual the counter cannot resolve: a sampler that first reads after
+        // both the wake reset (5 s) and one input (10 s) sees only the latest
+        // reset, which reads as the wake. Planner ruling pending.
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
+        assert_eq!(tracker.settle_idle(since(12), 2_000), since(12));
     }
 
     #[test]

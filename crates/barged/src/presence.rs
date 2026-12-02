@@ -2210,6 +2210,37 @@ mod tests {
     }
 
     #[test]
+    fn an_early_wake_reset_does_not_hide_later_input() {
+        let temp = barge::testing::TempDir::new("barged-presence-early-wake").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_200_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_210_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+
+        // Wake reset half a second after resume: recorded, still idle.
+        clock.advance(500);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // Input ten seconds after resume is later than that wake: active.
+        clock.advance(9_500);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+    }
+
+    #[test]
     fn the_first_reset_inside_the_window_is_taken_as_the_wake() {
         // Ruling-dependent trade-off: a single reset inside the window cannot be
         // told from the wake reset. Only a later reset counts as input.
