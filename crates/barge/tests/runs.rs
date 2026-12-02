@@ -3271,3 +3271,61 @@ fn local_native_refuses_unsupported_fields_and_zero_budget() {
     let err = fixture.barge.run_local(&with_project).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
 }
+
+#[test]
+fn local_native_budget_expiry_kills_descendants() {
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let pid_file = fixture.temp.child("descendant.pid");
+    let pid_tmp = fixture.temp.child("descendant.pid.tmp");
+
+    let mut req = request(&fixture, PlatformConstraint::Local);
+    req.owner = RunOwner::Checkout(checkout);
+    req.budget = Duration::from_millis(350);
+    req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "/bin/sleep 30 & printf '%s' \"$!\" > \"$1\" && /bin/mv \"$1\" \"$2\" && wait".to_owned(),
+        "_".to_owned(),
+        pid_tmp.display().to_string(),
+        pid_file.display().to_string(),
+    ];
+
+    let started = Instant::now();
+    let result = fixture.barge.run_local(&req).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "run_local waited past budget expiry: {elapsed:?}"
+    );
+
+    let pid_text = fs::read_to_string(&pid_file).expect("descendant pid file must exist");
+    let pid: u32 = pid_text.trim().parse().expect("numeric descendant pid");
+    let pid_arg = pid.to_string();
+
+    // Reparenting to init and reaping after SIGKILL can take a brief moment; poll briefly.
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    let mut alive = true;
+    while Instant::now() < reap_deadline {
+        let status = Command::new("kill")
+            .args(["-0", &pid_arg])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        if !status.success() {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if alive {
+        let _ = Command::new("kill").args(["-KILL", &pid_arg]).status();
+    }
+    assert!(
+        !alive,
+        "background descendant {pid} survived local run budget expiry"
+    );
+}

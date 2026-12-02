@@ -1247,6 +1247,7 @@ impl Barge {
         argv: &[String],
         deadline: std::time::Instant,
     ) -> Result<RunOutcome> {
+        use std::os::unix::process::CommandExt;
         use std::process::Command;
         use std::time::{Duration, Instant};
 
@@ -1257,7 +1258,10 @@ impl Barge {
             return Ok(RunOutcome::BudgetExpired);
         }
         let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(work_dir).envs(&request.env);
+        cmd.args(args)
+            .current_dir(work_dir)
+            .envs(&request.env)
+            .process_group(0);
 
         let mut child = match &request.owner {
             RunOwner::Worktree(id) => {
@@ -1277,8 +1281,7 @@ impl Barge {
             }
             let now = Instant::now();
             if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::os::kill_process_group(&mut child);
                 return Ok(RunOutcome::BudgetExpired);
             }
             std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
@@ -1287,23 +1290,12 @@ impl Barge {
 }
 
 fn exit_status_to_outcome(status: std::process::ExitStatus) -> RunOutcome {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(code) = status.code() {
-            return RunOutcome::Exited { code };
-        }
-        if let Some(signal) = status.signal() {
-            return RunOutcome::Signalled { signal };
-        }
-        RunOutcome::Unknown
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        return RunOutcome::Exited { code };
     }
-    #[cfg(not(unix))]
-    {
-        if let Some(code) = status.code() {
-            RunOutcome::Exited { code }
-        } else {
-            RunOutcome::Unknown
-        }
+    if let Some(signal) = status.signal() {
+        return RunOutcome::Signalled { signal };
     }
+    RunOutcome::Unknown
 }

@@ -214,7 +214,7 @@ the daemon lacks `"cwd"`, and older daemons reject unknown fields on
 `POST /v1/runs/start`, so `cwd` is never silently ignored. `Barge::run_local`
 honours `cwd` by resolving it inside the owner's checkout and spawning the
 phases in that directory, enforces `budget` across `prepare` and `command`
-(killing the child as `budget_expired` on expiry), and refuses non-empty
+(killing the child process group as `budget_expired` on expiry), and refuses non-empty
 `outputs` (`outputs_max_bytes`), `secrets`, `container_project` or a zero
 `budget` as usage errors.
 
