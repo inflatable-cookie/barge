@@ -432,8 +432,19 @@ Prepare has network access. Set `command_offline: true` to launch the command
 with Podman's `--network=none`. The daemon refuses this option without
 `runs.image`. Both phases receive the [configured run
 environment](../install-barged.md#run-environment-runsenv) and Git URL
-rewrites. Callers own tool-specific setup, including any Cargo variables and
-preflight commands. See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2).
+rewrites. Callers own tool-specific setup, including cache variables and
+preflight commands. No package caches are baked into the reference run image;
+callers map caches under `$BARGE_SHARED_CACHE_DIR` in both phases (for example
+via an explicit launcher that expands environment variables, the same way Cargo
+maps `CARGO_HOME`):
+
+- `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` (and `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`)
+- `BUN_INSTALL_CACHE_DIR=$BARGE_SHARED_CACHE_DIR/bun`
+- `npm_config_cache=$BARGE_SHARED_CACHE_DIR/npm`
+- For pnpm's content-addressable store, set both `pnpm_config_store_dir=$BARGE_SHARED_CACHE_DIR/pnpm` (pnpm 11+) and `npm_config_store_dir=$BARGE_SHARED_CACHE_DIR/pnpm` (pnpm 10 and earlier), or pass `--store-dir "$BARGE_SHARED_CACHE_DIR/pnpm"` (pnpm does not read `PNPM_STORE_DIR`). Verify with `pnpm store path`
+- `COREPACK_HOME=$BARGE_SHARED_CACHE_DIR/corepack` (so Corepack stores downloaded `pnpm` or `yarn` archives in the shared cache rather than `$HOME`)
+
+See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2).
 
 ### Secrets and Git credential relay
 
