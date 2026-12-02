@@ -20,7 +20,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     match arguments.as_slice() {
         [command] if command == "resolve" => resolve(json, platform),
         [command] if command == "remote" => remote(json, platform),
-        [command] if command == "targets" => targets(json),
+        [command] if command == "targets" && platform.is_none() => targets(json),
         _ if platform.is_some() => Err(Error::usage(
             "--platform applies to run resolve and run remote",
         )),

@@ -2897,6 +2897,7 @@ fn run_targets_view_lists_usable_and_skipped_declarations() {
                                   "vram_gib": 8, "display": true}}
             ],
             "local_container": [
+                {"profile": "future-container", "platforms": ["linux-any"], "future_policy": true},
                 {"profile": "apple-container", "platforms": ["linux-any", "darwin-arm64"]}
             ]
         })
@@ -2926,6 +2927,7 @@ fn run_targets_view_lists_usable_and_skipped_declarations() {
         "run-targets field \"future_field\" needs a newer Barge"
     );
     let local = &targets.local_container_targets()[0];
+    assert_eq!(targets.local_container_targets().len(), 1);
     assert_eq!(local.name(), "apple-container");
     assert_eq!(local.platforms(), ["linux-any", "darwin-arm64"]);
 }

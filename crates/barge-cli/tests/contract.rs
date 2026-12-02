@@ -338,6 +338,7 @@ fn check_run_targets_document() {
                                   "vram_gib": 8, "display": true}}
             ],
             "local_container": [
+                {"profile": "future-container", "platforms": ["linux-any"], "future_policy": true},
                 {"profile": "apple-container", "platforms": ["linux-any", "darwin-arm64"]}
             ]
         })
@@ -375,6 +376,7 @@ fn check_run_targets_document() {
             "note": "run-targets field \"future_field\" needs a newer Barge"
         })
     );
+    assert_eq!(targets["local_container"].as_array().unwrap().len(), 1);
     assert_eq!(
         targets["local_container"][0],
         json!({"name": "apple-container", "platforms": ["linux-any", "darwin-arm64"]})
@@ -1114,7 +1116,7 @@ fn run_resolve_platform_flag_replaces_the_request_platform() {
 #[test]
 fn run_platform_flag_rejects_bad_use_as_usage() {
     let fixture = Fixture::new();
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (
             &["run", "resolve", "--json", "--platform"],
             "needs a platform",
@@ -1137,6 +1139,10 @@ fn run_platform_flag_rejects_bad_use_as_usage() {
         ),
         (
             &["run", "status", "--platform", "any"],
+            "--platform applies to",
+        ),
+        (
+            &["run", "targets", "--platform", "linux-x86_64"],
             "--platform applies to",
         ),
     ];

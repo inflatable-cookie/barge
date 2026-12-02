@@ -473,21 +473,21 @@ impl Targets {
                 note: candidate.note.clone(),
             })
             .collect();
-        let local_container = self
-            .local_container
-            .iter()
-            .map(|target| {
-                validate_name("container profile", &target.profile)
-                    .map_err(|error| invalid(&path, error))?;
-                for platform in &target.platforms {
-                    container_platform(platform).map_err(|error| invalid(&path, error))?;
-                }
-                Ok(LocalContainerTargetView {
-                    name: target.profile.clone(),
-                    platforms: target.platforms.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut local_container = Vec::new();
+        for target in &self.local_container {
+            validate_name("container profile", &target.profile)
+                .map_err(|error| invalid(&path, error))?;
+            for platform in &target.platforms {
+                container_platform(platform).map_err(|error| invalid(&path, error))?;
+            }
+            if target.unknown_field().is_some() {
+                continue;
+            }
+            local_container.push(LocalContainerTargetView {
+                name: target.profile.clone(),
+                platforms: target.platforms.clone(),
+            });
+        }
 
         Ok(RunTargetsView {
             remote,
