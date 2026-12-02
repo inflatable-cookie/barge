@@ -106,8 +106,30 @@ pub(crate) fn stop_unit(host: &HostEnv, unit: &str) {
         .status();
 }
 
-/// Whether `unit` is active. An error means systemctl could not say.
-pub(crate) fn unit_active(host: &HostEnv, unit: &str) -> std::result::Result<bool, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UnitActiveError {
+    Missing { unit: String },
+    CouldNotReport(String),
+}
+
+impl std::fmt::Display for UnitActiveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { unit } => write!(
+                formatter,
+                "systemd no longer knows run unit {unit} (systemctl is-active exit 4)"
+            ),
+            Self::CouldNotReport(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+/// Whether `unit` is active. Exit 4 distinguishes a missing unit from a failed
+/// query, so a caller that stopped it can account for `--collect`.
+pub(crate) fn unit_active(
+    host: &HostEnv,
+    unit: &str,
+) -> std::result::Result<bool, UnitActiveError> {
     if !host.transient_units {
         return Ok(false);
     }
@@ -117,11 +139,18 @@ pub(crate) fn unit_active(host: &HostEnv, unit: &str) -> std::result::Result<boo
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|error| format!("cannot run systemctl: {error}"))?;
+        .map_err(|error| {
+            UnitActiveError::CouldNotReport(format!("cannot run systemctl: {error}"))
+        })?;
     match status.code() {
         Some(0) => Ok(true),
         Some(3) => Ok(false),
-        other => Err(format!("systemctl could not report on {unit}: {other:?}")),
+        Some(4) => Err(UnitActiveError::Missing {
+            unit: unit.to_string(),
+        }),
+        other => Err(UnitActiveError::CouldNotReport(format!(
+            "systemctl could not report on {unit}: {other:?}"
+        ))),
     }
 }
 
@@ -260,7 +289,7 @@ pub(crate) fn reconcile_leftovers(
 /// Fail when any barge run unit is still active.
 fn ensure_no_run_units_active(host: &HostEnv) -> std::result::Result<(), String> {
     for unit in run_units(host)? {
-        if unit_active(host, &unit)? {
+        if unit_active(host, &unit).map_err(|error| error.to_string())? {
             return Err(format!("leftover run unit {unit} is still active"));
         }
     }
@@ -443,11 +472,15 @@ case "$2" in
         i=$((i + 1))
       done
     fi
+    touch "$state/stopped-after-stop"
+    if [ -f "$state/collect-after-stop" ]; then rm -f "$pidfile"; fi
     exit 0
     ;;
   is-active)
     pidfile="$state/units/$last.pid"
     if [ -f "$pidfile" ] && alive "$(cat "$pidfile")"; then exit 0; fi
+    if [ -f "$state/active-after-stop" ] && [ -f "$state/stopped-after-stop" ]; then exit 0; fi
+    if [ -f "$state/collect-after-stop" ]; then exit 4; fi
     exit 3
     ;;
 esac
@@ -613,6 +646,30 @@ mod tests {
             transient_units: true,
         };
         (host, state)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unit_active_distinguishes_a_collected_unit_from_a_query_failure() {
+        let temp = barge::testing::TempDir::new("barged-collected-unit").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        let unit = "barge-run-cmd-collected.service";
+        std::fs::write(state.join("collect-after-stop"), "").expect("collect marker");
+
+        stop_unit(&host, unit);
+
+        assert_eq!(
+            unit_active(&host, unit),
+            Err(UnitActiveError::Missing {
+                unit: unit.to_string()
+            })
+        );
+
+        std::fs::write(state.join("manager-down"), "").expect("manager-down marker");
+        assert!(matches!(
+            unit_active(&host, unit),
+            Err(UnitActiveError::CouldNotReport(_))
+        ));
     }
 
     #[cfg(unix)]

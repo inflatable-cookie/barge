@@ -1,0 +1,1 @@
+After successful cleanup, cancelled and budget-expired image runs keep their requested outcome even when systemd collects the stopped unit; unexpected unit exits without a command status report as infrastructure failures.
