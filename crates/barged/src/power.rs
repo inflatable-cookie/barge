@@ -11,8 +11,6 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -551,6 +549,7 @@ impl PowerController {
 #[cfg(target_os = "linux")]
 struct Notices {
     log: Mutex<Vec<Notice>>,
+    resume: Mutex<ResumeTracker>,
     /// Signalled when a notice or a barrier is recorded, or the stream ends.
     changed: Condvar,
     /// Set when the stream ends. Notices from a lost subscription cannot be
@@ -594,31 +593,37 @@ impl Notices {
         let (Some(interface), Some(member)) = (header.interface(), header.member()) else {
             return;
         };
-        let notice =
-            match (interface.as_str(), member.as_str()) {
-                (LOGIND_MANAGER, "PrepareForSleep") => message
-                    .body()
-                    .deserialize::<bool>()
-                    .ok()
-                    .map(|starting| Notice::Logind {
+        let notice = match (interface.as_str(), member.as_str()) {
+            (LOGIND_MANAGER, "PrepareForSleep") => {
+                message.body().deserialize::<bool>().ok().map(|starting| {
+                    let monotonic = (!starting)
+                        .then(|| clock_time(libc::CLOCK_MONOTONIC))
+                        .flatten();
+                    self.resume
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observe_prepare_for_sleep(starting, monotonic);
+                    Notice::Logind {
                         action: PowerActionKind::Sleep,
                         starting,
-                    }),
-                (LOGIND_MANAGER, "PrepareForShutdown") => message
-                    .body()
-                    .deserialize::<bool>()
-                    .ok()
-                    .map(|starting| Notice::Logind {
-                        action: PowerActionKind::Shutdown,
-                        starting,
-                    }),
-                (BARRIER_INTERFACE, BARRIER_MEMBER) => message
-                    .body()
-                    .deserialize::<u64>()
-                    .ok()
-                    .map(Notice::Barrier),
-                _ => None,
-            };
+                    }
+                })
+            }
+            (LOGIND_MANAGER, "PrepareForShutdown") => message
+                .body()
+                .deserialize::<bool>()
+                .ok()
+                .map(|starting| Notice::Logind {
+                    action: PowerActionKind::Shutdown,
+                    starting,
+                }),
+            (BARRIER_INTERFACE, BARRIER_MEMBER) => message
+                .body()
+                .deserialize::<u64>()
+                .ok()
+                .map(Notice::Barrier),
+            _ => None,
+        };
         if let Some(notice) = notice {
             self.record(notice);
         }
@@ -667,6 +672,13 @@ impl Notices {
     fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
         notices_since(&self.lock(), base, action)
     }
+
+    fn resume_observation(&self, monotonic: Duration) -> ResumeObservation {
+        self.resume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observation(monotonic)
+    }
 }
 
 /// The live subscription, if there is one. A lost one is replaced by the next
@@ -704,6 +716,7 @@ fn subscribe() -> Result<Arc<Notices>> {
     let messages = zbus::blocking::MessageIterator::from(&connection);
     let notices = Arc::new(Notices {
         log: Mutex::new(Vec::new()),
+        resume: Mutex::new(ResumeTracker::default()),
         changed: Condvar::new(),
         lost: AtomicBool::new(false),
         connection,
@@ -779,8 +792,18 @@ impl PowerTransition for LogindTransition {
 
 /// Linux's power backend: logind over the system bus.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Logind;
+
+#[cfg(target_os = "linux")]
+impl Default for Logind {
+    fn default() -> Self {
+        // Start following sleep notices with the backend, before the first load
+        // request can arrive after the machine resumes.
+        let _ = notices();
+        Self
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl PowerBackend for Logind {
@@ -953,29 +976,29 @@ pub(crate) enum ResumeObservation {
     Since(Duration),
 }
 
-/// Small state seam for recognizing suspend time from the two Linux clocks.
+/// Small state seam for tracking the monotonic instant logind reports a resume.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ResumeTracker {
-    previous_suspended: Option<Duration>,
     resumed_at: Option<Duration>,
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 impl ResumeTracker {
-    /// Record the current CLOCK_BOOTTIME and CLOCK_MONOTONIC readings.
-    pub(crate) fn observe(&mut self, boottime: Duration, monotonic: Duration) -> ResumeObservation {
-        let suspended = boottime.saturating_sub(monotonic);
-        let Some(previous) = self.previous_suspended else {
-            self.previous_suspended = Some(suspended);
-            return ResumeObservation::NotSeen;
-        };
-        if suspended > previous {
-            self.previous_suspended = Some(suspended);
-            self.resumed_at = Some(monotonic);
-        } else {
-            self.previous_suspended = Some(previous.max(suspended));
+    /// Record the monotonic timestamp only for logind's end-of-sleep notice.
+    pub(crate) fn observe_prepare_for_sleep(
+        &mut self,
+        starting: bool,
+        monotonic: Option<Duration>,
+    ) {
+        if !starting {
+            if let Some(monotonic) = monotonic {
+                self.resumed_at = Some(monotonic);
+            }
         }
+    }
+
+    pub(crate) fn observation(&self, monotonic: Duration) -> ResumeObservation {
         self.resumed_at
             .map(|resumed| ResumeObservation::Since(monotonic.saturating_sub(resumed)))
             .unwrap_or(ResumeObservation::NotSeen)
@@ -983,25 +1006,14 @@ impl ResumeTracker {
 }
 
 #[cfg(target_os = "linux")]
-static RESUME_TRACKER: OnceLock<Mutex<ResumeTracker>> = OnceLock::new();
-
-#[cfg(target_os = "linux")]
 fn system_resume_observation() -> ResumeObservation {
-    let Some(monotonic_before) = clock_time(libc::CLOCK_MONOTONIC) else {
+    let Ok(notices) = notices() else {
         return ResumeObservation::Unavailable;
     };
-    let Some(boottime) = clock_time(libc::CLOCK_BOOTTIME) else {
+    let Some(monotonic) = clock_time(libc::CLOCK_MONOTONIC) else {
         return ResumeObservation::Unavailable;
     };
-    let Some(monotonic_after) = clock_time(libc::CLOCK_MONOTONIC) else {
-        return ResumeObservation::Unavailable;
-    };
-    let monotonic = monotonic_before + monotonic_after.saturating_sub(monotonic_before) / 2;
-    let tracker = RESUME_TRACKER.get_or_init(|| Mutex::new(ResumeTracker::default()));
-    let mut tracker = tracker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    tracker.observe(boottime, monotonic)
+    notices.resume_observation(monotonic)
 }
 
 #[cfg(target_os = "linux")]
@@ -2136,20 +2148,44 @@ mod tests {
     }
 
     #[test]
-    fn resume_tracker_detects_only_growth_in_suspended_time() {
+    fn resume_tracker_uses_the_logind_resume_instant() {
         let mut tracker = ResumeTracker::default();
         assert_eq!(
-            tracker.observe(Duration::from_secs(1_000), Duration::from_secs(1_000)),
+            tracker.observation(Duration::from_secs(1_000)),
             ResumeObservation::NotSeen
         );
+        tracker.observe_prepare_for_sleep(true, Some(Duration::from_secs(1_000)));
         assert_eq!(
-            tracker.observe(Duration::from_secs(1_060), Duration::from_secs(1_000)),
-            ResumeObservation::Since(Duration::ZERO)
+            tracker.observation(Duration::from_secs(1_001)),
+            ResumeObservation::NotSeen
         );
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
         assert_eq!(
-            tracker.observe(Duration::from_secs(1_075), Duration::from_secs(1_015)),
-            ResumeObservation::Since(Duration::from_secs(15))
+            tracker.observation(Duration::from_secs(1_016)),
+            ResumeObservation::Since(Duration::from_secs(16))
         );
+        // Clock read jitter cannot invent a resume: only logind's end-of-sleep
+        // notice changes the tracker.
+        assert_eq!(
+            tracker.observation(Duration::from_secs(1_017)),
+            ResumeObservation::Since(Duration::from_secs(17))
+        );
+    }
+
+    #[test]
+    fn input_before_the_first_post_resume_read_still_counts_as_activity() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        let resume = tracker.observation(Duration::from_secs(1_016));
+        let session = classify_session(
+            Some("wayland"),
+            Some(true),
+            Some(false),
+            Some(6_000),
+            resume,
+        );
+        assert_eq!(session.activity, SessionActivity::Active);
+        assert_eq!(session.source, UserActivitySource::IdleMonitor);
     }
 
     #[test]
