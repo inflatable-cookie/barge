@@ -1468,7 +1468,7 @@ fn refuses_env_override_and_concurrent_same_slot() {
 }
 
 #[test]
-fn run_git_config_rewrite_supports_a_local_file_url() {
+fn run_git_https_rewrites_apply_and_preserve_caller_config() {
     let server = TestServer::start(true, 604_800, None);
     let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
     let repo = "https://example.invalid/git-rewrite-run.git";
@@ -1485,8 +1485,7 @@ fn run_git_config_rewrite_supports_a_local_file_url() {
             "ssh://git@local.test/".to_string(),
         ),
     ]);
-    // This local-only rewrite proves the executor merges caller Git config
-    // before adding its own host rewrites, without contacting a network host.
+    // The local-only rewrite proves the executor preserves caller Git config.
     let local_git_url = format!("ssh://git@local.test{}", fixture.dir.display());
     let request = RunStartRequest::new(
         "git-rewrite-run",
@@ -1494,10 +1493,16 @@ fn run_git_config_rewrite_supports_a_local_file_url() {
         fixture.head.clone(),
         fixture.tree.clone(),
         vec![
-            "git".to_string(),
-            "ls-remote".to_string(),
+            "sh".to_string(),
+            "-ec".to_string(),
+            "git remote add ssh-url ssh://git@github.com/rust-lang/log; \
+             git remote add scp-url git@github.com:rust-lang/log; \
+             test \"$(git remote get-url ssh-url)\" = https://github.com/rust-lang/log; \
+             test \"$(git remote get-url scp-url)\" = https://github.com/rust-lang/log; \
+             git ls-remote \"$1\" HEAD"
+                .to_string(),
+            "sh".to_string(),
             local_git_url,
-            "HEAD".to_string(),
         ],
         env,
         10_000,
