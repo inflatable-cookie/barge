@@ -51,6 +51,8 @@ pub(super) struct LeaseRecord {
     pub(super) checkout_location: Option<CheckoutLocation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) display: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cwd: Option<String>,
 }
 
 pub(super) enum Unavailable {
@@ -101,6 +103,8 @@ impl MachineState {
                     .owner
                     .validate()
                     .map_err(|error| invalid(error.to_string()))?;
+                super::validate_cwd(lease.cwd.as_deref())
+                    .map_err(|error| invalid(error.to_string()))?;
             }
         }
         if records
@@ -123,6 +127,8 @@ impl MachineState {
             lease
                 .owner
                 .validate()
+                .map_err(|error| invalid(error.to_string()))?;
+            super::validate_cwd(lease.cwd.as_deref())
                 .map_err(|error| invalid(error.to_string()))?;
         }
         Ok(records)

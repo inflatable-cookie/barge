@@ -453,14 +453,16 @@ fn check_remote_run_documents(
             "owner":request["owner"],"ended":null
         }])
     );
-    assert_eq!(
-        active["data"]["machine_holds"],
-        json!([{"machine":"build-pc","reason":"gaming"}])
-    );
+    let lease_id = lease.id().to_owned();
     drop(lease);
     assert_eq!(
         status()["data"]["machine_leases"][0]["ended"],
         "hold_released"
+    );
+    barge.machine_return(&lease_id).unwrap();
+    assert_eq!(
+        active["data"]["machine_holds"],
+        json!([{"machine":"build-pc","reason":"gaming"}])
     );
     let released = parse_document(&fixture.json(&["machine", "release", "build-pc"]));
     assert_eq!(
@@ -468,6 +470,34 @@ fn check_remote_run_documents(
         json!({"schema":"barge.machine-released/1","data":{"machine_id":"build-pc"}})
     );
     assert_eq!(status()["data"]["machine_holds"], json!([]));
+
+    // With `cwd` set on the request, run status shows `cwd` in both JSON and human output.
+    let mut cwd_request = requested.clone();
+    cwd_request.cwd = Some("crates/app".to_owned());
+    let Resolution::Remote {
+        lease: cwd_lease, ..
+    } = barge.run_resolve(&cwd_request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected a machine lease for cwd request");
+    };
+    let cwd_lease_id = cwd_lease.id().to_owned();
+    let cwd_status = status();
+    let cwd_entry = cwd_status["data"]["machine_leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == cwd_lease_id)
+        .expect("cwd lease in status");
+    assert_eq!(cwd_entry["cwd"], "crates/app");
+    let human_status = fixture.run(&["run", "status"]);
+    assert!(human_status.status.success(), "{}", stderr(&human_status));
+    assert!(
+        stdout(&human_status).contains("crates/app"),
+        "expected cwd in human status: {}",
+        stdout(&human_status)
+    );
+    drop(cwd_lease);
+    barge.machine_return(&cwd_lease_id).unwrap();
 }
 
 #[test]
@@ -1144,6 +1174,108 @@ fn run_platform_flag_rejects_bad_use_as_usage() {
         (
             &["run", "targets", "--platform", "linux-x86_64"],
             "--platform applies to",
+        ),
+    ];
+    for (arguments, message) in cases {
+        let output = fixture.run(arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(
+            stderr(&output).contains(message),
+            "{arguments:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn run_cwd_flag_sets_overrides_and_rejects_bad_use_as_usage() {
+    let fixture = Fixture::new();
+    let (port, _) = stub_daemon_routes(vec![(
+        "/v1/state",
+        200,
+        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","mode":"managed"}"#,
+    )]);
+    register_machine(&fixture, port);
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    fs::write(
+        fixture.state.join("run-targets.json"),
+        json!({"remote": [{"machine": "pc", "platform": platform, "max": 1}]}).to_string(),
+    )
+    .unwrap();
+
+    // Without cwd (or when `--cwd .` overrides JSON cwd to None), the old stub
+    // daemon without `"cwd"` capability is eligible.
+    let with_cwd = json!({
+        "platform": "any",
+        "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+        "command": ["check"],
+        "cwd": "crates/app",
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": {"checkout": fixture.home}
+    });
+    let skipped = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json"],
+        &with_cwd.to_string(),
+    );
+    assert!(skipped.status.success(), "{}", stderr(&skipped));
+    assert_eq!(
+        parse_document(&skipped)["data"]["resolution"]["kind"],
+        "denied"
+    );
+
+    let cleared = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--cwd", "."],
+        &with_cwd.to_string(),
+    );
+    assert!(cleared.status.success(), "{}", stderr(&cleared));
+    assert_eq!(
+        parse_document(&cleared)["data"]["resolution"]["kind"],
+        "remote"
+    );
+
+    // `--cwd=crates/app` sets cwd when omitted from JSON, causing skip on the old daemon.
+    let without_cwd = json!({
+        "platform": "any",
+        "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+        "command": ["check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": {"checkout": fixture.home}
+    });
+    let set_by_flag = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--cwd=crates/app"],
+        &without_cwd.to_string(),
+    );
+    assert!(set_by_flag.status.success(), "{}", stderr(&set_by_flag));
+    let res = &parse_document(&set_by_flag)["data"]["resolution"];
+    assert_eq!(res["kind"], "denied");
+    assert!(
+        res["why"]
+            .as_str()
+            .unwrap()
+            .contains("cwd needs a newer barged"),
+        "{res}"
+    );
+
+    let cases: [(&[&str], &str); 5] = [
+        (&["run", "resolve", "--json", "--cwd"], "needs a path"),
+        (
+            &["run", "resolve", "--json", "--cwd", "a", "--cwd", "b"],
+            "given once",
+        ),
+        (
+            &["run", "resolve", "--json", "--cwd", "../escape"],
+            "must not contain '..'",
+        ),
+        (&["run", "remote", "--json", "--cwd", ".git"], ".git"),
+        (
+            &["run", "status", "--cwd", "crates/app"],
+            "--cwd applies to",
         ),
     ];
     for (arguments, message) in cases {

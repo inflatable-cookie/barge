@@ -389,11 +389,13 @@ pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBu
 
 /// Resolve daemon policy into engine-neutral settings. Entries that cannot
 /// round-trip through Podman's env file go through the exec helper instead.
+#[allow(clippy::too_many_arguments)]
 fn build_container_spec(
     container: &ContainerRun<'_>,
     exec_helper: &Path,
     status_path: &Path,
     checkout_dir: &Path,
+    work_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
 ) -> Result<(ContainerSpec, BTreeMap<String, String>)> {
@@ -485,7 +487,7 @@ fn build_container_spec(
         argv: command,
         mounts,
         env: engine_env.into(),
-        workdir: Some(checkout_dir.to_path_buf()),
+        workdir: Some(work_dir.to_path_buf()),
         network: if container.offline {
             Network::None
         } else {
@@ -991,14 +993,17 @@ pub(crate) fn append_git_config(
 /// `budget` and `cancelled`.
 pub(crate) fn check_toolchain(
     checkout_dir: &Path,
+    work_dir: &Path,
     command: &[String],
     env: &BTreeMap<String, String>,
     budget: Duration,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
 ) -> std::result::Result<Option<String>, ToolchainFailure> {
-    let has_toolchain_file = checkout_dir.join("rust-toolchain.toml").exists()
-        || checkout_dir.join("rust-toolchain").exists();
+    let has_toolchain_file = work_dir.ancestors().any(|dir| {
+        dir.starts_with(checkout_dir)
+            && (dir.join("rust-toolchain.toml").exists() || dir.join("rust-toolchain").exists())
+    });
     let is_rust_command = command
         .first()
         .and_then(|arg| Path::new(arg).file_name())
@@ -1019,13 +1024,15 @@ pub(crate) fn check_toolchain(
     let err_capture = Arc::clone(&stderr_buf);
     let probe_argv = vec!["rustc".to_string(), "--version".to_string()];
 
-    let outcome = run_command(
+    let outcome = run_command_with_redaction(
         checkout_dir,
+        work_dir,
         &probe_argv,
         env,
         budget,
         cancelled,
         container,
+        None,
         move |stream, bytes| match stream {
             RunOutputStream::Stdout => {
                 out_capture
@@ -1094,6 +1101,7 @@ where
 {
     run_command_with_redaction(
         checkout_dir,
+        checkout_dir,
         argv,
         env,
         budget,
@@ -1104,11 +1112,13 @@ where
     )
 }
 
-/// Like [`run_command`], redacting any registered secret values across pipe
-/// read boundaries from stdout, stderr and infrastructure failure messages.
+/// Like [`run_command`], setting the working directory to `work_dir` (inside
+/// `checkout_dir`) and redacting any registered secret values across pipe read
+/// boundaries from stdout, stderr and infrastructure failure messages.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_command_with_redaction<F>(
     checkout_dir: &Path,
+    work_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
     budget: Duration,
@@ -1122,6 +1132,7 @@ where
 {
     let outcome = run_command_inner(
         checkout_dir,
+        work_dir,
         argv,
         env,
         budget,
@@ -1144,6 +1155,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn run_command_inner<F>(
     checkout_dir: &Path,
+    work_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
     budget: Duration,
@@ -1204,22 +1216,29 @@ where
                     };
                 }
             };
-            let prepared =
-                build_container_spec(spec, &helper_path, &status_path, checkout_dir, argv, env)
-                    .and_then(|(container, helper_env)| {
-                        let engine = transient::engine(spec.host_env);
-                        // Barged stops and verifies the container before killing its client.
-                        let timeout = budget.saturating_add(REAP_TIMEOUT);
-                        if helper_env.is_empty() {
-                            engine.run(&container, timeout)
-                        } else {
-                            let input = stage_helper_env(&helper_env).map_err(|error| {
-                                Error::new(format!("cannot stage helper environment: {error}"))
-                            })?;
-                            engine.run_with_input(&container, timeout, input)
-                        }
-                        .map_err(|error| Error::new(error.to_string()))
-                    });
+            let prepared = build_container_spec(
+                spec,
+                &helper_path,
+                &status_path,
+                checkout_dir,
+                work_dir,
+                argv,
+                env,
+            )
+            .and_then(|(container, helper_env)| {
+                let engine = transient::engine(spec.host_env);
+                // Barged stops and verifies the container before killing its client.
+                let timeout = budget.saturating_add(REAP_TIMEOUT);
+                if helper_env.is_empty() {
+                    engine.run(&container, timeout)
+                } else {
+                    let input = stage_helper_env(&helper_env).map_err(|error| {
+                        Error::new(format!("cannot stage helper environment: {error}"))
+                    })?;
+                    engine.run_with_input(&container, timeout, input)
+                }
+                .map_err(|error| Error::new(error.to_string()))
+            });
             let invocation = match prepared {
                 Ok(invocation) => invocation,
                 Err(error) => {
@@ -1235,7 +1254,7 @@ where
         None => {
             let mut cmd = Command::new(program);
             cmd.args(args)
-                .current_dir(checkout_dir)
+                .current_dir(work_dir)
                 .env_clear()
                 .envs(env);
             (
@@ -1444,16 +1463,25 @@ mod tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_podman_run_args(
         container: &ContainerRun<'_>,
         exec_helper: &Path,
         status_path: &Path,
         checkout_dir: &Path,
+        work_dir: &Path,
         argv: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<Invocation> {
-        let (spec, helper_env) =
-            build_container_spec(container, exec_helper, status_path, checkout_dir, argv, env)?;
+        let (spec, helper_env) = build_container_spec(
+            container,
+            exec_helper,
+            status_path,
+            checkout_dir,
+            work_dir,
+            argv,
+            env,
+        )?;
         assert!(helper_env.is_empty());
         Podman::from_process()
             .run(&spec, Duration::from_secs(1))
@@ -1643,6 +1671,7 @@ mod tests {
             &helper,
             &status,
             &checkout,
+            &checkout,
             &[],
             &BTreeMap::new(),
         )
@@ -1663,6 +1692,7 @@ mod tests {
             &container,
             &helper,
             &status,
+            &checkout,
             &checkout,
             &[],
             &BTreeMap::new()
@@ -1742,6 +1772,7 @@ mod tests {
             &container,
             &helper,
             &status_path,
+            &checkout_dir,
             &checkout_dir,
             &argv,
             &run_env,
@@ -1841,6 +1872,7 @@ mod tests {
             &helper,
             &status_path,
             &checkout_dir,
+            &checkout_dir,
             &argv,
             &run_env,
         )
@@ -1920,6 +1952,7 @@ mod tests {
             &container,
             &helper,
             &status_path,
+            &checkout_dir,
             &checkout_dir,
             &["true".to_string()],
             &run_env,
@@ -2784,5 +2817,76 @@ exit 0
             ),
             other => panic!("expected infrastructure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn podman_run_args_use_work_dir_while_mounting_checkout_root() {
+        use barge::{Barge, FakeOs, VolumeRegistration};
+
+        let temp = TempDir::new("barged-podman-cwd").expect("temp dir");
+        let volume = temp.child("volume");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        let work_dir = checkout_dir.join("crates/app");
+        for path in [&volume, &work_dir] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let os = Arc::new(FakeOs::with_volume(
+            &volume,
+            "11111111-2222-3333-4444-555555555555",
+            50 << 30,
+        ));
+        let barge =
+            Barge::open_with(temp.child("state"), os, Arc::new(barge::SystemClock::new())).unwrap();
+        barge
+            .register_volume(
+                VolumeRegistration::new("Builds", &volume)
+                    .reserve_bytes(1 << 30)
+                    .floor_bytes(64 << 20),
+            )
+            .unwrap();
+        let places = RunPlaces::create(&barge, "Builds", &build_root)
+            .unwrap_or_else(|error| panic!("{}", error.reason));
+        let host = host_env(&temp);
+        let helper = temp.child("helper");
+        let status = temp.child("status");
+        let container = ContainerRun {
+            image: "image",
+            name: "test-cwd".into(),
+            host_env: &host,
+            build_root: &build_root,
+            storage: ContainerStorage::Generic(&places, &[]),
+            offline: false,
+            mirror_dir: None,
+            exec_helper: &helper,
+            cred_socket: None,
+            secrets_dir: None,
+        };
+        let invocation = build_podman_run_args(
+            &container,
+            &helper,
+            &status,
+            &checkout_dir,
+            &work_dir,
+            &["pwd".into()],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let args: Vec<String> = invocation
+            .arguments()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        let workdir_pos = args.iter().position(|a| a == "--workdir").unwrap();
+        assert_eq!(args[workdir_pos + 1], work_dir.to_string_lossy());
+        assert!(
+            args.windows(2).any(|pair| {
+                pair == [
+                    "--volume",
+                    &format!("{}:{}", checkout_dir.display(), checkout_dir.display()),
+                ]
+            }),
+            "expected checkout root to be mounted, got {args:?}"
+        );
     }
 }

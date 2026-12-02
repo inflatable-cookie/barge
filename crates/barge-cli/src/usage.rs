@@ -81,9 +81,9 @@ usage: barge container status [--json]
 usage: barge container return [--json] <id>
   container return <id>                 release a lease after stopping its stack
 usage: barge run <command>
-usage: barge run resolve [--json] [--platform PLATFORM]
+usage: barge run resolve [--json] [--platform PLATFORM] [--cwd PATH]
   run resolve                           preview placement for a JSON request on stdin
-usage: barge run remote [--json] [--platform PLATFORM]
+usage: barge run remote [--json] [--platform PLATFORM] [--cwd PATH]
   run remote                            run a JSON request from stdin on a remote machine
 usage: barge run targets [--json]
   run targets                           show declared run targets
@@ -409,11 +409,11 @@ mod tests {
             (&["run"], "usage: barge run <command>"),
             (
                 &["run", "resolve"],
-                "usage: barge run resolve [--json] [--platform PLATFORM]",
+                "usage: barge run resolve [--json] [--platform PLATFORM] [--cwd PATH]",
             ),
             (
                 &["run", "remote"],
-                "usage: barge run remote [--json] [--platform PLATFORM]",
+                "usage: barge run remote [--json] [--platform PLATFORM] [--cwd PATH]",
             ),
             (&["run", "targets"], "usage: barge run targets [--json]"),
             (&["run", "log"], "usage: barge run log <ref>"),

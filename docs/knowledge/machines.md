@@ -428,9 +428,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   Internal source sync Git operations receive `HOME`, the system `PATH`,
   `USER` and `GIT_TERMINAL_PROMPT=0`.
 - **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
-  when enabled, operator `labels` when present, and `power_supported`.
-  The additive fields are omitted from ordinary state. The [placement
-  rules](runs.md#resolution-order) define how requests use labels.
+  when enabled, operator `labels` when present, `power_supported`,
+  `sealing_public_key`, `run_mounts`, and `run_capabilities` (advertising
+  `"cwd"` when runs are enabled). The additive fields are omitted from ordinary
+  state. The [placement rules](runs.md#resolution-order) define how requests
+  use labels and `run_capabilities`.
 - **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
   phases, `barged` rewrites both
   `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
@@ -542,10 +544,12 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    limit and return `503 service_unavailable` above it.
 3. `POST /v1/runs/start` enforces slot exclusivity (refusing a second concurrent
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
-   area root exclusively, checks out `base`, applies any staged patch with
-   `git apply --index`, rejects submodules (`.gitmodules` or gitlink entries)
-   and Git LFS pointers as `Infrastructure` at `Syncing`, and verifies `HEAD`
-   plus `git write-tree` matches `expected_tree`. The start response advertises
+   area root exclusively, validates any relative `cwd`, checks out `base`,
+   applies any staged patch with `git apply --index`, rejects submodules
+   (`.gitmodules` or gitlink entries) and Git LFS pointers as `Infrastructure` at
+   `Syncing`, verifies `HEAD` plus `git write-tree` matches `expected_tree`,
+   and resolves `cwd` in the materialised checkout (refusing missing paths,
+   non-directories, symlink escapes and `.git`). The start response advertises
    stream keepalives with `x-barge-run-keepalive: 15`.
 4. `GET /v1/runs/<id>/stream` streams stage changes (`Syncing`, `Toolchain`,
    `Fetching`, `Running`), live stdout/stderr chunks and the terminal `Finished` event as

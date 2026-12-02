@@ -2,6 +2,7 @@
 //! executes a local resolution and records its result.
 
 mod capacity;
+mod cwd;
 mod display;
 mod display_choice;
 mod machine_state;
@@ -13,7 +14,7 @@ mod targets;
 mod wait;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use self::wait::{Queue, Waiter};
 
 pub use crate::container::ContainerOwner as RunOwner;
 pub use capacity::{HostCapacity, HostReservation};
+pub use cwd::{resolve_cwd, validate_cwd, MAX_CWD_BYTES};
 pub use display::{
     DefaultDisplay, DisplayChoice, DisplayLease, DisplayLock, DisplayUnavailable, LockState,
     OperatorChoice,
@@ -146,6 +148,9 @@ pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare: Option<Vec<String>>,
     pub command: Vec<String>,
+    /// Working directory inside the checkout, relative with `/` separators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Version 2 only. Disable networking for the remote command in Podman.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_offline: bool,
@@ -177,6 +182,13 @@ impl RunRequest {
         self.platform = requirement.platform;
         self.needs.merge(&requirement.needs);
     }
+
+    /// Set or clear the checkout-relative working directory after validating
+    /// and normalising `.` and empty values to `None`.
+    pub fn set_cwd(&mut self, cwd: Option<&str>) -> Result<()> {
+        self.cwd = validate_cwd(cwd)?;
+        Ok(())
+    }
 }
 
 /// The request as it arrives on the wire. Its `platform` may carry need
@@ -193,6 +205,8 @@ struct RunRequestWire {
     #[serde(default)]
     prepare: Option<Vec<String>>,
     command: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
     #[serde(default)]
     command_offline: bool,
     #[serde(default)]
@@ -221,6 +235,7 @@ impl From<RunRequestWire> for RunRequest {
             version: wire.version,
             prepare: wire.prepare,
             command: wire.command,
+            cwd: wire.cwd.filter(|value| !value.is_empty() && value != "."),
             command_offline: wire.command_offline,
             env: wire.env,
             budget: wire.budget,
@@ -506,6 +521,9 @@ pub struct RunResult {
     pub tree: String,
     pub toolchain: Option<String>,
     pub command: Vec<String>,
+    /// Working directory inside the checkout, when set on the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub started_ms: u64,
     pub finished_ms: u64,
     pub waking_ms: Option<u64>,
@@ -699,6 +717,7 @@ impl Barge {
         probe: &dyn RemoteStateProbe,
         capacity: Option<&dyn HostCapacity>,
     ) -> Result<Resolution> {
+        let _ = validate_cwd(request.cwd.as_deref())?;
         if request.platform == PlatformConstraint::Local {
             return self.resolve_local(request, wait, progress, lock, choice);
         }
@@ -891,6 +910,7 @@ impl Barge {
         choice: &dyn OperatorChoice,
         probe: &dyn RemoteStateProbe,
     ) -> Result<RunPreview> {
+        let _ = validate_cwd(request.cwd.as_deref())?;
         if request.platform == PlatformConstraint::Local {
             return self.preview_local(request, lock, choice);
         }
@@ -1128,5 +1148,110 @@ impl Barge {
             None => DenyReason::NoMatchingPlatform,
         };
         Ok(FallbackPlacement::Denied(remote_denial.unwrap_or(reason)))
+    }
+
+    /// Execute a locally placed native run in the owner's checkout (or its
+    /// `cwd` subdirectory).
+    pub fn run_local(&self, request: &RunRequest) -> Result<RunResult> {
+        if request.fallback == Fallback::RemoteOnly {
+            return Err(crate::Error::refused(
+                "local execution is forbidden when fallback is remote_only",
+            ));
+        }
+        let cwd = validate_cwd(request.cwd.as_deref())?;
+        request
+            .version
+            .validate_phases(request.prepare.as_deref(), request.command_offline)?;
+        if request.command.is_empty() || request.command[0].trim().is_empty() {
+            return Err(crate::Error::usage("command argv must not be empty"));
+        }
+        request.owner.validate()?;
+
+        let checkout = match &request.owner {
+            RunOwner::Checkout(path) => path.clone(),
+            RunOwner::Worktree(id) => PathBuf::from(self.worktree_lease_by_id(id)?.path),
+        };
+        let work_dir = resolve_cwd(&checkout, cwd.as_deref())?;
+
+        let started_ms = self.core.clock.now_unix_ms();
+        let mut failed_stage = None;
+        let outcome = if let Some(prepare) = request.prepare.as_deref() {
+            let prep = self.spawn_local_phase(request, &work_dir, prepare)?;
+            if prep != (RunOutcome::Exited { code: 0 }) {
+                failed_stage = Some(RunStage::Preparing);
+                prep
+            } else {
+                self.spawn_local_phase(request, &work_dir, &request.command)?
+            }
+        } else {
+            self.spawn_local_phase(request, &work_dir, &request.command)?
+        };
+        let finished_ms = self.core.clock.now_unix_ms();
+
+        Ok(RunResult {
+            machine: "local".to_owned(),
+            platform: Platform {
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+            },
+            repo: request.source.repo.clone(),
+            base: request.source.base.clone(),
+            patch_digest: None,
+            tree: request.source.tree.clone(),
+            toolchain: None,
+            command: request.command.clone(),
+            cwd,
+            started_ms,
+            finished_ms,
+            waking_ms: None,
+            outcome,
+            failed_stage,
+            log: LogRef {
+                digest: String::new(),
+                location: String::new(),
+            },
+            area: None,
+            outputs: Vec::new(),
+            source_mode: None,
+            image: None,
+            mode: None,
+            labels: Vec::new(),
+        })
+    }
+
+    fn spawn_local_phase(
+        &self,
+        request: &RunRequest,
+        work_dir: &Path,
+        argv: &[String],
+    ) -> Result<RunOutcome> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        let Some((program, args)) = argv.split_first() else {
+            return Err(crate::Error::usage("command argv must not be empty"));
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(work_dir).envs(&request.env);
+
+        let mut child = match &request.owner {
+            RunOwner::Worktree(id) => {
+                let hold = self.worktree_hold(id, crate::Mode::Shared)?;
+                hold.spawn(cmd)?
+            }
+            RunOwner::Checkout(_) => cmd
+                .spawn()
+                .map_err(|error| crate::Error::io("cannot spawn", Path::new(program), &error))?,
+        };
+        let status = child
+            .wait()
+            .map_err(|error| crate::Error::io("cannot wait on", Path::new(program), &error))?;
+        if let Some(code) = status.code() {
+            Ok(RunOutcome::Exited { code })
+        } else if let Some(signal) = status.signal() {
+            Ok(RunOutcome::Signalled { signal })
+        } else {
+            Ok(RunOutcome::Unknown)
+        }
     }
 }

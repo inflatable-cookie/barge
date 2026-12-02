@@ -86,6 +86,7 @@ mod tests {
                 ..RemoteLoad::default()
             }),
             labels: Vec::new(),
+            run_capabilities: Vec::new(),
         };
 
         assert_eq!(
@@ -105,6 +106,7 @@ pub enum RemoteLiveState {
     Awake {
         load: Option<RemoteLoad>,
         labels: Vec<String>,
+        run_capabilities: Vec<String>,
     },
     /// The machine is asleep or unreachable (no live state; passes filters and
     /// will be woken on execution).
@@ -135,6 +137,15 @@ impl RemoteLiveState {
         match self {
             Self::Awake { labels, .. } => labels,
             Self::Asleep | Self::Unknown => &[],
+        }
+    }
+
+    fn supports_cwd(&self) -> bool {
+        match self {
+            Self::Awake {
+                run_capabilities, ..
+            } => run_capabilities.iter().any(|cap| cap == "cwd"),
+            Self::Asleep | Self::Unknown => true,
         }
     }
 }
@@ -233,11 +244,12 @@ pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     needs: &Capabilities,
+    has_cwd: bool,
 ) -> Vec<String> {
     if !needs.labels.is_empty() {
         return targets.map(|target| target.machine.clone()).collect();
     }
-    if needs.display {
+    if needs.display && !has_cwd {
         return Vec::new();
     }
     let mut machines = Vec::new();
@@ -281,6 +293,7 @@ pub(super) fn evaluate_remotes<'a>(
     targets: impl Iterator<Item = &'a RemoteTarget>,
     repo: &str,
     needs: &Capabilities,
+    has_cwd: bool,
     live_states: &BTreeMap<String, RemoteLiveState>,
 ) -> RemoteEvaluation<'a> {
     let mut eligible: Vec<EligibleRemote<'a>> = Vec::new();
@@ -360,7 +373,18 @@ pub(super) fn evaluate_remotes<'a>(
 
         let free_slots = target.max.saturating_sub(active as u32);
 
-        // Display placement checks the labels but still ranks by slots alone.
+        if has_cwd && !observed.supports_cwd() {
+            let reason = "cwd needs a newer barged".to_owned();
+            filtered_details.push(format!("{machine}: {reason}"));
+            candidates.push(CandidateNote {
+                target: machine.to_owned(),
+                status: CandidateStatus::Skipped,
+                note: reason,
+            });
+            continue;
+        }
+
+        // Display placement checks the labels and cwd capability, then ranks by slots alone.
         let live = if display {
             RemoteLiveState::Unknown
         } else {

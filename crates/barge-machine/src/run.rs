@@ -11,9 +11,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
-    missing_outputs, read_git_relay_policy, validate_outputs, GitRelayPolicy, HostCapacity, LogRef,
-    MachineLease, RemoteLiveState, RemoteLoad, RemoteStateProbe, Resolution, RunMode, RunOutcome,
-    RunOwner, RunPreview, RunRequest, RunResult, RunSourceMode, RunStage, Waiting,
+    missing_outputs, read_git_relay_policy, validate_cwd, validate_outputs, GitRelayPolicy,
+    HostCapacity, LogRef, MachineLease, RemoteLiveState, RemoteLoad, RemoteStateProbe, Resolution,
+    RunMode, RunOutcome, RunOwner, RunPreview, RunRequest, RunResult, RunSourceMode, RunStage,
+    Waiting,
 };
 use sha2::{Digest, Sha256};
 
@@ -75,6 +76,10 @@ impl RemoteStateProbe for DaemonStateProbe {
                         .value
                         .mode
                         .map_or_else(Vec::new, |_| reached.value.labels),
+                    run_capabilities: reached
+                        .value
+                        .mode
+                        .map_or_else(Vec::new, |_| reached.value.run_capabilities),
                     load: reached.value.load.map(|load| RemoteLoad {
                         mem_available_bytes: load.mem_available_bytes,
                         mem_total_bytes: load.mem_total_bytes,
@@ -207,6 +212,8 @@ fn run(
     }
     validate_outputs(&request.outputs, request.outputs_max_bytes)
         .map_err(|error| Error::usage(error.to_string()))?;
+    let cwd =
+        validate_cwd(request.cwd.as_deref()).map_err(|error| Error::usage(error.to_string()))?;
     let resolved_secrets = if request.secrets.is_empty() {
         Vec::new()
     } else {
@@ -220,7 +227,7 @@ fn run(
     let git_relay_config = read_git_relay_policy(lease.state_dir(), lease.machine())
         .map_err(|error| Error::new(ErrorKind::UnknownState, error.to_string()))?;
 
-    let mut result = initial_result(lease, request);
+    let mut result = initial_result(lease, request, cwd);
     if is_cancelled(cancelled) {
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
@@ -241,10 +248,12 @@ fn run(
                         .as_deref()
                         .map(parse_public_key)
                         .transpose()?;
+                    let supports_cwd = state.run_capabilities.iter().any(|cap| cap == "cwd");
                     let identity = RemoteIdentity {
                         machine_id: state.machine_id,
                         mode: state.mode,
                         sealing_public_key,
+                        supports_cwd,
                     };
                     Ok((state.power, (client.clone(), identity)))
                 })
@@ -285,7 +294,7 @@ fn run(
     })
 }
 
-fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
+fn initial_result(lease: &MachineLease, request: &RunRequest, cwd: Option<String>) -> RunResult {
     RunResult {
         machine: lease.machine().to_owned(),
         platform: lease.platform().clone(),
@@ -295,6 +304,7 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
         tree: String::new(),
         toolchain: None,
         command: request.command.clone(),
+        cwd,
         started_ms: unix_ms(),
         finished_ms: 0,
         waking_ms: None,
@@ -318,6 +328,7 @@ struct RemoteIdentity {
     machine_id: String,
     mode: Option<RunMode>,
     sealing_public_key: Option<[u8; 32]>,
+    supports_cwd: bool,
 }
 
 #[cfg(test)]
@@ -368,6 +379,14 @@ fn execute_with_secrets(
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
 
+    if result.cwd.is_some() && !identity.supports_cwd {
+        return Ok(before_start(
+            result,
+            RunStage::Syncing,
+            Error::refused("remote daemon does not support cwd"),
+            cancelled,
+        ));
+    }
     if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
         return Ok(before_start(
             result,
@@ -584,6 +603,8 @@ fn sync(
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<Option<RunStartRequest>, SyncError> {
+    let cwd =
+        validate_cwd(request.cwd.as_deref()).map_err(|error| Error::usage(error.to_string()))?;
     let budget_ms = millis(request.budget).filter(|ms| *ms > 0).ok_or_else(|| {
         Error::usage("run budget must fit in Unix milliseconds and be at least 1 ms")
     })?;
@@ -650,6 +671,7 @@ fn sync(
         );
         start.version = request.version;
         start.prepare.clone_from(&request.prepare);
+        start.cwd = cwd;
         start.command_offline = request.command_offline;
         start.required_labels.clone_from(&request.needs.labels);
         start.outputs = request.outputs.clone();

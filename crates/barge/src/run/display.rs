@@ -320,11 +320,13 @@ impl Barge {
             OwnerState::Ended => return Err(Error::refused("display lease owner has ended")),
             OwnerState::Unknown => return Err(Error::refused("display lease owner is unknown")),
         }
+        let cwd = super::validate_cwd(request.cwd.as_deref())?;
         let record = LeaseRecord {
             id: root::mint_id()?,
             owner: request.owner.clone(),
             checkout_location: CheckoutLocation::capture(&request.owner)?,
             display: true,
+            cwd,
         };
         let hold = record.take_hold(state)?;
         let id = record.id.clone();

@@ -129,6 +129,9 @@ pub struct State {
     /// Operator mounts, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_mounts: Vec<RunMount>,
+    /// Run capabilities advertised by `barged`, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_capabilities: Vec<String>,
 }
 
 impl State {
@@ -151,6 +154,7 @@ impl State {
             power_supported: None,
             sealing_public_key: None,
             run_mounts: Vec::new(),
+            run_capabilities: Vec::new(),
         }
     }
 
@@ -805,6 +809,9 @@ pub struct RunStartRequest {
     pub prepare: Option<Vec<String>>,
     /// Command argument vector, executed directly with no shell.
     pub command: Vec<String>,
+    /// Working directory inside the checkout, relative with `/` separators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Version 2 only. Disable networking for the command in Podman.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_offline: bool,
@@ -895,6 +902,7 @@ impl RunStartRequest {
             version: RunVersion::default(),
             prepare: None,
             command,
+            cwd: None,
             command_offline: false,
             env,
             required_labels: Vec::new(),

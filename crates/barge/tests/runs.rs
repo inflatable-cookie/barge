@@ -42,6 +42,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
             patch: None,
         },
         command: vec!["check".to_owned()],
+        cwd: None,
         env: Default::default(),
         budget: Duration::from_secs(30),
         fallback: Fallback::LocalAllowed,
@@ -778,6 +779,7 @@ fn local_result_round_trips_as_a_signalled_run() {
         tree: "tree".to_owned(),
         toolchain: None,
         command: vec!["check".to_owned()],
+        cwd: None,
         started_ms: 100,
         finished_ms: 200,
         waking_ms: None,
@@ -1827,6 +1829,7 @@ fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
     barge::run::RemoteLiveState::Awake {
         load: Some(load),
         labels: Vec::new(),
+        run_capabilities: vec!["cwd".to_owned()],
     }
 }
 
@@ -1849,6 +1852,7 @@ fn placement_requires_every_label_even_for_display_runs() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: vec!["Clang".into(), "fast".into()],
+                run_capabilities: Vec::new(),
             },
         ),
         ("asleep", RemoteLiveState::Asleep),
@@ -1857,6 +1861,7 @@ fn placement_requires_every_label_even_for_display_runs() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: vec!["fast".into(), "clang".into(), "extra".into()],
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2299,6 +2304,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         (
@@ -2306,6 +2312,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2479,6 +2486,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
             self.release.wait();
             RemoteLiveState::Awake {
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
                 load: Some(RemoteLoad {
                     mem_available_bytes: Some(20 * common::GIB),
                     ..Default::default()
@@ -2574,6 +2582,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         (
@@ -2581,6 +2590,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
     ]);
@@ -2710,6 +2720,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 self.other_release.wait();
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
+                    run_capabilities: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2722,6 +2733,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 self.bazzite_probes.fetch_add(1, Ordering::SeqCst);
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
+                    run_capabilities: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2807,6 +2819,7 @@ fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
             RemoteLiveState::Awake {
                 load: None,
                 labels: Vec::new(),
+                run_capabilities: Vec::new(),
             },
         ),
         ("sleeper", RemoteLiveState::Asleep),
@@ -2969,4 +2982,204 @@ fn run_targets_view_rejects_malformed_known_fields() {
     let error = fixture.barge.run_targets().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnknownState);
     assert!(error.message().contains("run-targets.json"));
+}
+
+#[test]
+fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
+    use barge::run::{CandidateStatus, RemoteLiveState};
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-pc", 1), remote("new-pc", 1)]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.cwd = Some("crates/app".to_owned());
+
+    let probe_old_only = MapProbe::from_entries([(
+        "old-pc",
+        RemoteLiveState::Awake {
+            load: None,
+            labels: Vec::new(),
+            run_capabilities: Vec::new(),
+        },
+    )]);
+    // Declare only `old-pc` first so fallback to host shows the skip note.
+    declare_remotes(&fixture, &[remote("old-pc", 1)]);
+    let host_fallback = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe_old_only)
+        .unwrap();
+    assert!(matches!(host_fallback, RunPreview::LocalNative { .. }));
+    assert!(
+        host_fallback
+            .why()
+            .contains("old-pc skipped (cwd needs a newer barged)"),
+        "unexpected why: {}",
+        host_fallback.why()
+    );
+    assert!(host_fallback.candidates().iter().any(|c| {
+        c.target == "old-pc"
+            && c.status == CandidateStatus::Skipped
+            && c.note == "cwd needs a newer barged"
+    }));
+
+    // With RemoteOnly, skipping an old daemon denies with MachinesFiltered.
+    let mut remote_only = requested.clone();
+    remote_only.fallback = Fallback::RemoteOnly;
+    let denied = fixture
+        .barge
+        .run_preview_with_probe(&remote_only, &probe_old_only)
+        .unwrap();
+    assert!(
+        matches!(
+            denied,
+            RunPreview::Denied {
+                reason: DenyReason::MachinesFiltered { ref detail },
+                ..
+            } if detail.contains("old-pc: cwd needs a newer barged")
+        ),
+        "unexpected denial: {denied:?}"
+    );
+
+    // When both old and new daemons are present, the capable daemon wins and
+    // machine_status shows `cwd` on the lease.
+    declare_remotes(&fixture, &[remote("old-pc", 1), remote("new-pc", 1)]);
+    let probe_both = MapProbe::from_entries([
+        (
+            "old-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: Vec::new(),
+            },
+        ),
+        (
+            "new-pc",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["cwd".to_owned()],
+            },
+        ),
+    ]);
+    let Resolution::Remote {
+        lease, candidates, ..
+    } = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe_both)
+        .unwrap()
+    else {
+        panic!("expected new-pc to be selected");
+    };
+    assert_eq!(lease.machine(), "new-pc");
+    assert!(candidates.iter().any(|c| {
+        c.target == "old-pc"
+            && c.status == CandidateStatus::Skipped
+            && c.note == "cwd needs a newer barged"
+    }));
+
+    let status = fixture.barge.machine_status().unwrap();
+    assert_eq!(status.leases.len(), 1);
+    assert_eq!(status.leases[0].cwd.as_deref(), Some("crates/app"));
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn cwd_normalises_dot_and_empty_and_rejects_invalid_before_placement() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("old-pc", 1)]);
+    let probe = MapProbe::from_entries([(
+        "old-pc",
+        RemoteLiveState::Awake {
+            load: None,
+            labels: Vec::new(),
+            run_capabilities: Vec::new(),
+        },
+    )]);
+
+    for raw in ["", "."] {
+        let json = serde_json::json!({
+            "platform": "any",
+            "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+            "command": ["check"],
+            "cwd": raw,
+            "budget": {"secs": 30, "nanos": 0},
+            "fallback": "remote_only",
+            "owner": {"checkout": fixture.home}
+        });
+        let parsed: RunRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.cwd, None, "raw {raw:?} should normalise to None");
+        let preview = fixture
+            .barge
+            .run_preview_with_probe(&parsed, &probe)
+            .unwrap();
+        assert!(
+            matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "old-pc"),
+            "normalised None cwd should not require cwd capability: {preview:?}"
+        );
+    }
+
+    for invalid in ["/abs", "../escape", "a//b", ".git", ".git/hooks"] {
+        let mut bad = request(&fixture, PlatformConstraint::Local);
+        bad.cwd = Some(invalid.to_owned());
+        let err = fixture.barge.run_preview(&bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "invalid {invalid:?}");
+    }
+}
+
+#[test]
+fn local_native_honours_cwd_and_refuses_missing_or_escaped_dir() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let checkout = fixture.temp.folder("checkout").unwrap();
+    let outside = fixture.temp.folder("outside").unwrap();
+    let sub = checkout.join("crates/sub");
+    fs::create_dir_all(&sub).unwrap();
+    symlink(&outside, checkout.join("escape")).unwrap();
+
+    let prep_pwd = fixture.temp.child("prep.pwd");
+    let cmd_pwd = fixture.temp.child("cmd.pwd");
+
+    let mut req = request(&fixture, PlatformConstraint::Local);
+    req.owner = RunOwner::Checkout(checkout.clone());
+    req.version = barge::run::RunVersion::V2;
+    req.cwd = Some("crates/sub".to_owned());
+    req.prepare = Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("pwd -P > {}", prep_pwd.display()),
+    ]);
+    req.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!("pwd -P > {}", cmd_pwd.display()),
+    ];
+
+    let resolved = resolve(&fixture, &req);
+    assert!(matches!(resolved, Resolution::LocalNative { .. }));
+
+    let result = fixture.barge.run_local(&req).unwrap();
+    assert_eq!(result.machine, "local");
+    assert_eq!(result.cwd.as_deref(), Some("crates/sub"));
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    let canonical_sub = fs::canonicalize(&sub).unwrap();
+    assert_eq!(
+        fs::read_to_string(&prep_pwd).unwrap().trim(),
+        canonical_sub.to_string_lossy()
+    );
+    assert_eq!(
+        fs::read_to_string(&cmd_pwd).unwrap().trim(),
+        canonical_sub.to_string_lossy()
+    );
+
+    req.cwd = Some("missing".to_owned());
+    let err = fixture.barge.run_local(&req).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.message().contains("cwd"), "{err}");
+
+    req.cwd = Some("escape".to_owned());
+    let err = fixture.barge.run_local(&req).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.message().contains("outside checkout"), "{err}");
 }

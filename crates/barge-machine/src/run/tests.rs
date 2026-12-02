@@ -50,6 +50,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
             patch: None,
         },
         command: vec!["test".to_owned()],
+        cwd: None,
         env: Default::default(),
         budget: Duration::from_secs(10),
         fallback: Fallback::RemoteOnly,
@@ -113,6 +114,7 @@ impl Fake {
                 patch_digest: None,
                 toolchain: None,
                 command: start.command.clone(),
+                cwd: start.cwd.clone(),
                 started_ms: 1,
                 finished_ms: 2,
                 waking_ms: None,
@@ -321,7 +323,7 @@ fn execute_fake_with_wake(
         fake,
         &lease,
         &request,
-        initial_result(&lease, &request),
+        initial_result(&lease, &request, None),
         wake_window,
         events,
         cancel,
@@ -1134,7 +1136,7 @@ fn a_woken_machine_retries_a_no_response_archive_upload_failure() {
         &fake,
         &lease,
         &request,
-        initial_result(&lease, &request),
+        initial_result(&lease, &request, None),
         Some(wake_window),
         &mut |_| {},
         None,
@@ -1297,7 +1299,7 @@ fn forwards_the_v2_phase_options_to_the_daemon() {
         &fake,
         &lease,
         &request,
-        initial_result(&lease, &request),
+        initial_result(&lease, &request, None),
         None,
         &mut |_| {},
         None,
@@ -1537,7 +1539,7 @@ fn declared_outputs_reach_the_start_request_and_invalid_ones_stop_before_contact
         &fake,
         &lease,
         &request,
-        initial_result(&lease, &request),
+        initial_result(&lease, &request, None),
         None,
         &mut |_| {},
         None,
@@ -1552,7 +1554,7 @@ fn declared_outputs_reach_the_start_request_and_invalid_ones_stop_before_contact
     let error = run_remote(&lease, &request, &mut |_| {}).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Usage);
     assert_eq!(
-        initial_result(&lease, &request).outputs,
+        initial_result(&lease, &request, None).outputs,
         missing_outputs(&request.outputs)
     );
 }
@@ -1781,6 +1783,7 @@ fn final_result_shell() -> RunResult {
         patch_digest: None,
         toolchain: None,
         command: vec!["test".to_owned()],
+        cwd: None,
         started_ms: 1,
         finished_ms: 2,
         waking_ms: None,
@@ -2172,7 +2175,7 @@ fn older_daemon_refusing_archive_field_reports_syncing_infrastructure_error() {
         &OldDaemon,
         &lease,
         &request,
-        initial_result(&lease, &request),
+        initial_result(&lease, &request, None),
         None,
         &mut |_| {},
         None,

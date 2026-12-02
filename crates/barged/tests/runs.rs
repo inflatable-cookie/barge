@@ -2945,6 +2945,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
             "test ! -e .git && cat a.txt local.txt added.txt && ./script.sh && readlink link.txt"
                 .to_string(),
         ],
+        cwd: None,
         env: BTreeMap::new(),
         budget: Duration::from_secs(10),
         fallback: Fallback::RemoteOnly,
@@ -3157,6 +3158,7 @@ fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
                 "sh".to_string(),
                 base,
             ],
+            cwd: None,
             env: BTreeMap::new(),
             budget: Duration::from_secs(10),
             fallback: Fallback::RemoteOnly,
@@ -5112,4 +5114,233 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
     assert!(!argv.contains(".cargo"));
     assert!(!argv.contains(".rustup"));
     assert!(!server.volume_mount.join("barged/cargo-home").exists());
+}
+
+#[test]
+fn cwd_runs_both_phases_in_subdirectory_and_refuses_invalid_missing_or_escaped() {
+    use barge::run::{OutputSpec, OutputStatus};
+
+    let server = TestServer::start(true, 60, None);
+
+    // 1. Capability advertisement is opt-in via `?runs=1`.
+    let (status, base_state) = server.request("GET", "/v1/state", None);
+    assert_eq!(status, 200, "{base_state}");
+    let base_doc: barge_machine::State = serde_json::from_str(&base_state).unwrap();
+    assert!(base_doc.run_capabilities.is_empty());
+
+    let (status, runs_state) = server.request("GET", "/v1/state?runs=1", None);
+    assert_eq!(status, 200, "{runs_state}");
+    let runs_doc: barge_machine::State = serde_json::from_str(&runs_state).unwrap();
+    assert!(runs_doc.run_capabilities.iter().any(|cap| cap == "cwd"));
+
+    // 2. Materialized tree with nested directory, file, and symlink pointing outside.
+    let outside = server._temp.folder("outside-tree").unwrap();
+    let repo_dir = server._temp.folder("cwd-git-repo").unwrap();
+    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    fs::create_dir_all(repo_dir.join("crates/app")).unwrap();
+    fs::write(repo_dir.join("root.txt"), "root\n").unwrap();
+    fs::write(repo_dir.join("crates/app/sub.txt"), "sub\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo_dir.join("escape")).unwrap();
+    std::os::unix::fs::symlink(".git", repo_dir.join("git_link")).unwrap();
+    git(&repo_dir, &["add", "-A"]);
+    git(&repo_dir, &["commit", "-q", "-m", "init"]);
+    let head = git_out(&repo_dir, &["rev-parse", "HEAD"]);
+    let tree = git_out(&repo_dir, &["write-tree"]);
+    let bundle_path = server._temp.child("cwd-repo.bundle");
+    git(
+        &repo_dir,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "refs/heads/main",
+        ],
+    );
+    let fixture = GitFixture {
+        _temp: TempDir::new("cwd-git-fixture").unwrap(),
+        dir: repo_dir,
+        head,
+        tree,
+        bundle: fs::read(&bundle_path).unwrap(),
+    };
+    let repo = "https://example.invalid/cwd-test.git";
+    upload_bundle(&server, "seed-cwd", repo, &fixture);
+
+    // 3. Invalid syntax on POST /v1/runs/start returns 400 naming `cwd`.
+    for bad in ["/abs", "../escape", "a//b", ".git", ".git/hooks"] {
+        let mut req = sleep_run("bad-cwd", repo, &fixture, 0, 10_000);
+        req.cwd = Some(bad.to_owned());
+        let (status, body) = server.post_json("/v1/runs/start", &req);
+        assert_eq!(status, 400, "{bad:?}: {body}");
+        assert!(body.contains("cwd"), "{bad:?}: {body}");
+    }
+
+    // 4. v2 prepare and command both start in `crates/app`, while BARGE_WORK_DIR
+    //    and declared outputs stay rooted at the checkout root.
+    let mut v2 = sleep_run("v2-cwd", repo, &fixture, 0, 10_000);
+    v2.version = RunVersion::V2;
+    v2.cwd = Some("crates/app".to_owned());
+    v2.prepare = Some(shell_argv(
+        r#"
+        set -eu
+        test -f sub.txt
+        test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/crates/app" && pwd -P)"
+        printf 'prep\n' > "$BARGE_WORK_DIR/prep.out"
+        "#,
+    ));
+    v2.command = shell_argv(
+        r#"
+        set -eu
+        test -f sub.txt
+        test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/crates/app" && pwd -P)"
+        test -f "$BARGE_WORK_DIR/prep.out"
+        printf 'cmd\n' > "$BARGE_WORK_DIR/cmd.out"
+        "#,
+    );
+    v2.outputs = vec![OutputSpec {
+        path: "cmd.out".to_owned(),
+        max_bytes: 64,
+    }];
+    v2.outputs_max_bytes = Some(64);
+    let result = run_and_wait(&server, &v2);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+    assert_eq!(result.cwd.as_deref(), Some("crates/app"));
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(result.outputs[0].status, OutputStatus::Collected);
+
+    // 5. v1 command also honours `cwd`.
+    let mut v1 = sleep_run("v1-cwd", repo, &fixture, 0, 10_000);
+    v1.version = RunVersion::V1;
+    v1.cwd = Some("crates/app".to_owned());
+    v1.command = shell_argv("test -f sub.txt && test ! -f root.txt");
+    let v1_result = run_and_wait(&server, &v1);
+    assert_eq!(
+        v1_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{v1_result:?}"
+    );
+    assert_eq!(v1_result.cwd.as_deref(), Some("crates/app"));
+
+    // 6. Missing directory, non-directory, symlink escape, and .git symlink
+    //    are refused at Syncing, naming `cwd`.
+    for (id, cwd, needle) in [
+        ("missing-cwd", "crates/missing", "does not exist"),
+        ("file-cwd", "root.txt", "not a directory"),
+        ("escape-cwd", "escape", "outside checkout"),
+        ("git-link-cwd", "git_link", ".git"),
+    ] {
+        let mut bad = sleep_run(id, repo, &fixture, 0, 10_000);
+        bad.version = RunVersion::V2;
+        bad.cwd = Some(cwd.to_owned());
+        let res = run_and_wait(&server, &bad);
+        assert!(
+            matches!(
+                res.outcome,
+                RunOutcome::Infrastructure {
+                    stage: RunStage::Syncing,
+                    ref reason,
+                } if reason.contains("cwd") && reason.contains(needle)
+            ),
+            "{id}: expected Syncing Infrastructure naming cwd ({needle}), got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn run_remote_refuses_daemon_without_cwd_capability() {
+    use barge::run::{Fallback, PlatformConstraint, Resolution, RunOwner, RunRequest, RunSource};
+    use barge::{Barge, FakeOs};
+    use barge_machine::{run_remote, Machine, Registry};
+
+    // Daemon with runs disabled (does not advertise "cwd" in run_capabilities),
+    // mimicking an older daemon without `cwd` support.
+    let server = TestServer::start(false, 60, None);
+    let client_state = server._temp.child("client-state");
+    let checkout = server._temp.folder("local-checkout").unwrap();
+    let barge = Barge::open_with(
+        &client_state,
+        Arc::new(FakeOs::new()),
+        Arc::new(barge::ManualClock::new(1_000)),
+    )
+    .unwrap();
+    Registry::open(&client_state)
+        .unwrap()
+        .add(
+            Machine::new_without_mac("old-pc", "127.0.0.1")
+                .unwrap()
+                .with_daemon_port(server.addr.port())
+                .unwrap(),
+        )
+        .unwrap();
+    fs::write(
+        client_state.join("run-targets.json"),
+        serde_json::json!({"remote": [{
+            "machine": "old-pc",
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "max": 1
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Default::default(),
+        version: RunVersion::V2,
+        prepare: None,
+        command_offline: false,
+        source: RunSource {
+            repo: "https://example.invalid/old.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            bundle: None,
+            archive: None,
+            patch: None,
+        },
+        command: vec!["true".to_owned()],
+        cwd: Some("crates/app".to_owned()),
+        env: BTreeMap::new(),
+        budget: Duration::from_secs(10),
+        fallback: Fallback::RemoteOnly,
+        container_project: None,
+        owner: RunOwner::Checkout(checkout),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+        secrets: Vec::new(),
+    };
+
+    // Probe skips the awake daemon because it does not advertise `"cwd"`.
+    let denied = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(
+        matches!(
+            denied,
+            barge::run::RunPreview::Denied {
+                reason: barge::run::DenyReason::MachinesFiltered { ref detail },
+                ..
+            } if detail.contains("old-pc: cwd needs a newer barged")
+        ),
+        "expected placement to skip old daemon, got {denied:?}"
+    );
+
+    // Even if resolved offline via slot-only `Barge::run_resolve`, `run_remote`
+    // refuses after reading `state_with_runs()` instead of sending the run.
+    let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected offline slot-only lease");
+    };
+    let result = run_remote(&lease, &request, &mut |_| {}).unwrap();
+    let id = lease.id().to_owned();
+    drop(lease);
+    barge.machine_return(&id).unwrap();
+
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Infrastructure {
+                stage: RunStage::Syncing,
+                ref reason,
+            } if reason.contains("cwd")
+        ),
+        "expected run_remote to refuse old daemon without cwd, got {result:?}"
+    );
 }

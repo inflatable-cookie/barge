@@ -4,7 +4,9 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use barge::run::{Fallback, LogRef, MachineEndReason, PlatformRequirement, Resolution, RunRequest};
+use barge::run::{
+    validate_cwd, Fallback, LogRef, MachineEndReason, PlatformRequirement, Resolution, RunRequest,
+};
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{
     fetch_log, fetch_output, run_preview, run_remote_with_cancel, run_resolve, OutputSelector,
@@ -16,14 +18,19 @@ use crate::machine::machine_error;
 use crate::output::document;
 
 pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
-    let (platform, arguments) = take_platform(arguments)?;
+    let (flags, arguments) = take_flags(arguments)?;
     match arguments.as_slice() {
-        [command] if command == "resolve" => resolve(json, platform),
-        [command] if command == "remote" => remote(json, platform),
-        [command] if command == "targets" && platform.is_none() => targets(json),
-        _ if platform.is_some() => Err(Error::usage(
+        [command] if command == "resolve" => resolve(json, flags),
+        [command] if command == "remote" => remote(json, flags),
+        [command] if command == "targets" && flags.platform.is_none() && flags.cwd.is_none() => {
+            targets(json)
+        }
+        _ if flags.platform.is_some() => Err(Error::usage(
             "--platform applies to run resolve and run remote",
         )),
+        _ if flags.cwd.is_some() => {
+            Err(Error::usage("--cwd applies to run resolve and run remote"))
+        }
         [command, reference] if command == "log" && !json => log(reference),
         [command, reference, path, dest] if command == "output" => {
             output(reference, path, dest, json)
@@ -111,51 +118,74 @@ fn targets(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Split a `--platform` option, in either `--platform VALUE` or
-/// `--platform=VALUE` form, from the subcommand's arguments.
-fn take_platform(arguments: &[String]) -> Result<(Option<PlatformRequirement>, Vec<String>)> {
-    let mut platform = None;
+struct RunFlags {
+    platform: Option<PlatformRequirement>,
+    cwd: Option<Option<String>>,
+}
+
+/// Split `--platform` and `--cwd` options, in either `--opt VALUE` or
+/// `--opt=VALUE` form, from the subcommand's arguments.
+fn take_flags(arguments: &[String]) -> Result<(RunFlags, Vec<String>)> {
+    let mut flags = RunFlags {
+        platform: None,
+        cwd: None,
+    };
     let mut rest = Vec::with_capacity(arguments.len());
     let mut iter = arguments.iter();
     while let Some(argument) = iter.next() {
-        let value = if argument == "--platform" {
-            Some(
-                iter.next()
-                    .ok_or_else(|| Error::usage("--platform needs a platform"))?
-                    .as_str(),
-            )
-        } else {
-            argument.strip_prefix("--platform=")
-        };
-        match value {
-            Some(value) => {
-                if platform
-                    .replace(PlatformRequirement::parse(value)?)
-                    .is_some()
-                {
-                    return Err(Error::usage("--platform may be given once"));
-                }
+        if let Some(value) = take_flag_value(argument, &mut iter, "--platform", "a platform")? {
+            if flags
+                .platform
+                .replace(PlatformRequirement::parse(value)?)
+                .is_some()
+            {
+                return Err(Error::usage("--platform may be given once"));
             }
-            None => rest.push(argument.clone()),
+        } else if let Some(value) = take_flag_value(argument, &mut iter, "--cwd", "a path")? {
+            if flags.cwd.replace(validate_cwd(Some(value))?).is_some() {
+                return Err(Error::usage("--cwd may be given once"));
+            }
+        } else {
+            rest.push(argument.clone());
         }
     }
-    Ok((platform, rest))
+    Ok((flags, rest))
 }
 
-fn read_request(platform: Option<PlatformRequirement>) -> Result<RunRequest> {
+fn take_flag_value<'a>(
+    argument: &'a str,
+    iter: &mut std::slice::Iter<'a, String>,
+    flag: &str,
+    expected: &str,
+) -> Result<Option<&'a str>> {
+    if argument == flag {
+        let value = iter
+            .next()
+            .ok_or_else(|| Error::usage(format!("{flag} needs {expected}")))?;
+        Ok(Some(value.as_str()))
+    } else {
+        Ok(argument.strip_prefix(&format!("{flag}=")))
+    }
+}
+
+fn read_request(flags: RunFlags) -> Result<RunRequest> {
     let mut request: RunRequest = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|error| Error::usage(format!("cannot read run request from stdin: {error}")))?;
     request
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)?;
-    if let Some(platform) = platform {
+    request.cwd = validate_cwd(request.cwd.as_deref())?;
+    if let Some(platform) = flags.platform {
         request.set_platform(platform);
+    }
+    if let Some(cwd) = flags.cwd {
+        request.cwd = cwd;
     }
     Ok(request)
 }
 
-fn resolve(json: bool, platform: Option<PlatformRequirement>) -> Result<()> {
-    let request = read_request(platform)?;
+fn resolve(json: bool, flags: RunFlags) -> Result<()> {
+    let request = read_request(flags)?;
     let barge = Barge::open_read_only()?;
     let preview = run_preview(&barge, &request)?;
     if json {
@@ -174,8 +204,8 @@ extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-fn remote(json: bool, platform: Option<PlatformRequirement>) -> Result<()> {
-    let mut request = read_request(platform)?;
+fn remote(json: bool, flags: RunFlags) -> Result<()> {
+    let mut request = read_request(flags)?;
     request.fallback = Fallback::RemoteOnly;
     // SAFETY: the handler only writes to an atomic and can run on any thread.
     let handler =
@@ -319,10 +349,16 @@ fn status(json: bool) -> Result<()> {
             Some(MachineEndReason::HoldReleased) => "hold released",
             None => "reserved",
         };
-        println!(
-            "{} slot {}: {} (lease {}, {state})",
-            lease.machine, lease.slot, lease.repo, lease.id
-        );
+        match lease.cwd.as_deref() {
+            Some(cwd) => println!(
+                "{} slot {}: {} in {cwd} (lease {}, {state})",
+                lease.machine, lease.slot, lease.repo, lease.id
+            ),
+            None => println!(
+                "{} slot {}: {} (lease {}, {state})",
+                lease.machine, lease.slot, lease.repo, lease.id
+            ),
+        }
     }
     Ok(())
 }
