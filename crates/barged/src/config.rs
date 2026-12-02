@@ -32,6 +32,8 @@ pub const DEFAULT_RUN_LOG_RETENTION_S: u64 = 7 * 24 * 60 * 60;
 pub const DEFAULT_RUN_OUTPUTS_MAX_BYTES: u64 = 1 << 30;
 /// Default cap on a shallow seed pack (512 MiB).
 pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
+/// GitHub hosts whose SSH dependency URLs are rewritten to HTTPS for runs.
+pub const DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS: &[&str] = &["github.com"];
 
 /// `barged`'s config document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +99,12 @@ pub struct RunsConfig {
     /// Largest shallow seed pack accepted in bytes. Zero disables seeding.
     #[serde(default = "default_run_max_seed_bytes")]
     pub max_seed_bytes: u64,
+    /// Rewrite SSH Git URLs for these hosts to anonymous HTTPS for run commands.
+    #[serde(default = "default_run_git_https_rewrite")]
+    pub git_https_rewrite: bool,
+    /// Git hosts rewritten when `git_https_rewrite` is enabled.
+    #[serde(default = "default_run_git_https_rewrite_hosts")]
+    pub git_https_rewrite_hosts: Vec<String>,
 }
 
 impl Default for RunsConfig {
@@ -108,6 +116,11 @@ impl Default for RunsConfig {
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
             outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
             max_seed_bytes: DEFAULT_RUN_MAX_SEED_BYTES,
+            git_https_rewrite: true,
+            git_https_rewrite_hosts: DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
+                .iter()
+                .map(|host| (*host).to_string())
+                .collect(),
         }
     }
 }
@@ -122,6 +135,17 @@ fn default_run_outputs_max_bytes() -> u64 {
 
 fn default_run_max_seed_bytes() -> u64 {
     DEFAULT_RUN_MAX_SEED_BYTES
+}
+
+fn default_run_git_https_rewrite() -> bool {
+    true
+}
+
+fn default_run_git_https_rewrite_hosts() -> Vec<String> {
+    DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
+        .iter()
+        .map(|host| (*host).to_string())
+        .collect()
 }
 
 /// The tailnet half of a combined config.
@@ -513,6 +537,8 @@ mod tests {
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
         assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
         assert_eq!(config.runs.max_seed_bytes, DEFAULT_RUN_MAX_SEED_BYTES);
+        assert!(config.runs.git_https_rewrite);
+        assert_eq!(config.runs.git_https_rewrite_hosts, ["github.com"]);
 
         let missing_volume =
             br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true}}"#;
@@ -523,6 +549,14 @@ mod tests {
         assert!(config.runs.enabled);
         assert_eq!(config.runs.volume.as_deref(), Some("Builds"));
         assert_eq!(config.runs.log_retention_s, 3600);
+    }
+
+    #[test]
+    fn git_https_rewrite_can_be_disabled_and_hosts_configured() {
+        let bytes = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"git_https_rewrite":false,"git_https_rewrite_hosts":["github.example.com"]}}"#;
+        let config = Config::parse(bytes).unwrap();
+        assert!(!config.runs.git_https_rewrite);
+        assert_eq!(config.runs.git_https_rewrite_hosts, ["github.example.com"]);
     }
 
     #[test]

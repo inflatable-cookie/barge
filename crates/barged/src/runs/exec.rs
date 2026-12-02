@@ -109,6 +109,8 @@ pub(crate) fn build_run_env(
     host: &HostEnv,
     caller_env: &BTreeMap<String, String>,
     build_root: &Path,
+    git_https_rewrite: bool,
+    git_https_rewrite_hosts: &[String],
 ) -> Result<BTreeMap<String, String>> {
     validate_caller_env(caller_env)?;
     let target_dir = build_root.join("target");
@@ -138,7 +140,57 @@ pub(crate) fn build_run_env(
     env.insert("TMPDIR".to_string(), tmp_str.clone());
     env.insert("TMP".to_string(), tmp_str.clone());
     env.insert("TEMP".to_string(), tmp_str);
+
+    if git_https_rewrite {
+        env.insert(
+            "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
+            "true".to_string(),
+        );
+        let entries = git_https_rewrite_hosts
+            .iter()
+            .flat_map(|host| {
+                let key = format!("url.https://{host}/.insteadOf");
+                [
+                    (key.clone(), format!("ssh://git@{host}/")),
+                    (key, format!("git@{host}:")),
+                ]
+            })
+            .collect::<Vec<_>>();
+        append_git_config(&mut env, &entries)?;
+    }
+
     Ok(env)
+}
+
+/// Append Barge's Git config entries after any entries supplied by the caller.
+fn append_git_config(
+    env: &mut BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let caller_count = env
+        .get("GIT_CONFIG_COUNT")
+        .map(|count| {
+            count.parse::<usize>().map_err(|_| {
+                Error::new("GIT_CONFIG_COUNT must be a non-negative integer when Git URL rewriting is enabled")
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let total_count = caller_count
+        .checked_add(entries.len())
+        .ok_or_else(|| Error::new("GIT_CONFIG_COUNT is too large to append Barge Git config"))?;
+
+    for (offset, (key, value)) in entries.iter().enumerate() {
+        let index = caller_count + offset;
+        env.insert(format!("GIT_CONFIG_KEY_{index}"), key.clone());
+        env.insert(format!("GIT_CONFIG_VALUE_{index}"), value.clone());
+    }
+    env.insert("GIT_CONFIG_COUNT".to_string(), total_count.to_string());
+    Ok(())
 }
 
 /// Verify the Rust toolchain when the repository declares `rust-toolchain.toml`
@@ -430,4 +482,128 @@ fn kill_process_group(pgid: u32, child: &mut Child) {
     }
     sigkill_process_group(pgid);
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use barge::testing::TempDir;
+
+    use super::{build_run_env, HostEnv};
+
+    fn host_env(temp: &TempDir) -> HostEnv {
+        HostEnv {
+            home: temp.child("home"),
+            path: "/usr/bin:/bin".to_string(),
+            user: "barged-test".to_string(),
+        }
+    }
+
+    #[test]
+    fn builds_github_https_rewrite_environment_by_default() {
+        let temp = TempDir::new("barged-run-env-defaults").unwrap();
+        let hosts = vec!["github.com".to_string()];
+        let env = build_run_env(
+            &host_env(&temp),
+            &BTreeMap::new(),
+            &temp.child("build"),
+            true,
+            &hosts,
+        )
+        .unwrap();
+
+        assert_eq!(env.get("CARGO_NET_GIT_FETCH_WITH_CLI").unwrap(), "true");
+        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_0").unwrap(),
+            "url.https://github.com/.insteadOf"
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_0").unwrap(),
+            "ssh://git@github.com/"
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").unwrap(),
+            "url.https://github.com/.insteadOf"
+        );
+        assert_eq!(env.get("GIT_CONFIG_VALUE_1").unwrap(), "git@github.com:");
+    }
+
+    #[test]
+    fn appends_rewrite_entries_after_caller_git_config() {
+        let temp = TempDir::new("barged-run-env-merge").unwrap();
+        let caller_env = BTreeMap::from([
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "credential.helper".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_string(), "store".to_string()),
+        ]);
+        let hosts = vec!["github.com".to_string()];
+        let env = build_run_env(
+            &host_env(&temp),
+            &caller_env,
+            &temp.child("build"),
+            true,
+            &hosts,
+        )
+        .unwrap();
+
+        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "3");
+        assert_eq!(env.get("GIT_CONFIG_KEY_0").unwrap(), "credential.helper");
+        assert_eq!(env.get("GIT_CONFIG_VALUE_0").unwrap(), "store");
+        assert_eq!(
+            env.get("GIT_CONFIG_KEY_1").unwrap(),
+            "url.https://github.com/.insteadOf"
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_VALUE_1").unwrap(),
+            "ssh://git@github.com/"
+        );
+        assert_eq!(env.get("GIT_CONFIG_VALUE_2").unwrap(), "git@github.com:");
+    }
+
+    #[test]
+    fn disabled_rewriting_does_not_change_git_config() {
+        let temp = TempDir::new("barged-run-env-disabled").unwrap();
+        let caller_env = BTreeMap::from([
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "init.defaultBranch".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_string(), "main".to_string()),
+        ]);
+        let env = build_run_env(
+            &host_env(&temp),
+            &caller_env,
+            &temp.child("build"),
+            false,
+            &["github.com".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "1");
+        assert_eq!(env.get("GIT_CONFIG_VALUE_0").unwrap(), "main");
+        assert!(!env.contains_key("CARGO_NET_GIT_FETCH_WITH_CLI"));
+        assert!(!env.contains_key("GIT_CONFIG_KEY_1"));
+    }
+
+    #[test]
+    fn invalid_caller_git_config_count_is_refused() {
+        let temp = TempDir::new("barged-run-env-invalid-count").unwrap();
+        let caller_env = BTreeMap::from([("GIT_CONFIG_COUNT".to_string(), "many".to_string())]);
+        let error = build_run_env(
+            &host_env(&temp),
+            &caller_env,
+            &temp.child("build"),
+            true,
+            &["github.com".to_string()],
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("GIT_CONFIG_COUNT"));
+    }
 }

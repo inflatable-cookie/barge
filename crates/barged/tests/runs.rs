@@ -195,6 +195,8 @@ impl TestServer {
             log_retention_s,
             outputs_max_bytes,
             max_seed_bytes,
+            git_https_rewrite: true,
+            git_https_rewrite_hosts: vec!["github.com".to_string()],
         };
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
@@ -1463,6 +1465,58 @@ fn refuses_env_override_and_concurrent_same_slot() {
         server.wait_for_result("run-slot0-a").outcome,
         RunOutcome::Cancelled
     );
+}
+
+#[test]
+fn run_git_https_rewrites_apply_and_preserve_caller_config() {
+    let server = TestServer::start(true, 604_800, None);
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/git-rewrite-run.git";
+    upload_bundle(&server, "git-rewrite-upload", repo, &fixture);
+
+    let env = BTreeMap::from([
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_KEY_0".to_string(),
+            "url.file:///.insteadOf".to_string(),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0".to_string(),
+            "ssh://git@local.test/".to_string(),
+        ),
+    ]);
+    // The local-only rewrite proves the executor preserves caller Git config.
+    let local_git_url = format!("ssh://git@local.test{}", fixture.dir.display());
+    let request = RunStartRequest::new(
+        "git-rewrite-run",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        vec![
+            "sh".to_string(),
+            "-ec".to_string(),
+            "git remote add ssh-url ssh://git@github.com/rust-lang/log; \
+             git remote add scp-url git@github.com:rust-lang/log; \
+             test \"$(git remote get-url ssh-url)\" = https://github.com/rust-lang/log; \
+             test \"$(git remote get-url scp-url)\" = https://github.com/rust-lang/log; \
+             git ls-remote \"$1\" HEAD"
+                .to_string(),
+            "sh".to_string(),
+            local_git_url,
+        ],
+        env,
+        10_000,
+        0,
+        owner(),
+    );
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+
+    let (status, body) = server.request("GET", &result.log.location, None);
+    assert_eq!(status, 200, "{body}");
+    let log: RunLogResponse = serde_json::from_str(&body).unwrap();
+    let output = String::from_utf8(base64::decode(&log.content_base64).unwrap()).unwrap();
+    assert!(output.contains(&fixture.head), "{output}");
 }
 
 #[test]

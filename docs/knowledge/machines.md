@@ -287,6 +287,14 @@ platform runs and execute commands it is sent, strictly within these limits:
   cannot override any executor-managed variable. Because `HOME` is allowed by
   the ruling, commands can still write under `HOME` (for example `~/.cargo`
   caches) in addition to the Barge build area.
+- **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
+  commands, `barged` sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` and rewrites both
+  `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
+  `runs.git_https_rewrite_hosts`, which defaults to `["github.com"]`. This
+  lets public SSH-pinned dependencies fetch anonymously. Caller-supplied
+  `GIT_CONFIG_COUNT` entries remain in place and Barge appends the rewrite
+  entries after them. Set `runs.git_https_rewrite` to `false` to disable the
+  behavior. These environment settings do not change the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot) and retained logs (`barged/logs`) live only in Barge areas
   on the configured registered volume (`runs.volume`), so they count against the

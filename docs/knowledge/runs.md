@@ -235,6 +235,16 @@ tree, including any intended new files. The checkout or worktree named by
 `owner` supplies the local Git objects. A supplied bundle or tree archive can be
 used instead (not both).
 
+The command environment contains the request's explicit entries, `HOME`,
+`PATH`, `USER`, and Barge-managed build and temporary directories. By default,
+`barged` also sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` and adds Git URL rewrites
+for `ssh://git@github.com/...` and `git@github.com:...` to their HTTPS forms.
+The rewrite is anonymous and supports public repositories. The daemon config
+can disable it with `runs.git_https_rewrite: false` or add hosts through
+`runs.git_https_rewrite_hosts`. Any caller-provided indexed Git config entries
+are retained; Barge appends its rewrites after `GIT_CONFIG_COUNT`. The settings
+affect only the run command environment, not the daemon host's Git config.
+
 Call `barge_machine::run_remote(&lease, &request, &mut events)` with the held
 remote lease. The client looks up the machine in that lease's account and
 probes the daemon. Lookup failures and initial probe failures caused by a daemon
