@@ -1,4 +1,4 @@
-// Grant the account three logind actions, and nothing else.
+// Grant the account three logind power actions and the run sleep lock, and nothing else.
 // Polkit identifies the user, so every process of that user receives them.
 //
 // Install to /etc/polkit-1/rules.d/50-barged-power.rules (root) and replace
@@ -6,19 +6,26 @@
 //
 // logind authorises sleep, restart and shutdown through polkit. The daemon
 // calls each with interactive=false, so a rule is the only way to answer: this
-// one answers yes for those three action ids and leaves every other action to
-// polkit's normal handling.
+// one answers yes for the three power action ids plus the two inhibitor action
+// ids below, and leaves every other action to polkit's normal handling.
 //
 // If the machine has a second active session, logind checks the
 // "-multiple-sessions" variant of each action (org.freedesktop.login1.suspend
 // -multiple-sessions, …). Add those three ids here in that case; do not widen
 // the rule to other actions. An inhibitor may require the corresponding
 // "-ignore-inhibit" variants; grant these only if needed.
+//
+// inhibit-block-sleep and inhibit-block-idle let barged hold its per-run
+// `sleep:idle` lock. A desktop user's own unit gets these without a rule, but a
+// system service account with no session (managed mode) is refused them
+// (bazzite, 2026-12-02), and idle suspend can then interrupt a run.
 polkit.addRule(function (action, subject) {
     var allowed = [
         "org.freedesktop.login1.suspend",
         "org.freedesktop.login1.reboot",
-        "org.freedesktop.login1.power-off"
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.inhibit-block-sleep",
+        "org.freedesktop.login1.inhibit-block-idle"
     ];
     if (subject.user === "USER" && allowed.indexOf(action.id) !== -1) {
         return polkit.Result.YES;

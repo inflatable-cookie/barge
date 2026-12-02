@@ -594,9 +594,14 @@ the lock because logind releases it with its descriptor. A refused lock is
 logged and the run continues without it. Explicit power actions are refused
 while a run is active; after the last run, the sleep, restart or shutdown path
 releases the linger before scheduling the action, so callers can still act at
-once. The lock stops idle suspend only. The packaged user unit needs no polkit
-rule for this: logind granted the `sleep:idle` block lock to a sessionless user
-unit on the PC (systemd 262, 2026-11-28).
+once. The lock stops idle suspend only. A desktop-owner workstation unit
+receives the `sleep:idle` block lock without a polkit rule (observed on the PC,
+systemd 262, 2026-11-28), whereas a sessionless system service account in
+managed mode is refused the lock without polkit permission (observed on
+Bazzite, 2026-12-02); `packaging/barged/50-barged-power.rules` grants
+`org.freedesktop.login1.inhibit-block-sleep` and
+`org.freedesktop.login1.inhibit-block-idle` for that account (see the
+[install guide](../install-barged.md#5-grant-exactly-the-three-power-actions)).
 
 On macOS, `barged` takes no idle-sleep assertion, so the linger does not change
 workstation mode there.
