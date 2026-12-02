@@ -1494,6 +1494,31 @@ fn unknown_remote_fields_skip_only_that_target_and_keep_resolution_notes() {
 }
 
 #[test]
+fn unknown_git_relay_phase_is_rejected_even_for_skipped_targets() {
+    for future_field in [false, true] {
+        let fixture = Fixture::new();
+        let mut target = remote("broken-relay", 1);
+        target["git_relay"] = json!({"phases": ["prepare", "future-phase"]});
+        if future_field {
+            target["future_field"] = json!(true);
+        }
+        declare_remotes(&fixture, &[target, remote("current", 1)]);
+
+        let error = fixture
+            .barge
+            .run_preview(&request(&fixture, PlatformConstraint::Any))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownState);
+        assert!(
+            error
+                .to_string()
+                .contains("machine \"broken-relay\" has an unknown git_relay phase"),
+            "unexpected error with future_field={future_field}: {error}"
+        );
+    }
+}
+
+#[test]
 fn skipped_remote_keeps_its_explicit_git_relay_deny_policy() {
     let fixture = Fixture::new();
     fs::write(
