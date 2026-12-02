@@ -1,1 +1,1 @@
-Keep older Barge clients working with future `run-targets.json` fields by skipping unreadable entries with candidate notes.
+Keep older Barge clients compatible by skipping unreadable run targets and preserving unknown `machines.json` fields when rewriting the registry.

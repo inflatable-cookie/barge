@@ -126,6 +126,9 @@ asked to retarget it ([moving a class](resources.md#moving-a-class)).
 
 The registry is `machines.json` in Barge's account state directory. Its files
 and shared lock follow the [account state contract](architecture.md#layout-on-a-volume).
+Unknown fields in a machine record or at the registry's top level are ignored
+and preserved when this client rewrites the file. Registry fields must be safe
+for older clients to ignore.
 
 `crates/barge-machine` keeps its own copy of that publication step and the
 lock instead of depending on `crates/barge`: the storage library's dependency

@@ -6,7 +6,7 @@ use crate::{
     REGISTRY_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, fs, io, net::Ipv4Addr, path::PathBuf};
+use std::{collections::BTreeMap, fmt, fs, io, net::Ipv4Addr, path::PathBuf};
 
 /// One registered machine and its LAN wake destination.
 ///
@@ -16,7 +16,6 @@ use std::{fmt, fs, io, net::Ipv4Addr, path::PathBuf};
 /// unknown state). A record read from disk is validated on every read, so even
 /// a hand-edited file cannot reach a caller unchecked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Machine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -37,6 +36,8 @@ pub struct Machine {
     /// Optional operator command used instead of Wake-on-LAN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_command: Option<Vec<String>>,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// The route a client reaches a machine's `barged` by: the LAN address, or the
@@ -95,6 +96,7 @@ impl Machine {
             daemon_port: DEFAULT_DAEMON_PORT,
             last_path: None,
             wake_command: None,
+            extra: BTreeMap::new(),
         })
     }
 
@@ -132,6 +134,7 @@ impl Machine {
             daemon_port,
             last_path: None,
             wake_command: None,
+            extra: BTreeMap::new(),
         })
     }
 
@@ -311,10 +314,11 @@ pub fn sanitize_machine_name(raw: &str) -> String {
 pub(crate) const NAME_RULE: &str = "machine name must be 1-64 letters, digits, '.', '_' or '-'";
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RegistryDocument {
     schema: String,
     machines: Vec<Machine>,
+    #[serde(default, flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// The registry stored at `machines.json` under the Barge account state root.
@@ -569,10 +573,16 @@ impl Registry {
             .join(format!("{name}.key"))
     }
 
-    fn read(&self) -> Result<Vec<Machine>> {
+    fn read_document(&self) -> Result<RegistryDocument> {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(RegistryDocument {
+                    schema: REGISTRY_SCHEMA.to_string(),
+                    machines: Vec::new(),
+                    extra: BTreeMap::new(),
+                });
+            }
             Err(e) => return Err(io_error("cannot read registry", &self.path, &e)),
         };
         let doc: RegistryDocument = serde_json::from_slice(&bytes).map_err(|e| {
@@ -591,6 +601,11 @@ impl Registry {
                 ),
             ));
         }
+        Ok(doc)
+    }
+
+    fn read(&self) -> Result<Vec<Machine>> {
+        let doc = self.read_document()?;
         for machine in &doc.machines {
             if let Some(fault) = fault(machine) {
                 return Err(Error::new(
@@ -618,9 +633,12 @@ impl Registry {
     }
 
     fn write(&self, machines: &[Machine]) -> Result<()> {
+        let mut doc = self.read_document()?;
+        doc.machines = machines.to_vec();
         let bytes = serde_json::to_vec_pretty(&RegistryDocument {
             schema: REGISTRY_SCHEMA.to_string(),
-            machines: machines.to_vec(),
+            machines: doc.machines,
+            extra: doc.extra,
         })
         .map_err(|e| {
             Error::new(
