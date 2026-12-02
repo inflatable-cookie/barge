@@ -311,16 +311,22 @@ platform runs and execute commands it is sent, strictly within these limits:
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
   reference in `RunResult.image`. Every run's toolchain probe and command execute
-  inside `podman run --rm --init --userns=keep-id --network=host --entrypoint=`
-  (named `barge-run-tc-<id>` and `barge-run-cmd-<id>`) via `barged`'s read-only
-  `/.barge-exec __exec-wait` helper (requiring no shell or Python in the image),
-  with the work tree, target dir, scratch dir, read-only mirror, `~/.rustup`,
-  and `~/.cargo` bind-mounted read-write at the same absolute paths and `--env`
-  for each run variable. `barged`'s config directory is never mounted, and any
-  `~/.cargo/credentials*` files are masked with read-only `/dev/null`.
-  Exit codes and signals are preserved separately without depending on `TMPDIR`,
-  and cancel, budget expiry and daemon shutdown stop the container by name so no
-  container is left behind.
+  inside `podman run --rm --init --userns=keep-id --network=host
+  --security-opt=label=disable --entrypoint=` (named `barge-run-tc-<id>` and
+  `barge-run-cmd-<id>`) via `barged`'s embedded static, zero-libc
+  `/.barge-exec __exec-wait` helper (requiring no shell, Python, or libc in the
+  image), with the work tree, target dir, scratch dir, read-only mirror, and
+  `~/.rustup` bind-mounted at the same absolute paths and `--env` for each run
+  variable. `--security-opt=label=disable` lets enforcing SELinux hosts (such as
+  Bazzite) access bind mounts without relabeling host files. `barged`'s config
+  directory is never mounted; `~/.cargo` is mounted as a writable `tmpfs` with
+  only the enumerated non-credential host entries bind-mounted on top (failing
+  closed if `~/.cargo` cannot be read, and keeping both existing and
+  concurrently-created `~/.cargo/credentials*` files invisible). Exit codes and
+  signals are preserved separately through a single-file `/.barge-status` mount
+  read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
+  unlinking), and cancel, budget expiry and daemon shutdown stop the container
+  by name so no container is left behind.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,

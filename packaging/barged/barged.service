@@ -30,7 +30,7 @@ ProtectHome=read-only
 # (~/.config/systemd/user/barged.service.d/runs.conf) as documented in
 # docs/install-barged.md.
 ReadWritePaths=%h/.config/barged
-ReadWritePaths=-%h/.local/share/containers -%t/containers
+ReadWritePaths=-%h/.local/share/containers -%t/containers -%t/libpod
 StateDirectory=barged
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

@@ -1,0 +1,465 @@
+//! Minimal static, zero-libc Linux container helper compiled by `build.rs`
+//! and embedded in `barged`. Executes `<argv...>` directly without requiring
+//! `/bin/sh`, Python, glibc, or any runtime libraries in the container image,
+//! and writes the child's exact `wait4` exit code or signal to `<status-path>`.
+//!
+//! Usage: `/.barge-exec __exec-wait <status-path> -- <program> [args...]`
+
+#![no_std]
+#![no_main]
+
+use core::arch::global_asm;
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    exit_group(127)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(
+    dst: *mut core::ffi::c_void,
+    src: *const core::ffi::c_void,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    let d = dst.cast::<u8>();
+    let s = src.cast::<u8>();
+    let mut i = 0;
+    while i < n {
+        *d.add(i) = *s.add(i);
+        i += 1;
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memset(
+    dst: *mut core::ffi::c_void,
+    c: core::ffi::c_int,
+    n: usize,
+) -> *mut core::ffi::c_void {
+    let d = dst.cast::<u8>();
+    let mut i = 0;
+    while i < n {
+        *d.add(i) = c as u8;
+        i += 1;
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(
+    a: *const core::ffi::c_void,
+    b: *const core::ffi::c_void,
+    n: usize,
+) -> core::ffi::c_int {
+    let pa = a.cast::<u8>();
+    let pb = b.cast::<u8>();
+    let mut i = 0;
+    while i < n {
+        let va = *pa.add(i);
+        let vb = *pb.add(i);
+        if va != vb {
+            return core::ffi::c_int::from(va) - core::ffi::c_int::from(vb);
+        }
+        i += 1;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
+    let mut p = s.cast::<u8>();
+    let start = p;
+    while *p != 0 {
+        p = p.add(1);
+    }
+    p as usize - start as usize
+}
+
+#[cfg(target_arch = "x86_64")]
+global_asm!(
+    ".global _start",
+    "_start:",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call {entry}",
+    entry = sym entry,
+);
+
+#[cfg(target_arch = "aarch64")]
+global_asm!(
+    ".global _start",
+    "_start:",
+    "mov x0, sp",
+    "b {entry}",
+    entry = sym entry,
+);
+
+#[cfg(target_arch = "x86_64")]
+mod sys {
+    use core::arch::asm;
+
+    pub const READ: usize = 0;
+    pub const WRITE: usize = 1;
+    pub const CLOSE: usize = 3;
+    pub const LSEEK: usize = 8;
+    pub const CLONE: usize = 56;
+    pub const EXECVE: usize = 59;
+    pub const WAIT4: usize = 61;
+    pub const FTRUNCATE: usize = 77;
+    pub const EXIT_GROUP: usize = 231;
+    pub const OPENAT: usize = 257;
+    pub const PIPE2: usize = 293;
+
+    #[inline(always)]
+    pub unsafe fn syscall6(
+        n: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+    ) -> isize {
+        let ret: isize;
+        asm!(
+            "syscall",
+            inlateout("rax") n => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+        ret
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod sys {
+    use core::arch::asm;
+
+    pub const FTRUNCATE: usize = 46;
+    pub const OPENAT: usize = 56;
+    pub const CLOSE: usize = 57;
+    pub const PIPE2: usize = 59;
+    pub const LSEEK: usize = 62;
+    pub const READ: usize = 63;
+    pub const WRITE: usize = 64;
+    pub const EXIT_GROUP: usize = 94;
+    pub const CLONE: usize = 220;
+    pub const EXECVE: usize = 221;
+    pub const WAIT4: usize = 260;
+
+    #[inline(always)]
+    pub unsafe fn syscall6(
+        n: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+    ) -> isize {
+        let ret: isize;
+        asm!(
+            "svc 0",
+            in("x8") n,
+            inlateout("x0") a1 => ret,
+            in("x1") a2,
+            in("x2") a3,
+            in("x3") a4,
+            in("x4") a5,
+            in("x5") a6,
+            options(nostack),
+        );
+        ret
+    }
+}
+
+const AT_FDCWD: usize = (-100_isize) as usize;
+const O_WRONLY: usize = 1;
+const O_CREAT: usize = 0o100;
+const O_TRUNC: usize = 0o1000;
+const O_CLOEXEC: usize = 0o2000000;
+const SIGCHLD: usize = 17;
+const EINTR: isize = -4;
+
+fn exit_group(code: i32) -> ! {
+    unsafe {
+        sys::syscall6(sys::EXIT_GROUP, code as usize, 0, 0, 0, 0, 0);
+    }
+    loop {}
+}
+
+unsafe fn cstr_len(mut p: *const u8) -> usize {
+    let start = p;
+    while *p != 0 {
+        p = p.add(1);
+    }
+    p as usize - start as usize
+}
+
+unsafe fn cstr_bytes<'a>(p: *const u8) -> &'a [u8] {
+    core::slice::from_raw_parts(p, cstr_len(p))
+}
+
+fn write_all(fd: usize, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        let n = unsafe { sys::syscall6(sys::WRITE, fd, buf.as_ptr() as usize, buf.len(), 0, 0, 0) };
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        buf = &buf[n as usize..];
+    }
+}
+
+fn write_status(fd: isize, prefix: &[u8], value: i32) {
+    if fd < 0 {
+        return;
+    }
+    let fd = fd as usize;
+    unsafe {
+        sys::syscall6(sys::LSEEK, fd, 0, 0, 0, 0, 0);
+        sys::syscall6(sys::FTRUNCATE, fd, 0, 0, 0, 0, 0);
+    }
+    let mut out = [0u8; 64];
+    let mut len = 0;
+    for &b in prefix {
+        out[len] = b;
+        len += 1;
+    }
+    let mut num = [0u8; 16];
+    let mut nlen = 0;
+    let mut v = if value < 0 {
+        out[len] = b'-';
+        len += 1;
+        value.unsigned_abs()
+    } else {
+        value as u32
+    };
+    if v == 0 {
+        num[0] = b'0';
+        nlen = 1;
+    } else {
+        while v > 0 {
+            num[nlen] = b'0' + (v % 10) as u8;
+            nlen += 1;
+            v /= 10;
+        }
+    }
+    while nlen > 0 {
+        nlen -= 1;
+        out[len] = num[nlen];
+        len += 1;
+    }
+    out[len] = b'\n';
+    len += 1;
+    write_all(fd, &out[..len]);
+}
+
+unsafe fn exec_with_path(
+    program: *const u8,
+    child_argv: *const *const u8,
+    envp: *const *const u8,
+) -> isize {
+    let prog = cstr_bytes(program);
+    if prog.contains(&b'/') {
+        return sys::syscall6(
+            sys::EXECVE,
+            program as usize,
+            child_argv as usize,
+            envp as usize,
+            0,
+            0,
+            0,
+        );
+    }
+
+    // Walk PATH from envp to resolve bare program names without a shell.
+    let mut path_val: &[u8] = b"/usr/local/bin:/usr/bin:/bin";
+    let mut cur = envp;
+    while !(*cur).is_null() {
+        let entry = cstr_bytes(*cur);
+        if entry.len() > 5 && &entry[..5] == b"PATH=" {
+            path_val = &entry[5..];
+            break;
+        }
+        cur = cur.add(1);
+    }
+
+    let mut last_err: isize = -2; // ENOENT
+    let mut buf = [0u8; 4096];
+    let mut start = 0;
+    while start <= path_val.len() {
+        let mut end = start;
+        while end < path_val.len() && path_val[end] != b':' {
+            end += 1;
+        }
+        let dir = &path_val[start..end];
+        let need = dir.len() + usize::from(!dir.is_empty()) + prog.len() + 1;
+        if need <= buf.len() {
+            let mut pos = 0;
+            if !dir.is_empty() {
+                buf[..dir.len()].copy_from_slice(dir);
+                pos = dir.len();
+                buf[pos] = b'/';
+                pos += 1;
+            }
+            buf[pos..pos + prog.len()].copy_from_slice(prog);
+            pos += prog.len();
+            buf[pos] = 0;
+            let err = sys::syscall6(
+                sys::EXECVE,
+                buf.as_ptr() as usize,
+                child_argv as usize,
+                envp as usize,
+                0,
+                0,
+                0,
+            );
+            if err != -2 && err != -20 {
+                // Keep first non-ENOENT/ENOTDIR error (e.g. EACCES).
+                last_err = err;
+            }
+        }
+        if end == path_val.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    last_err
+}
+
+extern "C" fn entry(stack: *const usize) -> ! {
+    unsafe {
+        let argc = *stack;
+        let argv = stack.add(1) as *const *const u8;
+        let envp = argv.add(argc + 1);
+
+        // Expect: argv[0]=helper, argv[1]="__exec-wait", argv[2]=status_path,
+        //         argv[3]="--", argv[4..]=cmd
+        if argc < 5 {
+            exit_group(127);
+        }
+        if cstr_bytes(*argv.add(1)) != b"__exec-wait" {
+            exit_group(127);
+        }
+        let status_path = *argv.add(2);
+        let sep = cstr_bytes(*argv.add(3));
+        if sep != b"--" {
+            exit_group(127);
+        }
+        let child_argv = argv.add(4);
+        let program = *child_argv;
+
+        // Open the status file before spawning the child (O_CLOEXEC keeps it
+        // out of the child process).
+        let status_fd = sys::syscall6(
+            sys::OPENAT,
+            AT_FDCWD,
+            status_path as usize,
+            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+            0o600,
+            0,
+            0,
+        );
+
+        let mut err_pipe = [-1_i32; 2];
+        let has_pipe =
+            sys::syscall6(sys::PIPE2, err_pipe.as_mut_ptr() as usize, O_CLOEXEC, 0, 0, 0, 0) == 0;
+
+        let pid = sys::syscall6(sys::CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+        if pid < 0 {
+            write_status(status_fd, b"spawn_error errno ", (-pid) as i32);
+            exit_group(127);
+        }
+
+        if pid == 0 {
+            if has_pipe {
+                sys::syscall6(sys::CLOSE, err_pipe[0] as usize, 0, 0, 0, 0, 0);
+            }
+            let err = exec_with_path(program, child_argv, envp);
+            if has_pipe {
+                let code = (-err) as i32;
+                let bytes = code.to_ne_bytes();
+                write_all(err_pipe[1] as usize, &bytes);
+            }
+            exit_group(127);
+        }
+
+        if has_pipe {
+            sys::syscall6(sys::CLOSE, err_pipe[1] as usize, 0, 0, 0, 0, 0);
+        }
+
+        let mut wstatus: i32 = 0;
+        loop {
+            let r = sys::syscall6(
+                sys::WAIT4,
+                pid as usize,
+                (&mut wstatus as *mut i32) as usize,
+                0,
+                0,
+                0,
+                0,
+            );
+            if r == EINTR {
+                continue;
+            }
+            break;
+        }
+
+        let mut exec_errno_buf = [0u8; 4];
+        let mut exec_failed = false;
+        if has_pipe {
+            let n = sys::syscall6(
+                sys::READ,
+                err_pipe[0] as usize,
+                exec_errno_buf.as_mut_ptr() as usize,
+                4,
+                0,
+                0,
+                0,
+            );
+            sys::syscall6(sys::CLOSE, err_pipe[0] as usize, 0, 0, 0, 0, 0);
+            if n == 4 {
+                exec_failed = true;
+            }
+        }
+
+        if exec_failed {
+            let errno = i32::from_ne_bytes(exec_errno_buf);
+            write_status(status_fd, b"spawn_error errno ", errno);
+            if status_fd >= 0 {
+                sys::syscall6(sys::CLOSE, status_fd as usize, 0, 0, 0, 0, 0);
+            }
+            exit_group(127);
+        }
+
+        let sig = wstatus & 0x7f;
+        let exit_code = if sig == 0 {
+            let code = (wstatus >> 8) & 0xff;
+            write_status(status_fd, b"exit ", code);
+            code
+        } else {
+            write_status(status_fd, b"signal ", sig);
+            128 + sig
+        };
+
+        if status_fd >= 0 {
+            sys::syscall6(sys::CLOSE, status_fd as usize, 0, 0, 0, 0, 0);
+        }
+        exit_group(exit_code);
+    }
+}
