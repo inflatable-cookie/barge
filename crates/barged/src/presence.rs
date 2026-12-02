@@ -2255,6 +2255,84 @@ mod tests {
         );
     }
 
+    /// An untouched counter read at 1 s proves the resume, so the machine reads
+    /// idle. Mutter's delayed wake reset at 5 s must not then count as input and
+    /// drop the 60-second bound. The first idle transition at 65 s is 60 s after
+    /// that reset, not five minutes.
+    fn early_proven_read_then_delayed_wake_reset(by_watch_events: bool) {
+        let temp = barge::testing::TempDir::new("barged-presence-early-proof").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_010_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        source.idle_thresholds.lock().unwrap().clear();
+
+        // A sampled read at 1 s sees the counter untouched since before the notice.
+        clock.advance(1_000);
+        source.set_idle_ms(Some(1_011_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
+
+        // Mutter's delayed wake reset at 5 s: active, the first idle transition
+        // still pending.
+        clock.advance(4_000);
+        source.set_idle_ms(Some(0));
+        let reset = if by_watch_events {
+            PresenceEvent::UserActive
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(reset).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Quiet until 60 s after that reset: still active.
+        clock.advance(55_000);
+        source.set_idle_ms(Some(55_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 60 s after that reset: the first idle transition.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(60_000));
+        let idle = if by_watch_events {
+            PresenceEvent::IdleThresholdReached
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(idle).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert!(
+            source
+                .idle_thresholds
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|threshold| *threshold == 60_000),
+            "no five-minute threshold is armed before the first idle transition"
+        );
+    }
+
+    #[test]
+    fn early_proven_read_then_delayed_wake_reset_keeps_the_first_idle_bound_on_sampled_reads() {
+        early_proven_read_then_delayed_wake_reset(false);
+    }
+
+    #[test]
+    fn early_proven_read_then_delayed_wake_reset_keeps_the_first_idle_bound_on_watch_events() {
+        early_proven_read_then_delayed_wake_reset(true);
+    }
+
     #[test]
     fn input_after_30_seconds_keeps_the_first_idle_bound_on_sampled_reads() {
         wake_then_input_after_thirty_seconds(false);

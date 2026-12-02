@@ -1,11 +1,12 @@
 //! Bookkeeping for the Mutter `IdleMonitor` watches the helper holds on its
 //! session connection.
 //!
-//! Mutter keeps a watch until it fires or is removed, and Mutter counts an idle
-//! watch from the last input, so a registration at the same threshold never
-//! needs re-arming. The registry therefore holds at most one idle and one
-//! user-active watch: it re-registers only when the threshold changes, removes
-//! the watch it supersedes, and forgets a watch once it has fired.
+//! Mutter's behaviour, from its `meta-idle-monitor.c`: a user-active watch
+//! fires once and is removed. An idle watch is kept. It fires on each idle
+//! period and is re-armed by the next input, so its id stays valid until it is
+//! removed. The registry therefore holds at most one idle and one user-active
+//! watch: it re-registers only when the idle threshold changes, removes the idle
+//! watch it supersedes, and forgets a user-active watch once it has fired.
 
 use super::PresenceEvent;
 use crate::Result;
@@ -51,11 +52,11 @@ impl WatchRegistry {
         Ok(())
     }
 
-    /// Translate a fired watch into its event. A fired watch is spent. An id
-    /// the registry does not hold is ignored.
+    /// Translate a fired watch into its event. A user-active watch is spent once
+    /// it fires. An idle watch stays registered: Mutter fires it again on the
+    /// next idle period. An id the registry does not hold is ignored.
     pub(crate) fn fired(&mut self, id: u32) -> Option<PresenceEvent> {
         if self.idle.is_some_and(|(armed, _)| armed == id) {
-            self.idle = None;
             return Some(PresenceEvent::IdleThresholdReached);
         }
         if self.user_active == Some(id) {
@@ -158,15 +159,38 @@ mod tests {
     }
 
     #[test]
-    fn a_fired_idle_watch_is_spent_and_the_next_arm_registers_again() {
+    fn a_fired_idle_watch_stays_registered_for_mutter_to_fire_again() {
+        let bus = FakeBus::default();
+        let mut registry = WatchRegistry::default();
+        registry.arm_idle(&bus, 60_000).unwrap();
+        // Mutter fires an idle watch on each idle period, with no re-registration.
+        assert_eq!(registry.fired(1), Some(PresenceEvent::IdleThresholdReached));
+        assert_eq!(registry.fired(1), Some(PresenceEvent::IdleThresholdReached));
+        registry.arm_idle(&bus, 60_000).unwrap();
+        assert_eq!(bus.calls(), ["add_idle 60000 -> 1"]);
+    }
+
+    #[test]
+    fn a_threshold_change_after_a_fired_idle_watch_removes_it() {
         let bus = FakeBus::default();
         let mut registry = WatchRegistry::default();
         registry.arm_idle(&bus, 60_000).unwrap();
         assert_eq!(registry.fired(1), Some(PresenceEvent::IdleThresholdReached));
-        // Spent: a repeat of its id is ignored, and re-arming adds without removing.
-        assert_eq!(registry.fired(1), None);
-        registry.arm_idle(&bus, 60_000).unwrap();
-        assert_eq!(bus.calls(), ["add_idle 60000 -> 1", "add_idle 60000 -> 2"]);
+        registry.arm_idle(&bus, 300_000).unwrap();
+        assert_eq!(
+            bus.calls(),
+            ["add_idle 60000 -> 1", "remove 1", "add_idle 300000 -> 2"]
+        );
+    }
+
+    #[test]
+    fn release_after_an_idle_watch_fired_still_removes_it() {
+        let bus = FakeBus::default();
+        let mut registry = WatchRegistry::default();
+        registry.arm_idle(&bus, 300_000).unwrap();
+        assert_eq!(registry.fired(1), Some(PresenceEvent::IdleThresholdReached));
+        registry.release(&bus);
+        assert_eq!(bus.calls(), ["add_idle 300000 -> 1", "remove 1"]);
     }
 
     #[test]

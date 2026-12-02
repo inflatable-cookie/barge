@@ -1025,6 +1025,12 @@ pub(crate) const RESUME_PROOF_MS: u64 = 2_000;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const POST_RESUME_IDLE_MS: u64 = 60_000;
 
+/// A counter reset up to this long after the notice may still be Mutter's
+/// delayed wake reset, even when an earlier reading proved the resume. Resets
+/// later than this are input.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const RESUME_WINDOW_MS: u64 = 30_000;
+
 /// Input-instant readings jitter by the gap between the two reads that make
 /// them. A real input after a transition moves the instant by at least the
 /// idle time that preceded it, far beyond this tolerance.
@@ -1115,38 +1121,46 @@ impl ResumeTracker {
         let idle = Duration::from_millis(idle_ms);
         // Time since resume of the last input the counter shows.
         let last_input = elapsed.saturating_sub(idle);
+        let tolerance = Duration::from_millis(RESUME_INPUT_TOLERANCE_MS);
         match *stage {
-            PostResume::Settled => ResumeReading::Ordinary,
+            PostResume::Settled => return ResumeReading::Ordinary,
             PostResume::IdleUntilInput {
                 last_input: reported,
                 proven,
             } => {
-                if last_input > reported + Duration::from_millis(RESUME_INPUT_TOLERANCE_MS) {
+                if last_input <= reported + tolerance {
+                    return if proven {
+                        ResumeReading::Proven
+                    } else {
+                        ResumeReading::Idle
+                    };
+                }
+                // After an early proven reading, a counter reset inside the
+                // window may be Mutter's delayed wake reset rather than input.
+                // The first idle transition stays pending for it. Later resets
+                // are input.
+                if !(proven && last_input <= Duration::from_millis(RESUME_WINDOW_MS)) {
                     *stage = PostResume::Settled;
-                    ResumeReading::Ordinary
-                } else if proven {
-                    ResumeReading::Proven
-                } else {
-                    ResumeReading::Idle
+                    return ResumeReading::Ordinary;
                 }
+                *stage = PostResume::AwaitingFirstIdle;
             }
-            PostResume::AwaitingFirstIdle => {
-                if last_input <= Duration::from_millis(RESUME_PROOF_MS) {
-                    *stage = PostResume::IdleUntilInput {
-                        last_input,
-                        proven: true,
-                    };
-                    ResumeReading::Proven
-                } else if idle_ms >= POST_RESUME_IDLE_MS {
-                    *stage = PostResume::IdleUntilInput {
-                        last_input,
-                        proven: false,
-                    };
-                    ResumeReading::Idle
-                } else {
-                    ResumeReading::AwaitingIdle
-                }
-            }
+            PostResume::AwaitingFirstIdle => {}
+        }
+        if last_input <= Duration::from_millis(RESUME_PROOF_MS) {
+            *stage = PostResume::IdleUntilInput {
+                last_input,
+                proven: true,
+            };
+            ResumeReading::Proven
+        } else if idle_ms >= POST_RESUME_IDLE_MS {
+            *stage = PostResume::IdleUntilInput {
+                last_input,
+                proven: false,
+            };
+            ResumeReading::Idle
+        } else {
+            ResumeReading::AwaitingIdle
         }
     }
 }
@@ -2438,6 +2452,52 @@ mod tests {
             ResumeReading::Ordinary
         );
         assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
+    }
+
+    #[test]
+    fn an_early_proven_read_then_the_delayed_wake_reset_keeps_the_first_idle_bound() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        // The counter untouched since before the notice reads proven at 1 s.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_001), 1_001_000),
+            ResumeReading::Proven
+        );
+        // Mutter's delayed wake reset at 5 s is not input: active, still bounded.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_005), 0),
+            ResumeReading::AwaitingIdle
+        );
+        assert_eq!(tracker.idle_threshold_ms(), POST_RESUME_IDLE_MS);
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_040), 35_000),
+            ResumeReading::AwaitingIdle
+        );
+        // Sixty seconds of idle after that reset: the first idle transition.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_065), 60_000),
+            ResumeReading::Idle
+        );
+        // Input after that transition: the five-minute rule again.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_300), 1_000),
+            ResumeReading::Ordinary
+        );
+    }
+
+    #[test]
+    fn an_early_proven_read_then_input_after_the_window_is_input() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_001), 1_001_000),
+            ResumeReading::Proven
+        );
+        // A reset 40 s after the notice is past the wake-reset window: input.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_040), 0),
+            ResumeReading::Ordinary
+        );
     }
 
     #[test]
