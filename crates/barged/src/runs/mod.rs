@@ -128,6 +128,8 @@ pub struct RunManager {
     log_retention_s: u64,
     outputs_max_bytes: u64,
     max_seed_bytes: u64,
+    git_https_rewrite: bool,
+    git_https_rewrite_hosts: Vec<String>,
     clock: Arc<dyn Clock>,
     host_env: HostEnv,
     registry: Arc<RunRegistry>,
@@ -141,6 +143,8 @@ impl fmt::Debug for RunManager {
             .field("volume", &self.volume)
             .field("machine_name", &self.machine_name)
             .field("log_retention_s", &self.log_retention_s)
+            .field("git_https_rewrite", &self.git_https_rewrite)
+            .field("git_https_rewrite_hosts", &self.git_https_rewrite_hosts)
             .finish_non_exhaustive()
     }
 }
@@ -156,6 +160,8 @@ impl RunManager {
             log_retention_s: config.log_retention_s,
             outputs_max_bytes: config.outputs_max_bytes,
             max_seed_bytes: config.max_seed_bytes,
+            git_https_rewrite: config.git_https_rewrite,
+            git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             clock,
             host_env: HostEnv::from_process(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
@@ -770,15 +776,19 @@ impl RunManager {
             area: area_use(&builds_area, &build_root.id),
         })?;
 
-        let run_env =
-            exec::build_run_env(&self.host_env, &request.env, &build_root.path).map_err(|e| {
-                StageFailure {
-                    stage: RunStage::Syncing,
-                    reason: e.to_string(),
-                    tree: verified_tree.clone(),
-                    area: area_use(&builds_area, &build_root.id),
-                }
-            })?;
+        let run_env = exec::build_run_env(
+            &self.host_env,
+            &request.env,
+            &build_root.path,
+            self.git_https_rewrite,
+            &self.git_https_rewrite_hosts,
+        )
+        .map_err(|e| StageFailure {
+            stage: RunStage::Syncing,
+            reason: e.to_string(),
+            tree: verified_tree.clone(),
+            area: area_use(&builds_area, &build_root.id),
+        })?;
 
         Ok(PreparedRun {
             builds_area,
