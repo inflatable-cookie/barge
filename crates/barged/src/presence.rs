@@ -310,6 +310,7 @@ pub struct PresenceMonitor {
     inhibited: bool,
     in_resume_grace: bool,
     resume: ResumeTracker,
+    latest_source: Option<&'static str>,
     published: Option<PresenceDocument>,
 }
 
@@ -322,6 +323,7 @@ impl std::fmt::Debug for PresenceMonitor {
             .field("input_active", &self.input_active)
             .field("inhibited", &self.inhibited)
             .field("in_resume_grace", &self.in_resume_grace)
+            .field("latest_source", &self.latest_source)
             .field("published", &self.published)
             .finish_non_exhaustive()
     }
@@ -346,6 +348,7 @@ impl PresenceMonitor {
             inhibited: false,
             in_resume_grace: false,
             resume: ResumeTracker::default(),
+            latest_source: None,
             published: None,
         }
     }
@@ -444,8 +447,8 @@ impl PresenceMonitor {
         self.sync_file()
     }
 
-    /// Refresh `refreshed_at_unix_ms` when at least `heartbeat_interval` has
-    /// elapsed since the last write.
+    /// Refresh `refreshed_at_unix_ms` (and flush any in-memory source change)
+    /// when at least `heartbeat_interval` has elapsed since the last write.
     pub fn tick_heartbeat(&mut self) -> Result<()> {
         let Some(current) = self.published.as_mut() else {
             return Ok(());
@@ -454,6 +457,9 @@ impl PresenceMonitor {
         let interval_ms = u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(u64::MAX);
         if now.saturating_sub(current.refreshed_at_unix_ms) >= interval_ms {
             current.refreshed_at_unix_ms = now;
+            if let Some(source) = self.latest_source {
+                current.source = source.to_string();
+            }
             write_presence_atomic(&self.output, current)?;
         }
         Ok(())
@@ -476,6 +482,7 @@ impl PresenceMonitor {
     /// unknown instead of waiting for `max_age_s`.
     pub fn cleanup(&mut self) -> Result<()> {
         self.published = None;
+        self.latest_source = None;
         match fs::remove_file(&self.output) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -655,28 +662,25 @@ impl PresenceMonitor {
 
     fn sync_file(&mut self) -> Result<()> {
         let Some((state, source)) = self.desired_presence() else {
+            self.latest_source = None;
             if self.published.is_some() {
                 self.cleanup()?;
             }
             return Ok(());
         };
-        let now = self.clock.now_unix_ms();
-        let unchanged = self
+        self.latest_source = Some(source);
+        if self
             .published
             .as_ref()
-            .is_some_and(|doc| doc.state == state && doc.source == source);
-        if unchanged {
+            .is_some_and(|doc| doc.state == state)
+        {
             return Ok(());
         }
-        let since_unix_ms = self
-            .published
-            .as_ref()
-            .filter(|doc| doc.state == state)
-            .map_or(now, |doc| doc.since_unix_ms);
+        let now = self.clock.now_unix_ms();
         let doc = PresenceDocument {
             schema: PRESENCE_SCHEMA.to_string(),
             state,
-            since_unix_ms,
+            since_unix_ms: now,
             refreshed_at_unix_ms: now,
             source: source.to_string(),
         };
@@ -2150,18 +2154,21 @@ mod tests {
         source.set_idle_ms(Some(500));
         monitor.handle_event(PresenceEvent::Refresh).unwrap();
         let active = read_doc(&out);
+        let active_inode = inode(&out);
         assert_eq!(active.state, PresenceState::Active);
         assert_eq!(active.source, SOURCE_IDLE_MONITOR);
 
-        // Acquiring a display assertion flips source to Inhibitor and keeps the
-        // 15s re-check; dropping it later while HID-idle flips back to Idle.
-        clock.advance(310_000);
+        // Acquiring a display assertion while already Active changes only the
+        // source in memory (no file rewrite), while still engaging the 15s cap;
+        // dropping it later while HID-idle flips back to Idle.
+        clock.advance(100_000);
         source.set_idle_ms(Some(310_000));
         source.inhibited.store(true, Ordering::SeqCst);
         monitor.handle_event(PresenceEvent::Refresh).unwrap();
-        let inhibited = read_doc(&out);
-        assert_eq!(inhibited.state, PresenceState::Active);
-        assert_eq!(inhibited.source, SOURCE_INHIBITOR);
+        assert_eq!(inode(&out), active_inode);
+        let still_active = read_doc(&out);
+        assert_eq!(still_active.state, PresenceState::Active);
+        assert_eq!(still_active.source, SOURCE_IDLE_MONITOR);
         assert_eq!(monitor.next_wait(), (Duration::from_secs(15), true));
 
         clock.advance(15_000);
@@ -2178,6 +2185,87 @@ mod tests {
         let (wait, refresh) = monitor.next_wait();
         assert_eq!(wait, PRESENCE_HEARTBEAT_INTERVAL);
         assert!(!refresh);
+    }
+
+    #[test]
+    fn unchanged_state_does_not_rewrite_on_source_change_until_heartbeat() {
+        let temp = barge::testing::TempDir::new("barged-presence-source-only").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(6_000_000, 400_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        let initial_inode = inode(&out);
+        assert_eq!(read_doc(&out).source, SOURCE_IDLE_MONITOR);
+
+        // Toggling inhibitors while Active changes source in memory only — no writes.
+        for inhibited in [true, false, true] {
+            clock.advance(5_000);
+            source.inhibited.store(inhibited, Ordering::SeqCst);
+            monitor
+                .handle_event(PresenceEvent::InhibitorChanged(inhibited))
+                .unwrap();
+            assert_eq!(inode(&out), initial_inode);
+            let on_disk = read_doc(&out);
+            assert_eq!(on_disk.state, PresenceState::Active);
+            assert_eq!(on_disk.source, SOURCE_IDLE_MONITOR);
+            assert_eq!(on_disk.refreshed_at_unix_ms, 6_000_000);
+        }
+
+        // At the next heartbeat, the permitted write refreshes timestamp and
+        // flushes the latest in-memory source while keeping since_unix_ms.
+        clock.advance(285_000);
+        monitor.tick_heartbeat().unwrap();
+        let hb_inode = inode(&out);
+        assert_ne!(hb_inode, initial_inode);
+        let hb_doc = read_doc(&out);
+        assert_eq!(hb_doc.state, PresenceState::Active);
+        assert_eq!(hb_doc.since_unix_ms, 6_000_000);
+        assert_eq!(hb_doc.refreshed_at_unix_ms, 6_300_000);
+        assert_eq!(hb_doc.source, SOURCE_INHIBITOR);
+
+        // Same while Idle: resume_grace -> idle_monitor -> logind never rewrites
+        // while the state stays Idle, until a heartbeat runs.
+        clock.advance(5_000);
+        source.inhibited.store(false, Ordering::SeqCst);
+        monitor
+            .handle_event(PresenceEvent::InhibitorChanged(false))
+            .unwrap();
+        assert_eq!(inode(&out), hb_inode);
+        source.set_idle_ms(Some(0));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        let idle_inode = inode(&out);
+        assert_ne!(idle_inode, hb_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
+
+        clock.advance(300_000);
+        source.set_idle_ms(Some(300_000));
+        monitor
+            .handle_event(PresenceEvent::IdleThresholdReached)
+            .unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
+
+        clock.advance(5_000);
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::Inactive))
+            .unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
+
+        monitor.tick_heartbeat().unwrap();
+        assert_ne!(inode(&out), idle_inode);
+        let idle_hb = read_doc(&out);
+        assert_eq!(idle_hb.state, PresenceState::Idle);
+        assert_eq!(idle_hb.since_unix_ms, 6_305_000);
+        assert_eq!(idle_hb.source, SOURCE_LOGIND);
     }
 
     #[test]
