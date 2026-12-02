@@ -1,0 +1,1 @@
+With `runs.image` set, `barged` now runs podman through a transient user unit, so containerized runs work under the packaged systemd sandbox. The packaged unit keeps every sandbox setting, and the podman drop-in override is no longer needed. Startup also removes leftovers from a crashed daemon.

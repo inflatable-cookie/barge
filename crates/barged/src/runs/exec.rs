@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use barge::run::{RunOutcome, RunStage};
 use barge_machine::{RunImage, RunOutputStream};
 
+use crate::runs::transient;
 use crate::{Error, Result};
 
 /// Internal subcommand used inside Podman containers (`/.barge-exec __exec-wait`)
@@ -157,19 +158,6 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     }
 }
 
-/// Host environment variables forwarded to the `podman` CLI process itself
-/// (never passed into the container) so rootless podman can locate its runtime
-/// dir, storage and session bus.
-const PODMAN_HOST_PASSTHROUGH_VARS: &[&str] = &[
-    "XDG_RUNTIME_DIR",
-    "XDG_DATA_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "CONTAINER_HOST",
-    "CONTAINER_SSHKEY",
-];
-
 /// Standard container PATH entries ensured inside the run image so image-level
 /// tools (`cargo-nextest`, compilers, `pkg-config`, `node`) are always found.
 const CONTAINER_STANDARD_PATHS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
@@ -256,7 +244,7 @@ fn container_status_path(build_root: &Path, container_name: &str) -> PathBuf {
 
 /// Validate that `image` exists locally in podman and inspect its image ID.
 pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
-    let exists = podman_command(host)
+    let exists = transient::podman_control(host, "check run image")
         .args(["image", "exists", image])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -273,7 +261,7 @@ pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
         )));
     }
 
-    let id = podman_command(host)
+    let id = transient::podman_control(host, "inspect run image")
         .args(["image", "inspect", "--format", "{{.Id}}", image])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -293,20 +281,6 @@ pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
         reference: image.to_string(),
         id,
     })
-}
-
-fn podman_command(host: &HostEnv) -> Command {
-    let mut cmd = Command::new("podman");
-    cmd.env_clear()
-        .env("HOME", &host.home)
-        .env("PATH", &host.path)
-        .env("USER", &host.user);
-    for key in PODMAN_HOST_PASSTHROUGH_VARS {
-        if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            cmd.env(key, value);
-        }
-    }
-    cmd
 }
 
 fn container_path(base: &str) -> String {
@@ -410,6 +384,10 @@ pub(crate) fn build_podman_run_args(
         OsString::from("--workdir"),
         OsString::from(checkout_dir.as_os_str()),
     ];
+    args.push(OsString::from(format!(
+        "--label={}",
+        transient::OWNER_LABEL
+    )));
 
     push_volume_mount(&mut args, checkout_dir, false);
     push_volume_mount(&mut args, &container.build_root.join("target"), false);
@@ -588,30 +566,25 @@ fn interpret_container_exit(
     }
 }
 
-/// Stop and remove a running container by name so cancel, budget expiry and
-/// daemon shutdown leave no container behind.
+/// Stop a run's container by name, remove it even after a clean stop (the
+/// `--rm` removal can be cut short when its `podman run` client dies), and stop
+/// the run's transient unit, which shares the container's name. Cancel, budget
+/// expiry and daemon shutdown all end here, so no container is left behind.
 fn stop_container(host: &HostEnv, container_name: &str) {
-    let stopped = podman_command(host)
-        .args(["stop", "--time", "2", container_name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
+    let stopped = transient::podman_quiet(
+        host,
+        "stop run container",
+        &["stop", "--time", "2", container_name],
+    );
     if !stopped {
-        let _ = podman_command(host)
-            .args(["kill", container_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = podman_command(host)
-            .args(["rm", "--force", container_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        transient::podman_quiet(host, "kill run container", &["kill", container_name]);
     }
+    transient::podman_quiet(
+        host,
+        "remove run container",
+        &["rm", "--force", container_name],
+    );
+    transient::stop_unit(host, container_name);
 }
 
 /// Environment variables owned by the executor; callers cannot override them.
@@ -950,7 +923,11 @@ where
                     };
                 }
             };
-            let mut cmd = podman_command(spec.host_env);
+            let mut cmd = transient::podman(
+                spec.host_env,
+                &spec.name,
+                &format!("barge run {}", spec.name),
+            );
             cmd.args(podman_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1787,11 +1764,34 @@ mod tests {
         );
     }
 
+    /// Stand-ins for the user manager's `systemd-run` (drops its options up to
+    /// `--` and runs the wrapped podman call) and `systemctl` (logs its argv),
+    /// so tests never touch a real user manager.
+    fn write_fake_unit_tools(bin_dir: &Path, log: &Path) {
+        write_script(
+            bin_dir,
+            "systemd-run",
+            &format!(
+                "#!/bin/sh\nprintf 'systemd-run %s\\n' \"$*\" >> \"{log}\"\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+                log = log.display()
+            ),
+        );
+        write_script(
+            bin_dir,
+            "systemctl",
+            &format!(
+                "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"{log}\"\nexit 0\n",
+                log = log.display()
+            ),
+        );
+    }
+
     #[test]
     fn validate_image_succeeds_with_id_and_reports_build_command_when_missing() {
         let temp = barge::testing::TempDir::new("barged-validate-image").expect("temp dir");
         let bin_dir = temp.child("bin");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
+        write_fake_unit_tools(&bin_dir, &temp.child("units.log"));
         write_script(
             &bin_dir,
             "podman",
@@ -1835,6 +1835,8 @@ exit 1
         let log_file = temp.child("podman.log");
         fs::create_dir_all(&bin_dir).expect("bin dir");
         fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        let units_log = temp.child("units.log");
+        write_fake_unit_tools(&bin_dir, &units_log);
 
         // Fake podman whose `stop` returns 1 so we verify both `stop` and the
         // `kill` + `rm --force` fallback are invoked with the container name.
@@ -1910,5 +1912,19 @@ esac
             calls.contains("rm --force barge-run-cmd-cancel-1"),
             "expected podman rm --force fallback: {calls}"
         );
+
+        // On Linux the run goes through its own transient unit, named after the
+        // container, and that unit is stopped with the container.
+        if cfg!(target_os = "linux") {
+            let units = fs::read_to_string(&units_log).expect("read unit log");
+            assert!(
+                units.contains("--unit=barge-run-cmd-cancel-1"),
+                "run must use its transient unit: {units}"
+            );
+            assert!(
+                units.contains("systemctl --user stop --no-block barge-run-cmd-cancel-1"),
+                "cancel must stop the run unit: {units}"
+            );
+        }
     }
 }

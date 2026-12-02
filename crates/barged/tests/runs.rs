@@ -3111,13 +3111,37 @@ fn mirror_for(server: &TestServer, repo: &str) -> PathBuf {
         .join(format!("mirror-{repo_hash}/mirror.git"))
 }
 
-fn write_fake_podman(dir: &Path, body: &str) {
+fn write_executable(dir: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("podman");
+    let path = dir.join(name);
     fs::write(&path, body).unwrap();
     let mut perms = fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&path, perms).unwrap();
+}
+
+fn write_fake_podman(dir: &Path, body: &str) {
+    write_executable(dir, "podman", body);
+    // Stand-ins for the user manager, so tests never touch a real one:
+    // `systemd-run` drops its options up to `--` and runs the wrapped podman
+    // call, and `systemctl` only logs. Both append to `units.log` in `dir`.
+    let log = dir.join("units.log");
+    write_executable(
+        dir,
+        "systemd-run",
+        &format!(
+            "#!/bin/sh\nprintf 'systemd-run %s\\n' \"$*\" >> \"{log}\"\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+            log = log.display()
+        ),
+    );
+    write_executable(
+        dir,
+        "systemctl",
+        &format!(
+            "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"{log}\"\nexit 0\n",
+            log = log.display()
+        ),
+    );
 }
 
 /// Attach to `/v1/runs/<request_id>/stream` and block until `matches` returns
@@ -3240,7 +3264,7 @@ case "$1" in
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --entrypoint=) saw_entrypoint=1; shift ;;
-        --rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
+        --rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
         --name) cname="$2"; shift 2 ;;
         --tmpfs) shift 2 ;;
         --volume)
@@ -3404,6 +3428,15 @@ exit 1
     );
     assert!(lines.contains(&"--entrypoint="), "{recorded}");
     assert!(lines.contains(&"barge-run-cmd-podman-run-1"), "{recorded}");
+    if cfg!(target_os = "linux") {
+        let units = fs::read_to_string(bin_dir.join("units.log")).unwrap();
+        assert!(
+            units.contains("--unit=barge-run-cmd-podman-run-1")
+                && units.contains("--property=KillMode=mixed")
+                && !units.contains("ProtectSystem"),
+            "run must go through its own sandbox-free transient unit: {units}"
+        );
+    }
     assert!(lines.contains(&"/.barge-exec"), "{recorded}");
     assert!(lines.contains(&"__exec-wait"), "{recorded}");
     assert!(lines.contains(&"/.barge-status"), "{recorded}");
@@ -3726,7 +3759,7 @@ case "$1" in
     cname=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
         --volume|--env|--workdir|--tmpfs) shift 2 ;;
         --name) cname="$2"; shift 2 ;;
         *) break ;;

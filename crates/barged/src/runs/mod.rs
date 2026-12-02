@@ -7,6 +7,7 @@ mod git;
 mod logs;
 mod outputs;
 pub(crate) mod registry;
+pub(crate) mod transient;
 mod upload;
 
 pub(crate) use logs::RetainedOutput;
@@ -183,13 +184,15 @@ impl RunManager {
     }
 
     /// Validate runtime prerequisites at daemon startup. When `runs.enabled`
-    /// and `runs.image` are both set, verifies the image exists in podman and
-    /// records its image ID for `/v1/state`.
+    /// and `runs.image` are both set, removes leftovers from a crashed daemon,
+    /// verifies the image exists in podman and records its image ID for
+    /// `/v1/state`.
     pub fn validate_startup(&self) -> crate::Result<()> {
         if !self.enabled {
             return Ok(());
         }
         if let Some(image) = self.image.as_deref() {
+            transient::clean_leftovers(&self.host_env);
             let info = exec::validate_image(&self.host_env, image)?;
             *lock(&self.resolved_image) = Some(info);
         }

@@ -338,6 +338,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
   unlinking), and cancel, budget expiry and daemon shutdown stop the container
   by name so no container is left behind.
+  On Linux every podman call (image checks, `run`, `stop`/`kill`/`rm`) runs as a
+  transient user unit, `systemd-run --user --pipe --wait`, so rootless podman
+  works under `barged`'s own sandbox. A run's unit shares its container's name
+  (`barge-run-cmd-<id>` or `barge-run-tc-<id>`), carries `KillMode=mixed`, a
+  stop timeout and a description, and no sandbox properties. Cancel, budget
+  expiry and shutdown remove the container, then stop its unit. At startup
+  `barged` stops leftover `barge-run-*` units and removes containers labelled
+  `io.barge.owner=barged` that a crashed daemon left behind. Off Linux, podman
+  runs directly.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,
