@@ -5957,3 +5957,246 @@ fn v1_refuses_submodules_and_unknown_wire_fields_fail_deserialization() {
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("version 2"), "{body}");
 }
+
+#[test]
+fn v2_submodules_duplicate_url_and_ancestor_repeat_do_not_deadlock() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-dup").unwrap();
+
+    // Shared repo with two distinct commits c1 and c2, plus a nested child referencing the same shared repo.
+    let shared_work = tmp.child("shared-work");
+    let shared_bare = tmp.child("shared.git");
+    fs::create_dir_all(&shared_work).unwrap();
+    git(&shared_work, &["init", "--quiet"]);
+    git(&shared_work, &["config", "user.name", "Test"]);
+    git(
+        &shared_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(shared_work.join("ver.txt"), "c1\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c1", "--quiet"]);
+    let c1 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    fs::write(shared_work.join("ver.txt"), "c2\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c2", "--quiet"]);
+    let c2 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    init_bare_mirror_from(&shared_work, &shared_bare);
+    let shared_url = format!("file://{}", shared_bare.display());
+
+    // Parent submodule (`outer.git`) that itself references `shared_url` at `c1`.
+    let outer_work = tmp.child("outer-work");
+    let outer_bare = tmp.child("outer.git");
+    fs::create_dir_all(&outer_work).unwrap();
+    git(&outer_work, &["init", "--quiet"]);
+    git(&outer_work, &["config", "user.name", "Test"]);
+    git(
+        &outer_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(outer_work.join("outer.txt"), "outer\n").unwrap();
+    git(&outer_work, &["add", "."]);
+    git(&outer_work, &["commit", "-m", "outer", "--quiet"]);
+    git_file_sub(
+        &outer_work,
+        &["submodule", "add", "--quiet", &shared_url, "inner"],
+    );
+    git(
+        &outer_work,
+        &["update-index", "--cacheinfo", &format!("160000,{c1},inner")],
+    );
+    git(&outer_work, &["commit", "-m", "add inner", "--quiet"]);
+    let outer_head = git_out(&outer_work, &["rev-parse", "HEAD"]);
+    init_bare_mirror_from(&outer_work, &outer_bare);
+    let outer_url = format!("file://{}", outer_bare.display());
+
+    // Superproject links shared_url twice (vendor/a at c1, vendor/b at c2) AND outer -> inner -> shared_url at c1.
+    let super_work = tmp.child("super-dup-work");
+    fs::create_dir_all(&super_work).unwrap();
+    git(&super_work, &["init", "--quiet"]);
+    git(&super_work, &["config", "user.name", "Test"]);
+    git(
+        &super_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(super_work.join("root.txt"), "root\n").unwrap();
+    git(&super_work, &["add", "."]);
+    git(&super_work, &["commit", "-m", "root", "--quiet"]);
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &shared_url, "vendor/a"],
+    );
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &shared_url, "vendor/b"],
+    );
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &outer_url, "ext/outer"],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c1},vendor/a"),
+        ],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c2},vendor/b"),
+        ],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{outer_head},ext/outer"),
+        ],
+    );
+    git(&super_work, &["commit", "-m", "subs", "--quiet"]);
+    let super_head = git_out(&super_work, &["rev-parse", "HEAD"]);
+    let super_tree = git_out(&super_work, &["write-tree"]);
+    let bundle_path = tmp.child("dup.bundle");
+    git(
+        &super_work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+
+    let repo = "https://example.invalid/dup-sub.git";
+    let (up_status, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new("seed-dup", repo, Some(base64::encode(&bundle)), None),
+    );
+    assert_eq!(up_status, 200);
+
+    let mut req = RunStartRequest::new(
+        "run-dup-sub",
+        repo,
+        &super_head,
+        &super_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat vendor/a/ver.txt)" = "c1"
+test "$(cat vendor/b/ver.txt)" = "c2"
+test "$(cat ext/outer/outer.txt)" = "outer"
+test "$(cat ext/outer/inner/ver.txt)" = "c1"
+test "$(git -C vendor/a rev-parse HEAD)" = "{c1}"
+test "$(git -C vendor/b rev-parse HEAD)" = "{c2}"
+test "$(git -C ext/outer/inner rev-parse HEAD)" = "{c1}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-dup".into()),
+    );
+    req.version = RunVersion::V2;
+    req.submodules = Some(SubmoduleMode::Checkout);
+    let result = run_and_wait(&server, &req);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+
+    // Also test direct ancestor URL repeat: a submodule pointing at the SAME normalized URL as super.
+    let (self_sub_work, self_sub_bare, c_self) =
+        build_sub_fixture(tmp.path(), "self-repeat", &[("s.txt", "ancestor\n")], &[]);
+    let self_url = format!("file://{}", self_sub_bare.display());
+    git_file_sub(
+        &self_sub_work,
+        &["submodule", "add", "--quiet", &self_url, "self_child"],
+    );
+    git(
+        &self_sub_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c_self},self_child"),
+        ],
+    );
+    git(&self_sub_work, &["commit", "-m", "self repeat", "--quiet"]);
+    let self_head = git_out(&self_sub_work, &["rev-parse", "HEAD"]);
+    let self_tree = git_out(&self_sub_work, &["write-tree"]);
+    let self_bundle_path = tmp.child("self.bundle");
+    git(
+        &self_sub_work,
+        &[
+            "bundle",
+            "create",
+            self_bundle_path.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let self_bundle = fs::read(&self_bundle_path).unwrap();
+    let (up_self, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-self",
+            &self_url,
+            Some(base64::encode(&self_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_self, 200);
+    let mut req_self = RunStartRequest::new(
+        "run-self-repeat",
+        &self_url,
+        &self_head,
+        &self_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat self_child/s.txt)" = "ancestor"
+test "$(git -C self_child rev-parse HEAD)" = "{c_self}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-self".into()),
+    );
+    req_self.version = RunVersion::V2;
+    req_self.submodules = Some(SubmoduleMode::Checkout);
+    let res_self = run_and_wait(&server, &req_self);
+    assert_eq!(
+        res_self.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{res_self:?}"
+    );
+}
+
+#[test]
+fn v1_runs_preserve_git_config_count_and_untracked_nested_repos() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("a.txt", "hello\n")]);
+    let repo = "https://example.invalid/v1-unchanged.git";
+    upload_bundle(&server, "seed-v1-unchanged", repo, &fixture);
+
+    // First v1 run creates an untracked nested git repository in the slot checkout
+    // and checks that GIT_CONFIG_COUNT has only the single rewrite pass (2 entries).
+    let mut r1 = sleep_run("v1-check-1", repo, &fixture, 0, 15_000);
+    r1.command = shell_argv(
+        r#"
+test "$GIT_CONFIG_COUNT" = "2"
+test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
+git init --quiet nested_untracked
+printf 'keep\n' > nested_untracked/keep.txt
+"#,
+    );
+    let res1 = run_and_wait(&server, &r1);
+    assert_eq!(res1.outcome, RunOutcome::Exited { code: 0 }, "{res1:?}");
+
+    // Second v1 run on the same warm slot uses `git clean -fdx` (not `-ffdx`),
+    // so `nested_untracked/` and its contents survive across slot reset.
+    let mut r2 = sleep_run("v1-check-2", repo, &fixture, 0, 15_000);
+    r2.command = shell_argv(
+        r#"
+test "$GIT_CONFIG_COUNT" = "2"
+test "$(cat nested_untracked/keep.txt)" = "keep"
+"#,
+    );
+    let res2 = run_and_wait(&server, &r2);
+    assert_eq!(res2.outcome, RunOutcome::Exited { code: 0 }, "{res2:?}");
+}

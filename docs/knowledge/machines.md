@@ -452,12 +452,13 @@ platform runs and execute commands it is sent, strictly within these limits:
   lets public SSH-pinned dependencies fetch anonymously. Version 1 also sets
   `CARGO_NET_GIT_FETCH_WITH_CLI=true`. Caller-supplied
   `GIT_CONFIG_COUNT` entries remain in place and Barge appends the rewrite
-  entries after them. Set `runs.git_https_rewrite` to `false` to disable the
-  behavior. In addition, in phases covered by the request's Git credential
-  relay (`git_relay_phases`, including v2 submodule materialisation), `barged`
-  rewrites `ssh://git@<host>/` and `git@<host>:` to `https://<host>/` for hosts
-  allowed by `git_relay_hosts`, leaving other hosts unchanged. These
-  environment settings do not change the host's Git config.
+  entries after them. Set `runs.git_https_rewrite` to `false` to disable all
+  automatic SSH-to-HTTPS rewrites (including relay hosts). In phases covered
+  by the request's Git credential relay (`git_relay_phases`, including v2
+  submodule materialisation), `barged` unions `runs.git_https_rewrite_hosts`
+  with hosts allowed by `git_relay_hosts` (when `runs.git_https_rewrite` is
+  true), leaving other hosts unchanged. These environment settings do not change
+  the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot), the shared v2 cache (`barged/shared-cache`), the v1
   container Cargo home (`barged/cargo-home/shared`) and

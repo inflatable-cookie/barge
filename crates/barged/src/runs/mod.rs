@@ -1381,6 +1381,101 @@ impl RunManager {
         })
     }
 
+    fn resolve_rewrite_hosts(&self, request: &RunStartRequest, phase: RunPhase) -> Vec<String> {
+        if !self.git_https_rewrite {
+            return Vec::new();
+        }
+        let mut hosts = self.git_https_rewrite_hosts.clone();
+        if request.git_relay_phases.contains(&phase) {
+            let relay_hosts = if request.git_relay_hosts.is_empty() {
+                default_relay_hosts(&request.repo)
+            } else {
+                request.git_relay_hosts.clone()
+            };
+            hosts.extend(relay_hosts);
+        }
+        hosts
+    }
+
+    fn prepare_submodules(
+        &self,
+        request: &RunStartRequest,
+        secrets: &[ResolvedSecret],
+        prepared: &PreparedRun,
+        redactor: &SecretRedactor,
+        started: Instant,
+        handle: &Arc<RunHandle>,
+    ) -> std::result::Result<(MaterializedSubmodules, bool), RunOutcome> {
+        if request.submodules != Some(SubmoduleMode::Checkout) {
+            return Ok((MaterializedSubmodules::default(), false));
+        }
+
+        handle.push_event(
+            self.clock.now_unix_ms(),
+            RunStreamEventKind::Stage {
+                stage: RunStage::Preparing,
+            },
+        );
+        let total_budget = Duration::from_millis(request.budget_ms);
+        let prepare_hosts = self.resolve_rewrite_hosts(request, RunPhase::Prepare);
+        let relay_hook = request
+            .git_relay_phases
+            .contains(&RunPhase::Prepare)
+            .then(|| RelayHook {
+                handle: Arc::clone(handle),
+                clock: Arc::clone(&self.clock),
+                phase: RunPhase::Prepare,
+                redactor: redactor.clone(),
+            });
+        let mut sub_env = prepared.run_env.clone();
+        exec::append_git_https_rewrites(&mut sub_env, &prepare_hosts).map_err(|error| {
+            RunOutcome::Infrastructure {
+                stage: RunStage::Preparing,
+                reason: redactor.redact_str(&error.to_string()),
+            }
+        })?;
+        let phase_secrets = PhaseSecrets::prepare(
+            &request.request_id,
+            RunPhase::Prepare,
+            secrets,
+            relay_hook,
+            &prepared.build_root_path,
+            None,
+            Arc::clone(&self.audit_log),
+        )
+        .map_err(|error| RunOutcome::Infrastructure {
+            stage: RunStage::Preparing,
+            reason: redactor.redact_str(error.message()),
+        })?;
+        if let Some(cred_socket) = phase_secrets.cred_socket() {
+            configure_git_credential_env(&mut sub_env, &self.exec_helper, cred_socket).map_err(
+                |error| RunOutcome::Infrastructure {
+                    stage: RunStage::Preparing,
+                    reason: redactor.redact_str(&error.to_string()),
+                },
+            )?;
+        }
+        let outcome = submodules::materialize_submodules(MaterializeConfig {
+            barge: &prepared.barge,
+            volume: &prepared.volume,
+            host: &self.host_env,
+            registry: &self.registry,
+            source_repo: &request.repo,
+            checkout_dir: &prepared.checkout_dir,
+            git_env: &sub_env,
+            rewrite_hosts: &prepare_hosts,
+            max_submodule_bytes: self.max_submodule_bytes,
+            started,
+            total_budget,
+            cancelled: handle.cancel_flag(),
+            redactor,
+        });
+        drop(phase_secrets);
+        outcome
+            .map(|done| (done, true))
+            .map_err(|failure| map_submodule_failure(failure, redactor))
+    }
+
     fn execute_generic_run(
         &self,
         request: &RunStartRequest,
@@ -1393,119 +1488,20 @@ impl RunManager {
         let total_budget = Duration::from_millis(request.budget_ms);
         let started = Instant::now();
         let redactor = SecretRedactor::from_secrets(&secrets);
-        let rewrite_hosts_for_phase = |phase: RunPhase| -> Vec<String> {
-            if !self.git_https_rewrite {
-                return Vec::new();
-            }
-            if request.git_relay_phases.contains(&phase) {
-                if request.git_relay_hosts.is_empty() {
-                    default_relay_hosts(&request.repo)
-                } else {
-                    request.git_relay_hosts.clone()
+        let (materialized, prepared_stage_emitted, submodule_failure) = match self
+            .prepare_submodules(request, &secrets, &prepared, &redactor, started, handle)
+        {
+            Ok((done, emitted)) => (done, emitted, None),
+            Err(outcome) => {
+                if let RunOutcome::Infrastructure { ref reason, .. } = outcome {
+                    self.stream_output(handle, log_writer)(
+                        RunOutputStream::Stderr,
+                        format!("barge: {reason}\n").into_bytes(),
+                    );
                 }
-            } else {
-                self.git_https_rewrite_hosts.clone()
+                (MaterializedSubmodules::default(), true, Some(outcome))
             }
         };
-
-        let mut prepared_stage_emitted = false;
-        let mut materialized = MaterializedSubmodules::default();
-        let mut submodule_failure: Option<RunOutcome> = None;
-
-        if request.submodules == Some(SubmoduleMode::Checkout) {
-            prepared_stage_emitted = true;
-            handle.push_event(
-                self.clock.now_unix_ms(),
-                RunStreamEventKind::Stage {
-                    stage: RunStage::Preparing,
-                },
-            );
-            let prepare_hosts = rewrite_hosts_for_phase(RunPhase::Prepare);
-            let relay_hook = request
-                .git_relay_phases
-                .contains(&RunPhase::Prepare)
-                .then(|| RelayHook {
-                    handle: Arc::clone(handle),
-                    clock: Arc::clone(&self.clock),
-                    phase: RunPhase::Prepare,
-                    redactor: redactor.clone(),
-                });
-            let mut sub_env = prepared.run_env.clone();
-            if let Err(error) = exec::append_git_https_rewrites(&mut sub_env, &prepare_hosts) {
-                submodule_failure = Some(RunOutcome::Infrastructure {
-                    stage: RunStage::Preparing,
-                    reason: redactor.redact_str(&error.to_string()),
-                });
-            } else {
-                match PhaseSecrets::prepare(
-                    &request.request_id,
-                    RunPhase::Prepare,
-                    &secrets,
-                    relay_hook,
-                    &prepared.build_root_path,
-                    None,
-                    Arc::clone(&self.audit_log),
-                ) {
-                    Ok(phase_secrets) => {
-                        if let Some(cred_socket) = phase_secrets.cred_socket() {
-                            if let Err(error) = configure_git_credential_env(
-                                &mut sub_env,
-                                &self.exec_helper,
-                                cred_socket,
-                            ) {
-                                submodule_failure = Some(RunOutcome::Infrastructure {
-                                    stage: RunStage::Preparing,
-                                    reason: redactor.redact_str(&error.to_string()),
-                                });
-                            }
-                        }
-                        if submodule_failure.is_none() {
-                            match submodules::materialize_submodules(MaterializeConfig {
-                                barge: &prepared.barge,
-                                volume: &prepared.volume,
-                                host: &self.host_env,
-                                registry: &self.registry,
-                                source_repo: &request.repo,
-                                checkout_dir: &prepared.checkout_dir,
-                                git_env: &sub_env,
-                                rewrite_hosts: &prepare_hosts,
-                                max_submodule_bytes: self.max_submodule_bytes,
-                                started,
-                                total_budget,
-                                cancelled: handle.cancel_flag(),
-                                redactor: &redactor,
-                            }) {
-                                Ok(done) => materialized = done,
-                                Err(SubmoduleFailure::Cancelled) => {
-                                    submodule_failure = Some(RunOutcome::Cancelled);
-                                }
-                                Err(SubmoduleFailure::BudgetExpired) => {
-                                    submodule_failure = Some(RunOutcome::BudgetExpired);
-                                }
-                                Err(SubmoduleFailure::Failed(reason)) => {
-                                    let reason = redactor.redact_str(&reason);
-                                    self.stream_output(handle, log_writer)(
-                                        RunOutputStream::Stderr,
-                                        format!("barge: {reason}\n").into_bytes(),
-                                    );
-                                    submodule_failure = Some(RunOutcome::Infrastructure {
-                                        stage: RunStage::Preparing,
-                                        reason,
-                                    });
-                                }
-                            }
-                        }
-                        drop(phase_secrets);
-                    }
-                    Err(error) => {
-                        submodule_failure = Some(RunOutcome::Infrastructure {
-                            stage: RunStage::Preparing,
-                            reason: redactor.redact_str(error.message()),
-                        });
-                    }
-                }
-            }
-        }
 
         let extra_mirror_dirs = &materialized.mirror_dirs;
         let run_phase = |stage: RunStage,
@@ -1574,12 +1570,18 @@ impl RunManager {
             for (key, value) in &phase_secrets.env {
                 phase_env.insert(key.clone(), value.clone());
             }
-            let rewrite_hosts = rewrite_hosts_for_phase(phase);
-            if let Err(error) = exec::append_git_https_rewrites(&mut phase_env, &rewrite_hosts) {
-                return RunOutcome::Infrastructure {
-                    stage,
-                    reason: redactor.redact_str(&error.to_string()),
-                };
+            // V1 runs receive their operator `git_https_rewrite` entries once in
+            // `build_run_env`; V2 runs append per-phase rewrites here so relay hosts
+            // stay scoped to relay-enabled phases without doubling GIT_CONFIG_COUNT.
+            if !request.version.is_legacy() {
+                let rewrite_hosts = self.resolve_rewrite_hosts(request, phase);
+                if let Err(error) = exec::append_git_https_rewrites(&mut phase_env, &rewrite_hosts)
+                {
+                    return RunOutcome::Infrastructure {
+                        stage,
+                        reason: redactor.redact_str(&error.to_string()),
+                    };
+                }
             }
             let container = self.image.as_deref().map(|image| ContainerRun {
                 image,
@@ -1723,6 +1725,17 @@ fn configure_git_credential_env(
         ],
     )?;
     Ok(())
+}
+
+fn map_submodule_failure(failure: SubmoduleFailure, redactor: &SecretRedactor) -> RunOutcome {
+    match failure {
+        SubmoduleFailure::Cancelled => RunOutcome::Cancelled,
+        SubmoduleFailure::BudgetExpired => RunOutcome::BudgetExpired,
+        SubmoduleFailure::Failed(reason) => RunOutcome::Infrastructure {
+            stage: RunStage::Preparing,
+            reason: redactor.redact_str(&reason),
+        },
+    }
 }
 
 fn append_stream_output(
@@ -2037,6 +2050,68 @@ mod tests {
                 .join(transient::PODMAN_USED_MARKER)
                 .exists(),
             "no marker without image runs"
+        );
+    }
+
+    #[test]
+    fn map_submodule_failure_preserves_outcomes_and_redacts_secrets() {
+        let redactor = SecretRedactor::from_secrets(&[ResolvedSecret {
+            name: "tok".into(),
+            phases: vec![RunPhase::Prepare],
+            present: SecretPresentation::Env("TOK".into()),
+            value: zeroize::Zeroizing::new("SUPER_SECRET_VALUE".into()),
+        }]);
+        assert_eq!(
+            map_submodule_failure(SubmoduleFailure::Cancelled, &redactor),
+            RunOutcome::Cancelled
+        );
+        assert_eq!(
+            map_submodule_failure(SubmoduleFailure::BudgetExpired, &redactor),
+            RunOutcome::BudgetExpired
+        );
+        assert_eq!(
+            map_submodule_failure(
+                SubmoduleFailure::Failed("fetch failed: SUPER_SECRET_VALUE".into()),
+                &redactor
+            ),
+            RunOutcome::Infrastructure {
+                stage: RunStage::Preparing,
+                reason: "fetch failed: [secret:tok]".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_rewrite_hosts_unions_operator_and_relay_hosts() {
+        let temp = TempDir::new("barged-rewrite-hosts").expect("temp dir");
+        let config = RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Managed),
+            git_https_rewrite: true,
+            git_https_rewrite_hosts: vec!["corp.example".into()],
+            ..RunsConfig::default()
+        };
+        let (runs, _state) = manager(&temp, &config);
+        let mut req = RunStartRequest::new(
+            "rw-1",
+            "https://origin.example/org/app.git",
+            "0123456789abcdef0123456789abcdef01234567",
+            "0123456789abcdef0123456789abcdef01234567",
+            vec!["true".into()],
+            BTreeMap::new(),
+            10_000,
+            0,
+            barge::run::RunOwner::Worktree("wt".into()),
+        );
+        req.git_relay_phases = vec![RunPhase::Prepare];
+        req.git_relay_hosts = vec!["relay.example".into()];
+        assert_eq!(
+            runs.resolve_rewrite_hosts(&req, RunPhase::Prepare),
+            vec!["corp.example".to_string(), "relay.example".to_string()]
+        );
+        assert_eq!(
+            runs.resolve_rewrite_hosts(&req, RunPhase::Command),
+            vec!["corp.example".to_string()]
         );
     }
 }

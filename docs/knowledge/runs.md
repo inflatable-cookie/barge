@@ -233,7 +233,9 @@ JSON. The activity source is one of `idle_monitor`, `resume_grace`, `logind` or
 Requests with `"submodules": "checkout"` skip awake remote machines that do
 not report `"submodules"` in `run_capabilities` on `GET /v1/state?runs=1`, recording
 `<machine>: skipped (submodules need a newer barged)` (`submodules need a newer
-barged` in candidate notes).
+barged` in candidate notes). Asleep or unknown machines remain eligible to
+wake, and `barge-machine` refuses a daemon at `Syncing` if it wakes without
+advertising `submodules_supported: true` instead of re-placing elsewhere.
 `barge run resolve` prints `why` in human output.
 
 When all eligible unheld machines are full or filtered, `run_resolve` waits up
@@ -512,12 +514,19 @@ and advertises its public key in `GET /v1/state?runs=1`.
 enables an on-demand Git credential relay during `prepare` by default, with no
 token to create and no caller code required. When a remote Git process asks for
 credentials through `barged`'s ephemeral Unix-socket helper (`GIT_CONFIG_*`),
-`barged` emits a `git_credential_request` event on the run's live stream. For
-hosts in the relay policy (default: `source.repo`'s host and `github.com`),
-`barged` rewrites `ssh://git@<host>/` and `git@<host>:` to `https://<host>/` in
-relay-enabled phases (including submodule materialisation) so SSH-formatted
-submodules and dependencies fetch through the HTTPS relay without touching
-disallowed hosts. The initiating client checks the request against policy, runs the initiator's own
+`barged` emits a `git_credential_request` event on the run's live stream. When
+`runs.git_https_rewrite` is enabled (the default), `barged` unions the
+operator's `runs.git_https_rewrite_hosts` with hosts allowed by the relay
+policy (default: `source.repo`'s host and `github.com`) and rewrites
+`ssh://git@<host>/` and `git@<host>:` to `https://<host>/` in relay-enabled
+phases (including submodule materialisation) so SSH-formatted submodules and
+dependencies fetch through the HTTPS relay without touching disallowed hosts.
+Setting `runs.git_https_rewrite: false` disables automatic SSH-to-HTTPS
+rewrites across both operator and relay hosts. Fetched submodule commits live in
+shared `barged/mirrors` caches keyed by normalised URL (matching the trust
+model of shared source mirrors), so a cache hit skips both fetching and relay
+credential requests. The initiating client checks the request against policy,
+runs the initiator's own
 `git credential fill`, seals the answer to `barged`'s static X25519 key (using
 ephemeral X25519 + HKDF-SHA256 + XChaCha20-Poly1305, bound to the run ID,
 machine ID, request digest and credential request ID), and posts it to

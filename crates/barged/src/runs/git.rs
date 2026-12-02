@@ -186,7 +186,7 @@ pub(crate) fn sync_checkout(
         ));
     }
 
-    prepare_slot_repo(host, &mirror, checkout_dir, base)?;
+    prepare_slot_repo(host, &mirror, checkout_dir, base, allow_submodules)?;
 
     if let Some(patch_bytes) = patch {
         if !patch_bytes.is_empty() {
@@ -402,7 +402,15 @@ fn verify_tree_matches(
     Ok(actual_tree.to_string())
 }
 
-fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
+const SUBMODULE_MARKER_NAME: &str = "barge-submodules";
+
+fn prepare_slot_repo(
+    host: &HostEnv,
+    mirror: &Path,
+    checkout_dir: &Path,
+    base: &str,
+    allow_submodules: bool,
+) -> Result<()> {
     let shallow = match fs::read(mirror.join("shallow")) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -417,6 +425,7 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
         && fs::symlink_metadata(&slot_git).is_ok_and(|meta| meta.is_dir());
     let needs_clone = if ready {
         sync_slot_boundaries(&slot_git, shallow.as_deref())?;
+        let clean_submodules = allow_submodules || slot_git.join(SUBMODULE_MARKER_NAME).exists();
         let has_base = git_command(host)
             .arg("-C")
             .arg(checkout_dir)
@@ -432,7 +441,7 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
                 .arg(base)
                 .status();
         }
-        reset_and_checkout(host, checkout_dir, base).is_err()
+        reset_and_checkout(host, checkout_dir, base, clean_submodules).is_err()
     } else {
         true
     };
@@ -459,6 +468,27 @@ fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &
                 .args(["checkout", "--force", "--detach", "--quiet", base]),
             "git checkout",
         )?;
+    }
+    sync_submodule_marker(&slot_git, allow_submodules)?;
+    Ok(())
+}
+
+fn sync_submodule_marker(slot_git: &Path, allow_submodules: bool) -> Result<()> {
+    let marker = slot_git.join(SUBMODULE_MARKER_NAME);
+    if allow_submodules {
+        fs::write(&marker, b"checkout\n").map_err(|error| {
+            Error::new(format!(
+                "cannot record submodule marker {}: {error}",
+                marker.display()
+            ))
+        })?;
+    } else if let Err(error) = fs::remove_file(&marker) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(Error::new(format!(
+                "cannot clear submodule marker {}: {error}",
+                marker.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -524,17 +554,23 @@ fn sync_slot_boundaries(slot_git: &Path, boundaries: Option<&[u8]>) -> Result<()
     write().map_err(|error| Error::new(format!("cannot update checkout shallow file: {error}")))
 }
 
-fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result<()> {
+fn reset_and_checkout(
+    host: &HostEnv,
+    checkout_dir: &Path,
+    base: &str,
+    clean_submodules: bool,
+) -> Result<()> {
     let _ = git_command(host)
         .arg("-C")
         .arg(checkout_dir)
         .args(["reset", "--hard", "--quiet"])
         .status();
+    let clean_flag = if clean_submodules { "-ffdx" } else { "-fdx" };
     run_git(
         git_command(host)
             .arg("-C")
             .arg(checkout_dir)
-            .args(["clean", "-ffdx", "--quiet"]),
+            .args(["clean", clean_flag, "--quiet"]),
         "git clean",
     )?;
     run_git(
@@ -544,15 +580,17 @@ fn reset_and_checkout(host: &HostEnv, checkout_dir: &Path, base: &str) -> Result
             .args(["checkout", "--force", "--detach", "--quiet", base]),
         "git checkout",
     )?;
-    // Clean again after switching commits so any tracked submodule directory
-    // removed in `base` (which contains its own `.git`) is removed too.
-    run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["clean", "-ffdx", "--quiet"]),
-        "git clean",
-    )?;
+    if clean_submodules {
+        // Clean again after switching commits so any tracked submodule directory
+        // removed in `base` (which contains its own `.git`) is removed too.
+        run_git(
+            git_command(host)
+                .arg("-C")
+                .arg(checkout_dir)
+                .args(["clean", "-ffdx", "--quiet"]),
+            "git clean",
+        )?;
+    }
     Ok(())
 }
 
