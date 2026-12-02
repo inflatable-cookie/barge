@@ -1,0 +1,1 @@
+A platform string can carry capability needs after `+`, such as `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g` or `linux+label=oxide`. `barge run resolve --platform` and the request's `platform` field accept it, and the needs merge with the request's own `needs` (the stricter value wins). A plain platform parse now refuses a `+` suffix instead of dropping it.

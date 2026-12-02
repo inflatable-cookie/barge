@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use barge::run::{Fallback, LogRef, MachineEndReason, PlatformConstraint, Resolution, RunRequest};
+use barge::run::{Fallback, LogRef, MachineEndReason, PlatformRequirement, Resolution, RunRequest};
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{
     fetch_log, fetch_output, run_preview, run_remote_with_cancel, run_resolve, OutputSelector,
@@ -36,7 +36,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
 
 /// Split a `--platform` option, in either `--platform VALUE` or
 /// `--platform=VALUE` form, from the subcommand's arguments.
-fn take_platform(arguments: &[String]) -> Result<(Option<PlatformConstraint>, Vec<String>)> {
+fn take_platform(arguments: &[String]) -> Result<(Option<PlatformRequirement>, Vec<String>)> {
     let mut platform = None;
     let mut rest = Vec::with_capacity(arguments.len());
     let mut iter = arguments.iter();
@@ -52,7 +52,10 @@ fn take_platform(arguments: &[String]) -> Result<(Option<PlatformConstraint>, Ve
         };
         match value {
             Some(value) => {
-                if platform.replace(value.parse()?).is_some() {
+                if platform
+                    .replace(PlatformRequirement::parse(value)?)
+                    .is_some()
+                {
                     return Err(Error::usage("--platform may be given once"));
                 }
             }
@@ -62,19 +65,19 @@ fn take_platform(arguments: &[String]) -> Result<(Option<PlatformConstraint>, Ve
     Ok((platform, rest))
 }
 
-fn read_request(platform: Option<PlatformConstraint>) -> Result<RunRequest> {
+fn read_request(platform: Option<PlatformRequirement>) -> Result<RunRequest> {
     let mut request: RunRequest = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|error| Error::usage(format!("cannot read run request from stdin: {error}")))?;
     request
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)?;
     if let Some(platform) = platform {
-        request.platform = platform;
+        request.set_platform(platform);
     }
     Ok(request)
 }
 
-fn resolve(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
+fn resolve(json: bool, platform: Option<PlatformRequirement>) -> Result<()> {
     let request = read_request(platform)?;
     let barge = Barge::open_read_only()?;
     let preview = run_preview(&barge, &request)?;
@@ -94,7 +97,7 @@ extern "C" fn interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-fn remote(json: bool, platform: Option<PlatformConstraint>) -> Result<()> {
+fn remote(json: bool, platform: Option<PlatformRequirement>) -> Result<()> {
     let mut request = read_request(platform)?;
     request.fallback = Fallback::RemoteOnly;
     // SAFETY: the handler only writes to an atomic and can run on any thread.

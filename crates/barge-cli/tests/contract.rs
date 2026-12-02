@@ -236,6 +236,88 @@ fn check_run_resolution_documents() {
     check_remote_run_documents(&fixture, &request, os, &check);
 }
 
+fn check_platform_flag_carries_needs() {
+    let fixture = Fixture::new();
+    let request = json!({
+        "platform": "any",
+        "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+        "command": ["not-run"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "local_allowed",
+        "owner": {"checkout": fixture.home}
+    });
+    // The need rides on the flag. No display target is declared, so it is denied.
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--platform=any+display"],
+        &request.to_string(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let resolution = &parse_document(&output)["data"]["resolution"];
+    assert_eq!(resolution["kind"], "denied", "{resolution}");
+    assert_eq!(
+        resolution["reason"]["detail"], "no_display_target",
+        "{resolution}"
+    );
+
+    // A misspelt need is a usage error that names the bad part.
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--platform=any+dispaly"],
+        &request.to_string(),
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains(r#"unknown need \"dispaly\""#),
+        "{}",
+        stderr(&output)
+    );
+}
+
+fn run_platform_flag_resolves_a_display_target() {
+    let fixture = Fixture::new();
+    // A remote display target and no host display. The console lock never decides the
+    // outcome, and an unknown live state is not filtered for display runs.
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    fs::write(
+        fixture.state.join("run-targets.json"),
+        json!({"remote": [{"machine": "display-vm", "platform": platform, "max": 1, "capabilities": {"display": true}}]}).to_string(),
+    )
+    .unwrap();
+    let request = json!({
+        "platform": "any",
+        "source": {"repo": "https://example.test/project.git", "base": "base", "tree": "tree"},
+        "command": ["not-run"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "local_allowed",
+        "owner": {"checkout": fixture.home}
+    });
+
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--platform=any+display"],
+        &request.to_string(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let resolution = parse_document(&output)["data"]["resolution"].clone();
+    assert_eq!(resolution["kind"], "remote", "{resolution}");
+    assert_eq!(resolution["machine"], "display-vm", "{resolution}");
+
+    // `local` considers only the host display, so the remote target is not used.
+    let output = run_with_stdin(
+        &fixture,
+        &["run", "resolve", "--json", "--platform=local+display"],
+        &request.to_string(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let resolution = parse_document(&output)["data"]["resolution"].clone();
+    assert_eq!(resolution["kind"], "denied", "{resolution}");
+    assert_eq!(
+        resolution["reason"]["detail"], "no_display_target",
+        "{resolution}"
+    );
+}
+
 fn check_remote_run_documents(
     fixture: &Fixture,
     request: &Value,
@@ -698,6 +780,8 @@ fn every_documented_success_document_matches_its_commands_output() {
 
     check_container_documents(&fixture);
     check_run_resolution_documents();
+    check_platform_flag_carries_needs();
+    run_platform_flag_resolves_a_display_target();
     check_run_output_document();
 
     // The other direction: a documented schema no command produced would let a
