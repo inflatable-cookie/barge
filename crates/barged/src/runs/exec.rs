@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use barge::run::{RunOutcome, RunStage};
 use barge_machine::{RunImage, RunOutputStream};
 
+use crate::runs::git_credentials::{scrub_str, TokenScrubber};
 use crate::runs::transient;
 use crate::{Error, Result};
 
@@ -180,6 +181,7 @@ fn is_cargo_credential_entry(name: &std::ffi::OsStr) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContainerPhase {
     Toolchain,
+    Fetching,
     Command,
 }
 
@@ -194,6 +196,8 @@ pub(crate) struct ContainerRun<'a> {
     pub(crate) mirror_dir: Option<&'a Path>,
     #[cfg_attr(has_static_exec_helper, allow(dead_code))]
     pub(crate) exec_helper: &'a Path,
+    /// Ephemeral host credential socket mounted only during `ContainerPhase::Fetching`.
+    pub(crate) cred_socket: Option<&'a Path>,
 }
 
 /// Derive an unambiguous podman container name from a validated run ID and
@@ -202,6 +206,7 @@ pub(crate) struct ContainerRun<'a> {
 pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String {
     match phase {
         ContainerPhase::Command => format!("barge-run-cmd-{request_id}"),
+        ContainerPhase::Fetching => format!("barge-run-fetch-{request_id}"),
         ContainerPhase::Toolchain => format!("barge-run-tc-{request_id}"),
     }
 }
@@ -307,7 +312,7 @@ fn push_volume_mount(args: &mut Vec<OsString>, path: &Path, read_only: bool) {
 /// Materialize the embedded static Linux exec helper inside `build_root/.barge-status`
 /// so containers never depend on host glibc or `/bin/sh`. On non-Linux hosts
 /// (unit/integration tests), returns `container.exec_helper` directly.
-fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBuf> {
+pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBuf> {
     #[cfg(has_static_exec_helper)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -408,6 +413,14 @@ pub(crate) fn build_podman_run_args(
 
     if let Some(mirror_dir) = container.mirror_dir {
         push_volume_mount(&mut args, mirror_dir, true);
+    }
+    if let Some(cred_socket) = container.cred_socket {
+        // Expose the helper and ephemeral credential socket at their exact host
+        // paths during `ContainerPhase::Fetching` only.
+        if exec_helper != Path::new(CONTAINER_EXEC_HELPER_PATH) {
+            push_volume_mount(&mut args, exec_helper, true);
+        }
+        push_volume_mount(&mut args, cred_socket, false);
     }
 
     // Never bind-mount the host `~/.cargo` directory itself: mount the single
@@ -558,7 +571,12 @@ fn interpret_container_exit(
         if (129..=192).contains(&code) {
             return RunOutcome::Signalled { signal: code - 128 };
         }
-        return RunOutcome::Exited { code };
+        // Without the helper's report, this exit came from the launcher or podman,
+        // not from the command. A launch failure must not read as an exit code.
+        return RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason: format!("container ended without reporting its status (exit {code})"),
+        };
     }
     RunOutcome::Infrastructure {
         stage: RunStage::Running,
@@ -607,9 +625,18 @@ fn reap_container(
     pgid: u32,
 ) -> std::result::Result<(), String> {
     // Graceful first: SIGTERM reaches the helper, which forwards it to the command.
-    let _ = transient::podman_exit(host, "stop run container", &["stop", "--time", "2", name]);
+    let stopped =
+        transient::podman_exit(host, "stop run container", &["stop", "--time", "2", name])
+            == Some(0);
+    if !stopped {
+        // Kill and remove the container. On the direct path this is the only thing
+        // that ends a `podman run` client while its container still runs.
+        let _ = transient::podman_exit(host, "kill run container", &["kill", name]);
+        let _ = transient::podman_exit(host, "remove run container", &["rm", "--force", name]);
+    }
 
     let deadline = Instant::now() + REAP_TIMEOUT;
+    let mut round: u32 = 0;
     while !child_exited(child) {
         if Instant::now() >= deadline {
             sigkill_process_group(pgid);
@@ -620,6 +647,13 @@ fn reap_container(
             ));
         }
         transient::stop_unit(host, name);
+        round += 1;
+        // Direct runs have no unit to stop, so the kill and removal are retried
+        // about once a second until the client exits or the deadline passes.
+        if !host.transient_units && round.is_multiple_of(10) {
+            let _ = transient::podman_exit(host, "kill run container", &["kill", name]);
+            let _ = transient::podman_exit(host, "remove run container", &["rm", "--force", name]);
+        }
         thread::sleep(REAP_POLL);
     }
     if transient::unit_active(host, name)? {
@@ -779,7 +813,7 @@ pub(crate) fn build_run_env(
 }
 
 /// Append Barge's Git config entries after any entries supplied by the caller.
-fn append_git_config(
+pub(crate) fn append_git_config(
     env: &mut BTreeMap<String, String>,
     entries: &[(String, String)],
 ) -> Result<()> {
@@ -911,6 +945,72 @@ pub(crate) fn run_command<F>(
 where
     F: Fn(RunOutputStream, Vec<u8>) + Send + Sync + 'static,
 {
+    run_command_with_redaction(
+        checkout_dir,
+        argv,
+        env,
+        budget,
+        cancelled,
+        container,
+        None,
+        on_output,
+    )
+}
+
+/// Like [`run_command`], scrubbing `redact` across pipe read boundaries from
+/// stdout, stderr and infrastructure failure messages.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_command_with_redaction<F>(
+    checkout_dir: &Path,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    budget: Duration,
+    cancelled: &Arc<AtomicBool>,
+    container: Option<&ContainerRun<'_>>,
+    redact: Option<&[u8]>,
+    on_output: F,
+) -> RunOutcome
+where
+    F: Fn(RunOutputStream, Vec<u8>) + Send + Sync + 'static,
+{
+    let outcome = run_command_inner(
+        checkout_dir,
+        argv,
+        env,
+        budget,
+        cancelled,
+        container,
+        redact,
+        on_output,
+    );
+    match (
+        outcome,
+        redact.and_then(|bytes| std::str::from_utf8(bytes).ok()),
+    ) {
+        (RunOutcome::Infrastructure { stage, reason }, Some(secret)) if !secret.is_empty() => {
+            RunOutcome::Infrastructure {
+                stage,
+                reason: scrub_str(&reason, secret),
+            }
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_inner<F>(
+    checkout_dir: &Path,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    budget: Duration,
+    cancelled: &Arc<AtomicBool>,
+    container: Option<&ContainerRun<'_>>,
+    redact: Option<&[u8]>,
+    on_output: F,
+) -> RunOutcome
+where
+    F: Fn(RunOutputStream, Vec<u8>) + Send + Sync + 'static,
+{
     let Some((program, args)) = argv.split_first() else {
         return RunOutcome::Infrastructure {
             stage: RunStage::Running,
@@ -1029,6 +1129,7 @@ where
     let pgid = child.id();
     let remaining_readers = Arc::new(AtomicUsize::new(0));
     let on_output = Arc::new(on_output);
+    let redact_arc: Option<Arc<[u8]>> = redact.filter(|bytes| !bytes.is_empty()).map(Arc::from);
     let stdout_thread = child.stdout.take().map(|pipe| {
         remaining_readers.fetch_add(1, Ordering::SeqCst);
         spawn_pipe_reader(
@@ -1036,6 +1137,7 @@ where
             RunOutputStream::Stdout,
             Arc::clone(&on_output),
             Arc::clone(&remaining_readers),
+            redact_arc.clone(),
         )
     });
     let stderr_thread = child.stderr.take().map(|pipe| {
@@ -1045,6 +1147,7 @@ where
             RunOutputStream::Stderr,
             Arc::clone(&on_output),
             Arc::clone(&remaining_readers),
+            redact_arc,
         )
     });
 
@@ -1135,6 +1238,7 @@ fn spawn_pipe_reader<R, F>(
     stream: RunOutputStream,
     on_output: Arc<F>,
     remaining: Arc<AtomicUsize>,
+    redact: Option<Arc<[u8]>>,
 ) -> thread::JoinHandle<()>
 where
     R: Read + Send + 'static,
@@ -1142,10 +1246,25 @@ where
 {
     thread::spawn(move || {
         let mut buf = [0_u8; OUTPUT_CHUNK_BYTES];
+        let mut scrubber = redact.as_deref().map(TokenScrubber::new);
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => on_output(stream, buf[..n].to_vec()),
+                Ok(n) => {
+                    let chunk = match scrubber.as_mut() {
+                        Some(scrubber) => scrubber.push(&buf[..n]),
+                        None => buf[..n].to_vec(),
+                    };
+                    if !chunk.is_empty() {
+                        on_output(stream, chunk);
+                    }
+                }
+            }
+        }
+        if let Some(scrubber) = scrubber {
+            let tail = scrubber.finish();
+            if !tail.is_empty() {
+                on_output(stream, tail);
             }
         }
         remaining.fetch_sub(1, Ordering::SeqCst);
@@ -1379,6 +1498,7 @@ mod tests {
             shared_cargo_home: &shared_cargo,
             mirror_dir: Some(&mirror_dir),
             exec_helper: &helper,
+            cred_socket: None,
         };
         let argv = vec!["cargo".to_string(), "test".to_string()];
         let args: Vec<String> = build_podman_run_args(
@@ -1535,6 +1655,7 @@ mod tests {
             shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
+            cred_socket: None,
         };
 
         let result = build_podman_run_args(
@@ -1752,7 +1873,15 @@ mod tests {
             container_name("foo-toolchain", ContainerPhase::Command),
         );
         assert_ne!(
+            container_name("foo", ContainerPhase::Fetching),
+            container_name("foo-fetch", ContainerPhase::Command),
+        );
+        assert_ne!(
             container_name("foo", ContainerPhase::Command),
+            container_name("foo", ContainerPhase::Toolchain),
+        );
+        assert_ne!(
+            container_name("foo", ContainerPhase::Fetching),
             container_name("foo", ContainerPhase::Toolchain),
         );
     }
@@ -1807,7 +1936,7 @@ mod tests {
     }
 
     /// Fake podman for a containerized run: `run` starts a long command, `stop`
-    /// fails so the fallback path is exercised, `container exists` reports the
+    /// fails so the fallback path is exercised, `ps` lists the
     /// container gone unless `state/stuck` is present, and every call is logged.
     fn write_run_podman(bin_dir: &Path, state: &Path) {
         write_script(
@@ -1827,9 +1956,9 @@ case "$1" in
   kill|rm)
     exit 0
     ;;
-  container)
-    if [ -f "{state}/stuck" ]; then exit 0; fi
-    exit 1
+  ps)
+    if [ -f "{state}/stuck" ]; then echo "$(echo "$*" | sed 's/.*name=\^\(.*\)\$ .*/\1/')"; fi
+    exit 0
     ;;
 esac
 exit 0
@@ -1908,6 +2037,7 @@ exit 1
             shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
+            cred_socket: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1942,7 +2072,7 @@ exit 1
             "cancel must stop the run unit: {calls}"
         );
         assert!(
-            calls.contains("container exists barge-run-cmd-cancel-1"),
+            calls.contains("ps --all --filter name=^barge-run-cmd-cancel-1$"),
             "cancel must verify the container is gone: {calls}"
         );
     }
@@ -1973,6 +2103,7 @@ exit 1
             shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
+            cred_socket: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2023,6 +2154,7 @@ exit 1
             shared_cargo_home: &shared_cargo,
             mirror_dir: None,
             exec_helper: &helper,
+            cred_socket: None,
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2041,6 +2173,212 @@ exit 1
                 "an unverified container must be reported: {reason}"
             ),
             other => panic!("expected infrastructure failure, got {other:?}"),
+        }
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn static_exec_helper_git_credential_relays_get_and_ignores_store() {
+        use crate::runs::git_credentials::{
+            default_audit_logger, CredentialServer, SecretToken, GIT_CREDENTIAL_SUBCOMMAND,
+        };
+
+        let temp = barge::testing::TempDir::new("barged-static-git-cred").expect("temp dir");
+        let helper = temp.child("exec-helper");
+        fs::write(&helper, STATIC_EXEC_HELPER).expect("write static helper");
+        let mut perms = fs::metadata(&helper).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&helper, perms).expect("chmod 755");
+
+        let build_root = temp.folder("build").expect("build dir");
+        let sentinel = "ghp_STATIC_HELPER_SECRET_777";
+        let server = CredentialServer::start(
+            "static-cred-1".to_string(),
+            SecretToken::new(sentinel),
+            vec!["inflatable-cookie/praxis".to_string()],
+            &build_root,
+            default_audit_logger(),
+        )
+        .expect("start cred server");
+
+        let mut get_ok = Command::new(&helper)
+            .args([
+                GIT_CREDENTIAL_SUBCOMMAND,
+                server.socket_path().to_str().expect("utf8 sock"),
+                "get",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn static helper get");
+        get_ok
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"protocol=https\nhost=github.com\npath=inflatable-cookie/praxis.git\n\n")
+            .expect("write stdin");
+        let out_ok = get_ok.wait_with_output().expect("wait static get");
+        assert!(out_ok.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_ok.stdout),
+            format!("username=x-access-token\npassword={sentinel}\n")
+        );
+
+        let mut get_denied = Command::new(&helper)
+            .args([
+                GIT_CREDENTIAL_SUBCOMMAND,
+                server.socket_path().to_str().expect("utf8 sock"),
+                "get",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn static helper denied");
+        get_denied
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"protocol=https\nhost=github.com\npath=inflatable-cookie/unlisted.git\n\n")
+            .expect("write stdin");
+        let out_denied = get_denied.wait_with_output().expect("wait static denied");
+        assert!(out_denied.status.success());
+        assert_eq!(String::from_utf8_lossy(&out_denied.stdout), "quit=1\n");
+
+        let store_status = Command::new(&helper)
+            .args([
+                GIT_CREDENTIAL_SUBCOMMAND,
+                server.socket_path().to_str().expect("utf8 sock"),
+                "store",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .status()
+            .expect("spawn static helper store");
+        assert!(store_status.success());
+    }
+
+    /// Direct podman (no unit manager). `run` records its client pid and runs a
+    /// long command. `stop` fails, so only the kill-and-remove fallback can end
+    /// the client, as with a container that outlives a failed stop.
+    fn write_direct_podman(bin_dir: &Path, state: &Path) {
+        write_script(
+            bin_dir,
+            "podman",
+            &format!(
+                r#"#!/bin/sh
+printf 'podman %s\n' "$*" >> "{state}/calls.log"
+case "$1" in
+  run)
+    echo $$ > "{state}/run.pid"
+    echo "started"
+    sleep 30
+    ;;
+  stop)
+    exit 1
+    ;;
+  kill|rm)
+    if [ -f "{state}/run.pid" ]; then kill -TERM "$(cat "{state}/run.pid")" 2>/dev/null; fi
+    exit 0
+    ;;
+  ps)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+                state = state.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn cancel_on_direct_podman_kills_and_removes_when_stop_fails() {
+        let temp = barge::testing::TempDir::new("barged-direct-cancel").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        let build_root = temp.child("build");
+        let checkout_dir = build_root.join("checkout");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&state).expect("state dir");
+        fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        write_direct_podman(&bin_dir, &state);
+        let host_env = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+            transient_units: false,
+        };
+        let run_env =
+            build_run_env(&host_env, &BTreeMap::new(), &build_root, false, &[]).expect("run env");
+        let helper = temp.child("barged-helper");
+        let shared_cargo = temp.child("cargo-home/shared");
+        let container = ContainerRun {
+            image: "localhost/barge-run:fedora45",
+            name: container_name("direct-1", ContainerPhase::Command),
+            host_env: &host_env,
+            build_root: &build_root,
+            shared_cargo_home: &shared_cargo,
+            mirror_dir: None,
+            exec_helper: &helper,
+            cred_socket: None,
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancelled);
+        let outcome = run_command(
+            &checkout_dir,
+            &["sleep".to_string(), "30".to_string()],
+            &run_env,
+            Duration::from_secs(60),
+            &cancelled,
+            Some(&container),
+            move |_stream, bytes| {
+                if String::from_utf8_lossy(&bytes).contains("started") {
+                    trigger.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(
+            outcome,
+            RunOutcome::Cancelled,
+            "a failed stop must fall back to kill and removal, not wait out the deadline"
+        );
+
+        let calls = fs::read_to_string(state.join("calls.log")).expect("calls");
+        assert!(
+            calls.contains("kill barge-run-cmd-direct-1")
+                && calls.contains("rm --force barge-run-cmd-direct-1"),
+            "the fallback must kill and remove the container: {calls}"
+        );
+        let pid = fs::read_to_string(state.join("run.pid")).expect("run pid");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .expect("kill -0")
+            .success();
+        assert!(!alive, "the podman client must be gone after cancel");
+    }
+
+    #[test]
+    fn a_status_less_exit_is_an_infrastructure_failure_not_the_commands_exit_code() {
+        // The launcher exited 1 without the helper ever writing a status: the
+        // run must not report that as the command's exit code.
+        let temp = barge::testing::TempDir::new("barged-status-less").expect("temp dir");
+        let path = temp.child("status");
+        fs::write(&path, "").expect("empty status");
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open status");
+        let status_1 = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        match interpret_container_exit(&mut handle, &path, status_1) {
+            RunOutcome::Infrastructure { reason, .. } => {
+                assert!(reason.contains("without reporting its status"), "{reason}");
+            }
+            other => panic!("expected infrastructure, got {other:?}"),
         }
     }
 }

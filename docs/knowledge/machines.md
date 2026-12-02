@@ -337,7 +337,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   signals are preserved separately through a single-file `/.barge-status` mount
   read from a pre-opened parent descriptor (immune to `TMPDIR` removal or path
   unlinking), and cancel, budget expiry and daemon shutdown stop the container
-  by name so no container is left behind.
+  by name (`barge-run-tc-<id>`, `barge-run-fetch-<id>`, `barge-run-cmd-<id>`) so
+  no container is left behind.
   On Linux every podman call (image checks, `run`, `stop`/`kill`/`rm`) runs as a
   transient user unit, `systemd-run --user --pipe --wait`, so rootless podman
   works under `barged`'s own sandbox. A run's unit shares its container's name
@@ -348,8 +349,28 @@ platform runs and execute commands it is sent, strictly within these limits:
   gone. A run that cannot be verified reports an infrastructure failure. At every
   start `barged` stops leftover `barge-run-*` units and removes containers
   labelled `io.barge.owner=barged` that an earlier daemon left behind. It refuses
-  to start if that cannot be verified, so the service manager retries. Off Linux,
-  podman runs directly and startup does not clear its runs.
+  to start if that cannot be verified, so the service manager retries. When a
+  stop fails, the container is killed and removed; direct runs repeat that about
+  once a second until the client exits. Startup records `podman-runs-used` in the
+  daemon state directory once `runs.image` is enabled. If a tool it needs has
+  left `PATH` and that marker exists, startup refuses; without the marker, an
+  install that never ran podman starts normally. Off Linux, podman runs directly
+  and startup does not clear its runs.
+- **Fetch-phase Git credentials:** optional `runs.git_credentials`
+  (`{token_file, repositories}`) lets containerized runs fetch private
+  `github.com/<owner>/<repo>` Cargo Git dependencies during `Fetching` when
+  `runs.image` is set and the work tree has a `Cargo.lock`. At startup `barged`
+  checks `token_file` is a non-symlink regular file with mode `0600`, owned by
+  the `barged` user, inside `barged`'s config directory (otherwise logging why
+  and disabling the feature while runs carry on without it). During `Fetching`,
+  `barged` runs `cargo fetch --locked` inside the run image with `GIT_CONFIG_*`
+  pointing `credential.helper` at `__git-credential` over an ephemeral per-fetch
+  Unix socket; `barged` answers only listed `https://github.com/<owner>/<repo>`
+  requests, logs each request (run ID, repository, allowed or refused) to its
+  journal, and scrubs the token from stderr and logs. The command phase runs
+  afterwards with no credential helper, no socket, no token, and
+  `CARGO_NET_OFFLINE=true`. Without `runs.image`, `git_credentials` is
+  disabled.
 
 Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
 `barge.run-upload-request/1`, `barge.run-start-request/1`,
@@ -380,7 +401,7 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    plus `git write-tree` matches `expected_tree`. The start response advertises
    stream keepalives with `x-barge-run-keepalive: 15`.
 4. `GET /v1/runs/<id>/stream` streams stage changes (`Syncing`, `Toolchain`,
-   `Running`), live stdout/stderr chunks and the terminal `Finished` event as
+   `Fetching`, `Running`), live stdout/stderr chunks and the terminal `Finished` event as
    chunked HTTP NDJSON on a dedicated connection thread. Each stream numbers
    its events from 1. When no event is sent for 15 seconds, a `Syncing` stage
    event keeps the stream alive; the client ignores `Syncing` events. Caller

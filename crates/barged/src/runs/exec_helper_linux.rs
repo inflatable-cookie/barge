@@ -119,6 +119,9 @@ mod sys {
     pub const LSEEK: usize = 8;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
+    pub const SOCKET: usize = 41;
+    pub const CONNECT: usize = 42;
+    pub const SHUTDOWN: usize = 48;
     pub const CLONE: usize = 56;
     pub const EXECVE: usize = 59;
     pub const WAIT4: usize = 61;
@@ -173,6 +176,9 @@ mod sys {
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
     pub const SETPGID: usize = 154;
+    pub const SOCKET: usize = 198;
+    pub const CONNECT: usize = 203;
+    pub const SHUTDOWN: usize = 210;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const WAIT4: usize = 260;
@@ -230,17 +236,146 @@ unsafe fn cstr_bytes<'a>(p: *const u8) -> &'a [u8] {
     core::slice::from_raw_parts(p, cstr_len(p))
 }
 
-fn write_all(fd: usize, mut buf: &[u8]) {
+fn write_all_checked(fd: usize, mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
         let n = unsafe { sys::syscall6(sys::WRITE, fd, buf.as_ptr() as usize, buf.len(), 0, 0, 0) };
         if n == EINTR {
             continue;
         }
         if n <= 0 {
-            break;
+            return false;
         }
         buf = &buf[n as usize..];
     }
+    true
+}
+
+fn write_all(fd: usize, buf: &[u8]) {
+    let _ = write_all_checked(fd, buf);
+}
+
+#[repr(C)]
+struct SockAddrUn {
+    sun_family: u16,
+    sun_path: [u8; 108],
+}
+
+unsafe fn run_git_credential(argc: usize, argv: *const *const u8) -> ! {
+    const AF_UNIX: usize = 1;
+    const SOCK_STREAM: usize = 1;
+    const SHUT_WR: usize = 1;
+    const STDIN_FD: usize = 0;
+    const STDOUT_FD: usize = 1;
+
+    if argc < 4 {
+        write_all(STDOUT_FD, b"quit=1\n");
+        exit_group(1);
+    }
+    let sock_path = cstr_bytes(*argv.add(2));
+    let op = cstr_bytes(*argv.add(3));
+    if op != b"get" {
+        exit_group(0);
+    }
+    if sock_path.is_empty() || sock_path.len() >= 108 {
+        write_all(STDOUT_FD, b"quit=1\n");
+        exit_group(1);
+    }
+
+    let mut in_buf = [0u8; 16385];
+    let mut in_len: usize = 0;
+    loop {
+        let rem = in_buf.len() - in_len;
+        if rem == 0 {
+            write_all(STDOUT_FD, b"quit=1\n");
+            exit_group(1);
+        }
+        let n = sys::syscall6(
+            sys::READ,
+            STDIN_FD,
+            in_buf[in_len..].as_mut_ptr() as usize,
+            rem,
+            0,
+            0,
+            0,
+        );
+        if n == EINTR {
+            continue;
+        }
+        if n < 0 {
+            write_all(STDOUT_FD, b"quit=1\n");
+            exit_group(1);
+        }
+        if n == 0 {
+            break;
+        }
+        in_len += n as usize;
+    }
+
+    let sock_fd = sys::syscall6(sys::SOCKET, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    if sock_fd < 0 {
+        write_all(STDOUT_FD, b"quit=1\n");
+        exit_group(1);
+    }
+    let mut addr = SockAddrUn {
+        sun_family: AF_UNIX as u16,
+        sun_path: [0u8; 108],
+    };
+    addr.sun_path[..sock_path.len()].copy_from_slice(sock_path);
+    let addr_len = 2 + sock_path.len() + 1;
+
+    if sys::syscall6(
+        sys::CONNECT,
+        sock_fd as usize,
+        (&addr as *const SockAddrUn) as usize,
+        addr_len,
+        0,
+        0,
+        0,
+    ) < 0
+    {
+        sys::syscall6(sys::CLOSE, sock_fd as usize, 0, 0, 0, 0, 0);
+        write_all(STDOUT_FD, b"quit=1\n");
+        exit_group(1);
+    }
+
+    if !write_all_checked(sock_fd as usize, &in_buf[..in_len])
+        || sys::syscall6(sys::SHUTDOWN, sock_fd as usize, SHUT_WR, 0, 0, 0, 0) < 0
+    {
+        sys::syscall6(sys::CLOSE, sock_fd as usize, 0, 0, 0, 0, 0);
+        write_all(STDOUT_FD, b"quit=1\n");
+        exit_group(1);
+    }
+
+    let mut out_buf = [0u8; 4096];
+    loop {
+        let n = sys::syscall6(
+            sys::READ,
+            sock_fd as usize,
+            out_buf.as_mut_ptr() as usize,
+            out_buf.len(),
+            0,
+            0,
+            0,
+        );
+        if n == EINTR {
+            continue;
+        }
+        if n < 0 {
+            sys::syscall6(sys::CLOSE, sock_fd as usize, 0, 0, 0, 0, 0);
+            write_all(STDOUT_FD, b"quit=1\n");
+            exit_group(1);
+        }
+        if n == 0 {
+            break;
+        }
+        if !write_all_checked(STDOUT_FD, &out_buf[..n as usize]) {
+            sys::syscall6(sys::CLOSE, sock_fd as usize, 0, 0, 0, 0, 0);
+            exit_group(1);
+        }
+    }
+
+    sys::syscall6(sys::CLOSE, sock_fd as usize, 0, 0, 0, 0, 0);
+    exit_group(0);
 }
 
 fn write_status(fd: isize, prefix: &[u8], value: i32) {
@@ -445,12 +580,17 @@ extern "C" fn entry(stack: *const usize) -> ! {
         let argv = stack.add(1) as *const *const u8;
         let envp = argv.add(argc + 1);
 
-        // Expect: argv[0]=helper, argv[1]="__exec-wait", argv[2]=status_path,
-        //         argv[3]="--", argv[4..]=cmd
-        if argc < 5 {
+        // Dispatch:
+        // - argv[1]="__git-credential": argv[2]=sock_path, argv[3]=op
+        // - argv[1]="__exec-wait": argv[2]=status_path, argv[3]="--", argv[4..]=cmd
+        if argc < 2 {
             exit_group(127);
         }
-        if cstr_bytes(*argv.add(1)) != b"__exec-wait" {
+        let sub = cstr_bytes(*argv.add(1));
+        if sub == b"__git-credential" {
+            run_git_credential(argc, argv);
+        }
+        if argc < 5 || sub != b"__exec-wait" {
             exit_group(127);
         }
         let status_path = *argv.add(2);

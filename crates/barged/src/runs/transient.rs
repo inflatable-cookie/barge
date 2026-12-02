@@ -125,25 +125,34 @@ pub(crate) fn unit_active(host: &HostEnv, unit: &str) -> std::result::Result<boo
     }
 }
 
-/// Remove container `name` and confirm it is gone. Fails when it remains, or when
-/// podman cannot say.
+/// Remove container `name` and confirm it is gone.
+///
+/// Absence is judged from `podman ps` output, never from an exit code. A
+/// launcher failure (`systemd-run` exits 1 when it cannot start the unit) looks
+/// like a plain exit 1, so a failed listing is an error here, not an absent
+/// container. Fails when the container remains or when podman cannot say.
 pub(crate) fn remove_container(host: &HostEnv, name: &str) -> std::result::Result<(), String> {
     for attempt in 1..=REMOVE_ATTEMPTS {
-        // A failed removal is judged by the existence check, not by its exit code.
+        // A failed removal is caught by the listing below, not by its exit code.
         let _ = podman_exit(host, "remove run container", &["rm", "--force", name]);
-        match podman_exit(host, "check run container", &["container", "exists", name]) {
-            // `podman container exists` exits 1 when the container is absent.
-            Some(1) => return Ok(()),
-            Some(0) => {
-                if attempt < REMOVE_ATTEMPTS {
-                    thread::sleep(REMOVE_RETRY);
-                }
-            }
-            other => {
-                return Err(format!(
-                    "cannot check whether run container {name} is gone: {other:?}"
-                ))
-            }
+        let listed = podman_output(
+            host,
+            "check run container",
+            &[
+                "ps",
+                "--all",
+                "--filter",
+                &format!("name=^{name}$"),
+                "--format",
+                "{{.Names}}",
+            ],
+        )
+        .map_err(|reason| format!("cannot check whether run container {name} is gone: {reason}"))?;
+        if !listed.lines().any(|line| line.trim() == name) {
+            return Ok(());
+        }
+        if attempt < REMOVE_ATTEMPTS {
+            thread::sleep(REMOVE_RETRY);
         }
     }
     Err(format!(
@@ -151,50 +160,79 @@ pub(crate) fn remove_container(host: &HostEnv, name: &str) -> std::result::Resul
     ))
 }
 
-/// Remove what an earlier daemon left behind. It runs at every start on the
-/// transient-unit path, whatever the current configuration says, because a run
-/// begun before a crash can keep running after a restart with runs disabled.
-/// Direct runs (macOS) have no unit to verify, and their podman machine may be
-/// stopped on purpose, so startup does not reconcile them. A missing tool means
-/// nothing of that kind can be running, so that part is skipped. Any other
-/// failure is an error, and the caller refuses to start so the service manager
-/// retries.
-pub(crate) fn reconcile_leftovers(host: &HostEnv) -> std::result::Result<(), String> {
+/// Marker file in the daemon state directory, written once a containerized run
+/// can start on this machine. Its presence means an earlier daemon may have left
+/// units or containers behind that startup must be able to verify.
+pub(crate) const PODMAN_USED_MARKER: &str = "podman-runs-used";
+
+/// Record that podman runs may start, so a later start that cannot verify
+/// cleanup refuses to proceed. Creates the state directory if needed.
+pub(crate) fn record_podman_use(marker: &Path) -> std::result::Result<(), String> {
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(marker)
+        .map(|_| ())
+        .map_err(|error| format!("cannot record podman use in {}: {error}", marker.display()))
+}
+
+/// Remove what an earlier daemon left behind, on the transient-unit path, whatever
+/// the current configuration says: a run begun before a crash can keep running
+/// after a restart with runs disabled. Direct runs (macOS) have no unit to verify,
+/// and their podman machine may be stopped on purpose, so startup does not
+/// reconcile them.
+///
+/// When a tool needed for verification is missing, nothing can be verified. That
+/// is fine if podman never ran here (`podman_used_before` is false). Otherwise it
+/// is an error, and the caller refuses to start so the service manager retries.
+pub(crate) fn reconcile_leftovers(
+    host: &HostEnv,
+    podman_used_before: bool,
+) -> std::result::Result<(), String> {
     if !host.transient_units {
         return Ok(());
     }
-    let units = on_path(&host.path, "systemctl");
-    if units {
-        for unit in run_units(host)? {
-            stop_unit(host, &unit);
+    let missing: Vec<&str> = ["systemctl", "systemd-run", "podman"]
+        .into_iter()
+        .filter(|tool| !on_path(&host.path, tool))
+        .collect();
+    if !missing.is_empty() {
+        if podman_used_before {
+            return Err(format!(
+                "leftover runs from an earlier barged cannot be verified: not found on PATH: {}",
+                missing.join(", ")
+            ));
         }
-        ensure_no_run_units_active(host)?;
+        return Ok(());
     }
 
-    let containers = on_path(&host.path, "podman") && on_path(&host.path, "systemd-run");
-    if containers {
-        let listed = podman_output(
-            host,
-            "scan for leftover run containers",
-            &[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("label={OWNER_LABEL}"),
-                "--format",
-                "{{.Names}}",
-            ],
-        )?;
-        for name in lines_with_prefix(listed.as_bytes(), UNIT_PREFIX) {
-            remove_container(host, name)?;
-        }
+    for unit in run_units(host)? {
+        stop_unit(host, &unit);
+    }
+    ensure_no_run_units_active(host)?;
+
+    let listed = podman_output(
+        host,
+        "scan for leftover run containers",
+        &[
+            "ps",
+            "--all",
+            "--filter",
+            &format!("label={OWNER_LABEL}"),
+            "--format",
+            "{{.Names}}",
+        ],
+    )?;
+    for name in lines_with_prefix(listed.as_bytes(), UNIT_PREFIX) {
+        remove_container(host, name)?;
     }
 
-    if units {
-        // A unit registered while the scan ran would show up here.
-        ensure_no_run_units_active(host)?;
-    }
-    Ok(())
+    // A unit registered while the scan ran would show up here.
+    ensure_no_run_units_active(host)
 }
 
 /// Fail when any barge run unit is still active.
@@ -349,6 +387,7 @@ for arg in "$@"; do
   case "$arg" in --unit=*) unit="${arg#--unit=}" ;; esac
 done
 printf 'systemd-run %s\n' "$*" >> "$state/calls.log"
+if [ -f "$state/launch-fails" ]; then echo "Failed to connect to bus" >&2; exit 1; fi
 if [ -f "$state/register-delay" ]; then sleep 1; fi
 while [ "$1" != "--" ]; do
   [ "$#" -gt 0 ] || exit 2
@@ -392,13 +431,47 @@ esac
 exit 0
 "#;
 
-    /// Write the `systemd-run` and `systemctl` stand-ins into `bin_dir`, with
-    /// their state under `state`.
+    /// Write the `systemd-run`, `systemctl` and podman stand-ins into `bin_dir`,
+    /// with their state under `state`. Containers listed one per line in
+    /// `state/containers` are what `podman ps` reports; `podman rm` removes them
+    /// unless `state/stuck` exists, and `state/ps-fails` makes listing fail.
     pub(crate) fn install(bin_dir: &Path, state: &Path) {
         fs::create_dir_all(state.join("units")).expect("units dir");
         write(bin_dir, "systemd-run", SYSTEMD_RUN, state);
         write(bin_dir, "systemctl", SYSTEMCTL, state);
+        write(bin_dir, "podman", PODMAN, state);
     }
+
+    const PODMAN: &str = r#"#!/bin/sh
+state="__STATE__"
+containers="$state/containers"
+printf 'podman %s\n' "$*" >> "$state/calls.log"
+case "$1" in
+  ps)
+    if [ -f "$state/ps-fails" ]; then exit 1; fi
+    case "$*" in
+      *name=*)
+        name=$(echo "$*" | sed 's/.*name=\^\(.*\)\$ .*/\1/')
+        if [ -f "$containers" ] && grep -qx "$name" "$containers"; then echo "$name"; fi
+        ;;
+      *)
+        if [ -f "$containers" ]; then cat "$containers"; fi
+        ;;
+    esac
+    exit 0
+    ;;
+  rm)
+    for name; do :; done
+    if [ -f "$state/stuck" ]; then exit 0; fi
+    if [ -f "$containers" ]; then
+      grep -vx "$name" "$containers" > "$containers.tmp"
+      mv "$containers.tmp" "$containers"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"#;
 
     fn write(dir: &Path, name: &str, template: &str, state: &Path) {
         let path = dir.join(name);
@@ -501,6 +574,7 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    /// A host whose `systemd-run`, `systemctl` and podman are the stand-ins.
     #[cfg(unix)]
     fn fake_host(temp: &barge::testing::TempDir) -> (HostEnv, std::path::PathBuf) {
         let bin_dir = temp.child("bin");
@@ -508,23 +582,6 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
         std::fs::create_dir_all(&state).expect("state dir");
         fakes::install(&bin_dir, &state);
-        let path = bin_dir.join("podman");
-        std::fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\nprintf 'podman %s\\n' \"$*\" >> \"{log}\"\n\
-                 case \"$1\" in\n\
-                 ps) if [ -f \"{state}/ps-fails\" ]; then exit 1; fi; cat \"{state}/leftover-containers\" 2>/dev/null; exit 0 ;;\n\
-                 rm) exit 0 ;;\n\
-                 container) if [ -f \"{state}/stuck\" ]; then exit 0; fi; exit 1 ;;\n\
-                 esac\nexit 1\n",
-                log = state.join("calls.log").display(),
-                state = state.display(),
-            ),
-        )
-        .expect("write podman");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let host = HostEnv {
             home: temp.path().to_path_buf(),
             path: format!("{}:/usr/bin:/bin", bin_dir.display()),
@@ -545,13 +602,9 @@ mod tests {
              unrelated.service loaded active running not ours\n",
         )
         .expect("units");
-        std::fs::write(
-            state.join("leftover-containers"),
-            "barge-run-tc-old\nkeep-me\n",
-        )
-        .expect("containers");
+        std::fs::write(state.join("containers"), "barge-run-tc-old\n").expect("containers");
 
-        reconcile_leftovers(&host).expect("reconcile succeeds");
+        reconcile_leftovers(&host, true).expect("reconcile succeeds");
 
         let calls = std::fs::read_to_string(state.join("calls.log")).expect("calls");
         assert!(
@@ -563,10 +616,16 @@ mod tests {
             calls.contains("podman rm --force barge-run-tc-old"),
             "{calls}"
         );
-        assert!(!calls.contains("keep-me"), "{calls}");
         assert!(
             calls.contains(&format!("label={OWNER_LABEL}")),
             "scan filters by owner label: {calls}"
+        );
+        assert!(
+            !state.join("containers").exists()
+                || !std::fs::read_to_string(state.join("containers"))
+                    .unwrap()
+                    .contains("barge-run-tc-old"),
+            "the removed container must be gone"
         );
     }
 
@@ -577,7 +636,8 @@ mod tests {
         let (host, state) = fake_host(&temp);
         std::fs::write(state.join("ps-fails"), "").expect("marker");
 
-        let error = reconcile_leftovers(&host).expect_err("a failed scan must refuse startup");
+        let error =
+            reconcile_leftovers(&host, true).expect_err("a failed scan must refuse startup");
         assert!(error.contains("podman ps failed"), "{error}");
     }
 
@@ -586,11 +646,33 @@ mod tests {
     fn reconcile_fails_when_a_removed_container_is_still_present() {
         let temp = barge::testing::TempDir::new("barged-reconcile-stuck").expect("temp dir");
         let (host, state) = fake_host(&temp);
-        std::fs::write(state.join("leftover-containers"), "barge-run-cmd-old\n").expect("names");
+        std::fs::write(state.join("containers"), "barge-run-cmd-old\n").expect("names");
         std::fs::write(state.join("stuck"), "").expect("marker");
 
-        let error = reconcile_leftovers(&host).expect_err("a surviving container must fail");
+        let error = reconcile_leftovers(&host, true).expect_err("a surviving container must fail");
         assert!(error.contains("still exists"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_launcher_is_never_read_as_an_absent_container() {
+        // `systemd-run` exits 1 without starting podman, as after a bus failure
+        // or a unit-name collision. The container is still there.
+        let temp = barge::testing::TempDir::new("barged-launcher-fails").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        std::fs::write(state.join("containers"), "barge-run-cmd-surviving\n").expect("names");
+        std::fs::write(state.join("launch-fails"), "").expect("marker");
+
+        let removal = remove_container(&host, "barge-run-cmd-surviving")
+            .expect_err("a launcher failure must not report the container gone");
+        assert!(removal.contains("cannot check"), "{removal}");
+
+        let reconcile = reconcile_leftovers(&host, true)
+            .expect_err("startup must refuse when the leftover cannot be verified");
+        assert!(
+            reconcile.contains("podman ps failed") || reconcile.contains("Failed"),
+            "{reconcile}"
+        );
     }
 
     #[cfg(unix)]
@@ -612,14 +694,15 @@ mod tests {
         )
         .expect("pid");
 
-        let error = reconcile_leftovers(&host).expect_err("an active unit must fail");
+        let error = reconcile_leftovers(&host, true).expect_err("an active unit must fail");
         assert!(error.contains("still active"), "{error}");
     }
 
     #[cfg(unix)]
     #[test]
-    fn reconcile_skips_podman_when_it_is_not_installed() {
-        let temp = barge::testing::TempDir::new("barged-reconcile-none").expect("temp dir");
+    fn a_missing_tool_with_a_surviving_leftover_fails_closed() {
+        // podman ran here before, and podman has since left PATH.
+        let temp = barge::testing::TempDir::new("barged-missing-tool").expect("temp dir");
         let bin_dir = temp.child("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
         let host = HostEnv {
@@ -628,6 +711,43 @@ mod tests {
             user: "tester".to_string(),
             transient_units: true,
         };
-        reconcile_leftovers(&host).expect("nothing of ours can be running without podman");
+        let error = reconcile_leftovers(&host, true).expect_err("a prior run must be verifiable");
+        assert!(error.contains("not found on PATH"), "{error}");
+        assert!(error.contains("podman"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_tool_on_an_install_that_never_ran_podman_starts_normally() {
+        let temp = barge::testing::TempDir::new("barged-never-ran").expect("temp dir");
+        let bin_dir = temp.child("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: bin_dir.display().to_string(),
+            user: "tester".to_string(),
+            transient_units: true,
+        };
+        reconcile_leftovers(&host, false).expect("nothing of ours can have started");
+    }
+
+    #[test]
+    fn direct_runs_are_not_reconciled_at_startup() {
+        let host = HostEnv {
+            home: "/home/barge".into(),
+            path: "/nonexistent".to_string(),
+            user: "barge".to_string(),
+            transient_units: false,
+        };
+        reconcile_leftovers(&host, true).expect("direct runs skip the startup reconciliation");
+    }
+
+    #[test]
+    fn the_podman_use_marker_is_created_once_and_keeps_its_directory() {
+        let temp = barge::testing::TempDir::new("barged-marker").expect("temp dir");
+        let marker = temp.child("state").join(PODMAN_USED_MARKER);
+        record_podman_use(&marker).expect("first record");
+        record_podman_use(&marker).expect("repeated record");
+        assert!(marker.is_file(), "the marker must exist once recorded");
     }
 }

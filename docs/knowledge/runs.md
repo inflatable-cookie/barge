@@ -355,6 +355,29 @@ The caller must use a paired identity or an allowlisted tailnet node.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
 
+Remote runs progress through `Connecting`, `Waking`, `Syncing`, `Toolchain`,
+optional `Fetching`, and `Running`. When `runs.image` and `runs.git_credentials`
+are both configured (and `token_file` passes `0600`, owner, non-symlink, and
+config-directory containment checks) and the synced work tree contains a
+`Cargo.lock`, `barged` runs `cargo fetch --locked` inside the run image during
+the `Fetching` stage before the command starts.
+
+**Credential threat model.** The fine-grained read-only token lives only in
+`barged`'s `0600` config-directory file and in `barged`'s own host memory during
+`Fetching`: it is never placed in container environment variables, never mounted
+into a container, and never logged, returned, or streamed (any occurrence in
+fetch output or errors is scrubbed). During `Fetching`, `cargo fetch --locked`
+connects through a Git credential helper over an ephemeral per-fetch Unix socket
+to `barged`, which answers only `https://github.com/<listed repo>` requests and
+logs each request (run ID, repository, allowed or refused) to `barged`'s
+journal; fetch failures stop the run at `Fetching` with scrubbed stderr in the
+run log. Once `Fetching` finishes, the socket is closed and removed before the
+`Running` stage begins, so the user's command, build scripts, and tests run with
+no credential helper, no token, no secret files, and `CARGO_NET_OFFLINE=true`
+(other network access remains available). Without `runs.image`,
+`git_credentials` stays off because host runs cannot isolate `barged`'s config
+directory from third-party build scripts and tests.
+
 While a run is active the machine does not idle-suspend, because `barged` holds
 a logind sleep lock for it, and explicit sleep, restart or shutdown is refused
 until the run ends. A run is refused while a power countdown runs, and until

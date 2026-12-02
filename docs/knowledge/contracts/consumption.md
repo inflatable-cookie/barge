@@ -186,7 +186,7 @@ a remote source mode is selected.
 The outcome object has a `kind` of `"exited"` with `code`, `"signalled"`
 with `signal`, `"infrastructure"` with `stage` and `reason`, `"cancelled"`,
 or `"budget_expired"`. The infrastructure stage is `"connecting"`,
-`"waking"`, `"syncing"`, `"toolchain"`, or `"running"`.
+`"waking"`, `"syncing"`, `"toolchain"`, `"fetching"`, or `"running"`.
 
 `run remote` returns the result envelope for any confirmed outcome, including
 a nonzero command exit. Its retrievable log locations have the form

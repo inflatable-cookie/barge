@@ -393,10 +393,14 @@ impl Daemon {
             clock.now_unix_ms(),
         )?;
         let display_name = config.display_name();
-        let runs = Arc::new(
+        let mut runs_manager =
             RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
-                .with_power(controller.clone()),
-        );
+                .with_power(controller.clone())
+                .with_state_dir(config.resolved_state_dir());
+        if let Some(config_dir) = config.config_dir() {
+            runs_manager = runs_manager.with_config_dir(config_dir.to_path_buf());
+        }
+        let runs = Arc::new(runs_manager);
         let tailnet_listen = config.tailscale.as_ref().map(|block| block.listen);
         let mut daemon = Self {
             listen: config.listen,

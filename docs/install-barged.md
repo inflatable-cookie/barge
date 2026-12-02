@@ -244,6 +244,48 @@ Replace `/path/to/barge-volume` with the mount point of the volume named in
 `runs.volume`. To update the image later, rebuild with `podman build` and
 restart `barged` so `/v1/state` reports the new image ID.
 
+### Optional: private Git dependencies (`runs.git_credentials`)
+
+When remote runs build crates with private `inflatable-cookie` Git dependencies,
+configure `runs.git_credentials` alongside `runs.image`. Without `runs.image`,
+the feature stays off because host runs cannot isolate `barged`'s config
+directory or the fetch phase from user commands and build scripts.
+
+1. **Create a fine-grained GitHub personal access token:**
+   - Open GitHub → Settings → Developer settings → Personal access tokens →
+     Fine-grained tokens → Generate new token.
+   - Set **Resource owner** to `inflatable-cookie`.
+   - Set **Repository access** to **Only select repositories** and select only
+     the private repositories remote runs need (for example `praxis`, `monkey`,
+     `figmatic`).
+   - Under **Repository permissions**, grant **Contents: Read-only** and leave
+     all other permissions unset.
+   - Set an expiration date.
+
+2. **Install the token as a `0600` file inside `barged`'s config directory:**
+
+   ```sh
+   install -m 0600 /dev/null ~/.config/barged/git-token
+   printf '%s\n' 'github_pat_...' > ~/.config/barged/git-token
+   ```
+
+   Do not use a symlink, a file outside `~/.config/barged`, or permissions
+   broader than `0600`.
+
+3. **Add `git_credentials` under `"runs"` in `~/.config/barged/config.json`:**
+
+   ```json
+   "git_credentials": {
+     "token_file": "~/.config/barged/git-token",
+     "repositories": ["inflatable-cookie/praxis"]
+   }
+   ```
+
+   Restart `barged` (`systemctl --user restart barged`). At startup, `barged`
+   verifies `token_file` is a regular `0600` file owned by the `barged` user
+   inside `barged`'s config directory; if any check fails, `barged` logs why,
+   disables `git_credentials`, and continues serving runs without it.
+
 ## 6. Register and pair the machine on the Mac
 
 In LAN mode, discover and add the machine without typing its IP or MAC:
