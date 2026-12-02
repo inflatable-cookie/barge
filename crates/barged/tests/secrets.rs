@@ -636,6 +636,24 @@ fn git_credential_relay_on_demand_sealing_audit_and_disconnect_fast_fail() {
     let fixture = GitFixture::new(&[("README.md", "relay\n")]);
     let repo = "https://github.com/inflatable-cookie/relay-test.git";
 
+    // Start Git only after the client has attached its stream. The relay
+    // deliberately refuses requests from runs without a connected initiator.
+    let gate_path = server._temp.child("relay-gate");
+    assert!(Command::new("mkfifo")
+        .arg(&gate_path)
+        .status()
+        .unwrap()
+        .success());
+    let mut gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate_path)
+        .unwrap();
+    let relay_env = BTreeMap::from([(
+        "RELAY_TEST_GATE".to_string(),
+        gate_path.to_string_lossy().into_owned(),
+    )]);
+
     // --- Part A: Full on-demand relay in prepare, absent in command ---
     upload_fixture(&server, "relay-1", repo, &fixture);
     let mut req = RunStartRequest::new(
@@ -649,7 +667,7 @@ test -z "$(git config --env --get-all credential.helper 2>/dev/null || true)"
 echo "cmd_no_relay"
 "#,
         ),
-        BTreeMap::new(),
+        relay_env.clone(),
         15_000,
         0,
         RunOwner::Worktree("wt-relay-1".into()),
@@ -658,6 +676,7 @@ echo "cmd_no_relay"
     req.git_relay_phases = vec![RunPhase::Prepare];
     req.prepare = Some(shell_argv(
         r#"
+read -r ready < "$RELAY_TEST_GATE"
 out=$(printf 'protocol=https\nhost=github.com\npath=inflatable-cookie/praxis.git\n\n' | git credential fill)
 printf 'got=%s\n' "$out"
 "#,
@@ -669,6 +688,7 @@ printf 'got=%s\n' "$out"
 
     let (stream_status, mut reader) = server.open_stream(&started.stream_path);
     assert_eq!(stream_status, 200);
+    gate.write_all(b"ready\n").unwrap();
 
     let relay_sentinel = "RELAY_PASS_SENTINEL_555";
     let mut saw_relay_req = false;
@@ -722,7 +742,11 @@ printf 'got=%s\n' "$out"
             RunStreamEventKind::Unknown => {}
         }
     }
-    assert!(saw_relay_req, "expected on-demand GitCredentialRequest");
+    assert!(
+        saw_relay_req,
+        "expected on-demand GitCredentialRequest, got {finished:?} with audit {:?}",
+        server.audit_lines.lock().unwrap()
+    );
     let finished = finished.expect("Finished event");
     assert_eq!(
         finished.outcome,
@@ -788,7 +812,7 @@ printf 'got=%s\n' "$out"
         &fixture.head,
         &fixture.tree,
         shell_argv("true"),
-        BTreeMap::new(),
+        relay_env,
         15_000,
         0,
         RunOwner::Worktree("wt-relay-disc".into()),
@@ -796,20 +820,21 @@ printf 'got=%s\n' "$out"
     disc_req.version = RunVersion::V2;
     disc_req.git_relay_phases = vec![RunPhase::Prepare];
     disc_req.prepare = Some(shell_argv(
-        "printf 'protocol=https\\nhost=github.com\\npath=org/repo.git\\n\\n' | git credential fill",
+        r#"read -r ready < "$RELAY_TEST_GATE"
+printf 'protocol=https\nhost=github.com\npath=org/repo.git\n\n' | git credential fill"#,
     ));
     let t0 = Instant::now();
     let (status, body) = server.post_json("/v1/runs/start", &disc_req);
     assert_eq!(status, 202, "{body}");
     let started: RunStartResponse = serde_json::from_str(&body).unwrap();
     let (_, mut reader) = server.open_stream(&started.stream_path);
-    // Wait until the GitCredentialRequest arrives, then immediately drop the stream!
-    while let Some(ev) = SecretTestServer::read_next_chunked_event(&mut reader) {
-        if matches!(ev.event, RunStreamEventKind::GitCredentialRequest { .. }) {
-            drop(reader);
-            break;
-        }
-    }
+    gate.write_all(b"ready\n").unwrap();
+    // Disconnect only after the daemon has requested a credential.
+    assert!(
+        std::iter::from_fn(|| SecretTestServer::read_next_chunked_event(&mut reader))
+            .any(|event| matches!(event.event, RunStreamEventKind::GitCredentialRequest { .. }))
+    );
+    drop(reader);
     // Wait briefly for the run to finish cleanly and quickly.
     let mut done = false;
     for _ in 0..50 {
@@ -857,6 +882,7 @@ fn podman_mounts_secret_dir_and_env_only_for_granted_phase() {
     let bin_dir = env_dir.child("bin");
     let home = env_dir.child("home");
     let argv_log = env_dir.child("podman-argv.log");
+    let env_log = env_dir.child("podman-env.log");
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&home).unwrap();
 
@@ -879,6 +905,10 @@ while [ "$#" -gt 0 ]; do
       *:/.barge-status) status_src="${{2%%:/.barge-status}}" ;;
     esac
     shift 2
+  elif [ "$1" = "--env-file" ]; then
+    cat "$2" >> "{env_log}"
+    printf '%s\n' "---END-ENV---" >> "{env_log}"
+    shift 2
   elif [ "$1" = "--" ]; then
     shift
     break
@@ -891,7 +921,8 @@ if [ -n "$status_src" ]; then
 fi
 exit 0
 "#,
-            log = argv_log.display()
+            log = argv_log.display(),
+            env_log = env_log.display(),
         ),
     )
     .unwrap();
@@ -1034,23 +1065,19 @@ exit 0
     let [prepare, command] = phases.as_slice() else {
         panic!("expected 2 podman phases, got {argv}");
     };
-    assert!(
-        prepare.contains("PREP_ONLY_ENV=PODMAN_ENV_SENTINEL"),
-        "{prepare}"
-    );
-    assert!(
-        prepare.contains("BARGE_SECRET_PREP_FILE_FILE="),
-        "{prepare}"
-    );
+    assert!(!argv.contains("PODMAN_ENV_SENTINEL"), "{argv}");
+    assert!(!argv.contains("BARGE_SECRET_PREP_FILE_FILE="), "{argv}");
     assert!(prepare.contains("barge-sec-"), "{prepare}");
-    assert!(
-        !command.contains("PREP_ONLY_ENV"),
-        "env secret leaked to command container: {command}"
-    );
-    assert!(
-        !command.contains("BARGE_SECRET_PREP_FILE_FILE"),
-        "file secret leaked to command container: {command}"
-    );
+
+    let envs = fs::read_to_string(env_log).unwrap();
+    let phases: Vec<&str> = envs.split_terminator("---END-ENV---\n").collect();
+    let [prepare_env, command_env] = phases.as_slice() else {
+        panic!("expected 2 podman env files");
+    };
+    assert!(prepare_env.contains("PREP_ONLY_ENV=PODMAN_ENV_SENTINEL"));
+    assert!(prepare_env.contains("BARGE_SECRET_PREP_FILE_FILE="));
+    assert!(!command_env.contains("PREP_ONLY_ENV"));
+    assert!(!command_env.contains("BARGE_SECRET_PREP_FILE_FILE"));
     assert!(
         !command.contains("barge-sec-"),
         "secrets dir mounted in command container: {command}"

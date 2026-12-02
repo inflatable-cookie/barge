@@ -1,9 +1,9 @@
-# Barge's workspace: the storage library, the thin CLI over it, the machine
-# registry and the machine daemon (docs/knowledge/architecture.md, "Library
+# Barge's workspace: the storage library, the thin CLI over it, the container
+# engine, the machine registry and the machine daemon (docs/knowledge/architecture.md, "Library
 # surface"; docs/knowledge/machines.md, "Repository layout"), beside the app's
 # Tauri backend (docs/knowledge/app.md).
 [workspace]
-members = ["crates/barge", "crates/barge-cli", "crates/barge-machine", "crates/barged", "apps/barge-app/src-tauri"]
+members = ["crates/barge", "crates/barge-cli", "crates/barge-containers", "crates/barge-machine", "crates/barged", "apps/barge-app/src-tauri"]
 resolver = "2"
 
 [workspace.package]
@@ -28,6 +28,7 @@ serde_json = "1.0.151"
 # or enable a feature. `barge`'s `testing` feature is a dev-only request: the
 # library a consumer links carries no test helpers.
 barge = { path = "crates/barge" }
+barge-containers = { path = "crates/barge-containers" }
 barge-machine = { path = "crates/barge-machine" }
 
 # The one platform dependency. Every use of it sits behind the `os` layer
