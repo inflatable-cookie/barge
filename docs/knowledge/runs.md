@@ -36,11 +36,13 @@ declares `macos-arm64` or `darwin-arm64`. Both are stored as `darwin` and `aarch
 alias. The result record keeps the declared `darwin` platform.
 The library treats it as an opaque key and uses only the facts in this file. Omitted
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
-GiB. Positive VRAM requirements also require `gpu: true`. Remote targets also
-accept optional `min_available_gib` (non-negative float, defaulting to
-`memory_gib / max / 2`, or no floor when `memory_gib` is absent) and
-`when_user_active` (`"skip"` or `"allow"`, defaulting to `"skip"`). Both are
-validated when `run-targets.json` is loaded. Each lease uses one
+GiB. Positive VRAM requirements also require `gpu: true`. Remote targets also accept optional `min_available_gib` (non-negative float,
+defaulting to `memory_gib / max / 2`, or no floor when `memory_gib` is absent),
+`when_user_active` (`"skip"` or `"allow"`, defaulting to `"skip"`), and
+`git_relay` (`false` to disable, `true` for defaults, or
+`{"hosts": [...], "phases": [...]}` to override the [Git credential
+relay](#secrets-and-git-credential-relay) policy). All three are validated when
+`run-targets.json` is loaded. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
 on that machine, even when it has more than one slot.
 
@@ -394,6 +396,89 @@ environment](../install-barged.md#run-environment-runsenv) and Git URL
 rewrites. Callers own tool-specific setup, including any Cargo variables and
 preflight commands. See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2).
 
+### Secrets and Git credential relay
+
+Version 2 remote runs can extend the initiator's own credentials into a single
+remote run without storing secrets on the remote machine. `barged` persists a
+static X25519 sealing key (`sealing.key`, mode `0600`) in its state directory
+and advertises its public key in `GET /v1/state?runs=1`.
+
+**On-demand Git credential relay (primary).** For managed machines, `barge-machine`
+enables an on-demand Git credential relay during `prepare` by default, with no
+token to create and no caller code required. When a remote Git process asks for
+credentials through `barged`'s ephemeral Unix-socket helper (`GIT_CONFIG_*`),
+`barged` emits a `git_credential_request` event on the run's live stream. The
+initiating client checks the request against policy, runs the initiator's own
+`git credential fill`, seals the answer to `barged`'s static X25519 key (using
+ephemeral X25519 + HKDF-SHA256 + XChaCha20-Poly1305, bound to the run ID,
+machine ID, request digest and credential request ID), and posts it to
+`POST /v1/runs/<id>/git-credential`. `barged` unseals it into memory, hands it
+to that one Git process, and keeps nothing. Nothing leaves the initiator unless
+the remote Git process actually asks.
+
+- **Policy.** Allowed hosts default to the host of `source.repo` plus
+  `github.com`, in the `prepare` phase only. Operators can override or disable
+  the relay per machine in `run-targets.json` (`"git_relay": false`, `true`, or
+  `{"hosts": [...], "phases": ["prepare", "command"]}`). On `workstation`
+  machines the relay is off by default (the owner's own credentials are already
+  present) unless enabled in `run-targets.json`.
+- **Disconnect and audit.** If the initiator stream disconnects, pending and new
+  relay requests fail fast with no cached credential. Both sides log every relay
+  decision (run ID, host, path, allowed or refused; never the value).
+
+**Named secrets (`secrets.json`).** For non-Git secrets (or explicit scoped Git
+tokens), the operator places `secrets.json` next to `run-targets.json` in the
+initiator's Barge state directory:
+
+```json
+{
+  "secrets": {
+    "npm_token": {
+      "source": { "env": "NPM_TOKEN" },
+      "machines": ["bazzite"],
+      "phases": ["prepare"],
+      "present": { "env": "NPM_TOKEN" }
+    },
+    "signing_key": {
+      "source": { "file": "~/.config/barge/signing.key" },
+      "machines": ["bazzite"],
+      "phases": ["prepare", "command"],
+      "present": { "file": "SIGNING_KEY" }
+    },
+    "praxis_git": {
+      "source": { "command": ["gh", "auth", "token"] },
+      "machines": ["bazzite"],
+      "present": { "git": { "host": "github.com", "paths": ["inflatable-cookie/praxis"] } }
+    }
+  }
+}
+```
+
+Policy is default deny. A request (`RunRequest.secrets: ["name", ...]`) only
+names secrets; it cannot widen `machines`, `phases` (default `["prepare"]`) or
+`present`. Unknown or unauthorised names fail before sync. Sources are
+`{"env": NAME}`, `{"file": PATH}` and `{"command": [argv]}` (trimmed stdout,
+bounded by a 15-second timeout). Resolved values are sealed together to
+`barged`'s static X25519 key bound to the run ID, machine ID and request digest.
+`barged` refuses tampered, mismatched-binding, or replayed payloads, decrypts
+into memory only (zeroizing values on drop), and presents each secret only in
+its granted phases: as a process environment variable (`env`), as a `0600` file
+in a `0700` run-private runtime directory (tmpfs when available, bind-mounted
+read-only into Podman for that phase only, exposed as `BARGE_SECRET_<NAME>_FILE`,
+and overwritten and removed when the phase ends), or through the phase's
+ephemeral Git credential helper restricted to the listed host and path prefixes.
+
+**Redaction and threat model.** `barged` replaces exact secret values and their
+base64 encodings in streamed output, retained logs and infrastructure error
+messages with `[secret:NAME]` (or `[secret:git-relay]` for relayed credentials).
+Redaction is best effort and cannot catch transformed encodings. Any secret
+granted to a phase is readable by every process in that phase (including
+third-party build scripts), which is why secrets default to `prepare` only and
+`command` requires explicit policy opt-in. The relayed Git credential is
+whatever the initiator's own Git holds (which may be a broad token); it is
+exposed only to Git processes in `prepare`, and `cargo fetch`-style prepare
+steps run no build scripts.
+
 ### Version 1 Rust and Cargo integration
 
 Legacy Rust runs use `rustup` in `~/.cargo/bin`. The daemon supplies
@@ -403,27 +488,10 @@ Legacy Rust runs use `rustup` in `~/.cargo/bin`. The daemon supplies
 and host toolchains when an image is configured.
 
 Version 1 progresses through `Connecting`, `Waking`, `Syncing`, `Toolchain`,
-optional `Fetching`, and `Running`. When `runs.image` and `runs.git_credentials`
-are both configured (and `token_file` passes `0600`, owner, non-symlink, and
-config-directory containment checks) and the synced work tree contains a
-`Cargo.lock`, `barged` runs `cargo fetch --locked` inside the run image during
-the `Fetching` stage before the command starts.
-
-**Credential threat model.** The fine-grained read-only token lives only in
-`barged`'s `0600` config-directory file and in `barged`'s own host memory during
-`Fetching`: it is never placed in container environment variables, never mounted
-into a container, and never logged, returned, or streamed (any occurrence in
-fetch output or errors is scrubbed). During `Fetching`, `cargo fetch --locked`
-connects through a Git credential helper over an ephemeral per-fetch Unix socket
-to `barged`, which answers only `https://github.com/<listed repo>` requests and
-logs each request (run ID, repository, allowed or refused) to `barged`'s
-journal; fetch failures stop the run at `Fetching` with scrubbed stderr in the
-run log. Once `Fetching` finishes, the socket is closed and removed before the
-`Running` stage begins, so the user's command, build scripts, and tests run with
-no credential helper, no token, no secret files, and `CARGO_NET_OFFLINE=true`
-(other network access remains available). Without `runs.image`,
-`git_credentials` stays off because host runs cannot isolate `barged`'s config
-directory from third-party build scripts and tests.
+and `Running`. The former `runs.git_credentials` fetch-phase config has been
+removed and replaced by version 2's `prepare` phase with the on-demand Git
+credential relay or forwarded `git` secrets above. Remove `runs.git_credentials`
+from `barged`'s `config.json` when upgrading.
 
 While a run is active the machine does not idle-suspend, because `barged` holds
 a logind sleep lock for it, and explicit sleep, restart or shutdown is refused

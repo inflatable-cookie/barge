@@ -145,9 +145,14 @@ have `bytes: null`.
   values and defaults to `{}`. `budget` is an object with integer `secs`
   and `nanos`.
 - For [remote execution](../runs.md#request-versions), `version` is `1`
-  by default. Version `2` accepts an optional `prepare` argv and
-  `command_offline` (default `false`). Local execution remains the caller's
-  responsibility.
+  by default. Version `2` accepts an optional `prepare` argv,
+  `command_offline` (default `false`), and `secrets` (an array of secret names
+  resolved from the initiator's `secrets.json`, default `[]`). Local execution
+  remains the caller's responsibility.
+- On-demand Git credential relay needs no caller code or request flag:
+  `barge_machine::run_remote` answers relay requests inside its streaming loop
+  according to the operator's `run-targets.json` policy. Consumers such as Oxide
+  get it by updating their `barge` pin and sending version `2` requests.
 - `fallback` is `"local_allowed"`, `"remote_only"` or `"local_only"`.
   `local_only` skips remote placement; display requests consider only the host.
 - `container_project`, when supplied, names the project to use for local
@@ -229,8 +234,10 @@ example, this prepare argv uses an explicit shell:
 
 Use the same exports for the command phase. Set
 `CARGO_NET_GIT_FETCH_WITH_CLI=true` when Cargo should use Barge's Git URL
-rewrite via the Git CLI. The daemon's fetch credential applies to v1 only,
-so migrate requests that depend on it once their credential source is ready.
+rewrite and [Git credential relay](../runs.md#secrets-and-git-credential-relay)
+via the Git CLI. `runs.git_credentials` has been removed from `barged`: remove
+that block from `config.json` and rely on the on-demand Git credential relay (or
+named secrets in `secrets.json`) in version 2's `prepare` phase instead.
 
 ## Error documents
 
@@ -291,7 +298,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool` |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string` |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |

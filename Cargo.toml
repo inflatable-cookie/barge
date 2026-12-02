@@ -48,12 +48,14 @@ flate2 = "1"
 # server itself stays blocking, one thread, with no async runtime.
 httparse = "1.10.1"
 
-# Machine request authentication and the menu-bar app's Tauri runtime.
+# Machine request authentication, secret sealing, and the menu-bar app's Tauri runtime.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 sha2 = "0.11.1"
 x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 tauri = { version = "2.12.7", features = ["tray-icon"] }
 tauri-build = { version = "2.7.6", features = [] }
 tauri-plugin-autostart = "2.7.0"

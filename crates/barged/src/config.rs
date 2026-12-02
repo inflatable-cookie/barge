@@ -82,19 +82,6 @@ pub struct Config {
     config_dir: Option<PathBuf>,
 }
 
-/// Configuration for fetch-phase-only Git credentials (`runs.git_credentials`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GitCredentialsConfig {
-    /// Path to the read-only GitHub token file (mode 0600, owned by the
-    /// `barged` user, inside `barged`'s config directory).
-    pub token_file: PathBuf,
-    /// Allowed `<owner>/<repo>` repositories on `github.com` (for example
-    /// `"inflatable-cookie/praxis"`).
-    #[serde(default)]
-    pub repositories: Vec<String>,
-}
-
 /// Configuration for remote platform runs (`runs` block in `config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,10 +123,6 @@ pub struct RunsConfig {
     /// Fixed environment for remote run phases. Overrides caller values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// Optional version 1 fetch-phase-only Git credentials for private GitHub
-    /// repositories. Requires `runs.image` to take effect.
-    #[serde(default)]
-    pub git_credentials: Option<GitCredentialsConfig>,
 }
 
 impl Default for RunsConfig {
@@ -159,7 +142,6 @@ impl Default for RunsConfig {
                 .collect(),
             image: None,
             env: BTreeMap::new(),
-            git_credentials: None,
         }
     }
 }
@@ -341,20 +323,6 @@ impl Config {
                 )));
             }
         }
-        if let Some(creds) = &self.runs.git_credentials {
-            let token_str = creds.token_file.to_string_lossy();
-            if creds.token_file.as_os_str().is_empty()
-                || token_str.trim().is_empty()
-                || token_str.contains('\0')
-            {
-                return Err(Error::new(
-                    "runs.git_credentials.token_file must be a non-empty path",
-                ));
-            }
-            for repo in &creds.repositories {
-                validate_git_repository(repo)?;
-            }
-        }
         match &self.tailscale {
             Some(block) => self.validate_both(block),
             None if self.mode == Some(AuthMode::Lan) => Ok(()),
@@ -481,38 +449,6 @@ fn check_nodes(nodes: &[String]) -> Result<()> {
         if node.trim().is_empty() {
             return Err(Error::new("allowed_nodes contains an empty entry"));
         }
-    }
-    Ok(())
-}
-
-fn validate_git_repository(repo: &str) -> Result<()> {
-    if repo.is_empty()
-        || repo.chars().any(|ch| ch.is_whitespace() || ch == '\0')
-        || repo.contains("://")
-        || repo.contains('?')
-        || repo.contains('#')
-        || repo.contains('\\')
-        || repo.contains("..")
-    {
-        return Err(Error::new(format!(
-            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
-        )));
-    }
-    let Some((owner, name)) = repo.split_once('/') else {
-        return Err(Error::new(format!(
-            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
-        )));
-    };
-    let clean_name = name.strip_suffix(".git").unwrap_or(name);
-    if owner.is_empty()
-        || clean_name.is_empty()
-        || owner == "."
-        || clean_name == "."
-        || name.contains('/')
-    {
-        return Err(Error::new(format!(
-            "runs.git_credentials.repositories entry {repo:?} must have the form \"<owner>/<repo>\""
-        )));
     }
     Ok(())
 }
@@ -761,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn git_credentials_config_parses_and_validates_repositories() {
+    fn removed_git_credentials_config_is_rejected() {
         let bytes = br#"{
             "listen": "192.0.2.20:9777",
             "mode": "lan",
@@ -769,59 +705,13 @@ mod tests {
                 "enabled": true,
                 "mode": "managed",
                 "volume": "Builds",
-                "image": "localhost/barge-run:fedora45",
                 "git_credentials": {
                     "token_file": "/etc/barged/git-token",
-                    "repositories": ["inflatable-cookie/praxis", "inflatable-cookie/monkey"]
-                }
-            }
-        }"#;
-        let config = Config::parse(bytes).unwrap();
-        let creds = config.runs.git_credentials.unwrap();
-        assert_eq!(creds.token_file, PathBuf::from("/etc/barged/git-token"));
-        assert_eq!(
-            creds.repositories,
-            ["inflatable-cookie/praxis", "inflatable-cookie/monkey"]
-        );
-
-        for bad_repo in [
-            "",
-            "praxis",
-            "inflatable-cookie/",
-            "/praxis",
-            "a/b/c",
-            "https://github.com/a/b",
-            "a/b?x=1",
-            "a/../b",
-            "a/.git",
-        ] {
-            let doc = serde_json::json!({
-                "listen": "192.0.2.20:9777",
-                "mode": "lan",
-                "runs": {
-                    "git_credentials": {
-                        "token_file": "/etc/barged/git-token",
-                        "repositories": [bad_repo]
-                    }
-                }
-            });
-            assert!(
-                Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
-                "expected invalid repository {bad_repo:?} to be rejected"
-            );
-        }
-
-        let empty_token_file = serde_json::json!({
-            "listen": "192.0.2.20:9777",
-            "mode": "lan",
-            "runs": {
-                "git_credentials": {
-                    "token_file": "   ",
                     "repositories": ["inflatable-cookie/praxis"]
                 }
             }
-        });
-        assert!(Config::parse(&serde_json::to_vec(&empty_token_file).unwrap()).is_err());
+        }"#;
+        assert!(Config::parse(bytes).is_err());
     }
 
     #[test]

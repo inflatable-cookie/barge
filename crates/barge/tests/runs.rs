@@ -48,6 +48,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
         owner: RunOwner::Checkout(fixture.home.clone()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        secrets: Vec::new(),
     }
 }
 

@@ -11,19 +11,23 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
-    missing_outputs, validate_outputs, HostCapacity, LogRef, MachineLease, RemoteLiveState,
-    RemoteLoad, RemoteStateProbe, Resolution, RunOutcome, RunOwner, RunPreview, RunRequest,
-    RunResult, RunSourceMode, RunStage, Waiting,
+    missing_outputs, read_git_relay_policy, validate_outputs, GitRelayPolicy, HostCapacity, LogRef,
+    MachineLease, RemoteLiveState, RemoteLoad, RemoteStateProbe, Resolution, RunMode, RunOutcome,
+    RunOwner, RunPreview, RunRequest, RunResult, RunSourceMode, RunStage, Waiting,
 };
 use sha2::{Digest, Sha256};
 
 use crate::{
-    auth, base64, wake_configured, DaemonClient, Error, ErrorKind, Machine, MachineLink,
-    PowerState, Registry, Result, RunCancelRequest, RunCancelResponse, RunFinishResponse,
-    RunHaveRequest, RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest,
-    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
-    UdpSender, RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_HAVE_RESPONSE_SCHEMA,
-    RUN_LOG_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
+    auth, base64, git_relay_seal_purpose, parse_public_key, seal_json, wake_configured,
+    DaemonClient, EffectiveGitRelay, Error, ErrorKind, GitCredentialFiller, Machine, MachineLink,
+    PowerState, Registry, ResolvedSecret, Result, RunCancelRequest, RunCancelResponse,
+    RunFinishResponse, RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest,
+    RunHaveResponse, RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse,
+    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse, SealContext,
+    SecretsConfig, SystemGitCredentialFiller, SystemSecretResolver, UdpSender,
+    RUN_CANCEL_RESPONSE_SCHEMA, RUN_FINISH_RESPONSE_SCHEMA, RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA,
+    RUN_HAVE_RESPONSE_SCHEMA, RUN_LOG_RESPONSE_SCHEMA, RUN_UPLOAD_RESPONSE_SCHEMA,
+    SEAL_PURPOSE_RUN_SECRETS,
 };
 
 pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
@@ -196,8 +200,24 @@ fn run(
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)
         .map_err(|error| Error::usage(error.to_string()))?;
+    if request.version.is_legacy() && !request.secrets.is_empty() {
+        return Err(Error::usage("secrets require run version 2"));
+    }
     validate_outputs(&request.outputs, request.outputs_max_bytes)
         .map_err(|error| Error::usage(error.to_string()))?;
+    let resolved_secrets = if request.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let config = SecretsConfig::read(lease.state_dir())?;
+        config.resolve_for_machine(
+            lease.machine(),
+            &request.secrets,
+            &SystemSecretResolver::default(),
+        )?
+    };
+    let git_relay_config = read_git_relay_policy(lease.state_dir(), lease.machine())
+        .map_err(|error| Error::new(ErrorKind::UnknownState, error.to_string()))?;
+
     let mut result = initial_result(lease, request);
     if is_cancelled(cancelled) {
         return Ok(early_result(result, RunOutcome::Cancelled));
@@ -212,8 +232,22 @@ fn run(
     let connection = match connect(
         machine.name(),
         || {
-            link.run(|client| client.state().map(|state| (state.power, client.clone())))
-                .map(|reached| reached.value)
+            link.run(|client| {
+                client.state_with_runs().and_then(|state| {
+                    let sealing_public_key = state
+                        .sealing_public_key
+                        .as_deref()
+                        .map(parse_public_key)
+                        .transpose()?;
+                    let identity = RemoteIdentity {
+                        machine_id: state.machine_id,
+                        mode: state.mode,
+                        sealing_public_key,
+                    };
+                    Ok((state.power, (client.clone(), identity)))
+                })
+            })
+            .map(|reached| reached.value)
         },
         || wake_configured(&machine, &UdpSender).map(|_| ()),
         WAKE_TIMEOUT,
@@ -224,12 +258,20 @@ fn run(
         Ok(connection) => connection,
         Err(outcome) => return Ok(early_result(result, outcome)),
     };
-    execute(
-        &connection.client,
+    let (client, identity) = connection.client;
+    let filler = SystemGitCredentialFiller::default();
+    let audit = |line: &str| eprintln!("{line}");
+    execute_with_secrets(
+        &client,
         lease,
         request,
         result,
         connection.wake_window,
+        &identity,
+        resolved_secrets,
+        git_relay_config.as_ref(),
+        &filler,
+        &audit,
         events,
         cancelled,
     )
@@ -269,12 +311,54 @@ fn initial_result(lease: &MachineLease, request: &RunRequest) -> RunResult {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RemoteIdentity {
+    machine_id: String,
+    mode: Option<RunMode>,
+    sealing_public_key: Option<[u8; 32]>,
+}
+
+#[cfg(test)]
 fn execute(
+    client: &impl Transport,
+    lease: &MachineLease,
+    request: &RunRequest,
+    result: RunResult,
+    wake_window: Option<WakeWindow>,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> Result<RunResult> {
+    let identity = RemoteIdentity::default();
+    let filler = SystemGitCredentialFiller::default();
+    let audit = |_line: &str| {};
+    execute_with_secrets(
+        client,
+        lease,
+        request,
+        result,
+        wake_window,
+        &identity,
+        Vec::new(),
+        None,
+        &filler,
+        &audit,
+        events,
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_secrets(
     client: &impl Transport,
     lease: &MachineLease,
     request: &RunRequest,
     mut result: RunResult,
     wake_window: Option<WakeWindow>,
+    identity: &RemoteIdentity,
+    resolved_secrets: Vec<ResolvedSecret>,
+    git_relay_config: Option<&GitRelayPolicy>,
+    filler: &dyn GitCredentialFiller,
+    audit: &dyn Fn(&str),
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
@@ -282,8 +366,30 @@ fn execute(
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
 
+    if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
+        return Ok(before_start(
+            result,
+            RunStage::Syncing,
+            Error::refused("remote daemon does not advertise a sealing key for secrets"),
+            cancelled,
+        ));
+    }
+    let effective_relay =
+        EffectiveGitRelay::resolve(git_relay_config, identity.mode, &request.source.repo);
+    if matches!(git_relay_config, Some(GitRelayPolicy::Configured { .. }))
+        && effective_relay.is_enabled()
+        && identity.sealing_public_key.is_none()
+    {
+        return Ok(before_start(
+            result,
+            RunStage::Syncing,
+            Error::refused("remote daemon does not advertise a sealing key for git_relay"),
+            cancelled,
+        ));
+    }
+
     events(RunEvent::Stage(RunStage::Syncing));
-    let start = match sync(
+    let mut start = match sync(
         client,
         lease,
         request,
@@ -296,6 +402,33 @@ fn execute(
         Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
         Err(error) => return Ok(before_start(result, error.stage, error.error, cancelled)),
     };
+
+    let relay_active = effective_relay.is_enabled()
+        && identity.sealing_public_key.is_some()
+        && !request.version.is_legacy();
+    if relay_active {
+        start.git_relay_phases = effective_relay.phases.clone();
+    }
+    let request_digest = start.request_digest();
+    if !resolved_secrets.is_empty() {
+        if let Some(sealing_key) = identity.sealing_public_key {
+            let context = SealContext {
+                purpose: SEAL_PURPOSE_RUN_SECRETS,
+                run_id: &start.request_id,
+                machine_id: &identity.machine_id,
+                request_digest: &request_digest,
+            };
+            match seal_json(&sealing_key, &context, &resolved_secrets) {
+                Ok(sealed) => start.sealed_secrets = Some(sealed),
+                Err(error) => {
+                    return Ok(before_start(result, RunStage::Syncing, error, cancelled));
+                }
+            }
+        }
+    }
+    // Drop plaintext secrets immediately after sealing so they do not linger in memory.
+    drop(resolved_secrets);
+
     let mut active = ActiveRun::new(client, &start.request_id);
     let keepalive = match client.start(&start) {
         Ok(keepalive) => keepalive,
@@ -310,8 +443,24 @@ fn execute(
         Err(_) => false,
     };
 
+    let relay = if relay_active {
+        identity
+            .sealing_public_key
+            .map(|sealing_public_key| RelayContext {
+                run_id: &start.request_id,
+                machine_id: &identity.machine_id,
+                request_digest: &request_digest,
+                sealing_public_key,
+                policy: &effective_relay,
+                filler,
+                audit,
+            })
+    } else {
+        None
+    };
+
     let timeout = Duration::from_millis(start.budget_ms).saturating_add(Duration::from_secs(120));
-    let remote = active.finish(timeout, keepalive, events, cancelled);
+    let remote = active.finish(timeout, keepalive, relay.as_ref(), events, cancelled);
     active.armed = false;
     let mut remote = remote?;
     let path = format!("{LOG_PATH}{}", start.request_id);
@@ -697,6 +846,13 @@ trait Transport: Sync {
     ) -> Result<()>;
     fn result(&self, path: &str) -> Result<RunFinishResponse>;
     fn cancel(&self, id: &str);
+    fn git_credential(
+        &self,
+        _id: &str,
+        _request: &RunGitCredentialRequest,
+    ) -> Result<RunGitCredentialResponse> {
+        Err(Error::refused("git credential relay is unavailable"))
+    }
 }
 
 impl Transport for DaemonClient {
@@ -756,6 +912,101 @@ impl Transport for DaemonClient {
             RUN_CANCEL_RESPONSE_SCHEMA,
         );
     }
+
+    fn git_credential(
+        &self,
+        id: &str,
+        request: &RunGitCredentialRequest,
+    ) -> Result<RunGitCredentialResponse> {
+        self.run_post(
+            &format!("{id}/git-credential"),
+            request,
+            RUN_GIT_CREDENTIAL_RESPONSE_SCHEMA,
+        )
+    }
+}
+
+struct RelayContext<'a> {
+    run_id: &'a str,
+    machine_id: &'a str,
+    request_digest: &'a str,
+    sealing_public_key: [u8; 32],
+    policy: &'a EffectiveGitRelay,
+    filler: &'a dyn GitCredentialFiller,
+    audit: &'a dyn Fn(&str),
+}
+
+impl RelayContext<'_> {
+    fn handle(
+        &self,
+        credential_id: String,
+        phase: barge::run::RunPhase,
+        protocol: &str,
+        host: &str,
+        path: Option<&str>,
+    ) -> RunGitCredentialRequest {
+        let safe_host = sanitize_audit(host);
+        let safe_path = path.map(sanitize_audit).unwrap_or_default();
+        if let Err(reason) = self.policy.check(phase, protocol, host) {
+            (self.audit)(&format!(
+                "barge: git credential relay run={} phase={} host={} path={} decision=refused reason={reason:?}",
+                self.run_id,
+                phase.as_str(),
+                safe_host,
+                safe_path,
+            ));
+            return RunGitCredentialRequest::refuse(credential_id, reason);
+        }
+        match self.filler.fill(protocol, host, path) {
+            Ok(Some(cred)) => {
+                let purpose = git_relay_seal_purpose(&credential_id);
+                let context = SealContext {
+                    purpose: &purpose,
+                    run_id: self.run_id,
+                    machine_id: self.machine_id,
+                    request_digest: self.request_digest,
+                };
+                match seal_json(&self.sealing_public_key, &context, &cred) {
+                    Ok(sealed) => {
+                        (self.audit)(&format!(
+                            "barge: git credential relay run={} phase={} host={} path={} decision=allowed",
+                            self.run_id,
+                            phase.as_str(),
+                            safe_host,
+                            safe_path,
+                        ));
+                        RunGitCredentialRequest::allow(credential_id, sealed)
+                    }
+                    Err(_) => {
+                        (self.audit)(&format!(
+                            "barge: git credential relay run={} phase={} host={} path={} decision=refused reason=\"sealing failed\"",
+                            self.run_id,
+                            phase.as_str(),
+                            safe_host,
+                            safe_path,
+                        ));
+                        RunGitCredentialRequest::refuse(credential_id, "cannot seal credential")
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {
+                (self.audit)(&format!(
+                    "barge: git credential relay run={} phase={} host={} path={} decision=refused reason=\"no credential available\"",
+                    self.run_id,
+                    phase.as_str(),
+                    safe_host,
+                    safe_path,
+                ));
+                RunGitCredentialRequest::refuse(credential_id, "no credential available")
+            }
+        }
+    }
+}
+
+fn sanitize_audit(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect()
 }
 
 struct ActiveRun<'a, T: Transport> {
@@ -777,6 +1028,7 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
         &self,
         timeout: Duration,
         keepalive: bool,
+        relay: Option<&RelayContext<'_>>,
         events: &mut dyn FnMut(RunEvent),
         cancelled: Option<&AtomicBool>,
     ) -> Result<RunResult> {
@@ -798,7 +1050,7 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
                     }
                 });
             }
-            let result = self.read_stream(timeout, keepalive, events);
+            let result = self.read_stream(timeout, keepalive, relay, events);
             drop(done);
             result
         });
@@ -841,6 +1093,7 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
         &self,
         timeout: Duration,
         keepalive: bool,
+        relay: Option<&RelayContext<'_>>,
         events: &mut dyn FnMut(RunEvent),
     ) -> (Result<()>, Option<RunResult>) {
         let mut finished = None;
@@ -862,6 +1115,30 @@ impl<'a, T: Transport> ActiveRun<'a, T> {
                             stream,
                             data: decode_bytes(&data_base64)?,
                         });
+                    }
+                    RunStreamEventKind::GitCredentialRequest {
+                        credential_id,
+                        phase,
+                        protocol,
+                        host,
+                        path,
+                    } => {
+                        let answer = match relay {
+                            Some(handler) => handler.handle(
+                                credential_id,
+                                phase,
+                                &protocol,
+                                &host,
+                                path.as_deref(),
+                            ),
+                            None => RunGitCredentialRequest::refuse(
+                                credential_id,
+                                "git credential relay is disabled",
+                            ),
+                        };
+                        let _ = self
+                            .transport
+                            .git_credential(&self.endpoints.request_id, &answer);
                     }
                     RunStreamEventKind::Finished { result } => {
                         finished = Some(*result);

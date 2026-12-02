@@ -7,8 +7,11 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use barge_machine::{auth, PairedClient};
+use std::sync::Arc;
+
+use barge_machine::{auth, KeyPair, PairedClient};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{Error, Result};
 
@@ -63,6 +66,7 @@ struct ClientsDocument {
 pub struct DaemonState {
     dir: PathBuf,
     machine_id: String,
+    sealing_key: Arc<KeyPair>,
 }
 
 impl DaemonState {
@@ -82,6 +86,7 @@ impl DaemonState {
         })?;
         let _lock = StateLock::acquire(&dir)?;
         let machine_id = ensure_machine_id(&dir.join("machine-id"))?;
+        let sealing_key = Arc::new(ensure_sealing_key(&dir.join("sealing.key"))?);
         let clients_path = dir.join("clients.json");
         if !clients_path.exists() {
             if let Some(legacy_path) = legacy_key_path.filter(|p| p.exists()) {
@@ -109,11 +114,26 @@ impl DaemonState {
                 )?;
             }
         }
-        Ok(Self { dir, machine_id })
+        Ok(Self {
+            dir,
+            machine_id,
+            sealing_key,
+        })
     }
 
     pub fn machine_id(&self) -> &str {
         &self.machine_id
+    }
+
+    /// Daemon's persistent static X25519 keypair used to unseal run secrets
+    /// and relayed Git credentials.
+    pub fn sealing_key(&self) -> &Arc<KeyPair> {
+        &self.sealing_key
+    }
+
+    /// Lowercase 64-character hex public key matching [`Self::sealing_key`].
+    pub fn sealing_public_key_hex(&self) -> String {
+        self.sealing_key.public_key_hex()
     }
 
     pub fn list_clients(&self) -> Result<Vec<ClientRecord>> {
@@ -195,6 +215,36 @@ fn ensure_machine_id(path: &Path) -> Result<String> {
         }
         Err(e) => Err(Error::new(format!(
             "cannot read machine ID {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_sealing_key(path: &Path) -> Result<KeyPair> {
+    match fs::read_to_string(path) {
+        Ok(existing) => {
+            let trimmed = Zeroizing::new(existing.trim().to_owned());
+            let decoded = auth::decode(&trimmed, 32).ok_or_else(|| {
+                Error::new(format!(
+                    "corrupt sealing key in {}: expected 64 lowercase hex characters",
+                    path.display()
+                ))
+            })?;
+            let raw: [u8; 32] = decoded
+                .try_into()
+                .map_err(|_| Error::new("sealing key length mismatch"))?;
+            Ok(KeyPair::from_secret_bytes(raw))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let keypair = KeyPair::generate()
+                .map_err(|err| Error::new(format!("cannot generate sealing key: {err}")))?;
+            let secret = keypair.secret_key_bytes();
+            let encoded = Zeroizing::new(format!("{}\n", auth::hex(&*secret)));
+            write_atomic(path, encoded.as_bytes(), 0o600)?;
+            Ok(keypair)
+        }
+        Err(e) => Err(Error::new(format!(
+            "cannot read sealing key {}: {e}",
             path.display()
         ))),
     }
@@ -311,6 +361,19 @@ mod tests {
         let second = DaemonState::open(temp.path(), None, 200).unwrap();
         assert_eq!(first.machine_id(), second.machine_id());
         assert_eq!(first.machine_id().len(), 32);
+        assert_eq!(
+            first.sealing_public_key_hex(),
+            second.sealing_public_key_hex()
+        );
+        assert_eq!(first.sealing_public_key_hex().len(), 64);
+        assert_eq!(
+            fs::metadata(temp.child("sealing.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
