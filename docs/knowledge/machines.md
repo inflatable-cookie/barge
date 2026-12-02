@@ -249,8 +249,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `run_image` alone),
   and `GET /v1/state?power=1` to opt in to
   `keep_awake_until_unix_ms` while a post-run idle-sleep lock is held,
-  `POST /v1/power`
-  (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
+  `POST /v1/presence/hold`, `POST /v1/presence/release`,
+  `POST /v1/power` (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
   `POST /v1/pair/<id>/approve`, `POST /v1/pair/<id>/deny`, `GET /v1/clients`,
   `DELETE /v1/clients/<id>`), and the opt-in remote-run endpoints
@@ -335,12 +335,14 @@ return 405 and oversized bodies 413 in that envelope; error messages explain
 the refusal.
 
 When any hold is live, the opt-in `load` block reports `user_active: true`,
-`user_active_source: "idle_monitor"` (an existing enum value for older clients),
-`user_active_via: "hold"`, and `presence_hold: {"until_unix_ms":180000,
+`user_active_source: "idle_monitor"` (the existing compatibility value also used
+for presence files), `user_active_via: "hold"`, and `presence_hold: {"until_unix_ms":180000,
 "reason":"streaming","client":"deck"}`. The displayed hold has the latest
 expiry. Expired holds are excluded on every state read, independent of the
 five-second desktop load cache. Old clients ignore the additive fields and see
-an activity source they already understand.
+an activity source they already understand. `idle_monitor` groups this with
+other interactive presence evidence; it does not mean the hold measured desktop
+input.
 
 ### Desktop presence files
 
