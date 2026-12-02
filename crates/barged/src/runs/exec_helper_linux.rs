@@ -3,7 +3,7 @@
 //! `/bin/sh`, Python, glibc, or any runtime libraries in the container image,
 //! and writes the child's exact `wait4` exit code or signal to `<status-path>`.
 //!
-//! Usage: `/.barge-exec __exec-wait <status-path> -- <program> [args...]`
+//! Usage: `/.barge-exec __exec-wait <status-path> [--read-env] -- <program> [args...]`
 
 #![no_std]
 #![no_main]
@@ -72,6 +72,15 @@ pub unsafe extern "C" fn memcmp(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn bcmp(
+    a: *const core::ffi::c_void,
+    b: *const core::ffi::c_void,
+    n: usize,
+) -> core::ffi::c_int {
+    memcmp(a, b, n)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
     let mut p = s.cast::<u8>();
     let start = p;
@@ -117,6 +126,8 @@ mod sys {
     pub const WRITE: usize = 1;
     pub const CLOSE: usize = 3;
     pub const LSEEK: usize = 8;
+    pub const MMAP: usize = 9;
+    pub const DUP3: usize = 292;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
     pub const SOCKET: usize = 41;
@@ -169,6 +180,8 @@ mod sys {
     pub const CLOSE: usize = 57;
     pub const PIPE2: usize = 59;
     pub const LSEEK: usize = 62;
+    pub const MMAP: usize = 222;
+    pub const DUP3: usize = 24;
     pub const READ: usize = 63;
     pub const WRITE: usize = 64;
     pub const EXIT_GROUP: usize = 94;
@@ -574,6 +587,80 @@ unsafe fn set_signal_handler(sig: usize, handler: usize) {
     );
 }
 
+/// Allocate anonymous writable memory for the sidecar bytes or envp pointers.
+unsafe fn anonymous_memory(len: usize) -> Option<*mut u8> {
+    const PROT_READ_WRITE: usize = 3;
+    const MAP_PRIVATE_ANONYMOUS: usize = 0x22;
+    let address = sys::syscall6(
+        sys::MMAP, 0, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, usize::MAX, 0,
+    );
+    (address > 0).then_some(address as *mut u8)
+}
+
+fn read_exact(fd: usize, mut bytes: &mut [u8]) -> bool {
+    while !bytes.is_empty() {
+        // SAFETY: the writable slice is valid for the length passed to read.
+        let n = unsafe {
+            sys::syscall6(sys::READ, fd, bytes.as_mut_ptr() as usize, bytes.len(), 0, 0, 0)
+        };
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 {
+            return false;
+        }
+        bytes = &mut bytes[n as usize..];
+    }
+    true
+}
+
+/// Read NUL-delimited KEY=VALUE entries from the launcher's private stdin.
+/// Build a new envp with staged overrides taking precedence over image env.
+unsafe fn staged_env(inherited: *const *const u8) -> Option<*const *const u8> {
+    let mut header = [0; 8];
+    if !read_exact(0, &mut header) {
+        return None;
+    }
+    let len = usize::try_from(u64::from_le_bytes(header)).ok()?;
+    if len > isize::MAX as usize {
+        return None;
+    }
+    let bytes = core::slice::from_raw_parts_mut(anonymous_memory(len)?, len);
+    if !read_exact(0, bytes) {
+        return None;
+    }
+    let records = bytes.strip_suffix(&[0])?;
+    let staged_count = bytes.iter().filter(|byte| **byte == 0).count();
+    let mut inherited_count = 0;
+    while !(*inherited.add(inherited_count)).is_null() {
+        inherited_count += 1;
+    }
+    let capacity = (staged_count + inherited_count + 1)
+        .checked_mul(core::mem::size_of::<*const u8>())?;
+    let env = anonymous_memory(capacity)?.cast::<*const u8>();
+    let mut count = 0;
+    for record in records.split(|byte| *byte == 0) {
+        record.iter().position(|byte| *byte == b'=')?;
+        *env.add(count) = record.as_ptr();
+        count += 1;
+    }
+    for i in 0..inherited_count {
+        let entry = *inherited.add(i);
+        let key = env_key(cstr_bytes(entry));
+        let overridden = (0..staged_count).any(|j| env_key(cstr_bytes(*env.add(j))) == key);
+        if !overridden {
+            *env.add(count) = entry;
+            count += 1;
+        }
+    }
+    *env.add(count) = core::ptr::null();
+    Some(env)
+}
+
+fn env_key(entry: &[u8]) -> &[u8] {
+    entry.split(|byte| *byte == b'=').next().unwrap_or_default()
+}
+
 extern "C" fn entry(stack: *const usize) -> ! {
     unsafe {
         let argc = *stack;
@@ -594,11 +681,12 @@ extern "C" fn entry(stack: *const usize) -> ! {
             exit_group(127);
         }
         let status_path = *argv.add(2);
-        let sep = cstr_bytes(*argv.add(3));
-        if sep != b"--" {
+        let read_env = cstr_bytes(*argv.add(3)) == b"--read-env";
+        let sep = 3 + usize::from(read_env);
+        if argc <= sep + 1 || cstr_bytes(*argv.add(sep)) != b"--" {
             exit_group(127);
         }
-        let child_argv = argv.add(4);
+        let child_argv = argv.add(sep + 1);
         let program = *child_argv;
 
         // Open the status file before spawning the child (O_CLOEXEC keeps it
@@ -612,6 +700,27 @@ extern "C" fn entry(stack: *const usize) -> ! {
             0,
             0,
         );
+
+        let envp = if read_env {
+            let Some(env) = staged_env(envp) else {
+                if status_fd >= 0 {
+                    write_all(status_fd as usize, b"spawn_error cannot read staged container environment\n");
+                }
+                exit_group(127);
+            };
+            // The workload normally sees EOF on stdin. Give it /dev/null
+            // even if the engine keeps the attach pipe open after the frame.
+            let fd = sys::syscall6(
+                sys::OPENAT, AT_FDCWD, c"/dev/null".as_ptr() as usize, 0, 0, 0, 0,
+            );
+            if fd < 0 || sys::syscall6(sys::DUP3, fd as usize, 0, 0, 0, 0, 0) < 0 {
+                exit_group(127);
+            }
+            sys::syscall6(sys::CLOSE, fd as usize, 0, 0, 0, 0, 0);
+            env
+        } else {
+            envp
+        };
 
         let mut err_pipe = [-1_i32; 2];
         let has_pipe =

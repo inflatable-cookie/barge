@@ -2332,6 +2332,11 @@ fn v2_prepare_failure_cancel_and_budget_end_the_run_before_command() {
     upload_bundle(&server, "seed-prepare-stops", repo, &fixture);
     let mut request = sleep_run("prepare-failed", repo, &fixture, 0, 20_000);
     let ready = server._temp.child("ready");
+    let stream_attached = server._temp.child("stream-attached");
+    request.env.insert(
+        "STREAM_ATTACHED".into(),
+        stream_attached.to_str().unwrap().into(),
+    );
     let command_started = server._temp.child("command-started");
     request
         .env
@@ -2343,13 +2348,16 @@ fn v2_prepare_failure_cancel_and_budget_end_the_run_before_command() {
     request.version = RunVersion::V2;
     request.command = shell_argv(r#"touch "$COMMAND_STARTED""#);
     request.prepare = Some(shell_argv(
-        r#"printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; exit 37"#,
+        r#"while [ ! -f "$STREAM_ATTACHED" ]; do sleep 0.01; done
+        printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; exit 37"#,
     ));
 
     let (status, body) = server.post_json("/v1/runs/start", &request);
     assert_eq!(status, 202, "{body}");
     let started: RunStartResponse = serde_json::from_str(&body).unwrap();
-    let (status, events) = server.stream_events(&started.stream_path);
+    let (status, events) = server.stream_events_after_attach(&started.stream_path, || {
+        fs::write(stream_attached, []).unwrap();
+    });
     assert_eq!(status, 200);
     let stages: Vec<_> = events
         .iter()
@@ -3457,6 +3465,17 @@ while [ "$1" != "--" ]; do
 done
 shift
 if [ -n "$unit" ]; then echo $$ > "$state/units/$unit.pid"; fi
+# The real unit manager decodes doubled dollars before it starts Podman.
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg="$1"
+  case "$arg" in
+    *'$$'*) arg=$(printf '%s.' "$arg" | sed 's/[$][$]/$/g'); arg=${arg%.} ;;
+  esac
+  shift
+  set -- "$@" "$arg"
+  argc=$((argc-1))
+done
 exec "$@"
 "#;
 
@@ -3579,7 +3598,7 @@ fn remote_run_with_podman_image_reports_state_result_and_argv() {
 
     // Fake podman validates the image, verifies `--entrypoint=` is cleared,
     // records `podman run` argv, maps `/.barge-exec` to the bind-mounted
-    // `barged` binary, exports `--env` entries, and executes the command
+    // `barged` binary, loads the private env file, and executes the command
     // inside `--workdir`.
     write_fake_podman(
         &bin_dir,
@@ -3609,7 +3628,7 @@ case "$1" in
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --entrypoint=) saw_entrypoint=1; shift ;;
-        --rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
+        --rm|--init|--userns=*|--network=*|--security-opt=*|--label=*|--pull=never|--timeout=*|--interactive) shift ;;
         --name) cname="$2"; shift 2 ;;
         --tmpfs) shift 2 ;;
         --volume)
@@ -3619,7 +3638,10 @@ case "$1" in
           esac
           shift 2
           ;;
-        --env) export "$2"; shift 2 ;;
+        --env-file)
+          while IFS= read -r entry; do export "$entry"; done < "$2"
+          shift 2
+          ;;
         --workdir) workdir="$2"; shift 2 ;;
         *) break ;;
       esac
@@ -3737,7 +3759,7 @@ exit 1
         vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "echo in-image:$RUSTUP_TOOLCHAIN".to_string(),
+            r#"printf 'in-image:%s:%s' "$RUSTUP_TOOLCHAIN" "$CUSTOM_FLAG""#.to_string(),
         ],
         env,
         15_000,
@@ -3759,8 +3781,8 @@ exit 1
         Some("localhost/barge-run:fedora45")
     );
     assert!(
-        log_text.contains("in-image:1.97.1"),
-        "RUSTUP_TOOLCHAIN must reach the container command: {log_text:?}"
+        log_text.contains("in-image:1.97.1:yes"),
+        "environment values must reach the container command unchanged: {log_text:?}"
     );
 
     let recorded = fs::read_to_string(&argv_log).unwrap();
@@ -3787,8 +3809,10 @@ exit 1
     assert!(lines.contains(&"/.barge-exec"), "{recorded}");
     assert!(lines.contains(&"__exec-wait"), "{recorded}");
     assert!(lines.contains(&"/.barge-status"), "{recorded}");
-    assert!(lines.contains(&"CUSTOM_FLAG=yes"), "{recorded}");
-    assert!(lines.contains(&"RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
+    assert!(lines.contains(&"--env-file"), "{recorded}");
+    assert!(lines.contains(&"--pull=never"), "{recorded}");
+    assert!(!recorded.contains("CUSTOM_FLAG=yes"), "{recorded}");
+    assert!(!recorded.contains("RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
     assert!(
         lines
             .iter()
@@ -3826,6 +3850,35 @@ exit 1
         !lines.iter().any(|l| l.contains(".config/barged")),
         "barged config dir must never be mounted: {recorded}"
     );
+
+    let multiline = RunStartRequest::new(
+        "podman-multiline-env",
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        [
+            "/bin/sh",
+            "-c",
+            r#"if IFS= read -r unused; then exit 20; fi; printf '%s' "$MULTILINE""#,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        BTreeMap::from([("MULTILINE".to_string(), "first\nsecond\r".to_string())]),
+        15_000,
+        0,
+        RunOwner::Worktree("wt-podman".to_string()),
+    );
+    let result = run_and_wait(&server, &multiline);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    let (status, log_body) = server.request("GET", &result.log.location, None);
+    assert_eq!(status, 200);
+    let log: RunLogResponse = serde_json::from_str(&log_body).unwrap();
+    let output = String::from_utf8(base64::decode(&log.content_base64).unwrap()).unwrap();
+    assert!(output.contains("first\nsecond\r"));
+    assert!(!fs::read_to_string(&argv_log)
+        .unwrap()
+        .contains("first\nsecond"));
 
     // Direct binary execution with no shell or Python wrapper (shell-less image path).
     let direct_req = RunStartRequest::new(
@@ -4107,14 +4160,14 @@ case "$1" in
     status_host=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*|--pull=never|--timeout=*|--interactive) shift ;;
         --volume)
           case "$2" in
             *:/.barge-status) status_host="${{2%:/.barge-status}}" ;;
           esac
           shift 2
           ;;
-        --env|--workdir|--tmpfs) shift 2 ;;
+        --env-file|--workdir|--tmpfs) shift 2 ;;
         --name) cname="$2"; shift 2 ;;
         *) break ;;
       esac
@@ -4903,7 +4956,7 @@ extern "C" fn entry(stack: *const usize) -> ! {
     }
 }
 
-fn write_phase_fake_podman(bin_dir: &Path, argv_log: &Path) {
+fn write_phase_fake_podman(bin_dir: &Path, argv_log: &Path, env_log: &Path) {
     write_fake_podman(
         bin_dir,
         &format!(
@@ -4925,7 +4978,7 @@ case "$1" in
     status_host=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*|--pull=never|--timeout=*|--interactive) shift ;;
         --name|--tmpfs) shift 2 ;;
         --volume)
           case "$2" in
@@ -4934,7 +4987,14 @@ case "$1" in
           esac
           shift 2
           ;;
-        --env) export "$2"; shift 2 ;;
+        --env-file)
+          while IFS= read -r entry; do
+            export "$entry"
+            printf '%s\n' "$entry" >> "{env_log}"
+          done < "$2"
+          printf '%s\n' "---END-ENV---" >> "{env_log}"
+          shift 2
+          ;;
         --workdir) workdir="$2"; shift 2 ;;
         *) break ;;
       esac
@@ -4961,7 +5021,8 @@ case "$1" in
 esac
 exit 1
 "#,
-            log = argv_log.display()
+            log = argv_log.display(),
+            env_log = env_log.display()
         ),
     );
 }
@@ -4972,10 +5033,11 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
     let bin_dir = env_dir.child("bin");
     let home = env_dir.child("home");
     let argv_log = env_dir.child("argv.log");
+    let env_log = env_dir.child("env.log");
     for dir in [&bin_dir, &home.join(".cargo/bin"), &home.join(".rustup")] {
         fs::create_dir_all(dir).unwrap();
     }
-    write_phase_fake_podman(&bin_dir, &argv_log);
+    write_phase_fake_podman(&bin_dir, &argv_log, &env_log);
     let server = TestServer::start_with_image(
         true,
         60,
@@ -4983,7 +5045,8 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
             home: home.clone(),
             path: format!("{}:/usr/bin:/bin", bin_dir.display()),
             user: "test".into(),
-            transient_units: cfg!(target_os = "linux"),
+            // This fake runs in the same namespace as the test server.
+            transient_units: false,
         }),
         Arc::new(NoPower),
         1 << 30,
@@ -5019,6 +5082,11 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
     assert!(prepare.contains(&"--network=host"));
     assert!(command.contains(&"barge-run-cmd-generic-image"));
     assert!(command.contains(&"--network=none"));
+    let env = fs::read_to_string(env_log).unwrap();
+    let environments: Vec<_> = env.split_terminator("---END-ENV---\n").collect();
+    let [prepare_env, command_env] = environments.as_slice() else {
+        panic!("expected both phases to load their environment")
+    };
     for key in [
         "BARGE_WORK_DIR",
         "BARGE_SCRATCH_DIR",
@@ -5026,19 +5094,21 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
         "BARGE_SHARED_CACHE_DIR",
     ] {
         let prefix = format!("{key}=");
-        let path = prepare
-            .iter()
-            .find_map(|arg| arg.strip_prefix(&prefix))
+        let path = prepare_env
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
             .unwrap();
+        assert!(command_env
+            .lines()
+            .any(|line| line == format!("{key}={path}")));
         let mount = format!("{path}:{path}");
         for phase in [prepare, command] {
-            assert!(phase.contains(&format!("{prefix}{path}").as_str()));
             assert!(phase
                 .windows(2)
                 .any(|pair| pair == ["--volume", mount.as_str()]));
         }
     }
-    assert!(!argv.contains("CARGO_"));
+    assert!(!env.contains("CARGO_"));
     assert!(!argv.contains(".cargo"));
     assert!(!argv.contains(".rustup"));
     assert!(!server.volume_mount.join("barged/cargo-home").exists());

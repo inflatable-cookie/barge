@@ -8,18 +8,21 @@
 //! - Runs as `barged`'s own unprivileged user in its own process group.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::run::{RunOutcome, RunStage, RunVersion};
+use barge_containers::{BindMount, ContainerSpec, Engine, Invocation, Network, Podman, Running};
 use barge_machine::{RunImage, RunOutputStream};
 
 use crate::runs::git_credentials::SecretRedactor;
@@ -60,12 +63,15 @@ extern "C" fn forward_exec_wait_signal(sig: libc::c_int) {
     }
 }
 
-/// Execute `arguments` (`<status-path> -- <program> [args...]`) directly without
-/// a shell and record the exact `waitpid` exit code or signal into the status
-/// file opened before spawning the child.
+/// Execute `<status-path> [--read-env] -- <program> [args...]` directly and
+/// write the child's exact exit code or signal into the status file.
 pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     let Some((status_path, rest)) = arguments.split_first() else {
         return ExitCode::from(127);
+    };
+    let (read_env, rest) = match rest.split_first() {
+        Some((flag, rest)) if flag == "--read-env" => (true, rest),
+        _ => (false, rest),
     };
     let Some((sep, argv)) = rest.split_first() else {
         return ExitCode::from(127);
@@ -77,12 +83,39 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
         return ExitCode::from(127);
     };
 
-    // Open the status file before spawning the child. Rust sets O_CLOEXEC on
-    // `File::create`, so the child neither inherits the descriptor nor can it
-    // invalidate status reporting by modifying scratch directories.
+    // Open the status sidecar before spawning, so a command cannot disrupt
+    // reporting by unlinking it. The child never inherits its descriptor.
     let mut status_file = File::create(status_path).ok();
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if read_env {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let mut len = [0; 8];
+        if input.read_exact(&mut len).is_err() {
+            return ExitCode::from(127);
+        }
+        let Ok(len) = usize::try_from(u64::from_le_bytes(len)) else {
+            return ExitCode::from(127);
+        };
+        let mut bytes = Vec::new();
+        if input.take(len as u64).read_to_end(&mut bytes).is_err() || bytes.len() != len {
+            return ExitCode::from(127);
+        }
+        let Some(bytes) = bytes.strip_suffix(&[0]) else {
+            return ExitCode::from(127);
+        };
+        for entry in bytes.split(|byte| *byte == 0) {
+            let Some(key_end) = entry.iter().position(|byte| *byte == b'=') else {
+                return ExitCode::from(127);
+            };
+            cmd.env(
+                OsStr::from_bytes(&entry[..key_end]),
+                OsStr::from_bytes(&entry[key_end + 1..]),
+            );
+        }
+        cmd.stdin(Stdio::null());
+    }
     // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
     // the command in its own process group so forwarded SIGTERM/SIGINT reaches
     // both the command and its descendants.
@@ -258,38 +291,19 @@ fn container_status_path(build_root: &Path, container_name: &str) -> PathBuf {
 
 /// Validate that `image` exists locally in podman and inspect its image ID.
 pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
-    let exists = transient::podman_control(host, "check run image")
-        .args(["image", "exists", image])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| {
-            Error::new(format!(
-                "runs.image {image:?} is configured, but podman could not be run: {error}"
-            ))
-        })?;
-    if !exists.status.success() {
+    let engine = transient::engine(host);
+    let exists = engine.image_exists(image).map_err(|error| {
+        Error::new(format!(
+            "runs.image {image:?} is configured, but its local Podman image could not be checked: {error}"
+        ))
+    })?;
+    if !exists {
         return Err(Error::new(format!(
             "configured runs.image {image:?} is missing; build it with: podman build -t {image} packaging/barged/run-image"
         )));
     }
 
-    let id = transient::podman_control(host, "inspect run image")
-        .args(["image", "inspect", "--format", "{{.Id}}", image])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| {
-            let raw = String::from_utf8_lossy(&output.stdout);
-            raw.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-        });
+    let id = engine.image_id(image).ok();
 
     Ok(RunImage {
         reference: image.to_string(),
@@ -307,15 +321,12 @@ fn container_path(base: &str) -> String {
     entries.join(":")
 }
 
-fn push_volume_mount(args: &mut Vec<OsString>, path: &Path, read_only: bool) {
-    let mut spec = OsString::from(path.as_os_str());
-    spec.push(":");
-    spec.push(path.as_os_str());
-    if read_only {
-        spec.push(":ro");
-    }
-    args.push(OsString::from("--volume"));
-    args.push(spec);
+fn push_volume_mount(mounts: &mut Vec<BindMount>, path: &Path, read_only: bool) {
+    mounts.push(BindMount {
+        source: path.to_path_buf(),
+        target: path.to_path_buf(),
+        read_only,
+    });
 }
 
 /// Materialize the embedded static Linux exec helper inside `build_root/.barge-status`
@@ -376,114 +387,152 @@ pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBu
     }
 }
 
-/// Build the `podman run` argument vector for a containerized run.
-pub(crate) fn build_podman_run_args(
+/// Resolve daemon policy into engine-neutral settings. Entries that cannot
+/// round-trip through Podman's env file go through the exec helper instead.
+fn build_container_spec(
     container: &ContainerRun<'_>,
     exec_helper: &Path,
     status_path: &Path,
     checkout_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
-) -> Result<Vec<OsString>> {
-    let mut args = vec![
-        OsString::from("run"),
-        OsString::from("--rm"),
-        OsString::from("--init"),
-        OsString::from("--userns=keep-id"),
-        OsString::from(if container.offline {
-            "--network=none"
-        } else {
-            "--network=host"
-        }),
-        OsString::from("--security-opt=label=disable"),
-        OsString::from("--entrypoint="),
-        OsString::from("--name"),
-        OsString::from(&container.name),
-        OsString::from("--workdir"),
-        OsString::from(checkout_dir.as_os_str()),
-    ];
-    args.push(OsString::from(format!(
-        "--label={}",
-        transient::OWNER_LABEL
-    )));
-
+) -> Result<(ContainerSpec, BTreeMap<String, String>)> {
+    let mut mounts = Vec::new();
     match container.storage {
         ContainerStorage::Legacy(_) => {
-            push_volume_mount(&mut args, checkout_dir, false);
-            push_volume_mount(&mut args, &container.build_root.join("target"), false);
-            push_volume_mount(&mut args, &container.build_root.join("tmp"), false);
+            push_volume_mount(&mut mounts, checkout_dir, false);
+            push_volume_mount(&mut mounts, &container.build_root.join("target"), false);
+            push_volume_mount(&mut mounts, &container.build_root.join("tmp"), false);
         }
-        ContainerStorage::Generic(places, mounts) => {
+        ContainerStorage::Generic(places, tool_mounts) => {
             for path in places.directories(checkout_dir) {
-                push_volume_mount(&mut args, path, false);
+                push_volume_mount(&mut mounts, path, false);
             }
-            for mount in mounts {
+            for mount in tool_mounts {
                 fs::metadata(&mount.path).map_err(|e| {
                     crate::Error::new(format!(
                         "runs.mounts path {} is unavailable: {e}",
                         mount.path.display()
                     ))
                 })?;
-                push_volume_mount(&mut args, &mount.path, !mount.writable);
+                push_volume_mount(&mut mounts, &mount.path, !mount.writable);
             }
         }
     }
 
-    let mut status_spec = OsString::from(status_path.as_os_str());
-    status_spec.push(":");
-    status_spec.push(CONTAINER_STATUS_PATH);
-    args.push(OsString::from("--volume"));
-    args.push(status_spec);
-
-    let mut helper_spec = OsString::from(exec_helper.as_os_str());
-    helper_spec.push(":");
-    helper_spec.push(CONTAINER_EXEC_HELPER_PATH);
-    helper_spec.push(":ro");
-    args.push(OsString::from("--volume"));
-    args.push(helper_spec);
+    mounts.extend([
+        BindMount {
+            source: status_path.to_path_buf(),
+            target: PathBuf::from(CONTAINER_STATUS_PATH),
+            read_only: false,
+        },
+        BindMount {
+            source: exec_helper.to_path_buf(),
+            target: PathBuf::from(CONTAINER_EXEC_HELPER_PATH),
+            read_only: true,
+        },
+    ]);
 
     if let Some(mirror_dir) = container.mirror_dir {
-        push_volume_mount(&mut args, mirror_dir, true);
+        push_volume_mount(&mut mounts, mirror_dir, true);
     }
     if let Some(cred_socket) = container.cred_socket {
         // Expose the helper and ephemeral credential socket at their exact host
         // paths only for phases that carry Git credentials or relay access.
         if exec_helper != Path::new(CONTAINER_EXEC_HELPER_PATH) {
-            push_volume_mount(&mut args, exec_helper, true);
+            push_volume_mount(&mut mounts, exec_helper, true);
         }
-        push_volume_mount(&mut args, cred_socket, false);
+        push_volume_mount(&mut mounts, cred_socket, false);
     }
     if let Some(secrets_dir) = container.secrets_dir {
-        push_volume_mount(&mut args, secrets_dir, true);
+        push_volume_mount(&mut mounts, secrets_dir, true);
     }
 
     if let ContainerStorage::Legacy(cargo_home) = container.storage {
-        mount_legacy_toolchain(&mut args, &container.host_env.home, cargo_home)?;
+        mount_legacy_toolchain(&mut mounts, &container.host_env.home, cargo_home)?;
     }
 
-    for (key, value) in env {
-        let effective = if key == "PATH" {
-            container_path(value)
+    let env: BTreeMap<_, _> = env
+        .iter()
+        .map(|(key, value)| {
+            let value = if key == "PATH" {
+                container_path(value)
+            } else {
+                value.clone()
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    let (engine_env, helper_env) = if env.iter().all(|(k, v)| Podman::env_file_supports(k, v)) {
+        (env, BTreeMap::new())
+    } else {
+        (BTreeMap::new(), env)
+    };
+
+    let mut command = vec![
+        OsString::from(CONTAINER_EXEC_HELPER_PATH),
+        OsString::from(EXEC_WAIT_SUBCOMMAND),
+        OsString::from(CONTAINER_STATUS_PATH),
+    ];
+    if !helper_env.is_empty() {
+        command.push(OsString::from("--read-env"));
+    }
+    command.push(OsString::from("--"));
+    command.extend(argv.iter().map(OsString::from));
+    let spec = ContainerSpec {
+        image: container.image.to_string(),
+        name: Some(container.name.clone()),
+        argv: command,
+        mounts,
+        env: engine_env.into(),
+        workdir: Some(checkout_dir.to_path_buf()),
+        network: if container.offline {
+            Network::None
         } else {
-            value.clone()
-        };
-        args.push(OsString::from("--env"));
-        args.push(OsString::from(format!("{key}={effective}")));
-    }
+            Network::Host
+        },
+        labels: BTreeMap::from([(
+            transient::OWNER_LABEL_KEY.to_string(),
+            transient::OWNER_LABEL_VALUE.to_string(),
+        )]),
+        init: true,
+        remove_on_exit: true,
+        keep_host_ids: true,
+        clear_entrypoint: true,
+        disable_selinux_labels: true,
+        ..ContainerSpec::default()
+    };
+    Ok((spec, helper_env))
+}
 
-    args.push(OsString::from(container.image));
-    args.push(OsString::from(CONTAINER_EXEC_HELPER_PATH));
-    args.push(OsString::from(EXEC_WAIT_SUBCOMMAND));
-    args.push(OsString::from(CONTAINER_STATUS_PATH));
-    args.push(OsString::from("--"));
-    for arg in argv {
-        args.push(OsString::from(arg));
+// Transport the environment through a private FD when it doesn't fit
+// Podman's line format. The byte count lets the helper read the frame without
+// waiting for the container runtime to close the attached stdin stream.
+fn stage_helper_env(env: &BTreeMap<String, String>) -> std::io::Result<File> {
+    if env
+        .iter()
+        .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid container environment entry",
+        ));
     }
-    Ok(args)
+    let mut input = tempfile::tempfile()?;
+    let len: u64 = env
+        .iter()
+        .map(|(key, value)| (key.len() + value.len() + 2) as u64)
+        .sum();
+    input.write_all(&len.to_le_bytes())?;
+    for (key, value) in env {
+        write!(input, "{key}={value}\0")?;
+    }
+    input.rewind()?;
+    Ok(input)
 }
 
 fn mount_legacy_toolchain(
-    args: &mut Vec<OsString>,
+    mounts: &mut Vec<BindMount>,
     home: &Path,
     backing_cargo_home: &Path,
 ) -> Result<()> {
@@ -505,11 +554,11 @@ fn mount_legacy_toolchain(
                 backing_cargo_home.display()
             ))
         })?;
-        let mut cargo_root_spec = OsString::from(backing_cargo_home.as_os_str());
-        cargo_root_spec.push(":");
-        cargo_root_spec.push(cargo_home.as_os_str());
-        args.push(OsString::from("--volume"));
-        args.push(cargo_root_spec);
+        mounts.push(BindMount {
+            source: backing_cargo_home.to_path_buf(),
+            target: cargo_home.clone(),
+            read_only: false,
+        });
 
         let entries = fs::read_dir(&cargo_home).map_err(|error| {
             Error::new(format!(
@@ -563,14 +612,14 @@ fn mount_legacy_toolchain(
         for name in mount_names {
             let target = cargo_home.join(&name);
             if target.exists() {
-                push_volume_mount(args, &target, false);
+                push_volume_mount(mounts, &target, false);
             }
         }
     }
 
     let rustup_home = home.join(".rustup");
     if rustup_home.exists() {
-        push_volume_mount(args, &rustup_home, false);
+        push_volume_mount(mounts, &rustup_home, false);
     }
     Ok(())
 }
@@ -661,19 +710,18 @@ enum StopExpectation {
 /// infrastructure failure. A direct run is killed as before.
 fn end_run(
     container: Option<&ContainerRun<'_>>,
-    child: &mut Child,
-    pgid: u32,
+    child: &mut Running,
     outcome: RunOutcome,
 ) -> RunOutcome {
     let Some(spec) = container else {
-        kill_process_group(pgid, child);
+        child.terminate_group(TERM_GRACE);
         return outcome;
     };
     let stop_expectation = match &outcome {
         RunOutcome::Cancelled | RunOutcome::BudgetExpired => StopExpectation::Expected,
         _ => StopExpectation::Unexpected,
     };
-    match reap_container(spec.host_env, &spec.name, child, pgid, stop_expectation) {
+    match reap_container(spec.host_env, &spec.name, child, stop_expectation) {
         Ok(()) => outcome,
         Err(reason) => RunOutcome::Infrastructure {
             stage: RunStage::Running,
@@ -692,27 +740,22 @@ fn end_run(
 fn reap_container(
     host: &HostEnv,
     name: &str,
-    child: &mut Child,
-    pgid: u32,
+    child: &mut Running,
     stop_expectation: StopExpectation,
 ) -> std::result::Result<(), String> {
     // Graceful first: SIGTERM reaches the helper, which forwards it to the command.
-    let stopped =
-        transient::podman_exit(host, "stop run container", &["stop", "--time", "2", name])
-            == Some(0);
-    if !stopped {
-        // Kill and remove the container. On the direct path this is the only thing
-        // that ends a `podman run` client while its container still runs.
-        let _ = transient::podman_exit(host, "kill run container", &["kill", name]);
-        let _ = transient::podman_exit(host, "remove run container", &["rm", "--force", name]);
+    let engine = transient::engine(host);
+    if engine.stop(name, 2).is_err() {
+        // The direct client may stay alive until the container has been removed.
+        let _ = engine.kill(name);
+        let _ = engine.remove(name);
     }
 
     let deadline = Instant::now() + REAP_TIMEOUT;
     let mut round: u32 = 0;
-    while !child_exited(child) {
+    while !matches!(child.try_wait(), Ok(Some(_))) {
         if Instant::now() >= deadline {
-            sigkill_process_group(pgid);
-            let _ = child.wait();
+            child.kill_group();
             return Err(format!(
                 "run {name} did not stop within {}s",
                 REAP_TIMEOUT.as_secs()
@@ -723,8 +766,8 @@ fn reap_container(
         // Direct runs have no unit to stop, so the kill and removal are retried
         // about once a second until the client exits or the deadline passes.
         if !host.transient_units && round.is_multiple_of(10) {
-            let _ = transient::podman_exit(host, "kill run container", &["kill", name]);
-            let _ = transient::podman_exit(host, "remove run container", &["rm", "--force", name]);
+            let _ = engine.kill(name);
+            let _ = engine.remove(name);
         }
         thread::sleep(REAP_POLL);
     }
@@ -736,10 +779,6 @@ fn reap_container(
         Err(error) => return Err(error.to_string()),
     }
     transient::remove_container(host, name)
-}
-
-fn child_exited(child: &mut Child) -> bool {
-    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 /// Environment variables owned by the executor; callers cannot override them.
@@ -1123,7 +1162,7 @@ where
         };
     };
 
-    let (mut status_channel, mut cmd, spawn_label) = match container {
+    let (mut status_channel, invocation, spawn_label) = match container {
         Some(spec) => {
             let dir = container_status_dir(spec.build_root);
             if let Err(error) = fs::create_dir_all(&dir) {
@@ -1140,8 +1179,8 @@ where
             let status_file = match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
+                .mode(0o600)
                 .open(&status_path)
             {
                 Ok(file) => file,
@@ -1165,15 +1204,24 @@ where
                     };
                 }
             };
-            let podman_args = match build_podman_run_args(
-                spec,
-                &helper_path,
-                &status_path,
-                checkout_dir,
-                argv,
-                env,
-            ) {
-                Ok(args) => args,
+            let prepared =
+                build_container_spec(spec, &helper_path, &status_path, checkout_dir, argv, env)
+                    .and_then(|(container, helper_env)| {
+                        let engine = transient::engine(spec.host_env);
+                        // Barged stops and verifies the container before killing its client.
+                        let timeout = budget.saturating_add(REAP_TIMEOUT);
+                        if helper_env.is_empty() {
+                            engine.run(&container, timeout)
+                        } else {
+                            let input = stage_helper_env(&helper_env).map_err(|error| {
+                                Error::new(format!("cannot stage helper environment: {error}"))
+                            })?;
+                            engine.run_with_input(&container, timeout, input)
+                        }
+                        .map_err(|error| Error::new(error.to_string()))
+                    });
+            let invocation = match prepared {
+                Ok(invocation) => invocation,
                 Err(error) => {
                     let _ = fs::remove_file(&status_path);
                     return RunOutcome::Infrastructure {
@@ -1182,43 +1230,23 @@ where
                     };
                 }
             };
-            let mut cmd = transient::podman(
-                spec.host_env,
-                &spec.name,
-                &format!("barge run {}", spec.name),
-            );
-            cmd.args(podman_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            (Some((status_file, status_path)), cmd, "podman")
+            (Some((status_file, status_path)), invocation, "podman")
         }
         None => {
             let mut cmd = Command::new(program);
             cmd.args(args)
                 .current_dir(checkout_dir)
                 .env_clear()
-                .envs(env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            (None, cmd, program.as_str())
+                .envs(env);
+            (
+                None,
+                Invocation::new(cmd, "run command", budget.saturating_add(TERM_GRACE)),
+                program.as_str(),
+            )
         }
     };
 
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
-    // the child in a new process group whose pgid equals its pid so budget
-    // expiry or cancellation signals the whole tree without process scanning.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = match cmd.spawn() {
+    let mut child = match invocation.spawn() {
         Ok(child) => child,
         Err(error) => {
             if let Some((_, path)) = &status_channel {
@@ -1231,10 +1259,9 @@ where
         }
     };
 
-    let pgid = child.id();
     let remaining_readers = Arc::new(AtomicUsize::new(0));
     let on_output = Arc::new(on_output);
-    let stdout_thread = child.stdout.take().map(|pipe| {
+    let stdout_thread = child.take_stdout().map(|pipe| {
         remaining_readers.fetch_add(1, Ordering::SeqCst);
         spawn_pipe_reader(
             pipe,
@@ -1244,7 +1271,7 @@ where
             redactor.clone(),
         )
     });
-    let stderr_thread = child.stderr.take().map(|pipe| {
+    let stderr_thread = child.take_stderr().map(|pipe| {
         remaining_readers.fetch_add(1, Ordering::SeqCst);
         spawn_pipe_reader(
             pipe,
@@ -1258,10 +1285,10 @@ where
     let started = Instant::now();
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
-            break end_run(container, &mut child, pgid, RunOutcome::Cancelled);
+            break end_run(container, &mut child, RunOutcome::Cancelled);
         }
         if started.elapsed() >= budget {
-            break end_run(container, &mut child, pgid, RunOutcome::BudgetExpired);
+            break end_run(container, &mut child, RunOutcome::BudgetExpired);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1293,7 +1320,6 @@ where
                 break end_run(
                     container,
                     &mut child,
-                    pgid,
                     RunOutcome::Infrastructure {
                         stage: RunStage::Running,
                         reason: format!("cannot wait on child process: {error}"),
@@ -1313,11 +1339,11 @@ where
     ) {
         while remaining_readers.load(Ordering::SeqCst) > 0 {
             if cancelled.load(Ordering::SeqCst) {
-                outcome = end_run(container, &mut child, pgid, RunOutcome::Cancelled);
+                outcome = end_run(container, &mut child, RunOutcome::Cancelled);
                 break;
             }
             if started.elapsed() >= budget {
-                outcome = end_run(container, &mut child, pgid, RunOutcome::BudgetExpired);
+                outcome = end_run(container, &mut child, RunOutcome::BudgetExpired);
                 break;
             }
             thread::sleep(POLL_INTERVAL);
@@ -1325,7 +1351,7 @@ where
     }
 
     // Ensure no silent straggler in the process group outlives the run.
-    sigkill_process_group(pgid);
+    child.kill_group();
 
     // Wait briefly for the reader threads to observe EOF after SIGKILL.
     let join_deadline = Instant::now() + POST_KILL_JOIN_GRACE;
@@ -1384,40 +1410,6 @@ where
     })
 }
 
-fn sigkill_process_group(pgid: u32) {
-    if let Ok(pgid_i32) = i32::try_from(pgid) {
-        // SAFETY: `pgid_i32` is the child's own process group created by
-        // `setpgid(0, 0)`. Signalling `-pgid_i32` targets only that group.
-        unsafe {
-            libc::kill(-pgid_i32, libc::SIGKILL);
-        }
-    }
-}
-
-fn kill_process_group(pgid: u32, child: &mut Child) {
-    let Ok(pgid_i32) = i32::try_from(pgid) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-    // SAFETY: `pgid_i32` is the child's own process group created by `setpgid(0, 0)`.
-    // Sending a signal to `-pgid_i32` targets only that process group.
-    unsafe {
-        libc::kill(-pgid_i32, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + TERM_GRACE;
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            // Also clear any descendants that ignored SIGTERM.
-            sigkill_process_group(pgid);
-            return;
-        }
-        thread::sleep(POLL_INTERVAL);
-    }
-    sigkill_process_group(pgid);
-    let _ = child.wait();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,6 +1442,22 @@ mod tests {
             git_https_rewrite,
             git_https_rewrite_hosts,
         )
+    }
+
+    fn build_podman_run_args(
+        container: &ContainerRun<'_>,
+        exec_helper: &Path,
+        status_path: &Path,
+        checkout_dir: &Path,
+        argv: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Invocation> {
+        let (spec, helper_env) =
+            build_container_spec(container, exec_helper, status_path, checkout_dir, argv, env)?;
+        assert!(helper_env.is_empty());
+        Podman::from_process()
+            .run(&spec, Duration::from_secs(1))
+            .map_err(|error| Error::new(error.to_string()))
     }
 
     #[test]
@@ -1639,6 +1647,7 @@ mod tests {
             &BTreeMap::new(),
         )
         .unwrap();
+        let args: Vec<_> = args.arguments().map(OsStr::to_owned).collect();
         assert!(args.contains(&OsString::from(format!(
             "{}:{}:ro",
             read_only.display(),
@@ -1729,7 +1738,7 @@ mod tests {
             secrets_dir: None,
         };
         let argv = vec!["cargo".to_string(), "test".to_string()];
-        let args: Vec<String> = build_podman_run_args(
+        let invocation = build_podman_run_args(
             &container,
             &helper,
             &status_path,
@@ -1737,10 +1746,11 @@ mod tests {
             &argv,
             &run_env,
         )
-        .expect("build podman run args")
-        .into_iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+        .expect("build podman run args");
+        let args: Vec<String> = invocation
+            .arguments()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
 
         assert_eq!(
             &args[..11],
@@ -1819,10 +1829,28 @@ mod tests {
             "home, host ~/.cargo itself, credentials*, or barged config dir must never be mounted: {volumes:?}"
         );
 
-        let envs: Vec<&str> = args
+        assert!(args
             .windows(2)
-            .filter_map(|pair| (pair[0] == "--env").then_some(pair[1].as_str()))
+            .any(|pair| pair == ["--env-file", "/dev/stdin"]));
+        assert!(!args.iter().any(|arg| arg == "FOO=bar"));
+        let expected_path = container_path(run_env.get("PATH").expect("PATH"));
+        let mut expected_env = run_env.clone();
+        expected_env.insert("PATH".into(), expected_path);
+        let (spec, _) = build_container_spec(
+            &container,
+            &helper,
+            &status_path,
+            &checkout_dir,
+            &argv,
+            &run_env,
+        )
+        .expect("build container spec");
+        assert_eq!(spec.env, expected_env.clone().into());
+        let entries: Vec<_> = expected_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
             .collect();
+        let envs: Vec<_> = entries.iter().map(String::as_str).collect();
         assert!(envs.contains(&"FOO=bar"));
         assert!(envs.contains(&"RUSTUP_TOOLCHAIN=1.97.1"));
         assert!(envs.contains(&format!("HOME={}", home.display()).as_str()));
@@ -1912,6 +1940,30 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn staged_helper_environment_preserves_multiline_values_and_closes_stdin() {
+        let temp = barge::testing::TempDir::new("barged-helper-env").expect("temp dir");
+        let status = temp.child("status");
+        let values = BTreeMap::from([("PAYLOAD".to_string(), " first\nsecond\r".to_string())]);
+        let helper = temp.child("exec-helper");
+        fs::write(&helper, STATIC_EXEC_HELPER).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(helper)
+            .arg(EXEC_WAIT_SUBCOMMAND)
+            .arg(&status)
+            .args(["--read-env", "--", "/bin/sh", "-c",
+                r#"if IFS= read -r unused; then exit 20; fi; printf '%s/%s' "$PAYLOAD" "$IMAGE_VAR""#])
+            .env("PAYLOAD", "image default")
+            .env("IMAGE_VAR", "kept")
+            .stdin(stage_helper_env(&values).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b" first\nsecond\r/kept");
+        assert_eq!(fs::read_to_string(status).unwrap(), "exit 0\n");
     }
 
     #[cfg(has_static_exec_helper)]

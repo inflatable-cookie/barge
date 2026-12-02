@@ -12,84 +12,44 @@
 //! container's name (`barge-run-cmd-<id>` or `barge-run-tc-<id>`). Short control
 //! calls get `barge-run-ctl-<pid>-<n>`, unique across daemon restarts. Startup
 //! reconciliation removes leftovers of either kind, plus containers that carry
-//! [`OWNER_LABEL`].
+//! the barged ownership label.
 //!
 //! When `transient_units` is off (macOS launchd guests), podman runs directly.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
+
+use barge_containers::{ContainerFilter, Engine, Invocation, Podman, Systemd};
 
 use super::exec::HostEnv;
 
 /// Prefix of every transient unit and container barged creates for runs.
 pub(crate) const UNIT_PREFIX: &str = "barge-run-";
 
-/// Label on every run container, so reconciliation never touches containers
-/// barged did not start.
-pub(crate) const OWNER_LABEL: &str = "io.barge.owner=barged";
+/// Ownership label on every run container, used for startup reconciliation.
+pub(super) const OWNER_LABEL_KEY: &str = "io.barge.owner";
+pub(super) const OWNER_LABEL_VALUE: &str = "barged";
 
-/// How long systemd waits for a unit to stop before it kills the rest of it.
-const STOP_TIMEOUT: &str = "15s";
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How many times a container removal is retried before it is reported as
 /// still present, and the pause between attempts.
 const REMOVE_ATTEMPTS: u32 = 5;
 const REMOVE_RETRY: Duration = Duration::from_millis(200);
 
-/// Host variables forwarded to podman and to `systemd-run`, so rootless podman
-/// can find its runtime dir, storage and session bus.
-const PODMAN_HOST_PASSTHROUGH_VARS: &[&str] = &[
-    "XDG_RUNTIME_DIR",
-    "XDG_DATA_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "CONTAINER_HOST",
-    "CONTAINER_SSHKEY",
-];
-
-static CONTROL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// Command for one podman call under transient unit `unit`. Callers append the
-/// podman arguments.
-pub(crate) fn podman(host: &HostEnv, unit: &str, description: &str) -> Command {
-    let vars = forwarded_env(host);
+/// Configure the engine for direct or transient-unit launches.
+pub(super) fn engine(host: &HostEnv) -> Podman {
+    let engine = Podman::new(&host.home, host.path.as_ref(), host.user.as_ref());
     if host.transient_units {
-        let mut cmd = Command::new("systemd-run");
-        cmd.env_clear()
-            .envs(vars.iter().map(|(key, value)| (key, value)))
-            .args(systemd_run_args(unit, description, &vars));
-        cmd
+        engine.with_systemd(Systemd {
+            unit_prefix: UNIT_PREFIX.to_string(),
+            run_description: "barge run ".to_string(),
+        })
     } else {
-        let mut cmd = Command::new("podman");
-        cmd.env_clear()
-            .envs(vars.iter().map(|(key, value)| (key, value)));
-        cmd
+        engine
     }
-}
-
-/// Command for a short podman control call under a fresh control unit.
-pub(crate) fn podman_control(host: &HostEnv, description: &str) -> Command {
-    let seq = CONTROL_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let unit = format!("{UNIT_PREFIX}ctl-{}-{seq}", std::process::id());
-    podman(host, &unit, description)
-}
-
-/// Exit code of one podman control call with no output, or `None` when it
-/// could not run or was killed.
-pub(crate) fn podman_exit(host: &HostEnv, description: &str, args: &[&str]) -> Option<i32> {
-    podman_control(host, description)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .and_then(|status| status.code())
 }
 
 /// Stop `unit` through the user manager and wait for the stop job. A unit that is
@@ -98,12 +58,7 @@ pub(crate) fn stop_unit(host: &HostEnv, unit: &str) {
     if !host.transient_units {
         return;
     }
-    let _ = systemctl(host)
-        .args(["stop", unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = systemctl(host, &["stop", unit]).status();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,15 +88,9 @@ pub(crate) fn unit_active(
     if !host.transient_units {
         return Ok(false);
     }
-    let status = systemctl(host)
-        .args(["is-active", "--quiet", unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let status = systemctl(host, &["is-active", "--quiet", unit])
         .status()
-        .map_err(|error| {
-            UnitActiveError::CouldNotReport(format!("cannot run systemctl: {error}"))
-        })?;
+        .map_err(|error| UnitActiveError::CouldNotReport(error.to_string()))?;
     match status.code() {
         Some(0) => Ok(true),
         Some(3) => Ok(false),
@@ -161,23 +110,14 @@ pub(crate) fn unit_active(
 /// like a plain exit 1, so a failed listing is an error here, not an absent
 /// container. Fails when the container remains or when podman cannot say.
 pub(crate) fn remove_container(host: &HostEnv, name: &str) -> std::result::Result<(), String> {
+    let engine = engine(host);
     for attempt in 1..=REMOVE_ATTEMPTS {
         // A failed removal is caught by the listing below, not by its exit code.
-        let _ = podman_exit(host, "remove run container", &["rm", "--force", name]);
-        let listed = podman_output(
-            host,
-            "check run container",
-            &[
-                "ps",
-                "--all",
-                "--filter",
-                &format!("name=^{name}$"),
-                "--format",
-                "{{.Names}}",
-            ],
-        )
-        .map_err(|reason| format!("cannot check whether run container {name} is gone: {reason}"))?;
-        if !listed.lines().any(|line| line.trim() == name) {
+        let _ = engine.remove(name);
+        let listed = engine.list(ContainerFilter::Name(name)).map_err(|reason| {
+            format!("cannot check whether run container {name} is gone: {reason}")
+        })?;
+        if !listed.iter().any(|listed_name| listed_name == name) {
             return Ok(());
         }
         if attempt < REMOVE_ATTEMPTS {
@@ -266,19 +206,13 @@ pub(crate) fn reconcile_leftovers(
     }
     ensure_no_run_units_active(host)?;
 
-    let listed = podman_output(
-        host,
-        "scan for leftover run containers",
-        &[
-            "ps",
-            "--all",
-            "--filter",
-            &format!("label={OWNER_LABEL}"),
-            "--format",
-            "{{.Names}}",
-        ],
-    )?;
-    for name in lines_with_prefix(listed.as_bytes(), UNIT_PREFIX) {
+    let listed = engine(host)
+        .list(ContainerFilter::Label {
+            key: OWNER_LABEL_KEY,
+            value: OWNER_LABEL_VALUE,
+        })
+        .map_err(|error| error.to_string())?;
+    for name in listed.iter().filter(|name| name.starts_with(UNIT_PREFIX)) {
         remove_container(host, name)?;
     }
 
@@ -298,22 +232,22 @@ fn ensure_no_run_units_active(host: &HostEnv) -> std::result::Result<(), String>
 
 /// Names of barge run units as systemd lists them, active or not.
 fn run_units(host: &HostEnv) -> std::result::Result<Vec<String>, String> {
-    let output = systemctl(host)
-        .args([
+    let output = systemctl(
+        host,
+        &[
             "list-units",
             "--all",
             "--plain",
             "--no-legend",
             &format!("{UNIT_PREFIX}*"),
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("cannot run systemctl: {error}"))?;
+        ],
+    )
+    .output()
+    .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
-            "systemctl could not list run units: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            "systemctl could not list run units ({})",
+            output.status
         ));
     }
     Ok(lines_with_prefix(&output.stdout, UNIT_PREFIX)
@@ -322,83 +256,21 @@ fn run_units(host: &HostEnv) -> std::result::Result<Vec<String>, String> {
         .collect())
 }
 
-/// Stdout of one podman control call, which must succeed.
-fn podman_output(
-    host: &HostEnv,
-    description: &str,
-    args: &[&str],
-) -> std::result::Result<String, String> {
-    let output = podman_control(host, description)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("cannot run podman: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "podman {} failed: {}",
-            args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// `systemctl --user` with the same forwarded environment, so the user bus
-/// resolves the same way as for `systemd-run`.
-fn systemctl(host: &HostEnv) -> Command {
+/// Use the same session bus as the transient Podman launcher.
+fn systemctl(host: &HostEnv, args: &[&str]) -> Invocation {
     let mut cmd = Command::new("systemctl");
     cmd.env_clear()
-        .envs(forwarded_env(host).iter().map(|(key, value)| (key, value)))
-        .arg("--user");
-    cmd
-}
-
-/// Variables passed to the podman process and its unit: the executor's `HOME`,
-/// `PATH` and `USER`, plus the set passthrough variables.
-fn forwarded_env(host: &HostEnv) -> Vec<(OsString, OsString)> {
-    let mut vars = vec![
-        (OsString::from("HOME"), host.home.as_os_str().to_owned()),
-        (OsString::from("PATH"), OsString::from(&host.path)),
-        (OsString::from("USER"), OsString::from(&host.user)),
-    ];
-    for key in PODMAN_HOST_PASSTHROUGH_VARS {
+        .env("HOME", &host.home)
+        .env("PATH", &host.path)
+        .env("USER", &host.user)
+        .args(["--user"])
+        .args(args);
+    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            vars.push((OsString::from(key), value));
+            cmd.env(key, value);
         }
     }
-    vars
-}
-
-/// The `systemd-run` argument vector. It sets only what the wrapped podman call
-/// needs: no sandboxing, a stop timeout and a description.
-fn systemd_run_args(unit: &str, description: &str, vars: &[(OsString, OsString)]) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
-        "--user",
-        "--quiet",
-        "--collect",
-        "--wait",
-        "--pipe",
-        "--property=KillMode=mixed",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    args.push(OsString::from(format!("--unit={unit}")));
-    args.push(OsString::from(format!("--description={description}")));
-    args.push(OsString::from(format!(
-        "--property=TimeoutStopSec={STOP_TIMEOUT}"
-    )));
-    for (key, value) in vars {
-        let mut setenv = OsString::from("--setenv=");
-        setenv.push(key);
-        setenv.push("=");
-        setenv.push(value);
-        args.push(setenv);
-    }
-    args.push(OsString::from("--"));
-    args.push(OsString::from("podman"));
-    args
+    Invocation::new(cmd, "systemctl", SYSTEMCTL_TIMEOUT)
 }
 
 /// Whether an executable named `name` exists in `path`.
@@ -408,8 +280,7 @@ fn on_path(path: &str, name: &str) -> bool {
         .any(|dir| Path::new(dir).join(name).is_file())
 }
 
-/// Non-empty lines of `bytes` whose first field starts with `prefix`, so
-/// `systemctl list-units` rows and `podman ps` names parse the same way.
+/// First fields of systemd rows whose unit name starts with `prefix`.
 fn lines_with_prefix<'a>(bytes: &'a [u8], prefix: &str) -> Vec<&'a str> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -446,6 +317,17 @@ while [ "$1" != "--" ]; do
 done
 shift
 if [ -n "$unit" ]; then echo $$ > "$state/units/$unit.pid"; fi
+# The real unit manager decodes doubled dollars before it starts Podman.
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg="$1"
+  case "$arg" in
+    *'$$'*) arg=$(printf '%s.' "$arg" | sed 's/[$][$]/$/g'); arg=${arg%.} ;;
+  esac
+  shift
+  set -- "$@" "$arg"
+  argc=$((argc-1))
+done
 exec "$@"
 "#;
 
@@ -544,57 +426,6 @@ exit 0
 mod tests {
     use super::*;
 
-    fn sample_vars() -> Vec<(OsString, OsString)> {
-        vec![
-            (OsString::from("HOME"), OsString::from("/home/barge")),
-            (
-                OsString::from("PATH"),
-                OsString::from("/home/barge/.cargo/bin:/usr/bin"),
-            ),
-            (OsString::from("USER"), OsString::from("barge")),
-        ]
-    }
-
-    #[test]
-    fn systemd_run_argv_names_the_unit_and_adds_no_sandboxing() {
-        let args: Vec<String> = systemd_run_args(
-            "barge-run-cmd-run_42",
-            "barge run barge-run-cmd-run_42",
-            &sample_vars(),
-        )
-        .into_iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-
-        for expected in [
-            "--user",
-            "--quiet",
-            "--collect",
-            "--wait",
-            "--pipe",
-            "--unit=barge-run-cmd-run_42",
-            "--description=barge run barge-run-cmd-run_42",
-            "--property=KillMode=mixed",
-            "--property=TimeoutStopSec=15s",
-            "--setenv=PATH=/home/barge/.cargo/bin:/usr/bin",
-        ] {
-            assert!(
-                args.iter().any(|arg| arg == expected),
-                "missing {expected}: {args:?}"
-            );
-        }
-        let separator = args.iter().position(|arg| arg == "--").expect("separator");
-        assert_eq!(args.get(separator + 1).map(String::as_str), Some("podman"));
-        assert!(
-            args.iter().all(|arg| !arg.contains("Protect")
-                && !arg.contains("Private")
-                && !arg.contains("NoNewPrivileges")
-                && !arg.contains("RestrictNamespaces")
-                && !arg.contains("SystemCallFilter")),
-            "the podman unit must carry no sandboxing: {args:?}"
-        );
-    }
-
     #[test]
     fn lines_with_prefix_keeps_only_first_fields_that_match() {
         let listed = b"barge-run-cmd-a.service loaded active running Old\n\
@@ -606,29 +437,6 @@ mod tests {
             vec!["barge-run-cmd-a.service", "barge-run-tc-b.service"]
         );
         assert!(lines_with_prefix(&[0xff, 0xfe], UNIT_PREFIX).is_empty());
-    }
-
-    #[test]
-    fn control_units_are_named_per_process_and_sequence() {
-        let host = HostEnv {
-            home: "/home/barge".into(),
-            path: "/usr/bin".to_string(),
-            user: "barge".to_string(),
-            transient_units: true,
-        };
-        let unit_arg = |cmd: &Command| {
-            cmd.get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .find(|arg| arg.starts_with("--unit="))
-                .expect("unit argument")
-        };
-        let first = unit_arg(&podman_control(&host, "one"));
-        let second = unit_arg(&podman_control(&host, "two"));
-        assert!(
-            first.starts_with(&format!("--unit={UNIT_PREFIX}ctl-{}-", std::process::id())),
-            "{first}"
-        );
-        assert_ne!(first, second);
     }
 
     /// A host whose `systemd-run`, `systemctl` and podman are the stand-ins.
@@ -698,7 +506,7 @@ mod tests {
             "{calls}"
         );
         assert!(
-            calls.contains(&format!("label={OWNER_LABEL}")),
+            calls.contains(&format!("label={OWNER_LABEL_KEY}={OWNER_LABEL_VALUE}")),
             "scan filters by owner label: {calls}"
         );
         assert!(
