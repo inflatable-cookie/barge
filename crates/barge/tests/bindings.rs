@@ -391,7 +391,7 @@ fn replacing_and_undoing_a_link_never_follows_it() {
     let bindings = fixture.barge.bindings();
     let binding = Binding::link("cargo", Class::Caches, &link).to(&second);
     let plan = bindings.plan(&binding).unwrap();
-    bindings
+    let record = bindings
         .apply(&binding, &plan, ApplyOptions::default())
         .unwrap();
     assert_eq!(canonical(&link), canonical(&second));
@@ -843,7 +843,7 @@ fn apply_refuses_a_file_destination_replaced_since_the_plan() {
 }
 
 #[test]
-fn doctor_reports_a_replaced_file_destination_as_drift() {
+fn doctor_notes_a_replaced_file_destination_and_adopt_refreshes_it() {
     let fixture = Fixture::new();
     fixture.register();
     let vms = vms_layout(&fixture);
@@ -854,7 +854,7 @@ fn doctor_reports_a_replaced_file_destination_as_drift() {
     let bindings = fixture.barge.bindings();
     let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
     let plan = bindings.plan(&binding).unwrap();
-    bindings
+    let record = bindings
         .apply(&binding, &plan, ApplyOptions::default())
         .unwrap();
     assert!(fixture.barge.doctor().unwrap().ok);
@@ -863,20 +863,28 @@ fn doctor_reports_a_replaced_file_destination_as_drift() {
     // but not the one Barge linked.
     replace_file(&disk, b"a fresh disk");
     let report = fixture.barge.doctor().unwrap();
-    assert!(!report.ok);
-    assert_eq!(report.problems(), 1);
+    assert!(
+        report.ok,
+        "a same-path replacement is a note, not a problem"
+    );
+    assert_eq!(report.problems(), 0);
     match &report.binding_reports[0].state {
-        BindingState::Drifted {
-            observed,
-            expected,
-            reason,
+        BindingState::IdentityChanged {
+            expected_identity,
+            observed_identity,
         } => {
-            assert_eq!(observed.as_deref(), Some(canonical(&disk).as_path()));
-            assert_eq!(expected, &canonical(&disk));
-            assert!(reason.contains("replaced"), "{reason}");
+            assert_eq!(*expected_identity, record.applied.identity.unwrap());
+            assert_eq!(*observed_identity, identity(&disk));
+            assert_ne!(expected_identity, observed_identity);
         }
-        other => panic!("expected drifted, got {other:?}"),
+        other => panic!("expected identity note, got {other:?}"),
     }
+
+    let refreshed = bindings.adopt(&binding).unwrap();
+    assert_eq!(refreshed.applied.value, canonical(&disk));
+    assert_eq!(refreshed.applied.identity, Some(identity(&disk)));
+    assert_eq!(refreshed.prior, record.prior, "refresh keeps undo history");
+    assert!(fixture.barge.doctor().unwrap().ok);
 }
 
 #[test]

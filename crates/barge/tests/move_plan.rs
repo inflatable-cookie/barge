@@ -365,6 +365,31 @@ fn a_known_disk_link_inside_the_source_is_planned_and_refused_without_the_flag()
 }
 
 #[test]
+fn an_unrecorded_tart_home_link_inside_the_vms_source_is_planned() {
+    let f = Fixture::new();
+    f.register();
+    vms_layout(&f);
+    let tart_home = f.mount.join("vms/tart");
+    fs::create_dir(&tart_home).unwrap();
+    let home = f.temp.folder("home").unwrap();
+    let link = home.join(".tart");
+    symlink(&tart_home, &link).unwrap();
+    let barge = f.barge.clone().with_home(&home);
+
+    let plan = barge.plan_class_move(Class::Vms, "machines").unwrap();
+    assert_eq!(plan.unrecorded_links.len(), 1);
+    let found = &plan.unrecorded_links[0];
+    assert_eq!(found.location, "tart-home");
+    assert_eq!(found.consumer, "tart-home");
+    assert_eq!(found.link, link);
+    assert_eq!(found.before, tart_home);
+    assert_eq!(found.after, f.mount.join("machines/tart"));
+    assert!(found
+        .adopt
+        .starts_with("barge bind adopt --consumer tart-home --class vms --link "));
+}
+
+#[test]
 fn retargeting_moves_a_known_disk_link_in_the_same_transaction() {
     let f = Fixture::new();
     f.register();

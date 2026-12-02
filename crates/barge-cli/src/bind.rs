@@ -1,8 +1,17 @@
-use barge::{ApplyOptions, Barge, Binding, Class, Error, LinkPlan, Observed, Result};
+use barge::{
+    ApplyOptions, Barge, Binding, Class, EntryIdentity, Error, LinkPlan, Observed, Result,
+};
 use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
 use crate::output::document;
+
+fn describe_identity(identity: Option<EntryIdentity>) -> String {
+    match identity {
+        Some(identity) => format!("device {} inode {}", identity.dev, identity.ino),
+        None => "unrecorded".to_string(),
+    }
+}
 
 pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
     let Some(command) = arguments.first().map(String::as_str) else {
@@ -92,20 +101,44 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
             let options = Options::parse(rest, &["consumer", "class", "link", "to"], &[])?;
             expect_no_positionals(&options)?;
             let binding = binding_from_options(&options)?;
-            let record = Barge::open()?.bindings().adopt(&binding)?;
+            let bindings = Barge::open()?.bindings();
+            let previous = bindings.get(binding.consumer())?;
+            let record = bindings.adopt(&binding)?;
+            let previous_identity = previous.as_ref().and_then(|record| record.applied.identity);
+            let action = if previous.is_some() {
+                "refreshed"
+            } else {
+                "adopted"
+            };
             if json {
                 document(
                     "barge.binding/1",
-                    vec![("action", json!("adopted")), ("binding", json!(record))],
+                    vec![
+                        ("action", json!(action)),
+                        ("previous_identity", json!(previous_identity)),
+                        ("binding", json!(record)),
+                    ],
                 )?;
             } else {
-                println!(
-                    "adopted {} {} at {} -> {}",
-                    record.consumer,
-                    record.class.name(),
-                    record.owned_path().display(),
-                    record.applied.value.display()
-                );
+                match previous {
+                    Some(_) => println!(
+                        "refreshed {} {} at {} -> {} (identity {} -> {})",
+                        record.consumer,
+                        record.class.name(),
+                        record.owned_path().display(),
+                        record.applied.value.display(),
+                        describe_identity(previous_identity),
+                        describe_identity(record.applied.identity)
+                    ),
+                    None => println!(
+                        "adopted {} {} at {} -> {} (identity {})",
+                        record.consumer,
+                        record.class.name(),
+                        record.owned_path().display(),
+                        record.applied.value.display(),
+                        describe_identity(record.applied.identity)
+                    ),
+                }
             }
             Ok(())
         }

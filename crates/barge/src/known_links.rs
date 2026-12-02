@@ -40,6 +40,11 @@ pub struct KnownLink {
 /// check before a move.
 pub const KNOWN_LINKS: &[KnownLink] = &[
     KnownLink {
+        location: "tart-home",
+        pattern: ".tart",
+        consumer: "tart-home",
+    },
+    KnownLink {
         location: "colima-disk",
         pattern: ".colima/_lima/*/disk",
         consumer: "colima-{name}-disk",
