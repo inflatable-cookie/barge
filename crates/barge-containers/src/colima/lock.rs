@@ -18,9 +18,9 @@ const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Held shared advisory lock guarding a Colima profile against concurrent idle
 /// `mountInotify` stop/restart while a container bring-up or activation is in
-/// flight. Dropping the guard closes the descriptor and releases the lock.
+/// flight. Dropping the guard releases the lock and closes the descriptor.
 pub struct ColimaProfileBringupGuard {
-    lock: Option<File>,
+    lock: Option<ProfileLock>,
 }
 
 impl fmt::Debug for ColimaProfileBringupGuard {
@@ -97,9 +97,16 @@ impl ProfileLock {
 
     /// Convert the held shared lock into a caller-owned bring-up guard.
     pub(super) fn into_guard(self) -> ColimaProfileBringupGuard {
-        ColimaProfileBringupGuard {
-            lock: Some(self.file),
-        }
+        ColimaProfileBringupGuard { lock: Some(self) }
+    }
+}
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can inherit the descriptor until it execs even
+        // with CLOEXEC. Unlock the shared open file description now so that an
+        // inherited copy cannot keep the lifecycle lock busy after we return.
+        let _ = flock_retry(&self.file, libc::LOCK_UN, "release Colima profile lock");
     }
 }
 
@@ -189,4 +196,21 @@ fn flock_retry(
             source,
         }));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_guard_unlocks_even_while_a_copy_of_the_descriptor_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProfileLock::acquire_shared(dir.path(), "dev").unwrap();
+    let inherited = lock.file.try_clone().unwrap();
+    let guard = lock.into_guard();
+    assert!(ProfileLock::try_acquire_exclusive(dir.path(), "dev")
+        .unwrap()
+        .is_none());
+    drop(guard);
+    assert!(ProfileLock::try_acquire_exclusive(dir.path(), "dev")
+        .unwrap()
+        .is_some());
+    drop(inherited);
 }
