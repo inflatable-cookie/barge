@@ -391,7 +391,7 @@ fn replacing_and_undoing_a_link_never_follows_it() {
     let bindings = fixture.barge.bindings();
     let binding = Binding::link("cargo", Class::Caches, &link).to(&second);
     let plan = bindings.plan(&binding).unwrap();
-    let record = bindings
+    bindings
         .apply(&binding, &plan, ApplyOptions::default())
         .unwrap();
     assert_eq!(canonical(&link), canonical(&second));

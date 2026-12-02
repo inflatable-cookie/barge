@@ -336,9 +336,7 @@ fn binding_report(
 /// Whether the consumer replaced the destination while the link still resolves
 /// to the recorded path. Legacy records without an identity remain path-only.
 fn changed_identity(record: &BindingRecord) -> Option<BindingState> {
-    let Some(expected) = record.applied.identity else {
-        return None;
-    };
+    let expected = record.applied.identity?;
     match crate::bindings::entry_identity(&record.applied.value) {
         Ok(observed) if observed != expected => Some(BindingState::IdentityChanged {
             expected_identity: expected,
