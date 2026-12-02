@@ -33,7 +33,7 @@ an empty file is a present view with no declared targets. `barge run targets
 }
 ```
 
-The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. With no targets file, only the native host can match.
+The host entry and both lists are optional. The host accepts display runs only when explicitly enabled. Optional `host.gpu: true` declares accelerated graphics for native host runs; `host.vram_gib` declares available GPU memory. Without them, GPU and positive VRAM needs remain unmet. Older Barge clients treat these keys as unknown and disable only the host display; update consumers before setting them. With no targets file, only the native host can match.
 Unknown keys at the file's top level are ignored. A remote or local-container
 entry with an unknown key is skipped as a whole, including when the key is in
 `capabilities`; its candidate note names the field and says that a newer Barge
@@ -90,13 +90,14 @@ platform may be `local`:
 | Need | Adds |
 |---|---|
 | `display` | a display (`display: true`) |
+| `remote` | exclude the host and local containers |
 | `gpu` | a GPU (`gpu: true`) |
 | `cores=8` | at least 8 cores (a positive whole number) |
 | `memory=16g` | at least 16 GiB of memory |
 | `vram=8g` | at least 8 GiB of VRAM |
 | `label=oxide` | a label the machine reports (repeatable) |
 
-Examples: `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g`,
+Examples: `any+display+remote`, `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g`,
 `linux+label=oxide`, `local+display`.
 
 - `darwin` is canonical and `macos` is an alias. `arm64` and `aarch64` are
@@ -130,25 +131,18 @@ Examples: `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g`,
   a request writes the platform in its canonical form and the needs in `needs`.
 
 `local` resolves to a native run on this machine. It reads no targets and takes
-no lease. With a display need it considers only the host display, as
+no lease unless host capabilities must be read. With a display need it considers only the host display, as
 `local_only` does. Unlike `fallback: "local_only"`, it never uses a container,
 and `remote_only` with `local` is denied as `fallback_forbidden`. Keep
 `local_only` for requests that may still use a local container.
 
 ## Resolution order
 
-Display requests use a separate order. A matching, enabled host with an unlocked
-console and a free display slot comes first; otherwise a matching remote display
-target is used. A `display_only` remote is eligible only here, so it cannot
-receive ordinary runs even when it has free capacity. When the host is free and a
-matching remote display target is declared, the operator choice seam chooses the
-host or remote, even if the remote is full. During resolution, the menu-bar app
-asks whether to use this Mac or the VM. A third action allows this Mac for an
-hour without further prompts. The account-local request expires after 30
-seconds; no answer, including when the app is absent, selects the host. Preview
-remains immediate and assumes the host. With no matching
-remote target no choice is requested. `remote_only` excludes the host.
-`local_only` considers only the host display.
+Display requests prefer a matching remote display target with a free slot that passes live filters, including a sleeping target that execution wakes using its `wake_timeout_s`. If matching remote targets are full, resolution waits up to the capacity wait before using an unlocked host display. Held or filtered targets do not prevent host fallback. Preview reports the target currently chosen. A `display_only` target receives only display work. `local_only` considers only the host; `+remote` and `remote_only` exclude the host and local containers. `+remote` takes precedence over `local_allowed`; `local+remote` is invalid.
+
+A GPU need matches the host only when `host.gpu` is declared; a positive VRAM need also requires sufficient `host.vram_gib`. Thus a display VM without GPU is skipped for `any+display+gpu`, allowing an eligible host display to take it. Denials name missing GPU capabilities.
+
+Tom ruled on 2026-12-02 that display work should use the VM first, with GPU work able to use the host and `+remote` excluding this Mac.
 The macOS probe reads the console session lock flag; a missing flag means
 unlocked, and a missing session or unsupported platform is unavailable. If no
 placement is available, the denial identifies a locked host, a busy host, or
@@ -195,7 +189,7 @@ For requests without a display, `local_allowed` uses this order:
    caller's own queue admits it.
 3. The first matching managed local container profile in file order.
    Container placement uses the declared platform and worker capacity.
-4. Denied. Both local paths leave GPU and positive VRAM requirements unmet.
+4. Denied. The host can satisfy GPU and VRAM needs only when declared; local containers cannot.
 
 `needs.labels` requires every string to appear in the remote daemon's
 configured labels, with exact case and spelling. Placement checks this for
@@ -222,8 +216,8 @@ phases in that directory, enforces `budget` across `prepare` and `command`
 matching remote is dropped by a live-state filter, it is denied as
 `machines_filtered` naming the filter. `local_only` skips directly to
 the native host and then the first matching managed local container profile;
-its denial reflects local placement only. Both local paths leave GPU and
-positive VRAM requirements unmet.
+its denial reflects local placement only. Local containers leave GPU and positive
+VRAM requirements unmet; the native host uses its declaration.
 
 Every `Resolution` and `RunPreview` carries a short `why` explanation (for
 example `bazzite: 1 of 2 free, 21 GiB available` or `host: bazzite skipped

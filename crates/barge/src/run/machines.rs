@@ -235,7 +235,11 @@ impl Barge {
         if matching.peek().is_none() {
             return Ok(RemotePreviewOutcome {
                 machine: Err(Unavailable::NoMatch),
-                candidates: targets.skipped_remote_candidates(),
+                candidates: [
+                    targets.skipped_remote_candidates(),
+                    targets.unmet_remote_candidates(request),
+                ]
+                .concat(),
             });
         }
         let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
@@ -266,6 +270,7 @@ impl Barge {
         };
         let mut candidates = eval.candidates;
         candidates.extend(targets.skipped_remote_candidates());
+        candidates.extend(targets.unmet_remote_candidates(request));
         Ok(RemotePreviewOutcome {
             machine,
             candidates,
@@ -338,7 +343,11 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: targets.skipped_remote_candidates(),
+                    candidates: [
+                        targets.skipped_remote_candidates(),
+                        targets.unmet_remote_candidates(request),
+                    ]
+                    .concat(),
                 },
                 Duration::ZERO,
             ));
@@ -350,7 +359,11 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: targets.skipped_remote_candidates(),
+                    candidates: [
+                        targets.skipped_remote_candidates(),
+                        targets.unmet_remote_candidates(request),
+                    ]
+                    .concat(),
                 },
                 started.elapsed(),
             ));
@@ -387,6 +400,9 @@ impl Barge {
         outcome
             .candidates
             .extend(targets.skipped_remote_candidates());
+        outcome
+            .candidates
+            .extend(targets.unmet_remote_candidates(request));
         Ok((outcome, started.elapsed()))
     }
 

@@ -389,3 +389,5 @@ quickest honest picture.
 ## Display run choices
 
 The app presents [display run choices](runs.md#resolution-order) as native notifications, with the repository and command. Unbundled development builds use a dialog because macOS notifications require a bundle identity.
+
+Display runs are placed automatically; the app does not prompt for a host or VM choice.

@@ -810,300 +810,212 @@ fn local_result_round_trips_as_a_signalled_run() {
 }
 
 #[test]
-fn display_placement_respects_lock_choice_and_leases() {
-    use barge::run::{DisplayChoice, DisplayLock, DisplayUnavailable, LockState, OperatorChoice};
-    use std::cell::Cell;
-    struct Probe(LockState);
-    impl DisplayLock for Probe {
+fn display_prefers_remote_and_falls_back_to_host() {
+    use barge::run::{DisplayLock, LockState};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
         fn lock_state(&self) -> LockState {
-            self.0
-        }
-    }
-    struct Choice {
-        answer: Option<DisplayChoice>,
-        calls: Cell<u32>,
-    }
-    impl OperatorChoice for Choice {
-        fn choose(&self, _: &RunRequest, timeout: Duration) -> Option<DisplayChoice> {
-            assert_eq!(timeout, Duration::from_secs(30));
-            self.calls.set(self.calls.get() + 1);
-            self.answer
+            LockState::Unlocked
         }
     }
     let fixture = Fixture::new();
-    let target = json!({"machine":"display-vm", "platform":format!("{OS}-{ARCH}"), "max":2, "capabilities":{"display":true}});
-    let write = |host: bool, remote: bool| {
-        fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":host},"remote": if remote { vec![target.clone()] } else { vec![] }}).to_string()).unwrap()
-    };
-    let mut request = request(&fixture, PlatformConstraint::Any);
-    request.needs.display = true;
-    let host = Choice {
-        answer: None,
-        calls: Cell::new(0),
-    };
-    let explicit_host = Choice {
-        answer: Some(DisplayChoice::Host),
-        calls: Cell::new(0),
-    };
-    let remote = Choice {
-        answer: Some(DisplayChoice::Remote),
-        calls: Cell::new(0),
-    };
-    let preview = |lock, choice: &dyn OperatorChoice| {
-        fixture
-            .barge
-            .run_preview_with_display(&request, &Probe(lock), choice)
-            .unwrap()
-    };
-    write(true, true);
-    let mut local_only_request = request.clone();
-    local_only_request.fallback = Fallback::LocalOnly;
-    let remote_choice_calls = remote.calls.get();
+    fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":true}, "remote":[{"machine":"display-vm","platform":format!("{OS}-{ARCH}"),"max":1,"capabilities":{"display":true}}]}).to_string()).unwrap();
+    let mut req = request(&fixture, PlatformConstraint::Any);
+    req.needs.display = true;
     assert!(matches!(
         fixture
             .barge
-            .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
+            .run_preview_with_display(&req, &Unlocked)
             .unwrap(),
-        RunPreview::LocalDisplay { .. }
-    ));
-    assert_eq!(remote.calls.get(), remote_choice_calls);
-    let local_only_display = match fixture
-        .barge
-        .run_resolve_with_display(
-            &local_only_request,
-            None,
-            &mut |_| {},
-            &Probe(LockState::Unlocked),
-            &remote,
-        )
-        .unwrap()
-    {
-        Resolution::LocalDisplay { lease, .. } => lease,
-        other => panic!("expected local-only display lease: {other:?}"),
-    };
-    assert_eq!(remote.calls.get(), remote_choice_calls);
-    fixture
-        .barge
-        .machine_return(local_only_display.id())
-        .unwrap();
-
-    write(true, false);
-    assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::LocalDisplay { .. }
-    ));
-    assert_eq!(host.calls.get(), 0);
-    assert!(matches!(
-        preview(LockState::Locked, &host),
-        RunPreview::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::HostLocked
-            },
-            ..
-        }
-    ));
-    assert!(matches!(
-        preview(LockState::Unknown, &host),
-        RunPreview::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::NoDisplayTarget
-            },
-            ..
-        }
+        RunPreview::Remote { .. }
     ));
     let lease = match fixture
         .barge
-        .run_resolve_with_display(
-            &request,
-            None,
-            &mut |_| {},
-            &Probe(LockState::Unlocked),
-            &host,
-        )
+        .run_resolve_with_display(&req, None, &mut |_| {}, &Unlocked)
         .unwrap()
     {
-        Resolution::LocalDisplay { lease, .. } => lease,
-        other => panic!("expected display lease: {other:?}"),
+        Resolution::Remote { lease, .. } => lease,
+        other => panic!("expected remote: {other:?}"),
     };
-    assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::HostBusy
-            },
-            ..
-        }
-    ));
-    let denied = |state, wait| match fixture
-        .barge
-        .run_resolve_with_display(&request, wait, &mut |_| {}, &Probe(state), &host)
-        .unwrap()
-    {
-        Resolution::Denied { reason, .. } => reason,
-        other => panic!("expected denial: {other:?}"),
-    };
-    assert_eq!(
-        denied(LockState::Unlocked, None),
-        DenyReason::NoDisplayAvailable {
-            detail: DisplayUnavailable::HostBusy
-        }
-    );
-    assert_eq!(
-        denied(LockState::Locked, None),
-        DenyReason::NoDisplayAvailable {
-            detail: DisplayUnavailable::HostLocked
-        }
-    );
     let wait = Duration::from_millis(50);
-    let started = Instant::now();
-    assert_eq!(
-        denied(LockState::Unlocked, Some(wait)),
-        DenyReason::NoDisplayAvailable {
-            detail: DisplayUnavailable::HostBusy
-        }
-    );
-    assert!(started.elapsed() >= wait);
-    write(true, true);
-    assert!(matches!(
-        fixture
-            .barge
-            .run_preview_with_display(&local_only_request, &Probe(LockState::Unlocked), &remote,)
-            .unwrap(),
-        RunPreview::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::HostBusy
-            },
-            ..
-        }
-    ));
-    assert!(matches!(
-        fixture
-            .barge
-            .run_resolve_with_display(
-                &local_only_request,
-                None,
-                &mut |_| {},
-                &Probe(LockState::Unlocked),
-                &remote,
-            )
-            .unwrap(),
-        Resolution::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::HostBusy
-            },
-            ..
-        }
-    ));
-    assert!(fixture
+    let start = Instant::now();
+    let host = fixture
         .barge
-        .machine_status()
-        .unwrap()
-        .leases
-        .iter()
-        .all(|lease| lease.machine == "host display"));
-    assert!(matches!(
-        preview(LockState::Locked, &host),
-        RunPreview::Remote { .. }
-    ));
-    assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::Remote { .. }
-    ));
-    let fallback_lease = match fixture
-        .barge
-        .run_resolve_with_display(
-            &request,
-            None,
-            &mut |_| {},
-            &Probe(LockState::Unlocked),
-            &host,
-        )
-        .unwrap()
-    {
-        Resolution::Remote { lease, .. } => lease,
-        other => panic!("expected remote while host is busy: {other:?}"),
+        .run_resolve_with_display(&req, Some(wait), &mut |_| {}, &Unlocked)
+        .unwrap();
+    assert!(start.elapsed() >= wait);
+    let Resolution::LocalDisplay { lease: host, .. } = host else {
+        panic!("expected host fallback")
     };
-    fixture.barge.machine_return(fallback_lease.id()).unwrap();
+    fixture.barge.machine_return(host.id()).unwrap();
     fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn sleeping_display_remote_wins_over_free_host() {
+    use barge::run::{DisplayLock, LockState, RemoteLiveState};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":true},"remote":[{"machine":"display-vm","platform":format!("{OS}-{ARCH}"),"max":1,"capabilities":{"display":true}}]}).to_string()).unwrap();
+    let mut req = request(&fixture, PlatformConstraint::Any);
+    req.needs.display = true;
+    let probe = MapProbe::from_entries([("display-vm", RemoteLiveState::Asleep)]);
     assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::LocalDisplay { .. }
-    ));
-    assert!(host.calls.get() > 0);
-    assert!(matches!(
-        preview(LockState::Unlocked, &explicit_host),
-        RunPreview::LocalDisplay { .. }
-    ));
-    let locked_remote = match fixture
-        .barge
-        .run_resolve_with_display(
-            &request,
-            None,
-            &mut |_| {},
-            &Probe(LockState::Locked),
-            &host,
-        )
-        .unwrap()
-    {
-        Resolution::Remote { lease, .. } => lease,
-        other => panic!("expected remote lease for locked host: {other:?}"),
-    };
-    fixture.barge.machine_return(locked_remote.id()).unwrap();
-    assert!(matches!(
-        preview(LockState::Unlocked, &remote),
+        fixture
+            .barge
+            .run_preview_with(&req, &Unlocked, &probe)
+            .unwrap(),
         RunPreview::Remote { .. }
     ));
-    let remote_lease = match fixture
+    let Resolution::Remote { lease, .. } = fixture
         .barge
-        .run_resolve_with_display(
-            &request,
-            None,
-            &mut |_| {},
-            &Probe(LockState::Unlocked),
-            &remote,
-        )
+        .run_resolve_with(&req, None, &mut |_| {}, &Unlocked, &probe)
         .unwrap()
-    {
-        Resolution::Remote { lease, .. } => lease,
-        other => panic!("expected remote lease: {other:?}"),
+    else {
+        panic!("expected sleeping remote")
     };
-    let calls_before = remote.calls.get();
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn filtered_display_remote_falls_back_to_host() {
+    use barge::run::{DisplayLock, LockState, RemoteLiveState, RemoteLoad};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":true},"remote":[{"machine":"display-vm","platform":format!("{OS}-{ARCH}"),"max":1,"capabilities":{"display":true}}]}).to_string()).unwrap();
+    let mut req = request(&fixture, PlatformConstraint::Any);
+    req.needs.display = true;
+    let probe = MapProbe::from_entries([(
+        "display-vm",
+        RemoteLiveState::Awake {
+            load: Some(RemoteLoad {
+                user_active: Some(true),
+                ..Default::default()
+            }),
+            labels: vec![],
+            run_capabilities: vec![],
+        },
+    )]);
     assert!(matches!(
-        preview(LockState::Unlocked, &remote),
+        fixture
+            .barge
+            .run_preview_with(&req, &Unlocked, &probe)
+            .unwrap(),
         RunPreview::LocalDisplay { .. }
     ));
-    assert_eq!(remote.calls.get(), calls_before + 1);
-    write(false, true);
+    let Resolution::LocalDisplay { lease, .. } = fixture
+        .barge
+        .run_resolve_with(
+            &req,
+            Some(Duration::from_secs(1)),
+            &mut |_| {},
+            &Unlocked,
+            &probe,
+        )
+        .unwrap()
+    else {
+        panic!("expected host")
+    };
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn old_host_schema_treats_gpu_as_unknown_only_for_display() {
+    #[derive(serde::Deserialize)]
+    struct OldHost {
+        display: bool,
+        #[serde(flatten)]
+        unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let host: OldHost = serde_json::from_value(json!({"display":true,"gpu":true})).unwrap();
+    assert!(host.display && !host.unknown.is_empty());
+    assert!(host.unknown.contains_key("gpu"));
+}
+
+#[test]
+fn host_gpu_declaration_controls_native_and_display_runs() {
+    use barge::run::{DisplayLock, LockState};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    let write = |gpu: bool| {
+        fs::write(fixture.barge.state_dir().join("run-targets.json"), json!({"host":{"display":true,"gpu":gpu,"vram_gib":8},"remote":[{"machine":"display-vm","platform":format!("{OS}-{ARCH}"),"max":1,"capabilities":{"display":true}}]}).to_string()).unwrap()
+    };
+    let mut req = request(&fixture, PlatformConstraint::Any);
+    req.needs.display = true;
+    req.needs.gpu = true;
+    write(false);
+    let denied = fixture
+        .barge
+        .run_preview_with_display(&req, &Unlocked)
+        .unwrap();
+    let RunPreview::Denied { candidates, .. } = denied else {
+        panic!("expected denial")
+    };
+    assert!(candidates
+        .iter()
+        .any(|c| c.target == "host" && c.note.contains("gpu not declared")));
+    assert!(candidates
+        .iter()
+        .any(|c| c.target == "display-vm" && c.note.contains("lacks gpu")));
+    write(true);
     assert!(matches!(
-        preview(LockState::Unlocked, &host),
+        fixture
+            .barge
+            .run_preview_with_display(&req, &Unlocked)
+            .unwrap(),
+        RunPreview::LocalDisplay { .. }
+    ));
+    let Resolution::LocalDisplay { lease, .. } = fixture
+        .barge
+        .run_resolve_with_display(&req, None, &mut |_| {}, &Unlocked)
+        .unwrap()
+    else {
+        panic!("expected host")
+    };
+    fixture.barge.machine_return(lease.id()).unwrap();
+    req.needs.display = false;
+    assert!(matches!(
+        fixture.barge.run_preview(&req).unwrap(),
+        RunPreview::LocalNative { .. }
+    ));
+    req.needs.min_vram_bytes = Some(9 * 1024 * 1024 * 1024);
+    assert!(matches!(
+        fixture.barge.run_preview(&req).unwrap(),
         RunPreview::Denied { .. }
-    ));
-    fixture.barge.machine_return(remote_lease.id()).unwrap();
-    assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::Remote { .. }
-    ));
-    write(false, false);
-    assert_eq!(
-        denied(LockState::Unlocked, None),
-        DenyReason::NoDisplayAvailable {
-            detail: DisplayUnavailable::NoDisplayTarget
-        }
-    );
-    assert!(matches!(
-        preview(LockState::Unlocked, &host),
-        RunPreview::Denied {
-            reason: DenyReason::NoDisplayAvailable {
-                detail: DisplayUnavailable::NoDisplayTarget
-            },
-            ..
-        }
     ));
 }
 
 #[test]
+fn remote_platform_need_merges_into_request_fallback() {
+    let fixture = Fixture::new();
+    let mut value = serde_json::to_value(request(&fixture, PlatformConstraint::Any)).unwrap();
+    value["platform"] = json!("any+display+remote");
+    let parsed: RunRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed.fallback, Fallback::RemoteOnly);
+    assert!(parsed.needs.display);
+    let mut req = request(&fixture, PlatformConstraint::Any);
+    req.set_platform(barge::run::PlatformRequirement::parse("any+remote").unwrap());
+    assert_eq!(req.fallback, Fallback::RemoteOnly);
+}
+
+#[test]
 fn concurrent_display_reservations_share_one_host_slot() {
-    use barge::run::{DefaultDisplay, DisplayLock, LockState};
+    use barge::run::{DisplayLock, LockState};
     use std::sync::{Arc, Barrier};
     struct Unlocked;
     impl DisplayLock for Unlocked {
@@ -1129,13 +1041,7 @@ fn concurrent_display_reservations_share_one_host_slot() {
                 scope.spawn(move || {
                     barrier.wait();
                     barge
-                        .run_resolve_with_display(
-                            request,
-                            None,
-                            &mut |_| {},
-                            &Unlocked,
-                            &DefaultDisplay,
-                        )
+                        .run_resolve_with_display(request, None, &mut |_| {}, &Unlocked)
                         .unwrap()
                 })
             })
@@ -1172,53 +1078,6 @@ fn concurrent_display_reservations_share_one_host_slot() {
             fixture.barge.machine_return(lease.id()).unwrap();
         }
     }
-}
-
-#[test]
-fn account_display_choices_handle_answers_timeout_and_grants() {
-    use barge::run::{AccountDisplayChoice, DisplayAnswer, DisplayChoice, OperatorChoice};
-    let fixture = Fixture::new();
-    let req = request(&fixture, PlatformConstraint::Any);
-    let answer_once = |answer, expected| {
-        let barge = fixture.barge.clone();
-        let worker_request = req.clone();
-        let worker = std::thread::spawn(move || {
-            AccountDisplayChoice::new(barge).choose(&worker_request, Duration::from_secs(2))
-        });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let pending = loop {
-            if let Some(pending) = fixture.barge.pending_display_choices().unwrap().pop() {
-                break pending;
-            }
-            assert!(Instant::now() < deadline, "choice was not published");
-            std::thread::yield_now();
-        };
-        assert_eq!(pending.repo, "project");
-        assert_eq!(pending.command, "check");
-        assert!(fixture
-            .barge
-            .answer_display_choice(&pending.id, answer)
-            .unwrap());
-        assert!(!fixture
-            .barge
-            .answer_display_choice(&pending.id, answer)
-            .unwrap());
-        assert_eq!(worker.join().unwrap(), Some(expected));
-    };
-    answer_once(DisplayAnswer::Host, DisplayChoice::Host);
-    answer_once(DisplayAnswer::Remote, DisplayChoice::Remote);
-    let choice = AccountDisplayChoice::new(fixture.barge.clone());
-    let started = Instant::now();
-    assert_eq!(choice.choose(&req, Duration::from_millis(50)), None);
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(fixture.barge.pending_display_choices().unwrap().is_empty());
-    answer_once(DisplayAnswer::HostForHour, DisplayChoice::Host);
-    assert_eq!(
-        choice.choose(&req, Duration::from_secs(1)),
-        Some(DisplayChoice::Host)
-    );
-    fixture.clock.advance(3_600_000);
-    assert_eq!(choice.choose(&req, Duration::from_millis(20)), None);
 }
 
 #[test]
@@ -1415,13 +1274,7 @@ fn display_only_remote_is_excluded_from_ordinary_runs_and_serves_display_runs() 
     display.needs.display = true;
     let (lease, candidates) = match fixture
         .barge
-        .run_resolve_with_display(
-            &display,
-            None,
-            &mut |_| {},
-            &LockedConsole,
-            &barge::run::DefaultDisplay,
-        )
+        .run_resolve_with_display(&display, None, &mut |_| {}, &LockedConsole)
         .unwrap()
     {
         Resolution::Remote {
@@ -1635,7 +1488,7 @@ fn unknown_host_field_disables_only_host_display() {
     display.needs.display = true;
     let preview = fixture
         .barge
-        .run_preview_with_display(&display, &LockedConsole, &barge::run::DefaultDisplay)
+        .run_preview_with_display(&display, &LockedConsole)
         .unwrap();
     assert!(matches!(
         preview,
@@ -2538,9 +2391,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
 
 #[test]
 fn older_daemons_and_display_targets_preserve_declaration_order() {
-    use barge::run::{
-        DisplayChoice, DisplayLock, LockState, OperatorChoice, RemoteLiveState, RemoteLoad,
-    };
+    use barge::run::{DisplayLock, LockState, RemoteLiveState, RemoteLoad};
 
     struct FixedLock(LockState);
     impl DisplayLock for FixedLock {
@@ -2548,13 +2399,6 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
             self.0
         }
     }
-    struct ChooseRemote;
-    impl OperatorChoice for ChooseRemote {
-        fn choose(&self, _: &RunRequest, _: Duration) -> Option<DisplayChoice> {
-            Some(DisplayChoice::Remote)
-        }
-    }
-
     let fixture = Fixture::new();
     // First target has weaker static capabilities than the second.
     declare_remotes(
@@ -2609,7 +2453,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
     display_req.needs.display = true;
     let preview = fixture
         .barge
-        .run_preview_with_display(&display_req, &FixedLock(LockState::Locked), &ChooseRemote)
+        .run_preview_with_display(&display_req, &FixedLock(LockState::Locked))
         .unwrap();
     assert!(
         matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "smaller-first"),
@@ -2863,7 +2707,7 @@ fn local_only_does_not_wait_on_host_critical_pressure() {
 
 #[test]
 fn platform_needs_in_the_string_reach_the_display_placement() {
-    use barge::run::{DefaultDisplay, DisplayLock, LockState, PlatformRequirement};
+    use barge::run::{DisplayLock, LockState, PlatformRequirement};
 
     struct Unlocked;
     impl DisplayLock for Unlocked {
@@ -2886,7 +2730,7 @@ fn platform_needs_in_the_string_reach_the_display_placement() {
     assert!(matches!(
         fixture
             .barge
-            .run_preview_with_display(&requested, &Unlocked, &DefaultDisplay)
+            .run_preview_with_display(&requested, &Unlocked)
             .unwrap(),
         RunPreview::LocalDisplay { .. }
     ));
@@ -2898,7 +2742,7 @@ fn platform_needs_in_the_string_reach_the_display_placement() {
     assert!(matches!(
         fixture
             .barge
-            .run_preview_with_display(&local, &Unlocked, &DefaultDisplay)
+            .run_preview_with_display(&local, &Unlocked)
             .unwrap(),
         RunPreview::LocalDisplay { .. }
     ));
