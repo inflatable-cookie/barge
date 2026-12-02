@@ -989,7 +989,8 @@ impl Barge {
 
     /// `local` runs on this machine. Without a display need it takes no lease;
     /// it reads targets only when GPU capabilities are required. With a display
-    /// need, it considers only the host display, as `Fallback::LocalOnly` does. Unlike `LocalOnly`, it never uses a container.
+    /// need, it considers only the host display, as `Fallback::LocalOnly` does.
+    /// Unlike `LocalOnly`, it never uses a container.
     fn resolve_local(
         &self,
         request: &RunRequest,

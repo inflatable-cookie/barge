@@ -539,25 +539,35 @@ impl Targets {
             })
     }
 
-    pub(super) fn skipped_remote_candidates(&self) -> Vec<CandidateNote> {
-        self.skipped_remote.clone()
-    }
-
-    pub(super) fn unmet_remote_candidates(&self, request: &RunRequest) -> Vec<CandidateNote> {
-        self.remote
-            .iter()
-            .filter(|target| {
-                request.platform.matches(&target.platform)
-                    && (!target.display_only || request.needs.display)
-                    && request.needs.needs_gpu()
-                    && !target.capabilities.gpu
-            })
-            .map(|target| CandidateNote {
+    pub(super) fn unmatched_remote_candidates(&self, request: &RunRequest) -> Vec<CandidateNote> {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut candidates = self.skipped_remote.clone();
+        candidates.extend(self.remote.iter().filter_map(|target| {
+            if !request.platform.matches(&target.platform)
+                || (target.display_only && !request.needs.display)
+            {
+                return None;
+            }
+            let note = if request.needs.needs_gpu() && !target.capabilities.gpu {
+                "lacks gpu"
+            } else if target.capabilities.vram_gib
+                < request
+                    .needs
+                    .min_vram_bytes
+                    .unwrap_or_default()
+                    .div_ceil(GIB)
+            {
+                "lacks vram"
+            } else {
+                return None;
+            };
+            Some(CandidateNote {
                 target: target.machine.clone(),
                 status: CandidateStatus::Skipped,
-                note: "lacks gpu".to_owned(),
+                note: note.to_owned(),
             })
-            .collect()
+        }));
+        candidates
     }
 
     pub(super) fn matching_remote<'a>(

@@ -235,11 +235,7 @@ impl Barge {
         if matching.peek().is_none() {
             return Ok(RemotePreviewOutcome {
                 machine: Err(Unavailable::NoMatch),
-                candidates: [
-                    targets.skipped_remote_candidates(),
-                    targets.unmet_remote_candidates(request),
-                ]
-                .concat(),
+                candidates: targets.unmatched_remote_candidates(request),
             });
         }
         let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
@@ -268,8 +264,7 @@ impl Barge {
             None => Err(eval.unavailable),
         };
         let mut candidates = eval.candidates;
-        candidates.extend(targets.skipped_remote_candidates());
-        candidates.extend(targets.unmet_remote_candidates(request));
+        candidates.extend(targets.unmatched_remote_candidates(request));
         Ok(RemotePreviewOutcome {
             machine,
             candidates,
@@ -340,11 +335,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: [
-                        targets.skipped_remote_candidates(),
-                        targets.unmet_remote_candidates(request),
-                    ]
-                    .concat(),
+                    candidates: targets.unmatched_remote_candidates(request),
                 },
                 Duration::ZERO,
             ));
@@ -356,11 +347,7 @@ impl Barge {
             return Ok((
                 RemoteResolveOutcome {
                     lease: Err(Unavailable::NoMatch),
-                    candidates: [
-                        targets.skipped_remote_candidates(),
-                        targets.unmet_remote_candidates(request),
-                    ]
-                    .concat(),
+                    candidates: targets.unmatched_remote_candidates(request),
                 },
                 started.elapsed(),
             ));
@@ -396,10 +383,7 @@ impl Barge {
         }
         outcome
             .candidates
-            .extend(targets.skipped_remote_candidates());
-        outcome
-            .candidates
-            .extend(targets.unmet_remote_candidates(request));
+            .extend(targets.unmatched_remote_candidates(request));
         Ok((outcome, started.elapsed()))
     }
 

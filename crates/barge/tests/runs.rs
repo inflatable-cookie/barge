@@ -399,6 +399,38 @@ fn remote_capability_filter_checks_cores_memory_gpu_and_vram() {
 }
 
 #[test]
+fn insufficient_remote_vram_is_explained_in_preview_and_resolution() {
+    let fixture = Fixture::new();
+    declare_remotes(
+        &fixture,
+        &[json!({
+            "machine": "gpu-display", "platform": format!("{CONTAINER_OS}-amd64"), "max": 1,
+            "capabilities": {"gpu": true, "vram_gib": 8, "display": true}
+        })],
+    );
+    for display in [false, true] {
+        let mut requested = request(&fixture, PlatformConstraint::Any);
+        requested.fallback = Fallback::RemoteOnly;
+        requested.needs.gpu = true;
+        requested.needs.display = display;
+        requested.needs.min_vram_bytes = Some(8 * common::GIB + 1);
+        let RunPreview::Denied { candidates, .. } = fixture.barge.run_preview(&requested).unwrap()
+        else {
+            panic!("expected preview denial");
+        };
+        assert!(candidates
+            .iter()
+            .any(|c| c.target == "gpu-display" && c.note == "lacks vram"));
+        let Resolution::Denied { candidates, .. } = resolve(&fixture, &requested) else {
+            panic!("expected resolution denial");
+        };
+        assert!(candidates
+            .iter()
+            .any(|c| c.target == "gpu-display" && c.note == "lacks vram"));
+    }
+}
+
+#[test]
 fn machine_status_keeps_unknown_checkouts_and_reports_known_endings() {
     let fixture = Fixture::new();
     fixture.register();
