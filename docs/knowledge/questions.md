@@ -35,15 +35,8 @@ Answer: outside Barge's own folders and every declared area, not outside `root_d
 
 ## Q-009 — Should Barge manage VM mounts, such as Colima profiles?
 
-Open (raised by Effigy, Tom 2026-10-27). Container fixtures run in a Colima VM
-whose profile mounts only `$HOME`, so files that `nerdctl compose` must open
-cannot live in Barge's scratch on the Builds drive. Proposed direction, now
-sketched as a `setting` binding in [resources](resources.md#adapters): a VM mount is another tool-configuration placement under Q-003. Barge
-would write a profile's `mounts:` entry only on explicit adopt, mount only a
-declared folder (for example `scratch/`) and never the whole volume, report the
-change exactly and undo it. It would also need a rule for an absent volume at VM
-start. This is not in the lean core. Until it is designed, mount changes stay
-manual operator changes to the Colima profile.
+Status: answered 2026-12-02
+Answer: no. A VM's mounts are the tool's own configuration, set by the operator; Barge supplies paths (`barge path scratch`) and never writes a profile's `mounts:`. VM stores are kept placements: each tool's store is a `link` binding at the tool's own path into `vms/<tool>` (Colima per-profile disks, Tart's `~/.tart` home); Parallels finds its VMs by path itself and needs no binding (Tom, 2026-12-02); see [resources](resources.md#bindings).
 
 ## Q-013 — Who is authoritative for an area declaration, the stored record or the caller's object?
 

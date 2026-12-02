@@ -26,7 +26,7 @@ changed something that matters in a different place:
 - Oxide's pool and outputs;
 - Effigy's inherited scratch;
 - hand-written scratch rules in several repositories' `AGENTS.md`;
-- Colima's profile mounts (Q-009).
+- Colima's profile mounts.
 
 Nothing records these links, nothing checks them, and each new tool adds
 another. Barge's job is to make this one small policy surface: declare where
@@ -55,7 +55,7 @@ The six resource classes:
 | `worktrees` | expendable, LRU | Barge | warm git worktree pools, Paseo and Nucleus workspaces |
 | `builds` | expendable, LRU | the consumer, via areas | Oxide's pool and outputs |
 | `caches` | expendable, LRU | the tool | Cargo registry and git, npm, bun, pip |
-| `vms` | kept | the tool | Colima and Parallels disks |
+| `vms` | kept | the tool | Colima disks, Tart's home, Parallels VMs |
 | `archives` | kept | the operator | archives and old projects |
 
 **Run evidence is scratch** (Tom, 2026-11-18). A tool's run evidence is placed
@@ -212,6 +212,14 @@ data:
   recreates the folder empty and never falls back to the internal drive, so a
   tool can't start writing a fresh empty copy in the wrong place.
 
+**VM stores** (Q-009, Tom 2026-12-02) are kept placements under `vms/<tool>`,
+reached through a `link` at the tool's own path: one disk link per Colima
+profile, and `~/.tart → vms/tart` for Tart's whole home. A link reaches every
+process (shells, agents, a LaunchDaemon) with no environment variable to pass.
+Parallels opens its VMs by path, so `vms/parallels` needs no binding. Barge never
+writes a VM's mounts: they are the tool's configuration, set by the operator
+from `barge path`.
+
 ### Adapters
 
 An adapter is a small module for one tool's configuration:
@@ -235,7 +243,6 @@ First adapters, from today's real bindings:
 - **Paseo:** worktree root.
 - **Nucleus:** `workRoot`.
 - **Effigy:** scratch root.
-- **Colima:** profile mounts (Q-009).
 - **Shell environment variables for caches:** a managed block in a file Barge
   owns, which the operator sources once.
 
@@ -398,7 +405,7 @@ Each step is its own brief, reviewed as usual.
    Cargo links is the operator's step after merge.
 3. **Built:** `init` with the local scratch file. Adopting this repository, then
    Effigy's, is the operator's step after merge.
-4. Adapters: Paseo, Nucleus, Effigy, Colima, shell environment.
+4. Adapters: Paseo, Nucleus, Effigy, shell environment.
 5. **Built:** `move --plan|--apply`; the volume-layout migration then uses it item by item.
 
 ## Questions
