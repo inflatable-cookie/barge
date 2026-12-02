@@ -1384,25 +1384,51 @@ mod macos {
         }
     }
 
-    fn dict_bool(dict: *const c_void, key: &CStr) -> Option<bool> {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DictBool {
+        Absent,
+        Value(bool),
+        Malformed,
+    }
+
+    fn dict_bool(dict: *const c_void, key: &CStr) -> DictBool {
         // SAFETY: `key` is a valid NUL-terminated static C string, and `dict` is
         // a valid retained CFDictionary for the duration of this call.
         unsafe {
             let cf_key =
                 CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), CF_STRING_ENCODING_UTF8);
             if cf_key.is_null() {
-                return None;
+                return DictBool::Malformed;
             }
             let value = CFDictionaryGetValue(dict, cf_key);
             let result = if value.is_null() {
-                None
+                DictBool::Absent
             } else if CFGetTypeID(value) == CFBooleanGetTypeID() {
-                Some(CFBooleanGetValue(value) != 0)
+                DictBool::Value(CFBooleanGetValue(value) != 0)
             } else {
-                None
+                DictBool::Malformed
             };
             CFRelease(cf_key);
             result
+        }
+    }
+
+    /// Classify a macOS WindowServer session dictionary.
+    ///
+    /// Apple defines `kCGSessionOnConsoleKey` as `"kCGSSessionOnConsoleKey"`.
+    /// Missing or malformed console-ownership evidence returns `Unknown`; an
+    /// explicit `false` reports `Inactive` (fast-user-switched off-console);
+    /// WindowServer omits `CGSSessionScreenIsLocked` when unlocked, whereas a
+    /// malformed lock value fails closed to `Unknown`.
+    fn classify_macos_session(on_console: DictBool, screen_locked: DictBool) -> SessionState {
+        match on_console {
+            DictBool::Value(false) => SessionState::Inactive,
+            DictBool::Absent | DictBool::Malformed => SessionState::Unknown,
+            DictBool::Value(true) => match screen_locked {
+                DictBool::Value(true) => SessionState::Locked,
+                DictBool::Value(false) | DictBool::Absent => SessionState::ActiveGraphical,
+                DictBool::Malformed => SessionState::Unknown,
+            },
         }
     }
 
@@ -1412,18 +1438,12 @@ mod macos {
         unsafe {
             let dict = CGSessionCopyCurrentDictionary();
             if dict.is_null() {
-                return SessionState::Inactive;
+                return SessionState::Unknown;
             }
-            let on_console = dict_bool(dict, c"CGSSessionOnConsoleKey");
+            let on_console = dict_bool(dict, c"kCGSSessionOnConsoleKey");
             let screen_locked = dict_bool(dict, c"CGSSessionScreenIsLocked");
             CFRelease(dict);
-            if on_console == Some(false) {
-                SessionState::Inactive
-            } else if screen_locked == Some(true) {
-                SessionState::Locked
-            } else {
-                SessionState::ActiveGraphical
-            }
+            classify_macos_session(on_console, screen_locked)
         }
     }
 
@@ -1622,6 +1642,27 @@ mod macos {
                     }
 
                     let darwin = CFNotificationCenterGetDarwinNotifyCenter();
+                    for name in [
+                        c"com.apple.coregraphics.GUIConsoleSessionChanged",
+                        c"com.apple.coregraphics.GUISessionUserChanged",
+                    ] {
+                        let cf_name = CFStringCreateWithCString(
+                            std::ptr::null(),
+                            name.as_ptr(),
+                            CF_STRING_ENCODING_UTF8,
+                        );
+                        if !cf_name.is_null() {
+                            CFNotificationCenterAddObserver(
+                                darwin,
+                                raw_ctx,
+                                session_notification_cb,
+                                cf_name,
+                                std::ptr::null(),
+                                0,
+                            );
+                            CFRelease(cf_name);
+                        }
+                    }
                     let advisory_name = CFStringCreateWithCString(
                         std::ptr::null(),
                         c"com.apple.system.powermanagement.SystemLoadAdvisory".as_ptr(),
@@ -1677,6 +1718,48 @@ mod macos {
                 }
             })
             .map_err(|e| Error::new(format!("cannot start macOS presence watcher: {e}")))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{classify_macos_session, DictBool};
+        use crate::presence::SessionState;
+
+        #[test]
+        fn macos_session_classifies_console_ownership_locks_and_missing_evidence() {
+            assert_eq!(
+                classify_macos_session(DictBool::Value(true), DictBool::Absent),
+                SessionState::ActiveGraphical
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Value(true), DictBool::Value(false)),
+                SessionState::ActiveGraphical
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Value(true), DictBool::Value(true)),
+                SessionState::Locked
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Value(false), DictBool::Absent),
+                SessionState::Inactive
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Value(false), DictBool::Value(false)),
+                SessionState::Inactive
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Absent, DictBool::Absent),
+                SessionState::Unknown
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Malformed, DictBool::Absent),
+                SessionState::Unknown
+            );
+            assert_eq!(
+                classify_macos_session(DictBool::Value(true), DictBool::Malformed),
+                SessionState::Unknown
+            );
+        }
     }
 }
 
@@ -1863,6 +1946,22 @@ mod tests {
         let unlocked_doc = read_doc(&out);
         assert_eq!(unlocked_doc.state, PresenceState::Active);
         assert_eq!(unlocked_doc.source, SOURCE_IDLE_MONITOR);
+
+        // Losing console ownership (fast user switching -> Inactive) immediately
+        // flips from Active to Idle, and Unknown removes the file.
+        clock.advance(2_000);
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::Inactive))
+            .unwrap();
+        let off_console_doc = read_doc(&out);
+        assert_eq!(off_console_doc.state, PresenceState::Idle);
+        assert_eq!(off_console_doc.source, SOURCE_LOGIND);
+
+        clock.advance(1_000);
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::Unknown))
+            .unwrap();
+        assert!(!out.exists());
     }
 
     #[test]
