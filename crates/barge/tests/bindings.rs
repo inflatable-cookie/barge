@@ -888,6 +888,96 @@ fn doctor_notes_a_replaced_file_destination_and_adopt_refreshes_it() {
 }
 
 #[test]
+fn adopt_refresh_refuses_a_consumer_recorded_at_a_different_target_or_class() {
+    let fixture = Fixture::new();
+    fixture.register();
+    layout(&fixture);
+    let vms = vms_layout(&fixture);
+    fs::create_dir_all(fixture.base().join("caches")).unwrap();
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let different_target = Binding::link("colima-disk", Class::Vms, home(&fixture).join("other"));
+    let refused = bindings.adopt(&different_target).unwrap_err();
+    assert!(refused.message().contains("different target or class"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record.clone()]);
+
+    let different_class = Binding::link("colima-disk", Class::Caches, &link);
+    let refused = bindings.adopt(&different_class).unwrap_err();
+    assert!(refused.message().contains("different target or class"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
+}
+
+#[test]
+fn adopt_refresh_refuses_a_link_that_now_resolves_to_another_destination() {
+    let fixture = Fixture::new();
+    fixture.register();
+    let vms = vms_layout(&fixture);
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let alternate = vms.join("colima/other-disk");
+    fs::write(&alternate, b"another disk").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&alternate, &link).unwrap();
+
+    let refused = bindings.adopt(&binding).unwrap_err();
+    assert!(refused.message().contains("not its recorded destination"));
+    assert_eq!(fs::read_link(&link).unwrap(), alternate);
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
+}
+
+#[test]
+fn adopt_refresh_refuses_a_different_requested_destination() {
+    let fixture = Fixture::new();
+    fixture.register();
+    let vms = vms_layout(&fixture);
+    let disk = vms.join("colima/disk");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(&fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    let record = bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    let document_path = fixture.barge.state_dir().join("bindings.json");
+    let document = fs::read(&document_path).unwrap();
+
+    let alternate = vms.join("colima/other-disk");
+    fs::write(&alternate, b"another disk").unwrap();
+    let requested = Binding::link("colima-disk", Class::Vms, &link).to(&alternate);
+    let refused = bindings.adopt(&requested).unwrap_err();
+    assert!(refused.message().contains("not the requested"));
+    assert_eq!(fs::read(&document_path).unwrap(), document);
+    assert_eq!(bindings.list().unwrap(), vec![record]);
+}
+
+#[test]
 fn undo_works_when_the_volume_is_absent() {
     let fixture = Fixture::new();
     fixture.register();

@@ -213,6 +213,7 @@ mod tests {
             fs::create_dir_all(home.join(".colima/_lima").join(profile)).unwrap();
             fs::write(home.join(".colima/_lima").join(profile).join("disk"), b"").unwrap();
         }
+        fs::create_dir_all(home.join(".tart")).unwrap();
         fs::create_dir_all(home.join(".cargo/registry")).unwrap();
         fs::create_dir_all(home.join(".cargo/git")).unwrap();
 
@@ -230,6 +231,11 @@ mod tests {
         assert_eq!(
             described,
             vec![
+                (
+                    "tart-home".to_string(),
+                    PathBuf::from(".tart"),
+                    "tart-home".to_string()
+                ),
                 (
                     "colima-disk".to_string(),
                     PathBuf::from(".colima/_lima/a/disk"),
