@@ -26,7 +26,8 @@ changed something that matters in a different place:
 - Oxide's pool and outputs;
 - Effigy's inherited scratch;
 - hand-written scratch rules in several repositories' `AGENTS.md`;
-- Colima's profile mounts.
+- Colima's profile mounts, which stay operator-managed: Barge supplies the
+  path and never writes them (Q-009).
 
 Nothing records these links, nothing checks them, and each new tool adds
 another. Barge's job is to make this one small policy surface: declare where
