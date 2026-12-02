@@ -1253,10 +1253,7 @@ where
         }
         None => {
             let mut cmd = Command::new(program);
-            cmd.args(args)
-                .current_dir(work_dir)
-                .env_clear()
-                .envs(env);
+            cmd.args(args).current_dir(work_dir).env_clear().envs(env);
             (
                 None,
                 Invocation::new(cmd, "run command", budget.saturating_add(TERM_GRACE)),
