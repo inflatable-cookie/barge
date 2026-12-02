@@ -608,13 +608,14 @@ barge machine add --name guest --hostname 192.0.2.30 \
 
 On the host, add the guest to `run-targets.json` in the account state directory
 ([runs](knowledge/runs.md#targets)). Its platform is `macos-arm64`, it takes one
-slot, and it declares the display capability, so display runs go there while
-the host is locked:
+slot, and it declares both the display capability and `display_only`, so only
+display runs use it; ordinary macOS runs stay on the host:
 
 ```json
 {
   "remote": [
     {"machine": "guest", "platform": "macos-arm64", "max": 1,
+     "display_only": true,
      "capabilities": {"display": true}}
   ]
 }

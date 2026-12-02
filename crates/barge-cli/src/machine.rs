@@ -15,7 +15,7 @@ use crate::args::{expect_no_positionals, Options};
 use crate::human;
 use crate::output::document;
 
-const VERBS: &str = "discover, add, list, remove, wake, pair, unpair, clients, revoke, status, hold, release, sleep, restart, shutdown or cancel";
+const VERBS: &str = "discover, add, set, list, remove, wake, pair, unpair, clients, revoke, status, hold, release, sleep, restart, shutdown or cancel";
 const PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(125);
 
@@ -93,6 +93,7 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
     match command {
         "discover" => discover_machines(rest, json, env),
         "add" => add(rest, json, env),
+        "set" => set(rest, json, env),
         "list" => list(rest, json, env),
         "remove" => remove(rest, json, env),
         "wake" => wake(rest, json, env),
@@ -397,6 +398,83 @@ fn list<S: DatagramSender, B: MdnsBrowser>(
                     })
             );
         }
+    }
+    Ok(())
+}
+
+fn set<S: DatagramSender, B: MdnsBrowser>(
+    rest: &[String],
+    json: bool,
+    env: &Env<'_, S, B>,
+) -> Result<()> {
+    let options = Options::parse(
+        rest,
+        &["hostname", "mac", "tailscale-name", "wake-command"],
+        &["no-wake-command"],
+    )?;
+    let name = options.single("machine set", "name")?;
+    let has_field = ["hostname", "mac", "tailscale-name", "wake-command"]
+        .iter()
+        .any(|field| options.get(field).is_some())
+        || options.flag("no-wake-command");
+    if !has_field {
+        return Err(Error::usage(
+            "machine set needs at least one field to change",
+        ));
+    }
+    if options.get("wake-command").is_some() && options.flag("no-wake-command") {
+        return Err(Error::usage(
+            "--wake-command and --no-wake-command cannot be combined",
+        ));
+    }
+    let wake_command = options
+        .get("wake-command")
+        .map(|value| {
+            serde_json::from_str::<Vec<String>>(&value).map_err(|error| {
+                Error::usage(format!(
+                    "--wake-command must be a JSON string array: {error}"
+                ))
+            })
+        })
+        .transpose()?;
+    let hostname = options.get("hostname");
+    let mac = options.get("mac");
+    let tailscale_name = options.get("tailscale-name");
+    let no_wake_command = options.flag("no-wake-command");
+
+    let registry = (env.discover)()?;
+    let updated = registry
+        .update(&name, |machine| {
+            // The fluent Machine setters consume their record; stage one copy
+            // and publish it to the registry only after validation succeeds.
+            let mut edited = machine.clone();
+            if let Some(hostname) = hostname {
+                edited = edited.with_hostname(hostname)?;
+            }
+            if let Some(mac) = mac {
+                edited = edited.with_mac(&mac)?;
+            }
+            if let Some(tailscale_name) = tailscale_name {
+                edited = edited.with_tailscale_name(Some(tailscale_name));
+            }
+            if let Some(wake_command) = wake_command {
+                edited = edited.with_wake_command(Some(wake_command))?;
+            } else if no_wake_command {
+                edited = edited.with_wake_command(None)?;
+            }
+            if edited.mac().is_none() && edited.wake_command().is_none() {
+                return Err(barge_machine::Error::usage(
+                    "machine needs a MAC or a wake command",
+                ));
+            }
+            *machine = edited;
+            Ok(())
+        })
+        .map_err(machine_error)?;
+    if json {
+        document("barge.machine/1", vec![("machine", json!(updated))])?;
+    } else {
+        println!("updated machine {}", updated.name());
     }
     Ok(())
 }
@@ -1042,6 +1120,104 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn machine_set_updates_fields_and_preserves_pairing_credentials() {
+        let temp = TempDir::new("cli-machine-set").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        let machine = barge_machine::Machine::new_without_mac("vm", "old.local")
+            .unwrap()
+            .with_tailscale_name(Some("old.tailnet".to_string()))
+            .with_wake_command(Some(vec!["tart".to_string(), "run".to_string()]))
+            .unwrap();
+        registry.add(machine).unwrap();
+        registry.pair_client("vm", "client-1", &[7; 32]).unwrap();
+        let credentials = registry.credentials("vm").unwrap();
+
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+        let command = r#"["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]"#;
+        machine_with(
+            &arguments(&[
+                "set",
+                "vm",
+                "--hostname",
+                "new.local",
+                "--mac",
+                "00:11:22:33:44:55",
+                "--tailscale-name",
+                "vm.tailnet",
+                "--wake-command",
+                command,
+            ]),
+            true,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap();
+
+        let updated = registry.get("vm").unwrap();
+        assert_eq!(updated.hostname(), "new.local");
+        assert_eq!(updated.mac(), Some("00:11:22:33:44:55"));
+        assert_eq!(updated.tailscale_name(), Some("vm.tailnet"));
+        assert_eq!(
+            updated.wake_command().unwrap(),
+            &[
+                "/opt/homebrew/bin/tart".to_string(),
+                "run".to_string(),
+                "--no-graphics".to_string(),
+                "barge-display".to_string()
+            ]
+        );
+        assert_eq!(registry.credentials("vm").unwrap(), credentials);
+
+        machine_with(
+            &arguments(&["set", "vm", "--no-wake-command"]),
+            false,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap();
+        let cleared = registry.get("vm").unwrap();
+        assert_eq!(cleared.wake_command(), None);
+        assert_eq!(cleared.mac(), Some("00:11:22:33:44:55"));
+        assert_eq!(registry.credentials("vm").unwrap(), credentials);
+    }
+
+    #[test]
+    fn machine_set_cannot_clear_the_only_wake_method() {
+        let temp = TempDir::new("cli-machine-set-wake-rule").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        registry
+            .add(
+                barge_machine::Machine::new_without_mac("vm", "localhost")
+                    .unwrap()
+                    .with_wake_command(Some(vec!["tart".to_string(), "run".to_string()]))
+                    .unwrap(),
+            )
+            .unwrap();
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+
+        let error = machine_with(
+            &arguments(&["set", "vm", "--no-wake-command"]),
+            false,
+            &registry,
+            &sender,
+            &browser,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), barge::ErrorKind::Usage);
+        assert!(error
+            .message()
+            .contains("machine needs a MAC or a wake command"));
+        assert_eq!(
+            registry.get("vm").unwrap().wake_command().unwrap(),
+            &["tart".to_string(), "run".to_string()]
+        );
     }
 
     #[test]

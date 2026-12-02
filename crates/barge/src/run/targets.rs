@@ -82,6 +82,9 @@ pub(super) struct RemoteTarget {
     pub(super) platform: Platform,
     #[serde(default)]
     pub(super) capabilities: RemoteCapabilities,
+    /// Restrict this target to requests that need a display.
+    #[serde(default)]
+    pub(super) display_only: bool,
     #[serde(default)]
     pub(super) min_available_gib: Option<f64>,
     #[serde(default)]
@@ -151,6 +154,15 @@ impl Targets {
         let mut machines = BTreeSet::new();
         for target in &targets.remote {
             validate_machine(&target.machine).map_err(|error| invalid(&path, error))?;
+            if target.display_only && !target.capabilities.display {
+                return Err(invalid(
+                    &path,
+                    format_args!(
+                        "machine {:?} sets display_only but does not declare capabilities.display: true",
+                        target.machine
+                    ),
+                ));
+            }
             if let Some(gib) = target.min_available_gib {
                 if !gib.is_finite() || gib < 0.0 {
                     return Err(invalid(
@@ -189,14 +201,17 @@ impl Targets {
         request: &'a RunRequest,
     ) -> impl Iterator<Item = &'a RemoteTarget> {
         self.remote.iter().filter(|target| {
-            request.platform.matches(&target.platform) && target.capabilities.meets(&request.needs)
+            request.platform.matches(&target.platform)
+                && (!target.display_only || request.needs.display)
+                && target.capabilities.meets(&request.needs)
         })
     }
 
-    pub(super) fn remote_platform_matches(&self, constraint: &PlatformConstraint) -> bool {
-        self.remote
-            .iter()
-            .any(|target| constraint.matches(&target.platform))
+    pub(super) fn remote_platform_matches(&self, request: &RunRequest) -> bool {
+        self.remote.iter().any(|target| {
+            request.platform.matches(&target.platform)
+                && (!target.display_only || request.needs.display)
+        })
     }
 
     pub(super) fn profile(

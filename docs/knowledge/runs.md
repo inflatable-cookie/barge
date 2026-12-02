@@ -38,11 +38,14 @@ The library treats it as an opaque key and uses only the facts in this file. Omi
 capabilities default to zero or false. `memory_gib` and `vram_gib` are whole
 GiB. Positive VRAM requirements also require `gpu: true`. Remote targets also accept optional `min_available_gib` (non-negative float,
 defaulting to `memory_gib / max / 2`, or no floor when `memory_gib` is absent),
-`when_user_active` (`"skip"` or `"allow"`, defaulting to `"skip"`), and
+`when_user_active` (`"skip"` or `"allow"`, defaulting to `"skip"`),
+`display_only` (boolean, default `false`; when true the target is considered
+only for requests whose needs include `display`, and it must declare
+`capabilities.display: true`), and
 `git_relay` (`false` to disable, `true` for defaults, or
 `{"hosts": [...], "phases": [...]}` to override the [Git credential
-relay](#secrets-and-git-credential-relay) policy). All three are validated when
-`run-targets.json` is loaded. Each lease uses one
+relay](#secrets-and-git-credential-relay) policy). These target options are
+validated when `run-targets.json` is loaded. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
 on that machine, even when it has more than one slot.
 
@@ -93,9 +96,14 @@ and `remote_only` with `local` is denied as `fallback_forbidden`. Keep
 
 Display requests use a separate order. A matching, enabled host with an unlocked
 console and a free display slot comes first; otherwise a matching remote display
-target is used. When the host is free and a matching remote display target is
-declared, the operator choice seam chooses the host or remote, even if the remote
-is full. During resolution, the menu-bar app asks whether to use this Mac or the VM. A third action allows this Mac for an hour without further prompts. The account-local request expires after 30 seconds; no answer, including when the app is absent, selects the host. Preview remains immediate and assumes the host. With no matching
+target is used. A `display_only` remote is eligible only here, so it cannot
+receive ordinary runs even when it has free capacity. When the host is free and a
+matching remote display target is declared, the operator choice seam chooses the
+host or remote, even if the remote is full. During resolution, the menu-bar app
+asks whether to use this Mac or the VM. A third action allows this Mac for an
+hour without further prompts. The account-local request expires after 30
+seconds; no answer, including when the app is absent, selects the host. Preview
+remains immediate and assumes the host. With no matching
 remote target no choice is requested. `remote_only` excludes the host.
 `local_only` considers only the host display.
 The macOS probe reads the console session lock flag; a missing flag means
