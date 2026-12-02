@@ -339,6 +339,24 @@ platform runs and execute commands it is sent, strictly within these limits:
   unlinking), and cancel, budget expiry and daemon shutdown stop the container
   by name (`barge-run-tc-<id>`, `barge-run-fetch-<id>`, `barge-run-cmd-<id>`) so
   no container is left behind.
+  On Linux every podman call (image checks, `run`, `stop`/`kill`/`rm`) runs as a
+  transient user unit, `systemd-run --user --pipe --wait`, so rootless podman
+  works under `barged`'s own sandbox. A run's unit shares its container's name
+  (`barge-run-cmd-<id>` or `barge-run-tc-<id>`), carries `KillMode=mixed`, a
+  stop timeout and a description, and no sandbox properties. Cancel, budget
+  expiry and shutdown stop the unit until its `systemd-run` client has exited,
+  then check the unit is inactive and remove the container until it is verified
+  gone. A run that cannot be verified reports an infrastructure failure. At every
+  start `barged` stops leftover `barge-run-*` units and removes containers
+  labelled `io.barge.owner=barged` that an earlier daemon left behind. It refuses
+  to start if that cannot be verified, so the service manager retries. When a
+  stop fails, the container is killed and removed; direct runs repeat that about
+  once a second until the client exits. Startup records `podman-runs-used` in the
+  daemon state directory once `runs.image` is enabled. Without the marker, startup does not call the user manager or podman at
+  all, so a fresh install starts even with the tools installed and the manager
+  down. With the marker, a tool missing from `PATH` or a failed check refuses
+  startup. Off Linux, podman runs directly
+  and startup does not clear its runs.
 - **Fetch-phase Git credentials:** optional `runs.git_credentials`
   (`{token_file, repositories}`) lets containerized runs fetch private
   `github.com/<owner>/<repo>` Cargo Git dependencies during `Fetching` when
@@ -348,7 +366,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   and disabling the feature while runs carry on without it). During `Fetching`,
   `barged` runs `cargo fetch --locked` inside the run image with `GIT_CONFIG_*`
   pointing `credential.helper` at `__git-credential` over an ephemeral per-fetch
-  Unix socket; `barged` answers only listed `https://github.com/<owner>/<repo>`
+  Unix socket. The socket sits under the build root when that path fits the Unix
+  socket limit (96 bytes here). A deep build root falls back to `RUNTIME_DIRECTORY`
+  (`/run/user/<uid>/barged` on the transient-unit path, since `PrivateTmp` hides
+  `/tmp` from that unit). If even that path is too long, the fetch fails. `barged`
+  answers only listed `https://github.com/<owner>/<repo>`
   requests, logs each request (run ID, repository, allowed or refused) to its
   journal, and scrubs the token from stderr and logs. The command phase runs
   afterwards with no credential helper, no socket, no token, and

@@ -214,21 +214,27 @@ images). Add
 `~/.config/barged/config.json`. At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.
 
-The packaged unit already includes `ReadWritePaths=-%h/.local/share/containers
--%t/containers -%t/libpod` for Podman's storage and runtime directories.
-Because rootless Podman needs user namespaces and `newuidmap`/`newgidmap`, and
-remote runs write to the run volume and `~/.cargo`/`~/.rustup`, add a user
-drop-in when enabling `runs.enabled` with `runs.image`:
+`barged` does not run podman inside its own sandbox. Each podman call starts as
+a transient user unit (`systemd-run --user`), which rootless Podman needs in
+order to map user IDs, so the packaged unit keeps every sandbox setting
+(`NoNewPrivileges`, `RestrictNamespaces`, `MemoryDenyWriteExecute`,
+`SystemCallFilter`) and needs no Podman-specific override. The unit passes
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the user manager's
+environment so `systemd-run` can reach it. If remote runs cannot start, check
+that `systemctl --user show-environment` lists `XDG_RUNTIME_DIR`.
+
+Remote runs still write to the run volume, Barge's state, `~/.cargo` and
+`~/.rustup` (direct runs need Rustup and Cargo writable), which the sandbox
+blocks by default. When enabling `runs.enabled`, add a user drop-in for those
+paths. A leading `-` skips a path that does not exist on the machine:
 
 ```sh
 mkdir -p ~/.config/systemd/user/barged.service.d
 cat > ~/.config/systemd/user/barged.service.d/runs.conf <<'EOF'
 [Service]
-NoNewPrivileges=no
-RestrictNamespaces=no
-MemoryDenyWriteExecute=no
-SystemCallFilter=
-ReadWritePaths=%h/.cargo %h/.rustup %h/.local/state/barge -%t/libpod /path/to/barge-volume
+# A leading "-" skips a path that does not exist on this machine.
+# ~/.local/state/barge is the Barge state directory when barge_state_dir is unset.
+ReadWritePaths=-%h/.cargo -%h/.rustup -%h/.local/state/barge -/path/to/barge-volume
 EOF
 systemctl --user daemon-reload
 systemctl --user restart barged

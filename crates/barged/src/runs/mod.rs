@@ -8,6 +8,7 @@ pub mod git_credentials;
 mod logs;
 mod outputs;
 pub(crate) mod registry;
+pub(crate) mod transient;
 mod upload;
 
 pub(crate) use logs::RetainedOutput;
@@ -160,6 +161,8 @@ pub struct RunManager {
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
     config_dir: Option<PathBuf>,
+    /// Daemon state directory, where the podman-use marker lives.
+    state_dir: Option<PathBuf>,
     git_credentials: Option<GitCredentialsConfig>,
     active_git_credentials: Mutex<Option<GitCredentialsPolicy>>,
     token_owner_uid_override: Option<u32>,
@@ -202,6 +205,7 @@ impl RunManager {
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
             config_dir: None,
+            state_dir: None,
             git_credentials: config.git_credentials.clone(),
             active_git_credentials: Mutex::new(None),
             token_owner_uid_override: None,
@@ -215,16 +219,34 @@ impl RunManager {
         }
     }
 
-    /// Validate runtime prerequisites at daemon startup. When `runs.enabled`
-    /// and `runs.image` are both set, verifies the image exists in podman and
-    /// records its image ID for `/v1/state`. Also validates `runs.git_credentials`
-    /// when configured; if invalid or without `runs.image`, logs why and keeps
-    /// the credential feature disabled so runs carry on without it.
+    /// Validate runtime prerequisites at daemon startup. First removes what an
+    /// earlier daemon left running, whatever this configuration says, and fails
+    /// startup if that cannot be verified. When `runs.enabled` and `runs.image`
+    /// are both set, verifies the image exists in podman and records its image
+    /// ID for `/v1/state`. Also validates `runs.git_credentials` when configured;
+    /// if invalid or without `runs.image`, logs why and keeps the credential
+    /// feature disabled so runs carry on without it.
     pub fn validate_startup(&self) -> crate::Result<()> {
+        let marker = self
+            .state_dir
+            .as_ref()
+            .map(|dir| dir.join(transient::PODMAN_USED_MARKER));
+        let podman_used_before = marker.as_ref().is_some_and(|path| path.is_file());
+        transient::reconcile_leftovers(&self.host_env, podman_used_before).map_err(|reason| {
+            crate::Error::new(format!(
+                "cannot clear runs left by an earlier barged: {reason}"
+            ))
+        })?;
         if !self.enabled {
             return Ok(());
         }
         if let Some(image) = self.image.as_deref() {
+            // Recorded before any container can start, so a later start that cannot
+            // verify cleanup refuses to proceed, whatever the image setting then is.
+            let marker = marker.ok_or_else(|| {
+                crate::Error::new("runs.image needs a daemon state directory to record podman use")
+            })?;
+            transient::record_podman_use(&marker).map_err(crate::Error::new)?;
             let info = exec::validate_image(&self.host_env, image)?;
             *lock(&self.resolved_image) = Some(info);
         }
@@ -326,6 +348,12 @@ impl RunManager {
     /// Set the daemon config directory used to validate `runs.git_credentials.token_file`.
     pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
         self.config_dir = Some(dir);
+        self
+    }
+
+    /// Set the daemon state directory, where the podman-use marker is kept.
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        self.state_dir = Some(dir);
         self
     }
 
@@ -1225,11 +1253,13 @@ impl RunManager {
             error.to_string()
         })?;
 
+        let shared_dir = transient::shared_socket_dir(&self.host_env)?;
         let cred_server = CredentialServer::start(
             request.request_id.clone(),
             token.clone(),
             policy.repositories.clone(),
             build_root,
+            shared_dir.as_deref(),
             Arc::clone(&self.audit_log),
         )
         .map_err(|error| error.to_string())?;
@@ -1498,4 +1528,174 @@ fn validate_repo(value: &str) -> std::result::Result<(), RunError> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use barge::testing::TempDir;
+
+    use super::*;
+    use crate::power::Clock;
+    use crate::runs::transient;
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_unix_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    /// A run manager whose host sees the stand-in tools and a state directory.
+    fn manager(temp: &TempDir, config: &RunsConfig) -> (RunManager, PathBuf) {
+        let bin_dir = temp.child("bin");
+        let state = temp.child("state");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::create_dir_all(&state).expect("state dir");
+        transient::fakes::install(&bin_dir, &state);
+        let mut runs = RunManager::new(config, "machine".to_string(), Arc::new(FixedClock))
+            .with_state_dir(temp.child("daemon-state"));
+        runs.host_env = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".to_string(),
+            transient_units: true,
+        };
+        (runs, state)
+    }
+
+    #[test]
+    fn restart_clears_leftover_runs_even_when_image_runs_are_disabled() {
+        let temp = TempDir::new("barged-restart-leftovers").expect("temp dir");
+        // Runs are off and no image is configured now, yet an earlier daemon, which
+        // ran with an image, left a run unit and a labelled container behind.
+        let config = RunsConfig {
+            enabled: false,
+            image: None,
+            ..RunsConfig::default()
+        };
+        let (runs, state) = manager(&temp, &config);
+        let marker = temp
+            .child("daemon-state")
+            .join(transient::PODMAN_USED_MARKER);
+        fs::create_dir_all(marker.parent().expect("parent")).expect("state dir");
+        fs::write(&marker, "").expect("marker from the earlier daemon");
+        fs::write(
+            state.join("leftover-units"),
+            "barge-run-cmd-old.service loaded active running stale\n",
+        )
+        .expect("units");
+        fs::write(state.join("containers"), "barge-run-cmd-old\n").expect("containers");
+
+        runs.validate_startup().expect("restart with runs disabled");
+
+        let calls = fs::read_to_string(state.join("calls.log")).expect("calls");
+        assert!(
+            calls.contains("systemctl --user stop barge-run-cmd-old.service"),
+            "the earlier run unit must be stopped: {calls}"
+        );
+        assert!(
+            calls.contains("podman rm --force barge-run-cmd-old"),
+            "the earlier labelled container must be removed: {calls}"
+        );
+        assert!(
+            !fs::read_to_string(state.join("containers"))
+                .unwrap()
+                .contains("barge-run-cmd-old"),
+            "the earlier container must be gone"
+        );
+    }
+
+    #[test]
+    fn a_prior_podman_run_with_its_tools_gone_refuses_startup() {
+        let temp = TempDir::new("barged-prior-run-tools-gone").expect("temp dir");
+        let config = RunsConfig {
+            enabled: true,
+            image: Some("localhost/barge-run:fedora45".to_string()),
+            ..RunsConfig::default()
+        };
+        let (runs, _state) = manager(&temp, &config);
+        // An earlier daemon recorded podman use. podman and systemd-run have since
+        // left PATH, so the leftover cannot be verified.
+        let marker = temp
+            .child("daemon-state")
+            .join(transient::PODMAN_USED_MARKER);
+        fs::create_dir_all(marker.parent().expect("parent")).expect("state dir");
+        fs::write(&marker, "").expect("marker");
+        let bare = temp.child("bare-path");
+        fs::create_dir_all(&bare).expect("bare path");
+        let runs = RunManager {
+            host_env: HostEnv {
+                home: temp.path().to_path_buf(),
+                path: bare.display().to_string(),
+                user: "tester".to_string(),
+                transient_units: true,
+            },
+            ..runs
+        };
+
+        let error = runs
+            .validate_startup()
+            .expect_err("startup must refuse when the leftover cannot be verified");
+        assert!(
+            error.message().contains("not found on PATH"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn enabling_an_image_records_podman_use_before_any_run_can_start() {
+        let temp = TempDir::new("barged-record-use").expect("temp dir");
+        let config = RunsConfig {
+            enabled: true,
+            image: Some("localhost/barge-run:fedora45".to_string()),
+            ..RunsConfig::default()
+        };
+        let (runs, state) = manager(&temp, &config);
+        // podman answers the image check; the containers list is empty.
+        let marker = temp
+            .child("daemon-state")
+            .join(transient::PODMAN_USED_MARKER);
+        assert!(!marker.exists(), "a fresh install has not run podman");
+
+        runs.validate_startup().expect("startup with an image");
+
+        assert!(
+            marker.is_file(),
+            "the marker must exist after startup with an image"
+        );
+        let _ = state;
+    }
+
+    #[test]
+    fn a_fresh_install_starts_with_runs_disabled_even_if_the_user_manager_is_down() {
+        let temp = TempDir::new("barged-fresh-startup").expect("temp dir");
+        let config = RunsConfig {
+            enabled: false,
+            image: None,
+            ..RunsConfig::default()
+        };
+        let (runs, state) = manager(&temp, &config);
+        // Tools are installed, but the user manager and podman are not running.
+        fs::write(state.join("manager-down"), "").expect("manager marker");
+        fs::write(state.join("podman-down"), "").expect("podman marker");
+
+        runs.validate_startup()
+            .expect("state and power must keep serving on a fresh install");
+
+        assert!(
+            !state.join("calls.log").exists(),
+            "a fresh install must not call the user manager or podman"
+        );
+        assert!(
+            !temp
+                .child("daemon-state")
+                .join(transient::PODMAN_USED_MARKER)
+                .exists(),
+            "no marker without image runs"
+        );
+    }
 }

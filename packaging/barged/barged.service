@@ -18,20 +18,26 @@ ExecStart=%h/.local/bin/barged --config %h/.config/barged/config.json
 Restart=on-failure
 RestartSec=5s
 
-# The daemon answers HTTP on one address and calls logind. It needs nothing
-# else: no shell, no writable system paths, no new privileges.
+# The daemon answers HTTP on one address and calls logind. With runs.image it
+# also starts podman through the user manager (systemd-run --user), so podman
+# runs outside this sandbox. No shell, no writable system paths, no new
+# privileges.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
 # Writable paths: paired clients, the machine ID and state lock live beside the
-# config; podman's storage and runtime dir are allowed (if present) for
-# runs.image. When enabling runs.enabled / runs.image, add a drop-in override
-# (~/.config/systemd/user/barged.service.d/runs.conf) as documented in
-# docs/install-barged.md.
+# config. Run paths (the run volume, Barge's state) are added by a drop-in when
+# enabling runs.enabled; see docs/install-barged.md.
 ReadWritePaths=%h/.config/barged
-ReadWritePaths=-%h/.local/share/containers -%t/containers -%t/libpod
+# systemd-run finds the user manager through these two.
+PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 StateDirectory=barged
+# Credential sockets for containerized fetches fall back here (RUNTIME_DIRECTORY)
+# when the build root path is too long for a Unix socket. PrivateTmp hides /tmp
+# from the transient podman unit, which can see this directory.
+RuntimeDirectory=barged
+RuntimeDirectoryMode=0700
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

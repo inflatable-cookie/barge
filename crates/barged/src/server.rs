@@ -55,9 +55,10 @@ const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
 /// How long a sampled `load` block is cached on `GET /v1/state` (5 seconds).
 const LOAD_CACHE_TTL_MS: u64 = 5_000;
-/// Maximum time `serve_all` waits for cancelled runs (and podman containers) to
-/// stop when the daemon shuts down.
-const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// Maximum time `serve_all` waits for cancelled runs to stop, and for their
+/// containers and units to be verified gone, when the daemon shuts down. A run
+/// may take up to the 30-second reap timeout, so this leaves room for that.
+const RUN_SHUTDOWN_WAIT: Duration = Duration::from_secs(40);
 
 /// Seam for sampling live memory, load and user-activity metrics when a caller
 /// opts in to them on `GET /v1/state?load=1`.
@@ -394,7 +395,8 @@ impl Daemon {
         let display_name = config.display_name();
         let mut runs_manager =
             RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
-                .with_power(controller.clone());
+                .with_power(controller.clone())
+                .with_state_dir(config.resolved_state_dir());
         if let Some(config_dir) = config.config_dir() {
             runs_manager = runs_manager.with_config_dir(config_dir.to_path_buf());
         }

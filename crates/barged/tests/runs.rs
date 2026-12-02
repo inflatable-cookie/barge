@@ -264,6 +264,7 @@ impl TestServer {
             .with_barge(barge)
             .with_power(controller.clone())
             .with_exec_helper(PathBuf::from(env!("CARGO_BIN_EXE_barged")));
+        run_manager = run_manager.with_state_dir(config.resolved_state_dir());
         if let Some(env) = host_env {
             run_manager = run_manager.with_host_env(env);
         }
@@ -1006,6 +1007,7 @@ fn have_upload_patch_apply_stream_log_and_retention() {
         home: PathBuf::from("/tmp/barge-test-home"),
         path: "/usr/bin:/bin".to_string(),
         user: "barge-test-user".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 60, Some(host_env));
     let fixture = GitFixture::new(&[("hello.txt", "before\n")]);
@@ -1589,6 +1591,7 @@ fn missing_rustup_reports_toolchain_infrastructure() {
         home: PathBuf::from("/nonexistent/barge-no-rustup"),
         path: "/usr/bin:/bin".to_string(),
         user: "nobody".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 604_800, Some(empty_env));
     let fixture = GitFixture::new(&[(
@@ -1708,6 +1711,7 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
         home: bin_temp.child("home"),
         path: format!("{}:/usr/bin:/bin", bin_temp.path().display()),
         user: "tester".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start(true, 604_800, Some(host_env));
     let fixture = GitFixture::new(&[(
@@ -3152,14 +3156,80 @@ fn mirror_for(server: &TestServer, repo: &str) -> PathBuf {
         .join(format!("mirror-{repo_hash}/mirror.git"))
 }
 
-fn write_fake_podman(dir: &Path, body: &str) {
+fn write_executable(dir: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("podman");
+    let path = dir.join(name);
     fs::write(&path, body).unwrap();
     let mut perms = fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&path, perms).unwrap();
 }
+
+fn write_fake_podman(dir: &Path, body: &str) {
+    write_executable(dir, "podman", body);
+    // Stand-ins for the user manager, so tests never touch a real one. A unit's
+    // `systemd-run` records its pid in `units/<unit>.pid` and execs the podman
+    // call; `systemctl stop` terminates that pid and waits, and `is-active`
+    // checks it. Every call is logged to `units.log` in `dir`.
+    let state = dir.display().to_string();
+    fs::create_dir_all(dir.join("units")).unwrap();
+    write_executable(
+        dir,
+        "systemd-run",
+        &SYSTEMD_RUN_FAKE.replace("__STATE__", &state),
+    );
+    write_executable(
+        dir,
+        "systemctl",
+        &SYSTEMCTL_FAKE.replace("__STATE__", &state),
+    );
+}
+
+const SYSTEMD_RUN_FAKE: &str = r#"#!/bin/sh
+state="__STATE__"
+unit=""
+for arg in "$@"; do
+  case "$arg" in --unit=*) unit="${arg#--unit=}" ;; esac
+done
+printf 'systemd-run %s\n' "$*" >> "$state/units.log"
+if [ -f "$state/register-delay" ]; then sleep 1; fi
+while [ "$1" != "--" ]; do
+  [ "$#" -gt 0 ] || exit 2
+  shift
+done
+shift
+if [ -n "$unit" ]; then echo $$ > "$state/units/$unit.pid"; fi
+exec "$@"
+"#;
+
+const SYSTEMCTL_FAKE: &str = r#"#!/bin/sh
+state="__STATE__"
+printf 'systemctl %s\n' "$*" >> "$state/units.log"
+alive() { kill -0 "$1" 2>/dev/null && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != "Z" ]; }
+for last; do :; done
+case "$2" in
+  list-units) exit 0 ;;
+  stop)
+    pidfile="$state/units/$last.pid"
+    if [ -f "$pidfile" ]; then
+      pid=$(cat "$pidfile")
+      kill -TERM "$pid" 2>/dev/null
+      i=0
+      while alive "$pid" && [ "$i" -lt 400 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    exit 0
+    ;;
+  is-active)
+    pidfile="$state/units/$last.pid"
+    if [ -f "$pidfile" ] && alive "$(cat "$pidfile")"; then exit 0; fi
+    exit 3
+    ;;
+esac
+exit 0
+"#;
 
 /// Attach to `/v1/runs/<request_id>/stream` and block until `matches` returns
 /// true. Returns the open stream reader so the caller controls when the
@@ -3281,7 +3351,7 @@ case "$1" in
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --entrypoint=) saw_entrypoint=1; shift ;;
-        --rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
+        --rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
         --name) cname="$2"; shift 2 ;;
         --tmpfs) shift 2 ;;
         --volume)
@@ -3336,6 +3406,7 @@ case "$1" in
     fi
     exit 0
     ;;
+  ps) exit 0 ;;
   kill|rm)
     exit 0
     ;;
@@ -3351,6 +3422,7 @@ exit 1
         home: home_dir.clone(),
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let server = TestServer::start_with_image(
         true,
@@ -3445,6 +3517,15 @@ exit 1
     );
     assert!(lines.contains(&"--entrypoint="), "{recorded}");
     assert!(lines.contains(&"barge-run-cmd-podman-run-1"), "{recorded}");
+    {
+        let units = fs::read_to_string(bin_dir.join("units.log")).unwrap();
+        assert!(
+            units.contains("--unit=barge-run-cmd-podman-run-1")
+                && units.contains("--property=KillMode=mixed")
+                && !units.contains("ProtectSystem"),
+            "run must go through its own sandbox-free transient unit: {units}"
+        );
+    }
     assert!(lines.contains(&"/.barge-exec"), "{recorded}");
     assert!(lines.contains(&"__exec-wait"), "{recorded}");
     assert!(lines.contains(&"/.barge-status"), "{recorded}");
@@ -3765,10 +3846,17 @@ case "$1" in
   run)
     shift
     cname=""
+    status_host=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
-        --volume|--env|--workdir|--tmpfs) shift 2 ;;
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
+        --volume)
+          case "$2" in
+            *:/.barge-status) status_host="${{2%:/.barge-status}}" ;;
+          esac
+          shift 2
+          ;;
+        --env|--workdir|--tmpfs) shift 2 ;;
         --name) cname="$2"; shift 2 ;;
         *) break ;;
       esac
@@ -3783,10 +3871,13 @@ case "$1" in
       while [ ! -f "{release_other}" ]; do
         sleep 0.05
       done
+      if [ -n "$status_host" ]; then echo "exit 0" > "$status_host"; fi
       exit 0
     fi
+    if [ -n "$status_host" ]; then echo "exit 0" > "$status_host"; fi
     exit 0
     ;;
+  ps) exit 0 ;;
   stop|kill|rm)
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
@@ -3804,6 +3895,7 @@ exit 1
         home: home_dir,
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let server = TestServer::start_with_image(
         true,
@@ -3938,6 +4030,7 @@ case "$1" in
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
     ;;
+  ps) exit 0 ;;
   kill|rm)
     printf '%s\n' "$*" >> "{stop_log}"
     exit 0
@@ -3953,6 +4046,7 @@ exit 1
         home: home_dir,
         path: format!("{}:/usr/bin:/bin", bin_dir.display()),
         user: "tester".to_string(),
+        transient_units: true,
     };
     let mut server = TestServer::start_with_image(
         true,
@@ -4063,6 +4157,7 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
         home: home_dir.path().to_path_buf(),
         path: real_host.path,
         user: real_host.user,
+        transient_units: cfg!(target_os = "linux"),
     };
 
     let server = TestServer::start_with_image(
@@ -4572,7 +4667,7 @@ case "$1" in
     status_host=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*) shift ;;
+        --entrypoint=|--rm|--init|--userns=*|--network=*|--security-opt=*|--label=*) shift ;;
         --name|--tmpfs) shift 2 ;;
         --volume)
           case "$2" in
@@ -4696,6 +4791,7 @@ exit 0
             std::env::var("PATH").unwrap_or_default()
         ),
         user: "tester".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start_with_git_credentials(
         true,
@@ -4876,6 +4972,7 @@ exit 128
             std::env::var("PATH").unwrap_or_default()
         ),
         user: "tester".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start_with_git_credentials(
         true,
@@ -5047,6 +5144,7 @@ fn wrong_mode_owner_or_location_disables_git_credentials_and_runs_carry_on() {
                 std::env::var("PATH").unwrap_or_default()
             ),
             user: "tester".to_string(),
+            transient_units: false,
         };
         let server = TestServer::start_with_git_credentials(
             true,
@@ -5158,6 +5256,7 @@ fn no_cargo_lock_skips_fetch_phase_and_does_not_set_offline() {
             std::env::var("PATH").unwrap_or_default()
         ),
         user: "tester".to_string(),
+        transient_units: false,
     };
     let server = TestServer::start_with_git_credentials(
         true,
