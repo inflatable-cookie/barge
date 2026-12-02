@@ -64,6 +64,7 @@ const linuxPc = (fields: Partial<MachineView> & Pick<MachineView, "status">): Ma
   reachable: true,
   error: null,
   seen_at_unix_ms: now,
+  keep_awake_until_unix_ms: null,
   ...fields,
 });
 

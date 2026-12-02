@@ -157,6 +157,11 @@ mod tests {
             seen_at_ms: observation.as_ref().map(|_| NOW),
             last_action: action,
         });
+        let keep_awake_until_unix_ms = observation.as_ref().and_then(|state| {
+            state.keep_awake_until_unix_ms.map(|deadline| {
+                NOW.saturating_add(deadline.saturating_sub(state.observed_at_unix_ms))
+            })
+        });
         MachineView {
             name: name.into(),
             hostname: "linux-pc.local".into(),
@@ -168,12 +173,25 @@ mod tests {
             reachable,
             error: None,
             seen_at_unix_ms: observation.map(|_| NOW),
+            keep_awake_until_unix_ms,
             status,
         }
     }
 
     fn awake() -> State {
         State::new(PowerState::Awake, NOW)
+    }
+
+    #[test]
+    fn machine_view_converts_the_awake_deadline_to_the_local_clock() {
+        let deadline = NOW + 60_000;
+        let view = machine(
+            "linux-pc",
+            Some(awake().with_keep_awake_until(Some(deadline))),
+            true,
+            None,
+        );
+        assert_eq!(view.keep_awake_until_unix_ms, Some(deadline));
     }
 
     fn volume() -> VolumeSummary {

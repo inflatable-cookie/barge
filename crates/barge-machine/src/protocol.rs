@@ -126,6 +126,10 @@ pub struct State {
     /// run secrets and relayed Git credentials, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing_public_key: Option<String>,
+    /// When the daemon will release its post-run idle-sleep lock, requested
+    /// with `?power=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_awake_until_unix_ms: Option<u64>,
     /// Operator mounts, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_mounts: Vec<RunMount>,
@@ -153,6 +157,7 @@ impl State {
             labels: Vec::new(),
             power_supported: None,
             sealing_public_key: None,
+            keep_awake_until_unix_ms: None,
             run_mounts: Vec::new(),
             run_capabilities: Vec::new(),
         }
@@ -167,6 +172,12 @@ impl State {
     /// Record the configured remote-run podman image.
     pub fn with_run_image(mut self, run_image: Option<RunImage>) -> Self {
         self.run_image = run_image;
+        self
+    }
+
+    /// Record the end of an opt-in post-run idle-sleep lock.
+    pub fn with_keep_awake_until(mut self, deadline_unix_ms: Option<u64>) -> Self {
+        self.keep_awake_until_unix_ms = deadline_unix_ms;
         self
     }
 

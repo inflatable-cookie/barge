@@ -212,6 +212,19 @@ impl DaemonClient {
         self.decode(status, &body, STATE_SCHEMA)
     }
 
+    /// `GET /v1/state?load=1&runs=1&power=1`, including load, run metadata
+    /// and the opt-in post-run awake deadline.
+    pub fn state_with_runs_and_power(&self) -> Result<State> {
+        let (status, body) = self.get("/v1/state?load=1&runs=1&power=1", true)?;
+        self.decode(status, &body, STATE_SCHEMA)
+    }
+
+    /// `GET /v1/state?power=1`, including the post-run awake deadline.
+    pub fn state_with_power(&self) -> Result<State> {
+        let (status, body) = self.get("/v1/state?power=1", true)?;
+        self.decode(status, &body, STATE_SCHEMA)
+    }
+
     /// `POST /v1/power`.
     pub fn power(&self, action: PowerActionKind, delay_s: u32) -> Result<PowerResult> {
         if delay_s > MAX_POWER_DELAY_S {

@@ -799,7 +799,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
     let registry = (env.discover)()?;
     let machine = registry.get(&name).map_err(machine_error)?;
     let reached = machine_link(&registry, &machine)?
-        .run(|client| client.state_with_runs())
+        .run(|client| client.state_with_runs_and_power())
         .map_err(machine_error)?;
     let (state, mode) = (reached.value, reached.path.as_str());
     record_reported(&registry, machine.name(), &state);
@@ -842,6 +842,17 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
                 human::local_clock(pending.deadline_unix_ms),
                 human::until_text(now, pending.deadline_unix_ms),
             );
+        }
+        if let Some(deadline) = state.keep_awake_until_unix_ms {
+            let local_deadline =
+                now.saturating_add(deadline.saturating_sub(state.observed_at_unix_ms));
+            if local_deadline > now {
+                println!(
+                    "  awake until {} local ({})",
+                    human::local_clock(local_deadline),
+                    human::until_text(now, local_deadline),
+                );
+            }
         }
         if let Some(load) = state.load {
             let mut details = Vec::new();

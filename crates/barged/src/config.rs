@@ -34,6 +34,10 @@ pub const DEFAULT_RUN_LOG_RETENTION_S: u64 = 7 * 24 * 60 * 60;
 pub const DEFAULT_RUN_OUTPUTS_MAX_BYTES: u64 = 1 << 30;
 /// Default cap on a shallow seed pack (512 MiB).
 pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
+/// Default linger after the last remote run (10 minutes).
+pub const DEFAULT_KEEP_AWAKE_AFTER_S: u64 = 10 * 60;
+/// Maximum configured linger after the last remote run (1 hour).
+pub const MAX_KEEP_AWAKE_AFTER_S: u64 = 60 * 60;
 /// GitHub hosts whose SSH dependency URLs are rewritten to HTTPS for runs.
 pub const DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS: &[&str] = &["github.com"];
 /// Default maximum age (in seconds) of a presence file before it is treated as
@@ -80,6 +84,9 @@ pub struct Config {
     /// Remote platform run execution settings; disabled by default.
     #[serde(default)]
     pub runs: RunsConfig,
+    /// Power behavior for the daemon.
+    #[serde(default)]
+    pub power: PowerConfig,
     /// Optional directory of desktop user presence files (for managed mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<PresenceConfig>,
@@ -105,6 +112,29 @@ pub struct PresenceConfig {
 fn default_presence_max_age_s() -> u64 {
     DEFAULT_PRESENCE_MAX_AGE_S
 }
+
+/// Power behavior (`power` block in `config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerConfig {
+    /// Seconds to keep the machine awake after the last remote run ends.
+    /// Defaults to 600; zero disables the linger, and the maximum is 3600.
+    #[serde(default = "default_keep_awake_after_s")]
+    pub keep_awake_after_s: u64,
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
+        }
+    }
+}
+
+fn default_keep_awake_after_s() -> u64 {
+    DEFAULT_KEEP_AWAKE_AFTER_S
+}
+
 /// Configuration for remote platform runs (`runs` block in `config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -329,6 +359,11 @@ impl Config {
             }
         }
         self.runs.validate_mode()?;
+        if self.power.keep_awake_after_s > MAX_KEEP_AWAKE_AFTER_S {
+            return Err(Error::new(format!(
+                "power.keep_awake_after_s must be 0-{MAX_KEEP_AWAKE_AFTER_S} seconds"
+            )));
+        }
         if self.runs.enabled
             && self
                 .runs
@@ -758,6 +793,7 @@ mod tests {
     fn runs_is_disabled_by_default_and_requires_a_volume_when_enabled() {
         let minimal_lan = br#"{"listen":"192.0.2.20:9777","mode":"lan"}"#;
         let config = Config::parse(minimal_lan).unwrap();
+        assert_eq!(config.power.keep_awake_after_s, DEFAULT_KEEP_AWAKE_AFTER_S);
         assert!(!config.runs.enabled);
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
         assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
@@ -789,6 +825,22 @@ mod tests {
                 Config::parse(&serde_json::to_vec(&doc).unwrap()).is_err(),
                 "expected invalid runs.image {bad_image:?} to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn post_run_awake_linger_accepts_zero_and_caps_at_one_hour() {
+        for (seconds, accepted) in [(0, true), (3_600, true), (3_601, false)] {
+            let document = serde_json::json!({
+                "listen": "192.0.2.20:9777",
+                "mode": "lan",
+                "power": {"keep_awake_after_s": seconds}
+            });
+            let result = Config::parse(&serde_json::to_vec(&document).unwrap());
+            assert_eq!(result.is_ok(), accepted, "keep_awake_after_s={seconds}");
+            if let Ok(config) = result {
+                assert_eq!(config.power.keep_awake_after_s, seconds);
+            }
         }
     }
 

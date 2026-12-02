@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.svelte";
-import { observedAge } from "./machineModel";
+import { awakeUntilLabel, observedAge } from "./machineModel";
 import type { AppApi, MachineStatus, MachineView, Preferences, VolumeSummary } from "./types";
 
 const preferences: Preferences = { launch_at_login: false, refresh_interval: 10, theme: "system", show_window_at_launch: true };
@@ -192,7 +192,7 @@ describe("Machines", () => {
   function machine(fields: Partial<MachineView> & { status: MachineStatus }): MachineView {
     return {
       name: "linux-pc", hostname: "linux-pc.local", mac: "00:11:22:33:44:55", mode: "lan", paired: true, address: "linux-pc.local",
-      daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), ...fields,
+      daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), keep_awake_until_unix_ms: null, ...fields,
     };
   }
   const offline = () => machine({
@@ -208,6 +208,7 @@ describe("Machines", () => {
     status: status({ phase: "waking", waiting: true, last_seen_unix_ms: now() - 720_000 }),
   });
   const awake = () => machine({ status: status({ phase: "awake", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
+  const awakeUntilMachine = (deadline: number) => ({ ...awake(), keep_awake_until_unix_ms: deadline });
   const stillOn = () => machine({ status: status({ phase: "still_on", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
   const pendingSleep = (reachable = true) => machine({
     reachable,
@@ -277,6 +278,17 @@ describe("Machines", () => {
     expect(within(region).getByRole("button", { name: power })).toBeInTheDocument();
     const menu = await openActions(region);
     expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual(items);
+  });
+
+  it("shows the post-run awake deadline while the machine is awake", async () => {
+    const api = fixture();
+    const deadline = Date.now() + 600_000;
+    vi.mocked(api.machines).mockResolvedValue([awakeUntilMachine(deadline)]);
+    render(App, { props: { api } });
+    const region = await card();
+    expect(within(region).getByText(/^Awake until /)).toBeInTheDocument();
+    expect(awakeUntilLabel(deadline, Date.now())).toMatch(/^Awake until /);
+    expect(awakeUntilLabel(deadline, deadline)).toBeNull();
   });
 
   it("shows the wait at once, before the command resolves", async () => {

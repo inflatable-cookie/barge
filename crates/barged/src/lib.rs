@@ -28,8 +28,9 @@ pub mod state;
 pub mod tailnet;
 
 pub use config::{
-    AuthMode, Config, PresenceConfig, RunsConfig, Serving, TailnetListen, TailscaleConfig,
-    DEFAULT_PRESENCE_MAX_AGE_S, DEFAULT_RUN_LOG_RETENTION_S,
+    AuthMode, Config, PowerConfig, PresenceConfig, RunsConfig, Serving, TailnetListen,
+    TailscaleConfig, DEFAULT_KEEP_AWAKE_AFTER_S, DEFAULT_PRESENCE_MAX_AGE_S,
+    DEFAULT_RUN_LOG_RETENTION_S, MAX_KEEP_AWAKE_AFTER_S,
 };
 #[cfg(target_os = "linux")]
 pub use mdns::AvahiAdvertiser;

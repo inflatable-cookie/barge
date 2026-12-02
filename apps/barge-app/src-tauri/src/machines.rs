@@ -40,6 +40,8 @@ pub struct MachineView {
     pub error: Option<String>,
     /// When Barge received the last successful observation, on this Mac's clock.
     pub seen_at_unix_ms: Option<u64>,
+    /// The daemon's linger deadline, converted to this Mac's clock at receipt.
+    pub keep_awake_until_unix_ms: Option<u64>,
     pub status: Status,
 }
 
@@ -179,6 +181,13 @@ impl Entry {
             || machine_state::status(&input),
             |seconds| machine_state::status_with_wake_timeout(&input, seconds * 1000),
         );
+        let keep_awake_until_unix_ms = self.state.as_ref().and_then(|state| {
+            state.keep_awake_until_unix_ms.map(|deadline| {
+                self.seen_at
+                    .unwrap_or(now)
+                    .saturating_add(deadline.saturating_sub(state.observed_at_unix_ms))
+            })
+        });
         MachineView {
             name: machine.name().to_owned(),
             hostname: machine.hostname().to_owned(),
@@ -198,6 +207,7 @@ impl Entry {
             reachable: self.reachable,
             error: self.error.clone(),
             seen_at_unix_ms: self.seen_at,
+            keep_awake_until_unix_ms,
             status,
         }
     }
@@ -445,7 +455,7 @@ pub fn refresh_registry_with(
                     let lan = matches!(&key, Ok(Some(_)));
                     let (result, path, machine_pending) = match key
                         .and_then(|_| link(registry, machine))
-                        .map(|routes| routes.run(|daemon| daemon.state()))
+                        .map(|routes| routes.run(|daemon| daemon.state_with_power()))
                     {
                         Ok(Ok(reached)) => {
                             // Pairing requests are a LAN act, so they are read only over the LAN.
@@ -996,7 +1006,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut stream).unwrap();
                 let text = String::from_utf8_lossy(&request);
-                let body = if text.starts_with("GET /v1/state ") {
+                let body = if text.starts_with("GET /v1/state?power=1 ") {
                     r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1"}"#
                 } else {
                     r#"{"schema":"barge.pair-pending/1","requests":[{"request_id":"req-1","client_name":"Steam Deck","code":"340092","created_at_unix_ms":100,"expires_at_unix_ms":120100}]}"#

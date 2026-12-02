@@ -446,6 +446,7 @@ impl Daemon {
         )?;
         let runs_manager = RunManager::new(&config.runs, display_name.clone(), Arc::clone(&clock))
             .with_power(controller.clone())
+            .with_keep_awake_after_s(config.power.keep_awake_after_s)
             .with_state_dir(state_dir)
             .with_sealing_key(
                 state.machine_id().to_string(),
@@ -870,6 +871,7 @@ impl Daemon {
         let request_load = opts_in("load=1");
         let request_image = request_load || opts_in("image=1");
         let request_runs = opts_in("runs=1");
+        let request_power = opts_in("power=1");
         let method = request.method.as_str();
 
         if path == "/v1/pair" {
@@ -954,7 +956,9 @@ impl Daemon {
         }
 
         let answer = match (method, path.as_str()) {
-            ("GET", "/v1/state") => self.state_answer(request_load, request_image, request_runs),
+            ("GET", "/v1/state") => {
+                self.state_answer(request_load, request_image, request_runs, request_power)
+            }
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
             (_, known @ ("/v1/state" | "/v1/power" | "/v1/power/cancel")) => {
@@ -1102,7 +1106,13 @@ impl Daemon {
         sampled
     }
 
-    fn state_answer(&self, include_load: bool, include_image: bool, include_runs: bool) -> Answer {
+    fn state_answer(
+        &self,
+        include_load: bool,
+        include_image: bool,
+        include_runs: bool,
+        include_power: bool,
+    ) -> Answer {
         let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
         let tailnet = self.tailnet_identity();
@@ -1131,6 +1141,9 @@ impl Daemon {
                 state.run_capabilities = vec!["cwd".to_string()];
             }
         }
+        if include_power {
+            state = state.with_keep_awake_until(self.runs.keep_awake_until_unix_ms());
+        }
         Ok((200, encode(&state)?))
     }
 
@@ -1150,6 +1163,7 @@ impl Daemon {
                 ),
             ));
         }
+        self.runs.release_linger_for_power_action();
         match self.controller.request(document.action, document.delay_s) {
             Ok(pending) => {
                 eprintln!(

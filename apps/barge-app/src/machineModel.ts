@@ -11,6 +11,13 @@ export function countdownSeconds(deadline: number, now: number): number {
   return Math.max(0, Math.ceil((deadline - now) / 1000));
 }
 
+/** Format an active post-run awake deadline in the operator's local time. */
+export function awakeUntilLabel(deadline: number | null, now: number): string | null {
+  if (deadline === null || deadline <= now) return null;
+  const time = new Date(deadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return `Awake until ${time}`;
+}
+
 export function stateLabel(status: MachineStatus, now: number): string {
   switch (status.phase) {
     case "offline": {
