@@ -111,9 +111,14 @@ impl PresenceClock for MonotonicSystemClock {
 }
 
 /// Desktop-specific idle and inhibitor source behind one small trait so other
-/// desktops (KDE, wlroots, X11) can be added without changing the presence file
-/// format or core state machine.
+/// desktops (KDE, wlroots, X11, macOS) can be added without changing the presence
+/// file format or core state machine.
 pub trait PresenceSource: Send + Sync {
+    /// Arm or verify the idle-threshold watch (for example Mutter's
+    /// `AddIdleWatch`). If this fails, the monitor falls back to logind or
+    /// session lock state even when `idle_time_ms` can still be queried.
+    fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()>;
+
     /// Current input idle time in milliseconds, or `None` when the desktop idle
     /// monitor is unavailable (falling back to logind per barge#176).
     fn idle_time_ms(&self) -> Option<u64>;
@@ -121,8 +126,8 @@ pub trait PresenceSource: Send + Sync {
     /// Arm the one-shot watch for the next user-input activity event.
     fn arm_user_active_watch(&self) -> Result<()>;
 
-    /// Whether an active idle inhibitor (desktop session manager or user
-    /// logind `idle` block inhibitor) is held.
+    /// Whether an active idle inhibitor (desktop session manager, user
+    /// logind `idle` block inhibitor, or macOS display assertion) is held.
     fn is_idle_inhibited(&self) -> bool;
 }
 
@@ -137,13 +142,16 @@ pub enum PresenceEvent {
     IdleMonitorAvailable(bool),
     /// An idle inhibitor was added or removed.
     InhibitorChanged(bool),
-    /// logind session state (`LockedHint`, `Active`, or session list) changed.
+    /// logind or desktop session state (`LockedHint`, `Active`, screen lock) changed.
     SessionChanged(SessionState),
-    /// logind emitted `PrepareForSleep(starting)`.
+    /// System emitted a sleep/wake notification (`starting = false` on wake).
     PrepareForSleep {
         starting: bool,
         monotonic: Option<Duration>,
     },
+    /// Re-sample idle time and inhibitor state (used on platforms without an
+    /// unprivileged user-active push signal).
+    Refresh,
     /// Stop the helper loop cleanly.
     Stop,
 }
@@ -295,6 +303,7 @@ pub struct PresenceMonitor {
     source: Arc<dyn PresenceSource>,
     clock: Arc<dyn PresenceClock>,
     heartbeat_interval: Duration,
+    refresh_interval: Option<Duration>,
     session: SessionState,
     idle_monitor_available: bool,
     input_active: Option<bool>,
@@ -330,6 +339,7 @@ impl PresenceMonitor {
             source,
             clock,
             heartbeat_interval: PRESENCE_HEARTBEAT_INTERVAL,
+            refresh_interval: None,
             session: SessionState::Unknown,
             idle_monitor_available: false,
             input_active: None,
@@ -347,16 +357,23 @@ impl PresenceMonitor {
         self
     }
 
-    /// Sample initial desktop and logind state and write the initial presence
+    /// Cap the wait interval when the active desktop session is idle or
+    /// inhibited on platforms without a user-active push signal (macOS).
+    pub fn with_refresh_interval(mut self, interval: Option<Duration>) -> Self {
+        self.refresh_interval = interval;
+        self
+    }
+
+    /// Sample initial desktop and session state and write the initial presence
     /// file when the state is known.
     pub fn init(&mut self, initial_session: SessionState) -> Result<()> {
         self.session = initial_session;
         self.inhibited = self.source.is_idle_inhibited();
-        self.refresh_from_idle_query();
+        self.arm_and_refresh_idle();
         self.sync_file()
     }
 
-    /// Apply one event from a D-Bus watch or test injector, writing only if
+    /// Apply one event from a watch or test injector, writing only if
     /// the presence state changed.
     pub fn handle_event(&mut self, event: PresenceEvent) -> Result<()> {
         match event {
@@ -374,10 +391,10 @@ impl PresenceMonitor {
                 self.classify_user_active_event();
             }
             PresenceEvent::IdleMonitorAvailable(available) => {
-                self.idle_monitor_available = available;
                 if available {
-                    self.refresh_from_idle_query();
+                    self.arm_and_refresh_idle();
                 } else {
+                    self.idle_monitor_available = false;
                     self.input_active = None;
                     self.in_resume_grace = false;
                 }
@@ -389,8 +406,11 @@ impl PresenceMonitor {
                 let entered_active_graphical = self.session != SessionState::ActiveGraphical
                     && next_session == SessionState::ActiveGraphical;
                 self.session = next_session;
-                if entered_active_graphical && self.idle_monitor_available {
-                    self.refresh_from_idle_query();
+                if entered_active_graphical {
+                    self.inhibited = self.source.is_idle_inhibited();
+                    if self.idle_monitor_available {
+                        self.refresh_from_idle_query();
+                    }
                 }
             }
             PresenceEvent::PrepareForSleep {
@@ -411,6 +431,12 @@ impl PresenceMonitor {
                             self.in_resume_grace = false;
                         }
                     }
+                }
+            }
+            PresenceEvent::Refresh => {
+                self.inhibited = self.source.is_idle_inhibited();
+                if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
+                    self.refresh_from_idle_query();
                 }
             }
             PresenceEvent::Stop => return Ok(()),
@@ -460,15 +486,21 @@ impl PresenceMonitor {
         }
     }
 
-    /// Block on `rx` with zero polling, waking only on events or the heartbeat
-    /// deadline.
+    /// Block on `rx`, waking on events, the heartbeat deadline, or (when
+    /// configured on platforms without user-active push watches) the next
+    /// idle/refresh deadline.
     pub fn run_loop(&mut self, rx: &mpsc::Receiver<PresenceEvent>) -> Result<()> {
         loop {
-            let wait = self.next_heartbeat_wait();
+            let (wait, refresh_on_timeout) = self.next_wait();
             match rx.recv_timeout(wait) {
                 Ok(PresenceEvent::Stop) => break,
                 Ok(event) => self.handle_event(event)?,
-                Err(mpsc::RecvTimeoutError::Timeout) => self.tick_heartbeat()?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if refresh_on_timeout {
+                        self.handle_event(PresenceEvent::Refresh)?;
+                    }
+                    self.tick_heartbeat()?;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
@@ -478,6 +510,44 @@ impl PresenceMonitor {
     /// Last written presence document, if any.
     pub fn published(&self) -> Option<&PresenceDocument> {
         self.published.as_ref()
+    }
+
+    fn next_wait(&self) -> (Duration, bool) {
+        let heartbeat = self.next_heartbeat_wait();
+        let Some(refresh_cap) = self.refresh_interval else {
+            return (heartbeat, false);
+        };
+        if self.session != SessionState::ActiveGraphical || !self.idle_monitor_available {
+            return (heartbeat, false);
+        }
+        let target = if self.input_active == Some(true) && !self.inhibited {
+            let remaining_ms = self
+                .source
+                .idle_time_ms()
+                .map_or(0, |idle| USER_ACTIVE_IDLE_THRESHOLD_MS.saturating_sub(idle));
+            Duration::from_millis(remaining_ms).max(Duration::from_secs(1))
+        } else {
+            refresh_cap
+        };
+        if target < heartbeat {
+            (target, true)
+        } else {
+            (heartbeat, true)
+        }
+    }
+
+    fn arm_and_refresh_idle(&mut self) {
+        if self
+            .source
+            .arm_idle_watch(USER_ACTIVE_IDLE_THRESHOLD_MS)
+            .is_err()
+        {
+            self.idle_monitor_available = false;
+            self.input_active = None;
+            self.in_resume_grace = false;
+            return;
+        }
+        self.refresh_from_idle_query();
     }
 
     fn refresh_from_idle_query(&mut self) {
@@ -617,17 +687,24 @@ impl PresenceMonitor {
 }
 
 /// Run `barged presence --output <path>` on this platform until `stop_rx`
-/// triggers or the bus disconnects.
+/// triggers or the event source disconnects.
 #[cfg(target_os = "linux")]
 pub fn run_presence_helper(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     linux::run(output, stop_rx)
 }
 
-/// Non-Linux builds do not have GNOME/logind session buses.
-#[cfg(not(target_os = "linux"))]
+/// Run `barged presence --output <path>` in the desktop user's macOS GUI
+/// session until `stop_rx` triggers.
+#[cfg(target_os = "macos")]
+pub fn run_presence_helper(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
+    macos::run(output, stop_rx)
+}
+
+/// Other platforms are not supported.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn run_presence_helper(_output: &Path, _stop_rx: mpsc::Receiver<()>) -> Result<()> {
     Err(Error::new(format!(
-        "barged presence helper requires Linux (GNOME/logind session bus); {} is not supported",
+        "barged presence helper requires Linux or macOS; {} is not supported",
         std::env::consts::OS
     )))
 }
@@ -648,7 +725,7 @@ mod linux {
         MonotonicSystemClock, PresenceClock, PresenceEvent, PresenceMonitor, PresenceSource,
         SessionState,
     };
-    use crate::power::{clock_time, USER_ACTIVE_IDLE_THRESHOLD_MS};
+    use crate::power::clock_time;
     use crate::{Error, Result};
 
     const MUTTER_IDLE_BUS: &str = "org.gnome.Mutter.IdleMonitor";
@@ -678,29 +755,6 @@ mod linux {
     }
 
     impl LinuxPresenceSource {
-        fn register_idle_watch(&self) -> bool {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.idle_watch_id = None;
-            watches.active_watch_id = None;
-            let Ok(reply) = self.session_conn.call_method(
-                Some(MUTTER_IDLE_BUS),
-                MUTTER_IDLE_PATH,
-                Some(MUTTER_IDLE_IFACE),
-                "AddIdleWatch",
-                &(USER_ACTIVE_IDLE_THRESHOLD_MS,),
-            ) else {
-                return false;
-            };
-            let Ok(id) = reply.body().deserialize::<u32>() else {
-                return false;
-            };
-            watches.idle_watch_id = Some(id);
-            true
-        }
-
         fn gnome_idle_inhibited(&self) -> bool {
             let Ok(reply) = self.session_conn.call_method(
                 Some(SESSION_MANAGER_BUS),
@@ -735,6 +789,31 @@ mod linux {
     }
 
     impl PresenceSource for LinuxPresenceSource {
+        fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
+            let mut watches = self
+                .watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            watches.idle_watch_id = None;
+            watches.active_watch_id = None;
+            let reply = self
+                .session_conn
+                .call_method(
+                    Some(MUTTER_IDLE_BUS),
+                    MUTTER_IDLE_PATH,
+                    Some(MUTTER_IDLE_IFACE),
+                    "AddIdleWatch",
+                    &(threshold_ms,),
+                )
+                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
+            let id: u32 = reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Mutter idle watch ID: {e}")))?;
+            watches.idle_watch_id = Some(id);
+            Ok(())
+        }
+
         fn idle_time_ms(&self) -> Option<u64> {
             let reply = self
                 .session_conn
@@ -783,25 +862,23 @@ mod linux {
     pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
         // SAFETY: geteuid has no preconditions and returns this process's effective UID.
         let own_uid = unsafe { libc::geteuid() };
-        let session_query = Connection::session()
+        // Register Mutter watches and listen for addressed WatchFired signals
+        // on the same session D-Bus connection so Mutter's unicast signal
+        // reaches our watcher.
+        let session_conn = Connection::session()
             .map_err(|e| Error::new(format!("cannot reach the session D-Bus: {e}")))?;
-        let system_query = Connection::system()
+        let system_conn = Connection::system()
             .map_err(|e| Error::new(format!("cannot reach the system D-Bus: {e}")))?;
-        let session_signals = Connection::session()
-            .map_err(|e| Error::new(format!("cannot subscribe to the session D-Bus: {e}")))?;
-        let system_signals = Connection::system()
-            .map_err(|e| Error::new(format!("cannot subscribe to the system D-Bus: {e}")))?;
 
-        add_session_rules(&session_signals)?;
-        add_system_rules(&system_signals)?;
+        add_session_rules(&session_conn)?;
+        add_system_rules(&system_conn)?;
 
         let source = Arc::new(LinuxPresenceSource {
-            session_conn: session_query,
-            system_conn: system_query.clone(),
+            session_conn: session_conn.clone(),
+            system_conn: system_conn.clone(),
             own_uid,
             watches: Mutex::new(WatchIds::default()),
         });
-        let _mutter_registered = source.register_idle_watch();
 
         let (tx, rx) = mpsc::channel::<PresenceEvent>();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -818,14 +895,13 @@ mod linux {
             .map_err(|e| Error::new(format!("cannot start presence stop watcher: {e}")))?;
 
         spawn_session_watcher(
-            session_signals,
+            session_conn,
             Arc::clone(&source),
             tx.clone(),
             Arc::clone(&stopping),
         )?;
         spawn_system_watcher(
-            system_signals,
-            system_query.clone(),
+            system_conn.clone(),
             Arc::clone(&source),
             own_uid,
             tx,
@@ -834,7 +910,7 @@ mod linux {
 
         let clock: Arc<dyn PresenceClock> = Arc::new(MonotonicSystemClock::default());
         let mut monitor = PresenceMonitor::new(output, source, clock);
-        let initial_session = query_logind_session(&system_query, own_uid);
+        let initial_session = query_logind_session(&system_conn, own_uid);
         monitor.init(initial_session)?;
         monitor.run_loop(&rx)
     }
@@ -975,9 +1051,9 @@ mod linux {
                                 message.body().deserialize::<(String, String, String)>()
                             {
                                 if name == MUTTER_IDLE_BUS {
-                                    let available =
-                                        !new_owner.is_empty() && source.register_idle_watch();
-                                    let _ = tx.send(PresenceEvent::IdleMonitorAvailable(available));
+                                    let _ = tx.send(PresenceEvent::IdleMonitorAvailable(
+                                        !new_owner.is_empty(),
+                                    ));
                                 }
                             }
                         }
@@ -994,12 +1070,12 @@ mod linux {
 
     fn spawn_system_watcher(
         conn: Connection,
-        query_conn: Connection,
         source: Arc<LinuxPresenceSource>,
         own_uid: u32,
         tx: mpsc::Sender<PresenceEvent>,
         stopping: Arc<AtomicBool>,
     ) -> Result<()> {
+        let query_conn = conn.clone();
         let messages = MessageIterator::from(&conn);
         thread::Builder::new()
             .name("barged-presence-logind".to_string())
@@ -1134,6 +1210,476 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{
+        MonotonicSystemClock, PresenceClock, PresenceEvent, PresenceMonitor, PresenceSource,
+        SessionState,
+    };
+    use crate::{Error, Result};
+
+    const MACOS_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const CF_NUMBER_SINT64_TYPE: isize = 4;
+    const CF_NOTIFICATION_DELIVER_IMMEDIATELY: isize = 4;
+    const CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: u32 = 0;
+    const CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+    const IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
+    const IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xe000_0280;
+    const IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = 0xe000_0300;
+    const IO_RETURN_SUCCESS: i32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+        fn CGEventSourceSecondsSinceLastEventType(state_id: u32, event_type: u32) -> f64;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFStringCreateWithCString(
+            allocator: *const c_void,
+            text: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(value: *const c_void) -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(value: *const c_void) -> u8;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
+        fn CFRelease(value: *const c_void);
+        fn CFNotificationCenterGetDistributedCenter() -> *const c_void;
+        fn CFNotificationCenterGetDarwinNotifyCenter() -> *const c_void;
+        fn CFNotificationCenterAddObserver(
+            center: *const c_void,
+            observer: *const c_void,
+            callback: extern "C" fn(
+                *const c_void,
+                *mut c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+            ),
+            name: *const c_void,
+            object: *const c_void,
+            suspension_behavior: isize,
+        );
+        fn CFNotificationCenterRemoveEveryObserver(center: *const c_void, observer: *const c_void);
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+        fn CFRunLoopStop(rl: *mut c_void);
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *const c_void, mode: *const c_void);
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMCopyAssertionsStatus(assertions_status: *mut *const c_void) -> i32;
+        fn IORegisterForSystemPower(
+            refcon: *mut c_void,
+            port_ref: *mut *mut c_void,
+            callback: extern "C" fn(*mut c_void, u32, u32, *mut c_void),
+            notifier: *mut u32,
+        ) -> u32;
+        fn IONotificationPortGetRunLoopSource(notify: *mut c_void) -> *const c_void;
+        fn IONotificationPortDestroy(notify: *mut c_void);
+        fn IODeregisterForSystemPower(notifier: *mut u32) -> i32;
+        fn IOAllowPowerChange(kernel_port: u32, notification_id: isize) -> i32;
+        fn IOServiceClose(connect: u32) -> i32;
+    }
+
+    struct SendRunLoop(*mut c_void);
+    // SAFETY: `CFRunLoopRef` is retained across threads only to invoke the
+    // documented thread-safe `CFRunLoopStop` and `CFRelease` on teardown.
+    unsafe impl Send for SendRunLoop {}
+
+    #[derive(Default)]
+    struct RunLoopSlot {
+        run_loop: Mutex<Option<SendRunLoop>>,
+        ready: Condvar,
+    }
+
+    struct CallbackContext {
+        tx: mpsc::Sender<PresenceEvent>,
+        clock: Arc<MonotonicSystemClock>,
+        power_port: Mutex<u32>,
+    }
+
+    struct MacosPresenceSource;
+
+    impl PresenceSource for MacosPresenceSource {
+        fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
+            self.idle_time_ms()
+                .map(|_| ())
+                .ok_or_else(|| Error::new("CoreGraphics idle counter is unavailable"))
+        }
+
+        fn idle_time_ms(&self) -> Option<u64> {
+            // SAFETY: CoreGraphics thread-safe query taking scalar integer arguments.
+            let seconds = unsafe {
+                CGEventSourceSecondsSinceLastEventType(
+                    CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                    CG_ANY_INPUT_EVENT_TYPE,
+                )
+            };
+            (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
+        }
+
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_idle_inhibited(&self) -> bool {
+            let mut status_dict: *const c_void = std::ptr::null();
+            // SAFETY: `status_dict` is a valid out-pointer; when `IO_RETURN_SUCCESS`,
+            // CoreFoundation owns the returned dictionary and we release it below.
+            let rc = unsafe { IOPMCopyAssertionsStatus(&raw mut status_dict) };
+            if rc != IO_RETURN_SUCCESS || status_dict.is_null() {
+                return false;
+            }
+            let inhibited = dict_positive_i64(status_dict, c"PreventUserIdleDisplaySleep")
+                || dict_positive_i64(status_dict, c"NoDisplaySleepAssertion");
+            // SAFETY: `status_dict` was returned non-null by `IOPMCopyAssertionsStatus`.
+            unsafe { CFRelease(status_dict) };
+            inhibited
+        }
+    }
+
+    fn dict_positive_i64(dict: *const c_void, key: &CStr) -> bool {
+        // SAFETY: `key` is a valid NUL-terminated static C string, and `dict` is
+        // a valid retained CFDictionary for the duration of this call.
+        unsafe {
+            let cf_key =
+                CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), CF_STRING_ENCODING_UTF8);
+            if cf_key.is_null() {
+                return false;
+            }
+            let value = CFDictionaryGetValue(dict, cf_key);
+            let active = if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
+                false
+            } else {
+                let mut count: i64 = 0;
+                CFNumberGetValue(
+                    value,
+                    CF_NUMBER_SINT64_TYPE,
+                    (&raw mut count).cast::<c_void>(),
+                ) != 0
+                    && count > 0
+            };
+            CFRelease(cf_key);
+            active
+        }
+    }
+
+    fn dict_bool(dict: *const c_void, key: &CStr) -> Option<bool> {
+        // SAFETY: `key` is a valid NUL-terminated static C string, and `dict` is
+        // a valid retained CFDictionary for the duration of this call.
+        unsafe {
+            let cf_key =
+                CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), CF_STRING_ENCODING_UTF8);
+            if cf_key.is_null() {
+                return None;
+            }
+            let value = CFDictionaryGetValue(dict, cf_key);
+            let result = if value.is_null() {
+                None
+            } else if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                Some(CFBooleanGetValue(value) != 0)
+            } else {
+                None
+            };
+            CFRelease(cf_key);
+            result
+        }
+    }
+
+    fn query_macos_session() -> SessionState {
+        // SAFETY: `CGSessionCopyCurrentDictionary` takes no inputs and returns
+        // either null or a retained CFDictionary that we release below.
+        unsafe {
+            let dict = CGSessionCopyCurrentDictionary();
+            if dict.is_null() {
+                return SessionState::Inactive;
+            }
+            let on_console = dict_bool(dict, c"CGSSessionOnConsoleKey");
+            let screen_locked = dict_bool(dict, c"CGSSessionScreenIsLocked");
+            CFRelease(dict);
+            if on_console == Some(false) {
+                SessionState::Inactive
+            } else if screen_locked == Some(true) {
+                SessionState::Locked
+            } else {
+                SessionState::ActiveGraphical
+            }
+        }
+    }
+
+    extern "C" fn session_notification_cb(
+        _center: *const c_void,
+        observer: *mut c_void,
+        _name: *const c_void,
+        _object: *const c_void,
+        _user_info: *const c_void,
+    ) {
+        if observer.is_null() {
+            return;
+        }
+        // SAFETY: `observer` points to an `Arc<CallbackContext>` leaked for the
+        // lifetime of the runloop thread and reclaimed only after observers are removed.
+        let ctx = unsafe { &*(observer.cast::<CallbackContext>()) };
+        let _ = ctx
+            .tx
+            .send(PresenceEvent::SessionChanged(query_macos_session()));
+    }
+
+    extern "C" fn darwin_notification_cb(
+        _center: *const c_void,
+        observer: *mut c_void,
+        _name: *const c_void,
+        _object: *const c_void,
+        _user_info: *const c_void,
+    ) {
+        if observer.is_null() {
+            return;
+        }
+        // SAFETY: `observer` points to the live `CallbackContext` for the runloop thread.
+        let ctx = unsafe { &*(observer.cast::<CallbackContext>()) };
+        let _ = ctx.tx.send(PresenceEvent::Refresh);
+    }
+
+    extern "C" fn power_notification_cb(
+        refcon: *mut c_void,
+        _service: u32,
+        message_type: u32,
+        message_argument: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        // SAFETY: `refcon` points to the live `CallbackContext` for the runloop thread.
+        let ctx = unsafe { &*(refcon.cast::<CallbackContext>()) };
+        match message_type {
+            IO_MESSAGE_CAN_SYSTEM_SLEEP => {
+                let port = *ctx
+                    .power_port
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if port != 0 {
+                    // SAFETY: `port` is the live root domain connection and `message_argument`
+                    // carries the notification ID passed by IOKit.
+                    unsafe { IOAllowPowerChange(port, message_argument as isize) };
+                }
+            }
+            IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+                let port = *ctx
+                    .power_port
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if port != 0 {
+                    // SAFETY: `port` is the live root domain connection and `message_argument`
+                    // carries the notification ID passed by IOKit.
+                    unsafe { IOAllowPowerChange(port, message_argument as isize) };
+                }
+                let _ = ctx.tx.send(PresenceEvent::PrepareForSleep {
+                    starting: true,
+                    monotonic: ctx.clock.monotonic(),
+                });
+            }
+            IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+                let _ = ctx.tx.send(PresenceEvent::PrepareForSleep {
+                    starting: false,
+                    monotonic: ctx.clock.monotonic(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
+        let clock = Arc::new(MonotonicSystemClock::default());
+        let source = Arc::new(MacosPresenceSource);
+        let (tx, rx) = mpsc::channel::<PresenceEvent>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(RunLoopSlot::default());
+
+        let stop_tx = tx.clone();
+        let stop_flag = Arc::clone(&stopping);
+        let stop_slot = Arc::clone(&slot);
+        thread::Builder::new()
+            .name("barged-presence-stop".to_string())
+            .spawn(move || {
+                let _ = stop_rx.recv();
+                stop_flag.store(true, Ordering::SeqCst);
+                let rl = stop_slot
+                    .run_loop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|s| s.0);
+                if let Some(rl) = rl {
+                    // SAFETY: `rl` was retained in `RunLoopSlot` and stays valid until teardown.
+                    unsafe { CFRunLoopStop(rl) };
+                }
+                let _ = stop_tx.send(PresenceEvent::Stop);
+            })
+            .map_err(|e| Error::new(format!("cannot start presence stop watcher: {e}")))?;
+
+        let ctx = Arc::new(CallbackContext {
+            tx,
+            clock: Arc::clone(&clock),
+            power_port: Mutex::new(0),
+        });
+        let runloop_thread = spawn_macos_watcher(ctx, Arc::clone(&slot), Arc::clone(&stopping))?;
+
+        let clock_dyn: Arc<dyn PresenceClock> = clock;
+        let mut monitor = PresenceMonitor::new(output, source, clock_dyn)
+            .with_refresh_interval(Some(MACOS_IDLE_CHECK_INTERVAL));
+        monitor.init(query_macos_session())?;
+        let outcome = monitor.run_loop(&rx);
+
+        stopping.store(true, Ordering::SeqCst);
+        let rl_to_release = {
+            let mut guard = slot
+                .run_loop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take().map(|s| s.0)
+        };
+        if let Some(rl) = rl_to_release {
+            // SAFETY: `rl` was retained for this cleanup path and `CFRunLoopStop`
+            // is thread-safe.
+            unsafe {
+                CFRunLoopStop(rl);
+                CFRelease(rl.cast::<c_void>());
+            }
+        }
+        let _ = runloop_thread.join();
+        outcome
+    }
+
+    fn spawn_macos_watcher(
+        ctx: Arc<CallbackContext>,
+        slot: Arc<RunLoopSlot>,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<thread::JoinHandle<()>> {
+        thread::Builder::new()
+            .name("barged-presence-macos".to_string())
+            .spawn(move || {
+                let raw_ctx = Arc::into_raw(Arc::clone(&ctx)).cast::<c_void>().cast_mut();
+                // SAFETY: CoreFoundation runloop, distributed/Darwin notification centers,
+                // and IOKit power registration are initialized and torn down on this thread;
+                // `raw_ctx` stays valid until all observers and power ports are deregistered.
+                unsafe {
+                    let rl = CFRunLoopGetCurrent();
+                    CFRetain(rl.cast::<c_void>());
+                    {
+                        let mut guard = slot
+                            .run_loop
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(SendRunLoop(rl));
+                        slot.ready.notify_all();
+                    }
+
+                    let dist = CFNotificationCenterGetDistributedCenter();
+                    for name in [
+                        c"com.apple.screenIsLocked",
+                        c"com.apple.screenIsUnlocked",
+                        c"com.apple.screensaver.didstart",
+                        c"com.apple.screensaver.didstop",
+                        c"com.apple.sessionDidResignActive",
+                        c"com.apple.sessionDidBecomeActive",
+                    ] {
+                        let cf_name = CFStringCreateWithCString(
+                            std::ptr::null(),
+                            name.as_ptr(),
+                            CF_STRING_ENCODING_UTF8,
+                        );
+                        if !cf_name.is_null() {
+                            CFNotificationCenterAddObserver(
+                                dist,
+                                raw_ctx,
+                                session_notification_cb,
+                                cf_name,
+                                std::ptr::null(),
+                                CF_NOTIFICATION_DELIVER_IMMEDIATELY,
+                            );
+                            CFRelease(cf_name);
+                        }
+                    }
+
+                    let darwin = CFNotificationCenterGetDarwinNotifyCenter();
+                    let advisory_name = CFStringCreateWithCString(
+                        std::ptr::null(),
+                        c"com.apple.system.powermanagement.SystemLoadAdvisory".as_ptr(),
+                        CF_STRING_ENCODING_UTF8,
+                    );
+                    if !advisory_name.is_null() {
+                        CFNotificationCenterAddObserver(
+                            darwin,
+                            raw_ctx,
+                            darwin_notification_cb,
+                            advisory_name,
+                            std::ptr::null(),
+                            0,
+                        );
+                        CFRelease(advisory_name);
+                    }
+
+                    let mut notify_port: *mut c_void = std::ptr::null_mut();
+                    let mut notifier: u32 = 0;
+                    let root_port = IORegisterForSystemPower(
+                        raw_ctx,
+                        &raw mut notify_port,
+                        power_notification_cb,
+                        &raw mut notifier,
+                    );
+                    if root_port != 0 && !notify_port.is_null() {
+                        *ctx.power_port
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = root_port;
+                        let power_source = IONotificationPortGetRunLoopSource(notify_port);
+                        if !power_source.is_null() {
+                            CFRunLoopAddSource(rl, power_source, kCFRunLoopDefaultMode);
+                        }
+                    }
+
+                    while !stopping.load(Ordering::SeqCst) {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
+                    }
+
+                    CFNotificationCenterRemoveEveryObserver(dist, raw_ctx);
+                    CFNotificationCenterRemoveEveryObserver(darwin, raw_ctx);
+                    if root_port != 0 {
+                        *ctx.power_port
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+                        IODeregisterForSystemPower(&raw mut notifier);
+                        if !notify_port.is_null() {
+                            IONotificationPortDestroy(notify_port);
+                        }
+                        IOServiceClose(root_port);
+                    }
+                    drop(Arc::from_raw(raw_ctx.cast::<CallbackContext>()));
+                }
+            })
+            .map_err(|e| Error::new(format!("cannot start macOS presence watcher: {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1178,6 +1724,7 @@ mod tests {
         idle_ms: Mutex<Option<u64>>,
         inhibited: AtomicBool,
         armed_count: AtomicUsize,
+        fail_idle_watch: AtomicBool,
     }
 
     impl FakeSource {
@@ -1186,6 +1733,7 @@ mod tests {
                 idle_ms: Mutex::new(idle_ms),
                 inhibited: AtomicBool::new(false),
                 armed_count: AtomicUsize::new(0),
+                fail_idle_watch: AtomicBool::new(false),
             }
         }
 
@@ -1195,6 +1743,14 @@ mod tests {
     }
 
     impl PresenceSource for FakeSource {
+        fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
+            if self.fail_idle_watch.load(Ordering::SeqCst) {
+                Err(Error::new("idle watch unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+
         fn idle_time_ms(&self) -> Option<u64> {
             *self.idle_ms.lock().unwrap()
         }
@@ -1412,6 +1968,88 @@ mod tests {
         let inhibited = read_doc(&out);
         assert_eq!(inhibited.state, PresenceState::Active);
         assert_eq!(inhibited.source, SOURCE_INHIBITOR);
+    }
+
+    #[test]
+    fn failed_idle_watch_registration_falls_back_to_logind_even_when_idle_query_succeeds() {
+        let temp = barge::testing::TempDir::new("barged-presence-watch-fail").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(4_500_000, 220_000));
+        // GetIdletime succeeds (< 5m), but AddIdleWatch fails: helper must
+        // fall back to logind (unknown when unlocked, locked when locked).
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+        source.fail_idle_watch.store(true, Ordering::SeqCst);
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        assert!(!out.exists());
+
+        clock.advance(1_000);
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::Locked))
+            .unwrap();
+        let locked = read_doc(&out);
+        assert_eq!(locked.state, PresenceState::Locked);
+        assert_eq!(locked.source, SOURCE_LOGIND);
+
+        // If the watch starts working when the monitor comes back, active is published.
+        clock.advance(1_000);
+        source.fail_idle_watch.store(false, Ordering::SeqCst);
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::ActiveGraphical))
+            .unwrap();
+        assert!(!out.exists());
+        monitor
+            .handle_event(PresenceEvent::IdleMonitorAvailable(true))
+            .unwrap();
+        let active = read_doc(&out);
+        assert_eq!(active.state, PresenceState::Active);
+        assert_eq!(active.source, SOURCE_IDLE_MONITOR);
+    }
+
+    #[test]
+    fn refresh_event_and_interval_detect_idle_and_inhibitor_without_extra_writes() {
+        let temp = barge::testing::TempDir::new("barged-presence-refresh").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(5_000_000, 300_000));
+        let source = Arc::new(FakeSource::new(Some(10_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone())
+            .with_refresh_interval(Some(Duration::from_secs(15)));
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        let first_inode = inode(&out);
+
+        // Next wait tracks remaining time to 5m threshold (~290s).
+        let (wait, refresh) = monitor.next_wait();
+        assert_eq!(wait, Duration::from_secs(290));
+        assert!(refresh);
+
+        // Refresh while still active does not rewrite.
+        clock.advance(60_000);
+        source.set_idle_ms(Some(70_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(inode(&out), first_inode);
+
+        // Refresh once past 5m threshold flips to Idle.
+        clock.advance(230_000);
+        source.set_idle_ms(Some(300_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        let idle = read_doc(&out);
+        assert_eq!(idle.state, PresenceState::Idle);
+        assert_eq!(idle.source, SOURCE_IDLE_MONITOR);
+
+        // While idle, next_wait is capped at the refresh interval (15s).
+        let (wait, refresh) = monitor.next_wait();
+        assert_eq!(wait, Duration::from_secs(15));
+        assert!(refresh);
+
+        // When locked, next_wait waits for the full heartbeat (5m).
+        monitor
+            .handle_event(PresenceEvent::SessionChanged(SessionState::Locked))
+            .unwrap();
+        let (wait, refresh) = monitor.next_wait();
+        assert_eq!(wait, PRESENCE_HEARTBEAT_INTERVAL);
+        assert!(!refresh);
     }
 
     #[test]

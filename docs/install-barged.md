@@ -326,23 +326,35 @@ macOS reports `power_supported: false` in opt-in state.
 
 ##### Desktop presence on managed macOS
 
-Create the shared group and directory so the `barge` account can read
-`<user>.json` files written by a desktop session helper (note `/var/run` is
-cleared on reboot, so `/Library/Application Support/barge/presence` persists
-without an extra boot job):
+Create the shared `barge` group and directory so the `barge` account can read
+`<user>.json` files written by the desktop user's `barged presence` LaunchAgent
+(note `/var/run` is cleared on reboot, so `/Library/Application Support/barge/presence`
+persists without an extra boot job):
 
-```sh
-sudo dseditgroup -o create barge
-sudo dseditgroup -o edit -a barge -t user barge
-sudo dseditgroup -o edit -a "$USER" -t user barge
-sudo install -d -m 1770 -o root -g barge "/Library/Application Support/barge/presence"
-```
+1. Create the group, add both `barge` and the desktop user, and create the
+   shared directory:
 
-Add `"presence": {"dir": "/Library/Application Support/barge/presence", "max_age_s": 600}`
-to `/var/lib/barge/.config/barged/config.json`. Any desktop session agent that
-writes [`barge.presence/1`](knowledge/machines.md#desktop-presence-files)
-files there drives `user_active` (the built-in `barged presence` command
-currently targets Linux GNOME/logind sessions).
+   ```sh
+   sudo dseditgroup -o create barge
+   sudo dseditgroup -o edit -a barge -t user barge
+   sudo dseditgroup -o edit -a "$USER" -t user barge
+   sudo install -d -m 1770 -o root -g barge "/Library/Application Support/barge/presence"
+   ```
+
+2. Install and start the presence LaunchAgent in the desktop user's GUI session:
+
+   ```sh
+   mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+   sed -e "s|__HOME__|$HOME|g" -e "s|__USER__|$USER|g" \
+     packaging/barged/com.barge.barged-presence.plist \
+     > ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   plutil -lint ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   ```
+
+3. Add `"presence": {"dir": "/Library/Application Support/barge/presence", "max_age_s": 600}`
+   to `/var/lib/barge/.config/barged/config.json` and restart the managed
+   LaunchDaemon (`sudo launchctl kickstart -k system/com.barge.barged.managed`).
 
 #### Workstation
 

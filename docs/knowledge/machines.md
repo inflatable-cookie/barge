@@ -299,16 +299,22 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
     `"idle_monitor"`, `"inhibitor"`, `"resume_grace"`, `"logind"`, or another
     desktop's source name).
 
-- **Helper behaviour (`barged presence`):** event-driven with no polling;
-  writes only on state changes and 5-minute heartbeats. Subscribes to
-  `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
-  `AddUserActiveWatch`), `org.gnome.SessionManager` (`IsInhibited(8)` plus
-  `InhibitorAdded`/`InhibitorRemoved`), and logind (`LockedHint`/`Active`,
-  `PrepareForSleep` with the 2-second resume grace rule, and user `idle` block
-  inhibitors). Active idle inhibitors force `state: "active"` with
-  `source: "inhibitor"`. When compositor idle watches are unavailable, it falls
-  back to logind per the rules above and removes its file when state is
-  unknown.
+- **Helper behaviour (`barged presence`):** writes only on state changes and
+  5-minute heartbeats. On Linux it is purely event-driven with no polling,
+  subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
+  `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
+  (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
+  (`LockedHint`/`Active`, `PrepareForSleep` with the 2-second resume grace
+  rule, and user `idle` block inhibitors); active idle inhibitors force
+  `state: "active"` with `source: "inhibitor"`, and when compositor idle
+  watches fail or are unavailable it falls back to logind and removes its file
+  when state is unknown. On macOS it listens to distributed session/lock
+  notifications (`com.apple.screenIsLocked`/`screenIsUnlocked`, screensaver, and
+  console switch notifications), `IORegisterForSystemPower` sleep/wake notices
+  (with the same 2-second resume grace rule), and `SystemLoadAdvisory`,
+  checking `CGEventSourceSecondsSinceLastEventType` and IOKit
+  `PreventUserIdleDisplaySleep`/`NoDisplaySleepAssertion` assertions on adaptive
+  deadlines while unlocked.
 - **`barged` reader:** when `presence` is set, `barged` ignores its own
   session bus and reads all non-dot `*.json` files in `presence.dir`. Files
   with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh
