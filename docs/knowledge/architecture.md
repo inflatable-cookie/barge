@@ -270,8 +270,12 @@ configuration, CLI or daemon. The storage library and its Oxide consumers
 have no dependency on it. Barged supplies mount selection, credentials and
 run lifecycle policy, including verification that cancelled containers are gone.
 
-Phases 3 to 5 extend the crate with Colima lifecycle, leases and state, and
-adapters for nerdctl and Docker. [Boundary with Effigy](#boundary-with-effigy)
+The `colima` module holds the caller's managed profiles: their `colima.yaml`
+prepare and merge (same paths and keys Effigy writes), resource plans, the
+`colima start`, `status` and `stop` argv, drift and mount reads. The caller
+names its profiles and supplies the swap marker and platform overrides; an
+undeclared profile is only read. Leases, locks and adapters for nerdctl and
+Docker follow in later phases. [Boundary with Effigy](#boundary-with-effigy)
 describes the division of responsibilities.
 
 ## Space policy

@@ -1,5 +1,6 @@
 //! Container engine operations without Barge storage, configuration or a daemon.
 
+pub mod colima;
 mod podman;
 mod process;
 
