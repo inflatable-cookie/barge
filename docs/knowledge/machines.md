@@ -366,9 +366,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   and disabling the feature while runs carry on without it). During `Fetching`,
   `barged` runs `cargo fetch --locked` inside the run image with `GIT_CONFIG_*`
   pointing `credential.helper` at `__git-credential` over an ephemeral per-fetch
-  (Unix socket, which on the transient-unit path lives in `RUNTIME_DIRECTORY`,
-  `/run/user/<uid>/barged`, because `PrivateTmp` hides `/tmp` from that unit;
-  `barged` answers only listed `https://github.com/<owner>/<repo>`
+  Unix socket. The socket sits under the build root when that path fits the Unix
+  socket limit (96 bytes here). A deep build root falls back to `RUNTIME_DIRECTORY`
+  (`/run/user/<uid>/barged` on the transient-unit path, since `PrivateTmp` hides
+  `/tmp` from that unit). If even that path is too long, the fetch fails. `barged`
+  answers only listed `https://github.com/<owner>/<repo>`
   requests, logs each request (run ID, repository, allowed or refused) to its
   journal, and scrubs the token from stderr and logs. The command phase runs
   afterwards with no credential helper, no socket, no token, and
