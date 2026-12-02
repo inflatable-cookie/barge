@@ -972,7 +972,7 @@ impl Barge {
         } else {
             unavailable.denial().or_else(|| {
                 targets
-                    .remote_platform_matches(&request.platform)
+                    .remote_platform_matches(request)
                     .then_some(DenyReason::UnmetCapability)
             })
         };

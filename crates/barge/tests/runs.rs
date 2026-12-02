@@ -1356,6 +1356,101 @@ fn string_platforms_parse_in_requests_and_targets() {
 }
 
 #[test]
+fn display_only_remote_is_excluded_from_ordinary_runs_and_serves_display_runs() {
+    use barge::run::{LockState, RemoteLiveState, RemoteStateProbe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProbe(AtomicUsize);
+    impl RemoteStateProbe for CountingProbe {
+        fn probe(&self, _: &str) -> RemoteLiveState {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            RemoteLiveState::Unknown
+        }
+    }
+
+    struct LockedConsole;
+    impl barge::run::DisplayLock for LockedConsole {
+        fn lock_state(&self) -> LockState {
+            LockState::Locked
+        }
+    }
+
+    let fixture = Fixture::new();
+    let target = json!({
+        "machine": "display-vm",
+        "platform": format!("{OS}-{ARCH}"),
+        "max": 1,
+        "display_only": true,
+        "capabilities": {"display": true}
+    });
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({"host": {"display": true}, "remote": [target]}).to_string(),
+    )
+    .unwrap();
+
+    let ordinary = request(
+        &fixture,
+        PlatformConstraint::Exact {
+            os: OS.to_owned(),
+            arch: ARCH.to_owned(),
+        },
+    );
+    let probe = CountingProbe(AtomicUsize::new(0));
+    assert!(matches!(
+        fixture
+            .barge
+            .run_resolve_with_probe(&ordinary, None, &mut |_| {}, &probe)
+            .unwrap(),
+        Resolution::LocalNative { .. }
+    ));
+    assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+    assert!(fixture.barge.machine_status().unwrap().leases.is_empty());
+
+    let mut display = ordinary;
+    display.needs.display = true;
+    let lease = match fixture
+        .barge
+        .run_resolve_with_display(
+            &display,
+            None,
+            &mut |_| {},
+            &LockedConsole,
+            &barge::run::DefaultDisplay,
+        )
+        .unwrap()
+    {
+        Resolution::Remote { lease, .. } => lease,
+        other => panic!("expected the display remote while the host is locked: {other:?}"),
+    };
+    assert_eq!(lease.machine(), "display-vm");
+    fixture.barge.machine_return(lease.id()).unwrap();
+}
+
+#[test]
+fn display_only_remote_requires_the_display_capability() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        json!({"remote": [{
+            "machine": "display-vm",
+            "platform": format!("{OS}-{ARCH}"),
+            "max": 1,
+            "display_only": true
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let error = fixture
+        .barge
+        .run_preview(&request(&fixture, PlatformConstraint::Any))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownState);
+    assert!(error.message().contains("capabilities.display: true"));
+}
+
+#[test]
 fn local_with_a_display_need_considers_only_the_host_display() {
     let fixture = Fixture::new();
     declare_remotes(&fixture, &[remote("build-pc", 1)]);

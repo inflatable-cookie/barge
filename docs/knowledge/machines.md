@@ -64,6 +64,23 @@ command can wake a registered machine that has no MAC. The registry stores it
 as `wake_command: string[]?`, and `machine status --json` includes the same
 field.
 
+## Editing a registered machine
+
+Use `barge machine set <name>` to change selected connection or wake fields
+without removing and re-pairing the machine:
+
+```sh
+barge machine set barge-display \
+  --wake-command '["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]'
+barge machine set barge-display --hostname 192.0.2.30 --mac 00:11:22:33:44:55
+barge machine set barge-display --no-wake-command
+```
+
+The command accepts `--hostname`, `--mac`, `--tailscale-name`, and either
+`--wake-command '<json argv>'` or `--no-wake-command`. Only supplied fields
+change. Pairing credentials stay in place. The resulting record must have a
+MAC address or a wake command; clearing the only wake method is refused.
+
 ## States
 
 One state model, in the app's `machine_state.rs`, is shared by the window and
@@ -603,7 +620,7 @@ Poodle and Longhorn, covering Machines and Storage in its first release.
 ## Build order
 
 1. **Built:** machine registry, Wake-on-LAN and protocol types in
-   `barge-machine`; `barge machine add|list|remove|wake`.
+   `barge-machine`; `barge machine add|set|list|remove|wake`.
 2. **Built:** `barged`: state and power with countdown and cancel, the
    allowlist and Tailscale `whois`, logind over D-Bus, the client in
    `barge-machine`, `barge machine status|sleep|restart|shutdown|cancel`, the
