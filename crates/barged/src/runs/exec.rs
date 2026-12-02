@@ -234,6 +234,7 @@ pub(crate) struct ContainerRun<'a> {
     pub(super) storage: ContainerStorage<'a>,
     pub(crate) offline: bool,
     pub(crate) mirror_dir: Option<&'a Path>,
+    pub(crate) extra_mirror_dirs: &'a [PathBuf],
     #[cfg_attr(has_static_exec_helper, allow(dead_code))]
     pub(crate) exec_helper: &'a Path,
     /// Ephemeral host credential socket mounted only during phases with Git credentials.
@@ -437,6 +438,11 @@ fn build_container_spec(
 
     if let Some(mirror_dir) = container.mirror_dir {
         push_volume_mount(&mut mounts, mirror_dir, true);
+    }
+    for extra in container.extra_mirror_dirs {
+        if container.mirror_dir != Some(extra.as_path()) {
+            push_volume_mount(&mut mounts, extra, true);
+        }
     }
     if let Some(cred_socket) = container.cred_socket {
         // Expose the helper and ephemeral credential socket at their exact host
@@ -934,27 +940,35 @@ pub(super) fn build_run_env(
     env.insert("TEMP".to_string(), tmp_str);
     env.extend(operator_env.clone());
 
-    if git_https_rewrite {
-        if places.is_none() {
-            env.insert(
-                "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
-                "true".to_string(),
-            );
-        }
-        let entries = git_https_rewrite_hosts
-            .iter()
-            .flat_map(|host| {
-                let key = format!("url.https://{host}/.insteadOf");
-                [
-                    (key.clone(), format!("ssh://git@{host}/")),
-                    (key, format!("git@{host}:")),
-                ]
-            })
-            .collect::<Vec<_>>();
-        append_git_config(&mut env, &entries)?;
+    if places.is_none() && git_https_rewrite {
+        env.insert(
+            "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
+            "true".to_string(),
+        );
+        append_git_https_rewrites(&mut env, git_https_rewrite_hosts)?;
     }
 
     Ok(env)
+}
+
+/// Append `url.https://<host>/.insteadOf` rewrites for `ssh://git@<host>/`
+/// and `git@<host>:` after any existing `GIT_CONFIG_COUNT` entries.
+pub(crate) fn append_git_https_rewrites(
+    env: &mut BTreeMap<String, String>,
+    hosts: &[String],
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for raw_host in hosts {
+        let host = raw_host.trim().to_ascii_lowercase();
+        if host.is_empty() || !seen.insert(host.clone()) {
+            continue;
+        }
+        let key = format!("url.https://{host}/.insteadOf");
+        entries.push((key.clone(), format!("ssh://git@{host}/")));
+        entries.push((key, format!("git@{host}:")));
+    }
+    append_git_config(env, &entries)
 }
 
 /// Append Barge's Git config entries after any entries supplied by the caller.
@@ -1659,6 +1673,7 @@ mod tests {
             storage: ContainerStorage::Generic(&places, &mounts),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -1760,6 +1775,7 @@ mod tests {
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: Some(&mirror_dir),
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -1940,6 +1956,7 @@ mod tests {
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -2382,6 +2399,7 @@ exit 1
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -2486,6 +2504,7 @@ exit 1
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -2539,6 +2558,7 @@ exit 1
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -2724,6 +2744,7 @@ exit 0
             storage: ContainerStorage::Legacy(&shared_cargo),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
@@ -2855,6 +2876,7 @@ exit 0
             storage: ContainerStorage::Generic(&places, &[]),
             offline: false,
             mirror_dir: None,
+            extra_mirror_dirs: &[],
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,

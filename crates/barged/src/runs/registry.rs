@@ -59,6 +59,7 @@ struct RunStreamState {
     events: Vec<RunStreamEvent>,
     events_dropped: bool,
     active_streams: usize,
+    ever_streamed: bool,
     result: Option<RunResult>,
     finished_unix_ms: Option<u64>,
 }
@@ -126,6 +127,7 @@ impl RunHandle {
                 events: Vec::new(),
                 events_dropped: false,
                 active_streams: 0,
+                ever_streamed: false,
                 result: None,
                 finished_unix_ms: None,
             }),
@@ -190,8 +192,24 @@ impl RunHandle {
             let mut pending = lock(&self.pending_credentials);
             pending.insert(credential_id.clone(), Arc::clone(&waiter));
         }
+        let stream_wait_deadline = Instant::now() + Duration::from_secs(5).min(timeout);
         {
             let mut state = lock(&self.state);
+            while state.active_streams == 0 && !state.ever_streamed && state.result.is_none() {
+                if self.cancelled.load(Ordering::SeqCst) {
+                    lock(&self.pending_credentials).remove(&credential_id);
+                    return Err("run cancelled".to_owned());
+                }
+                let Some(remaining) = stream_wait_deadline.checked_duration_since(Instant::now())
+                else {
+                    break;
+                };
+                let (next, _) = self
+                    .notify
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+            }
             if state.result.is_some() {
                 lock(&self.pending_credentials).remove(&credential_id);
                 return Err("run has already finished".to_owned());
@@ -273,6 +291,8 @@ impl RunHandle {
             }
         }
         guard.active_streams += 1;
+        guard.ever_streamed = true;
+        self.notify.notify_all();
         StreamAttach::Live(StreamGuard {
             handle: Arc::clone(self),
         })

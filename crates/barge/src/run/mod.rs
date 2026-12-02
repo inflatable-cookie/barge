@@ -77,6 +77,14 @@ impl RunPhase {
     }
 }
 
+/// Submodule materialisation policy for a version 2 remote run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmoduleMode {
+    /// Materialise gitlinked submodules at their recorded commits before prepare.
+    Checkout,
+}
+
 /// Remote execution semantics selected by the caller.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
@@ -103,6 +111,14 @@ impl RunVersion {
         }
         if prepare.is_some_and(|argv| argv.first().is_none_or(|arg| arg.trim().is_empty())) {
             return Err(crate::Error::usage("prepare argv must not be empty"));
+        }
+        Ok(())
+    }
+
+    /// Validate submodule options before sending or accepting a remote run.
+    pub fn validate_submodules(self, submodules: Option<SubmoduleMode>) -> Result<()> {
+        if self.is_legacy() && submodules.is_some() {
+            return Err(crate::Error::usage("submodules require run version 2"));
         }
         Ok(())
     }
@@ -173,6 +189,9 @@ pub struct RunRequest {
     /// Named secrets to resolve on the initiator and deliver sealed to a remote run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    /// Version 2 only. Submodule materialisation policy for remote runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodules: Option<SubmoduleMode>,
 }
 
 impl RunRequest {
@@ -222,6 +241,8 @@ struct RunRequestWire {
     outputs_max_bytes: Option<u64>,
     #[serde(default)]
     secrets: Vec<String>,
+    #[serde(default)]
+    submodules: Option<SubmoduleMode>,
 }
 
 impl From<RunRequestWire> for RunRequest {
@@ -245,6 +266,7 @@ impl From<RunRequestWire> for RunRequest {
             outputs: wire.outputs,
             outputs_max_bytes: wire.outputs_max_bytes,
             secrets: wire.secrets,
+            submodules: wire.submodules,
         }
     }
 }
@@ -718,6 +740,7 @@ impl Barge {
         capacity: Option<&dyn HostCapacity>,
     ) -> Result<Resolution> {
         let _ = validate_cwd(request.cwd.as_deref())?;
+        request.version.validate_submodules(request.submodules)?;
         if request.platform == PlatformConstraint::Local {
             return self.resolve_local(request, wait, progress, lock, choice);
         }
@@ -911,6 +934,7 @@ impl Barge {
         probe: &dyn RemoteStateProbe,
     ) -> Result<RunPreview> {
         let _ = validate_cwd(request.cwd.as_deref())?;
+        request.version.validate_submodules(request.submodules)?;
         if request.platform == PlatformConstraint::Local {
             return self.preview_local(request, lock, choice);
         }
@@ -1182,6 +1206,7 @@ impl Barge {
         request
             .version
             .validate_phases(request.prepare.as_deref(), request.command_offline)?;
+        request.version.validate_submodules(request.submodules)?;
         if request.command.is_empty() || request.command[0].trim().is_empty() {
             return Err(crate::Error::usage("command argv must not be empty"));
         }

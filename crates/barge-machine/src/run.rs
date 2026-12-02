@@ -207,6 +207,10 @@ fn run(
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)
         .map_err(|error| Error::usage(error.to_string()))?;
+    request
+        .version
+        .validate_submodules(request.submodules)
+        .map_err(|error| Error::usage(error.to_string()))?;
     if request.version.is_legacy() && !request.secrets.is_empty() {
         return Err(Error::usage("secrets require run version 2"));
     }
@@ -249,11 +253,14 @@ fn run(
                         .map(parse_public_key)
                         .transpose()?;
                     let supports_cwd = state.run_capabilities.iter().any(|cap| cap == "cwd");
+                    let submodules_supported =
+                        state.run_capabilities.iter().any(|cap| cap == "submodules");
                     let identity = RemoteIdentity {
                         machine_id: state.machine_id,
                         mode: state.mode,
                         sealing_public_key,
                         supports_cwd,
+                        submodules_supported,
                     };
                     Ok((state.power, (client.clone(), identity)))
                 })
@@ -329,6 +336,7 @@ struct RemoteIdentity {
     mode: Option<RunMode>,
     sealing_public_key: Option<[u8; 32]>,
     supports_cwd: bool,
+    submodules_supported: bool,
 }
 
 #[cfg(test)]
@@ -387,6 +395,14 @@ fn execute_with_secrets(
             cancelled,
         ));
     }
+    if request.submodules.is_some() && !identity.submodules_supported {
+        return Ok(before_start(
+            result,
+            RunStage::Syncing,
+            Error::refused("remote daemon does not advertise submodule support"),
+            cancelled,
+        ));
+    }
     if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
         return Ok(before_start(
             result,
@@ -429,6 +445,9 @@ fn execute_with_secrets(
         && !request.version.is_legacy();
     if relay_active {
         start.git_relay_phases = effective_relay.phases.clone();
+        if identity.submodules_supported {
+            start.git_relay_hosts = effective_relay.hosts.clone();
+        }
     }
     let request_digest = start.request_digest();
     if !resolved_secrets.is_empty() {
@@ -673,6 +692,7 @@ fn sync(
         start.prepare.clone_from(&request.prepare);
         start.cwd = cwd;
         start.command_offline = request.command_offline;
+        start.submodules = request.submodules;
         start.required_labels.clone_from(&request.needs.labels);
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;

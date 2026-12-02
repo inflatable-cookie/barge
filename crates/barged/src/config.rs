@@ -38,6 +38,8 @@ pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
 pub const DEFAULT_KEEP_AWAKE_AFTER_S: u64 = 10 * 60;
 /// Maximum configured linger after the last remote run (1 hour).
 pub const MAX_KEEP_AWAKE_AFTER_S: u64 = 60 * 60;
+/// Default cap on total bytes fetched for git submodules in one run (2 GiB).
+pub const DEFAULT_RUN_MAX_SUBMODULE_BYTES: u64 = 2 << 30;
 /// GitHub hosts whose SSH dependency URLs are rewritten to HTTPS for runs.
 pub const DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS: &[&str] = &["github.com"];
 /// Default maximum age (in seconds) of a presence file before it is treated as
@@ -163,6 +165,9 @@ pub struct RunsConfig {
     /// Largest shallow seed pack accepted in bytes. Zero disables seeding.
     #[serde(default = "default_run_max_seed_bytes")]
     pub max_seed_bytes: u64,
+    /// Largest total bytes fetched across all submodules in one run (default 2 GiB).
+    #[serde(default = "default_run_max_submodule_bytes")]
+    pub max_submodule_bytes: u64,
     /// Rewrite SSH Git URLs for these hosts to anonymous HTTPS for run commands.
     #[serde(default = "default_run_git_https_rewrite")]
     pub git_https_rewrite: bool,
@@ -191,6 +196,7 @@ impl Default for RunsConfig {
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
             outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
             max_seed_bytes: DEFAULT_RUN_MAX_SEED_BYTES,
+            max_submodule_bytes: DEFAULT_RUN_MAX_SUBMODULE_BYTES,
             git_https_rewrite: true,
             git_https_rewrite_hosts: DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
                 .iter()
@@ -213,6 +219,10 @@ fn default_run_outputs_max_bytes() -> u64 {
 
 fn default_run_max_seed_bytes() -> u64 {
     DEFAULT_RUN_MAX_SEED_BYTES
+}
+
+fn default_run_max_submodule_bytes() -> u64 {
+    DEFAULT_RUN_MAX_SUBMODULE_BYTES
 }
 
 fn default_run_git_https_rewrite() -> bool {
@@ -798,6 +808,10 @@ mod tests {
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
         assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
         assert_eq!(config.runs.max_seed_bytes, DEFAULT_RUN_MAX_SEED_BYTES);
+        assert_eq!(
+            config.runs.max_submodule_bytes,
+            DEFAULT_RUN_MAX_SUBMODULE_BYTES
+        );
         assert!(config.runs.git_https_rewrite);
         assert_eq!(config.runs.git_https_rewrite_hosts, ["github.com"]);
 

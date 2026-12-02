@@ -230,6 +230,12 @@ example `bazzite: 1 of 2 free, 21 GiB available` or `host: bazzite skipped
 (user active, source: idle_monitor), host 9 GiB available`) plus per-candidate notes in
 JSON. The activity source is one of `idle_monitor`, `resume_grace`, `logind` or
 `unknown`; a skipped active machine includes that source in its note.
+Requests with `"submodules": "checkout"` skip awake remote machines that do
+not report `"submodules"` in `run_capabilities` on `GET /v1/state?runs=1`, recording
+`<machine>: skipped (submodules need a newer barged)` (`submodules need a newer
+barged` in candidate notes). Asleep or unknown machines remain eligible to
+wake, and `barge-machine` refuses a daemon at `Syncing` if it wakes without
+advertising `submodules_supported: true` instead of re-placing elsewhere.
 `barge run resolve` prints `why` in human output.
 
 When all eligible unheld machines are full or filtered, `run_resolve` waits up
@@ -318,10 +324,11 @@ archive can be used instead (not both).
 Empty values and `.` normalise to `None`. Both the client library and `barged`
 reject a `cwd` with a leading `/`, empty components (including `//` and trailing
 `/`), `.` or `..` components, NUL bytes, `.git` or anything under it, or a
-length above 4096 bytes. After checkout, `barged` resolves `cwd` in the
-materialised tree and refuses the run (naming `cwd`) if the path is missing,
-is not a directory, resolves outside the checkout through a symlink, or
-resolves inside `.git`. Both version 2 phases (`prepare` and `command`) and
+length above 4096 bytes. After checkout (or after submodule materialisation when
+`"submodules": "checkout"` is set, failing at `Preparing` if resolution fails),
+`barged` resolves `cwd` in the materialised tree and refuses the run (naming `cwd`)
+if the path is missing, is not a directory, resolves outside the checkout through
+a symlink, or resolves inside `.git`. Both version 2 phases (`prepare` and `command`) and
 version 1 (`toolchain` probe and `command`) start in that directory.
 `BARGE_WORK_DIR` and declared `outputs` stay anchored at the checkout root.
 
@@ -449,6 +456,16 @@ endpoint and schema stay the same. Version 1 remains available until both
 Oxide and Effigy have switched to v2 and their deployed clients no longer
 send v1 requests. Its retirement is a separate change.
 
+Version 2 requests also accept `"submodules": "checkout"` (default off;
+rejected on v1). When set, `barged` materialises each `160000` gitlink from the
+tree's `.gitmodules` into per-URL bare mirrors in `barged/mirrors` before
+`prepare`, recursing up to depth `4`. Relative submodule URLs resolve against
+`source.repo` when it is a network URL; non-network `source.repo`, missing
+commits, depth > 4, or exceeding `runs.max_submodule_bytes` (default `2 GiB`)
+fail the run at `Preparing` naming the submodule path and redacted URL. Daemons
+that do not advertise `"submodules"` in `run_capabilities` refuse the run rather than
+running with empty submodule directories.
+
 ### Version 2 places and phases
 
 | Variable | Location and lifetime |
@@ -501,8 +518,19 @@ and advertises its public key in `GET /v1/state?runs=1`.
 enables an on-demand Git credential relay during `prepare` by default, with no
 token to create and no caller code required. When a remote Git process asks for
 credentials through `barged`'s ephemeral Unix-socket helper (`GIT_CONFIG_*`),
-`barged` emits a `git_credential_request` event on the run's live stream. The
-initiating client checks the request against policy, runs the initiator's own
+`barged` emits a `git_credential_request` event on the run's live stream. When
+`runs.git_https_rewrite` is enabled (the default), `barged` unions the
+operator's `runs.git_https_rewrite_hosts` with hosts allowed by the relay
+policy (default: `source.repo`'s host and `github.com`) and rewrites
+`ssh://git@<host>/` and `git@<host>:` to `https://<host>/` in relay-enabled
+phases (including submodule materialisation) so SSH-formatted submodules and
+dependencies fetch through the HTTPS relay without touching disallowed hosts.
+Setting `runs.git_https_rewrite: false` disables automatic SSH-to-HTTPS
+rewrites across both operator and relay hosts. Fetched submodule commits live in
+shared `barged/mirrors` caches keyed by normalised URL (matching the trust
+model of shared source mirrors), so a cache hit skips both fetching and relay
+credential requests. The initiating client checks the request against policy,
+runs the initiator's own
 `git credential fill`, seals the answer to `barged`'s static X25519 key (using
 ephemeral X25519 + HKDF-SHA256 + XChaCha20-Poly1305, bound to the run ID,
 machine ID, request digest and credential request ID), and posts it to

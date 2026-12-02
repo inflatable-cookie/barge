@@ -168,9 +168,10 @@ have `bytes: null`.
   and `nanos`.
 - For [remote execution](../runs.md#request-versions), `version` is `1`
   by default. Version `2` accepts an optional `prepare` argv,
-  `command_offline` (default `false`), and `secrets` (an array of secret names
-  resolved from the initiator's `secrets.json`, default `[]`). Local execution
-  remains the caller's responsibility.
+  `command_offline` (default `false`), `submodules` (`"checkout"`, default
+  off), and `secrets` (an array of secret names resolved from the initiator's
+  `secrets.json`, default `[]`, alongside automatic HTTPS relay rewrites for
+  allowed SSH hosts). Local execution remains the caller's responsibility.
 - On-demand Git credential relay needs no caller code or request flag:
   `barge_machine::run_remote` answers relay requests inside its streaming loop
   according to the operator's `run-targets.json` policy. Consumers such as Oxide

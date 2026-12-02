@@ -1,0 +1,1 @@
+Support `submodules: "checkout"` in v2 remote runs to materialise git submodules from mirror caches, and rewrite `ssh://git@<host>/` and `git@<host>:` URLs to HTTPS through the credential relay for allowed hosts.

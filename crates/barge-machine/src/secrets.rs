@@ -731,7 +731,8 @@ pub fn validate_secret_file_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_host(host: &str) -> Result<()> {
+/// Validate a bare hostname (optionally with `:port`) for Git relay or secret rules.
+pub fn validate_host(host: &str) -> Result<()> {
     if host.is_empty()
         || host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         || host.contains("://")

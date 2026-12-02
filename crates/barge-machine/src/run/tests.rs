@@ -59,6 +59,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         outputs: Vec::new(),
         outputs_max_bytes: None,
         secrets: Vec::new(),
+        submodules: None,
     };
     let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
     else {
@@ -2306,4 +2307,372 @@ fn initiator_relay_handler_enforces_host_and_phase_policy_seals_and_audits_witho
     assert!(logs.contains("decision=refused"), "{logs}");
     assert!(logs.contains("decision=allowed"), "{logs}");
     assert!(!logs.contains("INITIATOR_RELAY_SENTINEL_404"), "{logs}");
+}
+
+#[test]
+fn older_daemon_without_submodules_supported_is_refused_before_sync() {
+    use crate::{Machine, Registry};
+    use barge::run::{RunVersion, SubmoduleMode};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let paths_srv = Arc::clone(&paths);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let first_line = String::from_utf8_lossy(&req)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    paths_srv.lock().unwrap().push(first_line);
+                    let body = r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-old","mode":"managed"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let account = tmp.path().join("account");
+    let barge = barge::Barge::open_with(
+        account.clone(),
+        barge::os::platform(),
+        Arc::new(barge::SystemClock::new()),
+    )
+    .unwrap();
+    Registry::open(&account)
+        .unwrap()
+        .add(
+            Machine::new_without_mac("pc", "127.0.0.1")
+                .unwrap()
+                .with_daemon_port(port)
+                .unwrap(),
+        )
+        .unwrap();
+    std::fs::write(
+        account.join("run-targets.json"),
+        r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,
+    )
+    .unwrap();
+    let bundle = tmp.path().join("unused.bundle");
+    std::fs::write(&bundle, b"fixture bundle").unwrap();
+    let request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Default::default(),
+        version: RunVersion::V2,
+        prepare: None,
+        command_offline: false,
+        source: RunSource {
+            repo: "https://github.com/org/repo.git".to_owned(),
+            base: BASE.to_owned(),
+            tree: BASE.to_owned(),
+            bundle: Some(bundle),
+            archive: None,
+            patch: None,
+        },
+        command: vec!["test".to_owned()],
+        cwd: None,
+        env: Default::default(),
+        budget: Duration::from_secs(10),
+        fallback: Fallback::RemoteOnly,
+        container_project: None,
+        owner: RunOwner::Checkout(tmp.path().to_owned()),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+        secrets: Vec::new(),
+        submodules: Some(SubmoduleMode::Checkout),
+    };
+    let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected remote lease");
+    };
+    let result = run_remote(&lease, &request, &mut |_| {}).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert!(
+        matches!(
+            result.outcome,
+            RunOutcome::Infrastructure {
+                stage: RunStage::Syncing,
+                ref reason,
+            } if reason.contains("submodule support")
+        ),
+        "expected older daemon refusal at syncing, got {result:?}"
+    );
+    let seen = paths.lock().unwrap();
+    assert!(
+        !seen.iter().any(|line| line.contains("/v1/runs/start")),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_supported() {
+    use crate::protocol::RunStartResponse;
+    use crate::{Machine, Registry};
+    use barge::run::RunVersion;
+    use std::net::TcpListener;
+
+    for (submodules_supported, expect_hosts_field) in [(false, false), (true, true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let start_json = Arc::new(Mutex::new(Option::<String>::None));
+        let start_json_srv = Arc::clone(&start_json);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 2048];
+                        let Some(header_end) = (loop {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos);
+                            }
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break None;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                        }) else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < header_end + 4 + content_len {
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                        }
+                        let body_str = String::from_utf8_lossy(
+                            &raw[header_end + 4..raw.len().min(header_end + 4 + content_len)],
+                        )
+                        .to_string();
+                        let req_line = head.lines().next().unwrap_or("");
+                        if req_line.starts_with("GET /v1/state") {
+                            let mut state = serde_json::json!({
+                                "schema": "barge.machine-state/2",
+                                "power": "awake",
+                                "observed_at_unix_ms": 42,
+                                "machine_id": "mid-1",
+                                "mode": "managed",
+                                "sealing_public_key": "11".repeat(32),
+                            });
+                            if submodules_supported {
+                                state["run_capabilities"] = serde_json::json!(["submodules"]);
+                            }
+                            let body = state.to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_line.starts_with("POST /v1/runs/have") {
+                            let body = serde_json::to_string(&RunHaveResponse::new(
+                                "https://git.internal.example/org/app.git",
+                                vec![BASE.to_owned()],
+                            ))
+                            .unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_line.starts_with("POST /v1/runs/start") {
+                            *start_json_srv.lock().unwrap() = Some(body_str.clone());
+                            let start_req: RunStartRequest =
+                                serde_json::from_str(&body_str).unwrap();
+                            let body = serde_json::to_string(&RunStartResponse::new(
+                                &start_req.request_id,
+                            ))
+                            .unwrap();
+                            let resp = format!(
+                                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_line.starts_with("GET /v1/runs/")
+                            && req_line.contains("/stream")
+                        {
+                            let id = req_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("")
+                                .trim_start_matches("/v1/runs/")
+                                .trim_end_matches("/stream");
+                            let res = RunResult {
+                                machine: "pc".to_owned(),
+                                platform: barge::run::Platform {
+                                    os: "linux".to_owned(),
+                                    arch: "x86_64".to_owned(),
+                                },
+                                repo: "https://git.internal.example/org/app.git".to_owned(),
+                                base: BASE.to_owned(),
+                                tree: BASE.to_owned(),
+                                patch_digest: None,
+                                toolchain: None,
+                                command: vec!["test".to_owned()],
+                                cwd: None,
+                                started_ms: 1,
+                                finished_ms: 2,
+                                waking_ms: None,
+                                failed_stage: None,
+                                outcome: RunOutcome::Exited { code: 0 },
+                                log: LogRef {
+                                    digest: digest(b""),
+                                    location: format!("{LOG_PATH}{id}"),
+                                },
+                                area: None,
+                                outputs: Vec::new(),
+                                source_mode: None,
+                                image: None,
+                                mode: None,
+                                labels: Vec::new(),
+                            };
+                            let ev = RunStreamEvent::new(
+                                1,
+                                1,
+                                RunStreamEventKind::Finished {
+                                    result: Box::new(res),
+                                },
+                            );
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = writeln!(stream, "{}", serde_json::to_string(&ev).unwrap());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("account");
+        let barge = barge::Barge::open_with(
+            account.clone(),
+            barge::os::platform(),
+            Arc::new(barge::SystemClock::new()),
+        )
+        .unwrap();
+        Registry::open(&account)
+            .unwrap()
+            .add(
+                Machine::new_without_mac("pc", "127.0.0.1")
+                    .unwrap()
+                    .with_daemon_port(port)
+                    .unwrap(),
+            )
+            .unwrap();
+        std::fs::write(
+            account.join("run-targets.json"),
+            r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,
+        )
+        .unwrap();
+        let bundle = tmp.path().join("unused.bundle");
+        std::fs::write(&bundle, b"fixture bundle").unwrap();
+        let request = RunRequest {
+            platform: PlatformConstraint::Any,
+            needs: Default::default(),
+            version: RunVersion::V2,
+            prepare: Some(vec!["true".to_owned()]),
+            command_offline: false,
+            source: RunSource {
+                repo: "https://git.internal.example/org/app.git".to_owned(),
+                base: BASE.to_owned(),
+                tree: BASE.to_owned(),
+                bundle: Some(bundle),
+                archive: None,
+                patch: None,
+            },
+            command: vec!["test".to_owned()],
+            cwd: None,
+            env: Default::default(),
+            budget: Duration::from_secs(10),
+            fallback: Fallback::RemoteOnly,
+            container_project: None,
+            owner: RunOwner::Checkout(tmp.path().to_owned()),
+            outputs: Vec::new(),
+            outputs_max_bytes: None,
+            secrets: Vec::new(),
+            submodules: None,
+        };
+        let Resolution::Remote { lease, .. } =
+            barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+        else {
+            panic!("expected remote lease");
+        };
+        let result = run_remote(&lease, &request, &mut |_| {}).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+        let raw_start = start_json.lock().unwrap().clone().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_start).unwrap();
+        assert_eq!(
+            parsed.get("git_relay_hosts").is_some(),
+            expect_hosts_field,
+            "{raw_start}"
+        );
+        if expect_hosts_field {
+            let hosts = parsed["git_relay_hosts"].as_array().unwrap();
+            assert!(hosts.iter().any(|h| h == "github.com"), "{hosts:?}");
+            assert!(
+                hosts.iter().any(|h| h == "git.internal.example"),
+                "{hosts:?}"
+            );
+        }
+    }
 }

@@ -245,6 +245,7 @@ impl Barge {
             targets.matching_remote(request),
             &request.needs,
             has_cwd,
+            request.submodules.is_some(),
         );
         let live_states = placement::sample_remotes(&to_probe, probe);
         let eval = placement::evaluate_remotes(
@@ -253,6 +254,7 @@ impl Barge {
             &request.source.repo,
             &request.needs,
             has_cwd,
+            request.submodules.is_some(),
             &live_states,
         );
         let machine = match eval.selected {
@@ -286,6 +288,7 @@ impl Barge {
             targets.matching_remote(request),
             &request.needs,
             has_cwd,
+            request.submodules.is_some(),
         );
         Ok(placement::sample_remotes(&to_probe, probe))
     }
@@ -405,6 +408,7 @@ impl Barge {
             targets.matching_remote(request),
             &request.needs,
             has_cwd,
+            request.submodules.is_some(),
         )
         .into_iter()
         .filter(|machine| !live_states.contains_key(machine))
@@ -418,6 +422,7 @@ impl Barge {
             &request.source.repo,
             &request.needs,
             has_cwd,
+            request.submodules.is_some(),
             live_states,
         );
         let Some(selected) = eval.selected else {

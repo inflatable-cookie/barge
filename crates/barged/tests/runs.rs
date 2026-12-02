@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunMode,
     RunOutcome, RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage, RunVersion,
+    SubmoduleMode,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
@@ -402,7 +403,7 @@ impl TestServer {
     }
 
     fn wait_for_result(&self, request_id: &str) -> RunResult {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let path = format!("/v1/runs/{request_id}/result");
         while Instant::now() < deadline {
             let (status, body) = self.request("GET", &path, None);
@@ -2969,6 +2970,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
         owner: RunOwner::Checkout(shallow.clone()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
+        submodules: None,
         secrets: Vec::new(),
     };
 
@@ -3182,6 +3184,7 @@ fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
             owner: RunOwner::Checkout(checkout.to_owned()),
             outputs: Vec::new(),
             outputs_max_bytes: None,
+            submodules: None,
             secrets: Vec::new(),
         };
         let Resolution::Remote { lease, .. } =
@@ -5153,6 +5156,8 @@ fn cwd_runs_both_phases_in_subdirectory_and_refuses_invalid_missing_or_escaped()
     let outside = server._temp.folder("outside-tree").unwrap();
     let repo_dir = server._temp.folder("cwd-git-repo").unwrap();
     git(&repo_dir, &["init", "-q", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
     fs::create_dir_all(repo_dir.join("crates/app")).unwrap();
     fs::write(repo_dir.join("root.txt"), "root\n").unwrap();
     fs::write(repo_dir.join("crates/app/sub.txt"), "sub\n").unwrap();
@@ -5323,6 +5328,7 @@ fn run_remote_refuses_daemon_without_cwd_capability() {
         outputs: Vec::new(),
         outputs_max_bytes: None,
         secrets: Vec::new(),
+        submodules: None,
     };
 
     // Probe skips the awake daemon because it does not advertise `"cwd"`.
@@ -5358,5 +5364,1225 @@ fn run_remote_refuses_daemon_without_cwd_capability() {
             } if reason.contains("cwd")
         ),
         "expected run_remote to refuse old daemon without cwd, got {result:?}"
+    );
+}
+
+fn init_bare_mirror_from(src: &Path, dest: &Path) {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let out = Command::new("git")
+        .args([
+            "clone",
+            "--bare",
+            "--quiet",
+            src.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git clone --bare failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn git_file_sub(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git -c protocol.file.allow=always {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn build_sub_fixture(
+    root: &Path,
+    name: &str,
+    files: &[(&str, &str)],
+    children: &[(&str, &str)],
+) -> (PathBuf, PathBuf, String) {
+    let work = root.join(format!("{name}-work"));
+    let bare = root.join(format!("{name}.git"));
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "--quiet"]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.invalid"]);
+    for (rel, body) in files {
+        let path = work.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+    }
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "init", "--quiet"]);
+    for (sub_path, sub_url) in children {
+        git_file_sub(&work, &["submodule", "add", "--quiet", sub_url, sub_path]);
+    }
+    if !children.is_empty() {
+        git(&work, &["commit", "-m", "add submodules", "--quiet"]);
+    }
+    let head = git_out(&work, &["rev-parse", "HEAD"]);
+    init_bare_mirror_from(&work, &bare);
+    (work, bare, head)
+}
+
+#[test]
+fn v2_submodules_checkout_materialises_nested_submodules_and_cleans_removed_ones() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-nested").unwrap();
+    let (_, leaf_bare, leaf_head) =
+        build_sub_fixture(tmp.path(), "leaf", &[("leaf.txt", "from-leaf\n")], &[]);
+    let leaf_url = format!("file://{}", leaf_bare.display());
+    let (_, mid_bare, mid_head) = build_sub_fixture(
+        tmp.path(),
+        "mid",
+        &[("mid.txt", "from-mid\n")],
+        &[("vendor/leaf", &leaf_url)],
+    );
+    let mid_url = format!("file://{}", mid_bare.display());
+    let (super_work, _super_bare, super_head) = build_sub_fixture(
+        tmp.path(),
+        "super",
+        &[("app.txt", "from-super\n")],
+        &[("ext/mid", &mid_url)],
+    );
+    let super_tree = git_out(&super_work, &["write-tree"]);
+    let bundle_path = tmp.child("super.bundle");
+    git(
+        &super_work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+
+    // /v1/state omits run_capabilities; /v1/state?runs=1 advertises "submodules".
+    let (_s1, plain_state) = server.request("GET", "/v1/state", None);
+    assert!(!plain_state.contains("run_capabilities"), "{plain_state}");
+    let (_s2, runs_state) = server.request("GET", "/v1/state?runs=1", None);
+    let parsed_state: barge_machine::State = serde_json::from_str(&runs_state).unwrap();
+    assert!(
+        parsed_state
+            .run_capabilities
+            .iter()
+            .any(|cap| cap == "submodules"),
+        "{parsed_state:?}"
+    );
+
+    let repo = "https://example.invalid/nested-super.git";
+    let (up_status, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new("seed-nested-1", repo, Some(base64::encode(&bundle)), None),
+    );
+    assert_eq!(up_status, 200);
+
+    let fixture_stub = GitFixture {
+        _temp: TempDir::new("stub").unwrap(),
+        dir: super_work.clone(),
+        head: super_head.clone(),
+        tree: super_tree.clone(),
+        bundle: bundle.clone(),
+    };
+    let mut request = sleep_run("nested-sub-1", repo, &fixture_stub, 0, 30_000);
+    request.version = RunVersion::V2;
+    request.submodules = Some(SubmoduleMode::Checkout);
+    request.command = shell_argv(&format!(
+        r#"
+test "$(cat app.txt)" = "from-super"
+test "$(cat ext/mid/mid.txt)" = "from-mid"
+test "$(cat ext/mid/vendor/leaf/leaf.txt)" = "from-leaf"
+test "$(git -C ext/mid rev-parse HEAD)" = "{mid_head}"
+test "$(git -C ext/mid/vendor/leaf rev-parse HEAD)" = "{leaf_head}"
+"#
+    ));
+    let result = run_and_wait(&server, &request);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+
+    // Second commit removes `ext/mid`: reuses same warm slot and cleans nested `.git`.
+    git(&super_work, &["rm", "-f", "ext/mid", ".gitmodules"]);
+    git(&super_work, &["commit", "-m", "drop submodule", "--quiet"]);
+    let super_head2 = git_out(&super_work, &["rev-parse", "HEAD"]);
+    let super_tree2 = git_out(&super_work, &["write-tree"]);
+    let bundle2_path = tmp.child("super2.bundle");
+    git(
+        &super_work,
+        &["bundle", "create", bundle2_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle2 = fs::read(&bundle2_path).unwrap();
+    let (up2, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new("seed-nested-2", repo, Some(base64::encode(&bundle2)), None),
+    );
+    assert_eq!(up2, 200);
+    let mut req2 = RunStartRequest::new(
+        "nested-sub-2",
+        repo,
+        &super_head2,
+        &super_tree2,
+        shell_argv("test ! -e ext/mid && test ! -e .gitmodules"),
+        BTreeMap::new(),
+        30_000,
+        0,
+        request.owner.clone(),
+    );
+    req2.version = RunVersion::V2;
+    req2.submodules = None;
+    let res2 = run_and_wait(&server, &req2);
+    assert_eq!(res2.outcome, RunOutcome::Exited { code: 0 }, "{res2:?}");
+}
+
+#[test]
+fn v2_submodules_missing_commit_exceeded_cap_relative_url_and_depth_cap_behave_cleanly() {
+    let tmp = TempDir::new("barged-submodules-errors").unwrap();
+    let home = tmp.child("host-home");
+    fs::create_dir_all(&home).unwrap();
+    let host_env = HostEnv {
+        home: home.clone(),
+        path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        user: "tester".to_string(),
+        transient_units: false,
+    };
+
+    // 1. Missing commit fails cleanly at Preparing naming path and URL.
+    {
+        let server = TestServer::start(true, 60, Some(host_env.clone()));
+        let (sub_work, sub_bare, _) =
+            build_sub_fixture(tmp.path(), "missing-sub", &[("f.txt", "v1\n")], &[]);
+        let sub_url = format!("file://{}", sub_bare.display());
+        // Add an unpushed commit in sub_work, and reference it in super.
+        fs::write(sub_work.join("f.txt"), "unpushed\n").unwrap();
+        git(&sub_work, &["add", "f.txt"]);
+        git(&sub_work, &["commit", "-m", "unpushed", "--quiet"]);
+        let unpushed_oid = git_out(&sub_work, &["rev-parse", "HEAD"]);
+
+        let (super_work, _, _) =
+            build_sub_fixture(tmp.path(), "super-miss", &[("a.txt", "a\n")], &[]);
+        git_file_sub(
+            &super_work,
+            &["submodule", "add", "--quiet", &sub_url, "sub/missing"],
+        );
+        git(
+            &super_work,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{unpushed_oid},sub/missing"),
+            ],
+        );
+        git(&super_work, &["commit", "-m", "missing oid", "--quiet"]);
+        let head = git_out(&super_work, &["rev-parse", "HEAD"]);
+        let tree = git_out(&super_work, &["write-tree"]);
+        let bundle_path = tmp.child("miss.bundle");
+        git(
+            &super_work,
+            &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+        );
+        let repo = "https://example.invalid/super-miss.git";
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(
+                "seed-miss",
+                repo,
+                Some(base64::encode(&fs::read(&bundle_path).unwrap())),
+                None,
+            ),
+        );
+        let mut req = RunStartRequest::new(
+            "run-miss",
+            repo,
+            &head,
+            &tree,
+            shell_argv("false"),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-miss".into()),
+        );
+        req.version = RunVersion::V2;
+        req.submodules = Some(SubmoduleMode::Checkout);
+        let result = run_and_wait(&server, &req);
+        match &result.outcome {
+            RunOutcome::Infrastructure { stage, reason } => {
+                assert_eq!(*stage, RunStage::Preparing);
+                assert!(reason.contains("sub/missing"), "{reason}");
+                assert!(reason.contains(&sub_url), "{reason}");
+            }
+            other => panic!("expected Preparing failure, got {other:?}"),
+        }
+    }
+
+    // 2. Exceeding max_submodule_bytes fails cleanly at Preparing naming path and URL.
+    {
+        let server = TestServer::start_with_run_config(
+            RunsConfig {
+                enabled: true,
+                mode: Some(RunMode::Managed),
+                volume: Some("Builds".to_string()),
+                max_submodule_bytes: 64,
+                ..RunsConfig::default()
+            },
+            Some(host_env.clone()),
+            Arc::new(NoPower),
+            None,
+        );
+        let big_payload = "x".repeat(4096);
+        let (_, big_bare, _) =
+            build_sub_fixture(tmp.path(), "big-sub", &[("big.txt", &big_payload)], &[]);
+        let big_url = format!("file://{}", big_bare.display());
+        let (super_work, _, _) = build_sub_fixture(
+            tmp.path(),
+            "super-cap",
+            &[("root.txt", "ok\n")],
+            &[("deps/big", &big_url)],
+        );
+        let head = git_out(&super_work, &["rev-parse", "HEAD"]);
+        let tree = git_out(&super_work, &["write-tree"]);
+        let bundle_path = tmp.child("cap.bundle");
+        git(
+            &super_work,
+            &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+        );
+        let repo = "https://example.invalid/super-cap.git";
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(
+                "seed-cap",
+                repo,
+                Some(base64::encode(&fs::read(&bundle_path).unwrap())),
+                None,
+            ),
+        );
+        let mut req = RunStartRequest::new(
+            "run-cap",
+            repo,
+            &head,
+            &tree,
+            shell_argv("false"),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-cap".into()),
+        );
+        req.version = RunVersion::V2;
+        req.submodules = Some(SubmoduleMode::Checkout);
+        let result = run_and_wait(&server, &req);
+        match &result.outcome {
+            RunOutcome::Infrastructure { stage, reason } => {
+                assert_eq!(*stage, RunStage::Preparing);
+                assert!(reason.contains("deps/big"), "{reason}");
+                assert!(reason.contains(&big_url), "{reason}");
+                assert!(reason.contains("max_submodule_bytes"), "{reason}");
+            }
+            other => panic!("expected cap failure, got {other:?}"),
+        }
+    }
+
+    // 3. Relative URL: fails on non-network source.repo naming submodule, succeeds on network source.repo.
+    {
+        let rel_remotes = tmp.child("rel-remotes");
+        let (_, rel_bare, rel_head) =
+            build_sub_fixture(&rel_remotes, "rel-sub", &[("rel.txt", "relative\n")], &[]);
+        let rel_abs_url = format!("file://{}", rel_bare.display());
+        let (super_work, _, _) = build_sub_fixture(
+            tmp.path(),
+            "super-rel",
+            &[("root.txt", "root\n")],
+            &[("vendor/rel", &rel_abs_url)],
+        );
+        git(
+            &super_work,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "submodule.vendor/rel.url",
+                "../rel-sub.git",
+            ],
+        );
+        git(&super_work, &["add", ".gitmodules"]);
+        git(
+            &super_work,
+            &["commit", "-m", "use relative url", "--quiet"],
+        );
+        let head = git_out(&super_work, &["rev-parse", "HEAD"]);
+        let tree = git_out(&super_work, &["write-tree"]);
+        let bundle_path = tmp.child("rel.bundle");
+        git(
+            &super_work,
+            &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+        );
+        let bundle = fs::read(&bundle_path).unwrap();
+
+        fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[url \"file://{}/\"]\n\tinsteadOf = https://example.invalid/team/\n",
+                rel_remotes.display()
+            ),
+        )
+        .unwrap();
+        let server = TestServer::start(true, 60, Some(host_env.clone()));
+
+        // Local/non-network repo fails naming the submodule.
+        let local_repo = super_work.to_string_lossy().into_owned();
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(
+                "seed-rel-bad",
+                &local_repo,
+                Some(base64::encode(&bundle)),
+                None,
+            ),
+        );
+        let mut bad_req = RunStartRequest::new(
+            "run-rel-bad",
+            &local_repo,
+            &head,
+            &tree,
+            shell_argv("false"),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-rel".into()),
+        );
+        bad_req.version = RunVersion::V2;
+        bad_req.submodules = Some(SubmoduleMode::Checkout);
+        let bad_res = run_and_wait(&server, &bad_req);
+        match &bad_res.outcome {
+            RunOutcome::Infrastructure { stage, reason } => {
+                assert_eq!(*stage, RunStage::Preparing);
+                assert!(reason.contains("vendor/rel"), "{reason}");
+            }
+            other => panic!("expected relative URL failure on non-network repo, got {other:?}"),
+        }
+
+        // Network repo resolves ../rel-sub.git to https://example.invalid/team/rel-sub.git.
+        let net_repo = "https://example.invalid/team/super.git";
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new("seed-rel-ok", net_repo, Some(base64::encode(&bundle)), None),
+        );
+        let mut ok_req = RunStartRequest::new(
+            "run-rel-ok",
+            net_repo,
+            &head,
+            &tree,
+            shell_argv(&format!(
+                "test \"$(cat vendor/rel/rel.txt)\" = relative && test \"$(git -C vendor/rel rev-parse HEAD)\" = \"{rel_head}\""
+            )),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-rel-ok".into()),
+        );
+        ok_req.version = RunVersion::V2;
+        ok_req.submodules = Some(SubmoduleMode::Checkout);
+        let ok_res = run_and_wait(&server, &ok_req);
+        assert_eq!(ok_res.outcome, RunOutcome::Exited { code: 0 }, "{ok_res:?}");
+    }
+
+    // 4. Depth cap: depth 4 succeeds, depth 5 fails cleanly at Preparing.
+    {
+        let server = TestServer::start(true, 60, Some(host_env));
+        let (_, l5_bare, _) = build_sub_fixture(tmp.path(), "d5", &[("d.txt", "5\n")], &[]);
+        let (_, l4_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "d4",
+            &[("d.txt", "4\n")],
+            &[("n5", &format!("file://{}", l5_bare.display()))],
+        );
+        let (_, l3_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "d3",
+            &[("d.txt", "3\n")],
+            &[("n4", &format!("file://{}", l4_bare.display()))],
+        );
+        let (_, l2_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "d2",
+            &[("d.txt", "2\n")],
+            &[("n3", &format!("file://{}", l3_bare.display()))],
+        );
+        let (_, l1_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "d1",
+            &[("d.txt", "1\n")],
+            &[("n2", &format!("file://{}", l2_bare.display()))],
+        );
+
+        // Superproject at depth 4 (super -> n1 -> n2 -> n3 -> n4, where l4 omits n5? Build fresh l4-leaf).
+        let (_, k4_bare, _) = build_sub_fixture(tmp.path(), "k4", &[("d.txt", "k4\n")], &[]);
+        let (_, k3_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "k3",
+            &[("d.txt", "k3\n")],
+            &[("n4", &format!("file://{}", k4_bare.display()))],
+        );
+        let (_, k2_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "k2",
+            &[("d.txt", "k2\n")],
+            &[("n3", &format!("file://{}", k3_bare.display()))],
+        );
+        let (_, k1_bare, _) = build_sub_fixture(
+            tmp.path(),
+            "k1",
+            &[("d.txt", "k1\n")],
+            &[("n2", &format!("file://{}", k2_bare.display()))],
+        );
+        let (ok4_work, _, _) = build_sub_fixture(
+            tmp.path(),
+            "super-d4",
+            &[("d.txt", "s4\n")],
+            &[("n1", &format!("file://{}", k1_bare.display()))],
+        );
+        let ok4_head = git_out(&ok4_work, &["rev-parse", "HEAD"]);
+        let ok4_tree = git_out(&ok4_work, &["write-tree"]);
+        let ok4_bundle = tmp.child("d4.bundle");
+        git(
+            &ok4_work,
+            &["bundle", "create", ok4_bundle.to_str().unwrap(), "HEAD"],
+        );
+        let repo4 = "https://example.invalid/depth4.git";
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(
+                "seed-d4",
+                repo4,
+                Some(base64::encode(&fs::read(&ok4_bundle).unwrap())),
+                None,
+            ),
+        );
+        let mut req4 = RunStartRequest::new(
+            "run-d4",
+            repo4,
+            &ok4_head,
+            &ok4_tree,
+            shell_argv("test \"$(cat n1/n2/n3/n4/d.txt)\" = k4"),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-d4".into()),
+        );
+        req4.version = RunVersion::V2;
+        req4.submodules = Some(SubmoduleMode::Checkout);
+        let res4 = run_and_wait(&server, &req4);
+        assert_eq!(res4.outcome, RunOutcome::Exited { code: 0 }, "{res4:?}");
+
+        // Depth 5 fails.
+        let (bad5_work, _, _) = build_sub_fixture(
+            tmp.path(),
+            "super-d5",
+            &[("d.txt", "s5\n")],
+            &[("n1", &format!("file://{}", l1_bare.display()))],
+        );
+        let bad5_head = git_out(&bad5_work, &["rev-parse", "HEAD"]);
+        let bad5_tree = git_out(&bad5_work, &["write-tree"]);
+        let bad5_bundle = tmp.child("d5.bundle");
+        git(
+            &bad5_work,
+            &["bundle", "create", bad5_bundle.to_str().unwrap(), "HEAD"],
+        );
+        let repo5 = "https://example.invalid/depth5.git";
+        server.post_json(
+            "/v1/runs/upload",
+            &RunUploadRequest::new(
+                "seed-d5",
+                repo5,
+                Some(base64::encode(&fs::read(&bad5_bundle).unwrap())),
+                None,
+            ),
+        );
+        let mut req5 = RunStartRequest::new(
+            "run-d5",
+            repo5,
+            &bad5_head,
+            &bad5_tree,
+            shell_argv("false"),
+            BTreeMap::new(),
+            30_000,
+            0,
+            RunOwner::Worktree("wt-d5".into()),
+        );
+        req5.version = RunVersion::V2;
+        req5.submodules = Some(SubmoduleMode::Checkout);
+        let res5 = run_and_wait(&server, &req5);
+        match &res5.outcome {
+            RunOutcome::Infrastructure { stage, reason } => {
+                assert_eq!(*stage, RunStage::Preparing);
+                assert!(reason.contains("nesting depth of 4"), "{reason}");
+                assert!(reason.contains("n5"), "{reason}");
+            }
+            other => panic!("expected depth limit failure, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn v1_refuses_submodules_and_unknown_wire_fields_fail_deserialization() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OlderDaemonStartSubset {
+        schema: String,
+        request_id: String,
+    }
+
+    // Simulates an older daemon's strict `deny_unknown_fields` parser refusing `"submodules"`.
+    assert!(serde_json::from_str::<OlderDaemonStartSubset>(
+        r#"{"schema":"barge.run-start/1","request_id":"r1","submodules":"checkout"}"#,
+    )
+    .is_err());
+
+    let server = TestServer::start(true, 60, None);
+    let mut start = serde_json::to_value(RunStartRequest::new(
+        "v1-sub-refuse",
+        "https://example.invalid/r.git",
+        "0123456789abcdef0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef01234567",
+        vec!["true".into()],
+        BTreeMap::new(),
+        10_000,
+        0,
+        RunOwner::Worktree("wt".into()),
+    ))
+    .unwrap();
+    start["submodules"] = serde_json::json!("checkout");
+    let (status, body) = server.post_json("/v1/runs/start", &start);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("version 2"), "{body}");
+}
+
+#[test]
+fn v2_submodules_duplicate_url_and_ancestor_repeat_do_not_deadlock() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-dup").unwrap();
+
+    // Shared repo with two distinct commits c1 and c2, plus a nested child referencing the same shared repo.
+    let shared_work = tmp.child("shared-work");
+    let shared_bare = tmp.child("shared.git");
+    fs::create_dir_all(&shared_work).unwrap();
+    git(&shared_work, &["init", "--quiet"]);
+    git(&shared_work, &["config", "user.name", "Test"]);
+    git(
+        &shared_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(shared_work.join("ver.txt"), "c1\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c1", "--quiet"]);
+    let c1 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    fs::write(shared_work.join("ver.txt"), "c2\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c2", "--quiet"]);
+    let c2 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    init_bare_mirror_from(&shared_work, &shared_bare);
+    let shared_url = format!("file://{}", shared_bare.display());
+
+    // Parent submodule (`outer.git`) that itself references `shared_url` at `c1`.
+    let outer_work = tmp.child("outer-work");
+    let outer_bare = tmp.child("outer.git");
+    fs::create_dir_all(&outer_work).unwrap();
+    git(&outer_work, &["init", "--quiet"]);
+    git(&outer_work, &["config", "user.name", "Test"]);
+    git(
+        &outer_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(outer_work.join("outer.txt"), "outer\n").unwrap();
+    git(&outer_work, &["add", "."]);
+    git(&outer_work, &["commit", "-m", "outer", "--quiet"]);
+    git_file_sub(
+        &outer_work,
+        &["submodule", "add", "--quiet", &shared_url, "inner"],
+    );
+    git(
+        &outer_work,
+        &["update-index", "--cacheinfo", &format!("160000,{c1},inner")],
+    );
+    git(&outer_work, &["commit", "-m", "add inner", "--quiet"]);
+    let outer_head = git_out(&outer_work, &["rev-parse", "HEAD"]);
+    init_bare_mirror_from(&outer_work, &outer_bare);
+    let outer_url = format!("file://{}", outer_bare.display());
+
+    // Superproject links shared_url twice (vendor/a at c1, vendor/b at c2) AND outer -> inner -> shared_url at c1.
+    let super_work = tmp.child("super-dup-work");
+    fs::create_dir_all(&super_work).unwrap();
+    git(&super_work, &["init", "--quiet"]);
+    git(&super_work, &["config", "user.name", "Test"]);
+    git(
+        &super_work,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    fs::write(super_work.join("root.txt"), "root\n").unwrap();
+    git(&super_work, &["add", "."]);
+    git(&super_work, &["commit", "-m", "root", "--quiet"]);
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &shared_url, "vendor/a"],
+    );
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &shared_url, "vendor/b"],
+    );
+    git_file_sub(
+        &super_work,
+        &["submodule", "add", "--quiet", &outer_url, "ext/outer"],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c1},vendor/a"),
+        ],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c2},vendor/b"),
+        ],
+    );
+    git(
+        &super_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{outer_head},ext/outer"),
+        ],
+    );
+    git(&super_work, &["commit", "-m", "subs", "--quiet"]);
+    let super_head = git_out(&super_work, &["rev-parse", "HEAD"]);
+    let super_tree = git_out(&super_work, &["write-tree"]);
+    let bundle_path = tmp.child("dup.bundle");
+    git(
+        &super_work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+
+    let repo = "https://example.invalid/dup-sub.git";
+    let (up_status, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new("seed-dup", repo, Some(base64::encode(&bundle)), None),
+    );
+    assert_eq!(up_status, 200);
+
+    let mut req = RunStartRequest::new(
+        "run-dup-sub",
+        repo,
+        &super_head,
+        &super_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat vendor/a/ver.txt)" = "c1"
+test "$(cat vendor/b/ver.txt)" = "c2"
+test "$(cat ext/outer/outer.txt)" = "outer"
+test "$(cat ext/outer/inner/ver.txt)" = "c1"
+test "$(git -C vendor/a rev-parse HEAD)" = "{c1}"
+test "$(git -C vendor/b rev-parse HEAD)" = "{c2}"
+test "$(git -C ext/outer/inner rev-parse HEAD)" = "{c1}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-dup".into()),
+    );
+    req.version = RunVersion::V2;
+    req.submodules = Some(SubmoduleMode::Checkout);
+    let result = run_and_wait(&server, &req);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+
+    // Also test direct ancestor URL repeat: a submodule pointing at the SAME normalized URL as super.
+    let (self_sub_work, self_sub_bare, c_self) =
+        build_sub_fixture(tmp.path(), "self-repeat", &[("s.txt", "ancestor\n")], &[]);
+    let self_url = format!("file://{}", self_sub_bare.display());
+    git_file_sub(
+        &self_sub_work,
+        &["submodule", "add", "--quiet", &self_url, "self_child"],
+    );
+    git(
+        &self_sub_work,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{c_self},self_child"),
+        ],
+    );
+    git(&self_sub_work, &["commit", "-m", "self repeat", "--quiet"]);
+    let self_head = git_out(&self_sub_work, &["rev-parse", "HEAD"]);
+    let self_tree = git_out(&self_sub_work, &["write-tree"]);
+    let self_bundle_path = tmp.child("self.bundle");
+    git(
+        &self_sub_work,
+        &[
+            "bundle",
+            "create",
+            self_bundle_path.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let self_bundle = fs::read(&self_bundle_path).unwrap();
+    let (up_self, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-self",
+            &self_url,
+            Some(base64::encode(&self_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_self, 200);
+    let mut req_self = RunStartRequest::new(
+        "run-self-repeat",
+        &self_url,
+        &self_head,
+        &self_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat self_child/s.txt)" = "ancestor"
+test "$(git -C self_child rev-parse HEAD)" = "{c_self}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-self".into()),
+    );
+    req_self.version = RunVersion::V2;
+    req_self.submodules = Some(SubmoduleMode::Checkout);
+    let res_self = run_and_wait(&server, &req_self);
+    assert_eq!(
+        res_self.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{res_self:?}"
+    );
+}
+
+#[test]
+fn v1_runs_preserve_git_config_count_and_untracked_nested_repos() {
+    let server = TestServer::start(true, 60, None);
+    let fixture = GitFixture::new(&[("a.txt", "hello\n")]);
+    let repo = "https://example.invalid/v1-unchanged.git";
+    upload_bundle(&server, "seed-v1-unchanged", repo, &fixture);
+
+    // First v1 run creates an untracked nested git repository in the slot checkout
+    // and checks that GIT_CONFIG_COUNT has only the single rewrite pass (2 entries).
+    let mut r1 = sleep_run("v1-check-1", repo, &fixture, 0, 15_000);
+    r1.command = shell_argv(
+        r#"
+test "$GIT_CONFIG_COUNT" = "2"
+test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
+git init --quiet nested_untracked
+printf 'keep\n' > nested_untracked/keep.txt
+"#,
+    );
+    let res1 = run_and_wait(&server, &r1);
+    assert_eq!(res1.outcome, RunOutcome::Exited { code: 0 }, "{res1:?}");
+
+    // Second v1 run on the same warm slot uses `git clean -fdx` (not `-ffdx`),
+    // so `nested_untracked/` and its contents survive across slot reset.
+    let mut r2 = sleep_run("v1-check-2", repo, &fixture, 0, 15_000);
+    r2.command = shell_argv(
+        r#"
+test "$GIT_CONFIG_COUNT" = "2"
+test "$(cat nested_untracked/keep.txt)" = "keep"
+"#,
+    );
+    let res2 = run_and_wait(&server, &r2);
+    assert_eq!(res2.outcome, RunOutcome::Exited { code: 0 }, "{res2:?}");
+}
+
+fn build_super_repo_with_subs(
+    root: &Path,
+    name: &str,
+    submodules: &[(&str, &str, &str)],
+) -> (String, String, Vec<u8>) {
+    let work = root.join(format!("{name}-work"));
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "--quiet"]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.invalid"]);
+    fs::write(work.join("root.txt"), format!("{name}\n")).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "root", "--quiet"]);
+    for &(url, path, commit) in submodules {
+        git_file_sub(&work, &["submodule", "add", "--quiet", url, path]);
+        git(
+            &work,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{commit},{path}"),
+            ],
+        );
+    }
+    git(&work, &["commit", "-m", "add submodules", "--quiet"]);
+    let head = git_out(&work, &["rev-parse", "HEAD"]);
+    let tree = git_out(&work, &["write-tree"]);
+    let bundle_path = root.join(format!("{name}.bundle"));
+    git(
+        &work,
+        &["bundle", "create", bundle_path.to_str().unwrap(), "HEAD"],
+    );
+    let bundle = fs::read(&bundle_path).unwrap();
+    (head, tree, bundle)
+}
+
+#[test]
+fn v2_submodules_shared_mirror_contention_respects_budget_and_cancel() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-contention").unwrap();
+
+    // Secondary mirror fetched and held by Beta/Gamma BEFORE contending on `shared_url`,
+    // proving held shared locks are dropped prior to polling Exclusive and re-acquired cleanly.
+    let (other_work, other_bare, o1) =
+        build_sub_fixture(tmp.path(), "other", &[("o.txt", "o1\n")], &[]);
+    let other_url = format!("file://{}", other_bare.display());
+
+    // Primary shared submodule starting with only `c1`.
+    let (shared_work, shared_bare, c1) =
+        build_sub_fixture(tmp.path(), "shared", &[("ver.txt", "c1\n")], &[]);
+    let shared_url = format!("file://{}", shared_bare.display());
+
+    let (alpha_head, alpha_tree, alpha_bundle) =
+        build_super_repo_with_subs(tmp.path(), "alpha", &[(&shared_url, "sub", &c1)]);
+    let alpha_repo = "https://example.invalid/alpha-contention.git";
+    let (up_alpha, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-alpha-contention",
+            alpha_repo,
+            Some(base64::encode(&alpha_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_alpha, 200);
+
+    let started_marker = tmp.child("alpha.started");
+    let release_marker = tmp.child("alpha.release");
+
+    let mut alpha_req = RunStartRequest::new(
+        "run-alpha-contention",
+        alpha_repo,
+        &alpha_head,
+        &alpha_tree,
+        shell_argv(&format!(
+            r#"
+touch "{started}"
+while [ ! -f "{release}" ]; do
+    sleep 0.05
+done
+test "$(cat sub/ver.txt)" = "c1"
+"#,
+            started = started_marker.display(),
+            release = release_marker.display(),
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-alpha".into()),
+    );
+    alpha_req.version = RunVersion::V2;
+    alpha_req.submodules = Some(SubmoduleMode::Checkout);
+    let (alpha_start_status, alpha_start_body) = server.post_json("/v1/runs/start", &alpha_req);
+    assert_eq!(alpha_start_status, 202, "{alpha_start_body}");
+
+    // Deterministically wait until Alpha holds `Mode::Shared` on `shared_url` and is executing.
+    let marker_deadline = Instant::now() + Duration::from_secs(15);
+    while !started_marker.exists() {
+        assert!(
+            Instant::now() < marker_deadline,
+            "timed out waiting for Alpha started marker"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Add `c2` to `shared_url` now so Beta/Gamma cannot reuse `c1` and must try an exclusive fetch.
+    fs::write(shared_work.join("ver.txt"), "c2\n").unwrap();
+    git(&shared_work, &["add", "."]);
+    git(&shared_work, &["commit", "-m", "c2", "--quiet"]);
+    let c2 = git_out(&shared_work, &["rev-parse", "HEAD"]);
+    let shared_branch = git_out(&shared_work, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &shared_work,
+        &[
+            "push",
+            "--quiet",
+            shared_bare.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{shared_branch}"),
+        ],
+    );
+
+    let (beta_head, beta_tree, beta_bundle) = build_super_repo_with_subs(
+        tmp.path(),
+        "beta",
+        &[(&other_url, "other", &o1), (&shared_url, "sub", &c2)],
+    );
+    let beta_repo = "https://example.invalid/beta-contention.git";
+    let (up_beta, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-beta-contention",
+            beta_repo,
+            Some(base64::encode(&beta_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_beta, 200);
+
+    // Run Beta on slot 1 with a short budget: it must expire promptly instead of blocking
+    // behind Alpha's Mode::Shared mirror hold.
+    let mut beta_req = RunStartRequest::new(
+        "run-beta-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        2_000,
+        1,
+        RunOwner::Worktree("wt-beta".into()),
+    );
+    beta_req.version = RunVersion::V2;
+    beta_req.submodules = Some(SubmoduleMode::Checkout);
+    let beta_started = Instant::now();
+    let beta_result = run_and_wait(&server, &beta_req);
+    assert_eq!(
+        beta_result.outcome,
+        RunOutcome::BudgetExpired,
+        "{beta_result:?}"
+    );
+    assert!(
+        beta_started.elapsed() < Duration::from_secs(10),
+        "Beta blocked past its 2s budget: {:?}",
+        beta_started.elapsed()
+    );
+    assert!(!release_marker.exists());
+
+    // Run Gamma on slot 2 with a long budget: cancelling while waiting on the mirror must win
+    // immediately rather than hanging in blocking flock.
+    let mut gamma_req = RunStartRequest::new(
+        "run-gamma-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        30_000,
+        2,
+        RunOwner::Worktree("wt-gamma".into()),
+    );
+    gamma_req.version = RunVersion::V2;
+    gamma_req.submodules = Some(SubmoduleMode::Checkout);
+    let (gamma_start_status, gamma_start_body) = server.post_json("/v1/runs/start", &gamma_req);
+    assert_eq!(gamma_start_status, 202, "{gamma_start_body}");
+    thread::sleep(Duration::from_millis(200));
+    let gamma_started = Instant::now();
+    let (cancel_status, cancel_body) =
+        server.request("POST", "/v1/runs/run-gamma-contention/cancel", None);
+    assert_eq!(cancel_status, 200, "{cancel_body}");
+    let gamma_result = server.wait_for_result("run-gamma-contention");
+    assert_eq!(
+        gamma_result.outcome,
+        RunOutcome::Cancelled,
+        "{gamma_result:?}"
+    );
+    assert!(
+        gamma_started.elapsed() < Duration::from_secs(10),
+        "Gamma took too long to cancel while waiting on mirror: {:?}",
+        gamma_started.elapsed()
+    );
+
+    // While Alpha still holds `shared_url`, push `o2` to `other_url` and run Delta needing
+    // Mode::Exclusive(`other_url`), proving Beta and Gamma did not leak `Shared(other_url)`.
+    fs::write(other_work.join("o.txt"), "o2\n").unwrap();
+    git(&other_work, &["add", "."]);
+    git(&other_work, &["commit", "-m", "o2", "--quiet"]);
+    let o2 = git_out(&other_work, &["rev-parse", "HEAD"]);
+    let other_branch = git_out(&other_work, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(
+        &other_work,
+        &[
+            "push",
+            "--quiet",
+            other_bare.to_str().unwrap(),
+            &format!("HEAD:refs/heads/{other_branch}"),
+        ],
+    );
+    let (delta_head, delta_tree, delta_bundle) =
+        build_super_repo_with_subs(tmp.path(), "delta", &[(&other_url, "other", &o2)]);
+    let delta_repo = "https://example.invalid/delta-contention.git";
+    let (up_delta, _) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-delta-contention",
+            delta_repo,
+            Some(base64::encode(&delta_bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_delta, 200);
+    let mut delta_req = RunStartRequest::new(
+        "run-delta-contention",
+        delta_repo,
+        &delta_head,
+        &delta_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat other/o.txt)" = "o2"
+test "$(git -C other rev-parse HEAD)" = "{o2}"
+"#
+        )),
+        BTreeMap::new(),
+        15_000,
+        3,
+        RunOwner::Worktree("wt-delta".into()),
+    );
+    delta_req.version = RunVersion::V2;
+    delta_req.submodules = Some(SubmoduleMode::Checkout);
+    let delta_result = run_and_wait(&server, &delta_req);
+    assert_eq!(
+        delta_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{delta_result:?}"
+    );
+
+    // Release Alpha and verify Alpha finishes 0, then retry Beta and verify both mirrors succeed.
+    fs::write(&release_marker, b"go\n").unwrap();
+    let alpha_result = server.wait_for_result("run-alpha-contention");
+    assert_eq!(
+        alpha_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{alpha_result:?}"
+    );
+
+    let mut beta_retry_req = RunStartRequest::new(
+        "run-beta-retry-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv(&format!(
+            r#"
+test "$(cat other/o.txt)" = "o1"
+test "$(cat sub/ver.txt)" = "c2"
+test "$(git -C sub rev-parse HEAD)" = "{c2}"
+"#
+        )),
+        BTreeMap::new(),
+        30_000,
+        1,
+        RunOwner::Worktree("wt-beta".into()),
+    );
+    beta_retry_req.version = RunVersion::V2;
+    beta_retry_req.submodules = Some(SubmoduleMode::Checkout);
+    let beta_retry_result = run_and_wait(&server, &beta_retry_req);
+    assert_eq!(
+        beta_retry_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{beta_retry_result:?}"
+    );
+}
+
+#[test]
+fn v2_submodules_cwd_resolves_inside_materialised_submodule_and_refuses_missing() {
+    let server = TestServer::start(true, 60, None);
+    let tmp = TempDir::new("barged-submodules-cwd").unwrap();
+
+    let (_sub_work, sub_bare, c_sub) = build_sub_fixture(
+        tmp.path(),
+        "sub-cwd",
+        &[("pkg/hello.txt", "from-sub\n")],
+        &[],
+    );
+    let sub_url = format!("file://{}", sub_bare.display());
+
+    let (head, tree, bundle) = build_super_repo_with_subs(
+        tmp.path(),
+        "super-sub-cwd",
+        &[(&sub_url, "vendor/x", &c_sub)],
+    );
+    let repo = "https://example.invalid/super-sub-cwd.git";
+    let (up_status, up_body) = server.post_json(
+        "/v1/runs/upload",
+        &RunUploadRequest::new(
+            "seed-super-sub-cwd",
+            repo,
+            Some(base64::encode(&bundle)),
+            None,
+        ),
+    );
+    assert_eq!(up_status, 200, "{up_body}");
+
+    let mut ok_req = RunStartRequest::new(
+        "run-sub-cwd-ok",
+        repo,
+        &head,
+        &tree,
+        shell_argv(
+            r#"
+set -eu
+test "$(cat hello.txt)" = "from-sub"
+test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/vendor/x/pkg" && pwd -P)"
+test -f "$BARGE_WORK_DIR/prep.mark"
+"#,
+        ),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-sub-cwd".into()),
+    );
+    ok_req.version = RunVersion::V2;
+    ok_req.submodules = Some(SubmoduleMode::Checkout);
+    ok_req.cwd = Some("vendor/x/pkg".to_owned());
+    ok_req.prepare = Some(shell_argv(
+        r#"
+set -eu
+test "$(cat hello.txt)" = "from-sub"
+test "$(pwd -P)" = "$(cd "$BARGE_WORK_DIR/vendor/x/pkg" && pwd -P)"
+touch "$BARGE_WORK_DIR/prep.mark"
+"#,
+    ));
+    let ok_result = run_and_wait(&server, &ok_req);
+    assert_eq!(
+        ok_result.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{ok_result:?}"
+    );
+
+    let mut missing_req = RunStartRequest::new(
+        "run-sub-cwd-missing",
+        repo,
+        &head,
+        &tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-sub-cwd".into()),
+    );
+    missing_req.version = RunVersion::V2;
+    missing_req.submodules = Some(SubmoduleMode::Checkout);
+    missing_req.cwd = Some("vendor/missing".to_owned());
+    let missing_result = run_and_wait(&server, &missing_req);
+    assert!(
+        matches!(
+            missing_result.outcome,
+            RunOutcome::Infrastructure {
+                stage: RunStage::Preparing,
+                ref reason,
+            } if reason.contains("cwd")
+        ),
+        "expected Preparing cwd failure after submodule materialisation, got {missing_result:?}"
     );
 }

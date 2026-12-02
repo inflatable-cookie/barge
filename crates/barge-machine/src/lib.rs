@@ -40,10 +40,11 @@ pub use seal::{
     SEAL_PURPOSE_RUN_SECRETS,
 };
 pub use secrets::{
-    default_relay_hosts, extract_repo_host, parse_git_credential_fill, validate_secret_env_name,
-    validate_secret_file_name, EffectiveGitRelay, GitCredentialFiller, RelayedGitCredential,
-    ResolvedSecret, SecretEntry, SecretPresentation, SecretResolver, SecretSource, SecretsConfig,
-    SystemGitCredentialFiller, SystemSecretResolver, SECRET_COMMAND_TIMEOUT,
+    default_relay_hosts, extract_repo_host, parse_git_credential_fill, validate_host,
+    validate_secret_env_name, validate_secret_file_name, EffectiveGitRelay, GitCredentialFiller,
+    RelayedGitCredential, ResolvedSecret, SecretEntry, SecretPresentation, SecretResolver,
+    SecretSource, SecretsConfig, SystemGitCredentialFiller, SystemSecretResolver,
+    SECRET_COMMAND_TIMEOUT,
 };
 
 /// Endpoint, metadata schema and limits shared by the binary upload peers.
