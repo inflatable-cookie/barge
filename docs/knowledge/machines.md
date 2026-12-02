@@ -432,7 +432,7 @@ platform runs and execute commands it is sent, strictly within these limits:
   keeping the binary upload endpoint available for bundles and gzip archives.
   Temporary upload and validation files use the run volume.
 - **Run image:** on managed Linux machines, optional `runs.image` names a local Podman image (such as
-  `localhost/barge-run:fedora45`, built from
+  `localhost/barge-run:ubuntu24.04`, built from
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the

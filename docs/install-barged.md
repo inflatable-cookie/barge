@@ -227,7 +227,7 @@ needs read access to the image build context.
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
-  podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+  podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
 sudo systemctl --user --machine=barge@.host daemon-reload
 sudo systemctl --user --machine=barge@.host enable --now barged
 sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
@@ -406,11 +406,11 @@ in `runs.env`. Callers can set `CARGO_TARGET_DIR` on v2 requests.
 ### Optional: containerized remote runs (`runs.image`)
 
 On managed Linux hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
-headers, build the reference Podman image from the repository and point
-`runs.image` at it:
+headers or JS tooling, build the Ubuntu 24.04 LTS reference Podman image from
+the repository and point `runs.image` at it:
 
 ```sh
-podman build -t localhost/barge-run:fedora45 packaging/barged/run-image
+podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
 ```
 
 The reference image leaves Rust installation to the operator. For v1,
@@ -457,8 +457,9 @@ files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
 `SIGTERM`/`SIGINT` across startup and forwards them to the command's process
 group so runs work in any Linux image (even shell-less or `FROM scratch`
 images). Add
-`"image": "localhost/barge-run:fedora45"` inside the `"runs"` block of
-`~/.config/barged/config.json`. At startup `barged` checks
+`"image": "localhost/barge-run:ubuntu24.04"` inside the `"runs"` block of
+`~/.config/barged/config.json` (after validating the image with a canary run if
+upgrading from an older tag). At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.
 
 `barged` does not run podman inside its own sandbox. Each podman call starts as
@@ -488,8 +489,14 @@ systemctl --user restart barged
 ```
 
 Replace `/path/to/barge-volume` with the mount point of the volume named in
-`runs.volume`. To update the image later, rebuild with `podman build` and
-restart `barged` so `/v1/state` reports the new image ID.
+`runs.volume`. To update the image later, rebuild with `--pull=newer --no-cache`
+(under the `barge` account on a managed install) and restart `barged` so
+`/v1/state` reports the new image ID:
+
+```sh
+podman build --pull=newer --no-cache -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
+systemctl --user restart barged
+```
 
 ### Private Git dependencies and run secrets
 
