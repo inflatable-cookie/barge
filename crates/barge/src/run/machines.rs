@@ -248,7 +248,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         );
         let live_states = placement::sample_remotes(&to_probe, probe);
@@ -284,7 +283,6 @@ impl Barge {
         request: &RunRequest,
         probe: &dyn RemoteStateProbe,
     ) -> Result<BTreeMap<String, RemoteLiveState>> {
-        let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
         let state = self.state_dir();
         let targets = Targets::read(state)?;
         let records = MachineState::read(state)?;
@@ -292,7 +290,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         );
         Ok(placement::sample_remotes(&to_probe, probe))
@@ -423,7 +420,6 @@ impl Barge {
             &records,
             targets.matching_remote(request),
             &request.needs,
-            has_cwd,
             request.submodules.is_some(),
         )
         .into_iter()

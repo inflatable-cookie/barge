@@ -117,6 +117,15 @@ impl Barge {
         })
     }
 
+    fn host_candidate(
+        request: &RunRequest,
+        targets: &super::targets::Targets,
+    ) -> Option<CandidateNote> {
+        targets
+            .host_display_candidate()
+            .or_else(|| targets.host_capability_candidate(&request.needs))
+    }
+
     fn display_placement<'a>(
         &self,
         request: &'a RunRequest,
@@ -125,9 +134,7 @@ impl Barge {
         probe: &dyn RemoteStateProbe,
     ) -> Result<DisplayPlacement<'a>> {
         let host = self.host_availability(request, targets, lock)?;
-        let host_candidate = targets
-            .host_display_candidate()
-            .or_else(|| targets.host_capability_candidate(&request.needs));
+        let host_candidate = Self::host_candidate(request, targets);
         let mut candidates: Vec<CandidateNote> = host_candidate.iter().cloned().collect();
         let mut remote = if request.fallback == super::Fallback::LocalOnly {
             None
@@ -196,32 +203,11 @@ impl Barge {
         let limit = wait.unwrap_or_default();
         let mut waiter = None;
         loop {
-            // Preview and reservation share a decision; the reservation rechecks under the account lock.
-            let placement = self.display_placement(request, &targets, lock, probe)?;
-            let mut candidates = match &placement {
-                DisplayPlacement::Host(candidates) => candidates.clone(),
-                DisplayPlacement::Remote(_, _, candidates)
-                | DisplayPlacement::Denied(_, candidates) => candidates.clone(),
-            };
-            let mut remote_full = candidates
-                .iter()
-                .any(|c| c.status == super::placement::CandidateStatus::Full);
-            if matches!(placement, DisplayPlacement::Host(_))
-                && (!remote_full || started.elapsed() >= limit)
-            {
-                if let Some(lease) = self.try_display_lease(request, lock)? {
-                    return Ok(Resolution::LocalDisplay {
-                        lease,
-                        why: "local display".to_owned(),
-                        candidates,
-                    });
-                }
-            }
-            let remote = if request.fallback == super::Fallback::LocalOnly {
-                None
-            } else {
-                Some(
-                    self.resolve_remote(
+            let mut candidates = Vec::new();
+            let mut remote_full = false;
+            if request.fallback != super::Fallback::LocalOnly {
+                let remote = self
+                    .resolve_remote(
                         request,
                         &mut targets,
                         Duration::ZERO,
@@ -229,44 +215,42 @@ impl Barge {
                         probe,
                         false,
                     )?
-                    .0,
-                )
-            };
-            if let Some(remote) = remote {
-                remote_full = matches!(
-                    remote.lease,
-                    Err(super::machine_state::Unavailable::Full { .. })
-                );
-                if started.elapsed() < limit {
-                    if let Err(super::machine_state::Unavailable::Full { machine }) = &remote.lease
-                    {
-                        super::wait::Waiter::report(
-                            &mut waiter,
-                            self.state_dir(),
-                            super::wait::Queue::Machine,
-                            machine,
-                            progress,
-                        );
-                    }
-                }
+                    .0;
                 candidates = remote.candidates;
-                if let Some(candidate) = targets
-                    .host_display_candidate()
-                    .or_else(|| targets.host_capability_candidate(&request.needs))
-                {
+                if let Some(candidate) = Self::host_candidate(request, &targets) {
                     candidates.push(candidate);
                 }
-                if let Ok((lease, why)) = remote.lease {
-                    return Ok(Resolution::Remote {
-                        lease,
-                        why,
-                        candidates,
-                    });
+                match remote.lease {
+                    Ok((lease, why)) => {
+                        return Ok(Resolution::Remote {
+                            lease,
+                            why,
+                            candidates,
+                        })
+                    }
+                    Err(super::machine_state::Unavailable::Full { machine }) => {
+                        remote_full = true;
+                        if started.elapsed() < limit {
+                            super::wait::Waiter::report(
+                                &mut waiter,
+                                self.state_dir(),
+                                super::wait::Queue::Machine,
+                                &machine,
+                                progress,
+                            );
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
-            // Another caller may take the chosen remote between preview and reservation.
-            // Retry the host under the account lock before denying or waiting.
-            if (!remote_full || started.elapsed() >= limit)
+            if request.fallback == super::Fallback::LocalOnly {
+                if let Some(candidate) = Self::host_candidate(request, &targets) {
+                    candidates.push(candidate);
+                }
+            }
+            // Only a full remote delays an otherwise available host.
+            let wait_for_remote = remote_full && started.elapsed() < limit;
+            if !wait_for_remote
                 && self.host_availability(request, &targets, lock)? == HostAvailability::Free
             {
                 if let Some(lease) = self.try_display_lease(request, lock)? {

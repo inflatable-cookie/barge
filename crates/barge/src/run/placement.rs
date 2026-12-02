@@ -252,7 +252,6 @@ pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
     needs: &Capabilities,
-    _has_cwd: bool,
     submodules: bool,
 ) -> Vec<String> {
     if !needs.labels.is_empty() || submodules {

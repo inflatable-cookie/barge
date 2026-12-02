@@ -138,7 +138,7 @@ and `remote_only` with `local` is denied as `fallback_forbidden`. Keep
 
 ## Resolution order
 
-Display requests prefer a matching remote display target with a free slot that passes live filters, including a sleeping target that execution wakes using its `wake_timeout_s`. If matching remote targets are full, resolution waits up to the capacity wait before using an unlocked host display. Held or filtered targets do not prevent host fallback. Preview reports the target currently chosen. A `display_only` target receives only display work. `local_only` considers only the host; `+remote` and `remote_only` exclude the host and local containers. `+remote` takes precedence over `local_allowed`; `local+remote` is invalid.
+Display placement probes eligible remote targets even when `cwd` is unset. Display requests prefer a matching remote display target with a free slot that passes live filters, including a sleeping target that execution wakes using its `wake_timeout_s`. If matching remote targets are full, resolution waits up to the capacity wait before using an unlocked host display. Held or filtered targets do not prevent host fallback. Preview reports the target currently chosen. A `display_only` target receives only display work. `local_only` considers only the host; `+remote` and `remote_only` exclude the host and local containers. `+remote` takes precedence over `local_allowed`; `local+remote` is invalid.
 
 A GPU need matches the host only when `host.gpu` is declared; a positive VRAM need also requires sufficient `host.vram_gib`. Thus a display VM without GPU is skipped for `any+display+gpu`, allowing an eligible host display to take it. Denials name missing GPU capabilities.
 

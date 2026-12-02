@@ -988,8 +988,8 @@ impl Barge {
     }
 
     /// `local` runs on this machine. Without a display need it takes no lease;
-    /// it reads targets only when GPU capabilities are required. With one, it considers only the host display, as
-    /// `Fallback::LocalOnly` does. Unlike `LocalOnly`, it never uses a container.
+    /// it reads targets only when GPU capabilities are required. With a display
+    /// need, it considers only the host display, as `Fallback::LocalOnly` does. Unlike `LocalOnly`, it never uses a container.
     fn resolve_local(
         &self,
         request: &RunRequest,
@@ -1017,12 +1017,7 @@ impl Barge {
                 &NoRemoteStateProbe,
             );
         }
-        let host_meets = if request.needs.needs_gpu() {
-            Targets::read(self.state_dir())?.host_meets(&request.needs)
-        } else {
-            request.needs.met_by_host(false, 0)
-        };
-        Ok(if host_meets {
+        Ok(if self.local_host_meets(request)? {
             let host_load = self.core.os.host_load();
             let candidates = vec![CandidateNote {
                 target: "host".to_owned(),
@@ -1046,6 +1041,14 @@ impl Barge {
         })
     }
 
+    fn local_host_meets(&self, request: &RunRequest) -> Result<bool> {
+        if request.needs.needs_gpu() {
+            Ok(Targets::read(self.state_dir())?.host_meets(&request.needs))
+        } else {
+            Ok(request.needs.met_by_host(false, 0))
+        }
+    }
+
     fn preview_local(&self, request: &RunRequest, lock: &dyn DisplayLock) -> Result<RunPreview> {
         if request.fallback == Fallback::RemoteOnly {
             let reason = DenyReason::FallbackForbidden;
@@ -1060,12 +1063,7 @@ impl Barge {
             let targets = Targets::read(self.state_dir())?;
             return self.preview_display(&host_only(request), &targets, lock, &NoRemoteStateProbe);
         }
-        let host_meets = if request.needs.needs_gpu() {
-            Targets::read(self.state_dir())?.host_meets(&request.needs)
-        } else {
-            request.needs.met_by_host(false, 0)
-        };
-        Ok(if host_meets {
+        Ok(if self.local_host_meets(request)? {
             let host_load = self.core.os.host_load();
             let candidates = vec![CandidateNote {
                 target: "host".to_owned(),

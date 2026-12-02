@@ -930,19 +930,6 @@ fn filtered_display_remote_falls_back_to_host() {
 }
 
 #[test]
-fn old_host_schema_treats_gpu_as_unknown_only_for_display() {
-    #[derive(serde::Deserialize)]
-    struct OldHost {
-        display: bool,
-        #[serde(flatten)]
-        unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
-    }
-    let host: OldHost = serde_json::from_value(json!({"display":true,"gpu":true})).unwrap();
-    assert!(host.display && !host.unknown.is_empty());
-    assert!(host.unknown.contains_key("gpu"));
-}
-
-#[test]
 fn host_gpu_declaration_controls_native_and_display_runs() {
     use barge::run::{DisplayLock, LockState};
     struct Unlocked;
