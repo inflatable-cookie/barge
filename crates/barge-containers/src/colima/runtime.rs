@@ -1093,14 +1093,24 @@ impl Colima {
                     Ok(entries) => match entries.into_iter().find(|entry| entry.name == profile) {
                         None => Ok(false),
                         Some(entry) if entry.status.eq_ignore_ascii_case("stopped") => Ok(false),
-                        Some(entry) => Err(ColimaError::Refused {
-                            operation: "colima status",
-                            message: format!(
-                                "Colima profile `{profile}` status probe was unavailable and inventory reported `{}` (not stopped); refusing to prepare or start. {}",
-                                entry.status,
-                                colima_profile_recovery_advice(profile, advice_mode)
-                            ),
-                        }),
+                        Some(entry) => {
+                            let state_label = if entry.status.eq_ignore_ascii_case("running") {
+                                "running"
+                            } else if entry.status.eq_ignore_ascii_case("starting") {
+                                "starting"
+                            } else if entry.status.eq_ignore_ascii_case("stopping") {
+                                "stopping"
+                            } else {
+                                "an unrecognized state"
+                            };
+                            Err(ColimaError::Refused {
+                                operation: "colima status",
+                                message: format!(
+                                    "Colima profile `{profile}` status probe was unavailable and inventory reported {state_label} (not stopped); refusing to prepare or start. {}",
+                                    colima_profile_recovery_advice(profile, advice_mode)
+                                ),
+                            })
+                        }
                     },
                     Err(_) => Err(ColimaError::Refused {
                         operation: "colima status",

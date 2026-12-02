@@ -1698,10 +1698,16 @@ fn unknown_status_on_running_profile_refuses_without_rewriting_colima_yaml() {
         "unproven status must never start or stop the VM: {calls:#?}"
     );
 
-    // Case 3: status probe fails and `colima list` reports a transitional or
-    // unrecognized state (neither `Stopped` nor absent) -> must refuse without
-    // touching `colima.yaml` or starting/stopping the VM.
-    for state in ["Starting", "Unknown", "Broken"] {
+    // Case 3: status probe fails and `colima list` reports a transitional,
+    // unrecognized, or secret-bearing state (neither `Stopped` nor absent) ->
+    // must refuse without touching `colima.yaml`, without starting/stopping,
+    // and without leaking raw inventory status into Display or Debug.
+    for state in [
+        "Starting",
+        "Unknown",
+        "Broken",
+        "SECRET_STATUS=inventory-leak-98765",
+    ] {
         let fixture = ManagedProfileFixture::new();
         fixture.state("listed");
         fixture.state("status-unknown");
@@ -1715,6 +1721,15 @@ fn unknown_status_on_running_profile_refuses_without_rewriting_colima_yaml() {
         assert!(
             matches!(error, ColimaError::Refused { .. }),
             "{state}: expected Refused, got {error:?}"
+        );
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            !display.contains("SECRET_STATUS")
+                && !display.contains("inventory-leak-98765")
+                && !debug.contains("SECRET_STATUS")
+                && !debug.contains("inventory-leak-98765"),
+            "unrecognized inventory status must be redacted in diagnostics: display={display} debug={debug}"
         );
         assert_eq!(
             fs::read_to_string(fixture.colima_home.join("dev/colima.yaml")).expect("read config"),
