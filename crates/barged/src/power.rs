@@ -960,16 +960,7 @@ fn sample_logind_user_activity() -> UserActivity {
         }));
     }
     evaluate_user_activity(&observed, || {
-        let idle_ms = mutter_idle_time_ms();
-        let resume = system_resume_observation();
-        let resume = match idle_ms {
-            Some(idle_ms) => resume_tracker()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .settle_idle(resume, idle_ms),
-            None => resume,
-        };
-        (idle_ms, resume)
+        (mutter_idle_time_ms(), system_resume_observation())
     })
 }
 
@@ -1001,18 +992,6 @@ fn mutter_idle_time_ms() -> Option<u64> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const USER_ACTIVE_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
 
-/// How long after a resume an idle-counter reset is still taken as the wake
-/// itself rather than as input (30 seconds).
-///
-/// Waking the desktop resets Mutter's idle counter a few seconds after logind
-/// reports the resume: bazzite's reset came about five seconds after it. A
-/// two-second window read that reset as input and reported the machine active
-/// for five minutes with nobody at it. Input inside this window is
-/// indistinguishable from that reset, so it counts from the first input after
-/// the window.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const RESUME_SETTLE_MS: u64 = 30_000;
-
 /// Whether the process can compare its current idle counter with a known resume.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1025,35 +1004,54 @@ pub(crate) enum ResumeObservation {
     Since(Duration),
 }
 
-/// Whether the idle counter's latest reset falls inside the resume settle
-/// window, so it is the wake itself rather than input.
-///
-/// The counter was last reset `idle_ms` ago, which is `elapsed - idle_ms` after
-/// the resume. A counter untouched since the resume reads at least `elapsed`,
-/// which gives a zero offset.
+/// What the idle counter's latest reset says about the resume.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn idle_reset_in_resume_settle(elapsed: Duration, idle_ms: u64) -> bool {
-    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    elapsed_ms.saturating_sub(idle_ms) <= RESUME_SETTLE_MS
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeReset {
+    /// The latest reset is the resume itself, so there has been no input since.
+    Proven,
+    /// The latest reset is after the proof window and inside the settle window:
+    /// it may be the wake reset or input.
+    Ambiguous,
+    /// The latest reset is after the settle window: input.
+    Ordinary,
 }
 
-/// Resolution of the counter-based reset estimate: an offset this small is
-/// jitter, so it reads as no reset. Two estimates closer than this describe
-/// the same reset. A quarter second keeps early wake resets recordable while
-/// leaving room for read latency.
+/// Classify the counter's latest reset, which happened `elapsed - idle_ms`
+/// after the resume notice.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const RESET_RESOLUTION_MS: u64 = 250;
+pub(crate) fn classify_resume_reset(elapsed: Duration, idle_ms: u64) -> ResumeReset {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let reset_offset_ms = elapsed_ms.saturating_sub(idle_ms);
+    if reset_offset_ms <= RESUME_PROOF_MS {
+        ResumeReset::Proven
+    } else if reset_offset_ms <= RESUME_WINDOW_MS {
+        ResumeReset::Ambiguous
+    } else {
+        ResumeReset::Ordinary
+    }
+}
+
+/// Latest reset at or before this many milliseconds after resume is the resume
+/// itself: the counter proves no input since resume (the planner's proof rule).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const RESUME_PROOF_MS: u64 = 2_000;
+
+/// Latest reset up to this long after resume is ambiguous: it may be the wake
+/// reset or input. Later resets are input.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const RESUME_WINDOW_MS: u64 = 30_000;
+
+/// Idle threshold for the first idle transition after an ambiguous reset. The
+/// normal five-minute threshold applies again after that transition.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const POST_RESUME_IDLE_MS: u64 = 60_000;
 
 /// Small state seam for tracking the monotonic instant logind reports a resume.
-///
-/// It also remembers the wake reset: the first counter reset inside the settle
-/// window after a resume. Later resets that land later than it are input.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ResumeTracker {
     evidence: ResumeEvidence,
-    /// Offset from the resume of the absorbed wake reset, once one is seen.
-    wake_reset: Option<Duration>,
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -1071,7 +1069,6 @@ impl ResumeTracker {
     const fn new() -> Self {
         Self {
             evidence: ResumeEvidence::NotSeen,
-            wake_reset: None,
         }
     }
 
@@ -1085,38 +1082,6 @@ impl ResumeTracker {
             self.evidence = monotonic
                 .map(ResumeEvidence::ResumedAt)
                 .unwrap_or(ResumeEvidence::Unavailable);
-            self.wake_reset = None;
-        }
-    }
-
-    /// Resolve a resume observation against the counter's latest reset.
-    ///
-    /// The first reset inside the settle window is taken as the wake, and so
-    /// is any reset within the resolution of it. A reset later than that is
-    /// real input and comes back as `NotSeen`. Readings with no reset since
-    /// the resume, or past the window, pass through for the stateless rule.
-    /// A reading only sees the latest reset, so a reset that is followed by
-    /// another before any reading is never seen separately.
-    pub(crate) fn settle_idle(
-        &mut self,
-        observation: ResumeObservation,
-        idle_ms: u64,
-    ) -> ResumeObservation {
-        let ResumeObservation::Since(elapsed) = observation else {
-            return observation;
-        };
-        let resolution = Duration::from_millis(RESET_RESOLUTION_MS);
-        let reset_offset = elapsed.saturating_sub(Duration::from_millis(idle_ms));
-        if reset_offset <= resolution || reset_offset > Duration::from_millis(RESUME_SETTLE_MS) {
-            return observation;
-        }
-        match self.wake_reset {
-            None => {
-                self.wake_reset = Some(reset_offset);
-                observation
-            }
-            Some(wake) if reset_offset <= wake + resolution => observation,
-            Some(_) => ResumeObservation::NotSeen,
         }
     }
 
@@ -1239,8 +1204,23 @@ pub(crate) fn classify_session(
         return SessionObservation::unknown();
     };
     if let ResumeObservation::Since(elapsed) = resume {
-        if idle_reset_in_resume_settle(elapsed, idle_time_ms) {
-            return SessionObservation::inactive(UserActivitySource::ResumeGrace);
+        match classify_resume_reset(elapsed, idle_time_ms) {
+            ResumeReset::Proven => {
+                return SessionObservation::inactive(UserActivitySource::ResumeGrace);
+            }
+            // The reset may be the wake or input: active until the post-resume
+            // threshold, then idle.
+            ResumeReset::Ambiguous => {
+                return if idle_time_ms >= POST_RESUME_IDLE_MS {
+                    SessionObservation::inactive(UserActivitySource::IdleMonitor)
+                } else {
+                    SessionObservation {
+                        activity: SessionActivity::Active,
+                        source: UserActivitySource::IdleMonitor,
+                    }
+                };
+            }
+            ResumeReset::Ordinary => {}
         }
     }
     if idle_time_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
@@ -2295,16 +2275,26 @@ mod tests {
         assert_eq!(resumed.user_active, Some(false));
         assert_eq!(resumed.source, UserActivitySource::ResumeGrace);
 
-        // A reset five seconds after resume is the wake's own reset (bazzite
-        // saw one about five seconds after logind's notice), not input.
-        let wake_reset = evaluate_user_activity(std::slice::from_ref(&session), || {
+        // A reset seven seconds after resume is ambiguous (bazzite saw its wake
+        // reset about five seconds after logind's notice): active for now.
+        let ambiguous = evaluate_user_activity(std::slice::from_ref(&session), || {
             (
                 Some(1_000),
                 ResumeObservation::Since(Duration::from_secs(8)),
             )
         });
-        assert_eq!(wake_reset.user_active, Some(false));
-        assert_eq!(wake_reset.source, UserActivitySource::ResumeGrace);
+        assert_eq!(ambiguous.user_active, Some(true));
+        assert_eq!(ambiguous.source, UserActivitySource::IdleMonitor);
+        // Once the ambiguous reset is a minute old, the post-resume threshold
+        // has passed and the machine reads idle.
+        let settled = evaluate_user_activity(std::slice::from_ref(&session), || {
+            (
+                Some(60_000),
+                ResumeObservation::Since(Duration::from_secs(70)),
+            )
+        });
+        assert_eq!(settled.user_active, Some(false));
+        assert_eq!(settled.source, UserActivitySource::IdleMonitor);
 
         // Fresh input after the settle window makes idle time materially
         // shorter than elapsed time.
@@ -2336,87 +2326,6 @@ mod tests {
     }
 
     #[test]
-    fn settle_idle_absorbs_the_wake_reset_and_flags_later_resets_as_input() {
-        let mut tracker = ResumeTracker::default();
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
-
-        // Untouched since resume: no reset, nothing recorded.
-        assert_eq!(tracker.settle_idle(since(3), 3_000), since(3));
-        // Wake reset five seconds after resume: absorbed.
-        assert_eq!(tracker.settle_idle(since(5), 0), since(5));
-        // The same reset read again later is still the wake.
-        assert_eq!(tracker.settle_idle(since(8), 3_000), since(8));
-        // A reset ten seconds after resume is later than the wake: input.
-        assert_eq!(
-            tracker.settle_idle(since(10), 0),
-            ResumeObservation::NotSeen
-        );
-        // A new resume forgets the earlier wake reset.
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(2_000)));
-        assert_eq!(tracker.settle_idle(since(5), 0), since(5));
-        assert_eq!(tracker.settle_idle(since(9), 0), ResumeObservation::NotSeen);
-    }
-
-    #[test]
-    fn an_early_wake_reset_is_recorded_and_later_input_is_seen() {
-        let mut tracker = ResumeTracker::default();
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let since = |millis: u64| ResumeObservation::Since(Duration::from_millis(millis));
-
-        // A wake reset at half a second is recorded, not mistaken for no reset.
-        assert_eq!(tracker.settle_idle(since(500), 0), since(500));
-        // Input ten seconds after resume is later than that wake: input.
-        assert_eq!(
-            tracker.settle_idle(since(10_000), 0),
-            ResumeObservation::NotSeen
-        );
-    }
-
-    #[test]
-    fn a_jitter_sized_offset_does_not_take_the_wake_slot() {
-        let mut tracker = ResumeTracker::default();
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let since = |millis: u64| ResumeObservation::Since(Duration::from_millis(millis));
-
-        // An offset within the resolution reads as no reset and records nothing.
-        assert_eq!(tracker.settle_idle(since(200), 0), since(200));
-        // So a real wake reset later on is the first one recorded, not input.
-        assert_eq!(tracker.settle_idle(since(5_000), 0), since(5_000));
-    }
-
-    #[test]
-    fn sampled_reads_follow_the_latest_reset_after_the_wake() {
-        let mut tracker = ResumeTracker::default();
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
-
-        // Read at 6 s sees the wake reset at 5 s: absorbed.
-        assert_eq!(tracker.settle_idle(since(6), 1_000), since(6));
-        // Read at 12 s sees a reset at 10 s, later than the wake: input.
-        assert_eq!(
-            tracker.settle_idle(since(12), 2_000),
-            ResumeObservation::NotSeen
-        );
-        // Read at 20 s still sees that input's reset: still input.
-        assert_eq!(
-            tracker.settle_idle(since(20), 10_000),
-            ResumeObservation::NotSeen
-        );
-    }
-
-    #[test]
-    fn a_first_read_after_wake_and_input_cannot_tell_them_apart() {
-        // Residual the counter cannot resolve: a sampler that first reads after
-        // both the wake reset (5 s) and one input (10 s) sees only the latest
-        // reset, which reads as the wake. Planner ruling pending.
-        let mut tracker = ResumeTracker::default();
-        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let since = |secs: u64| ResumeObservation::Since(Duration::from_secs(secs));
-        assert_eq!(tracker.settle_idle(since(12), 2_000), since(12));
-    }
-
-    #[test]
     fn resume_tracker_uses_the_logind_resume_instant() {
         let mut tracker = ResumeTracker::default();
         assert_eq!(
@@ -2442,19 +2351,21 @@ mod tests {
     }
 
     #[test]
-    fn settle_window_edges_separate_wake_resets_from_input() {
-        let window = Duration::from_millis(RESUME_SETTLE_MS);
-        // An untouched counter reads at least the elapsed time: no reset since resume.
-        assert!(idle_reset_in_resume_settle(Duration::from_secs(90), 90_000));
-        // A reset exactly at the window's end is still the wake.
-        assert!(idle_reset_in_resume_settle(window, 0));
-        // One millisecond later it is input.
-        assert!(!idle_reset_in_resume_settle(
-            window + Duration::from_millis(1),
-            0
-        ));
-        // A reset just after resume counts as the wake, whatever the idle value.
-        assert!(idle_reset_in_resume_settle(Duration::from_secs(5), 50));
+    fn resume_reset_classes_split_at_the_proof_and_window_edges() {
+        let at = |millis: u64| Duration::from_millis(millis);
+        // An untouched counter reads at least the elapsed time: the resume itself.
+        assert_eq!(
+            classify_resume_reset(at(90_000), 90_000),
+            ResumeReset::Proven
+        );
+        // A reset at the proof edge is still the resume; just after it is ambiguous.
+        assert_eq!(classify_resume_reset(at(2_000), 0), ResumeReset::Proven);
+        assert_eq!(classify_resume_reset(at(2_001), 0), ResumeReset::Ambiguous);
+        // The window edge is ambiguous; one millisecond later it is input.
+        assert_eq!(classify_resume_reset(at(30_000), 0), ResumeReset::Ambiguous);
+        assert_eq!(classify_resume_reset(at(30_001), 0), ResumeReset::Ordinary);
+        // A reset five seconds after resume is ambiguous, not proven.
+        assert_eq!(classify_resume_reset(at(5_000), 50), ResumeReset::Ambiguous);
     }
 
     #[test]
