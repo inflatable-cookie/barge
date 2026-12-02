@@ -282,10 +282,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   - **Proven** (the counter reads within 2 seconds of the notice, or is untouched
     since resume): the resume itself. The machine reads `idle` (`resume_grace`)
     at once, because no input can have followed the notice. Mutter's wake reset
-    can still come a few seconds later. A reset within 30 seconds of the notice
-    after a proven reading is that delayed wake reset, not input, so the sequence
-    returns to awaiting the first idle transition. A reset later than 30 seconds
-    is input.
+    can still come later. A counter reset after a proven reading is either that
+    delayed wake reset or input, and the counter cannot tell which. So the
+    sequence returns to awaiting the first idle transition, however late the
+    reset lands.
   - **Awaiting the first idle transition** (any other reading before that
     transition): the machine reads `active` (`idle_monitor`). The wake reset,
     usually about five seconds after the notice, cannot be told from input, so it

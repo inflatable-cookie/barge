@@ -2256,10 +2256,11 @@ mod tests {
     }
 
     /// An untouched counter read at 1 s proves the resume, so the machine reads
-    /// idle. Mutter's delayed wake reset at 5 s must not then count as input and
-    /// drop the 60-second bound. The first idle transition at 65 s is 60 s after
-    /// that reset, not five minutes.
-    fn early_proven_read_then_delayed_wake_reset(by_watch_events: bool) {
+    /// idle. Mutter's delayed wake reset must not then count as input and drop
+    /// the 60-second bound. `reset_at_s` is when that reset lands: 5 s is the
+    /// observed wake, and 40 s is a later reset the counter cannot tell from input.
+    /// The first idle transition is 60 s after the reset, not five minutes.
+    fn early_proven_read_then_delayed_wake_reset(reset_at_s: u64, by_watch_events: bool) {
         let temp = barge::testing::TempDir::new("barged-presence-early-proof").unwrap();
         let out = temp.child("tom.json");
         let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
@@ -2284,9 +2285,8 @@ mod tests {
         assert_eq!(read_doc(&out).state, PresenceState::Idle);
         assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
 
-        // Mutter's delayed wake reset at 5 s: active, the first idle transition
-        // still pending.
-        clock.advance(4_000);
+        // The delayed reset: active, the first idle transition still pending.
+        clock.advance((reset_at_s - 1) * 1_000);
         source.set_idle_ms(Some(0));
         let reset = if by_watch_events {
             PresenceEvent::UserActive
@@ -2296,7 +2296,7 @@ mod tests {
         monitor.handle_event(reset).unwrap();
         assert_eq!(read_doc(&out).state, PresenceState::Active);
 
-        // Quiet until 60 s after that reset: still active.
+        // Quiet until 55 s after that reset: still active.
         clock.advance(55_000);
         source.set_idle_ms(Some(55_000));
         monitor.handle_event(PresenceEvent::Refresh).unwrap();
@@ -2325,12 +2325,24 @@ mod tests {
 
     #[test]
     fn early_proven_read_then_delayed_wake_reset_keeps_the_first_idle_bound_on_sampled_reads() {
-        early_proven_read_then_delayed_wake_reset(false);
+        early_proven_read_then_delayed_wake_reset(5, false);
     }
 
     #[test]
     fn early_proven_read_then_delayed_wake_reset_keeps_the_first_idle_bound_on_watch_events() {
-        early_proven_read_then_delayed_wake_reset(true);
+        early_proven_read_then_delayed_wake_reset(5, true);
+    }
+
+    #[test]
+    fn early_proven_read_then_a_reset_beyond_30_seconds_keeps_the_first_idle_bound_on_sampled_reads(
+    ) {
+        early_proven_read_then_delayed_wake_reset(40, false);
+    }
+
+    #[test]
+    fn early_proven_read_then_a_reset_beyond_30_seconds_keeps_the_first_idle_bound_on_watch_events()
+    {
+        early_proven_read_then_delayed_wake_reset(40, true);
     }
 
     #[test]

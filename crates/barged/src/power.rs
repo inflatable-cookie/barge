@@ -1025,12 +1025,6 @@ pub(crate) const RESUME_PROOF_MS: u64 = 2_000;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const POST_RESUME_IDLE_MS: u64 = 60_000;
 
-/// A counter reset up to this long after the notice may still be Mutter's
-/// delayed wake reset, even when an earlier reading proved the resume. Resets
-/// later than this are input.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const RESUME_WINDOW_MS: u64 = 30_000;
-
 /// Input-instant readings jitter by the gap between the two reads that make
 /// them. A real input after a transition moves the instant by at least the
 /// idle time that preceded it, far beyond this tolerance.
@@ -1135,11 +1129,11 @@ impl ResumeTracker {
                         ResumeReading::Idle
                     };
                 }
-                // After an early proven reading, a counter reset inside the
-                // window may be Mutter's delayed wake reset rather than input.
-                // The first idle transition stays pending for it. Later resets
-                // are input.
-                if !(proven && last_input <= Duration::from_millis(RESUME_WINDOW_MS)) {
+                // A reset after a proven reading is either Mutter's delayed wake
+                // reset or input, and the counter cannot tell which, at any
+                // delay. So the first idle transition stays pending. Only input
+                // after a real idle transition settles the sequence.
+                if !proven {
                     *stage = PostResume::Settled;
                     return ResumeReading::Ordinary;
                 }
@@ -2486,16 +2480,28 @@ mod tests {
     }
 
     #[test]
-    fn an_early_proven_read_then_input_after_the_window_is_input() {
+    fn an_early_proven_read_then_a_reset_beyond_30_seconds_keeps_the_first_idle_bound() {
         let mut tracker = ResumeTracker::default();
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
         assert_eq!(
             tracker.reading(Duration::from_secs(1_001), 1_001_000),
             ResumeReading::Proven
         );
-        // A reset 40 s after the notice is past the wake-reset window: input.
+        // A reset 40 s after the notice may be a late wake reset or input. The
+        // counter cannot tell which, so the first idle transition stays pending.
         assert_eq!(
             tracker.reading(Duration::from_secs(1_040), 0),
+            ResumeReading::AwaitingIdle
+        );
+        assert_eq!(tracker.idle_threshold_ms(), POST_RESUME_IDLE_MS);
+        // 60 s of idle after that reset: the first idle transition.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_100), 60_000),
+            ResumeReading::Idle
+        );
+        // Input after that transition: the five-minute rule again.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_300), 1_000),
             ResumeReading::Ordinary
         );
     }
