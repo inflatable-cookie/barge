@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Card, IconButton, Menu, StatusIndicator, type MenuItem } from "@inflatable-cookie/poodle-svelte";
   import { offerIcons } from "./icons";
-  import { offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
+  import { awakeUntilLabel, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
   import type { MachineView, Offer } from "./types";
 
   let { machine, now, busy, onOffer, onDetails }: {
@@ -14,6 +14,7 @@
 
   let status = $derived(machine.status);
   let power = $derived(powerButton(status, now));
+  let awakeUntil = $derived(status.phase === "awake" ? awakeUntilLabel(machine.keep_awake_until_unix_ms, now) : null);
   /** The ring runs while a countdown or a send is in flight, and nothing else repeats it. */
   let ring = $derived(busy || status.waiting || status.phase === "pending");
   /** Everything the state offers beside the power button, then Details. */
@@ -52,6 +53,7 @@
       </div>
       <StatusIndicator status={tone(status)} label={stateLabel(status, now)} />
       <p class="muted">{machine.mode === "lan" ? "LAN" : "Tailscale"} · {machine.address}</p>
+      {#if awakeUntil}<p class="note">{awakeUntil}</p>{/if}
       {#if unreachablePending}
         <p class="note">Can't reach the machine. A cancel can't be confirmed until it answers again.</p>
       {/if}

@@ -247,6 +247,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   to additionally request the optional `load` block cached for five seconds
   (and `run_image` when `runs.image` is configured; `?image=1` requests
   `run_image` alone),
+  and `GET /v1/state?power=1` to opt in to
+  `keep_awake_until_unix_ms` while a post-run idle-sleep lock is held,
   `POST /v1/power`
   (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
@@ -431,6 +433,16 @@ platform runs and execute commands it is sent, strictly within these limits:
   when enabled, operator `labels` when present, and `power_supported`.
   The additive fields are omitted from ordinary state. The [placement
   rules](runs.md#resolution-order) define how requests use labels.
+- **Post-run awake linger:** `power.keep_awake_after_s` defaults to 600 seconds,
+  accepts 0–3600, and 0 disables it. On Linux, after the last active run ends,
+  `barged` keeps one `sleep:idle` block lock with why `keep awake after runs`
+  until the deadline. A new run cancels that linger and uses its ordinary
+  per-run lock; when it finishes, the full linger starts again. `barge machine
+  status` and the app request the opt-in `power=1` state field and show the
+  deadline when present. Explicit sleep, restart or shutdown releases the
+  linger before the action is scheduled. A daemon restart drops the lock. On
+  macOS `barged` takes no idle-sleep assertion, so remote-run awake behavior is
+  unchanged there.
 - **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
   phases, `barged` rewrites both
   `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
@@ -568,17 +580,23 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    The rules and statuses are in [declared outputs](runs.md#declared-outputs).
 
 **Keeping awake:** `barged` takes one logind `sleep:idle` block lock per
-active run (`Inhibit`, who `barged`, why `remote run <id>`). The lock is
-released in the executor just before the run's `Finished` result is published,
-so a caller that sees the result can sleep the machine at once. It is held from
+active run (`Inhibit`, who `barged`, why `remote run <id>`). It is held from
 sync to the end of the run, including cancellation, budget expiry or a stream
-disconnect (which cancels the run). A daemon crash releases
-it, since logind drops a lock with its descriptor. A refused lock is logged once
-for the run, and the run goes ahead without it. The lock stops idle suspend
-only; explicit power actions are refused by the daemon, as the protocol
-section above describes. The packaged user unit needs no polkit rule for this:
-logind granted the `sleep:idle` block lock to a sessionless user unit on the
-PC (systemd 262, 2026-11-28).
+disconnect (which cancels the run). When the last run ends, the daemon keeps
+one lock with why `keep awake after runs` for `power.keep_awake_after_s`
+seconds (default 600, maximum 3600; 0 disables the linger). It releases that
+lock at expiry. A new run takes its per-run lock before dropping the linger
+lock, then starts a fresh linger when the last run ends. A daemon restart drops
+the lock because logind releases it with its descriptor. A refused lock is
+logged and the run continues without it. Explicit power actions are refused
+while a run is active; after the last run, the sleep, restart or shutdown path
+releases the linger before scheduling the action, so callers can still act at
+once. The lock stops idle suspend only. The packaged user unit needs no polkit
+rule for this: logind granted the `sleep:idle` block lock to a sessionless user
+unit on the PC (systemd 262, 2026-11-28).
+
+On macOS, `barged` takes no idle-sleep assertion, so the linger does not change
+workstation mode there.
 
 **V1 machine prerequisite:** repositories with `rust-toolchain.toml` or Rust
 commands require a user `rustup` install in `~/.cargo/bin`. Provisioning

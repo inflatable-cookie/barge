@@ -2,6 +2,7 @@
 //! exclusivity, live event streaming, cancellation and bounded log retention.
 
 mod archive;
+mod awake;
 mod environment;
 pub mod exec;
 mod git;
@@ -40,7 +41,9 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 
 use crate::config::RunsConfig;
+use crate::config::DEFAULT_KEEP_AWAKE_AFTER_S;
 use crate::runs::archive::ArchiveBody;
+use crate::runs::awake::{ActiveRun, RunAwake};
 use crate::runs::environment::LoginEnvironment;
 use crate::runs::exec::{
     ContainerPhase, ContainerRun, ContainerStorage, HostEnv, ToolchainFailure,
@@ -49,7 +52,7 @@ use crate::runs::git_credentials::{AuditLogger, PhaseSecrets, RelayHook, SecretR
 use crate::runs::logs::{LogStore, LogWriter};
 use crate::runs::places::RunPlaces;
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
-use crate::{Clock, IdleInhibitor, PowerController};
+use crate::{Clock, PowerController};
 
 const ARCHIVE_LOG_NOTICE: &str = "barge: source sent as a tree archive (shallow checkout); the work tree has no .git, so build scripts that call git will fail\n";
 
@@ -157,6 +160,7 @@ pub struct RunManager {
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
+    keep_awake_after_s: u64,
     /// Daemon state directory, where the podman-use marker lives.
     state_dir: Option<PathBuf>,
     machine_id: String,
@@ -169,6 +173,7 @@ pub struct RunManager {
     login_env: LoginEnvironment,
     registry: Arc<RunRegistry>,
     power: Option<PowerController>,
+    awake: Option<RunAwake>,
 }
 
 impl fmt::Debug for RunManager {
@@ -204,6 +209,7 @@ impl RunManager {
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
+            keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
             state_dir: None,
             machine_id: String::new(),
             sealing_key: None,
@@ -215,6 +221,7 @@ impl RunManager {
             login_env: LoginEnvironment::default(),
             registry: Arc::new(RunRegistry::new(config.log_retention_s)),
             power: None,
+            awake: None,
         }
     }
 
@@ -297,6 +304,9 @@ impl RunManager {
     /// Cancel all active runs and wait up to `timeout` for them to stop (and
     /// clean up any running podman containers) before daemon exit.
     pub fn shutdown(&self, timeout: Duration) {
+        if let Some(awake) = &self.awake {
+            awake.shutdown();
+        }
         let cancelled = self.registry.cancel_all();
         if cancelled == 0 && self.registry.active_count() == 0 {
             return;
@@ -309,8 +319,38 @@ impl RunManager {
 
     /// Use `power` to keep the machine awake while each run is active.
     pub fn with_power(mut self, power: PowerController) -> Self {
+        self.awake = Some(RunAwake::new(
+            self.keep_awake_after_s,
+            Arc::clone(&self.clock),
+            power.clone(),
+        ));
         self.power = Some(power);
         self
+    }
+
+    /// Set how long a Linux machine stays awake after its last run.
+    pub(crate) fn with_keep_awake_after_s(mut self, seconds: u64) -> Self {
+        self.keep_awake_after_s = seconds;
+        if let Some(power) = &self.power {
+            self.awake = Some(RunAwake::new(
+                seconds,
+                Arc::clone(&self.clock),
+                power.clone(),
+            ));
+        }
+        self
+    }
+
+    pub(crate) fn keep_awake_until_unix_ms(&self) -> Option<u64> {
+        self.awake
+            .as_ref()
+            .and_then(RunAwake::keep_awake_until_unix_ms)
+    }
+
+    pub(crate) fn release_linger_for_power_action(&self) {
+        if let Some(awake) = &self.awake {
+            awake.release_linger();
+        }
     }
 
     /// Runs accepted and not yet finished. A power action is refused while
@@ -824,15 +864,8 @@ impl RunManager {
 
     /// Hold the machine awake for one run. If the lock is refused, the run is
     /// logged once and goes ahead without it.
-    fn keep_awake(&self, request_id: &str) -> Option<IdleInhibitor> {
-        let power = self.power.as_ref()?;
-        match power.inhibit_idle_sleep(&format!("remote run {request_id}")) {
-            Ok(lock) => Some(lock),
-            Err(error) => {
-                eprintln!("barged: run {request_id} continues without a sleep lock: {error}");
-                None
-            }
-        }
+    fn keep_awake(&self, request_id: &str) -> Option<ActiveRun> {
+        self.awake.as_ref().map(|awake| awake.begin_run(request_id))
     }
 
     #[allow(clippy::too_many_arguments)]

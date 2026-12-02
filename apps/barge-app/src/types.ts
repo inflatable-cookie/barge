@@ -72,6 +72,8 @@ export interface MachineView {
   reachable: boolean;
   error: string | null;
   seen_at_unix_ms: number | null;
+  /** The post-run awake deadline, converted to this Mac's clock. */
+  keep_awake_until_unix_ms: number | null;
   status: MachineStatus;
 }
 export interface DiscoveredMachineView {

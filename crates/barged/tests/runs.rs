@@ -658,7 +658,7 @@ fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
     );
     assert_eq!(held.load(Ordering::SeqCst), 1);
 
-    // The last run to end leaves nothing held.
+    // The last run to end leaves one lock for the configured linger.
     assert_eq!(
         server.request("POST", "/v1/runs/awake-b/cancel", None).0,
         200
@@ -666,6 +666,22 @@ fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
     assert_eq!(
         server.wait_for_result("awake-b").outcome,
         RunOutcome::Cancelled
+    );
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    let (status, state) = server.request("GET", "/v1/state?power=1", None);
+    assert_eq!(status, 200);
+    let state: barge_machine::State = serde_json::from_str(&state).unwrap();
+    assert_eq!(
+        state.keep_awake_until_unix_ms,
+        Some(server.clock.now_unix_ms() + 600_000)
+    );
+
+    // The explicit sleep route releases the linger before scheduling the action.
+    assert_eq!(
+        server
+            .post_json("/v1/power", &PowerRequest::new(PowerActionKind::Sleep, 0))
+            .0,
+        202
     );
     assert_eq!(held.load(Ordering::SeqCst), 0);
 }
