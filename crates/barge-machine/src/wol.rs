@@ -186,7 +186,8 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
                     return Err(Error::new(
                         ErrorKind::Io,
                         format!("wake command for {:?} exited with {status}", machine.name()),
-                    ));
+                    )
+                    .wake_command_exit());
                 }
                 return Ok(WakeResult::Command);
             }

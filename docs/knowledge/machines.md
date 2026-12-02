@@ -58,11 +58,27 @@ barge machine add --name barge-display --hostname localhost \
 The command runs directly without a shell, with only the caller's `PATH` and
 `HOME` in its environment. Barge returns once the command is still running
 after one second; a command that exits non-zero within that first second is a
-wake error, and its exit status is logged. If there is no wake command, Barge
-sends the existing Wake-on-LAN packet and requires a MAC address. A wake
-command can wake a registered machine that has no MAC. The registry stores it
-as `wake_command: string[]?`, and `machine status --json` includes the same
-field.
+wake error, and its exit status is logged. For a remote run only, Barge probes
+once more after that error and continues with a note if the machine answers
+awake. If there is no wake command, Barge sends the existing Wake-on-LAN packet
+and requires a MAC address. A wake command can wake a registered machine that
+has no MAC. The registry stores it as `wake_command: string[]?`, and
+`machine status --json` includes the same field.
+
+An optional `wake_timeout_s` sets how long Barge waits for this machine to
+answer after wake. It accepts 10–600 seconds. Remote runs default to 60 seconds
+when it is unset; the app's Wake uses this value when set and keeps its 120
+second default otherwise. Set it when registering or editing a machine:
+
+```sh
+barge machine add --name barge-display --hostname localhost \
+  --wake-command '["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]' \
+  --wake-timeout 150
+barge machine set barge-display --wake-timeout 150
+```
+
+The registry stores it as `wake_timeout_s: integer?`, and
+`machine status --json` includes it as `wake_timeout_s` (null when unset).
 
 ## Editing a registered machine
 
@@ -76,10 +92,11 @@ barge machine set barge-display --hostname 192.0.2.30 --mac 00:11:22:33:44:55
 barge machine set barge-display --no-wake-command
 ```
 
-The command accepts `--hostname`, `--mac`, `--tailscale-name`, and either
+The command accepts `--hostname`, `--mac`, `--tailscale-name`,
+`--wake-timeout SECONDS` or `--no-wake-timeout`, and either
 `--wake-command '<json argv>'` or `--no-wake-command`. Only supplied fields
-change. Pairing credentials stay in place. The resulting record must have a
-MAC address or a wake command; clearing the only wake method is refused.
+change. Pairing credentials stay in place. The resulting record must have a MAC
+address or a wake command; clearing the only wake method is refused.
 
 ## States
 
@@ -101,8 +118,9 @@ sent. Each state shows what was observed and offers only the actions below.
 | Still on (a sleep, shutdown or restart timed out) | Still on | the awake set |
 
 - A waiting state ends at its target or its timeout, measured from when the
-  action was sent: Wake 120 s, Restart 180 s, sleep or shutdown 60 s. Restart
-  passes through unreachable and finishes when the daemon answers again.
+  action was sent: Wake uses `wake_timeout_s` when set (otherwise 120 s),
+  Restart 180 s, sleep or shutdown 60 s. Restart passes through unreachable and
+  finishes when the daemon answers again.
 - A machine waiting on an action is polled every 2 s until the state settles,
   then at the refresh interval.
 - A countdown's end is placed on the Mac's clock from the daemon's own

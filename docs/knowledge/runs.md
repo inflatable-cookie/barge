@@ -314,7 +314,8 @@ establish why.
 If this run initiated wake and the commit probe or source upload fails
 before receiving a response, the client returns to `Waking` and probes again.
 It retries that same request after a probe answers awake within the remaining
-part of the original 60-second window. Replaying an upload uses the same
+part of the machine's configured wake window (`wake_timeout_s`, default 60
+seconds). Replaying an upload uses the same
 request ID and content. Applying the same seed or bundle and staging the same
 archive or patch are safe to repeat. Response-received errors and failures when the
 machine was already awake are not retried this way. Stage events return to
