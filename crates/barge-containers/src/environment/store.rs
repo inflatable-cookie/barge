@@ -10,7 +10,7 @@ use rustix::fs::OFlags;
 
 use super::record::SCHEMA;
 use super::record_file::{self, Directory, Publish};
-use super::{EnvironmentRecord, Scope};
+use super::{AttachMode, EnvironmentRecord, HolderId, Scope};
 
 const MAX_RECORD_BYTES: usize = 256 * 1024;
 
@@ -38,6 +38,26 @@ pub trait StateGuard<'state>: Debug {
     ///
     /// Return [`io::ErrorKind::WouldBlock`] on contention.
     fn hold(&mut self) -> io::Result<Box<dyn HoldGuard + 'state>>;
+
+    /// Attach an identified holder. The default uses an anonymous shared hold;
+    /// stores requiring custody semantics must implement this method.
+    fn hold_identified(
+        &mut self,
+        _holder: &HolderId,
+        _mode: AttachMode,
+    ) -> io::Result<Box<dyn HoldGuard + 'state>> {
+        self.hold()
+    }
+
+    /// Release a named holder for recovery. Return whether it existed.
+    /// A released guard must not remove a later holder with the same identity
+    /// when dropped. Unsupported stores return an error.
+    fn release_identified(&mut self, _holder: &HolderId) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "identified release is unsupported",
+        ))
+    }
 }
 
 /// Environment custody and persistence, keyed by a resolved scope.

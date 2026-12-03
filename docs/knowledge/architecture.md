@@ -344,7 +344,7 @@ caller-chosen directory, with one admission lock per project and a separate
 shared hold lock. Status checks take admission while probing the hold lock
 and create no state. An apply publishes a pending
 generation before engine work and publishes active only after inspecting the
-result. A caller can ensure and acquire a hold under one admission. Normal
+result. A caller can ensure and acquire a hold under one admission, publish through an admitted callback, and attach caller-identified holders through its custody adapter. Idle arms return tokens that can fence scheduled GC. Normal
 apply preserves existing IDs. Idle GC checks the current deadline
 and holders under admission before stopping containers and keeping data.
 Explicit retirement removes positively owned resources in dependency order and

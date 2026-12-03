@@ -139,7 +139,10 @@ impl<'scope> Environment<'scope> {
         deadline: Instant,
     ) -> Result<BringUp, Error> {
         let mut gate = self.lock()?;
-        self.ensure_under_admission(&mut *gate, desired, retention, mode, deadline)
+        self.ensure_under_admission(&mut *gate, desired, retention, mode, deadline, |_, _, _| {
+            Ok(())
+        })
+        .map(|(up, ())| up)
     }
 
     /// Ensure and attach before another transition can take admission.
@@ -151,19 +154,49 @@ impl<'scope> Environment<'scope> {
         deadline: Instant,
     ) -> Result<(BringUp, Hold<'scope>), Error> {
         let mut gate = self.lock()?;
-        let up = self.ensure_under_admission(&mut *gate, desired, retention, mode, deadline)?;
+        let (up, ()) = self.ensure_under_admission(
+            &mut *gate,
+            desired,
+            retention,
+            mode,
+            deadline,
+            |_, _, _| Ok(()),
+        )?;
         let hold = self.hold_under_admission(&mut *gate)?;
         Ok((up, hold))
     }
 
-    fn ensure_under_admission(
+    /// Ensure an environment and run a caller publication under admission before
+    /// publishing its active record. Callback errors leave the prior or pending record intact.
+    pub fn ensure_with<T>(
+        &self,
+        desired: &Desired,
+        retention: Retention,
+        mode: ApplyMode,
+        deadline: Instant,
+        on_admitted: impl FnOnce(
+            &mut dyn StateGuard<'scope>,
+            &EnvironmentRecord,
+            &BringUp,
+        ) -> io::Result<T>,
+    ) -> Result<(BringUp, T), Error> {
+        let mut gate = self.lock()?;
+        self.ensure_under_admission(&mut *gate, desired, retention, mode, deadline, on_admitted)
+    }
+
+    fn ensure_under_admission<T>(
         &self,
         gate: &mut dyn StateGuard<'scope>,
         desired: &Desired,
         retention: Retention,
         mode: ApplyMode,
         deadline: Instant,
-    ) -> Result<BringUp, Error> {
+        on_admitted: impl FnOnce(
+            &mut dyn StateGuard<'scope>,
+            &EnvironmentRecord,
+            &BringUp,
+        ) -> io::Result<T>,
+    ) -> Result<(BringUp, T), Error> {
         let previous = read(gate)?;
         let before = self.inventory(deadline)?;
         self.check_ownership(previous.as_ref(), &before)?;
@@ -181,7 +214,7 @@ impl<'scope> Environment<'scope> {
             row.state == Lifecycle::Active || row.desired.as_deref() == Some(&desired.fingerprint)
         });
         if applied && matches_render && verified_adoption && (previous_active || !held(gate)?) {
-            return self.adopt(gate, previous, retention);
+            return self.adopt(gate, previous, retention, on_admitted);
         }
         if held(gate)? {
             return Err(Error::Busy);
@@ -211,25 +244,38 @@ impl<'scope> Environment<'scope> {
         let outcome = creation(&before, &after, mode)?;
         record.desired = Some(desired.fingerprint.clone());
         record.state = Lifecycle::Active;
+        let value =
+            on_admitted(gate, &record, &outcome).map_err(state_error("admit environment"))?;
         write(gate, &record)?;
-        Ok(outcome)
+        Ok((outcome, value))
     }
 
-    fn adopt(
+    fn adopt<T>(
         &self,
-        gate: &mut dyn StateGuard<'_>,
+        gate: &mut dyn StateGuard<'scope>,
         previous: Option<EnvironmentRecord>,
         requested: Retention,
-    ) -> Result<BringUp, Error> {
+        on_admitted: impl FnOnce(
+            &mut dyn StateGuard<'scope>,
+            &EnvironmentRecord,
+            &BringUp,
+        ) -> io::Result<T>,
+    ) -> Result<(BringUp, T), Error> {
         match previous {
             Some(mut record) if record.state == Lifecycle::Active => {
-                if requested == Retention::Persistent && record.engine.retention == Retention::Held
-                {
+                let promote = requested == Retention::Persistent
+                    && record.engine.retention == Retention::Held;
+                if promote {
                     record.engine.retention = Retention::Persistent;
                     record.engine.clear_idle_timer();
+                }
+                let outcome = BringUp::Reused;
+                let value = on_admitted(gate, &record, &outcome)
+                    .map_err(state_error("admit environment"))?;
+                if promote {
                     write(gate, &record)?;
                 }
-                Ok(BringUp::Reused)
+                Ok((outcome, value))
             }
             previous => {
                 // A live stack that predates its record may have a persistent owner.
@@ -241,8 +287,11 @@ impl<'scope> Environment<'scope> {
                 let mut record = self.transition(previous, retention)?;
                 record.state = Lifecycle::Active;
                 record.engine.clear_idle_timer();
+                let outcome = BringUp::Adopted;
+                let value = on_admitted(gate, &record, &outcome)
+                    .map_err(state_error("admit environment"))?;
                 write(gate, &record)?;
-                Ok(BringUp::Adopted)
+                Ok((outcome, value))
             }
         }
     }

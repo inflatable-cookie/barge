@@ -6,7 +6,7 @@ use std::time::Instant;
 use super::backend::remaining;
 use super::ops::{held, read, write};
 use super::reconcile::is_live;
-use super::{Environment, Error, Lifecycle, Resource, ResourceKind, Retention};
+use super::{Environment, Error, IdleToken, Lifecycle, Resource, ResourceKind, Retention};
 
 /// How explicit retirement treats environment volumes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub enum KeepReason {
     Persistent,
     /// No current idle deadline has elapsed.
     NotDue,
+    /// The idle arm no longer matches the scheduled timer.
+    StaleIdleToken,
     /// This volume is labelled as kept data.
     PersistentVolume,
     /// The requested action leaves this resource in place.
@@ -106,7 +108,10 @@ impl RetireOutcome {
 enum Action {
     Stop,
     Retire(VolumePolicy),
-    Reap { now_epoch_ms: u64 },
+    Reap {
+        now_epoch_ms: u64,
+        expected_token: Option<IdleToken>,
+    },
 }
 
 impl Action {
@@ -155,7 +160,23 @@ impl Environment<'_> {
     /// Checks the deadline and holders under the same admission as stop. The
     /// operation keeps container and volume data, so a later ensure can resume.
     pub fn gc(&self, now_epoch_ms: u64, deadline: Instant) -> Result<RetireOutcome, Error> {
-        self.teardown(Action::Reap { now_epoch_ms }, deadline)
+        self.gc_with_token(now_epoch_ms, None, deadline)
+    }
+
+    /// Reap only if the current idle arm matches the supplied token.
+    pub fn gc_with_token(
+        &self,
+        now_epoch_ms: u64,
+        expected_token: Option<&IdleToken>,
+        deadline: Instant,
+    ) -> Result<RetireOutcome, Error> {
+        self.teardown(
+            Action::Reap {
+                now_epoch_ms,
+                expected_token: expected_token.copied(),
+            },
+            deadline,
+        )
     }
 
     fn teardown(&self, action: Action, deadline: Instant) -> Result<RetireOutcome, Error> {
@@ -174,7 +195,23 @@ impl Environment<'_> {
         {
             return Ok(RetireOutcome::keep_all(Vec::new(), KeepReason::Foreign));
         }
-        if let Action::Reap { now_epoch_ms } = action {
+        if let Action::Reap {
+            now_epoch_ms,
+            expected_token,
+        } = action
+        {
+            if expected_token.is_some_and(|token| {
+                previous
+                    .as_ref()
+                    .and_then(|row| row.engine.idle_reap_activity)
+                    .as_ref()
+                    != Some(token.as_bytes())
+            }) {
+                return Ok(RetireOutcome::keep_all(
+                    Vec::new(),
+                    KeepReason::StaleIdleToken,
+                ));
+            }
             if let Some(reason) = reap_refusal(previous.as_ref(), now_epoch_ms) {
                 return Ok(RetireOutcome::keep_all(Vec::new(), reason));
             }
