@@ -896,3 +896,227 @@ fn caller_state_directories_isolate_admission_and_holders() {
     assert_eq!(other.read(&fixture.scope).unwrap(), None);
     assert!(!other.directory().exists());
 }
+
+#[test]
+fn admitted_callback_runs_under_gate_and_failure_does_not_activate() {
+    let fixture = Fixture::new("org.example").unwrap();
+    let env = fixture.environment().unwrap();
+    let failed = env.ensure_with(
+        &fixture.desired,
+        Retention::Held,
+        ApplyMode::Preserve,
+        deadline(),
+        |_, record, _| {
+            assert_eq!(record.state, Lifecycle::Active);
+            assert!(fixture.store.try_lock(&fixture.scope).unwrap().is_none());
+            Err::<(), _>(std::io::Error::other("publication failed"))
+        },
+    );
+    assert!(failed.is_err());
+    assert_eq!(
+        fixture.store.read(&fixture.scope).unwrap().unwrap().state,
+        Lifecycle::Pending
+    );
+    let (_, result) = env
+        .ensure_with(
+            &fixture.desired,
+            Retention::Held,
+            ApplyMode::Preserve,
+            deadline(),
+            |_, _, _| {
+                assert!(fixture.store.try_lock(&fixture.scope).unwrap().is_none());
+                Ok(42)
+            },
+        )
+        .unwrap();
+    assert_eq!(result, 42);
+    assert_eq!(
+        fixture.store.read(&fixture.scope).unwrap().unwrap().state,
+        Lifecycle::Active
+    );
+}
+
+#[test]
+fn idle_tokens_fence_old_timers() {
+    let fixture = Fixture::new("org.example").unwrap();
+    let env = fixture.environment().unwrap();
+    let (_, mut first) = env
+        .ensure_held(
+            &fixture.desired,
+            Retention::Held,
+            ApplyMode::Preserve,
+            deadline(),
+        )
+        .unwrap();
+    let first_token = env.release_and_arm(&mut first, 10).unwrap().unwrap();
+    let mut second = env.hold().unwrap();
+    let second_token = env.release_and_arm(&mut second, 10).unwrap().unwrap();
+    assert_ne!(first_token, second_token);
+    assert_eq!(
+        env.gc_with_token(10, Some(&first_token), deadline())
+            .unwrap()
+            .blocked,
+        Some(KeepReason::StaleIdleToken)
+    );
+    assert_eq!(
+        env.gc_with_token(10, Some(&second_token), deadline())
+            .unwrap()
+            .stopped
+            .len(),
+        1
+    );
+}
+
+#[derive(Debug)]
+struct NamedStore {
+    inner: RecordStore,
+    holders:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<()>>>>,
+    attached: std::sync::Mutex<Vec<(String, barge_containers::environment::AttachMode)>>,
+}
+#[derive(Debug)]
+struct NamedGate<'a> {
+    inner: Box<dyn barge_containers::environment::StateGuard<'a> + 'a>,
+    store: &'a NamedStore,
+}
+#[derive(Debug)]
+struct NamedHold {
+    id: String,
+    identity: std::sync::Arc<()>,
+    holders:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<()>>>>,
+}
+impl barge_containers::environment::HoldGuard for NamedHold {}
+impl Drop for NamedHold {
+    fn drop(&mut self) {
+        let mut holders = self
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holders
+            .get(&self.id)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.identity))
+        {
+            holders.remove(&self.id);
+        }
+    }
+}
+impl<'a> barge_containers::environment::StateGuard<'a> for NamedGate<'a> {
+    fn read(&self) -> std::io::Result<Option<barge_containers::environment::EnvironmentRecord>> {
+        self.inner.read()
+    }
+    fn write(
+        &mut self,
+        record: &barge_containers::environment::EnvironmentRecord,
+    ) -> std::io::Result<()> {
+        self.inner.write(record)
+    }
+    fn held(&self) -> std::io::Result<bool> {
+        Ok(!self
+            .store
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty())
+    }
+    fn hold(&mut self) -> std::io::Result<Box<dyn barge_containers::environment::HoldGuard + 'a>> {
+        self.inner.hold()
+    }
+    fn hold_identified(
+        &mut self,
+        holder: &barge_containers::environment::HolderId,
+        mode: barge_containers::environment::AttachMode,
+    ) -> std::io::Result<Box<dyn barge_containers::environment::HoldGuard + 'a>> {
+        self.store
+            .attached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((holder.as_str().to_owned(), mode));
+        let identity = std::sync::Arc::new(());
+        self.store
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(holder.as_str().to_owned(), identity.clone());
+        Ok(Box::new(NamedHold {
+            id: holder.as_str().to_owned(),
+            identity,
+            holders: self.store.holders.clone(),
+        }))
+    }
+    fn release_identified(
+        &mut self,
+        holder: &barge_containers::environment::HolderId,
+    ) -> std::io::Result<bool> {
+        Ok(self
+            .store
+            .holders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(holder.as_str())
+            .is_some())
+    }
+}
+impl EnvironmentState for NamedStore {
+    fn read(
+        &self,
+        scope: &Scope,
+    ) -> std::io::Result<Option<barge_containers::environment::EnvironmentRecord>> {
+        self.inner.read(scope)
+    }
+    fn busy(&self, scope: &Scope) -> std::io::Result<bool> {
+        Ok(self.inner.busy(scope)?
+            || !self
+                .holders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty())
+    }
+    fn try_lock(
+        &self,
+        scope: &Scope,
+    ) -> std::io::Result<Option<Box<dyn barge_containers::environment::StateGuard<'_> + '_>>> {
+        Ok(self.inner.try_lock(scope)?.map(|inner| {
+            Box::new(NamedGate { inner, store: self })
+                as Box<dyn barge_containers::environment::StateGuard<'_>>
+        }))
+    }
+}
+
+#[test]
+fn identified_holders_reach_adapter_and_recovery_release_arms() {
+    use barge_containers::environment::{AttachMode, HolderId};
+    let fixture = Fixture::new("org.example").unwrap();
+    let store = NamedStore {
+        inner: fixture.store.clone(),
+        holders: Default::default(),
+        attached: Default::default(),
+    };
+    let env = Environment::new(&fixture.scope, &fixture.labels, &store, &fixture.backend).unwrap();
+    env.ensure(
+        &fixture.desired,
+        Retention::Held,
+        ApplyMode::Preserve,
+        deadline(),
+    )
+    .unwrap();
+    assert!(HolderId::new("").is_err());
+    let id = HolderId::new("opaque/run").unwrap();
+    let hold = env
+        .hold_identified(&id, AttachMode::AttachExisting)
+        .unwrap();
+    assert_eq!(hold.holder_id(), Some(&id));
+    assert_eq!(
+        *store.attached.lock().unwrap(),
+        [("opaque/run".to_owned(), AttachMode::AttachExisting)]
+    );
+    let token = env.release_identified(&id, 10).unwrap().unwrap();
+    assert_eq!(
+        env.gc_with_token(10, Some(&token), deadline())
+            .unwrap()
+            .stopped
+            .len(),
+        1
+    );
+    drop(hold);
+}

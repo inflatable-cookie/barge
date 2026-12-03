@@ -8,6 +8,21 @@ use super::{BackendTarget, Scope};
 
 pub(super) const SCHEMA: &str = "barge.environment.v1";
 
+/// Opaque identity of one idle arm, suitable for fencing a scheduled reap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleToken([u8; 16]);
+
+impl IdleToken {
+    /// Restore a token previously returned by a release.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+    /// Access the token bytes for storage by the caller.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
 /// Who keeps an environment running when no run holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
