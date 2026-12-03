@@ -14,10 +14,10 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use barge::{
-    Absent, ApplyOptions, Barge, Binding, BindingState, Class, EntryIdentity, Observed, Placement,
-    Prior,
+    Absent, ApplyOptions, Barge, Binding, BindingState, BindingTarget, Class, EntryIdentity,
+    Observed, Placement, Prior, RecordedVolume,
 };
-use common::{snapshot, Fixture, TIB, UUID};
+use common::{snapshot, Fixture, OTHER_UUID, TIB, UUID};
 
 fn layout(fixture: &Fixture) {
     fixture
@@ -74,6 +74,49 @@ fn replace_file(path: &Path, contents: &[u8]) {
     let fresh = path.with_file_name("fresh-disk");
     fs::write(&fresh, contents).unwrap();
     fs::rename(&fresh, path).unwrap();
+}
+
+/// Rewrite the recorded bindings file through `edit`, the way a record reads
+/// once its device or volume UUID has changed, or once an older client wrote it.
+fn edit_bindings(fixture: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = fixture.barge.state_dir().join("bindings.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut document);
+    fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+}
+
+/// The volume a destination on the registered volume is recorded with.
+fn registered(uuid: &str) -> RecordedVolume {
+    RecordedVolume::Registered {
+        uuid: uuid.to_string(),
+    }
+}
+
+/// The volume remounts: the recorded device number no longer matches, while the
+/// entry itself is the same one.
+fn remount(document: &mut serde_json::Value) {
+    let identity = &mut document["bindings"][0]["applied"]["identity"];
+    let dev = identity["dev"].as_u64().unwrap();
+    identity["dev"] = serde_json::json!(dev + 1);
+}
+
+/// A VM disk bound to a link on the registered volume, returned with the disk
+/// and the link.
+fn bound_disk(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    fixture.register();
+    let vms = vms_layout(fixture);
+    let disk = vms.join("colima/disk");
+    fs::create_dir(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, b"disk-image").unwrap();
+    let link = home(fixture).join("disk");
+    let bindings = fixture.barge.bindings();
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let plan = bindings.plan(&binding).unwrap();
+    bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+    (disk, link)
 }
 
 fn home(fixture: &Fixture) -> PathBuf {
@@ -872,6 +915,7 @@ fn doctor_notes_a_replaced_file_destination_and_adopt_refreshes_it() {
         BindingState::IdentityChanged {
             expected_identity,
             observed_identity,
+            ..
         } => {
             assert_eq!(*expected_identity, record.applied.identity.unwrap());
             assert_eq!(*observed_identity, identity(&disk));
@@ -885,6 +929,164 @@ fn doctor_notes_a_replaced_file_destination_and_adopt_refreshes_it() {
     assert_eq!(refreshed.applied.identity, Some(identity(&disk)));
     assert_eq!(refreshed.prior, record.prior, "refresh keeps undo history");
     assert!(fixture.barge.doctor().unwrap().ok);
+}
+
+#[test]
+fn apply_records_the_volume_beside_the_identity() {
+    let fixture = Fixture::new();
+    bound_disk(&fixture);
+
+    let records = fixture.barge.bindings().list().unwrap();
+    assert_eq!(records.len(), 1);
+    match &records[0].target {
+        BindingTarget::Link { volume, .. } => {
+            assert_eq!(volume.as_ref(), Some(&registered(UUID)));
+        }
+        other => panic!("expected a link target, got {other:?}"),
+    }
+    assert!(records[0].applied.identity.is_some());
+}
+
+#[test]
+fn a_remount_of_the_same_volume_and_entry_reads_ok_and_writes_nothing() {
+    let fixture = Fixture::new();
+    bound_disk(&fixture);
+    edit_bindings(&fixture, remount);
+    let before = snapshot(fixture.temp.path());
+
+    let report = fixture.barge.doctor().unwrap();
+
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.binding_reports[0].state, BindingState::Ok);
+    assert_eq!(before, snapshot(fixture.temp.path()));
+}
+
+#[test]
+fn a_remount_that_also_replaces_the_entry_is_still_a_note() {
+    let fixture = Fixture::new();
+    let (disk, _) = bound_disk(&fixture);
+    edit_bindings(&fixture, remount);
+    replace_file(&disk, b"a fresh disk");
+
+    let report = fixture.barge.doctor().unwrap();
+
+    assert!(report.ok, "a same-path replacement is a note");
+    assert!(matches!(
+        report.binding_reports[0].state,
+        BindingState::IdentityChanged { .. }
+    ));
+}
+
+#[test]
+fn a_different_volume_uuid_with_the_same_inode_is_still_a_note() {
+    let fixture = Fixture::new();
+    bound_disk(&fixture);
+    edit_bindings(&fixture, |document| {
+        document["bindings"][0]["target"]["volume"] =
+            serde_json::json!({"state": "registered", "uuid": OTHER_UUID});
+    });
+
+    let report = fixture.barge.doctor().unwrap();
+
+    match &report.binding_reports[0].state {
+        BindingState::IdentityChanged {
+            expected_identity,
+            observed_identity,
+            expected_volume,
+            observed_volume,
+        } => {
+            // The device and inode match: the volume is the only evidence.
+            assert_eq!(expected_identity, observed_identity);
+            assert_eq!(expected_volume.as_deref(), Some(OTHER_UUID));
+            assert_eq!(observed_volume.as_deref(), Some(UUID));
+        }
+        other => panic!("expected identity note, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_destination_recorded_as_unregistered_is_compared_by_device_and_inode() {
+    let fixture = Fixture::new();
+    bound_disk(&fixture);
+    // The record came from a destination off every registered filesystem, such as a
+    // nested mount that has since gone. Its device number is now different, so the
+    // same inode on the registered volume is a change, not a remount.
+    edit_bindings(&fixture, |document| {
+        document["bindings"][0]["target"]["volume"] = serde_json::json!({"state": "unregistered"});
+        remount(document);
+    });
+
+    let report = fixture.barge.doctor().unwrap();
+
+    match &report.binding_reports[0].state {
+        BindingState::IdentityChanged {
+            expected_volume,
+            observed_volume,
+            ..
+        } => {
+            assert_eq!(expected_volume, &None);
+            assert_eq!(observed_volume.as_deref(), Some(UUID));
+        }
+        other => panic!("expected identity note, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_legacy_record_without_a_volume_reads_clean_and_adopt_records_it() {
+    let fixture = Fixture::new();
+    let (disk, link) = bound_disk(&fixture);
+    edit_bindings(&fixture, |document| {
+        document["bindings"][0]["target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("volume");
+        remount(document);
+    });
+    let before = snapshot(fixture.temp.path());
+
+    // A read-only account reads the legacy record and writes nothing.
+    let read = Barge::open_read_only_with(
+        fixture.barge.state_dir(),
+        fixture.os.clone(),
+        fixture.clock.clone(),
+    )
+    .unwrap();
+    let report = read.doctor().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.binding_reports[0].state, BindingState::Ok);
+    assert_eq!(before, snapshot(fixture.temp.path()));
+
+    // The next mutating operation records the volume UUID.
+    let binding = Binding::link("colima-disk", Class::Vms, &link).to(&disk);
+    let adopted = fixture.barge.bindings().adopt(&binding).unwrap();
+    match adopted.target {
+        BindingTarget::Link { volume, .. } => {
+            assert_eq!(volume, Some(registered(UUID)));
+        }
+        other => panic!("expected a link target, got {other:?}"),
+    }
+    assert_eq!(adopted.applied.identity, Some(identity(&disk)));
+    assert!(fixture.barge.doctor().unwrap().ok);
+}
+
+#[test]
+fn a_legacy_record_still_catches_a_replaced_entry() {
+    let fixture = Fixture::new();
+    let (disk, _) = bound_disk(&fixture);
+    edit_bindings(&fixture, |document| {
+        document["bindings"][0]["target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("volume");
+    });
+    replace_file(&disk, b"a fresh disk");
+
+    let report = fixture.barge.doctor().unwrap();
+
+    assert!(matches!(
+        report.binding_reports[0].state,
+        BindingState::IdentityChanged { .. }
+    ));
 }
 
 #[test]

@@ -302,7 +302,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |
 | `survey-item` | `path: string`, `classification: string`, `bytes: int?`, `bytes_approximate: bool` |
 | `binding-record` | `consumer: string`, `class: string`, `kind: string`, `target: binding-target`, `applied: applied`, `prior: prior` |
-| `binding-target` | `kind: string`, `path?: string`, `repository?: string`, `project?: string` |
+| `binding-target` | `kind: string`, `path?: string`, `volume?: recorded-volume`, `repository?: string`, `project?: string` |
+| `recorded-volume` | `state: string`, `uuid?: string` |
 | `applied` | `value: string`, `at_unix_ms: int`, `identity?: entry-identity` |
 | `prior` | `state: string`, `destination?: string`, `path?: string`, `entry?: string` |
 | `link-plan` | `consumer: string`, `class: string`, `link: string`, `before: observed`, `after: observed`, `destination_identity: entry-identity`, `replace: bool` |
@@ -311,7 +312,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `volume-report` | `name: string`, `mount: string`, `state: volume-state`, `layout: layout-report?` |
 | `layout-report` | `agrees: bool`, `classes: [class-folder]`, `unknown: [string]` |
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
-| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity` |
+| `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity`, `expected_volume?: string`, `observed_volume?: string` |
 | `misplaced-area` | `area: string`, `recorded: string`, `found: string` |
 | `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` |
 | `move-report` | `plan: move-plan`, `doctor: doctor-report?`, `doctor_error: string?` |

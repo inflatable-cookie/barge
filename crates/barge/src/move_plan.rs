@@ -447,7 +447,7 @@ fn plan_bindings(
     for record in records {
         // A workflow binding is not a link, and a move does not regenerate its
         // block: doctor reports the block stale until `barge init` runs.
-        let BindingTarget::Link { path } = &record.target else {
+        let BindingTarget::Link { path, .. } = &record.target else {
             continue;
         };
         let link = path.as_path();
@@ -622,9 +622,9 @@ fn moved_records(plan: &MovePlan, originals: &[BindingRecord]) -> Vec<BindingRec
             .find(|record| record.consumer == binding.record.consumer)
         {
             record.applied.value = binding.after.clone();
-            record.target = BindingTarget::Link {
-                path: binding.link_after.clone(),
-            };
+            if let BindingTarget::Link { path, .. } = &mut record.target {
+                *path = binding.link_after.clone();
+            }
         }
     }
     records
@@ -814,9 +814,9 @@ impl Barge {
                 .find(|record| record.consumer == binding.record.consumer)
                 .ok_or_else(|| Error::unknown_state("binding disappeared"))?;
             record.applied.value = binding.after.clone();
-            record.target = BindingTarget::Link {
-                path: binding.link_after.clone(),
-            };
+            if let BindingTarget::Link { path, .. } = &mut record.target {
+                *path = binding.link_after.clone();
+            }
         }
         for link in &plan.unrecorded_links {
             fail_injected_binding()?;

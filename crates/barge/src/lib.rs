@@ -45,7 +45,7 @@ use state::StateDir;
 pub use area::{Absent, Area, AreaRecord, AreaSpec, AreaStatus, Location};
 pub use bindings::{
     Applied, ApplyOptions, Binding, BindingKind, BindingRecord, BindingTarget, Bindings,
-    EntryIdentity, EntryKind, LinkPlan, Observed, Prior,
+    EntryIdentity, EntryKind, LinkPlan, Observed, Prior, RecordedVolume,
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use doctor::{

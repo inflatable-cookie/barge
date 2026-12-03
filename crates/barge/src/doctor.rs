@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::bindings::{
-    observe, BindingKind, BindingRecord, BindingTarget, EntryIdentity, Observed,
+    entry_identity, observe, same_entry, volume_uuid_of, BindingKind, BindingRecord, BindingTarget,
+    EntryIdentity, Observed, RecordedVolume,
 };
 use crate::error::Result;
 use crate::layout::{Class, Layout};
@@ -118,10 +119,18 @@ pub struct BindingReport {
 pub enum BindingState {
     Ok,
     /// The link still reaches its recorded value inside the class folder, but
-    /// the consumer replaced that entry in place. `bind adopt` refreshes it.
+    /// the consumer replaced that entry in place, or its volume changed. `bind
+    /// adopt` refreshes it. The volume UUIDs are the evidence when they differ,
+    /// since the device and inode can match while the volume does not.
     IdentityChanged {
         expected_identity: EntryIdentity,
         observed_identity: EntryIdentity,
+        /// The registered volume UUID recorded for the destination, when there is one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_volume: Option<String>,
+        /// The registered volume UUID the destination sits on now, when it is on one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        observed_volume: Option<String>,
     },
     /// The target or its value moved away from what Barge applied.
     Drifted {
@@ -147,10 +156,12 @@ impl BindingState {
     }
 }
 
-/// Where a volume is and where its classes sit.
+/// Where a volume is, where its classes sit and which volume it is.
 struct Facts {
     state: VolumeState,
     base: PathBuf,
+    mount: PathBuf,
+    uuid: String,
 }
 
 impl Barge {
@@ -170,6 +181,8 @@ impl Barge {
                 Facts {
                     state: state.clone(),
                     base: volume.base(),
+                    mount: volume.spec().mount.clone(),
+                    uuid: volume.spec().uuid.clone(),
                 },
             );
             volumes.push(VolumeReport {
@@ -324,7 +337,7 @@ fn binding_report(
                             reason: "the applied value is outside the class folder".to_string(),
                         }
                     }
-                    Ok(_) => changed_identity(record).unwrap_or(BindingState::Ok),
+                    Ok(_) => changed_identity(record, volume).unwrap_or(BindingState::Ok),
                     Err(_) => BindingState::Ok,
                 }
             }
@@ -334,16 +347,27 @@ fn binding_report(
 }
 
 /// Whether the consumer replaced the destination while the link still resolves
-/// to the recorded path. Legacy records without an identity remain path-only.
-fn changed_identity(record: &BindingRecord) -> Option<BindingState> {
+/// to the recorded path, or the destination's volume changed. Legacy records
+/// without an identity remain path-only. The volume is registered and present
+/// here, so its UUID names the destination when the destination sits on its
+/// filesystem.
+fn changed_identity(record: &BindingRecord, volume: &Facts) -> Option<BindingState> {
     let expected = record.applied.identity?;
-    match crate::bindings::entry_identity(&record.applied.value) {
-        Ok(observed) if observed != expected => Some(BindingState::IdentityChanged {
-            expected_identity: expected,
-            observed_identity: observed,
-        }),
-        _ => None,
+    let destination = &record.applied.value;
+    let observed = entry_identity(destination).ok()?;
+    let live_volume = volume_uuid_of(&volume.mount, &volume.uuid, destination);
+    let recorded_volume = record.recorded_volume();
+    if same_entry(expected, recorded_volume, observed, live_volume.as_deref()) {
+        return None;
     }
+    Some(BindingState::IdentityChanged {
+        expected_identity: expected,
+        observed_identity: observed,
+        expected_volume: recorded_volume
+            .and_then(RecordedVolume::uuid)
+            .map(str::to_owned),
+        observed_volume: live_volume,
+    })
 }
 
 /// What a recorded scratch file is now. Unlike a link, it renders while the

@@ -159,11 +159,18 @@ The `link` kind's rules:
   and Barge never creates it. A VM disk is a regular file, so both are
   destinations; the value is resolved first, so a link that leaves the class
   folder is refused rather than followed. See the [VM disk startup warning](machines.md#vm-disks).
-- a destination is recorded with its device and inode. If a link still resolves
-  to that recorded path inside the class folder but the entry's identity changed,
-  doctor reports a note, not a problem; `barge bind adopt` refreshes the identity
-  for that same consumer and link. An apply still refuses a destination that
-  changed since its plan;
+- a destination is recorded with its device and inode and the volume it sits
+  on: its registered volume's UUID, or unregistered when it is off every
+  registered volume's filesystem. A remount changes the device number but
+  neither the UUID nor the inode, so doctor reads it as ok. An unregistered
+  destination is compared by device and inode alone. If a link still resolves to
+  the recorded path inside the class folder but the entry changed (a new inode, a
+  different volume UUID, or a new device for an unregistered destination), doctor
+  reports a note, not a problem, and names the volume UUIDs; `barge bind adopt`
+  refreshes the identity for that same consumer and link. A record written before
+  volume identity was captured is compared by the registered volume and inode,
+  and the next `adopt` or `apply` records its volume. An apply still refuses a
+  destination that changed since its plan;
 - deleting a link removes the link itself and never follows it.
 
 One record names one consumer, so a tool with two links records two consumers
