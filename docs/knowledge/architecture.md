@@ -316,6 +316,11 @@ is an invalid spec, refused before the first attempt. Barge never resolves a
 name, so there is no resolver thread or lookup subprocess and every attempt
 tears down exactly at its deadline. A caller with a host name resolves it before
 it builds the spec. `localhost` tries `127.0.0.1`, then `::1`, under one deadline.
+A TCP or HTTP probe can list fallback addresses, tried in order within the same
+attempt deadline, and an HTTP probe can send its own `Host` header for a
+virtual-hosted endpoint reached by IP. `wait_until_ready_with` asks the caller
+for the probe before each attempt, so a name can be looked up again on every
+poll; the caller bounds that lookup, and a failed lookup is a failed attempt.
 Diagnostics show no HTTP request target unless the caller labels the probe.
 Command probes run only on the local host, whose client group ends at the
 deadline; remote transports are refused until they can end guest

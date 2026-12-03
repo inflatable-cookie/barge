@@ -97,8 +97,41 @@ pub fn wait_until_ready<T: CommandProbeTransport + ?Sized>(
     progress: &mut dyn FnMut(&ReadinessProgress<'_>),
 ) -> Result<ReadinessOutcome, HealthError> {
     validate(&config.probe)?;
+    let probe = &config.probe;
+    wait(config.budget, transport, cancel, progress, &mut || {
+        Ok(probe.clone())
+    })
+}
+
+/// Like [`wait_until_ready`], but `resolve` supplies the probe for each attempt,
+/// so a caller can look up a name or rotate candidate addresses on every poll.
+///
+/// `resolve` runs on the calling thread before each attempt, after `progress`
+/// and the cancellation and budget checks. Barge cannot bound a lookup that
+/// `resolve` makes, so the caller bounds it. An `Err` is an attempt that did not
+/// pass, reported as its [`ProbeFailure`] and retried until the budget ends.
+/// A probe that `resolve` returns is validated before its attempt, and an
+/// invalid one ends the wait with [`HealthError::InvalidSpec`], as an invalid
+/// probe does for [`wait_until_ready`].
+pub fn wait_until_ready_with<T: CommandProbeTransport + ?Sized>(
+    budget: ReadinessBudget,
+    transport: &T,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(&ReadinessProgress<'_>),
+    resolve: &mut dyn FnMut() -> Result<HealthProbe, ProbeFailure>,
+) -> Result<ReadinessOutcome, HealthError> {
+    wait(budget, transport, cancel, progress, resolve)
+}
+
+/// The shared bounded loop behind both entry points.
+fn wait<T: CommandProbeTransport + ?Sized>(
+    budget: ReadinessBudget,
+    transport: &T,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(&ReadinessProgress<'_>),
+    resolve: &mut dyn FnMut() -> Result<HealthProbe, ProbeFailure>,
+) -> Result<ReadinessOutcome, HealthError> {
     let started = Instant::now();
-    let budget = config.budget;
     let mut attempts = 0_u32;
     let mut last_failure: Option<ProbeFailure> = None;
     loop {
@@ -121,16 +154,34 @@ pub fn wait_until_ready<T: CommandProbeTransport + ?Sized>(
         if cancel() {
             return Ok(ReadinessOutcome::Cancelled { attempts });
         }
-        let Some(left) = remaining_budget(budget, started) else {
+        if remaining_budget(budget, started).is_none() {
             return Ok(ReadinessOutcome::TimedOut {
                 attempts,
                 last_failure,
             });
+        }
+        let (outcome, cut_by_budget) = match resolve() {
+            Ok(probe) => {
+                validate(&probe)?;
+                // Resolving may take time, so the budget is read again for
+                // the timeout this attempt gets.
+                let Some(left) = remaining_budget(budget, started) else {
+                    return Ok(ReadinessOutcome::TimedOut {
+                        attempts,
+                        last_failure,
+                    });
+                };
+                attempts += 1;
+                let timeout = probe.timeout.min(left);
+                let cut_by_budget = timeout < probe.timeout;
+                (run_attempt(&probe, timeout, transport)?, cut_by_budget)
+            }
+            Err(failure) => {
+                attempts += 1;
+                (ProbeOutcome::NotReady(failure), false)
+            }
         };
-        attempts += 1;
-        let timeout = config.probe.timeout.min(left);
-        let cut_by_budget = timeout < config.probe.timeout;
-        match run_attempt(&config.probe.kind, timeout, transport)? {
+        match outcome {
             ProbeOutcome::Ready => return Ok(ReadinessOutcome::Ready { attempts }),
             // A definite answer cannot change while the budget runs, so the
             // wait ends now with the status the service gave.
