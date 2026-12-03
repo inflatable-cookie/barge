@@ -281,11 +281,15 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 
   - **Proven** (the counter reads within 2 seconds of the notice, or is untouched
     since resume): the resume itself. The machine reads `idle` (`resume_grace`)
-    at once, because no input can have followed the notice. Mutter's wake reset
-    can still come later. A counter reset after a proven reading is either that
-    delayed wake reset or input, and the counter cannot tell which. So the
-    sequence returns to awaiting the first idle transition, however late the
-    reset lands.
+    at once, because no input can have followed the notice. From here the normal
+    five-minute rule applies at once: a later reset or input reads `active` under
+    the five-minute threshold, and idle needs five minutes without input. A proven
+    read can come before Mutter's wake reset, which lands about five seconds after
+    the notice on bazzite. So a placement check in the first second puts that
+    wake on this path, and the machine can read `active` for up to five minutes.
+    That is the accepted cost of the planner's ruling: protecting an active user
+    from a 60-second pause takes precedence over a longer wait on a wake reset
+    that follows a proven read.
   - **Awaiting the first idle transition** (any other reading before that
     transition): the machine reads `active` (`idle_monitor`). The wake reset,
     usually about five seconds after the notice, cannot be told from input, so it
@@ -300,16 +304,18 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   while awaiting the first transition and five minutes otherwise. Mutter keeps
   an idle watch across idle periods and re-arms it on input, so the helper keeps
   its id and does not register it again. It removes the watch only when the
-  threshold changes or on exit. A user-active watch fires once and is removed. Bazzite's wake reset, about
-  five seconds after the notice, is not proven, so an unattended wake reads
-  `active` for about 60 seconds before `idle`. This is the planner's ruling:
-  ambiguity reads active with a bounded cost, instead of waiting five minutes. It
-  supersedes the earlier outcome of `idle` at once for a wake reset that is not
-  proven. Because the bound lasts until the first idle transition, a pause of 60
-  seconds or more before that transition reads `idle`, even when input came first.
-  That follows the planner's rule as written, and it is a cost to confirm. A
-  sampler that first reads after both a wake and an input reaches the same state
-  from the counter, so it reads the same story.
+  threshold changes or on exit. A user-active watch fires once and is removed.
+
+  Bazzite's wake reset, about five seconds after the notice, is not proven when
+  nothing reads the counter before it. Then an unattended wake reads `active` for
+  about 60 seconds before `idle`. This is the planner's ruling: ambiguity reads
+  active with a bounded cost, instead of waiting five minutes. A proven read
+  before that reset changes the outcome, as described under Proven. Because the
+  60-second bound lasts until the first idle transition, a pause of 60 seconds or
+  more before that transition reads `idle`, even when input came first. The
+  planner's rule as written accepts that, and it is a cost to confirm. A sampler
+  that first reads after both a wake and an input reaches the same state from the
+  counter, so it reads the same story.
   Because resume comes from the signal, clock sampling jitter cannot create a
   false resume. If Mutter, the
   resume notice stream, its barrier or the monotonic clock cannot be read, an

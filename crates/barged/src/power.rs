@@ -1129,15 +1129,12 @@ impl ResumeTracker {
                         ResumeReading::Idle
                     };
                 }
-                // A reset after a proven reading is either Mutter's delayed wake
-                // reset or input, and the counter cannot tell which, at any
-                // delay. So the first idle transition stays pending. Only input
-                // after a real idle transition settles the sequence.
-                if !proven {
-                    *stage = PostResume::Settled;
-                    return ResumeReading::Ordinary;
-                }
-                *stage = PostResume::AwaitingFirstIdle;
+                // Input after the first idle transition ends the post-resume
+                // sequence, proven or not: the normal five-minute rule applies at
+                // once. A late wake reset that arrives after a proven idle is read
+                // by the same rule, which accepts a longer wait on that path.
+                *stage = PostResume::Settled;
+                return ResumeReading::Ordinary;
             }
             PostResume::AwaitingFirstIdle => {}
         }
@@ -2449,7 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn an_early_proven_read_then_the_delayed_wake_reset_keeps_the_first_idle_bound() {
+    fn a_delayed_wake_reset_after_a_proven_idle_uses_the_five_minute_rule() {
         let mut tracker = ResumeTracker::default();
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
         // The counter untouched since before the notice reads proven at 1 s.
@@ -2457,53 +2454,51 @@ mod tests {
             tracker.reading(Duration::from_secs(1_001), 1_001_000),
             ResumeReading::Proven
         );
-        // Mutter's delayed wake reset at 5 s is not input: active, still bounded.
+        // Mutter's wake reset at 5 s after a proven idle is read by the normal
+        // rule: active, with the five-minute threshold.
         assert_eq!(
             tracker.reading(Duration::from_secs(1_005), 0),
-            ResumeReading::AwaitingIdle
+            ResumeReading::Ordinary
         );
-        assert_eq!(tracker.idle_threshold_ms(), POST_RESUME_IDLE_MS);
-        assert_eq!(
-            tracker.reading(Duration::from_secs(1_040), 35_000),
-            ResumeReading::AwaitingIdle
-        );
-        // Sixty seconds of idle after that reset: the first idle transition.
+        assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
+        // 60 s of quiet does not flip it: this is the accepted cost of the ruling.
         assert_eq!(
             tracker.reading(Duration::from_secs(1_065), 60_000),
-            ResumeReading::Idle
+            ResumeReading::Ordinary
         );
-        // Input after that transition: the five-minute rule again.
+        // Five minutes of quiet: the normal rule reads idle (the caller's
+        // threshold check sees idle time at the five-minute mark).
         assert_eq!(
-            tracker.reading(Duration::from_secs(1_300), 1_000),
+            tracker.reading(Duration::from_secs(1_305), 300_000),
             ResumeReading::Ordinary
         );
     }
 
     #[test]
-    fn an_early_proven_read_then_a_reset_beyond_30_seconds_keeps_the_first_idle_bound() {
+    fn real_input_long_after_a_proven_idle_uses_the_five_minute_rule() {
         let mut tracker = ResumeTracker::default();
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
         assert_eq!(
             tracker.reading(Duration::from_secs(1_001), 1_001_000),
             ResumeReading::Proven
         );
-        // A reset 40 s after the notice may be a late wake reset or input. The
-        // counter cannot tell which, so the first idle transition stays pending.
+        // Still idle at 10 minutes: the counter shows no input since the notice,
+        // so the proven idle holds.
         assert_eq!(
-            tracker.reading(Duration::from_secs(1_040), 0),
-            ResumeReading::AwaitingIdle
+            tracker.reading(Duration::from_secs(1_600), 600_000),
+            ResumeReading::Proven
         );
-        assert_eq!(tracker.idle_threshold_ms(), POST_RESUME_IDLE_MS);
-        // 60 s of idle after that reset: the first idle transition.
+        // Input 600 s after the notice: active under the normal rule.
         assert_eq!(
-            tracker.reading(Duration::from_secs(1_100), 60_000),
-            ResumeReading::Idle
-        );
-        // Input after that transition: the five-minute rule again.
-        assert_eq!(
-            tracker.reading(Duration::from_secs(1_300), 1_000),
+            tracker.reading(Duration::from_secs(1_601), 0),
             ResumeReading::Ordinary
         );
+        // Quiet for 61 s after that input: still active, not idle at 60 s.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_662), 61_000),
+            ResumeReading::Ordinary
+        );
+        assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
     }
 
     #[test]
