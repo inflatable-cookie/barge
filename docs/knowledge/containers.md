@@ -66,7 +66,8 @@ reservation and succeeds if the ID has already gone.
   create store state. Lease paths refuse symlink components; the final directory
   must be owned by the current user and not writable by group or others. Record
   files must be owned regular files and not writable by group or others;
-  symlinked record files are refused.
+  symlinked record files are refused. Names that could match a project gate are
+  reserved and rejected for lease records.
 - Return the lease after a normal stop or a failed start.
 
 `run_resolve` can adopt a consumer's existing lease by setting

@@ -69,6 +69,7 @@ pub fn remove(path: &Path) -> io::Result<()> {
 /// Read a lease record without following any directory component symlink.
 pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let (parent, name) = split(path)?;
+    reject_project_gate_name(name)?;
     let Some(dir) = Directory::open_optional_strict(parent)? else {
         return Ok(None);
     };
@@ -80,6 +81,7 @@ pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Ve
 /// An absent parent or record is a no-op and does not create a gate file.
 pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Result<()> {
     let (parent, record_name) = split(path)?;
+    reject_project_gate_name(record_name)?;
     let Some(directory) = Directory::open_optional_strict(parent)? else {
         return Ok(());
     };
@@ -111,6 +113,7 @@ impl StoreAdmission {
     /// Acquire the environment store's gate for a strict-path lease record.
     pub(crate) fn open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Self> {
         let (parent, name) = split(path)?;
+        reject_project_gate_name(name)?;
         let directory = Directory::open_strict(parent)?;
         Self::lock(directory, name, gate_name, LockWait::Blocking)?
             .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
@@ -147,6 +150,7 @@ impl StoreAdmission {
     #[cfg(test)]
     pub(crate) fn try_open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Option<Self>> {
         let (parent, name) = split(path)?;
+        reject_project_gate_name(name)?;
         let directory = Directory::open_strict(parent)?;
         Self::lock(directory, name, gate_name, LockWait::Try)
     }
@@ -409,6 +413,40 @@ fn check_owned_directory(stat: &fs::Stat) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "record directory must be owned and writable only by the operator",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a filename can alias an environment project's persistent gate.
+///
+/// The environment store uses `<project>.lock`; reserve that filename shape
+/// even when this lease lives under a different profile/project pair. Match
+/// the ASCII suffix without regard to case for default case-insensitive APFS.
+pub(crate) fn is_project_gate_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some((project, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case("lock")
+        && !project.is_empty()
+        && project.len() <= 200
+        && project
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && project
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+fn reject_project_gate_name(name: &OsStr) -> io::Result<()> {
+    if is_project_gate_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lease record filename is reserved for an environment project gate",
         ));
     }
     Ok(())

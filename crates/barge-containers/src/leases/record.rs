@@ -17,10 +17,14 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 
 /// Read the lease ID recorded for `(profile, project)` under `record_dir`.
 ///
-/// Returns `None` when the inputs are invalid, the record file does not exist,
-/// or the file contents are not a valid lease ID.
+/// Returns `None` when the inputs are invalid, the path is reserved for an
+/// environment gate, the record file does not exist, or its contents are not a
+/// valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
+    if conflicts_with_project_gate(&path) {
+        return None;
+    }
     let bytes = record_file::read_strict(&path, usize::MAX).ok()??;
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
@@ -33,7 +37,8 @@ pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option
 /// # Errors
 ///
 /// Returns [`LeaseError::InvalidInput`] if `profile`, `project`, or `id`
-/// contains path separators, traversal segments, or invalid characters.
+/// contains path separators, traversal segments, invalid characters, or maps
+/// to an environment project's gate filename.
 /// Returns [`LeaseError::Io`] if preparing `record_dir`, publishing the
 /// record, or removing it fails.
 pub fn record_lease(
@@ -47,6 +52,11 @@ pub fn record_lease(
             "cannot record a Barge lease for `{profile}/{project}`"
         ))
     })?;
+    if conflicts_with_project_gate(&path) {
+        return Err(LeaseError::invalid_input(format!(
+            "lease record for `{profile}/{project}` conflicts with an environment project gate"
+        )));
+    }
     let gate_name = format!("{project}.lock");
     let Some(id) = id else {
         return record_file::remove_under_admission(&path, OsStr::new(&gate_name)).map_err(
@@ -85,9 +95,15 @@ pub fn record_lease(
 }
 
 /// Path of the lease-ID record file for `(profile, project)` under `record_dir`,
-/// or `None` if either segment is unsafe.
+/// or `None` if either segment is unsafe. This preserves the stable path mapping;
+/// record operations reject names reserved for an environment project gate.
 pub fn lease_record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {
     record_path(record_dir, profile, project)
+}
+
+fn conflicts_with_project_gate(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(record_file::is_project_gate_name)
 }
 
 fn record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1446,6 +1446,50 @@ fn checkout_lease_record_reads_and_clears_absence_without_creating_a_gate() {
     assert_eq!(existing.as_deref(), Some("lease-existing"));
     assert!(clear_absent.is_ok());
     assert!(!gate_created, "read and absent clear do not create a gate");
+}
+
+#[test]
+fn checkout_lease_record_names_cannot_replace_environment_gates() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    for (profile, project, gate_project) in [
+        ("lock", "lock", "lock"),
+        ("app", "lock", "app"),
+        ("App", "lock", "app"),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let record_dir = temp.path().join("records");
+        fs::create_dir(&record_dir).expect("create record directory");
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new(gate_project, Path::new("/checkout"), None)
+            .expect("valid environment scope");
+        drop(store.try_lock(&scope).expect("take environment gate"));
+
+        let gate_path = record_dir.join(format!("{gate_project}.lock"));
+        let original_inode = fs::metadata(&gate_path).expect("gate metadata").ino();
+        let lease_path = record_dir.join(format!("{profile}.{project}"));
+        assert_eq!(
+            lease_record_path(&record_dir, profile, project),
+            Some(lease_path)
+        );
+        assert!(matches!(
+            record_lease(&record_dir, profile, project, Some("lease-1")),
+            Err(LeaseError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            record_lease(&record_dir, profile, project, None),
+            Err(LeaseError::InvalidInput(_))
+        ));
+        assert_eq!(recorded_lease(&record_dir, profile, project), None);
+        assert_eq!(
+            fs::metadata(&gate_path).expect("gate still exists").ino(),
+            original_inode
+        );
+        assert!(store
+            .try_lock(&scope)
+            .expect("gate remains usable")
+            .is_some());
+    }
 }
 
 #[test]
