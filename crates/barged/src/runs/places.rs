@@ -158,6 +158,12 @@ mod tests {
             expand_place_vars("$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR", &PLACES),
             "$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR"
         );
+        assert_eq!(expand_place_vars("${OTHER_VAR}", &PLACES), "${OTHER_VAR}");
+        assert_eq!(
+            expand_place_vars("${BARGE_CACHE_DIR", &PLACES),
+            "${BARGE_CACHE_DIR"
+        );
+        assert_eq!(expand_place_vars("trailing$", &PLACES), "trailing$");
     }
 
     #[test]
