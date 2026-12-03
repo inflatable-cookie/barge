@@ -57,6 +57,25 @@ impl LeaseRecord {
         Ok(file)
     }
 
+    pub(super) fn release_hold(&self, state: &Path, file: &File) -> Result<()> {
+        // Unlock the shared file description even if a concurrent fork still
+        // has its copy of the descriptor open before exec.
+        loop {
+            match file.unlock() {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    let path = hold_path(state, &self.id);
+                    return Err(Error::io(
+                        "cannot release the container hold",
+                        &path,
+                        &error,
+                    ));
+                }
+            }
+        }
+    }
+
     pub(super) fn is_held(&self, state: &Path) -> Result<bool> {
         let path = hold_path(state, &self.id);
         // A record that expects a hold was published with a lock file. Its
@@ -153,5 +172,32 @@ fn remove_file(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Error::io("cannot remove", path, &error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn explicit_release_unlocks_even_with_a_duplicate_descriptor() {
+        let state = TempDir::new("container-unlock").unwrap();
+        let request = ContainerLeaseRequest {
+            profile: "test-profile".to_owned(),
+            project: "test-project".to_owned(),
+            owner: ContainerOwner::Checkout(state.path().to_path_buf()),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        };
+        let record = LeaseRecord::new(&request, None).unwrap();
+        let hold = record.take_hold(state.path()).unwrap();
+        let inherited = hold.try_clone().unwrap();
+        assert!(record.is_held(state.path()).unwrap());
+        record.release_hold(state.path(), &hold).unwrap();
+        drop(hold);
+        assert!(!record.is_held(state.path()).unwrap());
+        drop(inherited);
     }
 }

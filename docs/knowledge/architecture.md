@@ -475,15 +475,15 @@ those resources.
 workspace and isolation policy, typed workspace/library/mount and compose
 specs, data seeding and the secrets vault. Its custody layer, permissions,
 readiness and liveness policy remain above Barge's transport. Its
-`RemoteExecAdapter` keeps identity binding, secret-free environment relay,
+`RemoteExecAdapter` keeps identity binding,
 `/proc` identity recheck, sentinel recovery and kernel signalling; the DNS
 gateway stays in Effigy for now.
 
-Barge gives Effigy a leased resource handle for a local Colima profile, VM or
-remote machine. The handle provides process transport, file staging and output
-collection, and lease reserve/hold/release/return state. Process transport
-spawns argv with typed environment delivered through stdin or a private
-descriptor, and returns a process-group handle for signalling and teardown.
+`barge_containers::transport` connects a Barge reservation to process execution,
+file staging and output collection on local hosts, Colima VMs and Colima
+containers. The same interface can support remote machines. The typed
+environment travels through private stdin and the process handle controls the
+local client group for signalling and teardown.
 Effigy never runs `colima` or `limactl` itself; its custody layer runs above
 this transport.
 
@@ -504,9 +504,9 @@ Designed separately, not yet built:
   steps 1-3 are built.
 - **Shared container layer:** the Podman adapter and barged cutover are in the
   [container crate](#container-crate). (2) Put Effigy builder placement and remote builds on Barge's run
-  layer, (3) adopt Barge's Colima lifecycle in Effigy, (4) move leases, waits,
-  sweeps and process transport, (5) add nerdctl/Docker, compose, health,
-  scopes, records and reconcile/GC, and (6) remove Effigy duplicates and update
+  layer, (3) adopt Barge's Colima lifecycle in Effigy, (4) adopt Barge's leases,
+  waits, sweeps and process transport in Effigy, (5) add nerdctl/Docker, compose,
+  health, scopes, records and reconcile/GC, and (6) remove Effigy duplicates and update
   its contracts.
   See the Nucleus `container-consolidation` lane for the ownership table,
   migration safety and full phase scope.

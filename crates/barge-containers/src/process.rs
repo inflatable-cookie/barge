@@ -5,7 +5,9 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,13 +16,13 @@ use crate::Error;
 
 const POLL: Duration = Duration::from_millis(10);
 
-/// A prepared command with its private input file and execution budget.
+/// A prepared command with private input and an execution budget.
 #[must_use = "a prepared invocation must be started"]
 pub struct Invocation {
     command: Command,
     operation: &'static str,
     timeout: Duration,
-    input: Option<File>,
+    stdin: Stdio,
 }
 
 impl fmt::Debug for Invocation {
@@ -40,12 +42,19 @@ impl Invocation {
             command,
             operation,
             timeout,
-            input: None,
+            stdin: Stdio::null(),
         }
     }
 
-    pub(crate) fn with_input(mut self, input: Option<File>) -> Self {
-        self.input = input;
+    /// Use a private file as stdin, starting from its current offset.
+    pub fn with_input(mut self, input: Option<File>) -> Self {
+        self.stdin = input.map_or_else(Stdio::null, Stdio::from);
+        self
+    }
+
+    /// Give a spawned process a writable stdin pipe.
+    pub fn with_piped_stdin(mut self) -> Self {
+        self.stdin = Stdio::piped();
         self
     }
 
@@ -60,7 +69,7 @@ impl Invocation {
     }
 
     /// Start a process with piped stdout and stderr and no terminal. Stdin is
-    /// null or a pre-staged input file. Its group is killed at the deadline.
+    /// null by default. Its group is killed at the deadline.
     pub fn spawn(self) -> Result<Running, Error> {
         let mut running = self.start(Stdio::piped(), Stdio::piped())?;
         running.arm_deadline()?;
@@ -76,6 +85,10 @@ impl Invocation {
     /// Run to completion or deadline, discarding output.
     pub fn status(self) -> Result<ExitStatus, Error> {
         self.start(Stdio::null(), Stdio::null())?.wait()
+    }
+
+    pub(crate) fn status_with_stdout(self, stdout: File) -> Result<ExitStatus, Error> {
+        self.start(Stdio::from(stdout), Stdio::null())?.wait()
     }
 
     pub(crate) fn capture(self, stderr: bool) -> Result<Output, Error> {
@@ -118,8 +131,7 @@ impl Invocation {
     }
 
     fn start(mut self, stdout: Stdio, stderr: Stdio) -> Result<Running, Error> {
-        let stdin = self.input.take().map_or_else(Stdio::null, Stdio::from);
-        self.command.stdin(stdin).stdout(stdout).stderr(stderr);
+        self.command.stdin(self.stdin).stdout(stdout).stderr(stderr);
         // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
         // new process group and detaches the child from any controlling TTY.
         unsafe {
@@ -131,7 +143,10 @@ impl Invocation {
             });
         }
         let started = Instant::now();
-        let child = self.command.spawn().map_err(|source| self.io(source))?;
+        let child = self.command.spawn().map_err(|source| Error::Io {
+            operation: self.operation,
+            source,
+        })?;
         Ok(Running {
             child,
             operation: self.operation,
@@ -151,6 +166,28 @@ impl Invocation {
     }
 }
 
+/// A signal that can be sent to an owned subprocess group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Signal {
+    /// SIGINT, an interrupt request.
+    Interrupt,
+    /// SIGTERM, a graceful termination request.
+    Terminate,
+    /// SIGKILL, immediate termination.
+    Kill,
+}
+
+impl Signal {
+    fn raw(self) -> libc::c_int {
+        match self {
+            Self::Interrupt => libc::SIGINT,
+            Self::Terminate => libc::SIGTERM,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// An owned subprocess group. The deadline kills the client group, and
 /// dropping the handle closes and reaps it. Use the engine to stop or remove
 /// an engine-managed container explicitly.
@@ -166,6 +203,11 @@ pub struct Running {
 }
 
 impl Running {
+    /// Take the writable stdin pipe if the invocation requested one.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
     /// Take the pipe carrying subprocess stdout, if requested.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
@@ -174,6 +216,18 @@ impl Running {
     /// Take the pipe carrying subprocess stderr, if requested.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
+    }
+
+    /// Signal the client process group. A group that has already gone away
+    /// counts as success.
+    pub fn signal(&self, signal: Signal) -> Result<(), Error> {
+        if self.group_closed {
+            return Ok(());
+        }
+        signal_group(self.child.id(), signal).map_err(|source| Error::Io {
+            operation: self.operation,
+            source,
+        })
     }
 
     /// Poll client status while keeping its process group reserved for
@@ -193,6 +247,7 @@ impl Running {
     /// Wait to completion or deadline. Pipes taken with `spawn` must be drained
     /// concurrently if the subprocess produces output.
     pub fn wait(mut self) -> Result<ExitStatus, Error> {
+        drop(self.child.stdin.take());
         loop {
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
@@ -206,10 +261,14 @@ impl Running {
         if self.group_closed {
             return;
         }
-        signal_group(self.child.id(), libc::SIGTERM);
-        let start = Instant::now();
-        while start.elapsed() < grace && matches!(self.peek_status(), Ok(None)) {
-            thread::sleep(POLL);
+        let _ = self.signal(Signal::Terminate);
+        let grace = grace.min(self.timeout.saturating_sub(self.started.elapsed()));
+        let started = Instant::now();
+        while let Some(remaining) = grace.checked_sub(started.elapsed()) {
+            if !matches!(self.peek_status(), Ok(None)) {
+                break;
+            }
+            thread::sleep(POLL.min(remaining));
         }
         self.kill_group();
     }
@@ -224,7 +283,7 @@ impl Running {
             let _ = cancel.send(());
             let _ = watchdog.join();
         }
-        signal_group(self.child.id(), libc::SIGKILL);
+        let _ = self.signal(Signal::Kill);
         self.status = self.child.wait().ok();
         self.group_closed = true;
     }
@@ -236,7 +295,7 @@ impl Running {
         let watchdog = thread::Builder::new()
             .spawn(move || {
                 if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    signal_group(pgid, libc::SIGKILL);
+                    let _ = signal_group(pgid, Signal::Kill);
                 }
             })
             .map_err(|source| Error::Io {
@@ -283,11 +342,16 @@ impl Running {
     }
 }
 
-fn signal_group(id: u32, signal: libc::c_int) {
-    if let Ok(pgid) = i32::try_from(id) {
-        // SAFETY: setsid(2) created this group and its leader remains waitable.
-        unsafe { libc::kill(-pgid, signal) };
+fn signal_group(id: u32, signal: Signal) -> io::Result<()> {
+    let pgid = i32::try_from(id).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: setsid(2) created this group and its leader remains waitable.
+    if unsafe { libc::kill(-pgid, signal.raw()) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
     }
+    Ok(())
 }
 
 impl Drop for Running {

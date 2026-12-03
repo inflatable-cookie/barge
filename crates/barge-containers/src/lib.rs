@@ -1,9 +1,10 @@
-//! Container engine, Colima lifecycle, and lease coordination mechanics.
+//! Container engines, Colima lifecycle, process transport, and lease coordination.
 
 pub mod colima;
 pub mod leases;
 mod podman;
 mod process;
+pub mod transport;
 
 pub use podman::{Podman, Systemd};
 pub use process::{Invocation, Running};

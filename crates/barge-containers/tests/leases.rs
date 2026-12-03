@@ -16,6 +16,9 @@ use barge_containers::leases::{
     sweep_profile_leases, ContainerClassContext, LeaseAcquireOptions, LeaseAcquireOutcome,
     LeaseError, LeaseRuntime, ObservedContainer, SweepOptions, TeardownOutcome, BARGE_LEASE_LABEL,
 };
+use barge_containers::transport::{
+    LeaseState, LeasedResource, LocalTransport, ProcessTransport, TransportSpec,
+};
 use serde_json::json;
 
 struct FakeRuntime {
@@ -113,11 +116,22 @@ fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
     let opts = LeaseAcquireOptions::new(Duration::from_millis(50), Duration::from_millis(10));
 
     // 1. Acquire lease A and record its ID for `barge.lease` labelling.
-    let LeaseAcquireOutcome::Leased(lease_a) =
-        acquire_container_lease(Some(&barge), &runtime, &req_a, &opts).expect("acquire A")
-    else {
-        panic!("expected leased outcome");
-    };
+    let acquired =
+        acquire_container_lease(Some(&barge), &runtime, &req_a, &opts).expect("acquire A");
+    let resource = LeasedResource::from_acquisition(LocalTransport::new(), acquired);
+    assert_eq!(resource.lease_state(), LeaseState::Held);
+    let probe = TransportSpec::new(
+        vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+        Duration::from_secs(5),
+        "probe lease",
+    );
+    assert!(resource
+        .transport()
+        .output(&probe)
+        .expect("run probe")
+        .status
+        .success());
+    let lease_a = resource.lease().expect("held lease");
     assert_eq!(BARGE_LEASE_LABEL, "barge.lease");
     record_lease(&record_dir, "workers", "stack-a", Some(lease_a.id())).expect("record lease A");
     assert_eq!(
@@ -147,7 +161,7 @@ fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
     assert_eq!(full.holders[0].project, "stack-a");
 
     // 3. Drop A's hold; owner A can re-hold it without tearing down the stack.
-    drop(lease_a);
+    drop(resource);
     let renewed_a = hold_existing_lease(&barge, "workers", "stack-a", &owner_a)
         .expect("renew A")
         .expect("renewed lease A");

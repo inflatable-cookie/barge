@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use self::records::LeaseRecord;
 use crate::lease_owner::{CheckoutLocation, OwnerState};
-use crate::state::validate_name;
+use crate::state::{validate_name, StateDir};
 use crate::{root, Barge, Error, Result};
 
 pub use crate::lease_owner::ContainerOwner;
@@ -58,6 +58,7 @@ pub enum ContainerLeaseOutcome {
 /// this value releases the hold. The reservation persists until returned.
 #[derive(Debug)]
 pub struct ContainerLease {
+    state: StateDir,
     record: LeaseRecord,
     hold: Option<File>,
 }
@@ -77,6 +78,23 @@ impl ContainerLease {
 
     pub fn is_held(&self) -> bool {
         self.hold.is_some()
+    }
+
+    /// Release this handle's hold. The reservation remains in the account.
+    pub fn release(&mut self) -> Result<()> {
+        if let Some(hold) = &self.hold {
+            self.record.release_hold(self.state.root(), hold)?;
+            self.hold = None;
+        }
+        Ok(())
+    }
+
+    /// Return the reservation to its originating account after stopping the
+    /// stack. On failure the handle keeps its hold so the caller can retry.
+    pub fn return_lease(&mut self) -> Result<()> {
+        return_reservation(&self.state, self.id())?;
+        self.hold = None;
+        Ok(())
     }
 }
 
@@ -193,6 +211,7 @@ impl Barge {
             return Err(error);
         }
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
+            state: self.core.state.clone(),
             record,
             hold,
         }))
@@ -227,6 +246,7 @@ impl Barge {
         }
         let hold = request.hold.then(|| record.take_hold(state)).transpose()?;
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
+            state: self.core.state.clone(),
             record,
             hold,
         }))
@@ -236,11 +256,7 @@ impl Barge {
     /// Repeating a return succeeds.
     pub fn container_return(&self, id: &str) -> Result<()> {
         self.core.ensure_writable()?;
-        if !root::valid_id(id) {
-            return Err(Error::usage(format!("invalid container lease ID {id:?}")));
-        }
-        let _lock = self.core.state.lock()?;
-        records::remove(self.state_dir(), id)
+        return_reservation(&self.core.state, id)
     }
 
     /// Read all reservations. An uncertain owner or hold keeps the lease live
@@ -268,6 +284,14 @@ impl Barge {
             .collect();
         Ok(status)
     }
+}
+
+fn return_reservation(state: &StateDir, id: &str) -> Result<()> {
+    if !root::valid_id(id) {
+        return Err(Error::usage(format!("invalid container lease ID {id:?}")));
+    }
+    let _lock = state.lock()?;
+    records::remove(state.root(), id)
 }
 
 fn ending(barge: &Barge, record: &LeaseRecord) -> Option<ContainerEnding> {
