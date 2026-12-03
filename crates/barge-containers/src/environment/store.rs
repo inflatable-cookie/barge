@@ -142,7 +142,7 @@ impl EnvironmentState for RecordStore {
     fn try_lock(&self, scope: &Scope) -> io::Result<Option<Box<dyn StateGuard<'_> + '_>>> {
         scope.validate()?;
         let paths = Paths::new(scope);
-        fs::create_dir_all(&self.directory)?;
+        record_file::ensure_directory(&self.directory)?;
         let dir = Directory::open(&self.directory)?;
         let gate = dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR | OFlags::CREATE)?;
         if !try_exclusive(&dir, &paths.gate, &gate)? {

@@ -1,1 +1,1 @@
-Route checkout lease-ID records through the owner-checked atomic record helpers, refusing symlinked records and record directories.
+Route checkout lease-ID records through owner-checked atomic helpers with a store gate, refusing symlinked records and directory components.

@@ -20,7 +20,8 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 /// or the file contents are not a valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
-    let bytes = record_file::read(&path, usize::MAX).ok()??;
+    let admission = record_file::StoreAdmission::open_optional(&path).ok()??;
+    let bytes = admission.read(usize::MAX).ok()??;
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
     is_valid_lease_id(id).then(|| id.to_owned())
@@ -47,7 +48,16 @@ pub fn record_lease(
         ))
     })?;
     let Some(id) = id else {
-        return record_file::remove(&path).map_err(|source| LeaseError::Io {
+        let Some(admission) =
+            record_file::StoreAdmission::open_optional(&path).map_err(|source| LeaseError::Io {
+                operation: "admit lease record store",
+                path: Some(record_dir.to_path_buf()),
+                source,
+            })?
+        else {
+            return Ok(());
+        };
+        return admission.remove().map_err(|source| LeaseError::Io {
             operation: "remove lease record",
             path: Some(path),
             source,
@@ -64,11 +74,18 @@ pub fn record_lease(
         path: Some(record_dir.to_path_buf()),
         source,
     })?;
-    record_file::publish(&path, trimmed.as_bytes()).map_err(|source| LeaseError::Io {
-        operation: "publish lease record",
-        path: Some(path),
+    let admission = record_file::StoreAdmission::open(&path).map_err(|source| LeaseError::Io {
+        operation: "admit lease record store",
+        path: Some(record_dir.to_path_buf()),
         source,
     })?;
+    admission
+        .publish(trimmed.as_bytes())
+        .map_err(|source| LeaseError::Io {
+            operation: "publish lease record",
+            path: Some(path),
+            source,
+        })?;
     Ok(())
 }
 

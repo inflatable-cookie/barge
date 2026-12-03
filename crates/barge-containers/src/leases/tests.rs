@@ -1367,6 +1367,11 @@ fn checkout_lease_record_round_trips_and_rejects_path_traversal() {
 
     assert_eq!(BARGE_LEASE_LABEL, "barge.lease");
     assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+    record_lease(&record_dir, "dev", "app", None).expect("clear absent record");
+    assert!(
+        !record_dir.exists(),
+        "clearing an absent record creates no store"
+    );
 
     record_lease(&record_dir, "dev", "app", Some("lease_abc-123")).expect("write record");
     assert_eq!(
@@ -1454,6 +1459,32 @@ fn checkout_lease_record_refuses_a_symlinked_record_directory() {
     fs::write(target_dir.join("dev.app"), "lease-original").expect("write target record");
     let record_dir = temp.path().join("records");
     symlink(&target_dir, &record_dir).expect("link record directory");
+
+    assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", Some("lease-replacement")),
+        Err(LeaseError::Io { .. })
+    ));
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", None),
+        Err(LeaseError::Io { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(target_dir.join("dev.app")).expect("read target record"),
+        "lease-original"
+    );
+}
+
+#[test]
+fn checkout_lease_record_refuses_a_symlink_above_the_record_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target_root = temp.path().join("target");
+    let target_dir = target_root.join("records");
+    fs::create_dir_all(&target_dir).expect("create target records directory");
+    fs::write(target_dir.join("dev.app"), "lease-original").expect("write target record");
+    let linked_root = temp.path().join("linked");
+    symlink(&target_root, &linked_root).expect("link record ancestor");
+    let record_dir = linked_root.join("records");
 
     assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
     assert!(matches!(

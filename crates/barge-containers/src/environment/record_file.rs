@@ -1,27 +1,28 @@
 //! Atomic owner-checked records in caller-controlled directories.
 //!
-//! Operations pin the immediate directory and never follow a record symlink.
-//! The caller serializes compound updates and controls the ancestor directories.
-//! After a sync error, read the record back to see whether the rename landed.
+//! Operations walk and pin each directory component without following
+//! symlinks. Callers serialize compound updates with [`StoreAdmission`]. After
+//! a sync error, read the record back to see whether the rename landed.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const STORE_ADMISSION_DIRECTORY: &str = ".barge-record-admission";
+const STORE_ADMISSION_FILE: &str = "store.lock";
 
 /// Create a record directory if needed and verify its owner and permissions.
 ///
-/// The final directory component is opened with `O_NOFOLLOW`; callers remain
-/// responsible for controlling its ancestors.
+/// Every component is opened with `O_NOFOLLOW` and is checked before any
+/// missing child is created.
 pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)?;
-    Directory::open(path)?;
+    Directory::open_or_create(path)?;
     Ok(())
 }
 
@@ -60,6 +61,96 @@ pub fn remove(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Exclusive admission for one record operation in a caller-owned store.
+///
+/// Every record in the directory shares a persistent lock file, matching the
+/// environment store's exclusive admission model.
+#[must_use = "hold admission until the record operation finishes"]
+pub(crate) struct StoreAdmission {
+    directory: Directory,
+    _gate_directory: Directory,
+    gate: File,
+    name: OsString,
+}
+
+impl StoreAdmission {
+    /// Acquire the store gate for a record whose parent directory exists.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let (parent, name) = split(path)?;
+        let directory = Directory::open(parent)?;
+        Self::lock(directory, name, LockWait::Blocking)?
+            .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
+    }
+
+    /// Acquire the store gate if the record's parent directory exists.
+    pub(crate) fn open_optional(path: &Path) -> io::Result<Option<Self>> {
+        let (parent, name) = split(path)?;
+        let Some(directory) = Directory::open_optional(parent)? else {
+            return Ok(None);
+        };
+        Self::lock(directory, name, LockWait::Blocking)
+    }
+
+    /// Read the record while holding store admission.
+    pub(crate) fn read(&self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        self.directory.read(&self.name, max_bytes)
+    }
+
+    /// Publish the record while holding store admission.
+    pub(crate) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+        self.directory.publish(&self.name, bytes, Publish::Replace)
+    }
+
+    /// Remove the record while holding store admission. Absence is success.
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        self.directory.remove(&self.name)
+    }
+
+    fn lock(directory: Directory, name: &OsStr, wait: LockWait) -> io::Result<Option<Self>> {
+        let gate_directory =
+            directory.open_or_create_child(OsStr::new(STORE_ADMISSION_DIRECTORY))?;
+        let gate_name = OsStr::new(STORE_ADMISSION_FILE);
+        let gate = gate_directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
+        match wait {
+            LockWait::Blocking => gate.lock()?,
+            #[cfg(test)]
+            LockWait::Try => match gate.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            },
+        }
+        directory.verify_directory_path(OsStr::new(STORE_ADMISSION_DIRECTORY), &gate_directory)?;
+        gate_directory.verify_lock_path(gate_name, &gate)?;
+        Ok(Some(Self {
+            directory,
+            _gate_directory: gate_directory,
+            gate,
+            name: name.to_owned(),
+        }))
+    }
+
+    #[cfg(test)]
+    fn try_open(path: &Path) -> io::Result<Option<Self>> {
+        let (parent, name) = split(path)?;
+        let directory = Directory::open(parent)?;
+        Self::lock(directory, name, LockWait::Try)
+    }
+}
+
+impl Drop for StoreAdmission {
+    fn drop(&mut self) {
+        // A fork can temporarily inherit the descriptor until exec.
+        let _ = self.gate.unlock();
+    }
+}
+
+enum LockWait {
+    Blocking,
+    #[cfg(test)]
+    Try,
+}
+
 pub(super) fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
     let parent = path
         .parent()
@@ -82,23 +173,68 @@ pub(super) enum Publish {
 
 impl Directory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let dir = fs::open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        let stat = fs::fstat(&dir)?;
-        if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "record directory must be owned and writable only by the operator",
-            ));
+        Self::walk(path, false)
+    }
+
+    fn open_or_create(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true)
+    }
+
+    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+        let path = absolute_path(path)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory: File = fs::open("/", flags, Mode::empty())?.into();
+        for component in path.components() {
+            let name = match component {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => {
+                    directory = fs::openat(&directory, "..", flags, Mode::empty())?.into();
+                    continue;
+                }
+                Component::Normal(name) => name,
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "record path has an unsupported prefix",
+                    ));
+                }
+            };
+            let next = match fs::openat(&directory, name, flags, Mode::empty()) {
+                Ok(next) => next,
+                Err(Errno::NOENT) if create => {
+                    match fs::mkdirat(&directory, name, Mode::from_raw_mode(0o755)) {
+                        Ok(()) => directory.sync_all()?,
+                        Err(Errno::EXIST) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    fs::openat(&directory, name, flags, Mode::empty())?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            directory = next.into();
         }
-        Ok(Self(dir.into()))
+        check_owned_directory(&fs::fstat(&directory)?)?;
+        Ok(Self(directory))
     }
 
     pub(super) fn open_optional(path: &Path) -> io::Result<Option<Self>> {
         optional(Self::open(path))
+    }
+
+    fn open_or_create_child(&self, name: &OsStr) -> io::Result<Self> {
+        match fs::mkdirat(&self.0, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => self.0.sync_all()?,
+            Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let child = fs::openat(
+            &self.0,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        check_owned_directory(&fs::fstat(&child)?)?;
+        Ok(Self(child.into()))
     }
 
     pub(super) fn read(&self, name: &OsStr, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
@@ -207,6 +343,21 @@ impl Directory {
         Ok(())
     }
 
+    fn verify_directory_path(&self, name: &OsStr, directory: &Directory) -> io::Result<()> {
+        let current = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let opened = fs::fstat(&directory.0)?;
+        if current.st_dev != opened.st_dev
+            || current.st_ino != opened.st_ino
+            || FileType::from_raw_mode(current.st_mode) != FileType::Directory
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "record admission directory changed",
+            ));
+        }
+        check_owned_directory(&opened)
+    }
+
     fn check_entry(&self, name: &OsStr, private_write: bool) -> io::Result<()> {
         let stat = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
         check_owned_file(&stat)?;
@@ -215,6 +366,68 @@ impl Directory {
         }
         Ok(())
     }
+}
+
+fn check_owned_directory(stat: &fs::Stat) -> io::Result<()> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "record directory must be owned and writable only by the operator",
+        ));
+    }
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        normalize_macos_system_alias(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_macos_system_alias(path: PathBuf) -> io::Result<PathBuf> {
+    let Some(Component::Normal(first)) = path.components().nth(1) else {
+        return Ok(path);
+    };
+    let Some(alias) = first.to_str() else {
+        return Ok(path);
+    };
+    if !["dev", "etc", "tmp", "var"].contains(&alias) {
+        return Ok(path);
+    }
+    let alias_path = Path::new("/").join(alias);
+    if !std::fs::symlink_metadata(&alias_path)?
+        .file_type()
+        .is_symlink()
+    {
+        return Ok(path);
+    }
+    let target = Path::new("/private").join(alias);
+    if std::fs::canonicalize(&alias_path)? != target {
+        return Ok(path);
+    }
+    let mut resolved = target;
+    for component in path.components().skip(2) {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            Component::ParentDir => resolved.push(".."),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(resolved)
 }
 
 fn check_owned_file(stat: &fs::Stat) -> io::Result<()> {
@@ -344,5 +557,34 @@ mod tests {
             }
         });
         assert_eq!(read(&record, old.len()).unwrap().unwrap(), old);
+    }
+
+    #[test]
+    fn admission_gate_excludes_another_operation_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        let first = StoreAdmission::open(&record).unwrap();
+
+        assert!(StoreAdmission::try_open(&record).unwrap().is_none());
+        drop(first);
+
+        assert!(StoreAdmission::try_open(&record).unwrap().is_some());
+    }
+
+    #[test]
+    fn directory_creation_and_record_access_refuse_symlinked_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record_dir = linked.join("records");
+        let record = record_dir.join("record");
+
+        assert!(ensure_directory(&record_dir).is_err());
+        assert!(!target.join("records").exists());
+        assert!(publish(&record, b"bytes").is_err());
+        assert!(read(&record, 20).is_err());
+        assert!(remove(&record).is_err());
     }
 }
