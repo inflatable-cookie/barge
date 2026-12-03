@@ -828,6 +828,58 @@ exec /bin/sleep 30
 }
 
 #[test]
+fn colima_exec_reports_a_failed_stdin_reader_on_a_late_wait() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "colima",
+            r#"
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 90
+if IFS= read -r unexpected; then exit 91; fi
+printf 'accepted EOF\n'
+"#,
+        )
+        .unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "fixture-guest-secret".into())]).into();
+    let timeout = Duration::from_secs(2);
+    let invocation = compose.exec_invocation(&request, timeout).unwrap();
+    // A write-only regular file forces a real read error in the feeder.
+    let input = fs::File::create(fixture.path("write-only")).unwrap();
+    let started = Instant::now();
+    let mut running = invocation.with_input(Some(input)).spawn().unwrap();
+    let mut output = String::new();
+    running
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output, "accepted EOF\n");
+    assert!(started.elapsed() < timeout);
+
+    // Wait past the deadline only after the client has closed stdout.
+    std::thread::sleep(timeout);
+    let error = running.wait().unwrap_err();
+    assert!(
+        matches!(&error, Error::Io { operation: "compose exec", source }
+        if source.to_string() == "could not stream transport input")
+    );
+    assert!(!format!("{error:?} {error}").contains("fixture-guest-secret"));
+}
+
+#[test]
 fn classifies_docker_and_nerdctl_steps_without_promoting_application_logs() {
     for (line, expected, subject) in [
         (

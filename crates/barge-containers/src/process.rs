@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -107,7 +107,7 @@ impl Invocation {
     /// null by default. Its group is killed at the deadline.
     pub fn spawn(self) -> Result<Running, Error> {
         let mut running = self.start(Stdio::piped(), Stdio::piped())?;
-        running.arm_deadline()?;
+        running.arm_deadline(None)?;
         Ok(running)
     }
 
@@ -155,7 +155,7 @@ impl Invocation {
             (OutputStream::Stderr, Some(stderr_reader)),
         ];
         let mut running = self.start(stdout, stderr)?;
-        running.arm_deadline()?;
+        running.arm_deadline(None)?;
         let operation = running.operation;
         let mut bytes = [0; 8192];
         let mut status = None;
@@ -302,7 +302,8 @@ impl Invocation {
         if let Some(PrefixedInput { prefix, source }) = prefixed {
             running.send_stdin_prefix(prefix)?;
             if let Some(file) = source {
-                running.stream_stdin_file(file)?;
+                let stdin_writer = running.stream_stdin_file(file)?;
+                running.arm_deadline(Some(stdin_writer))?;
             }
         }
         Ok(running)
@@ -395,13 +396,19 @@ pub struct Running {
 }
 
 impl Running {
-    fn stream_stdin_file(&mut self, file: File) -> Result<(), Error> {
+    fn stream_stdin_file(&mut self, file: File) -> Result<OwnedFd, Error> {
         let pipe = self.child.stdin.take().ok_or(Error::InvalidSpec(
             "streaming transport input needs a stdin pipe",
         ))?;
         if self.started.elapsed() >= self.timeout {
             return Err(Error::Deadline(self.operation));
         }
+        // Keep stdin open until the feeder's exit is observable. Otherwise a
+        // client could accept EOF and exit before we can tell why it arrived.
+        let stdin_writer = pipe
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|source| self.io(source))?;
         // File reads and pipe backpressure stay in a subprocess which the
         // invocation can stop and reap. Inherited stdin preserves the offset.
         let feeder = Command::new("/bin/cat")
@@ -412,7 +419,7 @@ impl Running {
             .spawn()
             .map_err(|source| self.io(source))?;
         self.stdin_feeder = Some(feeder);
-        Ok(())
+        Ok(stdin_writer)
     }
 
     fn send_stdin_prefix(&mut self, mut prefix: File) -> Result<(), Error> {
@@ -482,22 +489,28 @@ impl Running {
         if let Some(status) = self.status {
             return Ok(Some(status));
         }
-        let status = self.peek_status()?;
-        if self.started.elapsed() < self.timeout {
-            self.check_stdin_feeder()?;
-            self.status = status;
-            return Ok(status);
-        }
-        // The watchdog may already have killed the leader. Its observation
-        // at the deadline distinguishes that exit from an earlier completion.
-        let status = if let Some(watchdog) = self.watchdog.take() {
-            watchdog.finish().map_err(|source| self.io(source))?
+        let status =
+            ProcessStatus::observe(self.child.id(), self.stdin_feeder.as_ref().map(Child::id));
+        let expired = self.started.elapsed() >= self.timeout;
+        // The watchdog captures both statuses before signalling either group.
+        let status = if expired {
+            self.watchdog
+                .take()
+                .map_or_else(|| status, DeadlineWatchdog::finish)
         } else {
             status
-        };
-        if status.is_some() {
-            self.status = status;
-            return Ok(status);
+        }
+        .map_err(|source| self.io(source))?;
+        // Commands can legitimately stop reading before EOF.
+        if status
+            .stdin_feeder
+            .is_some_and(|status| !status.success() && status.signal() != Some(libc::SIGPIPE))
+        {
+            return Err(self.io(io::Error::other("could not stream transport input")));
+        }
+        if status.client.is_some() || !expired {
+            self.status = status.client;
+            return Ok(status.client);
         }
         self.kill_group();
         Err(Error::Deadline(self.operation))
@@ -554,22 +567,41 @@ impl Running {
         self.group_closed = true;
     }
 
-    fn arm_deadline(&mut self) -> Result<(), Error> {
+    fn arm_deadline(&mut self, mut stdin_writer: Option<OwnedFd>) -> Result<(), Error> {
+        if self.watchdog.is_some() {
+            return Ok(());
+        }
         let pgid = self.child.id();
         let feeder_pgid = self.stdin_feeder.as_ref().map(Child::id);
         let started = self.started;
         let timeout = self.timeout;
         let (cancel, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
-            .spawn(move || {
+            .spawn(move || loop {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    let status = peek_status(pgid);
+                let interval = if stdin_writer.is_some() {
+                    remaining.min(POLL)
+                } else {
+                    remaining
+                };
+                if receiver.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return Ok(ProcessStatus::default());
+                }
+                if started.elapsed() >= timeout {
+                    let status = ProcessStatus::observe(pgid, feeder_pgid);
                     // Kill any stragglers even when the leader already exited.
                     kill_groups(pgid, feeder_pgid);
-                    status
-                } else {
-                    Ok(None)
+                    return status;
+                }
+                if let (Some(_), Some(feeder)) = (&stdin_writer, feeder_pgid) {
+                    match peek_status(feeder) {
+                        Ok(Some(_)) => stdin_writer = None,
+                        Ok(None) => (),
+                        Err(source) => {
+                            kill_groups(pgid, feeder_pgid);
+                            return Err(source);
+                        }
+                    }
                 }
             })
             .map_err(|source| self.io(source))?;
@@ -581,19 +613,6 @@ impl Running {
         peek_status(self.child.id()).map_err(|source| self.io(source))
     }
 
-    fn check_stdin_feeder(&self) -> Result<(), Error> {
-        if let Some(feeder) = &self.stdin_feeder {
-            let status = peek_status(feeder.id()).map_err(|source| self.io(source))?;
-            // Commands can legitimately stop reading before EOF.
-            if status
-                .is_some_and(|status| !status.success() && status.signal() != Some(libc::SIGPIPE))
-            {
-                return Err(self.io(io::Error::other("could not stream transport input")));
-            }
-        }
-        Ok(())
-    }
-
     fn io(&self, source: io::Error) -> Error {
         Error::Io {
             operation: self.operation,
@@ -602,14 +621,29 @@ impl Running {
     }
 }
 
+#[derive(Debug, Default)]
+struct ProcessStatus {
+    client: Option<ExitStatus>,
+    stdin_feeder: Option<ExitStatus>,
+}
+
+impl ProcessStatus {
+    fn observe(client: u32, stdin_feeder: Option<u32>) -> io::Result<Self> {
+        Ok(Self {
+            client: peek_status(client)?,
+            stdin_feeder: stdin_feeder.map(peek_status).transpose()?.flatten(),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct DeadlineWatchdog {
     cancel: mpsc::Sender<()>,
-    thread: JoinHandle<io::Result<Option<ExitStatus>>>,
+    thread: JoinHandle<io::Result<ProcessStatus>>,
 }
 
 impl DeadlineWatchdog {
-    fn finish(self) -> io::Result<Option<ExitStatus>> {
+    fn finish(self) -> io::Result<ProcessStatus> {
         // Keep the cancellation channel open while the deadline is processed.
         let result = self.thread.join();
         drop(self.cancel);

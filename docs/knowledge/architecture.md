@@ -285,7 +285,7 @@ launching nerdctl, whose 2.3.1 `up` always follows service dependencies.
 Colima uses its nerdctl wrapper for file-backed operations. Inline environment
 values travel through the private guest relay, ahead of piped or regular-file
 workload input on interactive exec. File input streams under the client
-deadline.
+deadline, and reader failures are reported even when the client accepts EOF.
 
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the
