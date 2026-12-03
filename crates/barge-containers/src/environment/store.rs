@@ -114,7 +114,6 @@ impl RecordStore {
 impl EnvironmentState for RecordStore {
     fn read(&self, scope: &Scope) -> io::Result<Option<EnvironmentRecord>> {
         record_file::read(&self.record_path(scope)?, MAX_RECORD_BYTES)?
-            .filter(|bytes| !record_file::is_lease_id_record(bytes))
             .map(|bytes| self.decode(&bytes))
             .transpose()
     }
@@ -125,10 +124,7 @@ impl EnvironmentState for RecordStore {
             return Ok(false);
         };
         let paths = Paths::new(scope);
-        if dir
-            .read(OsStr::new(&paths.record), MAX_RECORD_BYTES)?
-            .is_some_and(|bytes| record_file::is_lease_id_record(&bytes))
-        {
+        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
             return Ok(true);
         }
         let Some(gate) =
@@ -155,10 +151,7 @@ impl EnvironmentState for RecordStore {
         if !try_exclusive(&dir, &paths.gate, &gate)? {
             return Ok(None);
         }
-        if dir
-            .read(OsStr::new(&paths.record), MAX_RECORD_BYTES)?
-            .is_some_and(|bytes| record_file::is_lease_id_record(&bytes))
-        {
+        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
             return Ok(None);
         }
         Ok(Some(Box::new(FileAdmission {
@@ -172,6 +165,7 @@ impl EnvironmentState for RecordStore {
 
 #[derive(Debug)]
 struct Paths {
+    project: String,
     record: String,
     gate: String,
     holds: String,
@@ -181,6 +175,7 @@ impl Paths {
     fn new(scope: &Scope) -> Self {
         let project = scope.project();
         Self {
+            project: project.to_owned(),
             record: format!("{project}.json"),
             gate: format!("{project}.lock"),
             holds: format!("{project}.holds.lock"),
@@ -200,7 +195,6 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
     fn read(&self) -> io::Result<Option<EnvironmentRecord>> {
         self.dir
             .read(OsStr::new(&self.paths.record), MAX_RECORD_BYTES)?
-            .filter(|bytes| !record_file::is_lease_id_record(bytes))
             .map(|bytes| self.store.decode(&bytes))
             .transpose()
     }
@@ -218,11 +212,7 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
             ));
         }
         self.store.decode(&bytes)?;
-        if self
-            .dir
-            .read(OsStr::new(&self.paths.record), MAX_RECORD_BYTES)?
-            .is_some_and(|existing| record_file::is_lease_id_record(&existing))
-        {
+        if record_file::environment_record_has_lease(&self.store.directory, &self.paths.project)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "environment record path is occupied by a checkout lease record",
@@ -314,5 +304,20 @@ mod tests {
         drop(admission);
         assert_eq!(store.read(&scope).unwrap(), None);
         assert!(target.join("records/app.lock").exists());
+    }
+
+    #[test]
+    fn corrupt_environment_record_contents_keep_decode_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecordStore::new(temp.path());
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+        let path = store.record_path(&scope).unwrap();
+        let admission = store.try_lock(&scope).unwrap().unwrap();
+
+        for contents in [b"null".as_slice(), b"lease-old".as_slice()] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(store.read(&scope).is_err());
+            assert!(admission.read().is_err());
+        }
     }
 }

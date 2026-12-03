@@ -66,11 +66,13 @@ reservation and succeeds if the ID has already gone.
   store state. Lease paths refuse symlink components; the final directory must
   be owned by the current user and not writable by group or others. Record files
   must be owned regular files and not writable by group or others; symlinked
-  record files are refused. A lease path that matches an environment gate or
-  hold lock is updated in place so its lock inode stays stable. A path matching
-  an environment JSON record can hold a lease only while that record is absent;
-  environment transitions remain blocked until the lease is cleared, and a
-  lease cannot replace existing environment data.
+  record files are refused. Lease names that overlap an environment gate, JSON
+  record, or hold lock use an atomically published private sidecar, preserving
+  the environment file and lock inodes. A path matching an environment JSON
+  record can hold a lease only while that record is absent; environment
+  transitions remain blocked until the lease is cleared, and a lease cannot
+  replace existing environment data. Legacy flat-path lease records remain
+  readable and are migrated while holding the project gate.
 - Return the lease after a normal stop or a failed start.
 
 `run_resolve` can adopt a consumer's existing lease by setting

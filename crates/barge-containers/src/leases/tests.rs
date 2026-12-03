@@ -1490,10 +1490,14 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
             Some("lease-old")
         );
         record_lease(&record_dir, profile, project, Some("lease-new"))
-            .expect("update colliding lease record in place");
+            .expect("publish colliding lease record in sidecar");
         assert_eq!(
             recorded_lease(&record_dir, profile, project).as_deref(),
             Some("lease-new")
+        );
+        assert_eq!(
+            fs::read_to_string(&lease_path).expect("environment lock bytes remain unchanged"),
+            "lease-old"
         );
         assert_eq!(
             fs::metadata(&gate_path).expect("gate still exists").ino(),
@@ -1501,6 +1505,10 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
         );
         record_lease(&record_dir, profile, project, None).expect("clear colliding lease record");
         assert_eq!(recorded_lease(&record_dir, profile, project), None);
+        assert_eq!(
+            fs::read_to_string(&lease_path).expect("environment lock bytes remain unchanged"),
+            "lease-old"
+        );
         assert_eq!(
             fs::metadata(&gate_path).expect("gate remains").ino(),
             original_inode
@@ -1585,6 +1593,83 @@ fn lease_record_in_environment_json_path_keeps_environment_admission_safe() {
 }
 
 #[test]
+fn colliding_lease_sidecar_recovers_after_an_interrupted_stage() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    record_lease(&record_dir, "app", "json", Some("lease-old")).expect("publish old lease");
+
+    let sidecar_dir = record_dir.join(".barge-lease-records");
+    let sidecar = sidecar_dir.join("app.json");
+    fs::write(
+        sidecar_dir.join(".barge-record-interrupted.tmp"),
+        b"barge-lease-record/v1\nactive\nlease-partial",
+    )
+    .expect("simulate an abandoned partial stage");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "json").as_deref(),
+        Some("lease-old")
+    );
+
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o622))
+        .expect("make prior record invalid for replacement");
+    assert!(record_lease(&record_dir, "app", "json", Some("lease-new")).is_err());
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))
+        .expect("restore private record mode");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "json").as_deref(),
+        Some("lease-old")
+    );
+
+    record_lease(&record_dir, "app", "json", Some("lease-new"))
+        .expect("publish complete replacement after recovery");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "json").as_deref(),
+        Some("lease-new")
+    );
+}
+
+#[test]
+fn mixed_case_lease_paths_follow_filesystem_case_sensitivity() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let probe = record_dir.join("CaseProbe");
+    fs::write(&probe, b"probe").expect("write case probe");
+    let case_sensitive = !record_dir.join("caseprobe").exists();
+    fs::remove_file(probe).expect("remove case probe");
+
+    let canonical_gate = record_dir.join("app.lock");
+    fs::write(&canonical_gate, b"stable gate bytes").expect("seed canonical gate");
+    let gate_inode = fs::metadata(&canonical_gate).expect("gate metadata").ino();
+    record_lease(&record_dir, "App", "lock", Some("lease-case"))
+        .expect("write mixed-case lease path");
+    assert_eq!(
+        recorded_lease(&record_dir, "App", "lock").as_deref(),
+        Some("lease-case")
+    );
+
+    if case_sensitive {
+        assert_eq!(
+            fs::read(record_dir.join("App.lock")).unwrap(),
+            b"lease-case"
+        );
+        assert_eq!(fs::read(&canonical_gate).unwrap(), b"stable gate bytes");
+    } else {
+        assert_eq!(
+            fs::read(&canonical_gate).unwrap(),
+            b"stable gate bytes",
+            "case-insensitive aliases use a sidecar without changing the gate"
+        );
+    }
+    assert_eq!(fs::metadata(&canonical_gate).unwrap().ino(), gate_inode);
+
+    record_lease(&record_dir, "App", "lock", None).expect("clear mixed-case lease path");
+    assert_eq!(recorded_lease(&record_dir, "App", "lock"), None);
+    assert_eq!(fs::read(&canonical_gate).unwrap(), b"stable gate bytes");
+}
+
+#[test]
 fn lease_holds_lock_collision_refuses_live_hold_and_preserves_inode() {
     use crate::environment::{EnvironmentState, RecordStore, Scope};
 
@@ -1613,6 +1698,7 @@ fn lease_holds_lock_collision_refuses_live_hold_and_preserves_inode() {
         Some("lease-id")
     );
     record_lease(&record_dir, "app", "holds.lock", None).expect("clear lease in place");
+    assert_eq!(fs::read(&holds_path).unwrap(), b"");
     assert_eq!(
         fs::metadata(&holds_path).expect("hold file remains").ino(),
         original_inode
@@ -1642,6 +1728,29 @@ fn checkout_lease_record_refuses_symlink_files_for_read_write_and_remove() {
         fs::read_to_string(victim).expect("read victim"),
         "lease-original"
     );
+}
+
+#[test]
+fn colliding_lease_sidecar_still_refuses_a_symlink_at_its_public_path() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    record_lease(&record_dir, "app", "json", Some("lease-active"))
+        .expect("write colliding lease sidecar");
+    let victim = temp.path().join("victim");
+    fs::write(&victim, b"keep this file").expect("write victim");
+    symlink(&victim, record_dir.join("app.json")).expect("link public lease path");
+
+    assert_eq!(recorded_lease(&record_dir, "app", "json"), None);
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", Some("lease-replacement")),
+        Err(LeaseError::Io { .. })
+    ));
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", None),
+        Err(LeaseError::Io { .. })
+    ));
+    assert_eq!(fs::read(victim).unwrap(), b"keep this file");
 }
 
 #[test]

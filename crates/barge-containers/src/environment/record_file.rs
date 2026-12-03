@@ -8,7 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +16,23 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const LEASE_SIDECAR_DIR: &str = ".barge-lease-records";
+const LEASE_SIDECAR_ACTIVE: &[u8] = b"barge-lease-record/v1\nactive\n";
+const LEASE_SIDECAR_CLEARED: &[u8] = b"barge-lease-record/v1\ncleared\n";
+const CASE_SENSITIVITY_MARKER: &str = ".case-sensitivity";
+
+/// State of a collision-safe lease record, including legacy flat-path values.
+pub(crate) enum LeaseRecordState {
+    /// Neither a sidecar nor a legacy record exists.
+    Missing,
+    /// A durable sidecar tombstone overrides any legacy flat-path value.
+    Cleared,
+    /// An active, atomically published sidecar value.
+    Active(Vec<u8>),
+    /// A prior flat-path value that has not yet been migrated.
+    Legacy(Vec<u8>),
+}
 
 /// Create a record directory and verify its final component's owner and mode.
 /// Ancestor directories remain under the caller's custody.
@@ -75,25 +92,192 @@ pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Ve
     dir.read(name, max_bytes)
 }
 
-/// Read a colliding lease record under the environment project's shared gate.
+/// Classify a write path against the environment namespace on its filesystem.
 ///
-/// If no gate exists, read the existing record without creating store state.
-pub(crate) fn read_lease_strict(
-    path: &Path,
-    entry: &EnvironmentEntry,
-    max_bytes: usize,
-) -> io::Result<Option<Vec<u8>>> {
+/// Exact lowercase names always alias the store. Mixed-case candidates alias
+/// only on a case-insensitive filesystem; a short, private probe distinguishes
+/// case-sensitive APFS and Linux filesystems before choosing the gate.
+pub(crate) fn environment_entry_for_write(path: &Path) -> io::Result<Option<EnvironmentEntry>> {
     let (parent, name) = split(path)?;
+    let Some(entry) = environment_entry(name) else {
+        return Ok(None);
+    };
+    if name == OsStr::new(&entry.file_name()) {
+        return Ok(Some(entry));
+    }
+    let directory = Directory::open_strict(parent)?;
+    if directory.same_entry(name, OsStr::new(&entry.file_name()))? == Some(true) {
+        return Ok(Some(entry));
+    }
+    Ok((!directory.is_case_sensitive()?).then_some(entry))
+}
+
+/// Classify an existing path without creating anything.
+pub(crate) fn environment_entry_for_existing(path: &Path) -> io::Result<Option<EnvironmentEntry>> {
+    let (parent, name) = split(path)?;
+    let Some(entry) = environment_entry(name) else {
+        return Ok(None);
+    };
+    let canonical_name = entry.file_name();
+    if name == OsStr::new(&canonical_name) {
+        return Ok(Some(entry));
+    }
     let Some(directory) = Directory::open_optional_strict(parent)? else {
         return Ok(None);
     };
-    let gate_name = format!("{}.lock", entry.project());
-    let Some(gate) = optional(directory.open_file(OsStr::new(&gate_name), OFlags::RDONLY))? else {
-        return directory.read(name, max_bytes);
+    if directory.same_entry(name, OsStr::new(&canonical_name))? == Some(true) {
+        return Ok(Some(entry));
+    }
+    let sidecar_dir_path = parent.join(LEASE_SIDECAR_DIR);
+    if let Some(sidecar_dir) = Directory::open_optional_strict(&sidecar_dir_path)? {
+        if let Some(marker) = sidecar_dir.read(OsStr::new(CASE_SENSITIVITY_MARKER), 32)? {
+            if marker == b"case-insensitive" {
+                return Ok(Some(entry));
+            }
+            if marker == b"case-sensitive" {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid lease sidecar case mode",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Read a sidecar override first, then a legacy flat-path value.
+pub(crate) fn read_lease_record(
+    path: &Path,
+    entry: &EnvironmentEntry,
+) -> io::Result<LeaseRecordState> {
+    let legacy = read_strict(path, usize::MAX)?;
+    match read_lease_override(path, entry)? {
+        LeaseRecordState::Missing => match legacy {
+            Some(bytes) => Ok(LeaseRecordState::Legacy(bytes)),
+            None => Ok(LeaseRecordState::Missing),
+        },
+        state => Ok(state),
+    }
+}
+
+/// Atomically publish a lease value or tombstone in the private sidecar.
+pub(crate) fn publish_lease_record(
+    path: &Path,
+    entry: &EnvironmentEntry,
+    id: Option<&[u8]>,
+) -> io::Result<()> {
+    let (parent, _) = split(path)?;
+    let sidecar_dir_path = parent.join(LEASE_SIDECAR_DIR);
+    Directory::open_or_create_strict(&sidecar_dir_path)?;
+    let directory = Directory::open_strict(&sidecar_dir_path)?;
+    let case_sensitive = directory.is_case_sensitive()?;
+    match directory.read(OsStr::new(CASE_SENSITIVITY_MARKER), 32)? {
+        Some(marker) if marker.as_slice() == marker_bytes(case_sensitive) => {}
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "lease sidecar filesystem case mode changed",
+            ));
+        }
+        None => directory.publish(
+            OsStr::new(CASE_SENSITIVITY_MARKER),
+            marker_bytes(case_sensitive),
+            Publish::Private,
+        )?,
+    }
+    let bytes = match id {
+        Some(id) => {
+            let mut bytes = LEASE_SIDECAR_ACTIVE.to_vec();
+            bytes.extend_from_slice(id);
+            bytes
+        }
+        None => LEASE_SIDECAR_CLEARED.to_vec(),
     };
-    directory.lock_shared_file(OsStr::new(&gate_name), &gate)?;
-    let _gate = SharedFileLock(gate);
-    directory.read(name, max_bytes)
+    directory.publish(OsStr::new(&entry.file_name()), &bytes, Publish::Private)
+}
+
+/// Whether a lease sidecar or a legacy lease value occupies an environment
+/// record slot. The caller uses this only for admission; record reads still
+/// decode the record path and preserve corruption errors.
+pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> io::Result<bool> {
+    let entry = EnvironmentEntry::Record(project.to_owned());
+    let sidecar_dir_path = record_dir.join(LEASE_SIDECAR_DIR);
+    if let Some(directory) = Directory::open_optional(&sidecar_dir_path)? {
+        if let Some(bytes) = directory.read(OsStr::new(&entry.file_name()), usize::MAX)? {
+            return match decode_lease_override(&bytes)? {
+                LeaseRecordState::Active(_) => Ok(true),
+                LeaseRecordState::Cleared => Ok(read(
+                    &record_dir.join(format!("{project}.json")),
+                    usize::MAX,
+                )?
+                .as_deref()
+                .is_some_and(is_lease_id_record)),
+                LeaseRecordState::Missing | LeaseRecordState::Legacy(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid lease sidecar state",
+                )),
+            };
+        }
+    }
+    Ok(
+        read(&record_dir.join(format!("{project}.json")), usize::MAX)?
+            .as_deref()
+            .is_some_and(is_lease_id_record),
+    )
+}
+
+fn read_lease_override(path: &Path, entry: &EnvironmentEntry) -> io::Result<LeaseRecordState> {
+    let (parent, name) = split(path)?;
+    let sidecar_dir_path = parent.join(LEASE_SIDECAR_DIR);
+    let Some(directory) = Directory::open_optional_strict(&sidecar_dir_path)? else {
+        return Ok(LeaseRecordState::Missing);
+    };
+    let canonical_name = entry.file_name();
+    if name != OsStr::new(&canonical_name) {
+        match directory.read(OsStr::new(CASE_SENSITIVITY_MARKER), 32)? {
+            Some(marker) if marker == b"case-insensitive" => {}
+            Some(marker) if marker == b"case-sensitive" => return Ok(LeaseRecordState::Missing),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid lease sidecar case mode",
+                ));
+            }
+            None => return Ok(LeaseRecordState::Missing),
+        }
+    }
+    let Some(bytes) = directory.read(OsStr::new(&canonical_name), usize::MAX)? else {
+        return Ok(LeaseRecordState::Missing);
+    };
+    decode_lease_override(&bytes)
+}
+
+fn decode_lease_override(bytes: &[u8]) -> io::Result<LeaseRecordState> {
+    if bytes == LEASE_SIDECAR_CLEARED {
+        return Ok(LeaseRecordState::Cleared);
+    }
+    let Some(id) = bytes.strip_prefix(LEASE_SIDECAR_ACTIVE) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid lease sidecar record",
+        ));
+    };
+    if !is_lease_id_record(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid lease ID in sidecar record",
+        ));
+    }
+    Ok(LeaseRecordState::Active(id.to_vec()))
+}
+
+fn marker_bytes(case_sensitive: bool) -> &'static [u8] {
+    if case_sensitive {
+        b"case-sensitive"
+    } else {
+        b"case-insensitive"
+    }
 }
 
 /// Remove a lease record under the environment store's project gate.
@@ -121,31 +305,49 @@ pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Resu
 
 /// Clear a lease record that aliases an environment store entry.
 ///
-/// Lock entries are emptied in place so held descriptors keep their lock
-/// identity. Environment records are removed only when their contents are a
-/// valid lease ID, so a lease clear cannot unlink another environment record.
+/// The sidecar tombstone is published atomically; gate and hold-lock inodes are
+/// never replaced or truncated. A legacy JSON-path lease is removed only after
+/// the tombstone is durable.
 pub(crate) fn remove_lease_under_admission(
     path: &Path,
     entry: &EnvironmentEntry,
 ) -> io::Result<()> {
-    if !read_lease_strict(path, entry, usize::MAX)?.is_some_and(|bytes| is_lease_id_record(&bytes))
-    {
+    let state = read_lease_record(path, entry)?;
+    let legacy_record = matches!(entry, EnvironmentEntry::Record(_))
+        && read_strict(path, usize::MAX)?
+            .as_deref()
+            .is_some_and(is_lease_id_record);
+    if !lease_record_is_active(&state) && !legacy_record {
         return Ok(());
     }
 
     let gate_name = format!("{}.lock", entry.project());
     let admission = StoreAdmission::open_strict(path, OsStr::new(&gate_name))?;
-    if !admission
-        .read(usize::MAX)?
-        .is_some_and(|bytes| is_lease_id_record(&bytes))
-    {
+    if matches!(entry, EnvironmentEntry::Holds(_)) {
+        admission.ensure_entry_unlocked()?;
+    }
+    let state = read_lease_record(path, entry)?;
+    let legacy_record = matches!(entry, EnvironmentEntry::Record(_))
+        && read_strict(path, usize::MAX)?
+            .as_deref()
+            .is_some_and(is_lease_id_record);
+    if !lease_record_is_active(&state) && !legacy_record {
         return Ok(());
     }
 
-    match entry {
-        EnvironmentEntry::Gate(_) => admission.clear_gate_contents(),
-        EnvironmentEntry::Record(_) => admission.remove(),
-        EnvironmentEntry::Holds(_) => admission.clear_locked_entry_contents(),
+    publish_lease_record(path, entry, None)?;
+    if legacy_record {
+        admission.remove()?;
+    }
+    Ok(())
+}
+
+fn lease_record_is_active(state: &LeaseRecordState) -> bool {
+    match state {
+        LeaseRecordState::Active(bytes) | LeaseRecordState::Legacy(bytes) => {
+            is_lease_id_record(bytes)
+        }
+        LeaseRecordState::Missing | LeaseRecordState::Cleared => false,
     }
 }
 
@@ -167,46 +369,23 @@ impl StoreAdmission {
             .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
     }
 
-    /// Read the admitted record without following its final component.
-    pub(crate) fn read(&self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-        self.directory.read(&self.name, max_bytes)
-    }
-
     /// Publish the record while holding store admission.
     pub(crate) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
         self.directory.publish(&self.name, bytes, Publish::Replace)
     }
 
-    /// Replace bytes in a lock inode without replacing the inode itself.
-    pub(crate) fn publish_gate_contents(&self, bytes: &[u8]) -> io::Result<()> {
-        self.directory
-            .replace_contents(&self.name, &self.gate, bytes)
-    }
-
-    /// Replace bytes in a separately locked store entry without unlinking it.
-    pub(crate) fn publish_locked_entry_contents(&self, bytes: &[u8]) -> io::Result<()> {
-        let file = self
-            .directory
-            .open_file(&self.name, OFlags::RDWR | OFlags::CREATE)?;
+    /// Ensure a colliding hold-lock path is not held by a live environment hold.
+    pub(crate) fn ensure_entry_unlocked(&self) -> io::Result<()> {
+        let Some(file) = optional(self.directory.open_file(&self.name, OFlags::RDWR))? else {
+            return Ok(());
+        };
         if !self.directory.try_lock_file(&self.name, &file)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "store entry is held by another operation",
             ));
         }
-        let result = self.directory.replace_contents(&self.name, &file, bytes);
-        let unlock = file.unlock();
-        result.and(unlock)
-    }
-
-    /// Clear a lease value in a shared store entry while preserving its inode.
-    pub(crate) fn clear_locked_entry_contents(&self) -> io::Result<()> {
-        self.publish_locked_entry_contents(b"")
-    }
-
-    /// Clear a lease value in the admission inode while preserving its identity.
-    pub(crate) fn clear_gate_contents(&self) -> io::Result<()> {
-        self.publish_gate_contents(b"")
+        file.unlock()
     }
 
     /// Remove an admitted non-lock entry and sync its directory.
@@ -249,14 +428,6 @@ impl Drop for StoreAdmission {
     fn drop(&mut self) {
         // A fork can temporarily inherit the descriptor until exec.
         let _ = self.gate.unlock();
-    }
-}
-
-struct SharedFileLock(File);
-
-impl Drop for SharedFileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
     }
 }
 
@@ -360,15 +531,6 @@ impl Directory {
         Ok(())
     }
 
-    pub(super) fn lock_shared_file(&self, name: &OsStr, file: &File) -> io::Result<()> {
-        file.lock_shared()?;
-        if let Err(error) = self.verify_lock_path(name, file) {
-            let _ = file.unlock();
-            return Err(error);
-        }
-        Ok(())
-    }
-
     pub(super) fn try_lock_file(&self, name: &OsStr, file: &File) -> io::Result<bool> {
         match file.try_lock() {
             Ok(()) => {
@@ -462,15 +624,51 @@ impl Directory {
         Ok(())
     }
 
-    fn replace_contents(&self, name: &OsStr, file: &File, bytes: &[u8]) -> io::Result<()> {
-        self.verify_lock_path(name, file)?;
-        file.set_len(0)?;
-        let mut file = file;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        self.verify_lock_path(name, file)?;
-        self.0.sync_all()
+    fn same_entry(&self, left: &OsStr, right: &OsStr) -> io::Result<Option<bool>> {
+        let left = match fs::statat(&self.0, left, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let right = match fs::statat(&self.0, right, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(Some(false)),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(
+            left.st_dev == right.st_dev && left.st_ino == right.st_ino,
+        ))
+    }
+
+    fn is_case_sensitive(&self) -> io::Result<bool> {
+        loop {
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let lower = format!(".barge-case-{}-{counter}-a", std::process::id());
+            let upper = format!(".barge-case-{}-{counter}-A", std::process::id());
+            let file = match fs::openat(
+                &self.0,
+                lower.as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(file) => File::from(file),
+                Err(Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            check_owned_file(&fs::fstat(&file)?)?;
+            let sensitive = match fs::statat(&self.0, upper.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => false,
+                Err(Errno::NOENT) => true,
+                Err(error) => {
+                    let _ = fs::unlinkat(&self.0, lower.as_str(), AtFlags::empty());
+                    return Err(error.into());
+                }
+            };
+            drop(file);
+            fs::unlinkat(&self.0, lower.as_str(), AtFlags::empty())?;
+            self.0.sync_all()?;
+            return Ok(sensitive);
+        }
     }
 
     pub(super) fn open_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
@@ -547,6 +745,15 @@ pub(crate) enum EnvironmentEntry {
 }
 
 impl EnvironmentEntry {
+    /// Canonical filename used for the environment namespace entry.
+    pub(crate) fn file_name(&self) -> String {
+        match self {
+            Self::Gate(project) => format!("{project}.lock"),
+            Self::Record(project) => format!("{project}.json"),
+            Self::Holds(project) => format!("{project}.holds.lock"),
+        }
+    }
+
     /// Project whose shared admission protects this entry.
     pub(crate) fn project(&self) -> &str {
         match self {

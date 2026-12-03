@@ -21,19 +21,24 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 /// or its contents are not a valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
-    let bytes = match path.file_name().and_then(record_file::environment_entry) {
-        Some(entry) => record_file::read_lease_strict(&path, &entry, usize::MAX),
-        None => record_file::read_strict(&path, usize::MAX),
-    }
-    .ok()??;
+    let bytes = match record_file::environment_entry_for_existing(&path).ok()? {
+        Some(entry) => match record_file::read_lease_record(&path, &entry).ok()? {
+            record_file::LeaseRecordState::Active(bytes)
+            | record_file::LeaseRecordState::Legacy(bytes) => bytes,
+            record_file::LeaseRecordState::Missing | record_file::LeaseRecordState::Cleared => {
+                return None;
+            }
+        },
+        None => record_file::read_strict(&path, usize::MAX).ok()??,
+    };
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
     is_valid_lease_id(id).then(|| id.to_owned())
 }
 
 /// Record `id` for `(profile, project)` under `record_dir`, or clear the record
-/// when `id` is `None`. Ordinary files publish atomically; a record that shares
-/// an environment lock inode is updated in place to preserve its lock identity.
+/// when `id` is `None`. Ordinary files and collision sidecars publish atomically;
+/// environment gate and hold-lock files keep their original inode.
 ///
 /// # Errors
 ///
@@ -53,12 +58,18 @@ pub fn record_lease(
             "cannot record a Barge lease for `{profile}/{project}`"
         ))
     })?;
-    let entry = path.file_name().and_then(record_file::environment_entry);
-    let gate_project = entry
-        .as_ref()
-        .map_or(project, record_file::EnvironmentEntry::project);
-    let gate_name = format!("{gate_project}.lock");
     let Some(id) = id else {
+        let entry = record_file::environment_entry_for_existing(&path).map_err(|source| {
+            LeaseError::Io {
+                operation: "inspect lease record",
+                path: Some(path.clone()),
+                source,
+            }
+        })?;
+        let gate_project = entry
+            .as_ref()
+            .map_or(project, record_file::EnvironmentEntry::project);
+        let gate_name = format!("{gate_project}.lock");
         let remove = match entry.as_ref() {
             Some(entry) => record_file::remove_lease_under_admission(&path, entry),
             None => record_file::remove_under_admission(&path, OsStr::new(&gate_name)),
@@ -80,46 +91,69 @@ pub fn record_lease(
         path: Some(record_dir.to_path_buf()),
         source,
     })?;
+    let entry =
+        record_file::environment_entry_for_write(&path).map_err(|source| LeaseError::Io {
+            operation: "classify lease record path",
+            path: Some(path.clone()),
+            source,
+        })?;
+    let gate_project = entry
+        .as_ref()
+        .map_or(project, record_file::EnvironmentEntry::project);
+    let gate_name = format!("{gate_project}.lock");
     let admission = record_file::StoreAdmission::open_strict(&path, OsStr::new(&gate_name))
         .map_err(|source| LeaseError::Io {
             operation: "admit lease record store",
             path: Some(record_dir.to_path_buf()),
             source,
         })?;
-    let publish = if let Some(entry) = entry {
-        let current = admission
-            .read(usize::MAX)
-            .map_err(|source| LeaseError::Io {
-                operation: "read colliding lease record",
-                path: Some(path.clone()),
-                source,
-            })?;
-        let lease_record = current
-            .as_deref()
-            .is_some_and(record_file::is_lease_id_record);
-        let unused_lock = matches!(
-            &entry,
-            record_file::EnvironmentEntry::Gate(_) | record_file::EnvironmentEntry::Holds(_)
-        ) && current.as_deref().is_none_or(<[u8]>::is_empty);
-        if current.is_some() && !lease_record && !unused_lock {
-            return Err(LeaseError::Io {
-                operation: "preserve environment store entry",
-                path: Some(path),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "environment store entry is not a lease record",
-                ),
-            });
+    let publish = if let Some(entry) = entry.as_ref() {
+        if matches!(entry, record_file::EnvironmentEntry::Holds(_)) {
+            admission
+                .ensure_entry_unlocked()
+                .map_err(|source| LeaseError::Io {
+                    operation: "admit colliding hold lock",
+                    path: Some(path.clone()),
+                    source,
+                })?;
         }
-        match entry {
-            record_file::EnvironmentEntry::Gate(_) => {
-                admission.publish_gate_contents(trimmed.as_bytes())
+        let legacy = if matches!(entry, record_file::EnvironmentEntry::Record(_)) {
+            let _state =
+                record_file::read_lease_record(&path, entry).map_err(|source| LeaseError::Io {
+                    operation: "read colliding lease record",
+                    path: Some(path.clone()),
+                    source,
+                })?;
+            let raw =
+                record_file::read_strict(&path, usize::MAX).map_err(|source| LeaseError::Io {
+                    operation: "inspect environment record path",
+                    path: Some(path.clone()),
+                    source,
+                })?;
+            match raw {
+                Some(bytes) if record_file::is_lease_id_record(&bytes) => true,
+                Some(_) => {
+                    return Err(LeaseError::Io {
+                        operation: "preserve environment store entry",
+                        path: Some(path),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "environment record path contains non-lease data",
+                        ),
+                    });
+                }
+                None => false,
             }
-            record_file::EnvironmentEntry::Record(_) => admission.publish(trimmed.as_bytes()),
-            record_file::EnvironmentEntry::Holds(_) => {
-                admission.publish_locked_entry_contents(trimmed.as_bytes())
+        } else {
+            false
+        };
+        record_file::publish_lease_record(&path, entry, Some(trimmed.as_bytes())).and_then(|()| {
+            if legacy {
+                admission.remove()
+            } else {
+                Ok(())
             }
-        }
+        })
     } else {
         admission.publish(trimmed.as_bytes())
     };
