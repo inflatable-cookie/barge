@@ -280,6 +280,8 @@ It can inventory an existing project by engine labels after those files are
 gone. Callers can stream raw activation and log output and keep interpolation
 files in their own custody until the client process is reaped. Compose command
 failures retain bounded stream tails as raw workload data outside diagnostics.
+Docker supports dependency-free activation. Barge refuses `no_deps` before
+launching nerdctl, whose 2.3.1 `up` always follows service dependencies.
 Colima uses its nerdctl wrapper for file-backed operations. Inline environment
 values travel through the private guest relay, ahead of piped or regular-file
 workload input on interactive exec.

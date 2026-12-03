@@ -190,6 +190,36 @@ esac
 }
 
 #[test]
+fn nerdctl_rejects_no_deps_without_starting_a_client() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture.engine("engine", "exit 90").unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(&program);
+    let mut options = UpOptions::default();
+    options.no_deps = true;
+    options.services.push("api".into());
+    for engine in [
+        Nerdctl::direct().with_program(program),
+        Nerdctl::colima(colima, "vm").unwrap(),
+    ] {
+        let compose =
+            Compose::new(ComposeSpec::new(engine, "demo", vec!["compose.yml".into()])).unwrap();
+        assert!(matches!(
+            compose.up_invocation(&options, TIMEOUT),
+            Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps"
+            ))
+        ));
+        assert!(matches!(
+            compose.up(&options, TIMEOUT, |_| {}),
+            Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps"
+            ))
+        ));
+    }
+    assert!(!fixture.path("calls").exists());
+}
+
+#[test]
 fn compose_kill_and_bounded_failure_output() {
     let fixture = Fixture::new().unwrap();
     let docker = fixture

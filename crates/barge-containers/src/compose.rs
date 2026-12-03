@@ -140,8 +140,8 @@ pub struct UpOptions<'observer> {
     pub remove_orphans: bool,
     /// Recreate containers even when their configuration is unchanged.
     pub force_recreate: bool,
-    /// Skip dependencies on engines that support `up --no-deps`.
-    /// nerdctl 2.3.1 reports an unsupported flag.
+    /// Skip dependencies on Docker. Preparing a nerdctl activation with this
+    /// option returns [`Error::InvalidSpec`].
     pub no_deps: bool,
     /// Select services. An empty list selects the project.
     pub services: Vec<String>,
@@ -322,7 +322,7 @@ impl Compose {
         progress: &mut impl FnMut(ProgressEvent),
     ) -> Result<(), Error> {
         let budget = Budget::new(timeout, UP)?.with_stop(options.stop_requested);
-        let args = up_arguments(options, mode)?;
+        let args = self.up_arguments(options, mode)?;
         let (output, conflict) =
             self.observe(&args, budget, UP, progress, options.on_output_line)?;
         // nerdctl 2.3.1 can leave a container in the name store when recreating
@@ -349,8 +349,33 @@ impl Compose {
         options: &UpOptions<'_>,
         timeout: Duration,
     ) -> Result<Invocation, Error> {
-        let args = up_arguments(options, UpMode::Standalone)?;
+        let args = self.up_arguments(options, UpMode::Standalone)?;
         self.compose(&args, &self.spec.env, Budget::new(timeout, UP)?, UP)
+    }
+
+    fn up_arguments(&self, options: &UpOptions<'_>, mode: UpMode) -> Result<Vec<OsString>, Error> {
+        // nerdctl 2.3.1 has no up --no-deps and follows dependencies even
+        // when services are selected explicitly.
+        if options.no_deps && self.is_nerdctl() {
+            return Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps",
+            ));
+        }
+        if mode == UpMode::Preserve && options.force_recreate {
+            return Err(Error::InvalidSpec(
+                "cannot force recreation in preserve mode",
+            ));
+        }
+        let mut args = vec![OsString::from("up")];
+        flag(&mut args, options.detached, "--detach");
+        flag(&mut args, options.build, "--build");
+        flag(&mut args, options.remove_orphans, "--remove-orphans");
+        flag(&mut args, mode == UpMode::Preserve, "--no-recreate");
+        flag(&mut args, options.force_recreate, "--force-recreate");
+        flag(&mut args, options.no_deps, "--no-deps");
+        args.extend(options.pull.flag().map(OsString::from));
+        append_services(&mut args, &options.services)?;
+        Ok(args)
     }
 
     /// Signal service containers immediately. Call [`Self::down`] afterwards
@@ -636,24 +661,6 @@ fn command_result(output: Output, operation: &'static str) -> Result<Output, Err
             stderr: output.stderr,
         }),
     })
-}
-
-fn up_arguments(options: &UpOptions<'_>, mode: UpMode) -> Result<Vec<OsString>, Error> {
-    if mode == UpMode::Preserve && options.force_recreate {
-        return Err(Error::InvalidSpec(
-            "cannot force recreation in preserve mode",
-        ));
-    }
-    let mut args = vec![OsString::from("up")];
-    flag(&mut args, options.detached, "--detach");
-    flag(&mut args, options.build, "--build");
-    flag(&mut args, options.remove_orphans, "--remove-orphans");
-    flag(&mut args, mode == UpMode::Preserve, "--no-recreate");
-    flag(&mut args, options.force_recreate, "--force-recreate");
-    flag(&mut args, options.no_deps, "--no-deps");
-    args.extend(options.pull.flag().map(OsString::from));
-    append_services(&mut args, &options.services)?;
-    Ok(args)
 }
 
 fn append_services(args: &mut Vec<OsString>, services: &[String]) -> Result<(), Error> {
