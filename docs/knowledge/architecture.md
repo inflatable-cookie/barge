@@ -302,6 +302,11 @@ orphan sweeps behind advisory sweep locks under `<state_dir>/container-sweep-loc
 (with an optional caller lock-directory override), and atomic checkout
 `barge.lease` ID records. See [Boundary with Effigy](#boundary-with-effigy).
 
+The `health` module runs one TCP, HTTP or command probe per call, and
+`health::readiness` repeats a probe under a total budget with cancellation and
+progress callbacks. Callers pass typed specs; every attempt has its own timeout,
+and command output and HTTP bodies are never reported.
+
 ## Space policy
 
 - A volume's **reserve** triggers pruning, it doesn't stop work. Below it,

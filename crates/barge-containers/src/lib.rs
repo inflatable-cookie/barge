@@ -1,6 +1,7 @@
-//! Container engines, Colima lifecycle, process transport, and lease coordination.
+//! Container engines, Colima lifecycle, process transport, lease coordination, and health probes.
 
 pub mod colima;
+pub mod health;
 pub mod leases;
 mod podman;
 mod process;
