@@ -143,6 +143,7 @@ impl Compose {
                     STOP_GROUP,
                     "barge-stop",
                     &pgid,
+                    "/proc",
                 ],
                 budget,
                 OP,
@@ -238,6 +239,7 @@ impl Compose {
         conflict: &NameConflict,
         budget: Budget,
     ) -> Result<bool, Error> {
+        const STALE_CONTAINER_GRACE_SECS: u32 = 10;
         let Some(container) = self.current_container(&conflict.id, budget)? else {
             return Ok(false);
         };
@@ -246,7 +248,7 @@ impl Compose {
         if container.name != conflict.name || self.require_owned(&container.labels).is_err() {
             return Ok(false);
         }
-        self.remove_owned_container(&container, 10, budget)?;
+        self.remove_owned_container(&container, STALE_CONTAINER_GRACE_SECS, budget)?;
         Ok(true)
     }
 
@@ -366,13 +368,15 @@ fn is_active(container: &InspectedContainer) -> bool {
 // and wait for non-zombie members to disappear. Try both group-signal
 // spellings since some shells reject -- for the kill builtin.
 const STOP_GROUP: &str = r#"
-set -f
 pgid=$1
+proc_root=$2
 observe() {
-  if [ -r /proc/self/stat ]; then
-    for d in /proc/[0-9]*; do
+  if [ -r "$proc_root/self/stat" ]; then
+    for d in "$proc_root"/[0-9]*; do
       stat=$(cat "$d/stat" 2>/dev/null) || continue
+      set -f
       set -- ${stat##*)}
+      set +f
       [ "$3" = "$pgid" ] || continue
       case "$1" in Z|X) : ;; *) return 0 ;; esac
     done
@@ -380,7 +384,9 @@ observe() {
   fi
   rows=$(ps -Ao pgid=,stat=) || return 2
   [ -n "$rows" ] || return 2
+  set -f
   set -- $rows
+  set +f
   while [ "$#" -ge 2 ]; do
     group=$1 state=$2
     shift 2
@@ -405,3 +411,81 @@ for sig in TERM KILL; do
 done
 exit 1
 "#;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::process::{Command, ExitStatus};
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::Invocation;
+
+    const PROC_FIXTURE: &str = r#"
+signal_log=$3
+kill() {
+  printf '%s\n' "$*" >> "$signal_log"
+  if [ "$1" = -KILL ]; then
+    rm "$proc_root/3214/stat"
+  fi
+}
+sleep() { :; }
+ps() { return 2; }
+"#;
+
+    fn proc_fixture(member_state: &str) -> io::Result<TempDir> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("self"))?;
+        fs::write(root.path().join("self/stat"), "")?;
+        fs::create_dir(root.path().join("3214"))?;
+        fs::write(
+            root.path().join("3214/stat"),
+            format!("3214 (worker (guest)) {member_state} 1 321 321 0\n"),
+        )?;
+        fs::create_dir(root.path().join("4321"))?;
+        fs::write(
+            root.path().join("4321/stat"),
+            "4321 (foreign) S 1 4321 4321 0\n",
+        )?;
+        Ok(root)
+    }
+
+    fn stop_fixture(root: &TempDir) -> Result<ExitStatus, Error> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!("{PROC_FIXTURE}{STOP_GROUP}"),
+                "barge-stop",
+                "321",
+            ])
+            .arg(root.path())
+            .arg(root.path().join("signals"));
+        Invocation::new(
+            command,
+            "test Compose exec group stop",
+            Duration::from_secs(5),
+        )
+        .status()
+    }
+
+    #[test]
+    fn procfs_stop_escalates_while_the_owned_member_remains_live() {
+        let root = proc_fixture("S").unwrap();
+        assert!(stop_fixture(&root).unwrap().success());
+        assert_eq!(
+            fs::read_to_string(root.path().join("signals")).unwrap(),
+            "-TERM -- -321\n-KILL -- -321\n"
+        );
+        assert!(root.path().join("4321/stat").exists());
+    }
+
+    #[test]
+    fn procfs_stop_does_not_signal_a_group_without_live_members() {
+        let root = proc_fixture("Z").unwrap();
+        assert!(stop_fixture(&root).unwrap().success());
+        assert!(!root.path().join("signals").exists());
+    }
+}

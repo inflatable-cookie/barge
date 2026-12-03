@@ -78,7 +78,8 @@ case " $* " in
     printf ' Image postgres:16 Pulling\n' >&2
     # The caller must see Pulling while this Compose invocation is running.
     while [ ! -f "$root/progress-seen" ]; do /bin/sleep 0.01; done
-    printf 'Container fixture-interpolation-token Starting\n' >&2
+    # Even an identifier that embeds the full secret is suppressed.
+    printf 'Container demo-fixture-interpolation-token-1 Starting\n' >&2
     printf 'Container demo-api-1 Started\n'
     ;;
   *' down '*) printf 'Container demo-api-1 Removed\n' >&2 ;;
@@ -274,6 +275,49 @@ esac
     assert!(calls.contains("--env-file local.env stop --timeout=2"));
     assert!(calls.contains("--env-file local.env down --volumes"));
     assert!(!calls.contains("down --timeout"));
+}
+
+#[test]
+fn direct_nerdctl_routes_logs_and_exec_without_env_values_in_argv() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "nerdctl",
+            r#"
+[ "$1 $2 $3" = '--namespace build compose' ] || exit 90
+case "$*" in
+  *' logs --no-color --timestamps --tail=2 api') printf 'api log\n' ;;
+  *' exec -T --interactive=false --env WORKLOAD api command')
+    [ "$WORKLOAD" = 'direct fixture secret' ] || exit 91
+    printf 'executed\n'
+    ;;
+  *) exit 92 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Nerdctl::direct()
+            .with_program(program)
+            .with_namespace("build"),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    let mut logs = LogsOptions::default();
+    logs.tail = Some(2);
+    logs.services = vec!["api".into()];
+    logs.timestamps = true;
+    assert_eq!(compose.logs(&logs, TIMEOUT).unwrap().stdout, b"api log\n");
+
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    let secret = "direct fixture secret";
+    request.env = BTreeMap::from([("WORKLOAD".into(), secret.into())]).into();
+    assert_eq!(
+        compose.exec(&request, TIMEOUT).unwrap().stdout,
+        b"executed\n"
+    );
+    assert!(!fixture.calls().unwrap().contains(secret));
 }
 
 #[test]
@@ -653,7 +697,7 @@ fn managed_exec_group_uses_the_owned_full_id_and_accepts_concurrent_removal() {
 id=$(/bin/cat "$root/id")
 case " $* " in
   " container inspect $id ") /bin/cat "$root/inspect" ;;
-  " exec --user 0 $id sh -c "*" barge-stop 321 ")
+  " exec --user 0 $id sh -c "*" barge-stop 321 /proc ")
     : > "$root/group-stop"
     exit 1
     ;;
@@ -678,7 +722,7 @@ esac
 }
 
 #[test]
-fn managed_exec_group_escalates_when_the_guest_ignores_term() {
+fn managed_exec_group_escalates_using_ps_when_procfs_is_unavailable() {
     let fixture = Fixture::new().unwrap();
     fixture.write("id", ID).unwrap();
     fixture.inspect_row(ID, "demo", "running").unwrap();
@@ -688,7 +732,11 @@ fn managed_exec_group_escalates_when_the_guest_ignores_term() {
             r#"
 case "$1 $2" in
   'container inspect') /bin/cat "$root/inspect" ;;
-  'exec --user') shift 4; exec "$@" ;;
+  'exec --user')
+    shift 4
+    [ "$6" = /proc ] || exit 91
+    exec "$1" "$2" "$3" "$4" "$5" "$root/no-proc"
+    ;;
   *) exit 90 ;;
 esac
 "#,
