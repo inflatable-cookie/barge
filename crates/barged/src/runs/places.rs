@@ -25,6 +25,50 @@ pub(super) const PLACE_VARS: [&str; 4] = [
     "BARGE_SHARED_CACHE_DIR",
 ];
 
+/// Expand reserved v2 place variables in a caller-provided environment value.
+pub(super) fn expand_place_vars(value: &str, places: &[(&str, &str); 4]) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut cursor = 0;
+
+    while cursor < value.len() {
+        let rest = &value[cursor..];
+        if !rest.starts_with('$') {
+            let Some(character) = rest.chars().next() else {
+                break;
+            };
+            expanded.push(character);
+            cursor += character.len_utf8();
+            continue;
+        }
+
+        let token = if let Some(braced) = rest.strip_prefix("${") {
+            places.iter().find_map(|(name, path)| {
+                braced
+                    .strip_prefix(name)
+                    .filter(|after_name| after_name.starts_with('}'))
+                    .map(|_| (path, name.len() + 3))
+            })
+        } else {
+            places.iter().find_map(|(name, path)| {
+                let after_dollar = rest.strip_prefix('$')?;
+                let suffix = after_dollar.strip_prefix(name)?;
+                let next = suffix.as_bytes().first().copied();
+                (next.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_'))
+                    .then_some((path, name.len() + 1))
+            })
+        };
+
+        if let Some((path, token_len)) = token {
+            expanded.push_str(path);
+            cursor += token_len;
+        } else {
+            expanded.push('$');
+            cursor += 1;
+        }
+    }
+    expanded
+}
+
 impl RunPlaces {
     pub(super) fn create(
         barge: &Barge,
@@ -74,5 +118,53 @@ impl RunPlaces {
             &self.cache,
             &self.shared_cache,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLACES: [(&str, &str); 4] = [
+        ("BARGE_WORK_DIR", "/work"),
+        ("BARGE_SCRATCH_DIR", "/scratch"),
+        ("BARGE_CACHE_DIR", "/cache"),
+        ("BARGE_SHARED_CACHE_DIR", "/shared/$BARGE_WORK_DIR"),
+    ];
+
+    #[test]
+    fn expands_braced_and_unbraced_place_vars() {
+        assert_eq!(
+            expand_place_vars("${BARGE_SHARED_CACHE_DIR}/bun", &PLACES),
+            "/shared/$BARGE_WORK_DIR/bun"
+        );
+        assert_eq!(
+            expand_place_vars("$BARGE_SHARED_CACHE_DIR/bun", &PLACES),
+            "/shared/$BARGE_WORK_DIR/bun"
+        );
+    }
+
+    #[test]
+    fn expands_multiple_place_vars_in_one_value() {
+        assert_eq!(
+            expand_place_vars("$BARGE_CACHE_DIR/a:${BARGE_WORK_DIR}/b", &PLACES),
+            "/cache/a:/work/b"
+        );
+    }
+
+    #[test]
+    fn keeps_non_place_vars_and_unbraced_identifier_suffixes() {
+        assert_eq!(
+            expand_place_vars("$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR", &PLACES),
+            "$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR"
+        );
+    }
+
+    #[test]
+    fn does_not_expand_place_vars_inside_substituted_paths() {
+        assert_eq!(
+            expand_place_vars("${BARGE_SHARED_CACHE_DIR}/cargo", &PLACES),
+            "/shared/$BARGE_WORK_DIR/cargo"
+        );
     }
 }
