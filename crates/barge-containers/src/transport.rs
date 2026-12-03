@@ -12,7 +12,7 @@ pub use crate::Running as TransportProcess;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
@@ -32,7 +32,7 @@ pub struct TransportSpec {
     pub workdir: Option<PathBuf>,
     /// Account in the target. Colima containers also accept UID/GID syntax.
     pub user: Option<String>,
-    /// Private input, delivered verbatim after the environment relay.
+    /// Private input delivered verbatim to the workload.
     pub stdin: Option<Vec<u8>>,
     /// Maximum time for the client subprocess.
     pub timeout: Duration,
@@ -87,6 +87,22 @@ impl TransportSpec {
         }
         Ok(())
     }
+
+    fn stdin_file(&self) -> io::Result<Option<File>> {
+        self.stdin
+            .as_deref()
+            .map(|bytes| private_file(|file| file.write_all(bytes)))
+            .transpose()
+    }
+
+    fn invocation(
+        &self,
+        command: Command,
+        input: io::Result<Option<File>>,
+    ) -> Result<Invocation, Error> {
+        let input = input.map_err(|source| io_error(self.operation, source))?;
+        Ok(Invocation::new(command, self.operation, self.timeout).with_input(input))
+    }
 }
 
 impl fmt::Debug for TransportSpec {
@@ -116,8 +132,7 @@ pub trait ProcessTransport {
     fn collect_file(&self, remote: &Path, local: &Path, timeout: Duration) -> Result<(), Error>;
 }
 
-/// Run directly on the local host under the current account. Environment
-/// overrides use `python3` on the host's PATH.
+/// Run directly on the local host under the current account.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct LocalTransport;
@@ -134,14 +149,14 @@ impl LocalTransport {
         if request.user.is_some() {
             return Err(Error::InvalidSpec("local transport uses the current user"));
         }
-        let mut argv = Vec::new();
-        append_exec(&mut argv, request, None);
-        let mut command = Command::new(&argv[0]);
-        command.args(&argv[1..]);
+        let mut command = Command::new(&request.argv[0]);
+        // The kernel receives the environment directly with the workload's
+        // exec. No relay subprocess or argument carries these values.
+        command.args(&request.argv[1..]).envs(&request.env.0);
         if let Some(workdir) = &request.workdir {
             command.current_dir(workdir);
         }
-        invocation(command, request)
+        request.invocation(command, request.stdin_file())
     }
 }
 
@@ -163,94 +178,11 @@ impl ProcessTransport for LocalTransport {
     }
 }
 
-// Read exactly the environment frame with unbuffered reads, then pass the
-// remaining stdin to exec. A shell would interpret names such as UID and PPID.
-const ENV_RELAY: &str = r#"
-import os
-import signal
-import sys
-
-def read_exact(size):
-    data = bytearray()
-    while len(data) < size:
-        chunk = os.read(0, min(size - len(data), 65536))
-        if not chunk:
-            raise EOFError
-        data.extend(chunk)
-    return bytes(data)
-
-try:
-    size = int.from_bytes(read_exact(8), "little")
-    frame = read_exact(size)
-    if not frame.endswith(b"\0"):
-        raise ValueError
-    env = os.environb.copy()
-    env.update(entry.split(b"=", 1) for entry in frame[:-1].split(b"\0"))
-    if sys.argv[1]:
-        os.chdir(sys.argv[1])
-    # Restore the defaults CPython changes at startup before replacing it.
-    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
-        sig = getattr(signal, name, None)
-        if sig is not None:
-            signal.signal(sig, signal.SIG_DFL)
-    os.execvpe(sys.argv[2], sys.argv[2:], env)
-except (EOFError, OSError, ValueError):
-    sys.stderr.write("barge environment relay failed\n")
-    sys.exit(125)
-"#;
-
-const WORKDIR_RELAY: &str = r#"CDPATH= cd -- "$1" >/dev/null || exit 125; shift; exec "$@""#;
-
-fn append_exec(argv: &mut Vec<OsString>, request: &TransportSpec, workdir: Option<&Path>) {
-    if !request.env.0.is_empty() {
-        argv.extend(["python3", "-I", "-S", "-c", ENV_RELAY].map(OsString::from));
-        argv.push(workdir.map_or_else(OsString::new, directory_arg));
-    } else if let Some(workdir) = workdir {
-        argv.extend(["/bin/sh", "-c", WORKDIR_RELAY, "barge-transport"].map(OsString::from));
-        argv.push(directory_arg(workdir));
-    }
-    argv.extend(request.argv.iter().cloned());
-}
-
-fn directory_arg(path: &Path) -> OsString {
-    // Keep `cd` from interpreting '-' as OLDPWD.
-    if path.is_relative() {
-        Path::new(".").join(path).into_os_string()
-    } else {
-        path.as_os_str().to_owned()
-    }
-}
-
-fn invocation(command: Command, request: &TransportSpec) -> Result<Invocation, Error> {
-    let input = private_input(request).map_err(|source| io_error(request.operation, source))?;
-    Ok(Invocation::new(command, request.operation, request.timeout).with_input(input))
-}
-
-fn private_input(request: &TransportSpec) -> io::Result<Option<File>> {
-    if request.env.0.is_empty() && request.stdin.is_none() {
-        return Ok(None);
-    }
+fn private_file(fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<File> {
     let mut file = tempfile::tempfile()?;
-    let mut writer = BufWriter::new(&mut file);
-    if !request.env.0.is_empty() {
-        let size: u64 = request
-            .env
-            .0
-            .iter()
-            .map(|(key, value)| (key.len() + value.len() + 2) as u64)
-            .sum();
-        writer.write_all(&size.to_le_bytes())?;
-        for (key, value) in &request.env.0 {
-            write!(writer, "{key}={value}\0")?;
-        }
-    }
-    if let Some(bytes) = &request.stdin {
-        writer.write_all(bytes)?;
-    }
-    writer.flush()?;
-    drop(writer);
+    fill(&mut file)?;
     file.rewind()?;
-    Ok(Some(file))
+    Ok(file)
 }
 
 fn has_nul(arg: &OsStr) -> bool {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
@@ -36,7 +36,7 @@ fn private_request() -> TransportSpec {
     let mut request = request(&[
         "/bin/sh",
         "-c",
-        r#"printf '%s\000%s\000%s\000' "$FIRST" "${SECOND-unset}" "$3"; exec cat"#,
+        r#"printf '%s\000%s\000%s\000' "$FIRST" "${SECOND-unset}" "$3"; exec /bin/cat"#,
         "workload",
         "first",
         "",
@@ -79,16 +79,23 @@ fn local_process_receives_exact_environment_and_stdin() {
     let request = private_request();
     let transport = LocalTransport::new();
     let invocation = transport.prepare(&request).unwrap();
+    assert_eq!(invocation.program(), "/bin/sh");
     assert_private_invocation(&request, &invocation);
     assert_private_output(&transport, &request);
 }
 
 #[test]
 fn shell_readonly_environment_names_round_trip() {
+    assert_readonly_environment(&LocalTransport::new());
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "the transport fixture must run printenv"
+)]
+fn assert_readonly_environment(transport: &dyn ProcessTransport) {
     let mut request = request(&["/usr/bin/printenv", "UID"]);
     request.env = Environment::from(BTreeMap::from([("UID".to_owned(), SECRET.to_owned())]));
-    let transport = LocalTransport::new();
-    assert_private_invocation(&request, &transport.prepare(&request).unwrap());
     let output = transport.output(&request).unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, format!("{SECRET}\n").as_bytes());
@@ -117,7 +124,7 @@ fn transport_adapters_can_offer_a_writable_stdin_pipe() {
 const FAKE_COLIMA: &str = r#"#!/bin/sh
 set -eu
 cd "$COLIMA_HOME"
-export PATH="$COLIMA_HOME:$PATH"
+export PATH="$COLIMA_HOME/bin" TMPDIR="$COLIMA_HOME"
 printf '%s\n' "$@" >> argv
 [ "$2" = --profile ] && [ "$3" = test-profile ] && [ "$4" = -- ] || exit 71
 mode=$1
@@ -155,11 +162,71 @@ fn executable(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "the isolated guest needs its core utilities"
+)]
+fn fake_colima(home: &Path) -> std::path::PathBuf {
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    for name in ["cat", "chmod", "dd", "mktemp", "mv", "rm", "uname", "wc"] {
+        let source = std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+            .unwrap();
+        symlink(source, bin.join(name)).unwrap();
+    }
+    let program = home.join("colima");
+    executable(&program, FAKE_COLIMA);
+    program
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::unwrap_used,
+    reason = "macOS cannot execute the Linux fixture ELF"
+)]
+fn install_native_relay_fixture(home: &Path) {
+    let native = Command::new("/usr/bin/cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/transport/env_relay.c"
+        ))
+        .arg("-o")
+        .arg(home.join("relay-native"))
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let dd = home.join("bin/dd");
+    fs::remove_file(&dd).unwrap();
+    // Consume the real ELF prefix with dd. Substitute the same relay source
+    // built for this host only when the bootstrap selects a staged executable.
+    executable(
+        &dd,
+        r#"#!/bin/sh
+/bin/dd "$@" || exit
+for arg do
+    case $arg in
+        of=/dev/null) ;;
+        of=*) exec /bin/cp "$COLIMA_HOME/relay-native" "${arg#of=}" ;;
+    esac
+done
+"#,
+    );
+}
+
 #[test]
-fn colima_vm_and_container_exec_keep_values_off_the_command_line() {
+fn python_free_colima_targets_keep_values_off_the_command_line() {
     let fixture = tempfile::tempdir().unwrap();
-    let binary = fixture.path().join("colima");
-    executable(&binary, FAKE_COLIMA);
+    let binary = fake_colima(fixture.path());
+    #[cfg(target_os = "macos")]
+    install_native_relay_fixture(fixture.path());
     let colima = Colima::new(fixture.path(), "containerd").with_program(&binary);
     fs::create_dir(fixture.path().join("work dir 'quoted'")).unwrap();
     for target in [None, Some("container-id")] {
@@ -177,6 +244,7 @@ fn colima_vm_and_container_exec_keep_values_off_the_command_line() {
         let invocation = transport.prepare(&request).unwrap();
         assert_private_invocation(&request, &invocation);
         assert_private_output(&transport, &request);
+        assert_readonly_environment(&transport);
 
         let mut cwd = TransportSpec::new(vec!["/bin/pwd".into()], BUDGET, "probe workdir");
         cwd.workdir = request.workdir;
@@ -190,6 +258,13 @@ fn colima_vm_and_container_exec_keep_values_off_the_command_line() {
     assert!(calls.contains("nerdctl\n--profile\ntest-profile\n--\nexec\n--interactive\n"));
     assert!(!calls.contains("workload-only marker"));
     assert!(!calls.contains("private input"));
+    assert!(fs::read_dir(fixture.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".barge-env.")
+    }));
 
     fs::remove_file(&binary).unwrap();
     let transport = ColimaTransport::new(&colima, "test-profile", None).unwrap();
@@ -210,15 +285,18 @@ fn colima_vm_and_container_exec_keep_values_off_the_command_line() {
 #[test]
 fn stage_and_collect_publish_binary_files_and_preserve_the_destination_on_failure() {
     let fixture = tempfile::tempdir().unwrap();
-    let binary = fixture.path().join("colima");
-    executable(&binary, FAKE_COLIMA);
+    let binary = fake_colima(fixture.path());
     // The guest has Linux mv -T. Emulate its successful rename with BSD mv
     // when running the fake guest on macOS.
     #[cfg(target_os = "macos")]
-    executable(
-        &fixture.path().join("mv"),
-        "#!/bin/sh\n[ \"$1\" = -fT ] && [ \"$2\" = -- ] && [ ! -d \"$4\" ] || exit 1\nexec /bin/mv -f -- \"$3\" \"$4\"\n",
-    );
+    {
+        let mv = fixture.path().join("bin/mv");
+        fs::remove_file(&mv).unwrap();
+        executable(
+            &mv,
+            "#!/bin/sh\n[ \"$1\" = -fT ] && [ \"$2\" = -- ] && [ ! -d \"$4\" ] || exit 1\nexec /bin/mv -f -- \"$3\" \"$4\"\n",
+        );
+    }
     let colima = Colima::new(fixture.path(), "containerd").with_program(binary);
     let vm = ColimaTransport::new(&colima, "test-profile", None).unwrap();
     let container = ColimaTransport::new(&colima, "test-profile", Some("container-id")).unwrap();

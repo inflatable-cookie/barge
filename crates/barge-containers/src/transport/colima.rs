@@ -1,4 +1,5 @@
-use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -7,8 +8,8 @@ use crate::colima::{validate_profile_name, Colima};
 use crate::{Error, Invocation};
 
 use super::{
-    append_exec, check_status, copy_output, has_nul, invocation, io_error, open_source,
-    ProcessTransport, TransportProcess, TransportSpec,
+    check_status, copy_output, has_nul, io_error, open_source, private_file, ProcessTransport,
+    TransportProcess, TransportSpec,
 };
 
 /// Execute in a running Colima VM or one of its containerd containers.
@@ -40,20 +41,37 @@ impl<'colima> ColimaTransport<'colima> {
     }
 
     /// Prepare the secret-free client argv and private input. Environment
-    /// overrides use `python3` on the target's PATH.
+    /// overrides bootstrap a bundled Linux executable with `/bin/sh`,
+    /// basic file utilities and a writable, executable temporary directory.
     pub fn prepare(&self, request: &TransportSpec) -> Result<Invocation, Error> {
         request.validate()?;
         let stdin = request.stdin.is_some() || !request.env.0.is_empty();
         let workdir = request.workdir.as_deref();
         let mut command = self.exec_command(stdin, request.user.as_deref(), workdir)?;
-        let mut argv = Vec::new();
-        append_exec(
-            &mut argv,
-            request,
-            workdir.filter(|_| self.container.is_none()),
-        );
-        command.args(argv);
-        invocation(command, request)
+        let vm_workdir = workdir.filter(|_| self.container.is_none());
+        let input = if request.env.0.is_empty() {
+            if let Some(dir) = vm_workdir {
+                // Prevent `cd` from treating a directory named '-' as OLDPWD.
+                let dir = if dir.is_relative() {
+                    Path::new(".").join(dir)
+                } else {
+                    dir.to_path_buf()
+                };
+                command
+                    .args(["/bin/sh", "-c", WORKDIR, "barge-transport"])
+                    .arg(dir);
+            }
+            request.stdin_file()
+        } else {
+            command
+                .args(["/bin/sh", "-c", ENV_BOOTSTRAP, "barge-env-relay"])
+                .arg(X86_RELAY.len().to_string())
+                .arg(ARM_RELAY.len().to_string())
+                .arg(vm_workdir.unwrap_or(Path::new("")));
+            env_input(request).map(Some)
+        };
+        command.args(&request.argv);
+        request.invocation(command, input)
     }
 
     fn exec_command(
@@ -109,10 +127,59 @@ impl<'colima> ColimaTransport<'colima> {
         command.args(["/bin/sh", "-c", script, "barge-transfer"]);
         command.arg(remote);
         if let Some(size) = size {
-            command.arg(OsString::from(size.to_string()));
+            command.arg(size.to_string());
         }
         Ok(command)
     }
+}
+
+const X86_RELAY: &[u8] = include_bytes!("env_relay-x86_64.elf");
+const ARM_RELAY: &[u8] = include_bytes!("env_relay-aarch64.elf");
+
+const WORKDIR: &str = r#"CDPATH= cd -- "$1" >/dev/null || exit 125; shift; exec "$@""#;
+
+// Both ELF images precede the private environment frame. Read precisely the
+// two public chunks and leave the rest of the stream to the selected relay.
+const ENV_BOOTSTRAP: &str = r#"
+arch=$(uname -m) || exit 125
+relay=$(mktemp -- "${TMPDIR:-/tmp}/.barge-env.XXXXXXXX") || exit 125
+trap 'rm -f -- "$relay"' EXIT
+trap 'exit 125' HUP INT TERM
+x86=$1 arm=$2
+shift 2
+case $arch in
+    x86_64)
+        dd bs=1 count="$x86" of="$relay" 2>/dev/null &&
+        dd bs=1 count="$arm" of=/dev/null 2>/dev/null || exit 125 ;;
+    aarch64|arm64)
+        dd bs=1 count="$x86" of=/dev/null 2>/dev/null &&
+        dd bs=1 count="$arm" of="$relay" 2>/dev/null || exit 125 ;;
+    *) exit 125 ;;
+esac
+chmod 700 "$relay" || exit 125
+exec "$relay" "$@"
+"#;
+
+fn env_input(request: &TransportSpec) -> io::Result<File> {
+    private_file(|file| {
+        let mut writer = BufWriter::new(file);
+        writer.write_all(X86_RELAY)?;
+        writer.write_all(ARM_RELAY)?;
+        let size: u64 = request
+            .env
+            .0
+            .iter()
+            .map(|(key, value)| (key.len() + value.len() + 2) as u64)
+            .sum();
+        writer.write_all(&size.to_le_bytes())?;
+        for (key, value) in &request.env.0 {
+            write!(writer, "{key}={value}\0")?;
+        }
+        if let Some(bytes) = &request.stdin {
+            writer.write_all(bytes)?;
+        }
+        writer.flush()
+    })
 }
 
 // Commit a complete upload with a same-directory rename. -T keeps a directory

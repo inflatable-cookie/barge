@@ -482,8 +482,9 @@ gateway stays in Effigy for now.
 `barge_containers::transport` connects a Barge reservation to process execution,
 file staging and output collection on local hosts, Colima VMs and Colima
 containers. The same interface can support remote machines. The typed
-environment travels through private stdin to a Python 3 relay on the target.
-The process handle controls the local client group for signalling and teardown.
+environment reaches local processes through native exec and Colima targets
+through private stdin to Barge's bundled Linux relay. The process handle
+controls the local client group for signalling and teardown.
 Effigy never runs `colima` or `limactl` itself; its custody layer runs above
 this transport.
 
