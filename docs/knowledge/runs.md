@@ -475,6 +475,14 @@ places at their exported paths and mounts configured `runs.mounts` at their host
 paths, read-only by default. The operator provisions tools in the image or on
 the host; host runs ignore these mounts. Missing mounts fail the run.
 
+For version 2, `barged` expands the four place variables in caller
+`RunRequest.env` values before both `prepare` and `command`. Both `${NAME}` and
+`$NAME` forms are supported; an unbraced name expands only when the next
+character is not an ASCII letter, digit or underscore. Expansion is single-pass
+and does not invoke a shell. Other variables, `argv` and sealed secret values
+remain unchanged. Daemons that support this behavior advertise
+`"env_places"` in `run_capabilities` from `GET /v1/state?runs=1`.
+
 An optional `prepare` argv runs at `Preparing` before `Running`, in the same
 work tree and with the same places as `command`. Both phases run directly or
 in separate containers using the configured image. Output from prepare
@@ -489,9 +497,8 @@ with Podman's `--network=none`. The daemon refuses this option without
 environment](../install-barged.md#run-environment-runsenv) and Git URL
 rewrites. Callers own tool-specific setup, including cache variables and
 preflight commands. No package caches are baked into the reference run image;
-callers map caches under `$BARGE_SHARED_CACHE_DIR` in both phases (for example
-via an explicit launcher that expands environment variables, the same way Cargo
-maps `CARGO_HOME`):
+callers can set cache-path defaults directly in v2 `RunRequest.env` values,
+which `barged` expands for both phases:
 
 - `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` (and `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`)
 - `BUN_INSTALL_CACHE_DIR=$BARGE_SHARED_CACHE_DIR/bun`

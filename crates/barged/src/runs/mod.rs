@@ -52,7 +52,7 @@ use crate::runs::exec::{
 };
 use crate::runs::git_credentials::{AuditLogger, PhaseSecrets, RelayHook, SecretRedactor};
 use crate::runs::logs::{LogStore, LogWriter};
-use crate::runs::places::RunPlaces;
+use crate::runs::places::{expand_place_vars, RunPlaces, PLACE_VARS};
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
 use crate::{Clock, PowerController};
 
@@ -1164,12 +1164,26 @@ impl RunManager {
         } else {
             Some(RunPlaces::create(&barge, volume, &build_root.path)?)
         };
+        let caller_env = if let Some(places) = places.as_ref() {
+            let place_paths = places
+                .directories(&checkout_dir)
+                .map(|path| path.to_string_lossy().into_owned());
+            let place_vars: [(&str, &str); 4] =
+                std::array::from_fn(|index| (PLACE_VARS[index], place_paths[index].as_str()));
+            request
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), expand_place_vars(value, &place_vars)))
+                .collect()
+        } else {
+            request.env.clone()
+        };
         let run_env = self
             .mode()
             .ok_or_else(|| crate::Error::new("runs.mode is missing"))
             .and_then(|mode| self.login_env.snapshot(mode, &self.host_env))
             .and_then(|mut env| {
-                env.extend(request.env.clone());
+                env.extend(caller_env);
                 exec::build_run_env(
                     &self.host_env,
                     env,

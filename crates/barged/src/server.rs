@@ -1158,7 +1158,11 @@ impl Daemon {
             state.power_supported = Some(self.controller.supported());
             state.sealing_public_key = Some(self.state.sealing_public_key_hex());
             if self.runs.is_enabled() {
-                state.run_capabilities = vec!["cwd".to_string(), "submodules".to_string()];
+                state.run_capabilities = vec![
+                    "cwd".to_string(),
+                    "submodules".to_string(),
+                    "env_places".to_string(),
+                ];
             }
         }
         if include_power {

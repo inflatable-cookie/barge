@@ -19,17 +19,18 @@ use std::time::{Duration, Instant};
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunMode,
-    RunOutcome, RunOwner, RunRequest, RunResult, RunSource, RunSourceMode, RunStage, RunVersion,
-    SubmoduleMode,
+    RunOutcome, RunOwner, RunPhase, RunRequest, RunResult, RunSource, RunSourceMode, RunStage,
+    RunVersion, SubmoduleMode,
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::{
-    auth, base64, run_remote, source_upload, DaemonError, Machine, PowerActionKind, PowerRequest,
-    Registry, RunCancelRequest, RunCancelResponse, RunEvent, RunFinishResponse, RunHaveRequest,
-    RunHaveResponse, RunLogResponse, RunSourceEncoding, RunSourceUpload, RunStartRequest,
-    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
-    RUN_OUTPUT_SHA256_HEADER,
+    auth, base64, run_remote, seal_json, source_upload, DaemonError, Machine, PowerActionKind,
+    PowerRequest, Registry, ResolvedSecret, RunCancelRequest, RunCancelResponse, RunEvent,
+    RunFinishResponse, RunHaveRequest, RunHaveResponse, RunLogResponse, RunSourceEncoding,
+    RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
+    RunUploadRequest, RunUploadResponse, SealContext, SecretPresentation, RUN_OUTPUT_SHA256_HEADER,
+    SEAL_PURPOSE_RUN_SECRETS,
 };
 use barged::config::DEFAULT_RUN_MAX_SEED_BYTES;
 use barged::runs::git_credentials::AuditLogger;
@@ -38,6 +39,7 @@ use barged::{
     PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 #[derive(Debug)]
 struct FixedPeer(Option<PeerNode>);
@@ -129,6 +131,8 @@ struct TestServer {
     handle: Option<thread::JoinHandle<()>>,
     /// The daemon's power controller, so a test can fire a countdown itself.
     controller: PowerController,
+    machine_id: String,
+    sealing_public_key: [u8; 32],
 }
 
 impl Drop for TestServer {
@@ -250,13 +254,15 @@ impl TestServer {
             clock.clone(),
         )
         .unwrap();
+        let machine_id = daemon.state_store().machine_id().to_string();
+        let sealing_public_key = daemon.state_store().sealing_key().public_key_bytes();
         let mut run_manager = RunManager::new(&config.runs, "test-pc".to_string(), clock.clone())
             .with_barge(barge)
             .with_power(controller.clone())
             .with_exec_helper(PathBuf::from(env!("CARGO_BIN_EXE_barged")))
             .with_state_dir(config.resolved_state_dir())
             .with_sealing_key(
-                daemon.state_store().machine_id().to_string(),
+                machine_id.clone(),
                 Arc::clone(daemon.state_store().sealing_key()),
             );
         if let Some(env) = host_env {
@@ -284,6 +290,8 @@ impl TestServer {
             running,
             handle: Some(handle),
             controller,
+            machine_id,
+            sealing_public_key,
         }
     }
 
@@ -2189,6 +2197,10 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
             env: BTreeMap::from([
                 ("PATH".into(), "/opt/run-tools:/usr/bin:/bin".into()),
                 ("OPERATOR_VALUE".into(), "fixed".into()),
+                (
+                    "OPERATOR_PLACE_VALUE".into(),
+                    "$BARGE_CACHE_DIR/operator".into(),
+                ),
             ]),
             ..RunsConfig::default()
         },
@@ -2217,6 +2229,21 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     request.required_labels.clear();
     request.version = RunVersion::V2;
     request.env.insert("OPERATOR_VALUE".into(), "caller".into());
+    request.env.insert(
+        "BUN_INSTALL_CACHE_DIR".into(),
+        "$BARGE_SHARED_CACHE_DIR/bun".into(),
+    );
+    request.env.insert(
+        "CARGO_TARGET_DIR".into(),
+        "${BARGE_CACHE_DIR}/target".into(),
+    );
+    request.env.insert(
+        "PLACE_BOUNDARY".into(),
+        "$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR".into(),
+    );
+    request
+        .env
+        .insert("TARGET_LITERAL".into(), "$BARGE_CACHE_DIR/target".into());
     request.prepare = Some(shell_argv(
         r#"
         set -eu
@@ -2226,7 +2253,12 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
         test "$TMP" = "$TEMP"
         test "$PATH" = /opt/run-tools:/usr/bin:/bin
         test "$OPERATOR_VALUE" = fixed
-        test "${CARGO_TARGET_DIR-unset}" = unset
+        test "$OPERATOR_PLACE_VALUE" = '$BARGE_CACHE_DIR/operator'
+        test "$BUN_INSTALL_CACHE_DIR" = "$BARGE_SHARED_CACHE_DIR/bun"
+        test "$CARGO_TARGET_DIR" = "$BARGE_CACHE_DIR/target"
+        test "$PLACE_BOUNDARY" = '$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR'
+        test "$SEALED_PLACE_SECRET" = '$BARGE_CACHE_DIR/secret'
+        test "$TARGET_LITERAL" = "$BARGE_CACHE_DIR/target"
         test "${CARGO_NET_GIT_FETCH_WITH_CLI-unset}" = unset
         test "${CARGO_NET_OFFLINE-unset}" = unset
         test "$GIT_CONFIG_COUNT" = 2
@@ -2241,6 +2273,11 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
         r#"
         set -eu
         test "$OPERATOR_VALUE" = fixed
+        test "$OPERATOR_PLACE_VALUE" = '$BARGE_CACHE_DIR/operator'
+        test "$BUN_INSTALL_CACHE_DIR" = "$BARGE_SHARED_CACHE_DIR/bun"
+        test "$CARGO_TARGET_DIR" = "$BARGE_CACHE_DIR/target"
+        test "$PLACE_BOUNDARY" = '$BARGE_CACHE_DIR_EXTRA/$OTHER_VAR'
+        test "$SEALED_PLACE_SECRET" = '$BARGE_CACHE_DIR/secret'
         test -f ready
         test -f "$BARGE_SCRATCH_DIR/ready"
         test -f "$BARGE_CACHE_DIR/warm"
@@ -2248,6 +2285,21 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
         printf 'command\n%s\n' "$BARGE_SCRATCH_DIR"
     "#,
     );
+    let secrets = vec![ResolvedSecret {
+        name: "place_literal".into(),
+        phases: vec![RunPhase::Prepare, RunPhase::Command],
+        present: SecretPresentation::Env("SEALED_PLACE_SECRET".into()),
+        value: Zeroizing::new("$BARGE_CACHE_DIR/secret".into()),
+    }];
+    let request_digest = request.request_digest();
+    let seal_context = SealContext {
+        purpose: SEAL_PURPOSE_RUN_SECRETS,
+        run_id: &request.request_id,
+        machine_id: &server.machine_id,
+        request_digest: &request_digest,
+    };
+    request.sealed_secrets =
+        Some(seal_json(&server.sealing_public_key, &seal_context, &secrets).unwrap());
     let (status, body) = server.post_json("/v1/runs/start", &request);
     assert_eq!(status, 202, "{body}");
     let started: RunStartResponse = serde_json::from_str(&body).unwrap();
@@ -2293,6 +2345,7 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     );
 
     request.request_id = "generic-warm-slot".into();
+    request.sealed_secrets = None;
     request.prepare = None;
     request
         .env
@@ -2333,7 +2386,9 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     request.expected_tree = fixture.tree;
     request.command = shell_argv(
         r#"test "$OPERATOR_VALUE" = fixed &&
-        test "$PATH" = /opt/run-tools:/usr/bin:/bin && test -d "$CARGO_TARGET_DIR""#,
+        test "$PATH" = /opt/run-tools:/usr/bin:/bin &&
+        test -d "$CARGO_TARGET_DIR" &&
+        test "$TARGET_LITERAL" = '$BARGE_CACHE_DIR/target'"#,
     );
     assert_eq!(
         run_and_wait(&server, &request).outcome,
@@ -5151,6 +5206,10 @@ fn cwd_runs_both_phases_in_subdirectory_and_refuses_invalid_missing_or_escaped()
     assert_eq!(status, 200, "{runs_state}");
     let runs_doc: barge_machine::State = serde_json::from_str(&runs_state).unwrap();
     assert!(runs_doc.run_capabilities.iter().any(|cap| cap == "cwd"));
+    assert!(runs_doc
+        .run_capabilities
+        .iter()
+        .any(|cap| cap == "env_places"));
 
     // 2. Materialized tree with nested directory, file, and symlink pointing outside.
     let outside = server._temp.folder("outside-tree").unwrap();

@@ -249,17 +249,14 @@ the run image or on the host. Put preflight and dependency fetching in
 [Barge's places](../runs.md#version-2-places-and-phases) to your tools in both
 phases.
 
-For Cargo, export `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target` and
-`CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo`. Use `["cargo","fetch","--locked"]`
-as the prepare argv once those variables are set. The JSON `env` map holds
-literal values. To expand remote paths, use a launcher for each phase. For
-example, this prepare argv uses an explicit shell:
-
-```json
-["sh", "-c", "export CARGO_TARGET_DIR=\"$BARGE_CACHE_DIR/target\" CARGO_HOME=\"$BARGE_SHARED_CACHE_DIR/cargo\"; exec \"$@\"", "sh", "cargo", "fetch", "--locked"]
-```
-
-Use the same exports for the command phase. Set
+For Cargo, set `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target` and
+`CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` directly in the `env` map, then use
+`["cargo","fetch","--locked"]` as the prepare argv. Version 2 expands the
+four reserved place variables in `RunRequest.env` values before both phases;
+version 1 leaves them literal. See [Version 2 places and
+phases](../runs.md#version-2-places-and-phases) for the supported names and
+syntax. A `sh -c` launcher is needed only when a phase needs shell behavior or
+expansion of variables other than those four place variables. Set
 `CARGO_NET_GIT_FETCH_WITH_CLI=true` when Cargo should use Barge's Git URL
 rewrite and [Git credential relay](../runs.md#secrets-and-git-credential-relay)
 via the Git CLI. `runs.git_credentials` has been removed from `barged`: remove
