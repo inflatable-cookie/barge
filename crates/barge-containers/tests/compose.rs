@@ -753,6 +753,51 @@ fi
 }
 
 #[test]
+fn colima_runtime_controls_use_profile_nerdctl_with_file_backed_specs() {
+    let fixture = Fixture::new().unwrap();
+    fixture.inspect_row(ID, "demo", "running").unwrap();
+    let program = fixture
+        .engine(
+            "colima",
+            r#"
+case "$*" in
+  'nerdctl --profile vm -- container inspect '*) /bin/cat "$root/inspect" ;;
+  *' exec --user 0 '*|*' stop --time 4 '*|*' rm '*) ;;
+  *) exit 90 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let mut spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    spec.working_dir = Some(fixture.0.path().to_path_buf());
+    spec.env = BTreeMap::from([("INTERPOLATION".into(), "fixture-value".into())]).into();
+    let compose = Compose::new(spec).unwrap();
+
+    compose.stop_exec_group(ID, 321, TIMEOUT).unwrap();
+    compose.remove_retained_container(ID, 4, TIMEOUT).unwrap();
+
+    let calls = fixture.calls().unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("nerdctl --profile vm -- "))
+            .count(),
+        5
+    );
+    assert!(!calls.lines().any(|line| line.starts_with("ssh ")));
+    assert!(calls.contains("container inspect"));
+    assert!(calls.contains("exec --user 0"));
+    assert!(calls.contains("stop --time 4"));
+    assert!(calls.contains(" rm "));
+    assert!(!calls.contains("fixture-value"));
+}
+
+#[test]
 fn colima_interactive_input_prefix_respects_the_deadline() {
     let fixture = Fixture::new().unwrap();
     let program = fixture.engine("colima", "exec /bin/sleep 30").unwrap();
@@ -1247,6 +1292,74 @@ esac
     ));
     compose.stop_exec_group(ID, 321, TIMEOUT).unwrap();
     assert!(fixture.path("group-stop").exists());
+}
+
+#[test]
+fn managed_exec_group_handles_empty_inspect_using_full_id_ps_ownership() {
+    for (mode, expected_success, should_exec, expected_calls) in [
+        ("owned", true, true, 4),
+        ("absent", true, false, 2),
+        ("foreign", false, false, 3),
+    ] {
+        let fixture = Fixture::new().unwrap();
+        fixture.write("mode", mode).unwrap();
+        let program = fixture
+            .engine(
+                "colima",
+                r#"
+mode=$(/bin/cat "$root/mode")
+case "$*" in
+  'nerdctl --profile vm -- container inspect '*) printf '[]\n' ;;
+  *' ps --all --no-trunc '*)
+    case "$*" in
+      *'--filter label=com.docker.compose.project=demo'*'--filter label=org.example.owner=test'*)
+        [ "$mode" = owned ] && printf '%s\tUp 2 minutes\n' 'c0ffee1234567890c0ffee1234567890c0ffee1234567890c0ffee1234567890'
+        :
+        ;;
+      *)
+        [ "$mode" != absent ] && printf '%s\tUp 2 minutes\n' 'c0ffee1234567890c0ffee1234567890c0ffee1234567890c0ffee1234567890'
+        :
+        ;;
+    esac
+    ;;
+  *' exec --user 0 '*) : > "$root/group-stop" ;;
+  *) exit 90 ;;
+esac
+"#,
+            )
+            .unwrap();
+        let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+        let mut spec = ComposeSpec::new(
+            Nerdctl::colima(colima, "vm").unwrap(),
+            "demo",
+            vec!["compose.yml".into()],
+        );
+        spec.ownership_labels
+            .insert("org.example.owner".into(), "test".into());
+        let compose = Compose::new(spec).unwrap();
+
+        let result = compose.stop_exec_group(ID, 321, TIMEOUT);
+        assert_eq!(result.is_ok(), expected_success, "{mode}: {result:?}");
+        if mode == "foreign" {
+            assert!(matches!(result, Err(Error::InvalidSpec(_))));
+        }
+        assert_eq!(fixture.path("group-stop").exists(), should_exec, "{mode}");
+        let calls = fixture.calls().unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("nerdctl --profile vm -- "))
+                .count(),
+            expected_calls,
+            "{mode}: {calls}"
+        );
+        assert!(!calls.lines().any(|line| line.starts_with("ssh ")));
+        if mode == "owned" {
+            assert!(calls.contains(&format!("exec --user 0 {ID} sh -c")));
+        } else {
+            assert!(!calls.contains(" exec --user 0 "));
+        }
+    }
 }
 
 #[test]

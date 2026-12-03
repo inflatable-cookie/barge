@@ -123,11 +123,26 @@ impl Compose {
             return Err(Error::InvalidSpec("invalid managed exec process group"));
         }
         let budget = Budget::new(timeout, OP)?;
-        let Some(container) = self.current_container(&id, budget)? else {
-            return Ok(());
+        let active = match self.inspect_one_allow_empty(&id, budget) {
+            Ok(Some(container)) => {
+                self.require_owned(&container.labels)?;
+                is_active(&container)
+            }
+            Ok(None) => {
+                if self.ps_status_for_id(&id, false, budget)?.is_none() {
+                    return Ok(());
+                }
+                let Some(status) = self.ps_status_for_id(&id, true, budget)? else {
+                    return Err(Error::InvalidSpec(
+                        "Compose resource ownership labels do not match",
+                    ));
+                };
+                is_active_status(&status)
+            }
+            Err(Error::Failed { .. }) if !self.project_ids(budget)?.contains(&id) => return Ok(()),
+            Err(error) => return Err(error),
         };
-        self.require_owned(&container.labels)?;
-        if !is_active(&container) {
+        if !active {
             return Ok(());
         }
         let pgid = pgid.to_string();
@@ -292,6 +307,52 @@ impl Compose {
         }
     }
 
+    fn ps_status_for_id(
+        &self,
+        id: &str,
+        require_ownership: bool,
+        budget: Budget<'_>,
+    ) -> Result<Option<String>, Error> {
+        const OP: &str = "verify Compose container ownership with ps";
+        let mut filters = Vec::new();
+        if require_ownership {
+            filters.push(format!(
+                "label={COMPOSE_PROJECT_LABEL}={}",
+                self.spec.project
+            ));
+            filters.extend(
+                self.spec
+                    .ownership_labels
+                    .iter()
+                    .map(|(key, value)| format!("label={key}={value}")),
+            );
+        }
+        let mut args = vec!["ps", "--all", "--no-trunc"];
+        for filter in &filters {
+            args.extend(["--filter", filter]);
+        }
+        args.extend(["--format", "{{.ID}}\t{{.Status}}"]);
+        let output = checked_output(self.runtime(&args, budget, OP)?, OP)?;
+        let stdout = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::InvalidOutput("invalid Compose container ps output"))?;
+        let mut found = None;
+        for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+            let (listed_id, status) = line
+                .split_once('\t')
+                .ok_or(Error::InvalidOutput("invalid Compose container ps row"))?;
+            let listed_id = parse_full_container_id(listed_id).ok_or(Error::InvalidOutput(
+                "Compose ps returned a partial container ID",
+            ))?;
+            if listed_id == id {
+                if status.is_empty() || found.is_some() {
+                    return Err(Error::InvalidOutput("invalid Compose container ps row"));
+                }
+                found = Some(status.to_owned());
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) fn remove_owned_container(
         &self,
         container: &InspectedContainer,
@@ -364,6 +425,17 @@ pub(super) fn is_active(container: &InspectedContainer) -> bool {
             ContainerStatus::from(container.status.as_str()).lifecycle,
             ContainerLifecycle::Created | ContainerLifecycle::Exited,
         )
+}
+
+fn is_active_status(status: &str) -> bool {
+    if status.is_empty() {
+        // The inspect parser admitted the exact nerdctl never-started shape.
+        return false;
+    }
+    !matches!(
+        ContainerStatus::from(status).lifecycle,
+        ContainerLifecycle::Created | ContainerLifecycle::Exited,
+    )
 }
 
 // kill -0 reports zombies as alive. Observe the group before each signal
