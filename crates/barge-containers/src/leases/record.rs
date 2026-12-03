@@ -25,7 +25,9 @@ pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option
         Some(entry) => match record_file::read_lease_record(&path, &entry).ok()? {
             record_file::LeaseRecordState::Active(bytes)
             | record_file::LeaseRecordState::Legacy(bytes) => bytes,
-            record_file::LeaseRecordState::Missing | record_file::LeaseRecordState::Cleared => {
+            record_file::LeaseRecordState::Missing
+            | record_file::LeaseRecordState::Cleared
+            | record_file::LeaseRecordState::EnvironmentData => {
                 return None;
             }
         },
@@ -37,7 +39,7 @@ pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option
 }
 
 /// Record `id` for `(profile, project)` under `record_dir`, or clear the record
-/// when `id` is `None`. Ordinary files and collision sidecars publish atomically;
+/// when `id` is `None`. Ordinary records and collision sidecars publish atomically;
 /// environment gate and hold-lock files keep their original inode.
 ///
 /// # Errors
@@ -117,22 +119,37 @@ pub fn record_lease(
                     source,
                 })?;
         }
-        let legacy = if matches!(entry, record_file::EnvironmentEntry::Record(_)) {
-            let _state =
+        if matches!(entry, record_file::EnvironmentEntry::Record(_)) {
+            let contains_environment_record =
+                record_file::has_environment_json_record(&path, entry).map_err(|source| {
+                    LeaseError::Io {
+                        operation: "inspect colliding environment record",
+                        path: Some(path.clone()),
+                        source,
+                    }
+                })?;
+            if contains_environment_record {
+                return Err(LeaseError::Io {
+                    operation: "preserve environment store entry",
+                    path: Some(path),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "environment record path contains JSON data",
+                    ),
+                });
+            }
+            let state =
                 record_file::read_lease_record(&path, entry).map_err(|source| LeaseError::Io {
                     operation: "read colliding lease record",
                     path: Some(path.clone()),
                     source,
                 })?;
-            let raw =
-                record_file::read_strict(&path, usize::MAX).map_err(|source| LeaseError::Io {
-                    operation: "inspect environment record path",
-                    path: Some(path.clone()),
-                    source,
-                })?;
-            match raw {
-                Some(bytes) if record_file::is_lease_id_record(&bytes) => true,
-                Some(_) => {
+            debug_assert!(!matches!(
+                state,
+                record_file::LeaseRecordState::EnvironmentData
+            ));
+            if let record_file::LeaseRecordState::Legacy(bytes) = state {
+                if !record_file::is_lease_id_record(&bytes) {
                     return Err(LeaseError::Io {
                         operation: "preserve environment store entry",
                         path: Some(path),
@@ -142,18 +159,9 @@ pub fn record_lease(
                         ),
                     });
                 }
-                None => false,
             }
-        } else {
-            false
-        };
-        record_file::publish_lease_record(&path, entry, Some(trimmed.as_bytes())).and_then(|()| {
-            if legacy {
-                admission.remove()
-            } else {
-                Ok(())
-            }
-        })
+        }
+        record_file::publish_lease_record(&path, Some(trimmed.as_bytes()))
     } else {
         admission.publish(trimmed.as_bytes())
     };
@@ -165,11 +173,20 @@ pub fn record_lease(
     Ok(())
 }
 
-/// Path of the lease-ID record file for `(profile, project)` under `record_dir`,
-/// or `None` if either segment is unsafe. This preserves the stable path mapping,
-/// including names that share the environment store's flat namespace.
+/// Actual lease-ID record file for `(profile, project)`, or `None` if either
+/// segment is unsafe. Names that overlap the environment namespace use a
+/// private sidecar path containing the plain lease ID.
 pub fn lease_record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {
-    record_path(record_dir, profile, project)
+    let path = record_path(record_dir, profile, project)?;
+    if path
+        .file_name()
+        .and_then(record_file::environment_entry)
+        .is_some()
+    {
+        record_file::lease_sidecar_path(&path).ok()
+    } else {
+        Some(path)
+    }
 }
 
 fn record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {

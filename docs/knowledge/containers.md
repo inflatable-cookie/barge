@@ -67,12 +67,17 @@ reservation and succeeds if the ID has already gone.
   be owned by the current user and not writable by group or others. Record files
   must be owned regular files and not writable by group or others; symlinked
   record files are refused. Lease names that overlap an environment gate, JSON
-  record, or hold lock use an atomically published private sidecar, preserving
-  the environment file and lock inodes. A path matching an environment JSON
-  record can hold a lease only while that record is absent; environment
-  transitions remain blocked until the lease is cleared, and a lease cannot
-  replace existing environment data. Legacy flat-path lease records remain
-  readable and are migrated while holding the project gate.
+  record, or hold lock use an atomically published private sidecar at
+  `.barge-lease-records/<profile>.<project>`. The sidecar contains the plain ID
+  and is the path returned by `lease_record_path`, so callers reading or
+  watching that path see the current lease. Clear markers live in its
+  `.cleared` subdirectory; clearing removes the public sidecar while preserving
+  the environment file and lock inodes. Legacy flat-path IDs remain readable,
+  but colliding raw files are never migrated or removed because their contents
+  may be environment state. A path matching an environment JSON record can
+  hold a lease only while that record is absent; environment transitions remain
+  blocked until the lease is cleared, and a lease cannot replace existing
+  environment data.
 - Return the lease after a normal stop or a failed start.
 
 `run_resolve` can adopt a consumer's existing lease by setting

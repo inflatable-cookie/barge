@@ -1477,14 +1477,19 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
 
         let gate_path = record_dir.join(format!("{gate_project}.lock"));
         let original_inode = fs::metadata(&gate_path).expect("gate metadata").ino();
-        let lease_path = record_dir.join(format!("{profile}.{project}"));
+        let legacy_path = record_dir.join(format!("{profile}.{project}"));
+        let lease_path = lease_record_path(&record_dir, profile, project).unwrap();
         assert_eq!(
             lease_record_path(&record_dir, profile, project),
-            Some(lease_path.clone())
+            Some(
+                record_dir
+                    .join(".barge-lease-records")
+                    .join(format!("{profile}.{project}"))
+            )
         );
 
         // Simulate a lease record written by the earlier flat-path API.
-        fs::write(&lease_path, "lease-old").expect("write prior lease record");
+        fs::write(&legacy_path, "lease-old").expect("write prior lease record");
         assert_eq!(
             recorded_lease(&record_dir, profile, project).as_deref(),
             Some("lease-old")
@@ -1495,8 +1500,9 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
             recorded_lease(&record_dir, profile, project).as_deref(),
             Some("lease-new")
         );
+        assert_eq!(fs::read_to_string(&lease_path).unwrap(), "lease-new");
         assert_eq!(
-            fs::read_to_string(&lease_path).expect("environment lock bytes remain unchanged"),
+            fs::read_to_string(&legacy_path).expect("environment lock bytes remain unchanged"),
             "lease-old"
         );
         assert_eq!(
@@ -1505,8 +1511,9 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
         );
         record_lease(&record_dir, profile, project, None).expect("clear colliding lease record");
         assert_eq!(recorded_lease(&record_dir, profile, project), None);
+        assert!(!lease_path.exists(), "cleared public lease path is absent");
         assert_eq!(
-            fs::read_to_string(&lease_path).expect("environment lock bytes remain unchanged"),
+            fs::read_to_string(&legacy_path).expect("environment lock bytes remain unchanged"),
             "lease-old"
         );
         assert_eq!(
@@ -1562,6 +1569,86 @@ fn lease_json_collision_preserves_environment_records_and_blocks_transitions() {
 }
 
 #[test]
+fn corrupt_environment_json_is_preserved_by_colliding_lease_write_and_clear() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let environment_path = record_dir.join("app.json");
+    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
+    fs::write(&environment_path, b"null").expect("write corrupt JSON");
+
+    assert!(store.read(&scope).is_err());
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", Some("lease-new")),
+        Err(LeaseError::Io { .. })
+    ));
+    record_lease(&record_dir, "app", "json", None).expect("clear leaves corrupt JSON alone");
+
+    assert_eq!(fs::read(&environment_path).unwrap(), b"null");
+    assert!(!public_lease_path.exists());
+    assert!(store.read(&scope).is_err());
+}
+
+#[test]
+fn cleared_lease_marker_does_not_mask_a_later_environment_record() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let environment_path = record_dir.join("app.json");
+    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
+
+    record_lease(&record_dir, "app", "json", Some("lease-old")).expect("publish initial lease");
+    record_lease(&record_dir, "app", "json", None).expect("clear initial lease");
+    fs::write(&environment_path, b"null").expect("write corrupt environment record");
+
+    assert!(store.read(&scope).is_err());
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", Some("lease-new")),
+        Err(LeaseError::Io { .. })
+    ));
+    record_lease(&record_dir, "app", "json", None)
+        .expect("clear is a no-op while environment data occupies the path");
+
+    assert_eq!(fs::read(&environment_path).unwrap(), b"null");
+    assert!(!public_lease_path.exists());
+    assert!(store.read(&scope).is_err());
+}
+
+#[test]
+fn legacy_lease_shaped_json_bytes_are_never_deleted() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let environment_path = record_dir.join("app.json");
+    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
+    fs::write(&environment_path, b"lease-old").expect("write legacy flat lease ID");
+
+    record_lease(&record_dir, "app", "json", Some("lease-new"))
+        .expect("publish new lease without deleting ambiguous flat bytes");
+    assert_eq!(fs::read_to_string(&public_lease_path).unwrap(), "lease-new");
+    assert_eq!(fs::read(&environment_path).unwrap(), b"lease-old");
+    assert!(store.read(&scope).is_err());
+
+    record_lease(&record_dir, "app", "json", None).expect("clear sidecar lease");
+    assert!(!public_lease_path.exists());
+    assert_eq!(fs::read(&environment_path).unwrap(), b"lease-old");
+    assert_eq!(recorded_lease(&record_dir, "app", "json"), None);
+    assert!(store.read(&scope).is_err());
+}
+
+#[test]
 fn lease_record_in_environment_json_path_keeps_environment_admission_safe() {
     use crate::environment::{EnvironmentState, RecordStore, Scope};
 
@@ -1570,9 +1657,12 @@ fn lease_record_in_environment_json_path_keeps_environment_admission_safe() {
     fs::create_dir(&record_dir).expect("create record directory");
     let store = RecordStore::new(&record_dir);
     let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
 
     record_lease(&record_dir, "app", "json", Some("lease-old"))
         .expect("write lease into an unused colliding path");
+    assert!(!record_dir.join("app.json").exists());
+    assert_eq!(fs::read_to_string(&public_lease_path).unwrap(), "lease-old");
     assert_eq!(
         recorded_lease(&record_dir, "app", "json").as_deref(),
         Some("lease-old")
@@ -1583,11 +1673,13 @@ fn lease_record_in_environment_json_path_keeps_environment_admission_safe() {
 
     record_lease(&record_dir, "app", "json", Some("lease-new"))
         .expect("update colliding lease record");
+    assert_eq!(fs::read_to_string(&public_lease_path).unwrap(), "lease-new");
     assert_eq!(
         recorded_lease(&record_dir, "app", "json").as_deref(),
         Some("lease-new")
     );
     record_lease(&record_dir, "app", "json", None).expect("remove lease record");
+    assert!(!public_lease_path.exists());
     assert_eq!(store.read(&scope).unwrap(), None);
     assert!(store.try_lock(&scope).unwrap().is_some());
 }
@@ -1642,18 +1734,20 @@ fn mixed_case_lease_paths_follow_filesystem_case_sensitivity() {
     let canonical_gate = record_dir.join("app.lock");
     fs::write(&canonical_gate, b"stable gate bytes").expect("seed canonical gate");
     let gate_inode = fs::metadata(&canonical_gate).expect("gate metadata").ino();
+    let public_lease_path = lease_record_path(&record_dir, "App", "lock").unwrap();
     record_lease(&record_dir, "App", "lock", Some("lease-case"))
         .expect("write mixed-case lease path");
+    assert_eq!(
+        fs::read_to_string(&public_lease_path).unwrap(),
+        "lease-case"
+    );
     assert_eq!(
         recorded_lease(&record_dir, "App", "lock").as_deref(),
         Some("lease-case")
     );
 
     if case_sensitive {
-        assert_eq!(
-            fs::read(record_dir.join("App.lock")).unwrap(),
-            b"lease-case"
-        );
+        assert!(!record_dir.join("App.lock").exists());
         assert_eq!(fs::read(&canonical_gate).unwrap(), b"stable gate bytes");
     } else {
         assert_eq!(
@@ -1666,6 +1760,7 @@ fn mixed_case_lease_paths_follow_filesystem_case_sensitivity() {
 
     record_lease(&record_dir, "App", "lock", None).expect("clear mixed-case lease path");
     assert_eq!(recorded_lease(&record_dir, "App", "lock"), None);
+    assert!(!public_lease_path.exists());
     assert_eq!(fs::read(&canonical_gate).unwrap(), b"stable gate bytes");
 }
 
@@ -1683,6 +1778,7 @@ fn lease_holds_lock_collision_refuses_live_hold_and_preserves_inode() {
     drop(admission);
 
     let holds_path = record_dir.join("app.holds.lock");
+    let public_lease_path = lease_record_path(&record_dir, "app", "holds.lock").unwrap();
     let original_inode = fs::metadata(&holds_path).expect("hold metadata").ino();
     assert!(matches!(
         record_lease(&record_dir, "app", "holds.lock", Some("lease-live")),
@@ -1693,11 +1789,13 @@ fn lease_holds_lock_collision_refuses_live_hold_and_preserves_inode() {
 
     record_lease(&record_dir, "app", "holds.lock", Some("lease-id"))
         .expect("write lease into idle hold lock");
+    assert_eq!(fs::read_to_string(&public_lease_path).unwrap(), "lease-id");
     assert_eq!(
         recorded_lease(&record_dir, "app", "holds.lock").as_deref(),
         Some("lease-id")
     );
     record_lease(&record_dir, "app", "holds.lock", None).expect("clear lease in place");
+    assert!(!public_lease_path.exists());
     assert_eq!(fs::read(&holds_path).unwrap(), b"");
     assert_eq!(
         fs::metadata(&holds_path).expect("hold file remains").ino(),
