@@ -16,6 +16,8 @@ use crate::{Error, Result};
 
 const LOGIN_REFRESH: Duration = Duration::from_secs(60);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
+const LOGIN_CAPTURE_RETRIES: usize = 1;
+const LOGIN_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_LOGIN_OUTPUT: usize = 1 << 20;
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -104,7 +106,7 @@ impl LoginEnvironment {
     fn snapshot_with(
         &self,
         mode: RunMode,
-        capture: impl FnOnce() -> Result<Variables>,
+        capture: impl FnMut() -> Result<Variables>,
     ) -> Result<Variables> {
         if mode == RunMode::Managed {
             return Ok(Variables::new());
@@ -115,10 +117,27 @@ impl LoginEnvironment {
                 return Ok(values.clone());
             }
         }
-        let values = capture()?;
+        let values = capture_with_retry(capture)?;
         *captured = Some((Instant::now() + LOGIN_REFRESH, values.clone()));
         Ok(values)
     }
+}
+
+fn capture_with_retry(mut capture: impl FnMut() -> Result<Variables>) -> Result<Variables> {
+    let mut last_error = None;
+    for attempt in 0..=LOGIN_CAPTURE_RETRIES {
+        match capture() {
+            Ok(values) => return Ok(values),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < LOGIN_CAPTURE_RETRIES {
+                    std::thread::sleep(LOGIN_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| Error::new("workstation login environment capture was not attempted")))
 }
 
 fn capture_login(account_shell: &str, host: &HostEnv) -> Result<Variables> {
@@ -222,6 +241,26 @@ mod tests {
             .snapshot_with(RunMode::Workstation, || Ok(Variables::new()))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn workstation_retries_a_transient_login_capture_failure() {
+        let mut attempts = 0;
+        let values = capture_with_retry(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Error::new("temporary login-shell failure"))
+            } else {
+                Ok(BTreeMap::from([(
+                    "PATH".to_owned(),
+                    "/opt/tools:/usr/bin".to_owned(),
+                )]))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(values["PATH"], "/opt/tools:/usr/bin");
     }
 
     #[test]

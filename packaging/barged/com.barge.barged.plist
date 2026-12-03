@@ -27,6 +27,10 @@
   <key>KeepAlive</key>
   <true/>
 
+  <!-- Start promptly on cold boot; barged serves interactive display runs. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
   <key>StandardOutPath</key>
   <string>__HOME__/Library/Logs/barged.log</string>
   <key>StandardErrorPath</key>
