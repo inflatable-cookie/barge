@@ -5,7 +5,9 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,13 +16,13 @@ use crate::Error;
 
 const POLL: Duration = Duration::from_millis(10);
 
-/// A prepared command with its private input file and execution budget.
+/// A prepared command with private input and an execution budget.
 #[must_use = "a prepared invocation must be started"]
 pub struct Invocation {
     command: Command,
     operation: &'static str,
     timeout: Duration,
-    input: Option<File>,
+    stdin: Stdio,
 }
 
 impl fmt::Debug for Invocation {
@@ -40,12 +42,19 @@ impl Invocation {
             command,
             operation,
             timeout,
-            input: None,
+            stdin: Stdio::null(),
         }
     }
 
-    pub(crate) fn with_input(mut self, input: Option<File>) -> Self {
-        self.input = input;
+    /// Use a private file as stdin, starting from its current offset.
+    pub fn with_input(mut self, input: Option<File>) -> Self {
+        self.stdin = input.map_or_else(Stdio::null, Stdio::from);
+        self
+    }
+
+    /// Give a spawned process a writable stdin pipe.
+    pub fn with_piped_stdin(mut self) -> Self {
+        self.stdin = Stdio::piped();
         self
     }
 
@@ -60,7 +69,7 @@ impl Invocation {
     }
 
     /// Start a process with piped stdout and stderr and no terminal. Stdin is
-    /// null or a pre-staged input file. Its group is killed at the deadline.
+    /// null by default. Its group is killed at the deadline.
     pub fn spawn(self) -> Result<Running, Error> {
         let mut running = self.start(Stdio::piped(), Stdio::piped())?;
         running.arm_deadline()?;
@@ -76,6 +85,10 @@ impl Invocation {
     /// Run to completion or deadline, discarding output.
     pub fn status(self) -> Result<ExitStatus, Error> {
         self.start(Stdio::null(), Stdio::null())?.wait()
+    }
+
+    pub(crate) fn status_with_stdout(self, stdout: File) -> Result<ExitStatus, Error> {
+        self.start(Stdio::from(stdout), Stdio::null())?.wait()
     }
 
     pub(crate) fn capture(self, stderr: bool) -> Result<Output, Error> {
@@ -118,8 +131,7 @@ impl Invocation {
     }
 
     fn start(mut self, stdout: Stdio, stderr: Stdio) -> Result<Running, Error> {
-        let stdin = self.input.take().map_or_else(Stdio::null, Stdio::from);
-        self.command.stdin(stdin).stdout(stdout).stderr(stderr);
+        self.command.stdin(self.stdin).stdout(stdout).stderr(stderr);
         // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
         // new process group and detaches the child from any controlling TTY.
         unsafe {
@@ -131,7 +143,10 @@ impl Invocation {
             });
         }
         let started = Instant::now();
-        let child = self.command.spawn().map_err(|source| self.io(source))?;
+        let child = self.command.spawn().map_err(|source| Error::Io {
+            operation: self.operation,
+            source,
+        })?;
         Ok(Running {
             child,
             operation: self.operation,
@@ -151,6 +166,28 @@ impl Invocation {
     }
 }
 
+/// A signal that can be sent to an owned subprocess group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Signal {
+    /// SIGINT, an interrupt request.
+    Interrupt,
+    /// SIGTERM, a graceful termination request.
+    Terminate,
+    /// SIGKILL, immediate termination.
+    Kill,
+}
+
+impl Signal {
+    fn raw(self) -> libc::c_int {
+        match self {
+            Self::Interrupt => libc::SIGINT,
+            Self::Terminate => libc::SIGTERM,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// An owned subprocess group. The deadline kills the client group, and
 /// dropping the handle closes and reaps it. Use the engine to stop or remove
 /// an engine-managed container explicitly.
@@ -161,11 +198,16 @@ pub struct Running {
     started: Instant,
     timeout: Duration,
     status: Option<ExitStatus>,
-    watchdog: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    watchdog: Option<DeadlineWatchdog>,
     group_closed: bool,
 }
 
 impl Running {
+    /// Take the writable stdin pipe if the invocation requested one.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
     /// Take the pipe carrying subprocess stdout, if requested.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.child.stdout.take()
@@ -176,23 +218,48 @@ impl Running {
         self.child.stderr.take()
     }
 
+    /// Signal the client process group. A group that has already gone away
+    /// counts as success.
+    pub fn signal(&self, signal: Signal) -> Result<(), Error> {
+        if self.group_closed {
+            return Ok(());
+        }
+        signal_group(self.child.id(), signal).map_err(|source| Error::Io {
+            operation: self.operation,
+            source,
+        })
+    }
+
     /// Poll client status while keeping its process group reserved for
     /// teardown. A missed deadline closes the group and returns an error.
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
         if let Some(status) = self.status {
             return Ok(Some(status));
         }
-        if self.started.elapsed() >= self.timeout {
-            self.kill_group();
-            return Err(Error::Deadline(self.operation));
+        let status = self.peek_status()?;
+        if self.started.elapsed() < self.timeout {
+            self.status = status;
+            return Ok(status);
         }
-        self.status = self.peek_status()?;
-        Ok(self.status)
+        // The watchdog may already have killed the leader. Its observation
+        // at the deadline distinguishes that exit from an earlier completion.
+        let status = if let Some(watchdog) = self.watchdog.take() {
+            watchdog.finish().map_err(|source| self.io(source))?
+        } else {
+            status
+        };
+        if status.is_some() {
+            self.status = status;
+            return Ok(status);
+        }
+        self.kill_group();
+        Err(Error::Deadline(self.operation))
     }
 
     /// Wait to completion or deadline. Pipes taken with `spawn` must be drained
     /// concurrently if the subprocess produces output.
     pub fn wait(mut self) -> Result<ExitStatus, Error> {
+        drop(self.child.stdin.take());
         loop {
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
@@ -206,10 +273,14 @@ impl Running {
         if self.group_closed {
             return;
         }
-        signal_group(self.child.id(), libc::SIGTERM);
-        let start = Instant::now();
-        while start.elapsed() < grace && matches!(self.peek_status(), Ok(None)) {
-            thread::sleep(POLL);
+        let _ = self.signal(Signal::Terminate);
+        let grace = grace.min(self.timeout.saturating_sub(self.started.elapsed()));
+        let started = Instant::now();
+        while let Some(remaining) = grace.checked_sub(started.elapsed()) {
+            if !matches!(self.peek_status(), Ok(None)) {
+                break;
+            }
+            thread::sleep(POLL.min(remaining));
         }
         self.kill_group();
     }
@@ -220,54 +291,86 @@ impl Running {
         if self.group_closed {
             return;
         }
-        if let Some((cancel, watchdog)) = self.watchdog.take() {
-            let _ = cancel.send(());
-            let _ = watchdog.join();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.cancel();
         }
-        signal_group(self.child.id(), libc::SIGKILL);
+        let _ = self.signal(Signal::Kill);
         self.status = self.child.wait().ok();
         self.group_closed = true;
     }
 
     fn arm_deadline(&mut self) -> Result<(), Error> {
         let pgid = self.child.id();
-        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        let started = self.started;
+        let timeout = self.timeout;
         let (cancel, receiver) = mpsc::channel();
-        let watchdog = thread::Builder::new()
+        let thread = thread::Builder::new()
             .spawn(move || {
+                let remaining = timeout.saturating_sub(started.elapsed());
                 if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    signal_group(pgid, libc::SIGKILL);
+                    let status = peek_status(pgid);
+                    // Kill any stragglers even when the leader already exited.
+                    let _ = signal_group(pgid, Signal::Kill);
+                    status
+                } else {
+                    Ok(None)
                 }
             })
-            .map_err(|source| Error::Io {
-                operation: self.operation,
-                source,
-            })?;
-        self.watchdog = Some((cancel, watchdog));
+            .map_err(|source| self.io(source))?;
+        self.watchdog = Some(DeadlineWatchdog { cancel, thread });
         Ok(())
     }
 
     fn peek_status(&self) -> Result<Option<ExitStatus>, Error> {
+        peek_status(self.child.id()).map_err(|source| self.io(source))
+    }
+
+    fn io(&self, source: io::Error) -> Error {
+        Error::Io {
+            operation: self.operation,
+            source,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeadlineWatchdog {
+    cancel: mpsc::Sender<()>,
+    thread: JoinHandle<io::Result<Option<ExitStatus>>>,
+}
+
+impl DeadlineWatchdog {
+    fn finish(self) -> io::Result<Option<ExitStatus>> {
+        // Keep the cancellation channel open while the deadline is processed.
+        let result = self.thread.join();
+        drop(self.cancel);
+        result.map_err(|_| io::Error::other("process deadline watchdog failed"))?
+    }
+
+    fn cancel(self) {
+        let _ = self.cancel.send(());
+        let _ = self.thread.join();
+    }
+}
+
+fn peek_status(id: u32) -> io::Result<Option<ExitStatus>> {
+    loop {
         // SAFETY: waitid only writes to the provided siginfo. WNOWAIT keeps
         // the child waitable so its PID cannot be reused before group teardown.
         let raw = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             if libc::waitid(
                 libc::P_PID,
-                self.child.id() as libc::id_t,
+                id as libc::id_t,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             ) != 0
             {
                 let source = io::Error::last_os_error();
-                return if source.kind() == io::ErrorKind::Interrupted {
-                    Ok(None)
-                } else {
-                    Err(Error::Io {
-                        operation: self.operation,
-                        source,
-                    })
-                };
+                if source.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(source);
             }
             if info.si_pid() == 0 {
                 return Ok(None);
@@ -279,15 +382,20 @@ impl Running {
                 _ => status,
             }
         };
-        Ok(Some(ExitStatus::from_raw(raw)))
+        return Ok(Some(ExitStatus::from_raw(raw)));
     }
 }
 
-fn signal_group(id: u32, signal: libc::c_int) {
-    if let Ok(pgid) = i32::try_from(id) {
-        // SAFETY: setsid(2) created this group and its leader remains waitable.
-        unsafe { libc::kill(-pgid, signal) };
+fn signal_group(id: u32, signal: Signal) -> io::Result<()> {
+    let pgid = i32::try_from(id).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: setsid(2) created this group and its leader remains waitable.
+    if unsafe { libc::kill(-pgid, signal.raw()) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
     }
+    Ok(())
 }
 
 impl Drop for Running {

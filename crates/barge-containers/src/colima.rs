@@ -284,7 +284,7 @@ impl Colima {
         self.start_home.as_deref()
     }
 
-    pub(super) fn colima_command(&self) -> Command {
+    pub(crate) fn colima_command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.env("COLIMA_HOME", &self.home);
         if let Some(home) = &self.lima_home {
@@ -485,7 +485,7 @@ fn push_pair(args: &mut Vec<String>, flag: &str, value: String) {
 
 /// A profile name is passed as an argument and joined into a path, so it must
 /// be one plain component that cannot read as a flag.
-fn validate_profile_name(name: &str) -> Result<(), Error> {
+pub(crate) fn validate_profile_name(name: &str) -> Result<(), Error> {
     let plain = !name.is_empty()
         && name != "."
         && name != ".."
