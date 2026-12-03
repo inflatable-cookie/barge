@@ -5,16 +5,18 @@
 //! host. This module executes one attempt at a time and reports what it
 //! observed. Every attempt finishes within its own timeout.
 //!
-//! Network probes accept an IP address or `localhost` as their host and nothing
-//! else. Barge never resolves a name, so no lookup can stall, outlive an attempt
-//! or hold a thread. A caller that has a host name resolves it before it builds
-//! the spec. Command output is discarded without being captured, and HTTP bodies
-//! are never read.
+//! Network probes accept an IP address or `localhost` as their host, and as each
+//! fallback host, and nothing else. Barge never resolves a name, so no lookup can
+//! stall, outlive an attempt or hold a thread. A caller that has a host name
+//! resolves it before it builds the spec, or per attempt through
+//! [`readiness::wait_until_ready_with`]. Command output is discarded without
+//! being captured, and HTTP bodies are never read.
 
 pub mod readiness;
 
 pub use readiness::{
-    wait_until_ready, ReadinessBudget, ReadinessConfig, ReadinessOutcome, ReadinessProgress,
+    wait_until_ready, wait_until_ready_with, ReadinessBudget, ReadinessConfig, ReadinessOutcome,
+    ReadinessProgress,
 };
 
 use std::ffi::OsString;
@@ -69,8 +71,8 @@ pub enum ProbeKind {
     },
     /// A `GET` over HTTP/1.1 to `host:port` answers an accepted status.
     Http {
-        /// An IP address or `localhost`, also sent as the `Host` header. Other
-        /// names are rejected.
+        /// An IP address or `localhost`. Other names are rejected. Sent as the
+        /// `Host` header unless `host_header` is set.
         host: String,
         /// Port to connect to.
         port: u16,
@@ -79,6 +81,11 @@ pub enum ProbeKind {
         path: String,
         /// Statuses that count as ready.
         status: HttpStatus,
+        /// The `Host` header to send instead of the connected address, for a
+        /// virtual-hosted endpoint reached by IP address. Non-empty, with no
+        /// spaces or control characters. Set it with
+        /// [`HealthProbe::with_host_header`].
+        host_header: Option<String>,
     },
     /// A command run on the local host exits with status zero. Its output is
     /// discarded.
@@ -99,13 +106,18 @@ impl fmt::Debug for ProbeKind {
                 .field("port", port)
                 .finish(),
             Self::Http {
-                host, port, status, ..
+                host,
+                port,
+                status,
+                host_header,
+                ..
             } => f
                 .debug_struct("Http")
                 .field("host", host)
                 .field("port", port)
                 .field("path", &"<redacted>")
                 .field("status", status)
+                .field("host_header", host_header)
                 .finish(),
             Self::Exec { argv, env } => f
                 .debug_struct("Exec")
@@ -133,6 +145,7 @@ pub enum HttpStatus {
 
 /// One probe of a service and the longest one attempt may take.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HealthProbe {
     /// What the probe checks.
     pub kind: ProbeKind,
@@ -142,6 +155,11 @@ pub struct HealthProbe {
     /// decided is safe to show; [`describe`](Self::describe) shows it instead of
     /// the generated description.
     pub label: Option<String>,
+    /// Further addresses a TCP or HTTP attempt tries, in order, after the
+    /// kind's host has refused or gone unanswered, all within the attempt's
+    /// timeout. Each is an IP address or `localhost`. Empty for a command probe.
+    /// Set them with [`with_fallback_host`](Self::with_fallback_host).
+    pub fallback_hosts: Vec<String>,
 }
 
 impl HealthProbe {
@@ -151,6 +169,7 @@ impl HealthProbe {
             kind,
             timeout,
             label: None,
+            fallback_hosts: Vec::new(),
         }
     }
 
@@ -158,6 +177,29 @@ impl HealthProbe {
     pub fn labelled(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
+    }
+
+    /// Also try `host` within each attempt, after the probe's own host and any
+    /// earlier fallback. `host` must be an IP address or `localhost`, checked
+    /// when the probe is run. Only TCP and HTTP probes take fallbacks.
+    pub fn with_fallback_host(mut self, host: impl Into<String>) -> Self {
+        self.fallback_hosts.push(host.into());
+        self
+    }
+
+    /// Send `value` as the `Host` header of an HTTP probe, instead of the
+    /// connected address. Fails for any other kind, or when `value` is empty or
+    /// holds a space or control character, including CR, LF and NUL.
+    pub fn with_host_header(mut self, value: impl Into<String>) -> Result<Self, HealthError> {
+        let ProbeKind::Http { host_header, .. } = &mut self.kind else {
+            return Err(HealthError::InvalidSpec(
+                "only an HTTP probe takes a host header",
+            ));
+        };
+        let value = value.into();
+        validate_host_header(&value)?;
+        *host_header = Some(value);
+        Ok(self)
     }
 
     /// A short label for diagnostics. It shows the address of a TCP or HTTP
@@ -213,6 +255,10 @@ pub enum ProbeFailure {
         /// The exit code, if the command exited rather than being signalled.
         code: Option<i32>,
     },
+    /// A per-attempt resolver could not name a target this time, such as a
+    /// failed name lookup. Only [`wait_until_ready_with`](readiness::wait_until_ready_with)
+    /// reports it.
+    Unresolved,
 }
 
 impl fmt::Display for ProbeFailure {
@@ -221,6 +267,7 @@ impl fmt::Display for ProbeFailure {
             Self::Unreachable => f.write_str("no connection could be made"),
             Self::TimedOut => f.write_str("the attempt ran past its timeout"),
             Self::NoStatusLine => f.write_str("the peer sent no complete HTTP status line"),
+            Self::Unresolved => f.write_str("no target could be resolved for the attempt"),
             Self::CommandFailed { code: Some(code) } => {
                 write!(f, "the command exited with status {code}")
             }
@@ -268,24 +315,36 @@ pub fn run_probe<T: CommandProbeTransport + ?Sized>(
     transport: &T,
 ) -> Result<ProbeOutcome, HealthError> {
     validate(probe)?;
-    run_attempt(&probe.kind, probe.timeout, transport)
+    run_attempt(probe, probe.timeout, transport)
 }
 
-/// One attempt with an already-validated kind and an explicit timeout. The
+/// One attempt with an already-validated probe and an explicit timeout. The
 /// readiness loop uses this to cut the timeout to the time left.
 pub(crate) fn run_attempt<T: CommandProbeTransport + ?Sized>(
-    kind: &ProbeKind,
+    probe: &HealthProbe,
     timeout: Duration,
     transport: &T,
 ) -> Result<ProbeOutcome, HealthError> {
-    match kind {
-        ProbeKind::Tcp { host, port } => Ok(probe_tcp(host, *port, timeout)),
+    match &probe.kind {
+        ProbeKind::Tcp { host, port } => {
+            Ok(probe_tcp(candidate_hosts(probe, host), *port, timeout))
+        }
         ProbeKind::Http {
             host,
             port,
             path,
             status,
-        } => Ok(probe_http(host, *port, path, *status, timeout)),
+            host_header,
+        } => Ok(probe_http(
+            candidate_hosts(probe, host),
+            *port,
+            HttpRequest {
+                path,
+                expect: *status,
+                host_header: host_header.as_deref(),
+            },
+            timeout,
+        )),
         ProbeKind::Exec { argv, env } => probe_exec(transport, argv, env, timeout),
     }
 }
@@ -299,11 +358,19 @@ pub(crate) fn validate(probe: &HealthProbe) -> Result<(), HealthError> {
         ));
     }
     match &probe.kind {
-        ProbeKind::Tcp { host, .. } => validate_host(host),
+        ProbeKind::Tcp { host, .. } => {
+            validate_host(host)?;
+            validate_fallback_hosts(probe)
+        }
         ProbeKind::Http {
-            host, path, status, ..
+            host,
+            path,
+            status,
+            host_header,
+            ..
         } => {
             validate_host(host)?;
+            validate_fallback_hosts(probe)?;
             if !path.starts_with('/') || path.bytes().any(is_space_or_control) {
                 return Err(HealthError::InvalidSpec(
                     "probe path must start with `/` and contain no whitespace or control characters",
@@ -316,9 +383,17 @@ pub(crate) fn validate(probe: &HealthProbe) -> Result<(), HealthError> {
                     ));
                 }
             }
+            if let Some(value) = host_header {
+                validate_host_header(value)?;
+            }
             Ok(())
         }
         ProbeKind::Exec { argv, .. } => {
+            if !probe.fallback_hosts.is_empty() {
+                return Err(HealthError::InvalidSpec(
+                    "only TCP and HTTP probes take fallback hosts",
+                ));
+            }
             if argv.is_empty() {
                 return Err(HealthError::InvalidSpec("command probe needs a program"));
             }
@@ -338,8 +413,31 @@ fn validate_host(host: &str) -> Result<(), HealthError> {
     ))
 }
 
+fn validate_fallback_hosts(probe: &HealthProbe) -> Result<(), HealthError> {
+    probe
+        .fallback_hosts
+        .iter()
+        .try_for_each(|host| validate_host(host))
+}
+
+/// A `Host` value that cannot end its header line or add another: non-empty,
+/// with no space or control character.
+fn validate_host_header(value: &str) -> Result<(), HealthError> {
+    if value.is_empty() || value.bytes().any(is_space_or_control) {
+        return Err(HealthError::InvalidSpec(
+            "host header must be non-empty and contain no spaces or control characters",
+        ));
+    }
+    Ok(())
+}
+
 fn is_space_or_control(byte: u8) -> bool {
     byte <= b' ' || byte == 0x7f
+}
+
+/// The probe's own host, then its fallbacks, in the order an attempt tries them.
+fn candidate_hosts<'a>(probe: &'a HealthProbe, host: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::once(host).chain(probe.fallback_hosts.iter().map(String::as_str))
 }
 
 fn authority(host: &str, port: u16) -> String {
@@ -350,7 +448,9 @@ fn authority(host: &str, port: u16) -> String {
     }
 }
 
-fn host_header(host: &str) -> String {
+/// The `Host` value for a connected address that has no override: the address
+/// as written, bracketed when it is IPv6.
+fn implied_host_header(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -358,31 +458,45 @@ fn host_header(host: &str) -> String {
     }
 }
 
-fn probe_tcp(host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
+/// What an HTTP attempt requests, separated from where it connects.
+struct HttpRequest<'a> {
+    path: &'a str,
+    expect: HttpStatus,
+    host_header: Option<&'a str>,
+}
+
+fn probe_tcp<'a>(
+    hosts: impl IntoIterator<Item = &'a str>,
+    port: u16,
+    timeout: Duration,
+) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    match connect(host, port, deadline) {
+    match connect(hosts, port, deadline) {
         Ok(_) => ProbeOutcome::Ready,
         Err(failure) => ProbeOutcome::NotReady(failure),
     }
 }
 
-fn probe_http(
-    host: &str,
+fn probe_http<'a>(
+    hosts: impl IntoIterator<Item = &'a str>,
     port: u16,
-    path: &str,
-    expect: HttpStatus,
+    request: HttpRequest<'_>,
     timeout: Duration,
 ) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    let mut stream = match connect(host, port, deadline) {
-        Ok(stream) => stream,
+    let (mut stream, connected) = match connect(hosts, port, deadline) {
+        Ok(connection) => connection,
         Err(failure) => return ProbeOutcome::NotReady(failure),
     };
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        host_header(host)
+    let header = match request.host_header {
+        Some(value) => value.to_owned(),
+        None => implied_host_header(connected),
+    };
+    let bytes = format!(
+        "GET {} HTTP/1.1\r\nHost: {header}\r\nConnection: close\r\n\r\n",
+        request.path
     );
-    if let Err(error) = write_request(&mut stream, request.as_bytes(), deadline) {
+    if let Err(error) = write_request(&mut stream, bytes.as_bytes(), deadline) {
         return ProbeOutcome::NotReady(failure_from(&error));
     }
     let line = match read_status_line(&mut stream, deadline) {
@@ -390,7 +504,7 @@ fn probe_http(
         Err(failure) => return ProbeOutcome::NotReady(failure),
     };
     match http_status(&line) {
-        Some(status) if accepts(expect, status) => ProbeOutcome::Ready,
+        Some(status) if accepts(request.expect, status) => ProbeOutcome::Ready,
         Some(status) => ProbeOutcome::StatusMismatch(status),
         None => ProbeOutcome::NotReady(ProbeFailure::NoStatusLine),
     }
@@ -435,19 +549,27 @@ fn addresses(host: &str, port: u16) -> Vec<SocketAddr> {
         .unwrap_or_default()
 }
 
-/// Connect to the first reachable address, sharing one deadline across every
-/// connection attempt. No name is resolved: [`validate`] has already accepted
-/// only an address or `localhost`. The returned stream has no timeouts set.
-fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, ProbeFailure> {
+/// Connect to the first reachable address of the first host that has one,
+/// sharing one deadline across every connection attempt, and return the stream
+/// with the host it reached. No name is resolved: [`validate`] has already
+/// accepted only addresses or `localhost`. The returned stream has no timeouts
+/// set.
+fn connect<'a>(
+    hosts: impl IntoIterator<Item = &'a str>,
+    port: u16,
+    deadline: Instant,
+) -> Result<(TcpStream, &'a str), ProbeFailure> {
     let mut failure = ProbeFailure::Unreachable;
-    for address in addresses(host, port) {
-        let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
-        match TcpStream::connect_timeout(&address, remaining) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if is_timeout(&error) => {
-                failure = ProbeFailure::TimedOut;
+    for host in hosts {
+        for address in addresses(host, port) {
+            let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
+            match TcpStream::connect_timeout(&address, remaining) {
+                Ok(stream) => return Ok((stream, host)),
+                Err(error) if is_timeout(&error) => {
+                    failure = ProbeFailure::TimedOut;
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
     }
     Err(failure)

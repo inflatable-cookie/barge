@@ -26,6 +26,7 @@ fn http(port: u16, path: &str, status: HttpStatus) -> HealthProbe {
             port,
             path: path.to_owned(),
             status,
+            host_header: None,
         },
         SHORT,
     )
@@ -44,7 +45,7 @@ fn command(script: &str, timeout: Duration) -> HealthProbe {
 /// A loopback port nothing listens on. Port 1 is privileged and sits below every
 /// ephemeral range, so the kernel never uses it as a source port, which rules
 /// out a connect looping back to this process.
-const CLOSED_PORT: u16 = 1;
+pub(crate) const CLOSED_PORT: u16 = 1;
 
 /// A loopback server that answers `responses.len()` connections. Each
 /// response is written in parts with a short pause between them, so a
@@ -180,6 +181,7 @@ fn a_silent_peer_is_ended_by_the_probe_timeout() {
             port,
             path: "/".to_owned(),
             status: HttpStatus::Success,
+            host_header: None,
         },
         Duration::from_millis(200),
     );
@@ -372,6 +374,7 @@ fn only_ip_literals_and_localhost_are_accepted_as_hosts() {
             port: 80,
             path: "/".to_owned(),
             status: HttpStatus::Success,
+            host_header: None,
         },
         SHORT,
     );
@@ -389,6 +392,7 @@ fn a_probe_describes_its_target_without_query_arguments_or_secrets() {
                 port: 8080,
                 path: "/health?token=abc".to_owned(),
                 status: HttpStatus::Success,
+                host_header: None,
             },
             SHORT,
         )
@@ -447,6 +451,7 @@ fn debug_output_of_every_public_wrapper_redacts_targets_and_values() {
             port: 8080,
             path: format!("/health?token={token}"),
             status: HttpStatus::Success,
+            host_header: None,
         },
         SHORT,
     );
@@ -500,6 +505,7 @@ fn stuck_attempts_each_end_on_their_deadline_and_later_probes_still_pass() {
                     port,
                     path: "/".to_owned(),
                     status: HttpStatus::Success,
+                    host_header: None,
                 },
                 Duration::from_millis(50),
             ),
@@ -540,6 +546,7 @@ fn a_secret_in_a_path_segment_never_reaches_diagnostics() {
             port: 8080,
             path: format!("/health/{token}"),
             status: HttpStatus::Success,
+            host_header: None,
         },
         SHORT,
     );
@@ -554,4 +561,150 @@ fn a_secret_in_a_path_segment_never_reaches_diagnostics() {
 
     let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
     assert!(!format!("{outcome:?}").contains(token));
+}
+
+/// A loopback server that records the request head of one connection, then
+/// answers it with `response`.
+fn recording_http_server(response: &'static [u8]) -> (u16, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let (sent, received) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 128];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") && head.len() < 1024 {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => head.extend_from_slice(&chunk[..count]),
+            }
+        }
+        let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+        let _ = stream.write_all(response);
+    });
+    (port, received)
+}
+
+#[test]
+fn an_http_probe_sends_its_host_header_override_to_an_ip_address() {
+    let (port, received) = recording_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let probe = http(port, "/healthz", HttpStatus::Success)
+        .with_host_header("app.test:8080")
+        .expect("valid host header");
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::Ready);
+    // The server sends the head before its answer, so it is already recorded.
+    let head = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("request head");
+    assert!(head.contains("\r\nHost: app.test:8080\r\n"), "{head}");
+    assert!(!head.contains("Host: 127.0.0.1"), "{head}");
+}
+
+#[test]
+fn a_host_header_with_a_line_break_control_character_or_space_is_refused() {
+    for value in [
+        "",
+        "app.test\r\nX-Injected: 1",
+        "app.test\nX-Injected: 1",
+        "app.test\0",
+        "app.test\tx",
+        "app test",
+    ] {
+        let error = http(CLOSED_PORT, "/", HttpStatus::Success)
+            .with_host_header(value)
+            .expect_err("a bad host header is refused");
+        assert!(matches!(error, HealthError::InvalidSpec(_)), "{value:?}");
+
+        // A spec built by hand with the same value fails at once as well.
+        let mut probe = http(CLOSED_PORT, "/", HttpStatus::Success);
+        if let ProbeKind::Http { host_header, .. } = &mut probe.kind {
+            *host_header = Some(value.to_owned());
+        }
+        let error = run_probe(&probe, &LocalTransport::new()).expect_err("refused before attempt");
+        assert!(matches!(error, HealthError::InvalidSpec(_)), "{value:?}");
+    }
+}
+
+#[test]
+fn a_host_header_is_only_taken_by_an_http_probe() {
+    let error = tcp(CLOSED_PORT)
+        .with_host_header("app.test")
+        .expect_err("a TCP probe has no host header");
+    assert!(matches!(error, HealthError::InvalidSpec(_)));
+}
+
+#[test]
+fn a_fallback_address_is_tried_when_the_first_refuses() {
+    // Nothing listens on the first address, so it refuses at once (or has no
+    // loopback IPv6 here, which also fails fast). The listener is on 127.0.0.1
+    // only, so the fallback is the address that answers. ::1 is not used:
+    // macOS leaves it unanswered, so it times out rather than refusing.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let probe = HealthProbe::new(
+        ProbeKind::Tcp {
+            host: "::1".to_owned(),
+            port,
+        },
+        SHORT,
+    )
+    .with_fallback_host("127.0.0.1");
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::Ready);
+}
+
+#[test]
+fn a_probe_with_every_address_refused_reports_unreachable() {
+    let probe = HealthProbe::new(
+        ProbeKind::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port: CLOSED_PORT,
+        },
+        SHORT,
+    )
+    .with_fallback_host("::1");
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::Unreachable));
+}
+
+#[test]
+fn an_http_fallback_sends_the_host_header_of_the_address_it_reached() {
+    let (port, received) = recording_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let probe = HealthProbe::new(
+        ProbeKind::Http {
+            host: "::1".to_owned(),
+            port,
+            path: "/".to_owned(),
+            status: HttpStatus::Success,
+            host_header: None,
+        },
+        SHORT,
+    )
+    .with_fallback_host("127.0.0.1");
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::Ready);
+    let head = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("request head");
+    assert!(head.contains("\r\nHost: 127.0.0.1\r\n"), "{head}");
+}
+
+#[test]
+fn fallback_hosts_follow_the_same_rules_as_the_host() {
+    let error = run_probe(
+        &tcp(CLOSED_PORT).with_fallback_host("example.test"),
+        &LocalTransport::new(),
+    )
+    .expect_err("a name is refused");
+    assert!(matches!(error, HealthError::InvalidSpec(_)));
+
+    let error = run_probe(
+        &command("exit 0", SHORT).with_fallback_host("127.0.0.1"),
+        &LocalTransport::new(),
+    )
+    .expect_err("a command takes no fallbacks");
+    assert!(matches!(error, HealthError::InvalidSpec(_)));
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::health::sealed::Sealed;
-use crate::health::tests::silent_server;
+use crate::health::tests::{silent_server, CLOSED_PORT};
 use crate::health::{CommandProbeTransport, HttpStatus, ProbeKind};
 use crate::transport::{LocalTransport, TransportSpec};
 use crate::{Environment, Error};
@@ -279,6 +279,7 @@ fn a_definite_http_status_ends_the_wait_at_once() {
                 port,
                 path: "/health".to_owned(),
                 status: HttpStatus::Success,
+                host_header: None,
             },
             Duration::from_millis(400),
         ),
@@ -319,6 +320,7 @@ fn each_attempt_is_cut_to_the_time_left_in_the_budget() {
                 port,
                 path: "/".to_owned(),
                 status: HttpStatus::Success,
+                host_header: None,
             },
             Duration::from_secs(10),
         ),
@@ -368,4 +370,112 @@ fn an_invalid_spec_fails_before_any_attempt() {
     .expect_err("zero probe timeout");
     assert!(matches!(error, HealthError::InvalidSpec(_)));
     assert_eq!(calls, 0);
+}
+
+fn tcp_to(port: u16) -> HealthProbe {
+    HealthProbe::new(
+        ProbeKind::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+        Duration::from_millis(400),
+    )
+}
+
+fn live_tcp_port() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    (listener, port)
+}
+
+fn budget() -> ReadinessBudget {
+    ReadinessBudget {
+        total: Duration::from_secs(5),
+        poll_interval: Duration::from_millis(5),
+    }
+}
+
+#[test]
+fn a_per_attempt_resolver_is_asked_again_on_every_attempt() {
+    // The first attempt resolves to a port nothing listens on; the second
+    // resolves to a live one, so only a fresh resolution can pass.
+    let (_listener, live) = live_tcp_port();
+    let calls = Cell::new(0_u32);
+    let mut resolve = || {
+        let call = calls.get();
+        calls.set(call + 1);
+        Ok(tcp_to(if call == 0 { CLOSED_PORT } else { live }))
+    };
+    let outcome = wait_until_ready_with(
+        budget(),
+        &LocalTransport::new(),
+        &never_cancelled,
+        &mut |_| {},
+        &mut resolve,
+    )
+    .expect("valid wait");
+
+    assert_eq!(outcome, ReadinessOutcome::Ready { attempts: 2 });
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn a_resolver_failure_is_a_failed_attempt_that_is_retried_and_reported() {
+    let (_listener, live) = live_tcp_port();
+    let calls = Cell::new(0_u32);
+    let seen = RefCell::new(Vec::new());
+    let mut resolve = || {
+        let call = calls.get();
+        calls.set(call + 1);
+        if call == 0 {
+            Err(ProbeFailure::Unresolved)
+        } else {
+            Ok(tcp_to(live))
+        }
+    };
+    let outcome = wait_until_ready_with(
+        budget(),
+        &LocalTransport::new(),
+        &never_cancelled,
+        &mut |progress| {
+            seen.borrow_mut()
+                .push((progress.attempt, progress.last_failure.cloned()));
+        },
+        &mut resolve,
+    )
+    .expect("valid wait");
+
+    assert_eq!(outcome, ReadinessOutcome::Ready { attempts: 2 });
+    assert_eq!(
+        seen.into_inner(),
+        vec![(1, None), (2, Some(ProbeFailure::Unresolved))]
+    );
+}
+
+#[test]
+fn a_resolved_host_name_ends_the_wait_as_an_invalid_spec() {
+    // Barge never resolves a name, so a resolver that hands back one fails the
+    // wait at once, the same as a static spec would.
+    let calls = Cell::new(0_u32);
+    let mut resolve = || {
+        calls.set(calls.get() + 1);
+        Ok(HealthProbe::new(
+            ProbeKind::Tcp {
+                host: "stalled.test".to_owned(),
+                port: 80,
+            },
+            Duration::from_millis(200),
+        ))
+    };
+    let error = wait_until_ready_with(
+        budget(),
+        &LocalTransport::new(),
+        &never_cancelled,
+        &mut |_| {},
+        &mut resolve,
+    )
+    .expect_err("a host name is refused");
+
+    assert!(matches!(error, HealthError::InvalidSpec(_)));
+    assert_eq!(calls.get(), 1);
 }
