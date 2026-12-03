@@ -378,6 +378,21 @@ mod tests {
     }
 
     #[test]
+    fn scope_token_load_and_create_keep_following_ancestor_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let records = target.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        let path = linked.join("records/runtime-scope");
+
+        let created = ScopeId::load_or_create(&path).unwrap();
+        assert_eq!(ScopeId::load(&path).unwrap(), Some(created));
+        assert!(records.join("runtime-scope").exists());
+    }
+
+    #[test]
     fn concurrent_creators_all_adopt_one_complete_token() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("runtime-scope");

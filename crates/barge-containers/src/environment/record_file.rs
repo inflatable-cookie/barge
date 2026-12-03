@@ -1,19 +1,53 @@
 //! Atomic owner-checked records in caller-controlled directories.
 //!
 //! Operations pin the immediate directory and never follow a record symlink.
-//! The caller serializes compound updates and controls the ancestor directories.
-//! After a sync error, read the record back to see whether the rename landed.
+//! The caller serializes compound updates and controls ancestor directories.
+//! Lease records have stricter component walking and use the environment
+//! store's project gate. After a sync error, read the record back to see
+//! whether the rename landed.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const LEASE_SIDECAR_DIR: &str = ".barge-lease-records";
+const LEASE_CLEAR_DIR: &str = ".cleared";
+const LEASE_CLEAR_MARKER: &[u8] = b"cleared\n";
+
+/// State of a collision-safe lease record, including legacy flat-path values.
+pub(crate) enum LeaseRecordState {
+    /// Neither a sidecar nor a legacy record exists.
+    Missing,
+    /// A durable sidecar tombstone overrides any legacy flat-path value.
+    Cleared,
+    /// An active, atomically published sidecar value.
+    Active(Vec<u8>),
+    /// A prior flat-path value retained at its original location.
+    Legacy(Vec<u8>),
+    /// JSON at an environment-record path; preserve it as environment data.
+    EnvironmentData,
+}
+
+/// Create a record directory and verify its final component's owner and mode.
+/// Ancestor directories remain under the caller's custody.
+pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    Directory::open(path)?;
+    Ok(())
+}
+
+/// Create a lease record directory after rejecting symlinked path components.
+pub(crate) fn ensure_directory_strict(path: &Path) -> io::Result<()> {
+    Directory::open_or_create_strict(path)?;
+    Ok(())
+}
 
 /// Read an owned regular file, or return `None` if its path is absent.
 ///
@@ -50,6 +84,329 @@ pub fn remove(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Read a lease record without following any directory component symlink.
+pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let (parent, name) = split(path)?;
+    let Some(dir) = Directory::open_optional_strict(parent)? else {
+        return Ok(None);
+    };
+    dir.read(name, max_bytes)
+}
+
+/// Classify a syntactic environment namespace candidate for admission.
+///
+/// Candidates use a sidecar path that preserves the original filename case;
+/// the filesystem itself distinguishes case-sensitive variants.
+pub(crate) fn environment_entry_for_write(path: &Path) -> io::Result<Option<EnvironmentEntry>> {
+    Ok(path.file_name().and_then(environment_entry))
+}
+
+/// Classify an existing path without creating anything.
+pub(crate) fn environment_entry_for_existing(path: &Path) -> io::Result<Option<EnvironmentEntry>> {
+    Ok(path.file_name().and_then(environment_entry))
+}
+
+/// Read a sidecar override first, then a legacy flat-path value.
+pub(crate) fn read_lease_record(
+    path: &Path,
+    entry: &EnvironmentEntry,
+) -> io::Result<LeaseRecordState> {
+    let legacy = read_strict(path, usize::MAX)?;
+    let environment_data = match legacy.as_deref() {
+        Some(bytes) => is_environment_json_alias(path, entry, bytes)?,
+        None => false,
+    };
+    if environment_data {
+        return Ok(LeaseRecordState::EnvironmentData);
+    }
+    match read_lease_override(path)? {
+        LeaseRecordState::Missing => match legacy {
+            Some(bytes) => Ok(LeaseRecordState::Legacy(bytes)),
+            None => Ok(LeaseRecordState::Missing),
+        },
+        state => Ok(state),
+    }
+}
+
+/// Check whether a lease-shaped path currently contains an environment JSON
+/// record, including when a prior clear marker is present.
+pub(crate) fn has_environment_json_record(
+    path: &Path,
+    entry: &EnvironmentEntry,
+) -> io::Result<bool> {
+    let Some(bytes) = read_strict(path, usize::MAX)? else {
+        return Ok(false);
+    };
+    is_environment_json_alias(path, entry, &bytes)
+}
+
+fn is_environment_json_alias(
+    path: &Path,
+    entry: &EnvironmentEntry,
+    bytes: &[u8],
+) -> io::Result<bool> {
+    if !matches!(entry, EnvironmentEntry::Record(_))
+        || serde_json::from_slice::<serde_json::Value>(bytes).is_err()
+    {
+        return Ok(false);
+    }
+    let (parent, name) = split(path)?;
+    let directory = Directory::open_strict(parent)?;
+    Ok(directory.same_entry(name, OsStr::new(&entry.file_name()))? == Some(true))
+}
+
+/// Public location of a colliding lease record. The file contains the plain ID.
+pub(crate) fn lease_sidecar_path(path: &Path) -> io::Result<PathBuf> {
+    let (parent, name) = split(path)?;
+    Ok(parent.join(LEASE_SIDECAR_DIR).join(name))
+}
+
+fn lease_clear_path(path: &Path) -> io::Result<PathBuf> {
+    let sidecar = lease_sidecar_path(path)?;
+    let (parent, name) = split(&sidecar)?;
+    Ok(parent.join(LEASE_CLEAR_DIR).join(name))
+}
+
+/// Atomically publish a plain lease ID or durably clear its public sidecar.
+pub(crate) fn publish_lease_record(path: &Path, id: Option<&[u8]>) -> io::Result<()> {
+    let sidecar_path = lease_sidecar_path(path)?;
+    let (sidecar_dir_path, sidecar_name) = split(&sidecar_path)?;
+    Directory::open_or_create_strict(sidecar_dir_path)?;
+    let sidecar_dir = Directory::open_strict(sidecar_dir_path)?;
+
+    match id {
+        Some(id) => {
+            if !is_lease_id_record(id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid lease ID for sidecar record",
+                ));
+            }
+            sidecar_dir.publish(sidecar_name, id, Publish::Private)?;
+            let clear_path = lease_clear_path(path)?;
+            let (clear_dir_path, clear_name) = split(&clear_path)?;
+            if let Some(clear_dir) = Directory::open_optional_strict(clear_dir_path)? {
+                clear_dir.remove(clear_name)?;
+            }
+        }
+        None => {
+            let clear_path = lease_clear_path(path)?;
+            let (clear_dir_path, clear_name) = split(&clear_path)?;
+            Directory::open_or_create_strict(clear_dir_path)?;
+            let clear_dir = Directory::open_strict(clear_dir_path)?;
+            clear_dir.publish(clear_name, LEASE_CLEAR_MARKER, Publish::Private)?;
+            sidecar_dir.remove(sidecar_name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a lease sidecar or a legacy lease value occupies an environment
+/// record slot. The caller uses this only for admission; record reads still
+/// decode the record path and preserve corruption errors.
+pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> io::Result<bool> {
+    let entry = EnvironmentEntry::Record(project.to_owned());
+    let sidecar_dir_path = record_dir.join(LEASE_SIDECAR_DIR);
+    if let Some(directory) = Directory::open_optional(&sidecar_dir_path)? {
+        if let Some(bytes) = directory.read(OsStr::new(&entry.file_name()), usize::MAX)? {
+            if !is_lease_id_record(&bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid lease ID in sidecar record",
+                ));
+            }
+            return Ok(true);
+        }
+        let clear_dir_path = sidecar_dir_path.join(LEASE_CLEAR_DIR);
+        if let Some(clear_dir) = Directory::open_optional(&clear_dir_path)? {
+            if let Some(bytes) = clear_dir.read(OsStr::new(&entry.file_name()), 32)? {
+                if bytes != LEASE_CLEAR_MARKER {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid lease clear marker",
+                    ));
+                }
+                return Ok(false);
+            }
+        }
+    }
+    match read(&record_dir.join(format!("{project}.json")), usize::MAX)? {
+        Some(bytes) if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() => Ok(false),
+        Some(bytes) => Ok(is_lease_id_record(&bytes)),
+        None => Ok(false),
+    }
+}
+
+fn read_lease_override(path: &Path) -> io::Result<LeaseRecordState> {
+    let sidecar_path = lease_sidecar_path(path)?;
+    if let Some(bytes) = read_strict(&sidecar_path, usize::MAX)? {
+        if !is_lease_id_record(&bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid lease ID in sidecar record",
+            ));
+        }
+        return Ok(LeaseRecordState::Active(bytes));
+    }
+    let clear_path = lease_clear_path(path)?;
+    match read_strict(&clear_path, 32)? {
+        Some(bytes) if bytes == LEASE_CLEAR_MARKER => Ok(LeaseRecordState::Cleared),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid lease clear marker",
+        )),
+        None => Ok(LeaseRecordState::Missing),
+    }
+}
+
+/// Remove a lease record under the environment store's project gate.
+///
+/// An absent parent or record is a no-op and does not create a gate file.
+pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Result<()> {
+    let (parent, record_name) = split(path)?;
+    let Some(directory) = Directory::open_optional_strict(parent)? else {
+        return Ok(());
+    };
+
+    if let Some(gate) = optional(directory.open_file(gate_name, OFlags::RDWR))? {
+        directory.lock_file(gate_name, &gate)?;
+        return directory.remove(record_name);
+    }
+
+    if !directory.contains_record(record_name)? {
+        return Ok(());
+    }
+
+    let gate = directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
+    directory.lock_file(gate_name, &gate)?;
+    directory.remove(record_name)
+}
+
+/// Clear a lease record that aliases an environment store entry.
+///
+/// The public sidecar is removed only after a durable clear marker is published;
+/// gate, hold-lock, and legacy JSON-path files are never replaced or unlinked.
+pub(crate) fn remove_lease_under_admission(
+    path: &Path,
+    entry: &EnvironmentEntry,
+) -> io::Result<()> {
+    let state = lease_state_for_removal(path, entry)?;
+    if !lease_record_is_active(&state) {
+        return Ok(());
+    }
+
+    let gate_name = format!("{}.lock", entry.project());
+    let admission = StoreAdmission::open_strict(path, OsStr::new(&gate_name))?;
+    if matches!(entry, EnvironmentEntry::Holds(_)) {
+        admission.ensure_entry_unlocked()?;
+    }
+    let state = lease_state_for_removal(path, entry)?;
+    if !lease_record_is_active(&state) {
+        return Ok(());
+    }
+
+    publish_lease_record(path, None)
+}
+
+fn lease_state_for_removal(path: &Path, entry: &EnvironmentEntry) -> io::Result<LeaseRecordState> {
+    match read_lease_record(path, entry)? {
+        LeaseRecordState::EnvironmentData => read_lease_override(path),
+        state => Ok(state),
+    }
+}
+
+fn lease_record_is_active(state: &LeaseRecordState) -> bool {
+    match state {
+        LeaseRecordState::Active(bytes) | LeaseRecordState::Legacy(bytes) => {
+            is_lease_id_record(bytes)
+        }
+        LeaseRecordState::Missing
+        | LeaseRecordState::Cleared
+        | LeaseRecordState::EnvironmentData => false,
+    }
+}
+
+/// Exclusive admission for a lease record under the environment store's
+/// existing per-project lock file.
+#[must_use = "hold admission until the record operation finishes"]
+pub(crate) struct StoreAdmission {
+    directory: Directory,
+    gate: File,
+    name: OsString,
+}
+
+impl StoreAdmission {
+    /// Acquire the environment store's gate for a strict-path lease record.
+    pub(crate) fn open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Self> {
+        let (parent, name) = split(path)?;
+        let directory = Directory::open_strict(parent)?;
+        Self::lock(directory, name, gate_name, LockWait::Blocking)?
+            .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
+    }
+
+    /// Publish the record while holding store admission.
+    pub(crate) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+        self.directory.publish(&self.name, bytes, Publish::Replace)
+    }
+
+    /// Ensure a colliding hold-lock path is not held by a live environment hold.
+    pub(crate) fn ensure_entry_unlocked(&self) -> io::Result<()> {
+        let Some(file) = optional(self.directory.open_file(&self.name, OFlags::RDWR))? else {
+            return Ok(());
+        };
+        if !self.directory.try_lock_file(&self.name, &file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "store entry is held by another operation",
+            ));
+        }
+        file.unlock()
+    }
+
+    fn lock(
+        directory: Directory,
+        name: &OsStr,
+        gate_name: &OsStr,
+        wait: LockWait,
+    ) -> io::Result<Option<Self>> {
+        let gate = directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
+        match wait {
+            LockWait::Blocking => directory.lock_file(gate_name, &gate)?,
+            #[cfg(test)]
+            LockWait::Try => {
+                if !directory.try_lock_file(gate_name, &gate)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Self {
+            directory,
+            gate,
+            name: name.to_owned(),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Option<Self>> {
+        let (parent, name) = split(path)?;
+        let directory = Directory::open_strict(parent)?;
+        Self::lock(directory, name, gate_name, LockWait::Try)
+    }
+}
+
+impl Drop for StoreAdmission {
+    fn drop(&mut self) {
+        // A fork can temporarily inherit the descriptor until exec.
+        let _ = self.gate.unlock();
+    }
+}
+
+enum LockWait {
+    Blocking,
+    #[cfg(test)]
+    Try,
+}
+
 pub(super) fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
     let parent = path
         .parent()
@@ -78,17 +435,84 @@ impl Directory {
             Mode::empty(),
         )?;
         let stat = fs::fstat(&dir)?;
-        if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "record directory must be owned and writable only by the operator",
-            ));
-        }
+        check_owned_directory(&stat)?;
         Ok(Self(dir.into()))
+    }
+
+    fn open_strict(path: &Path) -> io::Result<Self> {
+        Self::walk(path, false)
+    }
+
+    fn open_or_create_strict(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true)
+    }
+
+    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+        let path = absolute_path(path)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory: File = fs::open("/", flags, Mode::empty())?.into();
+        for component in path.components() {
+            let name = match component {
+                Component::RootDir | Component::CurDir => continue,
+                Component::ParentDir => {
+                    directory = fs::openat(&directory, "..", flags, Mode::empty())?.into();
+                    continue;
+                }
+                Component::Normal(name) => name,
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "record path has an unsupported prefix",
+                    ));
+                }
+            };
+            let next = match fs::openat(&directory, name, flags, Mode::empty()) {
+                Ok(next) => next,
+                Err(Errno::NOENT) if create => {
+                    match fs::mkdirat(&directory, name, Mode::from_raw_mode(0o755)) {
+                        Ok(()) => directory.sync_all()?,
+                        Err(Errno::EXIST) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    fs::openat(&directory, name, flags, Mode::empty())?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            directory = next.into();
+        }
+        check_owned_directory(&fs::fstat(&directory)?)?;
+        Ok(Self(directory))
     }
 
     pub(super) fn open_optional(path: &Path) -> io::Result<Option<Self>> {
         optional(Self::open(path))
+    }
+
+    fn open_optional_strict(path: &Path) -> io::Result<Option<Self>> {
+        optional(Self::open_strict(path))
+    }
+
+    pub(super) fn lock_file(&self, name: &OsStr, file: &File) -> io::Result<()> {
+        file.lock()?;
+        if let Err(error) = self.verify_lock_path(name, file) {
+            let _ = file.unlock();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_lock_file(&self, name: &OsStr, file: &File) -> io::Result<bool> {
+        match file.try_lock() {
+            Ok(()) => {
+                if let Err(error) = self.verify_lock_path(name, file) {
+                    let _ = file.unlock();
+                    return Err(error);
+                }
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     pub(super) fn read(&self, name: &OsStr, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
@@ -170,6 +594,22 @@ impl Directory {
         Ok(())
     }
 
+    fn same_entry(&self, left: &OsStr, right: &OsStr) -> io::Result<Option<bool>> {
+        let left = match fs::statat(&self.0, left, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let right = match fs::statat(&self.0, right, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(Some(false)),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(
+            left.st_dev == right.st_dev && left.st_ino == right.st_ino,
+        ))
+    }
+
     pub(super) fn open_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
         let fd = fs::openat(
             &self.0,
@@ -197,6 +637,18 @@ impl Directory {
         Ok(())
     }
 
+    fn contains_record(&self, name: &OsStr) -> io::Result<bool> {
+        match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                check_owned_file(&stat)?;
+                check_private_write(&stat)?;
+                Ok(true)
+            }
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn check_entry(&self, name: &OsStr, private_write: bool) -> io::Result<()> {
         let stat = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
         check_owned_file(&stat)?;
@@ -205,6 +657,155 @@ impl Directory {
         }
         Ok(())
     }
+}
+
+fn check_owned_directory(stat: &fs::Stat) -> io::Result<()> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "record directory must be owned and writable only by the operator",
+        ));
+    }
+    Ok(())
+}
+
+/// Which environment store entry a lease filename can alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnvironmentEntry {
+    /// The project's exclusive transition gate.
+    Gate(String),
+    /// The project's persisted environment record.
+    Record(String),
+    /// The project's shared hold lock.
+    Holds(String),
+}
+
+impl EnvironmentEntry {
+    /// Canonical filename used for the environment namespace entry.
+    pub(crate) fn file_name(&self) -> String {
+        match self {
+            Self::Gate(project) => format!("{project}.lock"),
+            Self::Record(project) => format!("{project}.json"),
+            Self::Holds(project) => format!("{project}.holds.lock"),
+        }
+    }
+
+    /// Project whose shared admission protects this entry.
+    pub(crate) fn project(&self) -> &str {
+        match self {
+            Self::Gate(project) | Self::Record(project) | Self::Holds(project) => project,
+        }
+    }
+}
+
+/// Classify names in the environment store's flat filename namespace.
+///
+/// Suffix matching is case insensitive for default case-insensitive APFS. The
+/// returned project is canonical lowercase because environment scopes require
+/// lowercase project names.
+pub(crate) fn environment_entry(name: &OsStr) -> Option<EnvironmentEntry> {
+    let name = name.to_str()?;
+    let (project, entry) = if let Some(project) = strip_suffix(name, ".holds.lock") {
+        (project, 2)
+    } else if let Some(project) = strip_suffix(name, ".lock") {
+        (project, 0)
+    } else {
+        let project = strip_suffix(name, ".json")?;
+        (project, 1)
+    };
+    if !valid_environment_project(project) {
+        return None;
+    }
+    let project = project.to_ascii_lowercase();
+    Some(match entry {
+        0 => EnvironmentEntry::Gate(project),
+        1 => EnvironmentEntry::Record(project),
+        _ => EnvironmentEntry::Holds(project),
+    })
+}
+
+fn strip_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let suffix_start = name.len().checked_sub(suffix.len())?;
+    let project = name.get(..suffix_start)?;
+    let actual_suffix = name.get(suffix_start..)?;
+    actual_suffix
+        .eq_ignore_ascii_case(suffix)
+        .then_some(project)
+}
+
+fn valid_environment_project(project: &str) -> bool {
+    !project.is_empty()
+        && project.len() <= 200
+        && project
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && project
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+/// Whether bytes encode a lease ID, after the same trimming used by lease APIs.
+pub(crate) fn is_lease_id_record(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        let id = text.trim();
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    })
+}
+
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        normalize_macos_system_alias(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_macos_system_alias(path: PathBuf) -> io::Result<PathBuf> {
+    let Some(Component::Normal(first)) = path.components().nth(1) else {
+        return Ok(path);
+    };
+    let Some(alias) = first.to_str() else {
+        return Ok(path);
+    };
+    if !["dev", "etc", "tmp", "var"].contains(&alias) {
+        return Ok(path);
+    }
+    let alias_path = Path::new("/").join(alias);
+    if !std::fs::symlink_metadata(&alias_path)?
+        .file_type()
+        .is_symlink()
+    {
+        return Ok(path);
+    }
+    let target = Path::new("/private").join(alias);
+    if std::fs::canonicalize(&alias_path)? != target {
+        return Ok(path);
+    }
+    let mut resolved = target;
+    for component in path.components().skip(2) {
+        match component {
+            Component::Normal(name) => resolved.push(name),
+            Component::ParentDir => resolved.push(".."),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(resolved)
 }
 
 fn check_owned_file(stat: &fs::Stat) -> io::Result<()> {
@@ -334,5 +935,39 @@ mod tests {
             }
         });
         assert_eq!(read(&record, old.len()).unwrap().unwrap(), old);
+    }
+
+    #[test]
+    fn directory_creation_and_record_access_refuse_symlinked_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let target_records = target.join("records");
+        std::fs::create_dir(&target_records).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record_dir = linked.join("records");
+        let record = record_dir.join("record");
+
+        assert!(ensure_directory_strict(&record_dir).is_err());
+        assert!(StoreAdmission::open_strict(&record, OsStr::new("app.lock")).is_err());
+        assert!(read_strict(&record, 20).is_err());
+        assert!(remove_under_admission(&record, OsStr::new("app.lock")).is_err());
+        assert!(!target_records.join("app.lock").exists());
+    }
+
+    #[test]
+    fn existing_record_helpers_keep_following_ancestor_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let target_records = target.join("records");
+        std::fs::create_dir_all(&target_records).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record = linked.join("records/record");
+
+        publish(&record, b"bytes").unwrap();
+        assert_eq!(read(&record, 20).unwrap().unwrap(), b"bytes");
+        remove(&record).unwrap();
     }
 }

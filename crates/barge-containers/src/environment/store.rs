@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -124,6 +124,9 @@ impl EnvironmentState for RecordStore {
             return Ok(false);
         };
         let paths = Paths::new(scope);
+        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
+            return Ok(true);
+        }
         let Some(gate) =
             record_file::optional(dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR))?
         else {
@@ -142,10 +145,13 @@ impl EnvironmentState for RecordStore {
     fn try_lock(&self, scope: &Scope) -> io::Result<Option<Box<dyn StateGuard<'_> + '_>>> {
         scope.validate()?;
         let paths = Paths::new(scope);
-        fs::create_dir_all(&self.directory)?;
+        record_file::ensure_directory(&self.directory)?;
         let dir = Directory::open(&self.directory)?;
         let gate = dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR | OFlags::CREATE)?;
         if !try_exclusive(&dir, &paths.gate, &gate)? {
+            return Ok(None);
+        }
+        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
             return Ok(None);
         }
         Ok(Some(Box::new(FileAdmission {
@@ -159,6 +165,7 @@ impl EnvironmentState for RecordStore {
 
 #[derive(Debug)]
 struct Paths {
+    project: String,
     record: String,
     gate: String,
     holds: String,
@@ -168,6 +175,7 @@ impl Paths {
     fn new(scope: &Scope) -> Self {
         let project = scope.project();
         Self {
+            project: project.to_owned(),
             record: format!("{project}.json"),
             gate: format!("{project}.lock"),
             holds: format!("{project}.holds.lock"),
@@ -204,6 +212,12 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
             ));
         }
         self.store.decode(&bytes)?;
+        if record_file::environment_record_has_lease(&self.store.directory, &self.paths.project)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "environment record path is occupied by a checkout lease record",
+            ));
+        }
         self.dir
             .publish(OsStr::new(&self.paths.record), &bytes, Publish::Replace)
     }
@@ -241,12 +255,69 @@ fn busy(dir: &Directory, name: &str) -> io::Result<bool> {
 }
 
 fn try_exclusive(dir: &Directory, name: &str, file: &File) -> io::Result<bool> {
-    match file.try_lock() {
-        Ok(()) => {
-            dir.verify_lock_path(OsStr::new(name), file)?;
-            Ok(true)
+    dir.try_lock_file(OsStr::new(name), file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::environment::record_file::StoreAdmission;
+
+    #[test]
+    fn lease_admission_contends_with_environment_transition_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let record_dir = temp.path().join("records");
+        std::fs::create_dir(&record_dir).unwrap();
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+        let environment_admission = store.try_lock(&scope).unwrap().unwrap();
+        let lease_record = record_dir.join("dev.app");
+
+        assert!(
+            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
+                .unwrap()
+                .is_none()
+        );
+        drop(environment_admission);
+        assert!(
+            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn environment_store_keeps_working_through_a_symlinked_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(target.join("records")).unwrap();
+        let linked = temp.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record_dir = linked.join("records");
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+
+        let admission = store.try_lock(&scope).unwrap();
+        assert!(admission.is_some());
+        drop(admission);
+        assert_eq!(store.read(&scope).unwrap(), None);
+        assert!(target.join("records/app.lock").exists());
+    }
+
+    #[test]
+    fn corrupt_environment_record_contents_keep_decode_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecordStore::new(temp.path());
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+        let path = store.record_path(&scope).unwrap();
+        let admission = store.try_lock(&scope).unwrap().unwrap();
+
+        for contents in [b"null".as_slice(), b"lease-old".as_slice()] {
+            std::fs::write(&path, contents).unwrap();
+            assert!(store.read(&scope).is_err());
+            assert!(admission.read().is_err());
         }
-        Err(fs::TryLockError::WouldBlock) => Ok(false),
-        Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
