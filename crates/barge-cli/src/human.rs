@@ -198,18 +198,34 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
     );
 }
 
+/// The volume part of an identity note, naming both sides so a UUID change is
+/// never read as a device change. Empty when neither side names a volume.
+fn volume_change(expected: Option<&str>, observed: Option<&str>) -> String {
+    if expected.is_none() && observed.is_none() {
+        return String::new();
+    }
+    format!(
+        "; volume {} -> {}",
+        expected.unwrap_or("none"),
+        observed.unwrap_or("none")
+    )
+}
+
 pub(crate) fn describe_binding(state: &BindingState) -> String {
     match state {
         BindingState::Ok => "ok".to_string(),
         BindingState::IdentityChanged {
             expected_identity,
             observed_identity,
+            expected_volume,
+            observed_volume,
         } => format!(
-            "note: destination identity changed (expected device {} inode {}, observed device {} inode {}); refresh with `barge bind adopt`",
+            "note: destination identity changed (expected device {} inode {}, observed device {} inode {}{}); refresh with `barge bind adopt`",
             expected_identity.dev,
             expected_identity.ino,
             observed_identity.dev,
-            observed_identity.ino
+            observed_identity.ino,
+            volume_change(expected_volume.as_deref(), observed_volume.as_deref())
         ),
         BindingState::Missing => "missing: nothing is at the target".to_string(),
         BindingState::Unavailable { reason } => format!("unavailable: {reason}"),
@@ -386,7 +402,8 @@ fn local_offset_seconds(unix_s: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{age_text, clock_text, until_text};
+    use super::{age_text, clock_text, describe_binding, until_text};
+    use barge::{BindingState, EntryIdentity};
 
     #[test]
     fn clocks_show_the_date_and_time_with_the_offset_applied() {
@@ -413,5 +430,27 @@ mod tests {
         assert_eq!(until_text(1_000, 10_000), "in 9 s");
         assert_eq!(until_text(1_000, 1_001), "in 1 s");
         assert_eq!(until_text(5_000, 1_000), "in 0 s");
+    }
+
+    #[test]
+    fn an_identity_note_names_both_volumes_when_they_differ() {
+        let identity = EntryIdentity { dev: 7, ino: 42 };
+        let note = describe_binding(&BindingState::IdentityChanged {
+            expected_identity: identity,
+            observed_identity: identity,
+            expected_volume: Some("99999999-8888-7777-6666-555555555555".to_string()),
+            observed_volume: Some("11111111-2222-3333-4444-555555555555".to_string()),
+        });
+        assert!(note.contains("expected device 7 inode 42, observed device 7 inode 42"));
+        assert!(note.contains(
+            "volume 99999999-8888-7777-6666-555555555555 -> 11111111-2222-3333-4444-555555555555"
+        ));
+        let device_only = describe_binding(&BindingState::IdentityChanged {
+            expected_identity: identity,
+            observed_identity: EntryIdentity { dev: 7, ino: 43 },
+            expected_volume: None,
+            observed_volume: None,
+        });
+        assert!(!device_only.contains("volume"));
     }
 }

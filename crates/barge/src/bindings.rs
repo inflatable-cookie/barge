@@ -69,6 +69,29 @@ impl BindingKind {
     }
 }
 
+/// The volume a destination sat on when Barge applied it. A record written
+/// before volume identity was captured has none, and then the device and inode
+/// are all there is to compare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RecordedVolume {
+    /// The destination was on the registered volume with this UUID.
+    Registered { uuid: String },
+    /// The destination was off every registered volume's filesystem, so only its
+    /// device and inode identify it.
+    Unregistered,
+}
+
+impl RecordedVolume {
+    /// The registered volume's UUID, when the destination was on one.
+    pub(crate) fn uuid(&self) -> Option<&str> {
+        match self {
+            Self::Registered { uuid } => Some(uuid),
+            Self::Unregistered => None,
+        }
+    }
+}
+
 /// Where a binding points: the link Barge owns, or the repository whose scratch
 /// file `init` owns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,14 +99,13 @@ impl BindingKind {
 pub enum BindingTarget {
     Link {
         path: PathBuf,
-        /// The UUID of the registered volume the destination sat on when Barge
-        /// applied it. It is kept here, not in `applied.identity`, because that
-        /// record is read strictly by older clients, which reject unknown fields;
-        /// the fields of this variant are read leniently. Absent in a record
-        /// written before volume identity was captured, and when the destination
-        /// was not on a registered volume.
+        /// The volume the destination sat on when Barge applied it. It is kept
+        /// here, not in `applied.identity`, because that record is read strictly
+        /// by older clients, which reject unknown fields; the fields of this
+        /// variant are read leniently. Absent in a record written before volume
+        /// identity was captured.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        volume_uuid: Option<String>,
+        volume: Option<RecordedVolume>,
     },
     Workflow {
         repository: PathBuf,
@@ -191,10 +213,10 @@ impl BindingRecord {
         }
     }
 
-    /// The volume UUID the destination had when applied, when one was recorded.
-    pub(crate) fn recorded_volume_uuid(&self) -> Option<&str> {
+    /// The volume the destination sat on when applied, when one was recorded.
+    pub(crate) fn recorded_volume(&self) -> Option<&RecordedVolume> {
         match &self.target {
-            BindingTarget::Link { volume_uuid, .. } => volume_uuid.as_deref(),
+            BindingTarget::Link { volume, .. } => volume.as_ref(),
             BindingTarget::Workflow { .. } => None,
         }
     }
@@ -407,7 +429,7 @@ impl Bindings {
                 destination.display()
             )));
         }
-        let volume_uuid = self.volume_uuid_for(binding.class, &destination)?;
+        let volume = self.volume_for(binding.class, &destination)?;
         let prior = prior_for(&binding.link, &observed)?;
         if let Prior::Preserved { path, .. } = &prior {
             if !options.replace {
@@ -450,7 +472,7 @@ impl Bindings {
             kind: BindingKind::Link,
             target: BindingTarget::Link {
                 path: binding.link.clone(),
-                volume_uuid,
+                volume: Some(volume),
             },
             applied: Applied {
                 value: destination,
@@ -547,13 +569,12 @@ impl Bindings {
                     )));
                 }
             }
-            let volume_uuid = self.volume_uuid_for(binding.class, &resolved)?;
+            let volume = self.volume_for(binding.class, &resolved)?;
             if let BindingTarget::Link {
-                volume_uuid: recorded,
-                ..
+                volume: recorded, ..
             } = &mut record.target
             {
-                *recorded = volume_uuid;
+                *recorded = Some(volume);
             }
             record.applied.identity = Some(entry_identity(&resolved)?);
             records[index] = record.clone();
@@ -577,7 +598,7 @@ impl Bindings {
             kind: BindingKind::Link,
             target: BindingTarget::Link {
                 path: binding.link.clone(),
-                volume_uuid: self.volume_uuid_for(binding.class, &resolved)?,
+                volume: Some(self.volume_for(binding.class, &resolved)?),
             },
             applied: Applied {
                 value: resolved.clone(),
@@ -713,12 +734,15 @@ impl Bindings {
         Ok((volume, folder))
     }
 
-    /// The UUID of the class's registered volume when `destination` sits on its
-    /// filesystem, else `None`, so the record keeps only device and inode.
-    fn volume_uuid_for(&self, class: Class, destination: &Path) -> Result<Option<String>> {
+    /// The volume `destination` sits on: the class's registered volume when the
+    /// destination is on its filesystem, otherwise unregistered.
+    fn volume_for(&self, class: Class, destination: &Path) -> Result<RecordedVolume> {
         let (volume, _) = self.class_place(class)?;
         let spec = volume.spec();
-        Ok(volume_uuid_of(&spec.mount, &spec.uuid, destination))
+        Ok(match volume_uuid_of(&spec.mount, &spec.uuid, destination) {
+            Some(uuid) => RecordedVolume::Registered { uuid },
+            None => RecordedVolume::Unregistered,
+        })
     }
 
     /// The resolved class value, refused unless it is a folder or a regular file
@@ -1013,20 +1037,21 @@ pub(crate) fn volume_uuid_of(mount: &Path, uuid: &str, destination: &Path) -> Op
 
 /// Whether a destination is still the entry Barge recorded.
 ///
-/// When the recorded and live volume UUIDs are both known, the UUID and inode
-/// decide, so a remount that changes only the device number is the same entry.
-/// A record without a UUID, from before volume identity was captured, takes the
-/// registered volume and the inode in place of the device. Otherwise the device
-/// and inode decide, as they always did.
+/// A destination recorded on a registered volume is the same entry while that
+/// volume's UUID and the inode match, so a remount that changes only the device
+/// number is not a change. A record with no volume predates volume identity: on
+/// the registered volume its inode stands in for the device. Every other case,
+/// including a destination recorded as unregistered and one whose registered
+/// volume is no longer known, compares device and inode as before.
 pub(crate) fn same_entry(
     recorded: EntryIdentity,
-    recorded_volume: Option<&str>,
+    recorded_volume: Option<&RecordedVolume>,
     observed: EntryIdentity,
     live_volume: Option<&str>,
 ) -> bool {
     match (recorded_volume, live_volume) {
-        (Some(recorded_volume), Some(live_volume)) => {
-            recorded_volume.eq_ignore_ascii_case(live_volume) && recorded.ino == observed.ino
+        (Some(RecordedVolume::Registered { uuid }), Some(live)) => {
+            uuid.eq_ignore_ascii_case(live) && recorded.ino == observed.ino
         }
         (None, Some(_)) => recorded.ino == observed.ino,
         _ => recorded == observed,
@@ -1265,28 +1290,59 @@ mod identity_tests {
         EntryIdentity { dev, ino }
     }
 
+    fn registered(uuid: &str) -> RecordedVolume {
+        RecordedVolume::Registered {
+            uuid: uuid.to_string(),
+        }
+    }
+
     #[test]
     fn a_remount_with_the_same_volume_and_inode_is_the_same_entry() {
-        assert!(same_entry(id(1, 9), Some(UUID), id(2, 9), Some(UUID)));
+        assert!(same_entry(
+            id(1, 9),
+            Some(&registered(UUID)),
+            id(2, 9),
+            Some(UUID)
+        ));
     }
 
     #[test]
     fn a_replaced_entry_on_the_same_volume_is_a_different_entry() {
-        assert!(!same_entry(id(1, 9), Some(UUID), id(1, 10), Some(UUID)));
-        assert!(!same_entry(id(1, 9), Some(UUID), id(2, 10), Some(UUID)));
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&registered(UUID)),
+            id(1, 10),
+            Some(UUID)
+        ));
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&registered(UUID)),
+            id(2, 10),
+            Some(UUID)
+        ));
     }
 
     #[test]
     fn a_different_volume_is_a_different_entry_even_with_the_same_inode() {
-        assert!(!same_entry(id(1, 9), Some(OTHER), id(1, 9), Some(UUID)));
-        assert!(!same_entry(id(1, 9), Some(OTHER), id(2, 9), Some(UUID)));
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&registered(OTHER)),
+            id(1, 9),
+            Some(UUID)
+        ));
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&registered(OTHER)),
+            id(2, 9),
+            Some(UUID)
+        ));
     }
 
     #[test]
     fn volume_uuids_compare_without_regard_to_case() {
         assert!(same_entry(
             id(1, 9),
-            Some(&UUID.to_ascii_lowercase()),
+            Some(&registered(&UUID.to_ascii_lowercase())),
             id(2, 9),
             Some(UUID)
         ));
@@ -1299,9 +1355,37 @@ mod identity_tests {
     }
 
     #[test]
+    fn an_unregistered_destination_keeps_device_and_inode_on_a_registered_volume() {
+        // A nested filesystem that has gone leaves the same inode number on the
+        // registered volume under a different device: that is a change.
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&RecordedVolume::Unregistered),
+            id(2, 9),
+            Some(UUID)
+        ));
+        assert!(same_entry(
+            id(1, 9),
+            Some(&RecordedVolume::Unregistered),
+            id(1, 9),
+            Some(UUID)
+        ));
+    }
+
+    #[test]
     fn without_a_live_volume_device_and_inode_decide() {
-        assert!(same_entry(id(1, 9), Some(UUID), id(1, 9), None));
-        assert!(!same_entry(id(1, 9), Some(UUID), id(2, 9), None));
+        assert!(same_entry(
+            id(1, 9),
+            Some(&registered(UUID)),
+            id(1, 9),
+            None
+        ));
+        assert!(!same_entry(
+            id(1, 9),
+            Some(&registered(UUID)),
+            id(2, 9),
+            None
+        ));
         assert!(same_entry(id(1, 9), None, id(1, 9), None));
         assert!(!same_entry(id(1, 9), None, id(2, 9), None));
     }
