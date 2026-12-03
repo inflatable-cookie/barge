@@ -3,13 +3,14 @@
 //! The caller parses its own manifest into typed specs: a TCP address, an
 //! HTTP endpoint with the statuses it accepts, or a command run on the local
 //! host. This module executes one attempt at a time and reports what it
-//! observed. Every attempt finishes within its own timeout, including name
-//! resolution, which runs on a helper thread that the deadline bounds. Command
-//! output is discarded without being captured, and HTTP bodies are never read.
+//! observed. Every attempt finishes within its own timeout. Host names resolve
+//! on one helper thread for the whole process, with one request in flight; an
+//! attempt that finds it busy fails at once instead of queueing. IP literals
+//! never reach the resolver. Command output is discarded without being
+//! captured, and HTTP bodies are never read.
 //!
-//! A resolver that stalls past the deadline is left to finish on its own. The
-//! attempt still returns on time, but that thread lives until the system
-//! resolver returns.
+//! A resolver that stalls keeps that one thread until the system resolver
+//! returns, and until then host-name attempts report `ResolverBusy`.
 
 pub mod readiness;
 
@@ -20,9 +21,11 @@ pub use readiness::{
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitStatus;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -143,25 +146,41 @@ pub struct HealthProbe {
     pub kind: ProbeKind,
     /// The per-attempt deadline. Must be longer than zero.
     pub timeout: Duration,
+    /// A caller-chosen name for diagnostics. Set it only to text the caller has
+    /// decided is safe to show; [`describe`](Self::describe) shows it instead of
+    /// the generated description.
+    pub label: Option<String>,
 }
 
 impl HealthProbe {
     /// Build a probe with its per-attempt timeout.
     pub fn new(kind: ProbeKind, timeout: Duration) -> Self {
-        Self { kind, timeout }
+        Self {
+            kind,
+            timeout,
+            label: None,
+        }
     }
 
-    /// A short label for diagnostics. It shows the address and the HTTP path
-    /// without its query, and the program name of a command. It never shows
-    /// arguments, environment values or output.
+    /// Show `label` in diagnostics instead of the generated description.
+    pub fn labelled(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// A short label for diagnostics. It shows the address of a TCP or HTTP
+    /// probe, and the program name of a command. An HTTP request target is
+    /// shown as `/<redacted>`, because a caller can put a credential in any
+    /// path segment; set a [`labelled`](Self::labelled) name to show more. It
+    /// never shows arguments, environment values or output.
     pub fn describe(&self) -> String {
+        if let Some(label) = &self.label {
+            return label.clone();
+        }
         match &self.kind {
             ProbeKind::Tcp { host, port } => format!("tcp://{}", authority(host, *port)),
-            ProbeKind::Http {
-                host, port, path, ..
-            } => {
-                let path = path.split('?').next().unwrap_or_default();
-                format!("http://{}{path}", authority(host, *port))
+            ProbeKind::Http { host, port, .. } => {
+                format!("http://{}/<redacted>", authority(host, *port))
             }
             ProbeKind::Exec { argv, .. } => match argv.first() {
                 Some(program) => format!("command `{}`", program.to_string_lossy()),
@@ -194,6 +213,9 @@ pub enum ProbeFailure {
     Unreachable,
     /// The attempt ran past its timeout.
     TimedOut,
+    /// Name resolution was still busy with an earlier request, so this attempt
+    /// did not start one. The attempt returned at once.
+    ResolverBusy,
     /// The peer sent no complete HTTP status line before it closed, or sent
     /// something that is not one.
     NoStatusLine,
@@ -209,6 +231,9 @@ impl fmt::Display for ProbeFailure {
         match self {
             Self::Unreachable => f.write_str("no connection could be made"),
             Self::TimedOut => f.write_str("the attempt ran past its timeout"),
+            Self::ResolverBusy => {
+                f.write_str("name resolution is still busy with an earlier request")
+            }
             Self::NoStatusLine => f.write_str("the peer sent no complete HTTP status line"),
             Self::CommandFailed { code: Some(code) } => {
                 write!(f, "the command exited with status {code}")
@@ -419,26 +444,82 @@ fn probe_exec<T: CommandProbeTransport + ?Sized>(
     }
 }
 
-/// Resolve on a helper thread so the attempt's deadline bounds the wait. A
-/// resolver that outlives the deadline is left to finish; its result is dropped.
+/// One name lookup handed to the resolver thread.
+struct ResolveJob {
+    resolver: Resolver,
+    host: String,
+    port: u16,
+    reply: mpsc::SyncSender<io::Result<Vec<SocketAddr>>>,
+}
+
+/// Set while the resolver thread owes an answer. A new host-name lookup starts
+/// only when this is clear, so at most one lookup is outstanding for the
+/// process, however many attempts have timed out on it.
+static RESOLVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The one resolver thread, started on first use. `None` when it could not be
+/// started, in which case host names are unreachable.
+static RESOLVER_THREAD: OnceLock<Option<mpsc::Sender<ResolveJob>>> = OnceLock::new();
+
+fn resolver_thread() -> Option<&'static mpsc::Sender<ResolveJob>> {
+    RESOLVER_THREAD
+        .get_or_init(|| {
+            let (sender, jobs) = mpsc::channel::<ResolveJob>();
+            thread::Builder::new()
+                .name("barge-health-resolve".to_owned())
+                .spawn(move || {
+                    for job in jobs {
+                        // A resolver that panics answers with an error rather than
+                        // leaving the flag set for good.
+                        let result =
+                            catch_unwind(AssertUnwindSafe(|| (job.resolver)(&job.host, job.port)))
+                                .unwrap_or_else(|_| Err(io::Error::other("resolver panicked")));
+                        RESOLVE_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = job.reply.send(result);
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+}
+
+/// Resolve `host` within the attempt's deadline. An IP literal is never looked
+/// up. A host name goes to the shared resolver thread; if that thread is still
+/// on an earlier lookup, this returns `ResolverBusy` at once and starts nothing.
 fn resolve(
     resolver: Resolver,
     host: &str,
     port: u16,
     deadline: Instant,
 ) -> Result<Vec<SocketAddr>, ProbeFailure> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
     let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
-    let (sender, receiver) = mpsc::channel();
-    let host = host.to_owned();
-    thread::Builder::new()
-        .name("barge-health-resolve".to_owned())
-        .spawn(move || {
-            let _ = sender.send(resolver(&host, port));
-        })
-        .map_err(|_| ProbeFailure::Unreachable)?;
-    match receiver.recv_timeout(remaining) {
+    let thread = resolver_thread().ok_or(ProbeFailure::Unreachable)?;
+    if RESOLVE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ProbeFailure::ResolverBusy);
+    }
+    let (reply, answer) = mpsc::sync_channel(1);
+    let job = ResolveJob {
+        resolver,
+        host: host.to_owned(),
+        port,
+        reply,
+    };
+    if thread.send(job).is_err() {
+        RESOLVE_IN_FLIGHT.store(false, Ordering::Release);
+        return Err(ProbeFailure::Unreachable);
+    }
+    match answer.recv_timeout(remaining) {
         Ok(Ok(addresses)) => Ok(addresses),
         Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(ProbeFailure::Unreachable),
+        // The lookup keeps the flag until it returns, so the next host-name
+        // attempt reports `ResolverBusy` instead of starting another.
         Err(mpsc::RecvTimeoutError::Timeout) => Err(ProbeFailure::TimedOut),
     }
 }

@@ -361,7 +361,7 @@ fn a_probe_describes_its_target_without_query_arguments_or_secrets() {
             SHORT,
         )
         .describe(),
-        "http://[::1]:8080/health"
+        "http://[::1]:8080/<redacted>"
     );
     assert_eq!(
         command("echo secret; exit 0", SHORT).describe(),
@@ -399,7 +399,15 @@ fn a_stalled_resolver_cannot_hold_an_attempt_past_its_timeout() {
             stalled_resolve,
         )
         .expect("valid probe");
-        assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::TimedOut));
+        // The first attempt may time out on the resolver thread, or find it still
+        // busy with a lookup from another test; either way it returns on time.
+        assert!(
+            matches!(
+                outcome,
+                ProbeOutcome::NotReady(ProbeFailure::TimedOut | ProbeFailure::ResolverBusy)
+            ),
+            "{outcome:?}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{kind:?} returned on its deadline: {:?}",
@@ -489,4 +497,90 @@ fn debug_output_of_every_public_wrapper_redacts_targets_and_values() {
     for text in rendered {
         assert!(!text.contains(token), "{text}");
     }
+}
+
+#[test]
+fn repeated_stalled_attempts_each_return_on_their_own_deadline() {
+    // Each attempt waits at most its 50ms timeout, and attempts that find the
+    // resolver still busy return at once. The resolver thread is shared, so
+    // no attempt adds a thread or a queued lookup.
+    let started = Instant::now();
+    let mut busy = 0;
+    for _ in 0..25 {
+        let attempt = Instant::now();
+        let outcome = run_attempt(
+            &ProbeKind::Tcp {
+                host: "stalled.test".to_owned(),
+                port: 80,
+            },
+            Duration::from_millis(50),
+            &LocalTransport::new(),
+            stalled_resolve,
+        )
+        .expect("valid probe");
+        match outcome {
+            ProbeOutcome::NotReady(ProbeFailure::ResolverBusy) => busy += 1,
+            ProbeOutcome::NotReady(ProbeFailure::TimedOut) => {}
+            other => panic!("unexpected outcome {other:?}"),
+        }
+        assert!(
+            attempt.elapsed() < Duration::from_millis(500),
+            "one stalled attempt returned on its deadline: {:?}",
+            attempt.elapsed()
+        );
+    }
+    assert!(busy >= 1, "later attempts found the resolver busy");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "all attempts returned promptly: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_ip_literal_never_waits_on_the_resolver() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let started = Instant::now();
+    let outcome = run_attempt(
+        &ProbeKind::Tcp {
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+        SHORT,
+        &LocalTransport::new(),
+        stalled_resolve,
+    )
+    .expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::Ready);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "an IP literal skipped the stalled resolver: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_secret_in_a_path_segment_never_reaches_diagnostics() {
+    let token = "tok-PATH-SECRET-9";
+    let probe = HealthProbe::new(
+        ProbeKind::Http {
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            path: format!("/health/{token}"),
+            status: HttpStatus::Success,
+        },
+        SHORT,
+    );
+    assert_eq!(probe.describe(), "http://127.0.0.1:8080/<redacted>");
+    assert!(!probe.describe().contains(token));
+    assert!(!format!("{probe:?}").contains(token));
+
+    let labelled = probe.clone().labelled("the health endpoint");
+    assert_eq!(labelled.describe(), "the health endpoint");
+    assert!(!labelled.describe().contains(token));
+    assert!(!format!("{labelled:?}").contains(token));
+
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert!(!format!("{outcome:?}").contains(token));
 }
