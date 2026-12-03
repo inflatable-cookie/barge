@@ -287,7 +287,11 @@ hold the configured lifecycle lock and verify Lima pidfiles, process identity
 and hostagent arguments before signalling. Guest maintenance drops a managed
 profile's VirtioFS caches after a teardown, reports surviving
 Virtualization.framework handles, and prunes stale nerdctl health-check pid
-files. Each requires a managed profile.
+files. Each requires a managed profile. The `testing` feature permits a host OS
+override for fake runners on other platforms; its non-macOS recovery refuses
+process inspection when a pidfile exists. Control-command failures expose
+bounded, sanitized output, and status detail retains unavailable probe output.
+The caller can name itself in operator advice.
 
 The standalone `Colima` API adopts ready profiles under a shared lock.
 Merging drift requires an exclusive lock, an idle profile, and a readable mount

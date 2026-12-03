@@ -36,7 +36,7 @@
 //! # }
 //! ```
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 mod cleanup;
 mod command;
 mod config;
@@ -84,25 +84,25 @@ pub use plan::{ColimaResourcePlan, GibRange, ManagedProfile};
 pub use recovery::{ColimaRecoveryPhase, ColimaRecoveryProgress, ColimaRecoveryReport};
 pub use runtime::{
     colima_buildkit_probe_args, colima_output_looks_like_runtime_state_loss,
-    colima_profile_force_stop_advice, colima_profile_recovery_advice, colima_runtime_probe_args,
-    format_timeout_duration, nerdctl_profile_names_for_all_states, parse_colima_profiles,
-    running_nerdctl_profile_names, CallerContext, ColimaAdviceMode, ColimaEnsureReport,
-    ColimaError, ColimaProfileEntry, ColimaProfileInfo, COLIMA_CREATE_TIMEOUT,
-    COLIMA_RUNNING_PROFILE_GRACE, COLIMA_RUNTIME_PROBE_INTERVAL, COLIMA_RUNTIME_PROBE_TIMEOUT,
-    COLIMA_RUNTIME_READY_TIMEOUT, COLIMA_START_TIMEOUT, COLIMA_STATUS_TIMEOUT, COLIMA_STOP_TIMEOUT,
-    COLIMA_UNIT_START_TIMEOUT,
+    colima_profile_force_stop_advice, colima_profile_force_stop_advice_for,
+    colima_profile_recovery_advice, colima_runtime_probe_args, format_timeout_duration,
+    nerdctl_profile_names_for_all_states, parse_colima_profiles, running_nerdctl_profile_names,
+    CallerContext, ColimaAdviceMode, ColimaEnsureReport, ColimaError, ColimaProfileEntry,
+    ColimaProfileInfo, COLIMA_CREATE_TIMEOUT, COLIMA_RUNNING_PROFILE_GRACE,
+    COLIMA_RUNTIME_PROBE_INTERVAL, COLIMA_RUNTIME_PROBE_TIMEOUT, COLIMA_RUNTIME_READY_TIMEOUT,
+    COLIMA_START_TIMEOUT, COLIMA_STATUS_TIMEOUT, COLIMA_STOP_TIMEOUT, COLIMA_UNIT_START_TIMEOUT,
 };
 pub use ssh_agent::{
     classify_ssh_agent_probe_output, classify_ssh_agent_repair_output,
     compose_service_mounts_host_ssh_agent, ssh_agent_bring_up_decision,
-    ssh_agent_socket_probe_script, SshAgentSocketHealth, SshAgentSocketOutcome,
-    SshAgentSymlinkRepair, FORWARDED_SSH_AGENT_SOCKET, SSH_AGENT_PROBE_TIMEOUT,
-    SSH_AGENT_REPAIR_TIMEOUT,
+    ssh_agent_bring_up_decision_for, ssh_agent_socket_probe_script, SshAgentSocketHealth,
+    SshAgentSocketOutcome, SshAgentSymlinkRepair, FORWARDED_SSH_AGENT_SOCKET,
+    SSH_AGENT_PROBE_TIMEOUT, SSH_AGENT_REPAIR_TIMEOUT,
 };
 pub use state::{
     classify_colima_observation, classify_colima_profile_state, colima_profile_creation_notice,
     colima_profile_recreated_notice, colima_profile_start_notice, parse_colima_running,
-    ColimaObservation, ColimaProfileState, ManagedColimaProfileDrift,
+    ColimaObservation, ColimaObservationDetail, ColimaProfileState, ManagedColimaProfileDrift,
 };
 
 /// The Colima profiles one caller manages, and the start settings every
@@ -110,6 +110,8 @@ pub use state::{
 #[derive(Clone, Debug)]
 pub struct Colima {
     home: PathBuf,
+    host_os: String,
+    caller_name: String,
     lima_home: Option<PathBuf>,
     runtime: String,
     program: PathBuf,
@@ -129,6 +131,8 @@ impl Colima {
     pub fn new(home: impl Into<PathBuf>, runtime: impl Into<String>) -> Self {
         Self {
             home: home.into(),
+            host_os: std::env::consts::OS.to_owned(),
+            caller_name: "Barge".to_owned(),
             lima_home: None,
             runtime: runtime.into(),
             program: PathBuf::from("colima"),
@@ -140,6 +144,35 @@ impl Colima {
             host_memory_bytes: None,
             managed: Vec::new(),
         }
+    }
+
+    /// Override the host platform for fake-runner tests; never use with a real Colima executable.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_host_os(mut self, os: impl Into<String>) -> Self {
+        self.host_os = os.into();
+        self
+    }
+
+    fn host_os(&self) -> &str {
+        &self.host_os
+    }
+
+    /// Set the name used in operator advice. Blank names fall back to Barge.
+    #[must_use]
+    pub fn with_caller_name(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.caller_name = if name.trim().is_empty() {
+            "Barge".to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        self
+    }
+
+    /// Name used in operator advice.
+    pub fn caller_name(&self) -> &str {
+        &self.caller_name
     }
 
     /// Directory holding cooperative profile lifecycle lock files. Pass the
@@ -369,7 +402,7 @@ impl Colima {
         }
         command::append_platform_overrides(
             &mut args,
-            std::env::consts::OS,
+            self.host_os(),
             self.arch.as_deref(),
             self.vm_type.as_deref(),
         );
@@ -385,7 +418,7 @@ impl Colima {
         explicit_disk_gib: Option<u64>,
         timeout: Duration,
     ) -> Result<Invocation, ColimaError> {
-        self.start_invocation_for_os(std::env::consts::OS, profile, explicit_disk_gib, timeout)
+        self.start_invocation_for_os(self.host_os(), profile, explicit_disk_gib, timeout)
     }
 
     pub(super) fn start_invocation_for_os(

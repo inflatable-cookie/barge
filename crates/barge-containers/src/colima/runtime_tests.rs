@@ -441,6 +441,8 @@ fn degraded_start_refuses_when_the_repair_command_cannot_run() {
             Err(ColimaError::CommandFailed {
                 operation: "colima SSH-agent symlink repair",
                 code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
             })
         },
         |_| Ok(()),
@@ -2013,7 +2015,7 @@ fn deferred_migration_and_unwritable_config_surface_actionable_warnings() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn failed_colima_commands_never_expose_secret_bearing_stdout_or_stderr() {
+fn failed_colima_commands_keep_display_concise_and_expose_control_output() {
     let fixture = ManagedProfileFixture::new();
     fixture.state("listed");
     fixture.state("secret-start-fail");
@@ -2030,10 +2032,13 @@ fn failed_colima_commands_never_expose_secret_bearing_stdout_or_stderr() {
             !display.contains(secret),
             "Display leaked {secret}: {display}"
         );
-        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        assert!(
+            debug.contains(secret),
+            "Debug should expose bounded command output: {debug}"
+        );
     }
 
-    // Failing `colima list` also redacts stderr.
+    // Display stays concise while structured diagnostics retain stderr.
     fixture.state("list-fails");
     let list_err = colima
         .list_profiles()
@@ -2041,7 +2046,7 @@ fn failed_colima_commands_never_expose_secret_bearing_stdout_or_stderr() {
     let list_display = list_err.to_string();
     let list_debug = format!("{list_err:?}");
     assert!(!list_display.contains("list-secret-999"), "{list_display}");
-    assert!(!list_debug.contains("list-secret-999"), "{list_debug}");
+    assert!(list_debug.contains("list-secret-999"), "{list_debug}");
 
     // Degraded start still detects DEGRADED + ssh-auth.sock alongside a secret,
     // and if recovery refuses, the secret still never leaks.
@@ -2271,7 +2276,8 @@ fn explicit_recovery_retries_once_for_an_empty_runtime() {
         error,
         ColimaError::CommandFailed {
             operation: "colima status",
-            code: Some(1)
+            code: Some(1),
+            ..
         }
     ));
     assert_eq!(
@@ -2283,7 +2289,7 @@ fn explicit_recovery_retries_once_for_an_empty_runtime() {
         2
     );
 
-    // Other start errors return immediately with raw output omitted.
+    // Other start errors return immediately with concise Display.
     fixture.clear_calls();
     fixture.state("secret-start-fail");
     let error = colima

@@ -32,7 +32,7 @@ impl Colima {
         profile: &str,
         timeout: Duration,
     ) -> Result<Output, ColimaError> {
-        self.drop_virtiofs_dentry_caches_for_os(std::env::consts::OS, profile, timeout)
+        self.drop_virtiofs_dentry_caches_for_os(self.host_os(), profile, timeout)
     }
 
     pub(super) fn drop_virtiofs_dentry_caches_for_os(
@@ -73,6 +73,9 @@ impl Colima {
         profile: &str,
         repo_root: &Path,
     ) -> Vec<String> {
+        if self.host_os() != "macos" {
+            return Vec::new();
+        }
         let _ = self.drop_virtiofs_dentry_caches(profile, CACHE_DROP_TIMEOUT);
         #[cfg(target_os = "macos")]
         {

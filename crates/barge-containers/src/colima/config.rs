@@ -34,7 +34,7 @@ impl Colima {
     /// Returns an error if the platform is unsupported or the configuration
     /// cannot be read, parsed, or written.
     pub fn prepare(&self, profile: &str, explicit_disk_gib: Option<u64>) -> Result<(), Error> {
-        self.prepare_for_os(std::env::consts::OS, profile, explicit_disk_gib)
+        self.prepare_for_os(self.host_os(), profile, explicit_disk_gib)
     }
 
     pub(super) fn prepare_for_os(
@@ -188,7 +188,7 @@ impl Colima {
         root.insert(key("mountInotify"), Value::Bool(false));
         upsert_platform_overrides(
             root,
-            std::env::consts::OS,
+            self.host_os(),
             self.arch.as_deref(),
             self.vm_type.as_deref(),
         );
