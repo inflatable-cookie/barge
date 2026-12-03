@@ -1,15 +1,17 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use barge_containers::compose::{
-    parse_progress, Compose, ComposeSpec, DownOptions, ExecSpec, LogsOptions, ManagedStop,
-    ProgressKind, PsScope, PullPolicy, StopOutcome, UpOptions,
+    parse_progress, Compose, ComposeSpec, DownOptions, ExecSpec, KillOptions, LogsOptions,
+    ManagedStop, OutputStream, ProgressKind, PsScope, PullPolicy, StopOutcome, UpOptions,
 };
 use barge_containers::parse::{ContainerHealth, ContainerLifecycle};
 use barge_containers::{colima::Colima, Docker, Error, Nerdctl};
@@ -80,7 +82,7 @@ case " $* " in
     while [ ! -f "$root/progress-seen" ]; do /bin/sleep 0.01; done
     # Even an identifier that embeds the full secret is suppressed.
     printf 'Container demo-fixture-interpolation-token-1 Starting\n' >&2
-    printf 'Container demo-api-1 Started\n'
+    printf 'Container demo-api-1 Started\r\nraw stdout without newline'
     ;;
   *' down '*) printf 'Container demo-api-1 Removed\n' >&2 ;;
   *' logs '*) printf '%s\n' '2030-01-01 api log line' ;;
@@ -115,6 +117,12 @@ esac
     options.build = true;
     options.pull = PullPolicy::Missing;
     options.remove_orphans = true;
+    options.force_recreate = true;
+    options.no_deps = true;
+    options.services = vec!["api".into(), "_worker".into()];
+    let lines = RefCell::new(Vec::new());
+    let on_output = |stream, line: &[u8]| lines.borrow_mut().push((stream, line.to_vec()));
+    options.on_output_line = Some(&on_output);
     let mut events = Vec::new();
     compose
         .up(&options, TIMEOUT, |event| {
@@ -127,6 +135,10 @@ esac
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].kind, ProgressKind::Started);
     assert_eq!(events[1].service("demo"), "api");
+    let lines = lines.into_inner();
+    assert!(lines.contains(&(OutputStream::Stderr, b" Image postgres:16 Pulling".to_vec())));
+    assert!(lines.contains(&(OutputStream::Stdout, b"raw stdout without newline".to_vec())));
+    assert_eq!(lines.len(), 4);
 
     let mut down = DownOptions::default();
     compose.down(&down, TIMEOUT).unwrap();
@@ -166,7 +178,7 @@ esac
 
     let calls = fixture.calls().unwrap();
     assert!(calls.contains("--file compose.yml --file compose.test.yml --env-file base.env --env-file local.env --profile test"));
-    assert!(calls.contains(" up --detach --build --remove-orphans --pull=missing"));
+    assert!(calls.contains(" up --detach --build --remove-orphans --force-recreate --no-deps --pull=missing api _worker"));
     assert!(calls.lines().any(|line| line.ends_with(" down")));
     assert!(calls.contains(" down --volumes --remove-orphans --timeout=5"));
     assert!(calls.contains(" logs --no-color --timestamps --tail=12 api"));
@@ -175,6 +187,280 @@ esac
     );
     assert!(!calls.contains(interpolation));
     assert!(!calls.contains("fixture-exec-token"));
+}
+
+#[test]
+fn nerdctl_rejects_no_deps_without_starting_a_client() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture.engine("engine", "exit 90").unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(&program);
+    let mut options = UpOptions::default();
+    options.no_deps = true;
+    options.services.push("api".into());
+    for engine in [
+        Nerdctl::direct().with_program(program),
+        Nerdctl::colima(colima, "vm").unwrap(),
+    ] {
+        let compose =
+            Compose::new(ComposeSpec::new(engine, "demo", vec!["compose.yml".into()])).unwrap();
+        assert!(matches!(
+            compose.up_invocation(&options, TIMEOUT),
+            Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps"
+            ))
+        ));
+        assert!(matches!(
+            compose.up(&options, TIMEOUT, |_| {}),
+            Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps"
+            ))
+        ));
+    }
+    assert!(!fixture.path("calls").exists());
+}
+
+#[test]
+fn compose_kill_and_bounded_failure_output() {
+    let fixture = Fixture::new().unwrap();
+    let docker = fixture
+        .engine(
+            "docker",
+            r#"
+case "$*" in
+  *' kill'|*' kill --signal SIGTERM worker') ;;
+  *' up'|*' down --remove-orphans')
+    /usr/bin/head -c 20000 /dev/zero
+    /usr/bin/head -c 20000 /dev/zero >&2
+    printf 'stdout fixture-secret'
+    printf 'stderr fixture-secret' >&2
+    exit 7 ;;
+  *) exit 90 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Docker::new().with_program(docker),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    compose.kill(&KillOptions::default(), TIMEOUT).unwrap();
+    let mut kill = KillOptions::default();
+    kill.signal = Some("SIGTERM".into());
+    kill.services.push("worker".into());
+    compose.kill(&kill, TIMEOUT).unwrap();
+    let mut down = DownOptions::default();
+    down.remove_orphans = true;
+    for (operation, error) in [
+        ("compose down", compose.down(&down, TIMEOUT).unwrap_err()),
+        (
+            "compose up",
+            compose
+                .up(&UpOptions::default(), TIMEOUT, |_| {})
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(!format!("{error:?} {error}").contains("fixture-secret"));
+        assert!(
+            matches!(error, Error::Failed { operation: actual, status, output: Some(_) }
+            if actual == operation && status.code() == Some(7)),
+            "{error}"
+        );
+        let Error::Failed {
+            output: Some(output),
+            ..
+        } = error
+        else {
+            return;
+        };
+        assert_eq!(output.stdout().len(), 16 * 1024);
+        assert_eq!(output.stderr().len(), 16 * 1024);
+        assert!(output.stdout().ends_with(b"stdout fixture-secret"));
+        assert!(output.stderr().ends_with(b"stderr fixture-secret"));
+    }
+}
+
+#[test]
+fn up_cancellation_reaps_the_client_and_kills_its_descendant() {
+    let fixture = Fixture::new().unwrap();
+    let docker = fixture
+        .engine(
+            "docker",
+            r#"
+/bin/sleep 30 &
+printf '%s %s\n' "$$" "$!"
+wait
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Docker::new().with_program(docker),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    let stop = AtomicBool::new(true);
+    let mut options = UpOptions::default();
+    options.stop_requested = Some(&stop);
+    assert!(matches!(
+        compose.up(&options, TIMEOUT, |_| {}),
+        Err(Error::Cancelled("compose up"))
+    ));
+    assert!(!fixture.path("calls").exists());
+
+    let pids = RefCell::new(Vec::<i32>::new());
+    let on_output = |stream, line: &[u8]| {
+        assert_eq!(stream, OutputStream::Stdout);
+        pids.borrow_mut().extend(
+            std::str::from_utf8(line)
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse::<i32>().unwrap()),
+        );
+        stop.store(true, Ordering::Relaxed);
+    };
+    stop.store(false, Ordering::Relaxed);
+    options.on_output_line = Some(&on_output);
+    assert!(matches!(
+        compose.up(&options, TIMEOUT, |_| {}),
+        Err(Error::Cancelled("compose up"))
+    ));
+    let pids = pids.into_inner();
+    assert_eq!(pids.len(), 2);
+    // SAFETY: waitpid does not write to a null status pointer. WNOHANG does
+    // not block if the child is still running.
+    let wait = unsafe { libc::waitpid(pids[0], std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(wait, -1);
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let output = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pids[1].to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8(output.stdout).unwrap();
+        if state.trim().is_empty() || state.trim().starts_with('Z') {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Compose descendant is alive: {state}"
+        );
+    }
+}
+
+#[test]
+fn up_invocation_and_followed_logs_stream_while_the_client_is_live() {
+    let fixture = Fixture::new().unwrap();
+    let docker = fixture
+        .engine(
+            "docker",
+            r#"
+case "$*" in
+  *' up --detach api') printf 'up ready\n' ;;
+  *' logs --no-color --follow api') printf 'logs ready\n' ;;
+  *) exit 90 ;;
+esac
+while [ ! -f "$root/continue" ]; do /bin/sleep 0.01; done
+while [ "$#" -gt 1 ] && [ "$1" != --env-file ]; do shift; done
+/bin/cat "$2"
+"#,
+        )
+        .unwrap();
+    let mut spec = ComposeSpec::new(
+        Docker::new().with_program(docker),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let mut interpolation = tempfile::NamedTempFile::new_in(fixture.0.path()).unwrap();
+    writeln!(interpolation, "VALUE=kept-for-client").unwrap();
+    spec.env_files.push(interpolation.path().to_path_buf());
+    let compose = Compose::new(spec).unwrap();
+    let mut up = UpOptions::default();
+    up.detached = true;
+    for invalid in ["", "--other"] {
+        up.services = vec![invalid.into()];
+        assert!(matches!(
+            compose.up_invocation(&up, TIMEOUT),
+            Err(Error::InvalidSpec(_))
+        ));
+    }
+    up.services = vec!["api".into()];
+    let mut logs = LogsOptions::default();
+    logs.follow = true;
+    logs.services = vec!["api".into()];
+    for (invocation, ready) in [
+        (compose.up_invocation(&up, TIMEOUT).unwrap(), "up ready\n"),
+        (
+            compose.logs_invocation(&logs, TIMEOUT).unwrap(),
+            "logs ready\n",
+        ),
+    ] {
+        let mut running = invocation.spawn().unwrap();
+        let mut reader = BufReader::new(running.take_stdout().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, ready);
+        assert_eq!(running.try_wait().unwrap(), None);
+        fixture.write("continue", "").unwrap();
+        let mut remaining = String::new();
+        reader.read_to_string(&mut remaining).unwrap();
+        assert_eq!(remaining, "VALUE=kept-for-client\n");
+        assert!(running.wait().unwrap().success());
+        fs::remove_file(fixture.path("continue")).unwrap();
+    }
+}
+
+#[test]
+fn fileless_ps_queries_the_project_label_and_inspects_full_ids() {
+    let fixture = Fixture::new().unwrap();
+    let docker = fixture.engine("docker", r#"
+case "$*" in
+  'ps --no-trunc --filter label=com.docker.compose.project=demo --format {{.ID}}') ;;
+  'ps --all --no-trunc --filter label=com.docker.compose.project=demo --format {{.ID}}') /bin/cat "$root/id" ;;
+  'container inspect '*) /bin/cat "$root/inspect" ;;
+  *) exit 90 ;;
+esac
+"#).unwrap();
+    let mut spec = ComposeSpec::new(Docker::new().with_program(docker), "demo", vec![]);
+    spec.working_dir = Some(fixture.path("nonexistent-project-directory"));
+    let compose = Compose::new(spec).unwrap();
+    assert!(matches!(
+        compose.up_invocation(&UpOptions::default(), TIMEOUT),
+        Err(Error::InvalidSpec(_))
+    ));
+    assert!(!fixture.path("calls").exists());
+    assert!(compose.ps(PsScope::Running, TIMEOUT).unwrap().is_empty());
+    fixture.write("id", ID).unwrap();
+    fixture.write("inspect", json!([{
+        "Id": ID, "Name": "/demo-api-1",
+        "Config": {"Labels": {"com.docker.compose.project": "demo", "com.docker.compose.service": "api"}},
+        "State": {"Status": "exited", "Running": false},
+        "NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "::", "HostPort": "8080"}], "443/tcp": null}}
+    }]).to_string()).unwrap();
+    let rows = compose.ps(PsScope::All, TIMEOUT).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ID);
+    assert_eq!(rows[0].name, "demo-api-1");
+    assert_eq!(rows[0].service, "api");
+    assert_eq!(rows[0].state.lifecycle, ContainerLifecycle::Exited);
+    assert_eq!(rows[0].ports.len(), 2);
+    assert_eq!(rows[0].ports[0].host_port, 0);
+    assert_eq!(rows[0].ports[1].host_port, 8080);
+    assert_eq!(rows[0].ports[1].host_address, "::");
+    assert!(fixture
+        .calls()
+        .unwrap()
+        .contains(&format!("container inspect {ID}")));
+    fixture.inspect_row(ID, "foreign", "exited").unwrap();
+    assert!(matches!(
+        compose.ps(PsScope::All, TIMEOUT),
+        Err(Error::InvalidOutput(_))
+    ));
 }
 
 #[test]
@@ -291,6 +577,11 @@ case "$*" in
     [ "$WORKLOAD" = 'direct fixture secret' ] || exit 91
     printf 'executed\n'
     ;;
+  *' exec -T=false --workdir /app --user 1000:1000 -e TOKEN api command')
+    [ "$TOKEN" = 'inherited fixture secret' ] || exit 93
+    IFS= read -r line || exit 94
+    printf '%s\n' "$line"
+    ;;
   *) exit 92 ;;
 esac
 "#,
@@ -299,7 +590,11 @@ esac
     let compose = Compose::new(ComposeSpec::new(
         Nerdctl::direct()
             .with_program(program)
-            .with_namespace("build"),
+            .with_namespace("build")
+            .with_env(BTreeMap::from([(
+                "TOKEN".into(),
+                "inherited fixture secret".into(),
+            )])),
         "demo",
         vec!["compose.yml".into()],
     ))
@@ -317,7 +612,76 @@ esac
         compose.exec(&request, TIMEOUT).unwrap().stdout,
         b"executed\n"
     );
-    assert!(!fixture.calls().unwrap().contains(secret));
+    request.env = Default::default();
+    request.workdir = Some("/app".into());
+    request.user = Some("1000:1000".into());
+    request.interactive = true;
+    request.tty = true;
+    for name in ["KEY=SECRET", "KEY\0", "TWO WORDS", "3TOKEN", ""] {
+        request.passthrough_env_names = vec![name.into()];
+        let error = compose.exec_invocation(&request, TIMEOUT).unwrap_err();
+        assert!(matches!(error, Error::InvalidSpec(_)));
+        assert!(!format!("{error:?} {error}").contains("SECRET"));
+    }
+    request.passthrough_env_names = vec!["TOKEN".into()];
+    let mut running = compose
+        .exec_invocation(&request, TIMEOUT)
+        .unwrap()
+        .with_piped_stdin()
+        .spawn()
+        .unwrap();
+    running
+        .take_stdin()
+        .unwrap()
+        .write_all(b"interactive input\n")
+        .unwrap();
+    let mut output = String::new();
+    running
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(running.wait().unwrap().success());
+    assert_eq!(output, "interactive input\n");
+    let calls = fixture.calls().unwrap();
+    assert!(!calls.contains(secret));
+    assert!(!calls.contains("inherited fixture secret"));
+}
+
+#[test]
+fn colima_compose_prepares_file_backed_commands_before_the_home_exists() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture.engine("colima", r#"
+[ "$COLIMA_HOME" = "$root/colima-home" ] || exit 90
+[ "$LIMA_HOME" = "$root/lima-home" ] || exit 91
+[ "$1 $2 $3 $4 $5" = 'nerdctl --profile vm -- compose' ] || exit 92
+case "$*" in
+  *'--project-directory /guest checkout --file /guest checkout/compose.yml --env-file /guest checkout/local.env up --detach') ;;
+  *) exit 93 ;;
+esac
+"#).unwrap();
+    let home = fixture.path("colima-home");
+    let colima = Colima::new(&home, "containerd")
+        .with_lima_home(fixture.path("lima-home"))
+        .with_program(program);
+    let mut spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    spec.env_files.push("local.env".into());
+    spec.working_dir = Some("/guest checkout".into());
+    let compose = Compose::new(spec).unwrap();
+    let mut options = UpOptions::default();
+    options.detached = true;
+
+    let prepare = || compose.up_invocation(&options, TIMEOUT).unwrap();
+    assert!(matches!(prepare().spawn(), Err(Error::InvalidSpec(_))));
+    assert!(!fixture.path("calls").exists());
+    let invocation = prepare();
+    assert!(!home.exists());
+    fs::create_dir(&home).unwrap();
+    assert!(invocation.status().unwrap().success());
 }
 
 #[test]
@@ -326,13 +690,20 @@ fn colima_compose_preserves_profile_and_relays_secrets_on_stdin() {
     let program = fixture.engine("colima", r#"
 [ "$1 $2 $3 $4 $5 $6 $7 $8" = 'ssh --profile vm -- sudo -n -u root' ] || exit 90
 case " $* " in
-  *' nerdctl compose '*'/guest checkout '*' exec -T --interactive=false --env WORKLOAD api command '*) ;;
-  *'/guest checkout nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) ;;
+  *'/guest checkout nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) interactive=false ;;
+  *'/guest checkout nerdctl compose '*' exec -T --env WORKLOAD api command '*) interactive=true ;;
   *) exit 91 ;;
 esac
-/bin/cat > "$root/input"
-/usr/bin/grep -aqF 'WORKLOAD=fixture-guest-secret' "$root/input" || exit 92
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 92
 printf 'executed\n'
+if "$interactive"; then
+    IFS= read -r line || exit 93
+    printf 'stdin=%s\n' "$line"
+fi
 "#).unwrap();
     let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
     let mut spec = ComposeSpec::new(
@@ -348,7 +719,164 @@ printf 'executed\n'
         compose.exec(&request, TIMEOUT).unwrap().stdout,
         b"executed\n"
     );
+    request.interactive = true;
+    let invocation = compose.exec_invocation(&request, TIMEOUT).unwrap();
+    let mut running = invocation.with_piped_stdin().spawn().unwrap();
+    let mut output = BufReader::new(running.take_stdout().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "executed\n");
+    running
+        .take_stdin()
+        .unwrap()
+        .write_all(b"live input\n")
+        .unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "stdin=live input\n");
+    assert!(running.wait().unwrap().success());
+
+    let mut input = tempfile::tempfile().unwrap();
+    input.write_all(b"skip file input\n").unwrap();
+    // The workload reads one line and closes stdin while the file has data left.
+    input.set_len(4 * 1024 * 1024).unwrap();
+    input.seek(SeekFrom::Start(5)).unwrap();
+    let output = compose
+        .exec_invocation(&request, TIMEOUT)
+        .unwrap()
+        .with_input(Some(input))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"executed\nstdin=file input\n");
     assert!(!fixture.calls().unwrap().contains("fixture-guest-secret"));
+}
+
+#[test]
+fn colima_interactive_input_prefix_respects_the_deadline() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture.engine("colima", "exec /bin/sleep 30").unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "x".repeat(256 * 1024))]).into();
+    let invocation = compose
+        .exec_invocation(&request, Duration::from_millis(200))
+        .unwrap();
+    assert!(matches!(
+        invocation.with_piped_stdin().spawn(),
+        Err(Error::Deadline("compose exec"))
+    ));
+}
+
+#[test]
+fn colima_exec_stops_streaming_regular_file_input_at_the_deadline() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "colima",
+            r#"
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 90
+printf 'ready\n'
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "fixture-guest-secret".into())]).into();
+    let input = tempfile::tempfile().unwrap();
+    let input_len = 32 * 1024 * 1024;
+    input.set_len(input_len).unwrap();
+    let mut cursor = input.try_clone().unwrap();
+    let invocation = compose
+        .exec_invocation(&request, Duration::from_secs(2))
+        .unwrap();
+
+    let started = Instant::now();
+    let mut running = invocation.with_input(Some(input)).spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(running.take_stdout().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    assert!(matches!(
+        running.wait(),
+        Err(Error::Deadline("compose exec"))
+    ));
+    assert!(started.elapsed() < TIMEOUT);
+    // A clone shares the input file offset. Eager staging would have read it
+    // all before the client started, even though it never read past the frame.
+    assert!(cursor.stream_position().unwrap() < input_len);
+}
+
+#[test]
+fn colima_exec_reports_a_failed_stdin_reader_on_a_late_wait() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "colima",
+            r#"
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 90
+if IFS= read -r unexpected; then exit 91; fi
+printf 'accepted EOF\n'
+"#,
+        )
+        .unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "fixture-guest-secret".into())]).into();
+    let timeout = Duration::from_secs(2);
+    let invocation = compose.exec_invocation(&request, timeout).unwrap();
+    // A write-only regular file forces a real read error in the feeder.
+    let input = fs::File::create(fixture.path("write-only")).unwrap();
+    let started = Instant::now();
+    let mut running = invocation.with_input(Some(input)).spawn().unwrap();
+    let mut output = String::new();
+    running
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(output, "accepted EOF\n");
+    assert!(started.elapsed() < timeout);
+
+    // Wait past the deadline only after the client has closed stdout.
+    std::thread::sleep(timeout);
+    let error = running.wait().unwrap_err();
+    assert!(
+        matches!(&error, Error::Io { operation: "compose exec", source }
+        if source.to_string() == "could not stream transport input")
+    );
+    assert!(!format!("{error:?} {error}").contains("fixture-guest-secret"));
 }
 
 #[test]
@@ -867,7 +1395,7 @@ fn environment_compose_requires_the_recorded_docker_context() {
         model(Docker::new()).unwrap(),
         "default",
         "caller",
-        up,
+        up.clone(),
         2,
         &progress
     )
@@ -876,7 +1404,7 @@ fn environment_compose_requires_the_recorded_docker_context() {
         model(Docker::new().with_context("one")).unwrap(),
         "other",
         "caller",
-        up,
+        up.clone(),
         2,
         &progress
     )

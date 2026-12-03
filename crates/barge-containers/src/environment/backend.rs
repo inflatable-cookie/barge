@@ -149,7 +149,7 @@ pub trait EnvironmentBackend {
 pub struct ComposeBackend<'progress> {
     compose: Compose,
     target: BackendTarget,
-    up: UpOptions,
+    up: UpOptions<'progress>,
     grace_secs: u32,
     progress: &'progress dyn Fn(ProgressEvent),
 }
@@ -172,13 +172,18 @@ impl<'progress> ComposeBackend<'progress> {
         compose: Compose,
         context: &str,
         source: &str,
-        up: UpOptions,
+        up: UpOptions<'progress>,
         grace_secs: u32,
         progress: &'progress dyn Fn(ProgressEvent),
     ) -> Result<Self, Error> {
         if !up.detached || up.remove_orphans {
             return Err(Error::InvalidSpec(
                 "environment Compose up must be detached and keep project orphans",
+            ));
+        }
+        if compose.environment_spec().files.is_empty() {
+            return Err(Error::InvalidSpec(
+                "environment Compose needs explicit files",
             ));
         }
         let engine = match &compose.environment_spec().target {

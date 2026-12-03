@@ -245,6 +245,6 @@ fn check_status(status: ExitStatus, operation: &'static str) -> Result<(), Error
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Failed { operation, status })
+        Err(Error::failed(operation, status))
     }
 }

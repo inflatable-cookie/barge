@@ -237,7 +237,7 @@ impl Compose {
     pub(super) fn clear_name_conflict(
         &self,
         conflict: &NameConflict,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<bool, Error> {
         const STALE_CONTAINER_GRACE_SECS: u32 = 10;
         let Some(container) = self.current_container(&conflict.id, budget)? else {
@@ -267,7 +267,7 @@ impl Compose {
         Ok(())
     }
 
-    fn active_project_ids(&self, budget: Budget) -> Result<BTreeSet<String>, Error> {
+    fn active_project_ids(&self, budget: Budget<'_>) -> Result<BTreeSet<String>, Error> {
         let ids = self.project_ids(budget)?;
         let containers = self.inspect_ids(&ids.iter().map(String::as_str).collect(), budget)?;
         for container in &containers {
@@ -283,7 +283,7 @@ impl Compose {
     pub(super) fn current_container(
         &self,
         id: &str,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<Option<InspectedContainer>, Error> {
         match self.inspect_ids(&BTreeSet::from([id]), budget) {
             Ok(mut rows) => Ok(rows.pop()),
@@ -296,7 +296,7 @@ impl Compose {
         &self,
         container: &InspectedContainer,
         grace_secs: u32,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<(), Error> {
         let id = container.id.as_str();
         if is_active(container) {
@@ -304,7 +304,7 @@ impl Compose {
             let grace = grace_secs.to_string();
             let status = self
                 .runtime(&["stop", "--time", &grace, id], budget, OP)?
-                .status()?;
+                .status_until(budget.stop_requested)?;
             if !status.success() {
                 let Some(current) = self.current_container(id, budget)? else {
                     return Ok(());
@@ -317,14 +317,16 @@ impl Compose {
         const OP: &str = "remove retained Compose container";
         // Native stop records the operator stop for restart policies. Plain rm
         // also refuses if a concurrent writer started the ID again.
-        let status = self.runtime(&["rm", id], budget, OP)?.status()?;
+        let status = self
+            .runtime(&["rm", id], budget, OP)?
+            .status_until(budget.stop_requested)?;
         if !status.success() && !self.project_ids(budget)?.contains(id) {
             return Ok(());
         }
         require_success(OP, status)
     }
 
-    fn volume_is_present(&self, name: &str, budget: Budget) -> Result<bool, Error> {
+    fn volume_is_present(&self, name: &str, budget: Budget<'_>) -> Result<bool, Error> {
         const OP: &str = "list retained Compose volumes";
         let output = checked_output(self.runtime(&["volume", "ls", "--quiet"], budget, OP)?, OP)?;
         let names = std::str::from_utf8(&output.stdout)

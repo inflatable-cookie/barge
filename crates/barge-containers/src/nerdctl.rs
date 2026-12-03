@@ -428,12 +428,25 @@ impl Nerdctl {
         mut request: TransportSpec,
     ) -> Result<Invocation, Error> {
         if let NerdctlTransport::Colima { colima, profile } = &self.transport {
-            // Colima's nerdctl wrapper forwards some host variables as sudo
-            // argv and drops the rest. Run the same rootful engine through
-            // the VM transport, which sends overrides on private stdin.
-            request.argv.insert(0, OsString::from("nerdctl"));
-            request.user = Some("root".to_owned());
-            return ColimaTransport::new(colima, profile, None)?.prepare(&request);
+            if !request.env.0.is_empty() || request.workdir.is_some() {
+                // The wrapper drops ordinary overrides and puts prefixed ones
+                // into sudo argv. Use the VM transport for private environment
+                // input or a guest cwd requested by a native engine operation.
+                request.argv.insert(0, OsString::from("nerdctl"));
+                request.user = Some("root".to_owned());
+                return ColimaTransport::new(colima, profile, None)?.prepare_deferred(&request);
+            }
+            let mut command = colima_nerdctl_command(colima, profile);
+            command.args(request.argv);
+            // The wrapper copies these inherited entries into guest argv.
+            for (key, _) in std::env::vars_os() {
+                let bytes = key.as_encoded_bytes();
+                if bytes.starts_with(b"CONTAINERD_") || bytes.starts_with(b"NERDCTL_") {
+                    command.env_remove(key);
+                }
+            }
+            return Ok(Invocation::new(command, request.operation, request.timeout)
+                .require_colima_home(colima.home().to_path_buf()));
         }
         let mut command = self.base_command()?;
         command
@@ -485,11 +498,7 @@ impl Nerdctl {
                         "Colima home is not an existing directory",
                     ));
                 }
-                let mut command = colima.colima_command();
-                command
-                    .args(["nerdctl", "--profile", profile, "--"])
-                    .env("SSH_ASKPASS_REQUIRE", "never");
-                Ok(command)
+                Ok(colima_nerdctl_command(colima, profile))
             }
         }
     }
@@ -524,6 +533,14 @@ impl Nerdctl {
         require_success(operation, output.status)?;
         String::from_utf8(output.stdout).map_err(|_| Error::InvalidOutput("invalid engine output"))
     }
+}
+
+fn colima_nerdctl_command(colima: &Colima, profile: &str) -> Command {
+    let mut command = colima.colima_command();
+    command
+        .args(["nerdctl", "--profile", profile, "--"])
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    command
 }
 
 impl Engine for Nerdctl {
@@ -610,17 +627,11 @@ impl Engine for Nerdctl {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if EngineAbsence::observed_in(&stdout, &stderr).is_some() {
-            return Err(Error::Failed {
-                operation,
-                status: output.status,
-            });
+            return Err(Error::failed(operation, output.status));
         }
         match output.status.code() {
             Some(1) => Ok(false),
-            _ => Err(Error::Failed {
-                operation,
-                status: output.status,
-            }),
+            _ => Err(Error::failed(operation, output.status)),
         }
     }
 

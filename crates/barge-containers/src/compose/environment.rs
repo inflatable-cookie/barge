@@ -22,7 +22,7 @@ impl Compose {
 
     pub(crate) fn environment_up(
         &self,
-        options: &UpOptions,
+        options: &UpOptions<'_>,
         mode: ApplyMode,
         timeout: Duration,
         progress: &dyn Fn(ProgressEvent),
@@ -132,7 +132,7 @@ impl Compose {
     fn verify_container(
         &self,
         resource: &Resource,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<Option<InspectedContainer>, Error> {
         if resource.kind != ResourceKind::Container
             || parse_full_container_id(&resource.id).as_deref() != Some(&resource.id)
@@ -154,7 +154,11 @@ impl Compose {
         Ok(current)
     }
 
-    fn project_objects(&self, kind: ResourceKind, budget: Budget) -> Result<Vec<String>, Error> {
+    fn project_objects(
+        &self,
+        kind: ResourceKind,
+        budget: Budget<'_>,
+    ) -> Result<Vec<String>, Error> {
         const OP: &str = "list environment networks or volumes";
         let filter = format!("label={COMPOSE_PROJECT_LABEL}={}", self.spec.project);
         let by_name = self.networks_listed_by_name(kind);
@@ -192,7 +196,7 @@ impl Compose {
         kind: ResourceKind,
         lookup: &str,
         by_name: bool,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<Resource, Error> {
         const OP: &str = "inspect environment network or volume";
         validate_name(lookup)?;

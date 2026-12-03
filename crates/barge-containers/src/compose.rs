@@ -14,18 +14,25 @@ mod teardown;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
-use std::process::{ExitStatus, Output};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use crate::cli_support::{has_nul, require_success, validate_argv, validate_label, validate_name};
+use crate::cli_support::{has_nul, validate_argv, validate_label, validate_name};
 use crate::parse::COMPOSE_PROJECT_LABEL;
+use crate::process::check_cancelled;
 use crate::transport::TransportSpec;
-use crate::{Docker, Environment, Error, Invocation, Nerdctl};
+use crate::{Docker, Environment, Error, FailureOutput, Invocation, Nerdctl};
 
+pub use crate::process::OutputStream;
 pub use inventory::{ComposeContainer, ComposePort, PsScope};
 pub use progress::{parse_progress, ProgressEvent, ProgressKind};
 pub use teardown::{ManagedStop, StopOutcome};
+
+const UP: &str = "compose up";
+const LOGS: &str = "compose logs";
 
 /// Engine and target used for Compose and its underlying runtime commands.
 #[derive(Clone, Debug)]
@@ -55,7 +62,8 @@ impl From<Nerdctl> for ComposeTarget {
 pub struct ComposeSpec {
     /// Explicit Compose project name.
     pub project: String,
-    /// Ordered Compose files. Paths must be readable by the Compose client.
+    /// Ordered Compose files, readable by the client. An empty list supports
+    /// engine-level inventory through [`Compose::ps`].
     pub files: Vec<PathBuf>,
     /// Working directory of the Compose client, inside the VM for Colima.
     pub working_dir: Option<PathBuf>,
@@ -119,9 +127,9 @@ impl PullPolicy {
 }
 
 /// Options for starting a project.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
-pub struct UpOptions {
+pub struct UpOptions<'observer> {
     /// Leave services running when the Compose client exits.
     pub detached: bool,
     /// Build images before starting containers.
@@ -130,6 +138,36 @@ pub struct UpOptions {
     pub pull: PullPolicy,
     /// Remove containers whose services are absent from the model.
     pub remove_orphans: bool,
+    /// Recreate containers even when their configuration is unchanged.
+    pub force_recreate: bool,
+    /// Skip dependencies on Docker. Preparing a nerdctl activation with this
+    /// option returns [`Error::InvalidSpec`].
+    pub no_deps: bool,
+    /// Select services. An empty list selects the project.
+    pub services: Vec<String>,
+    /// Observe raw lines during [`Compose::up`]. The callback runs synchronously
+    /// and should return promptly. Output may contain workload data.
+    pub on_output_line: Option<&'observer OutputLineCallback<'observer>>,
+    /// Cancel [`Compose::up`] and reap the client process group when set.
+    pub stop_requested: Option<&'observer AtomicBool>,
+}
+
+/// A raw Compose line without its terminator. Lines over 16 KiB are skipped.
+pub type OutputLineCallback<'observer> = dyn Fn(OutputStream, &[u8]) + 'observer;
+
+impl fmt::Debug for UpOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpOptions")
+            .field("detached", &self.detached)
+            .field("build", &self.build)
+            .field("pull", &self.pull)
+            .field("remove_orphans", &self.remove_orphans)
+            .field("force_recreate", &self.force_recreate)
+            .field("no_deps", &self.no_deps)
+            .field("services", &self.services)
+            .field("stop_requested", &self.stop_requested)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Options for dismantling a project.
@@ -144,7 +182,7 @@ pub struct DownOptions {
     pub grace_secs: Option<u32>,
 }
 
-/// Options for reading a snapshot of service logs.
+/// Options for reading service logs.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct LogsOptions {
@@ -154,9 +192,21 @@ pub struct LogsOptions {
     pub services: Vec<String>,
     /// Include engine timestamps.
     pub timestamps: bool,
+    /// Continue reading logs as they arrive, up to the invocation deadline.
+    pub follow: bool,
 }
 
-/// A non-interactive exec in a Compose service.
+/// Options for a Compose kill, defaulting to SIGKILL for the project.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct KillOptions {
+    /// Engine signal name or number. The default is SIGKILL.
+    pub signal: Option<String>,
+    /// Select services. An empty list selects the project.
+    pub services: Vec<String>,
+}
+
+/// An exec in a Compose service, non-interactive by default.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ExecSpec {
@@ -166,6 +216,16 @@ pub struct ExecSpec {
     pub argv: Vec<OsString>,
     /// Workload environment overrides. Compose argv carries only the keys.
     pub env: Environment,
+    /// Working directory inside the container.
+    pub workdir: Option<PathBuf>,
+    /// Container user or UID, optionally with a group or GID.
+    pub user: Option<String>,
+    /// Keep the container's stdin open. Configure client input on the invocation.
+    pub interactive: bool,
+    /// Request a container pseudo-terminal. Some engines require terminal input.
+    pub tty: bool,
+    /// Resolve these names from the client environment. Values stay out of argv.
+    pub passthrough_env_names: Vec<String>,
 }
 
 impl ExecSpec {
@@ -175,6 +235,11 @@ impl ExecSpec {
             service: service.into(),
             argv,
             env: Environment::default(),
+            workdir: None,
+            user: None,
+            interactive: false,
+            tty: false,
+            passthrough_env_names: Vec::new(),
         }
     }
 }
@@ -199,13 +264,12 @@ impl Compose {
         {
             return Err(Error::InvalidSpec("invalid Compose project name"));
         }
-        if spec.files.is_empty()
-            || spec
-                .files
-                .iter()
-                .chain(&spec.env_files)
-                .chain(&spec.working_dir)
-                .any(|path| path.as_os_str().is_empty() || has_nul(path.as_os_str()))
+        if spec
+            .files
+            .iter()
+            .chain(&spec.env_files)
+            .chain(&spec.working_dir)
+            .any(|path| path.as_os_str().is_empty() || has_nul(path.as_os_str()))
             || spec
                 .files
                 .iter()
@@ -243,7 +307,7 @@ impl Compose {
     /// same deadline.
     pub fn up(
         &self,
-        options: &UpOptions,
+        options: &UpOptions<'_>,
         timeout: Duration,
         mut progress: impl FnMut(ProgressEvent),
     ) -> Result<(), Error> {
@@ -252,33 +316,83 @@ impl Compose {
 
     fn up_inner(
         &self,
-        options: &UpOptions,
+        options: &UpOptions<'_>,
         mode: UpMode,
         timeout: Duration,
         progress: &mut impl FnMut(ProgressEvent),
     ) -> Result<(), Error> {
-        const OP: &str = "compose up";
-        let budget = Budget::new(timeout, OP)?;
+        let budget = Budget::new(timeout, UP)?.with_stop(options.stop_requested);
+        let args = self.up_arguments(options, mode)?;
+        let (output, conflict) =
+            self.observe(&args, budget, UP, progress, options.on_output_line)?;
+        // nerdctl 2.3.1 can leave a container in the name store when recreating
+        // a service. An environment apply limits destructive recovery to
+        // objects verified by its admission inventory. A conflict reported
+        // after that inventory can name an object outside it.
+        if !output.status.success() && self.is_nerdctl() && mode == UpMode::Standalone {
+            if let Some(conflict) = conflict {
+                if self.clear_name_conflict(&conflict, budget)? {
+                    let (output, _) =
+                        self.observe(&args, budget, UP, progress, options.on_output_line)?;
+                    return command_result(output, UP).map(drop);
+                }
+            }
+        }
+        command_result(output, UP).map(drop)
+    }
+
+    /// Prepare one activation attempt. Keep caller-owned files alive until
+    /// the invocation's process has been reaped. The caller manages streaming,
+    /// cancellation and any retry when using this entry point.
+    pub fn up_invocation(
+        &self,
+        options: &UpOptions<'_>,
+        timeout: Duration,
+    ) -> Result<Invocation, Error> {
+        let args = self.up_arguments(options, UpMode::Standalone)?;
+        self.compose(&args, &self.spec.env, Budget::new(timeout, UP)?, UP)
+    }
+
+    fn up_arguments(&self, options: &UpOptions<'_>, mode: UpMode) -> Result<Vec<OsString>, Error> {
+        // nerdctl 2.3.1 has no up --no-deps and follows dependencies even
+        // when services are selected explicitly.
+        if options.no_deps && self.is_nerdctl() {
+            return Err(Error::InvalidSpec(
+                "nerdctl Compose up does not support --no-deps",
+            ));
+        }
+        if mode == UpMode::Preserve && options.force_recreate {
+            return Err(Error::InvalidSpec(
+                "cannot force recreation in preserve mode",
+            ));
+        }
         let mut args = vec![OsString::from("up")];
         flag(&mut args, options.detached, "--detach");
         flag(&mut args, options.build, "--build");
         flag(&mut args, options.remove_orphans, "--remove-orphans");
         flag(&mut args, mode == UpMode::Preserve, "--no-recreate");
+        flag(&mut args, options.force_recreate, "--force-recreate");
+        flag(&mut args, options.no_deps, "--no-deps");
         args.extend(options.pull.flag().map(OsString::from));
-        let (status, conflict) = self.observe(&args, budget, OP, progress)?;
-        // nerdctl 2.3.1 can leave a container in the name store when recreating
-        // a service. An environment apply limits destructive recovery to
-        // objects verified by its admission inventory. A conflict reported
-        // after that inventory can name an object outside it.
-        if !status.success() && self.is_nerdctl() && mode == UpMode::Standalone {
-            if let Some(conflict) = conflict {
-                if self.clear_name_conflict(&conflict, budget)? {
-                    let (status, _) = self.observe(&args, budget, OP, progress)?;
-                    return require_success(OP, status);
-                }
-            }
+        append_services(&mut args, &options.services)?;
+        Ok(args)
+    }
+
+    /// Signal service containers immediately. Call [`Self::down`] afterwards
+    /// to remove the project resources.
+    pub fn kill(&self, options: &KillOptions, timeout: Duration) -> Result<(), Error> {
+        const OP: &str = "compose kill";
+        let mut args = vec!["kill".into()];
+        if let Some(signal) = &options.signal {
+            validate_name(signal)?;
+            args.extend(["--signal".into(), signal.into()]);
         }
-        require_success(OP, status)
+        append_services(&mut args, &options.services)?;
+        checked_output(
+            self.compose(&args, &self.spec.env, Budget::new(timeout, OP)?, OP)?,
+            OP,
+        )
+        .map(drop)
     }
 
     /// Remove project resources with an optional stop grace.
@@ -302,57 +416,100 @@ impl Compose {
             if self.is_nerdctl() {
                 // nerdctl 2.3.1 supports --timeout on stop, but not on down.
                 let stop = ["stop".into(), format!("--timeout={grace}").into()];
-                let (status, _) = self.observe(&stop, budget, "compose stop", &mut progress)?;
-                require_success("compose stop", status)?;
+                let (output, _) =
+                    self.observe(&stop, budget, "compose stop", &mut progress, None)?;
+                command_result(output, "compose stop")?;
             } else {
                 args.push(format!("--timeout={grace}").into());
             }
         }
-        let (status, _) = self.observe(&args, budget, OP, &mut progress)?;
-        require_success(OP, status)
+        let (output, _) = self.observe(&args, budget, OP, &mut progress, None)?;
+        command_result(output, OP).map(drop)
     }
 
     /// Read service logs. Successful output is raw workload data.
     pub fn logs(&self, options: &LogsOptions, timeout: Duration) -> Result<Output, Error> {
-        const OP: &str = "compose logs";
+        checked_output(self.logs_invocation(options, timeout)?, LOGS)
+    }
+
+    /// Prepare a log reader. Spawn it to stream raw output as it arrives.
+    pub fn logs_invocation(
+        &self,
+        options: &LogsOptions,
+        timeout: Duration,
+    ) -> Result<Invocation, Error> {
         let mut args = vec![OsString::from("logs"), "--no-color".into()];
         flag(&mut args, options.timestamps, "--timestamps");
+        flag(&mut args, options.follow, "--follow");
         if let Some(tail) = options.tail {
             args.push(format!("--tail={tail}").into());
         }
-        for service in &options.services {
-            validate_name(service)?;
-            args.push(service.into());
-        }
-        checked_output(
-            self.compose(&args, &self.spec.env, Budget::new(timeout, OP)?, OP)?,
-            OP,
-        )
+        append_services(&mut args, &options.services)?;
+        self.compose(&args, &self.spec.env, Budget::new(timeout, LOGS)?, LOGS)
     }
 
-    /// Prepare a non-interactive exec. Raw subprocess output may contain
-    /// workload data.
+    /// Prepare an exec. For interactive input use [`Invocation::with_piped_stdin`]
+    /// or supply an input file or terminal with [`Invocation::with_input`].
+    /// With inline Colima values, use a pipe or regular file so the private
+    /// environment frame can precede the workload input.
     pub fn exec_invocation(
         &self,
         request: &ExecSpec,
         timeout: Duration,
     ) -> Result<Invocation, Error> {
         const OP: &str = "compose exec";
-        validate_name(&request.service)?;
+        validate_service(&request.service)?;
         if request.argv.first().is_none_or(|arg| arg.is_empty()) {
             return Err(Error::InvalidSpec("Compose exec needs a command"));
         }
         validate_argv(&request.argv)?;
         validate_env(&request.env)?;
-        let mut args = vec!["exec".into(), "-T".into(), "--interactive=false".into()];
+        let mut args = vec![
+            "exec".into(),
+            if request.tty { "-T=false" } else { "-T" }.into(),
+        ];
+        flag(&mut args, !request.interactive, "--interactive=false");
+        if let Some(dir) = &request.workdir {
+            if dir.as_os_str().is_empty() || has_nul(dir.as_os_str()) {
+                return Err(Error::InvalidSpec("invalid Compose exec working directory"));
+            }
+            args.extend(["--workdir".into(), dir.as_os_str().into()]);
+        }
+        if let Some(user) = &request.user {
+            if user.is_empty() || user.contains('\0') {
+                return Err(Error::InvalidSpec("invalid Compose exec user"));
+            }
+            args.extend(["--user".into(), user.into()]);
+        }
+        let mut env = self.spec.env.clone();
+        env.0.extend(request.env.0.clone());
+        for key in &request.passthrough_env_names {
+            if !valid_env_name(key) {
+                return Err(Error::InvalidSpec("invalid Compose exec environment name"));
+            }
+            args.extend(["-e".into(), key.into()]);
+            if self.is_colima() && !env.0.contains_key(key) {
+                match std::env::var(key) {
+                    Ok(value) => {
+                        env.0.insert(key.clone(), value);
+                    }
+                    Err(std::env::VarError::NotPresent) => (),
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(Error::InvalidSpec(
+                            "Colima exec environment values must be UTF-8",
+                        ));
+                    }
+                }
+            }
+        }
         for key in request.env.0.keys() {
             // Both engines resolve a bare --env key from process environment.
-            args.extend(["--env".into(), key.into()]);
+            if !request.passthrough_env_names.contains(key) {
+                args.extend(["--env".into(), key.into()]);
+            }
         }
         args.push(request.service.clone().into());
         args.extend(request.argv.iter().cloned());
-        let mut env = self.spec.env.clone();
-        env.0.extend(request.env.0.clone());
         self.compose(&args, &env, Budget::new(timeout, OP)?, OP)
     }
 
@@ -365,9 +522,12 @@ impl Compose {
         &self,
         args: &[OsString],
         env: &Environment,
-        budget: Budget,
+        budget: Budget<'_>,
         operation: &'static str,
     ) -> Result<Invocation, Error> {
+        if self.spec.files.is_empty() {
+            return Err(Error::InvalidSpec("Compose command needs explicit files"));
+        }
         let mut command = vec![
             "compose".into(),
             "--project-name".into(),
@@ -376,28 +536,47 @@ impl Compose {
         if !self.is_nerdctl() {
             command.push("--ansi=never".into());
         }
+        let workdir = self.spec.working_dir.as_deref();
+        // The Colima wrapper cannot chdir inside the guest before exec. Give
+        // Compose the guest project directory and resolve its explicit inputs.
+        let guest_dir = workdir.filter(|_| self.is_colima() && env.0.is_empty());
+        if let Some(dir) = guest_dir {
+            command.extend(["--project-directory".into(), dir.as_os_str().into()]);
+        }
         for file in &self.spec.files {
-            command.extend(["--file".into(), file.as_os_str().into()]);
+            command.extend(["--file".into(), compose_path(file, guest_dir)]);
         }
         for file in &self.spec.env_files {
-            command.extend(["--env-file".into(), file.as_os_str().into()]);
+            command.extend(["--env-file".into(), compose_path(file, guest_dir)]);
         }
         for profile in &self.spec.profiles {
             command.extend(["--profile".into(), profile.into()]);
         }
         command.extend_from_slice(args);
-        self.prepare(command, env.clone(), budget, operation)
+        self.prepare(
+            command,
+            env.clone(),
+            workdir.filter(|_| guest_dir.is_none()),
+            budget,
+            operation,
+        )
     }
 
     fn runtime(
         &self,
         args: &[&str],
-        budget: Budget,
+        budget: Budget<'_>,
         operation: &'static str,
     ) -> Result<Invocation, Error> {
+        let (env, workdir) = if self.spec.files.is_empty() {
+            (Environment::default(), None)
+        } else {
+            (self.spec.env.clone(), self.spec.working_dir.as_deref())
+        };
         self.prepare(
             args.iter().map(OsString::from).collect(),
-            self.spec.env.clone(),
+            env,
+            workdir,
             budget,
             operation,
         )
@@ -407,7 +586,8 @@ impl Compose {
         &self,
         args: Vec<OsString>,
         env: Environment,
-        budget: Budget,
+        workdir: Option<&Path>,
+        budget: Budget<'_>,
         operation: &'static str,
     ) -> Result<Invocation, Error> {
         let timeout = budget.remaining()?;
@@ -418,14 +598,14 @@ impl Compose {
                     .args(args)
                     .envs(&env.0)
                     .env("SSH_ASKPASS_REQUIRE", "never");
-                if let Some(dir) = &self.spec.working_dir {
+                if let Some(dir) = workdir {
                     command.current_dir(dir);
                 }
                 Ok(Invocation::new(command, operation, timeout))
             }
             ComposeTarget::Nerdctl(engine) => {
                 let mut request = TransportSpec::new(args, timeout, operation);
-                request.workdir.clone_from(&self.spec.working_dir);
+                request.workdir = workdir.map(Path::to_path_buf);
                 request.env = env;
                 engine.prepare_compose_command(request)
             }
@@ -435,19 +615,26 @@ impl Compose {
     fn observe(
         &self,
         args: &[OsString],
-        budget: Budget,
+        budget: Budget<'_>,
         operation: &'static str,
         progress: &mut impl FnMut(ProgressEvent),
-    ) -> Result<(ExitStatus, Option<progress::NameConflict>), Error> {
-        let mut observer = progress::Observer::new(&self.spec.env, progress);
+        raw: Option<&OutputLineCallback<'_>>,
+    ) -> Result<(Output, Option<progress::NameConflict>), Error> {
+        let mut observer = progress::Observer::new(&self.spec.env, progress, raw);
         let status = self
             .compose(args, &self.spec.env, budget, operation)?
-            .observe_output(|chunk| observer.accept(chunk))?;
-        Ok((status, observer.finish()))
+            .observe_output(budget.stop_requested, |stream, chunk| {
+                observer.accept(stream, chunk)
+            })?;
+        Ok(observer.finish(status))
     }
 
     fn is_nerdctl(&self) -> bool {
         matches!(self.spec.target, ComposeTarget::Nerdctl(_))
+    }
+
+    fn is_colima(&self) -> bool {
+        matches!(&self.spec.target, ComposeTarget::Nerdctl(engine) if engine.colima_profile().is_some())
     }
 }
 
@@ -459,25 +646,69 @@ enum UpMode {
 }
 
 fn checked_output(invocation: Invocation, operation: &'static str) -> Result<Output, Error> {
-    let output = invocation.output()?;
-    require_success(operation, output.status)?;
-    Ok(output)
+    command_result(invocation.capture_with_failure_tail(None)?, operation)
+}
+
+fn command_result(output: Output, operation: &'static str) -> Result<Output, Error> {
+    if output.status.success() {
+        return Ok(output);
+    }
+    Err(Error::Failed {
+        operation,
+        status: output.status,
+        output: Some(FailureOutput {
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }),
+    })
+}
+
+fn append_services(args: &mut Vec<OsString>, services: &[String]) -> Result<(), Error> {
+    for service in services {
+        validate_service(service)?;
+        args.push(service.into());
+    }
+    Ok(())
+}
+
+fn validate_service(service: &str) -> Result<(), Error> {
+    if service.is_empty()
+        || service.starts_with('-')
+        || !service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    {
+        return Err(Error::InvalidSpec("invalid Compose service name"));
+    }
+    Ok(())
+}
+
+fn compose_path(path: &Path, guest_dir: Option<&Path>) -> OsString {
+    guest_dir.map_or_else(
+        || path.as_os_str().into(),
+        |dir| dir.join(path).into_os_string(),
+    )
 }
 
 fn validate_env(env: &Environment) -> Result<(), Error> {
-    if env.0.iter().any(|(name, value)| {
-        let mut bytes = name.bytes();
-        !bytes
-            .next()
-            .is_some_and(|byte| byte == b'_' || byte.is_ascii_alphabetic())
-            || !bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
-            || value.contains('\0')
-    }) {
+    if env
+        .0
+        .iter()
+        .any(|(name, value)| !valid_env_name(name) || value.contains('\0'))
+    {
         return Err(Error::InvalidSpec(
             "Compose needs portable environment names and NUL-free values",
         ));
     }
     Ok(())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
 fn flag(args: &mut Vec<OsString>, enabled: bool, name: &str) {
@@ -487,12 +718,13 @@ fn flag(args: &mut Vec<OsString>, enabled: bool, name: &str) {
 }
 
 #[derive(Clone, Copy)]
-struct Budget {
+struct Budget<'cancel> {
     deadline: Instant,
     operation: &'static str,
+    stop_requested: Option<&'cancel AtomicBool>,
 }
 
-impl Budget {
+impl<'cancel> Budget<'cancel> {
     fn new(timeout: Duration, operation: &'static str) -> Result<Self, Error> {
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -500,15 +732,35 @@ impl Budget {
         Ok(Self {
             deadline,
             operation,
+            stop_requested: None,
         })
     }
 
+    fn with_stop(self, stop_requested: Option<&'cancel AtomicBool>) -> Self {
+        Self {
+            stop_requested,
+            ..self
+        }
+    }
+
     fn remaining(self) -> Result<Duration, Error> {
+        check_cancelled(self.stop_requested, self.operation)?;
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::Deadline(self.operation));
         }
         Ok(remaining)
+    }
+
+    fn checked_output(
+        self,
+        invocation: Invocation,
+        operation: &'static str,
+    ) -> Result<Output, Error> {
+        command_result(
+            invocation.capture_with_failure_tail(self.stop_requested)?,
+            operation,
+        )
     }
 
     fn capped(self, timeout: Duration) -> Result<Self, Error> {

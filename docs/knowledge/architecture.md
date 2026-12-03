@@ -275,8 +275,17 @@ Oxide consumers have no dependency on it. Barged supplies mount selection,
 credentials and run lifecycle policy, including verification that cancelled
 containers are gone.
 
-The `compose` module runs caller-supplied Compose files on Docker and nerdctl,
-with typed progress and inventory, bounded exec, managed stop and retained-resource removal.
+The `compose` module runs caller-supplied Compose files on Docker and nerdctl.
+It can inventory an existing project by engine labels after those files are
+gone. Callers can stream raw activation and log output and keep interpolation
+files in their own custody until the client process is reaped. Compose command
+failures retain bounded stream tails as raw workload data outside diagnostics.
+Docker supports dependency-free activation. Barge refuses `no_deps` before
+launching nerdctl, whose 2.3.1 `up` always follows service dependencies.
+Colima uses its nerdctl wrapper for file-backed operations. Inline environment
+values travel through the private guest relay, ahead of piped or regular-file
+workload input on interactive exec. File input streams under the client
+deadline, and reader failures are reported even when the client accepts EOF.
 
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the
@@ -536,8 +545,9 @@ controls the local client group for signalling and teardown.
 Effigy never runs `colima` or `limactl` itself; its custody layer runs above
 this transport.
 
-Every Barge subprocess keeps secrets out of argv and diagnostics, uses bounded
-deadlines, runs non-interactively and tears down its process group cleanly.
+Barge subprocesses keep secrets out of argv and diagnostics, use bounded
+deadlines and tear down their process groups cleanly. They run non-interactively
+by default. Compose exec lets the caller request interactive input or a terminal.
 
 ## Later
 

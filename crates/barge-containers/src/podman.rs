@@ -436,7 +436,7 @@ impl Engine for Podman {
         match status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(Error::Failed { operation, status }),
+            _ => Err(Error::failed(operation, status)),
         }
     }
 
@@ -481,7 +481,7 @@ fn require_success(operation: &'static str, status: ExitStatus) -> Result<(), Er
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Failed { operation, status })
+        Err(Error::failed(operation, status))
     }
 }
 

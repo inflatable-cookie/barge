@@ -194,7 +194,7 @@ pub(crate) fn require_success(operation: &'static str, status: ExitStatus) -> Re
     if status.success() {
         Ok(())
     } else {
-        Err(Error::Failed { operation, status })
+        Err(Error::failed(operation, status))
     }
 }
 

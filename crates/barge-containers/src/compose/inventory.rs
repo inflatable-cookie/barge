@@ -87,10 +87,14 @@ enum Listing {
 }
 
 impl Compose {
-    /// Read container rows from the project's Compose model.
+    /// Read container rows from the project's Compose model, or query the
+    /// engine by project label when no files were supplied.
     pub fn ps(&self, scope: PsScope, timeout: Duration) -> Result<Vec<ComposeContainer>, Error> {
         const OP: &str = "compose ps";
         let budget = Budget::new(timeout, OP)?;
+        if self.spec.files.is_empty() {
+            return self.ps_by_project(scope, budget);
+        }
         let mut args = vec!["ps".into(), "--format=json".into()];
         if scope == PsScope::All {
             args.push("--all".into());
@@ -161,25 +165,67 @@ impl Compose {
             .collect()
     }
 
-    pub(super) fn project_ids(&self, budget: Budget) -> Result<BTreeSet<String>, Error> {
+    fn ps_by_project(
+        &self,
+        scope: PsScope,
+        budget: Budget<'_>,
+    ) -> Result<Vec<ComposeContainer>, Error> {
+        let ids = self.list_project_ids(scope, budget)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = ids.iter().map(String::as_str).collect();
+        let output = self.inspect_output(&ids, budget)?;
+        let rows = self.decode_inspect(&output, &ids)?;
+        let network: Vec<InspectNetwork> = serde_json::from_slice(&output)
+            .map_err(|_| Error::InvalidOutput("invalid Compose inspect ports"))?;
+        rows.into_iter()
+            .zip(network)
+            .map(|(row, network)| {
+                if row.labels.get(COMPOSE_PROJECT_LABEL) != Some(&self.spec.project) {
+                    return Err(Error::InvalidOutput(
+                        "Compose inventory returned a foreign project",
+                    ));
+                }
+                let service = row
+                    .service
+                    .ok_or(Error::InvalidOutput("Compose container service is missing"))?;
+                // nerdctl 2.3.1 reports an empty status for never-started containers.
+                let mut state: ContainerStatus = if row.status.is_empty() {
+                    "created".into()
+                } else {
+                    row.status.into()
+                };
+                state.health = row.health;
+                Ok(ComposeContainer {
+                    id: row.id,
+                    name: row.name,
+                    service,
+                    state,
+                    labels: row.labels,
+                    ports: network.ports()?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn project_ids(&self, budget: Budget<'_>) -> Result<BTreeSet<String>, Error> {
+        self.list_project_ids(PsScope::All, budget)
+    }
+
+    fn list_project_ids(
+        &self,
+        scope: PsScope,
+        budget: Budget<'_>,
+    ) -> Result<BTreeSet<String>, Error> {
         const OP: &str = "list Compose project IDs";
         let filter = format!("label={COMPOSE_PROJECT_LABEL}={}", self.spec.project);
-        let output = checked_output(
-            self.runtime(
-                &[
-                    "ps",
-                    "--all",
-                    "--no-trunc",
-                    "--filter",
-                    &filter,
-                    "--format",
-                    "{{.ID}}",
-                ],
-                budget,
-                OP,
-            )?,
-            OP,
-        )?;
+        let mut args = vec!["ps"];
+        if scope == PsScope::All {
+            args.push("--all");
+        }
+        args.extend(["--no-trunc", "--filter", &filter, "--format", "{{.ID}}"]);
+        let output = budget.checked_output(self.runtime(&args, budget, OP)?, OP)?;
         std::str::from_utf8(&output.stdout)
             .map_err(|_| Error::InvalidOutput("invalid Compose project ID listing"))?
             .lines()
@@ -195,21 +241,34 @@ impl Compose {
     pub(super) fn inspect_ids(
         &self,
         ids: &BTreeSet<&str>,
-        budget: Budget,
+        budget: Budget<'_>,
     ) -> Result<Vec<InspectedContainer>, Error> {
-        const OP: &str = "inspect Compose containers";
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        self.decode_inspect(&self.inspect_output(ids, budget)?, ids)
+    }
+
+    fn inspect_output(&self, ids: &BTreeSet<&str>, budget: Budget<'_>) -> Result<Vec<u8>, Error> {
+        const OP: &str = "inspect Compose containers";
         let mut args = vec!["container", "inspect"];
         args.extend(ids.iter().copied());
-        let output = checked_output(self.runtime(&args, budget, OP)?, OP)?;
+        Ok(budget
+            .checked_output(self.runtime(&args, budget, OP)?, OP)?
+            .stdout)
+    }
+
+    fn decode_inspect(
+        &self,
+        bytes: &[u8],
+        ids: &BTreeSet<&str>,
+    ) -> Result<Vec<InspectedContainer>, Error> {
         let mode = if self.is_nerdctl() {
             InspectMode::AllowNerdctlNeverStarted
         } else {
             InspectMode::Standard
         };
-        let stdout = std::str::from_utf8(&output.stdout)
+        let stdout = std::str::from_utf8(bytes)
             .map_err(|_| Error::InvalidOutput("invalid Compose container inspect output"))?;
         let rows = parse_inspected_containers(stdout, mode)
             .map_err(|_| Error::InvalidOutput("invalid Compose container inspect output"))?;
@@ -225,6 +284,65 @@ impl Compose {
             ));
         }
         Ok(rows)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetwork {
+    network_settings: Option<InspectNetworkSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetworkSettings {
+    ports: Option<BTreeMap<String, Option<Vec<HostBinding>>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostBinding {
+    #[serde(rename = "HostIp", alias = "HostIP")]
+    host_ip: String,
+    host_port: String,
+}
+
+impl InspectNetwork {
+    fn ports(self) -> Result<Vec<ComposePort>, Error> {
+        let mut ports = Vec::new();
+        for (key, bindings) in self
+            .network_settings
+            .and_then(|settings| settings.ports)
+            .unwrap_or_default()
+        {
+            let invalid = Error::InvalidOutput("invalid Compose inspect port");
+            let (port, protocol) = key.split_once('/').ok_or(invalid)?;
+            let container_port = port
+                .parse()
+                .map_err(|_| Error::InvalidOutput("invalid Compose inspect container port"))?;
+            let bindings = bindings.unwrap_or_default();
+            if bindings.is_empty() {
+                ports.push(ComposePort {
+                    host_address: String::new(),
+                    container_port,
+                    host_port: 0,
+                    protocol: protocol.into(),
+                });
+            }
+            for binding in bindings {
+                let host_port = binding
+                    .host_port
+                    .parse()
+                    .map_err(|_| Error::InvalidOutput("invalid Compose inspect host port"))?;
+                ports.push(ComposePort {
+                    host_address: binding.host_ip,
+                    container_port,
+                    host_port,
+                    protocol: protocol.into(),
+                });
+            }
+        }
+        Ok(ports)
     }
 }
 
