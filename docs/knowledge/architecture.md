@@ -322,6 +322,28 @@ deadline; remote transports are refused until they can end guest
 processes. Command output is discarded, not captured, and HTTP bodies are never
 read.
 
+The `environment` module owns checkout scope tokens, namespaced labels, atomic
+records, cooperative holds, reconcile, stop, retirement and idle GC. A caller
+supplies the resolved project, checkout identity, render and backend. Docker
+and nerdctl use the Compose adapter. `RecordStore` keeps standalone state in a
+caller-chosen directory, with one admission lock per project and a separate
+shared hold lock. Observation creates no state. An apply publishes a pending
+generation before engine work and publishes active only after inspecting the
+result. A caller can ensure and acquire a hold under one admission. Normal
+apply preserves existing IDs. Idle GC checks the current deadline
+and holders under admission before stopping containers and keeping data.
+Explicit retirement removes positively owned resources in dependency order and
+checks what is still present. Persistent volumes and resources with foreign or
+unproven ownership are kept.
+
+Existing callers keep their scope token, backend coordinates and label prefix.
+`EnvironmentState` lets a caller project its existing records and holders under
+the same gate it already uses. A live matching stack can be reused without an
+engine apply. Every participant in a project must share the holder authority
+and serialize transitions, including when switching from an existing state
+store. The file store and Compose adapter work without a daemon, CLI or Barge
+account.
+
 ## Space policy
 
 - A volume's **reserve** triggers pruning, it doesn't stop work. Below it,
@@ -523,11 +545,6 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
-- **Shared container layer:** the Podman adapter and barged cutover are in the
-  [container crate](#container-crate). (2) Put Effigy builder placement and remote builds on Barge's run
-  layer, (3) adopt Barge's Colima lifecycle in Effigy, (4) adopt Barge's leases,
-  waits, sweeps and process transport in Effigy, (5) add nerdctl/Docker, compose,
-  health, scopes, records and reconcile/GC, and (6) remove Effigy duplicates and update
-  its contracts.
-  See the Nucleus `container-consolidation` lane for the ownership table,
-  migration safety and full phase scope.
+- **Shared container adoption:** Effigy integrates the completed
+  [container mechanics](#container-crate) and removes its duplicate
+  implementations. The ownership boundary is [above](#boundary-with-effigy).

@@ -372,7 +372,7 @@ fn parse_container_row(line: &str) -> Option<ContainerRow> {
     })
 }
 
-fn parse_oneoff_label(value: &str) -> bool {
+pub(crate) fn parse_oneoff_label(value: &str) -> bool {
     matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
 }
 
@@ -446,6 +446,8 @@ pub struct InspectedContainer {
     pub status: String,
     /// Whether `State.Running` is true.
     pub running: bool,
+    /// Health reported by the engine inspect state.
+    pub health: ContainerHealth,
     /// Image ID (Docker) or resolved image reference (nerdctl).
     pub image: Option<String>,
     /// Image reference recorded in `Config.Image`.
@@ -654,6 +656,17 @@ fn decode_inspect_record(
             (status, running)
         }
     };
+    let health = match record
+        .state
+        .as_ref()
+        .and_then(|state| state.health.as_ref())
+        .and_then(|health| health.status.as_deref())
+    {
+        Some("healthy") => ContainerHealth::Healthy,
+        Some("unhealthy") => ContainerHealth::Unhealthy,
+        Some("starting") => ContainerHealth::Starting,
+        _ => ContainerHealth::Unspecified,
+    };
     let config = record.config;
     let labels = config
         .as_ref()
@@ -683,6 +696,7 @@ fn decode_inspect_record(
         name,
         status,
         running,
+        health,
         image: empty_to_none(record.image),
         image_reference,
         working_dir,
@@ -740,6 +754,8 @@ struct InspectState {
     status: Option<String>,
     #[serde(rename = "Running", alias = "running")]
     running: Option<bool>,
+    #[serde(rename = "Health")]
+    health: Option<InspectHealth>,
     #[serde(rename = "Paused")]
     paused: Option<bool>,
     #[serde(rename = "Restarting")]
@@ -752,6 +768,12 @@ struct InspectState {
     finished_at: Option<String>,
     #[serde(rename = "Error")]
     error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InspectHealth {
+    #[serde(rename = "Status")]
+    status: Option<String>,
 }
 
 impl InspectState {

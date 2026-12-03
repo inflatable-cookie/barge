@@ -280,7 +280,7 @@ impl Compose {
             .collect())
     }
 
-    fn current_container(
+    pub(super) fn current_container(
         &self,
         id: &str,
         budget: Budget,
@@ -292,7 +292,7 @@ impl Compose {
         }
     }
 
-    fn remove_owned_container(
+    pub(super) fn remove_owned_container(
         &self,
         container: &InspectedContainer,
         grace_secs: u32,
@@ -352,7 +352,7 @@ fn checked_id(id: &str) -> Result<String, Error> {
     ))
 }
 
-fn is_active(container: &InspectedContainer) -> bool {
+pub(super) fn is_active(container: &InspectedContainer) -> bool {
     if container.status.is_empty() {
         // The inspect parser admitted the exact nerdctl never-started shape.
         return false;
