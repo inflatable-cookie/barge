@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
@@ -89,6 +91,52 @@ impl Invocation {
 
     pub(crate) fn status_with_stdout(self, stdout: File) -> Result<ExitStatus, Error> {
         self.start(Stdio::from(stdout), Stdio::null())?.wait()
+    }
+
+    pub(crate) fn observe_output(
+        self,
+        mut observe: impl FnMut(&[u8]),
+    ) -> Result<ExitStatus, Error> {
+        let (mut reader, writer) = UnixStream::pair().map_err(|source| self.io(source))?;
+        reader
+            .set_nonblocking(true)
+            .map_err(|source| self.io(source))?;
+        let stderr = writer.try_clone().map_err(|source| self.io(source))?;
+        let mut running = self.start(
+            Stdio::from(OwnedFd::from(writer)),
+            Stdio::from(OwnedFd::from(stderr)),
+        )?;
+        running.arm_deadline()?;
+        let operation = running.operation;
+        let mut bytes = [0; 8192];
+        let mut status = None;
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(size) => observe(&bytes[..size]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if status.is_some() {
+                        break;
+                    }
+                    thread::sleep(
+                        POLL.min(running.timeout.saturating_sub(running.started.elapsed())),
+                    );
+                }
+                Err(source) => return Err(Error::Io { operation, source }),
+            }
+            if status.is_none() {
+                status = running.try_wait()?;
+                if status.is_some() {
+                    // Close writers left behind by the leader before draining
+                    // the buffered output. Never wait for an inherited fd.
+                    running.kill_group();
+                }
+            } else if running.started.elapsed() >= running.timeout {
+                break;
+            }
+        }
+        status.map_or_else(|| running.wait(), Ok)
     }
 
     pub(crate) fn capture(self, stderr: bool) -> Result<Output, Error> {

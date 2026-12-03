@@ -93,7 +93,9 @@ impl<'colima> ColimaTransport<'colima> {
         } else {
             "ssh"
         };
-        command.args([subcommand, "--profile", &self.profile, "--"]);
+        command
+            .args([subcommand, "--profile", &self.profile, "--"])
+            .env("SSH_ASKPASS_REQUIRE", "never");
         if let Some(container) = &self.container {
             command.arg("exec");
             if stdin {
