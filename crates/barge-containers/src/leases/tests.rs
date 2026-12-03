@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1419,6 +1420,54 @@ fn checkout_lease_record_round_trips_and_rejects_path_traversal() {
     }
     fs::write(record_dir.join("dev.app"), "invalid id with spaces\n").expect("write corrupt");
     assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+}
+
+#[test]
+fn checkout_lease_record_refuses_symlink_files_for_read_write_and_remove() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let victim = temp.path().join("victim");
+    fs::write(&victim, "lease-original").expect("write victim");
+    symlink(&victim, record_dir.join("dev.app")).expect("link lease record");
+
+    assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", Some("lease-replacement")),
+        Err(LeaseError::Io { .. })
+    ));
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", None),
+        Err(LeaseError::Io { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(victim).expect("read victim"),
+        "lease-original"
+    );
+}
+
+#[test]
+fn checkout_lease_record_refuses_a_symlinked_record_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target_dir = temp.path().join("target");
+    fs::create_dir(&target_dir).expect("create target directory");
+    fs::write(target_dir.join("dev.app"), "lease-original").expect("write target record");
+    let record_dir = temp.path().join("records");
+    symlink(&target_dir, &record_dir).expect("link record directory");
+
+    assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", Some("lease-replacement")),
+        Err(LeaseError::Io { .. })
+    ));
+    assert!(matches!(
+        record_lease(&record_dir, "dev", "app", None),
+        Err(LeaseError::Io { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(target_dir.join("dev.app")).expect("read target record"),
+        "lease-original"
+    );
 }
 
 #[test]

@@ -5,11 +5,9 @@
 //! see the same `barge.lease` label. Writes publish atomically through a
 //! same-directory temporary file and rename.
 
-use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use tempfile::NamedTempFile;
+use crate::environment::record_file;
 
 use super::LeaseError;
 
@@ -22,7 +20,8 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 /// or the file contents are not a valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
-    let text = fs::read_to_string(path).ok()?;
+    let bytes = record_file::read(&path, usize::MAX).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
     is_valid_lease_id(id).then(|| id.to_owned())
 }
@@ -34,8 +33,8 @@ pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option
 ///
 /// Returns [`LeaseError::InvalidInput`] if `profile`, `project`, or `id`
 /// contains path separators, traversal segments, or invalid characters.
-/// Returns [`LeaseError::Io`] if creating `record_dir`, publishing the record,
-/// or removing it fails.
+/// Returns [`LeaseError::Io`] if preparing `record_dir`, publishing the
+/// record, or removing it fails.
 pub fn record_lease(
     record_dir: &Path,
     profile: &str,
@@ -48,15 +47,11 @@ pub fn record_lease(
         ))
     })?;
     let Some(id) = id else {
-        return match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(LeaseError::Io {
-                operation: "remove lease record",
-                path: Some(path),
-                source,
-            }),
-        };
+        return record_file::remove(&path).map_err(|source| LeaseError::Io {
+            operation: "remove lease record",
+            path: Some(path),
+            source,
+        });
     };
     let trimmed = id.trim();
     if !is_valid_lease_id(trimmed) {
@@ -64,27 +59,15 @@ pub fn record_lease(
             "invalid Barge lease ID `{id}`"
         )));
     }
-    fs::create_dir_all(record_dir).map_err(|source| LeaseError::Io {
+    record_file::ensure_directory(record_dir).map_err(|source| LeaseError::Io {
         operation: "create lease record directory",
         path: Some(record_dir.to_path_buf()),
         source,
     })?;
-    let mut temp = NamedTempFile::new_in(record_dir).map_err(|source| LeaseError::Io {
-        operation: "create temporary lease record",
-        path: Some(record_dir.to_path_buf()),
-        source,
-    })?;
-    temp.write_all(trimmed.as_bytes())
-        .and_then(|()| temp.flush())
-        .map_err(|source| LeaseError::Io {
-            operation: "write temporary lease record",
-            path: Some(path.clone()),
-            source,
-        })?;
-    temp.persist(&path).map_err(|error| LeaseError::Io {
+    record_file::publish(&path, trimmed.as_bytes()).map_err(|source| LeaseError::Io {
         operation: "publish lease record",
         path: Some(path),
-        source: error.error,
+        source,
     })?;
     Ok(())
 }

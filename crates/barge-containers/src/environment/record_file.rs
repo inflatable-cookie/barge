@@ -15,6 +15,16 @@ use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Create a record directory if needed and verify its owner and permissions.
+///
+/// The final directory component is opened with `O_NOFOLLOW`; callers remain
+/// responsible for controlling its ancestors.
+pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    Directory::open(path)?;
+    Ok(())
+}
+
 /// Read an owned regular file, or return `None` if its path is absent.
 ///
 /// Reads at most `max_bytes` and refuses oversized or group-writable records.
