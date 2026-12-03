@@ -1,0 +1,1 @@
+Add `barge_containers::leases` for container lease waits and retries, ended-lease reclaim, foreign-lease-safe orphan sweeps behind per-profile advisory locks (`container-sweep-locks/`), and atomic checkout `barge.lease` ID records.

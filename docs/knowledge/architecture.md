@@ -291,7 +291,11 @@ files. Each requires a managed profile.
 
 The standalone `Colima` API adopts ready profiles under a shared lock.
 Merging drift requires an exclusive lock, an idle profile, and a readable mount
-list when the caller declares mounts. See [Boundary with Effigy](#boundary-with-effigy).
+list when the caller declares mounts. The `leases` module builds on `barge` for
+per-profile lease waits and retries, ended-lease reclaim, foreign-lease-safe
+orphan sweeps behind advisory sweep locks under `<state_dir>/container-sweep-locks/`
+(with an optional caller lock-directory override), and atomic checkout
+`barge.lease` ID records. See [Boundary with Effigy](#boundary-with-effigy).
 
 ## Space policy
 
