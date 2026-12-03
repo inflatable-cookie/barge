@@ -31,7 +31,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 /// An engine operation failed. Diagnostics identify the operation without
-/// including its arguments, environment, or engine output.
+/// printing its arguments, environment, or engine output.
 #[derive(Debug)]
 pub enum Error {
     /// The engine cannot represent the supplied settings.
@@ -47,12 +47,16 @@ pub enum Error {
     },
     /// The subprocess missed its deadline.
     Deadline(&'static str),
+    /// The caller requested cancellation.
+    Cancelled(&'static str),
     /// The engine did not complete a control operation successfully.
     Failed {
         /// Operation that failed.
         operation: &'static str,
         /// Engine or launcher exit status.
         status: ExitStatus,
+        /// Bounded raw output, when captured by the operation.
+        output: Option<FailureOutput>,
     },
 }
 
@@ -62,8 +66,46 @@ impl fmt::Display for Error {
             Self::InvalidSpec(reason) | Self::InvalidOutput(reason) => f.write_str(reason),
             Self::Io { operation, source } => write!(f, "cannot run {operation}: {source}"),
             Self::Deadline(operation) => write!(f, "{operation} exceeded its deadline"),
-            Self::Failed { operation, status } => write!(f, "{operation} failed ({status})"),
+            Self::Cancelled(operation) => write!(f, "{operation} was cancelled"),
+            Self::Failed {
+                operation, status, ..
+            } => write!(f, "{operation} failed ({status})"),
         }
+    }
+}
+
+impl Error {
+    pub(crate) fn failed(operation: &'static str, status: ExitStatus) -> Self {
+        Self::Failed {
+            operation,
+            status,
+            output: None,
+        }
+    }
+}
+
+/// Raw output retained from a failed command. It may contain workload data
+/// and is omitted from diagnostics. Treat the bytes like successful output.
+pub struct FailureOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+impl FailureOutput {
+    /// Tail of standard output, up to 16 KiB.
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    /// Tail of standard error, up to 16 KiB.
+    pub fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+}
+
+impl fmt::Debug for FailureOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FailureOutput").finish_non_exhaustive()
     }
 }
 

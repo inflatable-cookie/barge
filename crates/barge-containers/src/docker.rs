@@ -327,17 +327,11 @@ impl Engine for Docker {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if EngineAbsence::observed_in(&stdout, &stderr).is_some() {
-            return Err(Error::Failed {
-                operation,
-                status: output.status,
-            });
+            return Err(Error::failed(operation, output.status));
         }
         match output.status.code() {
             Some(1) => Ok(false),
-            _ => Err(Error::Failed {
-                operation,
-                status: output.status,
-            }),
+            _ => Err(Error::failed(operation, output.status)),
         }
     }
 

@@ -1,6 +1,12 @@
 //! Classify Docker Compose progress and nerdctl's structured log messages.
 
-use crate::{parse::parse_full_container_id, Environment};
+use std::process::{ExitStatus, Output};
+
+use crate::parse::parse_full_container_id;
+use crate::process::{OutputStream, FAILURE_OUTPUT_LIMIT};
+use crate::Environment;
+
+use super::OutputLineCallback;
 
 /// One reported transition for an image, build or service container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,61 +204,124 @@ const MAX_LINE: usize = 16 * 1024;
 pub(super) struct Observer<'a, F> {
     env: &'a Environment,
     callback: &'a mut F,
-    line: Vec<u8>,
-    oversized: bool,
+    raw: Option<&'a OutputLineCallback<'a>>,
+    stdout: LineBuffer,
+    stderr: LineBuffer,
     conflict: Option<NameConflict>,
 }
 
 impl<'a, F: FnMut(ProgressEvent)> Observer<'a, F> {
-    pub(super) fn new(env: &'a Environment, callback: &'a mut F) -> Self {
+    pub(super) fn new(
+        env: &'a Environment,
+        callback: &'a mut F,
+        raw: Option<&'a OutputLineCallback<'a>>,
+    ) -> Self {
         Self {
             env,
             callback,
-            line: Vec::new(),
-            oversized: false,
+            raw,
+            stdout: LineBuffer::default(),
+            stderr: LineBuffer::default(),
             conflict: None,
         }
     }
 
-    pub(super) fn accept(&mut self, chunk: &[u8]) {
+    pub(super) fn accept(&mut self, stream: OutputStream, chunk: &[u8]) {
+        let buffer = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        };
+        buffer.accept(chunk, |line| {
+            if let Some(raw) = self.raw {
+                raw(stream, line);
+            }
+            report(line, self.env, self.callback, &mut self.conflict);
+        });
+    }
+
+    pub(super) fn finish(mut self, status: ExitStatus) -> (Output, Option<NameConflict>) {
+        for (stream, buffer) in [
+            (OutputStream::Stdout, &self.stdout),
+            (OutputStream::Stderr, &self.stderr),
+        ] {
+            if !buffer.line.is_empty() && !buffer.oversized {
+                if let Some(raw) = self.raw {
+                    raw(stream, &buffer.line);
+                }
+                report(&buffer.line, self.env, self.callback, &mut self.conflict);
+            }
+        }
+        (
+            Output {
+                status,
+                stdout: self.stdout.tail,
+                stderr: self.stderr.tail,
+            },
+            self.conflict,
+        )
+    }
+}
+
+#[derive(Default)]
+struct LineBuffer {
+    line: Vec<u8>,
+    tail: Vec<u8>,
+    oversized: bool,
+    after_cr: bool,
+}
+
+impl LineBuffer {
+    fn accept(&mut self, chunk: &[u8], mut report: impl FnMut(&[u8])) {
+        let tail = &chunk[chunk.len().saturating_sub(FAILURE_OUTPUT_LIMIT)..];
+        let overflow = (self.tail.len() + tail.len()).saturating_sub(FAILURE_OUTPUT_LIMIT);
+        self.tail.drain(..overflow);
+        self.tail.extend_from_slice(tail);
+
         for part in chunk.split_inclusive(|&byte| byte == b'\n' || byte == b'\r') {
-            let ended = part.ends_with(b"\n") || part.ends_with(b"\r");
-            if !self.oversized && self.line.len() + part.len() <= MAX_LINE {
-                self.line.extend_from_slice(part);
+            if self.after_cr && part == b"\n" {
+                self.after_cr = false;
+                continue;
+            }
+            let body = part
+                .strip_suffix(b"\n")
+                .or_else(|| part.strip_suffix(b"\r"));
+            let bytes = body.unwrap_or(part);
+            if !self.oversized && self.line.len() + bytes.len() <= MAX_LINE {
+                self.line.extend_from_slice(bytes);
             } else {
                 self.oversized = true;
             }
-            if ended {
-                self.report();
+            self.after_cr = part.ends_with(b"\r");
+            if body.is_some() {
+                if !self.oversized {
+                    report(&self.line);
+                }
+                self.line.clear();
+                self.oversized = false;
             }
         }
     }
+}
 
-    pub(super) fn finish(mut self) -> Option<NameConflict> {
-        self.report();
-        self.conflict
-    }
-
-    fn report(&mut self) {
-        if !self.oversized {
-            if let Ok(line) = std::str::from_utf8(&self.line) {
-                if self.conflict.is_none() {
-                    self.conflict = name_store_conflict(line);
-                }
-                if let Some(event) = parse_progress(line) {
-                    if !self
-                        .env
-                        .0
-                        .values()
-                        .any(|value| !value.is_empty() && event.subject.contains(value))
-                    {
-                        (self.callback)(event);
-                    }
-                }
+fn report(
+    line: &[u8],
+    env: &Environment,
+    callback: &mut impl FnMut(ProgressEvent),
+    conflict: &mut Option<NameConflict>,
+) {
+    if let Ok(line) = std::str::from_utf8(line) {
+        if conflict.is_none() {
+            *conflict = name_store_conflict(line);
+        }
+        if let Some(event) = parse_progress(line) {
+            if !env
+                .0
+                .values()
+                .any(|value| !value.is_empty() && event.subject.contains(value))
+            {
+                callback(event);
             }
         }
-        self.line.clear();
-        self.oversized = false;
     }
 }
 

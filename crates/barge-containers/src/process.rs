@@ -7,9 +7,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::Error;
 
 const POLL: Duration = Duration::from_millis(10);
+pub(crate) const FAILURE_OUTPUT_LIMIT: usize = 16 * 1024;
 
 /// A prepared command with private input and an execution budget.
 #[must_use = "a prepared invocation must be started"]
@@ -25,6 +28,7 @@ pub struct Invocation {
     operation: &'static str,
     timeout: Duration,
     stdin: Stdio,
+    required_directory: Option<PathBuf>,
 }
 
 impl fmt::Debug for Invocation {
@@ -45,7 +49,13 @@ impl Invocation {
             operation,
             timeout,
             stdin: Stdio::null(),
+            required_directory: None,
         }
+    }
+
+    pub(crate) fn require_colima_home(mut self, home: PathBuf) -> Self {
+        self.required_directory = Some(home);
+        self
     }
 
     /// Use a private file as stdin, starting from its current offset.
@@ -86,7 +96,16 @@ impl Invocation {
 
     /// Run to completion or deadline, discarding output.
     pub fn status(self) -> Result<ExitStatus, Error> {
-        self.start(Stdio::null(), Stdio::null())?.wait()
+        self.status_until(None)
+    }
+
+    pub(crate) fn status_until(
+        self,
+        stop_requested: Option<&AtomicBool>,
+    ) -> Result<ExitStatus, Error> {
+        check_cancelled(stop_requested, self.operation)?;
+        self.start(Stdio::null(), Stdio::null())?
+            .wait_until(stop_requested)
     }
 
     pub(crate) fn status_with_stdout(self, stdout: File) -> Result<ExitStatus, Error> {
@@ -95,51 +114,83 @@ impl Invocation {
 
     pub(crate) fn observe_output(
         self,
-        mut observe: impl FnMut(&[u8]),
+        stop_requested: Option<&AtomicBool>,
+        mut observe: impl FnMut(OutputStream, &[u8]),
     ) -> Result<ExitStatus, Error> {
-        let (mut reader, writer) = UnixStream::pair().map_err(|source| self.io(source))?;
-        reader
-            .set_nonblocking(true)
-            .map_err(|source| self.io(source))?;
-        let stderr = writer.try_clone().map_err(|source| self.io(source))?;
-        let mut running = self.start(
-            Stdio::from(OwnedFd::from(writer)),
-            Stdio::from(OwnedFd::from(stderr)),
-        )?;
+        check_cancelled(stop_requested, self.operation)?;
+        let pipe = || -> Result<_, Error> {
+            let (reader, writer) = UnixStream::pair().map_err(|source| self.io(source))?;
+            reader
+                .set_nonblocking(true)
+                .map_err(|source| self.io(source))?;
+            Ok((reader, Stdio::from(OwnedFd::from(writer))))
+        };
+        let (stdout_reader, stdout) = pipe()?;
+        let (stderr_reader, stderr) = pipe()?;
+        let mut readers = [
+            (OutputStream::Stdout, Some(stdout_reader)),
+            (OutputStream::Stderr, Some(stderr_reader)),
+        ];
+        let mut running = self.start(stdout, stderr)?;
         running.arm_deadline()?;
         let operation = running.operation;
         let mut bytes = [0; 8192];
         let mut status = None;
         loop {
-            match reader.read(&mut bytes) {
-                Ok(0) => break,
-                Ok(size) => observe(&bytes[..size]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if status.is_some() {
-                        break;
+            check_cancelled(stop_requested, operation)?;
+            let mut activity = false;
+            for (stream, reader) in &mut readers {
+                if let Some(socket) = reader {
+                    match socket.read(&mut bytes) {
+                        Ok(0) => *reader = None,
+                        Ok(size) => {
+                            activity = true;
+                            observe(*stream, &bytes[..size]);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => activity = true,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                        Err(source) => return Err(Error::Io { operation, source }),
                     }
-                    thread::sleep(
-                        POLL.min(running.timeout.saturating_sub(running.started.elapsed())),
-                    );
                 }
-                Err(source) => return Err(Error::Io { operation, source }),
             }
-            if status.is_none() {
+            check_cancelled(stop_requested, operation)?;
+            if let Some(exit) = status {
+                if !activity || running.started.elapsed() >= running.timeout {
+                    return Ok(exit);
+                }
+            } else {
                 status = running.try_wait()?;
                 if status.is_some() {
                     // Close writers left behind by the leader before draining
                     // the buffered output. Never wait for an inherited fd.
                     running.kill_group();
+                } else if !activity {
+                    thread::sleep(
+                        POLL.min(running.timeout.saturating_sub(running.started.elapsed())),
+                    );
                 }
-            } else if running.started.elapsed() >= running.timeout {
-                break;
             }
         }
-        status.map_or_else(|| running.wait(), Ok)
     }
 
     pub(crate) fn capture(self, stderr: bool) -> Result<Output, Error> {
+        self.capture_inner(stderr, None, None)
+    }
+
+    pub(crate) fn capture_with_failure_tail(
+        self,
+        stop_requested: Option<&AtomicBool>,
+    ) -> Result<Output, Error> {
+        self.capture_inner(true, Some(FAILURE_OUTPUT_LIMIT), stop_requested)
+    }
+
+    fn capture_inner(
+        self,
+        stderr: bool,
+        failure_limit: Option<usize>,
+        stop_requested: Option<&AtomicBool>,
+    ) -> Result<Output, Error> {
+        check_cancelled(stop_requested, self.operation)?;
         // Regular files let the child write freely while we wait and let us
         // finish even if a descendant keeps an output descriptor open.
         let mut stdout_file = tempfile::tempfile().map_err(|source| self.io(source))?;
@@ -159,8 +210,16 @@ impl Invocation {
                 Stdio::from(stdout),
                 stderr.map_or_else(Stdio::null, Stdio::from),
             )?
-            .wait()?;
+            .wait_until(stop_requested)?;
         let read = |file: &mut std::fs::File| -> io::Result<Vec<u8>> {
+            if let Some(limit) = failure_limit.filter(|_| !status.success()) {
+                file.seek(SeekFrom::Start(
+                    file.metadata()?.len().saturating_sub(limit as u64),
+                ))?;
+                let mut bytes = Vec::new();
+                file.take(limit as u64).read_to_end(&mut bytes)?;
+                return Ok(bytes);
+            }
             file.seek(SeekFrom::Start(0))?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
@@ -179,6 +238,17 @@ impl Invocation {
     }
 
     fn start(mut self, stdout: Stdio, stderr: Stdio) -> Result<Running, Error> {
+        // Colima falls back to its default home if the configured one is
+        // missing. Check at launch so an invocation can be prepared earlier.
+        if self
+            .required_directory
+            .as_ref()
+            .is_some_and(|path| !path.is_dir())
+        {
+            return Err(Error::InvalidSpec(
+                "Colima home is not an existing directory",
+            ));
+        }
         self.command.stdin(self.stdin).stdout(stdout).stderr(stderr);
         // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
         // new process group and detaches the child from any controlling TTY.
@@ -212,6 +282,25 @@ impl Invocation {
             source,
         }
     }
+}
+
+/// The subprocess stream that supplied an observed line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+pub(crate) fn check_cancelled(
+    flag: Option<&AtomicBool>,
+    operation: &'static str,
+) -> Result<(), Error> {
+    if flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(Error::Cancelled(operation));
+    }
+    Ok(())
 }
 
 /// A signal that can be sent to an owned subprocess group.
@@ -306,9 +395,14 @@ impl Running {
 
     /// Wait to completion or deadline. Pipes taken with `spawn` must be drained
     /// concurrently if the subprocess produces output.
-    pub fn wait(mut self) -> Result<ExitStatus, Error> {
+    pub fn wait(self) -> Result<ExitStatus, Error> {
+        self.wait_until(None)
+    }
+
+    fn wait_until(mut self, stop_requested: Option<&AtomicBool>) -> Result<ExitStatus, Error> {
         drop(self.child.stdin.take());
         loop {
+            check_cancelled(stop_requested, self.operation)?;
             if let Some(status) = self.try_wait()? {
                 return Ok(status);
             }

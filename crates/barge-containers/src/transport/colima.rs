@@ -44,10 +44,15 @@ impl<'colima> ColimaTransport<'colima> {
     /// overrides bootstrap a bundled Linux executable with `/bin/sh`,
     /// basic file utilities and a writable, executable temporary directory.
     pub fn prepare(&self, request: &TransportSpec) -> Result<Invocation, Error> {
+        self.require_home()?;
+        self.prepare_deferred(request)
+    }
+
+    pub(crate) fn prepare_deferred(&self, request: &TransportSpec) -> Result<Invocation, Error> {
         request.validate()?;
         let stdin = request.stdin.is_some() || !request.env.0.is_empty();
         let workdir = request.workdir.as_deref();
-        let mut command = self.exec_command(stdin, request.user.as_deref(), workdir)?;
+        let mut command = self.exec_command(stdin, request.user.as_deref(), workdir);
         let vm_workdir = workdir.filter(|_| self.container.is_none());
         let input = if request.env.0.is_empty() {
             if let Some(dir) = vm_workdir {
@@ -71,15 +76,12 @@ impl<'colima> ColimaTransport<'colima> {
             env_input(request).map(Some)
         };
         command.args(&request.argv);
-        request.invocation(command, input)
+        Ok(request
+            .invocation(command, input)?
+            .require_colima_home(self.colima.home().to_path_buf()))
     }
 
-    fn exec_command(
-        &self,
-        stdin: bool,
-        user: Option<&str>,
-        workdir: Option<&Path>,
-    ) -> Result<Command, Error> {
+    fn require_home(&self) -> Result<(), Error> {
         // Colima can fall back to its default home when this directory is
         // absent. Refuse before a command can reach a different profile.
         if !self.colima.home().is_dir() {
@@ -87,6 +89,10 @@ impl<'colima> ColimaTransport<'colima> {
                 "Colima home is not an existing directory",
             ));
         }
+        Ok(())
+    }
+
+    fn exec_command(&self, stdin: bool, user: Option<&str>, workdir: Option<&Path>) -> Command {
         let mut command = self.colima.colima_command();
         let subcommand = if self.container.is_some() {
             "nerdctl"
@@ -111,7 +117,7 @@ impl<'colima> ColimaTransport<'colima> {
         } else if let Some(user) = user {
             command.args(["sudo", "-n", "-u", user, "--"]);
         }
-        Ok(command)
+        command
     }
 
     fn file_command(
@@ -125,7 +131,8 @@ impl<'colima> ColimaTransport<'colima> {
                 "file transfer needs a destination or source filename",
             ));
         }
-        let mut command = self.exec_command(size.is_some(), None, None)?;
+        self.require_home()?;
+        let mut command = self.exec_command(size.is_some(), None, None);
         command.args(["/bin/sh", "-c", script, "barge-transfer"]);
         command.arg(remote);
         if let Some(size) = size {
