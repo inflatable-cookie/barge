@@ -1,15 +1,15 @@
 //! Health and readiness probes for a service a caller has started.
 //!
 //! The caller parses its own manifest into typed specs: a TCP address, an
-//! HTTP endpoint with the statuses it accepts, or a command run through a
-//! [`ProcessTransport`]. This module executes one attempt at a time and
-//! reports what it observed. Every attempt finishes within its own timeout.
-//! Command output is read and discarded, and HTTP response bodies are never
-//! read, so a probe cannot report a secret it was not meant to see.
+//! HTTP endpoint with the statuses it accepts, or a command run on the local
+//! host. This module executes one attempt at a time and reports what it
+//! observed. Every attempt finishes within its own timeout, including name
+//! resolution, which runs on a helper thread that the deadline bounds. Command
+//! output is discarded without being captured, and HTTP bodies are never read.
 //!
-//! Name resolution for TCP and HTTP hosts uses the system resolver, which the
-//! probe timeout does not bound. Callers that need a hard bound on every
-//! attempt should use IP literals.
+//! A resolver that stalls past the deadline is left to finish on its own. The
+//! attempt still returns on time, but that thread lives until the system
+//! resolver returns.
 
 pub mod readiness;
 
@@ -20,18 +20,51 @@ pub use readiness::{
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::process::ExitStatus;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::transport::{ProcessTransport, TransportSpec};
+use crate::transport::{LocalTransport, TransportSpec};
 use crate::{Environment, Error};
 
 /// The most bytes read while looking for the end of the HTTP status line. A
 /// peer that streams past this without a line break is not answering.
 const STATUS_LINE_LIMIT: usize = 512;
 
+/// Resolves a host and port to socket addresses. The system resolver is the
+/// only one a caller gets; tests substitute one that stalls.
+pub(crate) type Resolver = fn(&str, u16) -> io::Result<Vec<SocketAddr>>;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A transport that can run a probe command, end it at its deadline, and report
+/// only its exit status.
+///
+/// Only the local host implements it. Its client process group ends at the
+/// deadline and holds the command's whole lifetime, so a timed-out probe leaves
+/// nothing running. A transport that starts guest processes, such as a Colima
+/// VM or container, cannot make that promise through the process transport
+/// alone, so it is not accepted here until it can.
+pub trait CommandProbeTransport: sealed::Sealed {
+    /// Run `request` to completion or its deadline and return the exit status.
+    /// Output is not captured.
+    fn command_status(&self, request: &TransportSpec) -> Result<ExitStatus, Error>;
+}
+
+impl sealed::Sealed for LocalTransport {}
+
+impl CommandProbeTransport for LocalTransport {
+    fn command_status(&self, request: &TransportSpec) -> Result<ExitStatus, Error> {
+        self.prepare(request)?.status()
+    }
+}
+
 /// What one probe checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProbeKind {
     /// A TCP connection to `host:port` succeeds.
     Tcp {
@@ -46,20 +79,50 @@ pub enum ProbeKind {
         host: String,
         /// Port to connect to.
         port: u16,
-        /// Request target, starting with `/`. A query string is sent but
-        /// omitted from diagnostics.
+        /// Request target, starting with `/`. Diagnostics show the path without
+        /// its query, and `Debug` redacts the whole path.
         path: String,
         /// Statuses that count as ready.
         status: HttpStatus,
     },
-    /// A command run through a transport exits with status zero. Its output
-    /// is discarded.
+    /// A command run on the local host exits with status zero. Its output is
+    /// discarded.
     Exec {
         /// Program and arguments. Keep secrets out of these; use `env`.
         argv: Vec<OsString>,
         /// Environment overrides for the command. Values are never shown.
         env: Environment,
     },
+}
+
+impl fmt::Debug for ProbeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp { host, port } => f
+                .debug_struct("Tcp")
+                .field("host", host)
+                .field("port", port)
+                .finish(),
+            Self::Http {
+                host, port, status, ..
+            } => f
+                .debug_struct("Http")
+                .field("host", host)
+                .field("port", port)
+                .field("path", &"<redacted>")
+                .field("status", status)
+                .finish(),
+            Self::Exec { argv, env } => f
+                .debug_struct("Exec")
+                .field(
+                    "program",
+                    &argv.first().map(|program| program.to_string_lossy()),
+                )
+                .field("arguments", &argv.len().saturating_sub(1))
+                .field("env", env)
+                .finish(),
+        }
+    }
 }
 
 /// Which HTTP statuses a probe accepts.
@@ -162,7 +225,7 @@ impl fmt::Display for ProbeFailure {
 pub enum HealthError {
     /// The probe spec is malformed. No attempt was made.
     InvalidSpec(&'static str),
-    /// The transport could not start a command probe.
+    /// The local host could not start a command probe.
     Command(Error),
 }
 
@@ -186,32 +249,33 @@ impl std::error::Error for HealthError {
 
 /// Run one attempt of `probe`, bounded by its timeout.
 ///
-/// Command probes run through `transport`. TCP and HTTP probes use the
-/// network directly and ignore it, so a caller with no command probes can pass
-/// [`crate::transport::LocalTransport`].
-pub fn run_probe<T: ProcessTransport + ?Sized>(
+/// Command probes run on the local host through `transport`. TCP and HTTP
+/// probes use the network directly and ignore it, so a caller with no command
+/// probes can pass [`LocalTransport`].
+pub fn run_probe<T: CommandProbeTransport + ?Sized>(
     probe: &HealthProbe,
     transport: &T,
 ) -> Result<ProbeOutcome, HealthError> {
     validate(probe)?;
-    run_attempt(&probe.kind, probe.timeout, transport)
+    run_attempt(&probe.kind, probe.timeout, transport, system_resolve)
 }
 
 /// One attempt with an already-validated kind and an explicit timeout. The
 /// readiness loop uses this to cut the timeout to the time left.
-pub(crate) fn run_attempt<T: ProcessTransport + ?Sized>(
+pub(crate) fn run_attempt<T: CommandProbeTransport + ?Sized>(
     kind: &ProbeKind,
     timeout: Duration,
     transport: &T,
+    resolver: Resolver,
 ) -> Result<ProbeOutcome, HealthError> {
     match kind {
-        ProbeKind::Tcp { host, port } => Ok(probe_tcp(host, *port, timeout)),
+        ProbeKind::Tcp { host, port } => Ok(probe_tcp(resolver, host, *port, timeout)),
         ProbeKind::Http {
             host,
             port,
             path,
             status,
-        } => Ok(probe_http(host, *port, path, *status, timeout)),
+        } => Ok(probe_http(resolver, host, *port, path, *status, timeout)),
         ProbeKind::Exec { argv, env } => probe_exec(transport, argv, env, timeout),
     }
 }
@@ -286,15 +350,21 @@ fn host_header(host: &str) -> String {
     }
 }
 
-fn probe_tcp(host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
+/// The system resolver, used by every public probe.
+fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+fn probe_tcp(resolver: Resolver, host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    match connect(host, port, deadline) {
+    match connect(resolver, host, port, deadline) {
         Ok(_) => ProbeOutcome::Ready,
         Err(failure) => ProbeOutcome::NotReady(failure),
     }
 }
 
 fn probe_http(
+    resolver: Resolver,
     host: &str,
     port: u16,
     path: &str,
@@ -302,7 +372,7 @@ fn probe_http(
     timeout: Duration,
 ) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    let mut stream = match connect(host, port, deadline) {
+    let mut stream = match connect(resolver, host, port, deadline) {
         Ok(stream) => stream,
         Err(failure) => return ProbeOutcome::NotReady(failure),
     };
@@ -331,7 +401,7 @@ fn accepts(expect: HttpStatus, status: u16) -> bool {
     }
 }
 
-fn probe_exec<T: ProcessTransport + ?Sized>(
+fn probe_exec<T: CommandProbeTransport + ?Sized>(
     transport: &T,
     argv: &[OsString],
     env: &Environment,
@@ -339,24 +409,50 @@ fn probe_exec<T: ProcessTransport + ?Sized>(
 ) -> Result<ProbeOutcome, HealthError> {
     let mut request = TransportSpec::new(argv.to_vec(), timeout, "health command probe");
     request.env = env.clone();
-    match transport.output(&request) {
-        // The captured output is dropped here. It can hold workload data, so
-        // it is never stored or reported.
-        Ok(output) if output.status.success() => Ok(ProbeOutcome::Ready),
-        Ok(output) => Ok(ProbeOutcome::NotReady(ProbeFailure::CommandFailed {
-            code: output.status.code(),
+    match transport.command_status(&request) {
+        Ok(status) if status.success() => Ok(ProbeOutcome::Ready),
+        Ok(status) => Ok(ProbeOutcome::NotReady(ProbeFailure::CommandFailed {
+            code: status.code(),
         })),
         Err(Error::Deadline(_)) => Ok(ProbeOutcome::NotReady(ProbeFailure::TimedOut)),
         Err(error) => Err(HealthError::Command(error)),
     }
 }
 
-/// Connect to the first reachable address, sharing one deadline across all of
-/// them. The returned stream has no timeouts set.
-fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, ProbeFailure> {
-    let addresses = (host, port)
-        .to_socket_addrs()
+/// Resolve on a helper thread so the attempt's deadline bounds the wait. A
+/// resolver that outlives the deadline is left to finish; its result is dropped.
+fn resolve(
+    resolver: Resolver,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, ProbeFailure> {
+    let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
+    let (sender, receiver) = mpsc::channel();
+    let host = host.to_owned();
+    thread::Builder::new()
+        .name("barge-health-resolve".to_owned())
+        .spawn(move || {
+            let _ = sender.send(resolver(&host, port));
+        })
         .map_err(|_| ProbeFailure::Unreachable)?;
+    match receiver.recv_timeout(remaining) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(ProbeFailure::Unreachable),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(ProbeFailure::TimedOut),
+    }
+}
+
+/// Connect to the first reachable address, sharing one deadline across
+/// resolution and every connection attempt. The returned stream has no
+/// timeouts set.
+fn connect(
+    resolver: Resolver,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<TcpStream, ProbeFailure> {
+    let addresses = resolve(resolver, host, port, deadline)?;
     let mut failure = ProbeFailure::Unreachable;
     for address in addresses {
         let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;

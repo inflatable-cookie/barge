@@ -8,8 +8,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{run_attempt, validate, HealthError, HealthProbe, ProbeFailure, ProbeOutcome};
-use crate::transport::ProcessTransport;
+use super::{run_attempt, system_resolve, validate, CommandProbeTransport};
+use super::{HealthError, HealthProbe, ProbeFailure, ProbeOutcome, Resolver};
 
 /// The longest a pause runs before it checks for cancellation again.
 const CANCEL_CHECK: Duration = Duration::from_millis(10);
@@ -82,16 +82,30 @@ pub enum ReadinessOutcome {
 ///
 /// `cancel` is checked before each attempt and during each pause, so a
 /// cancellation takes effect within one attempt's timeout. `progress` runs
-/// before each attempt. Command probes run through `transport`; TCP and HTTP
+/// before each attempt; cancellation and the remaining budget are checked again
+/// after it, so a slow callback cannot start an attempt past the budget.
+/// Command probes run on the local host through `transport`; TCP and HTTP
 /// probes ignore it.
 ///
 /// An invalid probe spec is an error before any attempt. A command that
 /// cannot start is also an error, since no later attempt would differ.
-pub fn wait_until_ready<T: ProcessTransport + ?Sized>(
+pub fn wait_until_ready<T: CommandProbeTransport + ?Sized>(
     config: &ReadinessConfig,
     transport: &T,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(&ReadinessProgress<'_>),
+) -> Result<ReadinessOutcome, HealthError> {
+    wait_with_resolver(config, transport, cancel, progress, system_resolve)
+}
+
+/// [`wait_until_ready`] with the resolver supplied, so tests can stall name
+/// resolution.
+pub(crate) fn wait_with_resolver<T: CommandProbeTransport + ?Sized>(
+    config: &ReadinessConfig,
+    transport: &T,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(&ReadinessProgress<'_>),
+    resolver: Resolver,
 ) -> Result<ReadinessOutcome, HealthError> {
     validate(&config.probe)?;
     let started = Instant::now();
@@ -102,26 +116,32 @@ pub fn wait_until_ready<T: ProcessTransport + ?Sized>(
         if cancel() {
             return Ok(ReadinessOutcome::Cancelled { attempts });
         }
-        let elapsed = started.elapsed();
-        let Some(left) = budget
-            .total
-            .checked_sub(elapsed)
-            .filter(|left| !left.is_zero())
-        else {
+        if remaining_budget(budget, started).is_none() {
+            return Ok(ReadinessOutcome::TimedOut {
+                attempts,
+                last_failure,
+            });
+        }
+        progress(&ReadinessProgress {
+            attempt: attempts + 1,
+            elapsed: started.elapsed(),
+            last_failure: last_failure.as_ref(),
+        });
+        // The callback may have cancelled the wait or used up the budget, so
+        // both are checked again before this attempt starts.
+        if cancel() {
+            return Ok(ReadinessOutcome::Cancelled { attempts });
+        }
+        let Some(left) = remaining_budget(budget, started) else {
             return Ok(ReadinessOutcome::TimedOut {
                 attempts,
                 last_failure,
             });
         };
         attempts += 1;
-        progress(&ReadinessProgress {
-            attempt: attempts,
-            elapsed,
-            last_failure: last_failure.as_ref(),
-        });
         let timeout = config.probe.timeout.min(left);
         let cut_by_budget = timeout < config.probe.timeout;
-        match run_attempt(&config.probe.kind, timeout, transport)? {
+        match run_attempt(&config.probe.kind, timeout, transport, resolver)? {
             ProbeOutcome::Ready => return Ok(ReadinessOutcome::Ready { attempts }),
             // A definite answer cannot change while the budget runs, so the
             // wait ends now with the status the service gave.
@@ -134,11 +154,21 @@ pub fn wait_until_ready<T: ProcessTransport + ?Sized>(
             ProbeOutcome::NotReady(ProbeFailure::TimedOut) if cut_by_budget => {}
             ProbeOutcome::NotReady(failure) => last_failure = Some(failure),
         }
-        let left = budget.total.saturating_sub(started.elapsed());
-        if pause(budget.poll_interval.min(left), cancel) {
+        let pause_for = budget
+            .poll_interval
+            .min(remaining_budget(budget, started).unwrap_or_default());
+        if pause(pause_for, cancel) {
             return Ok(ReadinessOutcome::Cancelled { attempts });
         }
     }
+}
+
+/// The budget left, or `None` once it is spent.
+fn remaining_budget(budget: ReadinessBudget, started: Instant) -> Option<Duration> {
+    budget
+        .total
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
 }
 
 /// Sleep for `duration`, returning `true` early if `cancel` fires.

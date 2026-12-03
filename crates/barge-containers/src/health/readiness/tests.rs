@@ -1,15 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
-use std::process::Output;
+use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::health::tests::silent_server;
-use crate::health::{HttpStatus, ProbeKind};
-use crate::transport::{LocalTransport, ProcessTransport, TransportProcess, TransportSpec};
+use crate::health::sealed::Sealed;
+use crate::health::tests::{silent_server, stalled_resolve};
+use crate::health::{CommandProbeTransport, HttpStatus, ProbeKind};
+use crate::transport::{LocalTransport, TransportSpec};
 use crate::{Environment, Error};
 
 /// Runs the first `failures` attempts as a failing command and every later one
@@ -20,12 +20,10 @@ struct FlakyTransport {
     failures: u32,
 }
 
-impl ProcessTransport for FlakyTransport {
-    fn spawn(&self, _request: &TransportSpec) -> Result<TransportProcess, Error> {
-        Err(Error::InvalidSpec("flaky transport does not spawn"))
-    }
+impl Sealed for FlakyTransport {}
 
-    fn output(&self, request: &TransportSpec) -> Result<Output, Error> {
+impl CommandProbeTransport for FlakyTransport {
+    fn command_status(&self, request: &TransportSpec) -> Result<ExitStatus, Error> {
         let call = self.calls.get();
         self.calls.set(call + 1);
         let script = if call < self.failures {
@@ -38,15 +36,14 @@ impl ProcessTransport for FlakyTransport {
             request.timeout,
             "flaky probe",
         );
-        LocalTransport::new().output(&spec)
+        LocalTransport::new().command_status(&spec)
     }
+}
 
-    fn stage_file(&self, _: &Path, _: &Path, _: Duration) -> Result<(), Error> {
-        Err(Error::InvalidSpec("flaky transport does not stage files"))
-    }
-
-    fn collect_file(&self, _: &Path, _: &Path, _: Duration) -> Result<(), Error> {
-        Err(Error::InvalidSpec("flaky transport does not collect files"))
+fn flaky(failures: u32) -> FlakyTransport {
+    FlakyTransport {
+        calls: Cell::new(0),
+        failures,
     }
 }
 
@@ -89,10 +86,7 @@ fn answer_once(status_line: &'static str) -> u16 {
 
 #[test]
 fn a_wait_becomes_ready_after_repeated_failures() {
-    let transport = FlakyTransport {
-        calls: Cell::new(0),
-        failures: 2,
-    };
+    let transport = flaky(2);
     let config = command_config("unused", Duration::from_secs(30), Duration::from_millis(1));
     let seen = RefCell::new(Vec::new());
     let outcome = wait_until_ready(&config, &transport, &never_cancelled, &mut |progress| {
@@ -168,18 +162,16 @@ fn a_zero_budget_makes_no_attempt() {
 
 #[test]
 fn cancellation_ends_the_wait_without_waiting_out_the_pause() {
-    let cancelled = Cell::new(false);
-    let config = command_config("exit 1", Duration::from_secs(60), Duration::from_secs(30));
+    // The attempt fails, then the pause sees the cancellation: it must end the
+    // wait rather than sleep the 30s poll interval.
+    let transport = flaky(u32::MAX);
+    let config = command_config("unused", Duration::from_secs(60), Duration::from_secs(30));
     let started = Instant::now();
     let outcome = wait_until_ready(
         &config,
-        &LocalTransport::new(),
-        &|| cancelled.get(),
-        &mut |progress| {
-            if progress.attempt == 1 {
-                cancelled.set(true);
-            }
-        },
+        &transport,
+        &|| transport.calls.get() >= 1,
+        &mut |_| {},
     )
     .expect("valid wait");
 
@@ -201,6 +193,78 @@ fn a_wait_cancelled_before_it_starts_makes_no_attempt() {
     .expect("valid wait");
     assert_eq!(outcome, ReadinessOutcome::Cancelled { attempts: 0 });
     assert_eq!(calls, 0);
+}
+
+#[test]
+fn a_slow_progress_callback_cannot_start_an_attempt_past_the_budget() {
+    // The attempt would pass, so any attempt started after the budget is a
+    // visible regression rather than a silent timeout.
+    let transport = flaky(0);
+    let config = command_config(
+        "exit 0",
+        Duration::from_millis(50),
+        Duration::from_millis(1),
+    );
+    let outcome = wait_until_ready(&config, &transport, &never_cancelled, &mut |_| {
+        thread::sleep(Duration::from_millis(100));
+    })
+    .expect("valid wait");
+    assert_eq!(
+        outcome,
+        ReadinessOutcome::TimedOut {
+            attempts: 0,
+            last_failure: None,
+        }
+    );
+    assert_eq!(transport.calls.get(), 0, "no attempt was started");
+}
+
+#[test]
+fn cancellation_set_during_progress_wins_over_a_passing_attempt() {
+    let transport = flaky(0);
+    let cancelled = Cell::new(false);
+    let config = command_config("exit 0", Duration::from_secs(5), Duration::from_millis(1));
+    let outcome = wait_until_ready(&config, &transport, &|| cancelled.get(), &mut |_| {
+        cancelled.set(true)
+    })
+    .expect("valid wait");
+    assert_eq!(outcome, ReadinessOutcome::Cancelled { attempts: 0 });
+    assert_eq!(transport.calls.get(), 0, "no attempt was started");
+}
+
+#[test]
+fn a_stalled_resolver_is_bounded_by_the_wait_budget() {
+    let config = ReadinessConfig {
+        probe: HealthProbe::new(
+            ProbeKind::Tcp {
+                host: "stalled.test".to_owned(),
+                port: 80,
+            },
+            Duration::from_millis(200),
+        ),
+        budget: ReadinessBudget {
+            total: Duration::from_millis(200),
+            poll_interval: Duration::from_millis(5),
+        },
+    };
+    let started = Instant::now();
+    let outcome = wait_with_resolver(
+        &config,
+        &LocalTransport::new(),
+        &never_cancelled,
+        &mut |_| {},
+        stalled_resolve,
+    )
+    .expect("valid wait");
+    assert!(
+        matches!(outcome, ReadinessOutcome::TimedOut { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "resolution could not hold the wait: {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

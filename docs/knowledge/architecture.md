@@ -304,8 +304,12 @@ orphan sweeps behind advisory sweep locks under `<state_dir>/container-sweep-loc
 
 The `health` module runs one TCP, HTTP or command probe per call, and
 `health::readiness` repeats a probe under a total budget with cancellation and
-progress callbacks. Callers pass typed specs; every attempt has its own timeout,
-and command output and HTTP bodies are never reported.
+progress callbacks. Callers pass typed specs. Every attempt, name resolution
+included, finishes within its timeout; a stalled resolver is left to finish on
+its own thread. Command probes run only on the local host, whose client group
+ends at the deadline; remote transports are refused until they can end guest
+processes. Command output is discarded, not captured, and HTTP bodies are never
+read.
 
 ## Space policy
 

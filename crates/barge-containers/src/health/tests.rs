@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,13 +41,10 @@ fn command(script: &str, timeout: Duration) -> HealthProbe {
     )
 }
 
-/// A port nothing listens on: bound, then released.
-fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    port
-}
+/// A loopback port nothing listens on. Port 1 is privileged and sits below every
+/// ephemeral range, so the kernel never uses it as a source port, which rules
+/// out a connect looping back to this process.
+const CLOSED_PORT: u16 = 1;
 
 /// A loopback server that answers `responses.len()` connections. Each
 /// response is written in parts with a short pause between them, so a
@@ -123,7 +120,7 @@ fn a_tcp_probe_passes_on_a_listening_loopback_port_and_fails_on_a_closed_one() {
     let outcome = run_probe(&tcp(port), &LocalTransport::new()).expect("valid probe");
     assert_eq!(outcome, ProbeOutcome::Ready);
 
-    let outcome = run_probe(&tcp(closed_port()), &LocalTransport::new()).expect("valid probe");
+    let outcome = run_probe(&tcp(CLOSED_PORT), &LocalTransport::new()).expect("valid probe");
     assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::Unreachable));
 }
 
@@ -167,7 +164,7 @@ fn an_http_probe_fails_cleanly_on_a_malformed_or_closed_server() {
         ProbeOutcome::NotReady(ProbeFailure::NoStatusLine)
     );
 
-    let outcome = run_probe(&http(closed_port(), "/", HttpStatus::Success), &transport);
+    let outcome = run_probe(&http(CLOSED_PORT, "/", HttpStatus::Success), &transport);
     assert_eq!(
         outcome.expect("valid probe"),
         ProbeOutcome::NotReady(ProbeFailure::Unreachable)
@@ -370,4 +367,126 @@ fn a_probe_describes_its_target_without_query_arguments_or_secrets() {
         command("echo secret; exit 0", SHORT).describe(),
         "command `/bin/sh`"
     );
+}
+
+/// A resolver that outlives any probe deadline used here. The attempt must
+/// return on time regardless; this thread is left to finish on its own.
+pub(crate) fn stalled_resolve(_host: &str, _port: u16) -> io::Result<Vec<SocketAddr>> {
+    thread::sleep(Duration::from_secs(2));
+    Ok(Vec::new())
+}
+
+#[test]
+fn a_stalled_resolver_cannot_hold_an_attempt_past_its_timeout() {
+    let kinds = [
+        ProbeKind::Tcp {
+            host: "stalled.test".to_owned(),
+            port: 80,
+        },
+        ProbeKind::Http {
+            host: "stalled.test".to_owned(),
+            port: 80,
+            path: "/".to_owned(),
+            status: HttpStatus::Success,
+        },
+    ];
+    for kind in kinds {
+        let started = Instant::now();
+        let outcome = run_attempt(
+            &kind,
+            Duration::from_millis(200),
+            &LocalTransport::new(),
+            stalled_resolve,
+        )
+        .expect("valid probe");
+        assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::TimedOut));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{kind:?} returned on its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_noisy_command_is_discarded_and_its_status_still_reported() {
+    // Tens of megabytes of output must neither be captured nor delay the
+    // status; the probe reports only how the command ended.
+    let probe = command(
+        "head -c 50000000 /dev/zero; exit 1",
+        Duration::from_secs(20),
+    );
+    let started = Instant::now();
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(
+        outcome,
+        ProbeOutcome::NotReady(ProbeFailure::CommandFailed { code: Some(1) })
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "output did not delay the status: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_noisy_hung_command_is_still_ended_at_its_deadline() {
+    let probe = command(
+        "head -c 50000000 /dev/zero; sleep 30",
+        Duration::from_millis(300),
+    );
+    let started = Instant::now();
+    let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline ended the noisy hung command: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn debug_output_of_every_public_wrapper_redacts_targets_and_values() {
+    let token = "tok-SECRET-123";
+    let http = HealthProbe::new(
+        ProbeKind::Http {
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            path: format!("/health?token={token}"),
+            status: HttpStatus::Success,
+        },
+        SHORT,
+    );
+    let config = ReadinessConfig {
+        probe: http.clone(),
+        budget: ReadinessBudget {
+            total: SHORT,
+            poll_interval: SHORT,
+        },
+    };
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("PROBE_TOKEN".to_owned(), token.to_owned());
+    let exec = HealthProbe::new(
+        ProbeKind::Exec {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo {token}").into(),
+            ],
+            env: Environment::from(values),
+        },
+        SHORT,
+    );
+    let rendered = [
+        format!("{http:?}"),
+        format!("{:?}", http.kind),
+        format!("{config:?}"),
+        format!("{exec:?}"),
+        format!("{:#?}", exec.kind),
+        http.describe(),
+        exec.describe(),
+    ];
+    for text in rendered {
+        assert!(!text.contains(token), "{text}");
+    }
 }
