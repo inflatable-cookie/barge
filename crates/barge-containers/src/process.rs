@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -16,6 +16,8 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+
 use crate::Error;
 
 const POLL: Duration = Duration::from_millis(10);
@@ -27,7 +29,8 @@ pub struct Invocation {
     command: Command,
     operation: &'static str,
     timeout: Duration,
-    stdin: Stdio,
+    stdin: Input,
+    stdin_prefix: Option<File>,
     required_directory: Option<PathBuf>,
 }
 
@@ -40,6 +43,12 @@ impl fmt::Debug for Invocation {
     }
 }
 
+enum Input {
+    Closed,
+    File(File),
+    Pipe,
+}
+
 impl Invocation {
     /// Wrap a local command, such as a service-manager control call. The
     /// supplied operation is a static label safe to include in diagnostics.
@@ -48,7 +57,8 @@ impl Invocation {
             command,
             operation,
             timeout,
-            stdin: Stdio::null(),
+            stdin: Input::Closed,
+            stdin_prefix: None,
             required_directory: None,
         }
     }
@@ -58,15 +68,22 @@ impl Invocation {
         self
     }
 
-    /// Use a private file as stdin, starting from its current offset.
+    /// Use a private file as stdin, starting from its current offset. When a
+    /// transport supplies an input prefix, the file must be a regular file.
     pub fn with_input(mut self, input: Option<File>) -> Self {
-        self.stdin = input.map_or_else(Stdio::null, Stdio::from);
+        self.stdin = input.map_or(Input::Closed, Input::File);
         self
     }
 
-    /// Give a spawned process a writable stdin pipe.
+    /// Give a spawned process a writable stdin pipe, after any private
+    /// transport input has been sent.
     pub fn with_piped_stdin(mut self) -> Self {
-        self.stdin = Stdio::piped();
+        self.stdin = Input::Pipe;
+        self
+    }
+
+    pub(crate) fn with_stdin_prefix(mut self, prefix: File) -> Self {
+        self.stdin_prefix = Some(prefix);
         self
     }
 
@@ -249,7 +266,8 @@ impl Invocation {
                 "Colima home is not an existing directory",
             ));
         }
-        self.command.stdin(self.stdin).stdout(stdout).stderr(stderr);
+        let (stdin, prefix) = self.prepare_stdin()?;
+        self.command.stdin(stdin).stdout(stdout).stderr(stderr);
         // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
         // new process group and detaches the child from any controlling TTY.
         unsafe {
@@ -265,7 +283,7 @@ impl Invocation {
             operation: self.operation,
             source,
         })?;
-        Ok(Running {
+        let mut running = Running {
             child,
             operation: self.operation,
             started,
@@ -273,7 +291,41 @@ impl Invocation {
             status: None,
             watchdog: None,
             group_closed: false,
-        })
+        };
+        if let Some(prefix) = prefix {
+            running.send_stdin_prefix(prefix)?;
+        }
+        Ok(running)
+    }
+
+    fn prepare_stdin(&mut self) -> Result<(Stdio, Option<File>), Error> {
+        let input = std::mem::replace(&mut self.stdin, Input::Closed);
+        let prefix = self.stdin_prefix.take();
+        let stdin = match (input, prefix) {
+            (Input::Pipe, prefix) => return Ok((Stdio::piped(), prefix)),
+            (Input::Closed, prefix) => prefix.map_or_else(Stdio::null, Stdio::from),
+            (Input::File(file), None) => Stdio::from(file),
+            (Input::File(mut file), Some(mut prefix)) => {
+                let metadata = file.metadata().map_err(|source| self.io(source))?;
+                if !metadata.is_file() {
+                    return Err(Error::InvalidSpec(
+                        "transport input with a prefix needs a regular file or a stdin pipe",
+                    ));
+                }
+                let offset = file.stream_position().map_err(|source| self.io(source))?;
+                prefix
+                    .seek(SeekFrom::End(0))
+                    .map_err(|source| self.io(source))?;
+                io::copy(
+                    &mut file.take(metadata.len().saturating_sub(offset)),
+                    &mut prefix,
+                )
+                .map_err(|source| self.io(source))?;
+                prefix.rewind().map_err(|source| self.io(source))?;
+                Stdio::from(prefix)
+            }
+        };
+        Ok((stdin, None))
     }
 
     fn io(&self, source: io::Error) -> Error {
@@ -340,6 +392,40 @@ pub struct Running {
 }
 
 impl Running {
+    fn send_stdin_prefix(&mut self, mut prefix: File) -> Result<(), Error> {
+        let operation = self.operation;
+        let io_error = |source| Error::Io { operation, source };
+        let stdin = self.child.stdin.as_mut().ok_or(Error::InvalidSpec(
+            "transport input prefix needs a stdin pipe",
+        ))?;
+        let flags = fcntl_getfl(&*stdin).map_err(|error| io_error(error.into()))?;
+        fcntl_setfl(&*stdin, flags | OFlags::NONBLOCK).map_err(|error| io_error(error.into()))?;
+        let mut buffer = [0; 8192];
+        loop {
+            let size = prefix.read(&mut buffer).map_err(io_error)?;
+            if size == 0 {
+                break;
+            }
+            let mut remaining = &buffer[..size];
+            while !remaining.is_empty() {
+                let time_left = self.timeout.saturating_sub(self.started.elapsed());
+                if time_left.is_zero() {
+                    return Err(Error::Deadline(operation));
+                }
+                match stdin.write(remaining) {
+                    Ok(0) => return Err(io_error(io::ErrorKind::WriteZero.into())),
+                    Ok(size) => remaining = &remaining[size..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(POLL.min(time_left))
+                    }
+                    Err(source) => return Err(io_error(source)),
+                }
+            }
+        }
+        fcntl_setfl(&*stdin, flags).map_err(|error| io_error(error.into()))
+    }
+
     /// Take the writable stdin pipe if the invocation requested one.
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
         self.child.stdin.take()

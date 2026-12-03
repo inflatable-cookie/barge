@@ -54,7 +54,7 @@ impl<'colima> ColimaTransport<'colima> {
         let workdir = request.workdir.as_deref();
         let mut command = self.exec_command(stdin, request.user.as_deref(), workdir);
         let vm_workdir = workdir.filter(|_| self.container.is_none());
-        let input = if request.env.0.is_empty() {
+        let prefix = if request.env.0.is_empty() {
             if let Some(dir) = vm_workdir {
                 // Prevent `cd` from treating a directory named '-' as OLDPWD.
                 let dir = if dir.is_relative() {
@@ -66,19 +66,23 @@ impl<'colima> ColimaTransport<'colima> {
                     .args(["/bin/sh", "-c", WORKDIR, "barge-transport"])
                     .arg(dir);
             }
-            request.stdin_file()
+            None
         } else {
             command
                 .args(["/bin/sh", "-c", ENV_BOOTSTRAP, "barge-env-relay"])
                 .arg(X86_RELAY.len().to_string())
                 .arg(ARM_RELAY.len().to_string())
                 .arg(vm_workdir.unwrap_or(Path::new("")));
-            env_input(request).map(Some)
+            Some(env_input(request).map_err(|source| io_error(request.operation, source))?)
         };
         command.args(&request.argv);
-        Ok(request
-            .invocation(command, input)?
-            .require_colima_home(self.colima.home().to_path_buf()))
+        let invocation = request
+            .invocation(command, request.stdin_file())?
+            .require_colima_home(self.colima.home().to_path_buf());
+        Ok(match prefix {
+            Some(prefix) => invocation.with_stdin_prefix(prefix),
+            None => invocation,
+        })
     }
 
     fn require_home(&self) -> Result<(), Error> {
@@ -183,9 +187,6 @@ fn env_input(request: &TransportSpec) -> io::Result<File> {
         writer.write_all(&size.to_le_bytes())?;
         for (key, value) in &request.env.0 {
             write!(writer, "{key}={value}\0")?;
-        }
-        if let Some(bytes) = &request.stdin {
-            writer.write_all(bytes)?;
         }
         writer.flush()
     })

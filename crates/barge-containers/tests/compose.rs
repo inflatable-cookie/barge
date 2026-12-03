@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -660,13 +660,20 @@ fn colima_compose_preserves_profile_and_relays_secrets_on_stdin() {
     let program = fixture.engine("colima", r#"
 [ "$1 $2 $3 $4 $5 $6 $7 $8" = 'ssh --profile vm -- sudo -n -u root' ] || exit 90
 case " $* " in
-  *' nerdctl compose '*'/guest checkout '*' exec -T --interactive=false --env WORKLOAD api command '*) ;;
-  *'/guest checkout nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) ;;
+  *'/guest checkout nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) interactive=false ;;
+  *'/guest checkout nerdctl compose '*' exec -T --env WORKLOAD api command '*) interactive=true ;;
   *) exit 91 ;;
 esac
-/bin/cat > "$root/input"
-/usr/bin/grep -aqF 'WORKLOAD=fixture-guest-secret' "$root/input" || exit 92
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 92
 printf 'executed\n'
+if "$interactive"; then
+    IFS= read -r line || exit 93
+    printf 'stdin=%s\n' "$line"
+fi
 "#).unwrap();
     let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
     let mut spec = ComposeSpec::new(
@@ -682,7 +689,58 @@ printf 'executed\n'
         compose.exec(&request, TIMEOUT).unwrap().stdout,
         b"executed\n"
     );
+    request.interactive = true;
+    let invocation = compose.exec_invocation(&request, TIMEOUT).unwrap();
+    let mut running = invocation.with_piped_stdin().spawn().unwrap();
+    let mut output = BufReader::new(running.take_stdout().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "executed\n");
+    running
+        .take_stdin()
+        .unwrap()
+        .write_all(b"live input\n")
+        .unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "stdin=live input\n");
+    assert!(running.wait().unwrap().success());
+
+    let mut input = tempfile::tempfile().unwrap();
+    input.write_all(b"skip file input\n").unwrap();
+    input.seek(SeekFrom::Start(5)).unwrap();
+    let output = compose
+        .exec_invocation(&request, TIMEOUT)
+        .unwrap()
+        .with_input(Some(input))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"executed\nstdin=file input\n");
     assert!(!fixture.calls().unwrap().contains("fixture-guest-secret"));
+}
+
+#[test]
+fn colima_interactive_input_prefix_respects_the_deadline() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture.engine("colima", "exec /bin/sleep 30").unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "x".repeat(256 * 1024))]).into();
+    let invocation = compose
+        .exec_invocation(&request, Duration::from_millis(200))
+        .unwrap();
+    assert!(matches!(
+        invocation.with_piped_stdin().spawn(),
+        Err(Error::Deadline("compose exec"))
+    ));
 }
 
 #[test]

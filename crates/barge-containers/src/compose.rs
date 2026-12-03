@@ -425,7 +425,8 @@ impl Compose {
 
     /// Prepare an exec. For interactive input use [`Invocation::with_piped_stdin`]
     /// or supply an input file or terminal with [`Invocation::with_input`].
-    /// Colima reserves stdin for its private relay when sending inline values.
+    /// With inline Colima values, use a pipe or regular file so the private
+    /// environment frame can precede the workload input.
     pub fn exec_invocation(
         &self,
         request: &ExecSpec,

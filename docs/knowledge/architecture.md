@@ -281,7 +281,8 @@ gone. Callers can stream raw activation and log output and keep interpolation
 files in their own custody until the client process is reaped. Compose command
 failures retain bounded stream tails as raw workload data outside diagnostics.
 Colima uses its nerdctl wrapper for file-backed operations. Inline environment
-values still travel through the private guest relay.
+values travel through the private guest relay, ahead of piped or regular-file
+workload input on interactive exec.
 
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the
