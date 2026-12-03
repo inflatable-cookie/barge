@@ -1,8 +1,10 @@
 //! Atomic owner-checked records in caller-controlled directories.
 //!
-//! Operations walk and pin each directory component without following
-//! symlinks. Callers serialize compound updates with [`StoreAdmission`]. After
-//! a sync error, read the record back to see whether the rename landed.
+//! Operations pin the immediate directory and never follow a record symlink.
+//! The caller serializes compound updates and controls ancestor directories.
+//! Lease records have stricter component walking and use the environment
+//! store's project gate. After a sync error, read the record back to see
+//! whether the rename landed.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -14,15 +16,18 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-const STORE_ADMISSION_DIRECTORY: &str = ".barge-record-admission";
-const STORE_ADMISSION_FILE: &str = "store.lock";
 
-/// Create a record directory if needed and verify its owner and permissions.
-///
-/// Every component is opened with `O_NOFOLLOW` and is checked before any
-/// missing child is created.
+/// Create a record directory and verify its final component's owner and mode.
+/// Ancestor directories remain under the caller's custody.
 pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
-    Directory::open_or_create(path)?;
+    std::fs::create_dir_all(path)?;
+    Directory::open(path)?;
+    Ok(())
+}
+
+/// Create a lease record directory after rejecting symlinked path components.
+pub(crate) fn ensure_directory_strict(path: &Path) -> io::Result<()> {
+    Directory::open_or_create_strict(path)?;
     Ok(())
 }
 
@@ -61,39 +66,54 @@ pub fn remove(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Exclusive admission for one record operation in a caller-owned store.
+/// Read a lease record without following any directory component symlink.
+pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let (parent, name) = split(path)?;
+    let Some(dir) = Directory::open_optional_strict(parent)? else {
+        return Ok(None);
+    };
+    dir.read(name, max_bytes)
+}
+
+/// Remove a lease record under the environment store's project gate.
 ///
-/// Every record in the directory shares a persistent lock file, matching the
-/// environment store's exclusive admission model.
+/// An absent parent or record is a no-op and does not create a gate file.
+pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Result<()> {
+    let (parent, record_name) = split(path)?;
+    let Some(directory) = Directory::open_optional_strict(parent)? else {
+        return Ok(());
+    };
+
+    if let Some(gate) = optional(directory.open_file(gate_name, OFlags::RDWR))? {
+        directory.lock_file(gate_name, &gate)?;
+        return directory.remove(record_name);
+    }
+
+    if !directory.contains_record(record_name)? {
+        return Ok(());
+    }
+
+    let gate = directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
+    directory.lock_file(gate_name, &gate)?;
+    directory.remove(record_name)
+}
+
+/// Exclusive admission for a lease record under the environment store's
+/// existing per-project lock file.
 #[must_use = "hold admission until the record operation finishes"]
 pub(crate) struct StoreAdmission {
     directory: Directory,
-    _gate_directory: Directory,
     gate: File,
     name: OsString,
 }
 
 impl StoreAdmission {
-    /// Acquire the store gate for a record whose parent directory exists.
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+    /// Acquire the environment store's gate for a strict-path lease record.
+    pub(crate) fn open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Self> {
         let (parent, name) = split(path)?;
-        let directory = Directory::open(parent)?;
-        Self::lock(directory, name, LockWait::Blocking)?
+        let directory = Directory::open_strict(parent)?;
+        Self::lock(directory, name, gate_name, LockWait::Blocking)?
             .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
-    }
-
-    /// Acquire the store gate if the record's parent directory exists.
-    pub(crate) fn open_optional(path: &Path) -> io::Result<Option<Self>> {
-        let (parent, name) = split(path)?;
-        let Some(directory) = Directory::open_optional(parent)? else {
-            return Ok(None);
-        };
-        Self::lock(directory, name, LockWait::Blocking)
-    }
-
-    /// Read the record while holding store admission.
-    pub(crate) fn read(&self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-        self.directory.read(&self.name, max_bytes)
     }
 
     /// Publish the record while holding store admission.
@@ -101,40 +121,34 @@ impl StoreAdmission {
         self.directory.publish(&self.name, bytes, Publish::Replace)
     }
 
-    /// Remove the record while holding store admission. Absence is success.
-    pub(crate) fn remove(&self) -> io::Result<()> {
-        self.directory.remove(&self.name)
-    }
-
-    fn lock(directory: Directory, name: &OsStr, wait: LockWait) -> io::Result<Option<Self>> {
-        let gate_directory =
-            directory.open_or_create_child(OsStr::new(STORE_ADMISSION_DIRECTORY))?;
-        let gate_name = OsStr::new(STORE_ADMISSION_FILE);
-        let gate = gate_directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
+    fn lock(
+        directory: Directory,
+        name: &OsStr,
+        gate_name: &OsStr,
+        wait: LockWait,
+    ) -> io::Result<Option<Self>> {
+        let gate = directory.open_file(gate_name, OFlags::RDWR | OFlags::CREATE)?;
         match wait {
-            LockWait::Blocking => gate.lock()?,
+            LockWait::Blocking => directory.lock_file(gate_name, &gate)?,
             #[cfg(test)]
-            LockWait::Try => match gate.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            },
+            LockWait::Try => {
+                if !directory.try_lock_file(gate_name, &gate)? {
+                    return Ok(None);
+                }
+            }
         }
-        directory.verify_directory_path(OsStr::new(STORE_ADMISSION_DIRECTORY), &gate_directory)?;
-        gate_directory.verify_lock_path(gate_name, &gate)?;
         Ok(Some(Self {
             directory,
-            _gate_directory: gate_directory,
             gate,
             name: name.to_owned(),
         }))
     }
 
     #[cfg(test)]
-    fn try_open(path: &Path) -> io::Result<Option<Self>> {
+    pub(crate) fn try_open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Option<Self>> {
         let (parent, name) = split(path)?;
-        let directory = Directory::open(parent)?;
-        Self::lock(directory, name, LockWait::Try)
+        let directory = Directory::open_strict(parent)?;
+        Self::lock(directory, name, gate_name, LockWait::Try)
     }
 }
 
@@ -173,10 +187,21 @@ pub(super) enum Publish {
 
 impl Directory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let dir = fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fs::fstat(&dir)?;
+        check_owned_directory(&stat)?;
+        Ok(Self(dir.into()))
+    }
+
+    fn open_strict(path: &Path) -> io::Result<Self> {
         Self::walk(path, false)
     }
 
-    fn open_or_create(path: &Path) -> io::Result<Self> {
+    fn open_or_create_strict(path: &Path) -> io::Result<Self> {
         Self::walk(path, true)
     }
 
@@ -221,20 +246,31 @@ impl Directory {
         optional(Self::open(path))
     }
 
-    fn open_or_create_child(&self, name: &OsStr) -> io::Result<Self> {
-        match fs::mkdirat(&self.0, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => self.0.sync_all()?,
-            Err(Errno::EXIST) => {}
-            Err(error) => return Err(error.into()),
+    fn open_optional_strict(path: &Path) -> io::Result<Option<Self>> {
+        optional(Self::open_strict(path))
+    }
+
+    pub(super) fn lock_file(&self, name: &OsStr, file: &File) -> io::Result<()> {
+        file.lock()?;
+        if let Err(error) = self.verify_lock_path(name, file) {
+            let _ = file.unlock();
+            return Err(error);
         }
-        let child = fs::openat(
-            &self.0,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        check_owned_directory(&fs::fstat(&child)?)?;
-        Ok(Self(child.into()))
+        Ok(())
+    }
+
+    pub(super) fn try_lock_file(&self, name: &OsStr, file: &File) -> io::Result<bool> {
+        match file.try_lock() {
+            Ok(()) => {
+                if let Err(error) = self.verify_lock_path(name, file) {
+                    let _ = file.unlock();
+                    return Err(error);
+                }
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     pub(super) fn read(&self, name: &OsStr, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
@@ -343,19 +379,16 @@ impl Directory {
         Ok(())
     }
 
-    fn verify_directory_path(&self, name: &OsStr, directory: &Directory) -> io::Result<()> {
-        let current = fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let opened = fs::fstat(&directory.0)?;
-        if current.st_dev != opened.st_dev
-            || current.st_ino != opened.st_ino
-            || FileType::from_raw_mode(current.st_mode) != FileType::Directory
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "record admission directory changed",
-            ));
+    fn contains_record(&self, name: &OsStr) -> io::Result<bool> {
+        match fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                check_owned_file(&stat)?;
+                check_private_write(&stat)?;
+                Ok(true)
+            }
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
         }
-        check_owned_directory(&opened)
     }
 
     fn check_entry(&self, name: &OsStr, private_write: bool) -> io::Result<()> {
@@ -560,31 +593,36 @@ mod tests {
     }
 
     #[test]
-    fn admission_gate_excludes_another_operation_until_released() {
-        let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("record");
-        let first = StoreAdmission::open(&record).unwrap();
-
-        assert!(StoreAdmission::try_open(&record).unwrap().is_none());
-        drop(first);
-
-        assert!(StoreAdmission::try_open(&record).unwrap().is_some());
-    }
-
-    #[test]
     fn directory_creation_and_record_access_refuse_symlinked_ancestors() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap();
+        let target_records = target.join("records");
+        std::fs::create_dir(&target_records).unwrap();
         let linked = dir.path().join("linked");
         symlink(&target, &linked).unwrap();
         let record_dir = linked.join("records");
         let record = record_dir.join("record");
 
-        assert!(ensure_directory(&record_dir).is_err());
-        assert!(!target.join("records").exists());
-        assert!(publish(&record, b"bytes").is_err());
-        assert!(read(&record, 20).is_err());
-        assert!(remove(&record).is_err());
+        assert!(ensure_directory_strict(&record_dir).is_err());
+        assert!(StoreAdmission::open_strict(&record, OsStr::new("app.lock")).is_err());
+        assert!(read_strict(&record, 20).is_err());
+        assert!(remove_under_admission(&record, OsStr::new("app.lock")).is_err());
+        assert!(!target_records.join("app.lock").exists());
+    }
+
+    #[test]
+    fn existing_record_helpers_keep_following_ancestor_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let target_records = target.join("records");
+        std::fs::create_dir_all(&target_records).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record = linked.join("records/record");
+
+        publish(&record, b"bytes").unwrap();
+        assert_eq!(read(&record, 20).unwrap().unwrap(), b"bytes");
+        remove(&record).unwrap();
     }
 }

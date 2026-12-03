@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1425,6 +1425,27 @@ fn checkout_lease_record_round_trips_and_rejects_path_traversal() {
     }
     fs::write(record_dir.join("dev.app"), "invalid id with spaces\n").expect("write corrupt");
     assert_eq!(recorded_lease(&record_dir, "dev", "app"), None);
+}
+
+#[test]
+fn checkout_lease_record_reads_and_clears_absence_without_creating_a_gate() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    fs::write(record_dir.join("dev.app"), "lease-existing").expect("write lease record");
+    fs::set_permissions(&record_dir, fs::Permissions::from_mode(0o555))
+        .expect("make record directory read-only");
+
+    let existing = recorded_lease(&record_dir, "dev", "app");
+    let clear_absent = record_lease(&record_dir, "dev", "missing", None);
+    let gate_created =
+        record_dir.join("app.lock").exists() || record_dir.join("missing.lock").exists();
+    fs::set_permissions(&record_dir, fs::Permissions::from_mode(0o700))
+        .expect("restore record directory permissions");
+
+    assert_eq!(existing.as_deref(), Some("lease-existing"));
+    assert!(clear_absent.is_ok());
+    assert!(!gate_created, "read and absent clear do not create a gate");
 }
 
 #[test]

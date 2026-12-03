@@ -5,6 +5,7 @@
 //! see the same `barge.lease` label. Writes publish atomically through a
 //! same-directory temporary file and rename.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::environment::record_file;
@@ -20,8 +21,7 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 /// or the file contents are not a valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
-    let admission = record_file::StoreAdmission::open_optional(&path).ok()??;
-    let bytes = admission.read(usize::MAX).ok()??;
+    let bytes = record_file::read_strict(&path, usize::MAX).ok()??;
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
     is_valid_lease_id(id).then(|| id.to_owned())
@@ -47,21 +47,15 @@ pub fn record_lease(
             "cannot record a Barge lease for `{profile}/{project}`"
         ))
     })?;
+    let gate_name = format!("{project}.lock");
     let Some(id) = id else {
-        let Some(admission) =
-            record_file::StoreAdmission::open_optional(&path).map_err(|source| LeaseError::Io {
-                operation: "admit lease record store",
-                path: Some(record_dir.to_path_buf()),
+        return record_file::remove_under_admission(&path, OsStr::new(&gate_name)).map_err(
+            |source| LeaseError::Io {
+                operation: "remove lease record",
+                path: Some(path),
                 source,
-            })?
-        else {
-            return Ok(());
-        };
-        return admission.remove().map_err(|source| LeaseError::Io {
-            operation: "remove lease record",
-            path: Some(path),
-            source,
-        });
+            },
+        );
     };
     let trimmed = id.trim();
     if !is_valid_lease_id(trimmed) {
@@ -69,16 +63,17 @@ pub fn record_lease(
             "invalid Barge lease ID `{id}`"
         )));
     }
-    record_file::ensure_directory(record_dir).map_err(|source| LeaseError::Io {
+    record_file::ensure_directory_strict(record_dir).map_err(|source| LeaseError::Io {
         operation: "create lease record directory",
         path: Some(record_dir.to_path_buf()),
         source,
     })?;
-    let admission = record_file::StoreAdmission::open(&path).map_err(|source| LeaseError::Io {
-        operation: "admit lease record store",
-        path: Some(record_dir.to_path_buf()),
-        source,
-    })?;
+    let admission = record_file::StoreAdmission::open_strict(&path, OsStr::new(&gate_name))
+        .map_err(|source| LeaseError::Io {
+            operation: "admit lease record store",
+            path: Some(record_dir.to_path_buf()),
+            source,
+        })?;
     admission
         .publish(trimmed.as_bytes())
         .map_err(|source| LeaseError::Io {

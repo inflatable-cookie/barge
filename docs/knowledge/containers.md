@@ -61,11 +61,12 @@ reservation and succeeds if the ID has already gone.
 - Label new stacks `barge.lease=<id>`. Clean up labelled stacks with IDs
   absent from status. The consumer coordinates teardown and startup for each
   project.
-- Checkout lease-ID records use one exclusive store gate and atomic, synced
-  publication and removal. Their directory paths refuse symlink components, and
-  the final directory must be owned by the current user and not writable by
-  group or others. Record files must be owned regular files and not writable by
-  group or others; symlinked record files are refused.
+- Checkout lease-ID writes and removals share the environment store's
+  per-project gate and use atomic, synced publication and removal. Reads do not
+  create store state. Lease paths refuse symlink components; the final directory
+  must be owned by the current user and not writable by group or others. Record
+  files must be owned regular files and not writable by group or others;
+  symlinked record files are refused.
 - Return the lease after a normal stop or a failed start.
 
 `run_resolve` can adopt a consumer's existing lease by setting

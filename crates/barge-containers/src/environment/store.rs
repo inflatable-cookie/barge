@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -241,12 +241,54 @@ fn busy(dir: &Directory, name: &str) -> io::Result<bool> {
 }
 
 fn try_exclusive(dir: &Directory, name: &str, file: &File) -> io::Result<bool> {
-    match file.try_lock() {
-        Ok(()) => {
-            dir.verify_lock_path(OsStr::new(name), file)?;
-            Ok(true)
-        }
-        Err(fs::TryLockError::WouldBlock) => Ok(false),
-        Err(fs::TryLockError::Error(error)) => Err(error),
+    dir.try_lock_file(OsStr::new(name), file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::environment::record_file::StoreAdmission;
+
+    #[test]
+    fn lease_admission_contends_with_environment_transition_gate() {
+        let temp = tempfile::tempdir().unwrap();
+        let record_dir = temp.path().join("records");
+        std::fs::create_dir(&record_dir).unwrap();
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+        let environment_admission = store.try_lock(&scope).unwrap().unwrap();
+        let lease_record = record_dir.join("dev.app");
+
+        assert!(
+            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
+                .unwrap()
+                .is_none()
+        );
+        drop(environment_admission);
+        assert!(
+            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn environment_store_keeps_working_through_a_symlinked_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(target.join("records")).unwrap();
+        let linked = temp.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let record_dir = linked.join("records");
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
+
+        let admission = store.try_lock(&scope).unwrap();
+        assert!(admission.is_some());
+        drop(admission);
+        assert_eq!(store.read(&scope).unwrap(), None);
+        assert!(target.join("records/app.lock").exists());
     }
 }
