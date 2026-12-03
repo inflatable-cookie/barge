@@ -25,6 +25,9 @@ pub enum MountSpecError {
     RelativeTarget,
     /// A path, volume name, or option contained a NUL byte.
     ContainsNul,
+    /// A bind source or target path contained a colon (`:`), which cannot be
+    /// represented unambiguously in `<source>:<target>[:options]` syntax.
+    ContainsColon,
     /// The named volume is not a valid engine volume identifier.
     InvalidVolumeName,
     /// An empty option segment was supplied (for example `ro,,z` or trailing `,`).
@@ -65,6 +68,7 @@ impl fmt::Display for MountSpecError {
             Self::EmptyTarget => f.write_str("mount target path is empty"),
             Self::RelativeTarget => f.write_str("mount target path must be absolute"),
             Self::ContainsNul => f.write_str("mount specification cannot contain NUL bytes"),
+            Self::ContainsColon => f.write_str("mount path cannot contain `:`"),
             Self::InvalidVolumeName => f.write_str("invalid named volume identifier"),
             Self::EmptyOption => f.write_str("mount options contain an empty segment"),
             Self::UnsupportedOption(opt) => write!(f, "unsupported mount option `{opt}`"),
@@ -682,6 +686,9 @@ fn validate_bind_source(source: &Path) -> Result<(), MountSpecError> {
     if has_nul(source.as_os_str()) {
         return Err(MountSpecError::ContainsNul);
     }
+    if has_colon(source.as_os_str()) {
+        return Err(MountSpecError::ContainsColon);
+    }
     Ok(())
 }
 
@@ -691,6 +698,9 @@ fn validate_target(target: &Path) -> Result<(), MountSpecError> {
     }
     if has_nul(target.as_os_str()) {
         return Err(MountSpecError::ContainsNul);
+    }
+    if has_colon(target.as_os_str()) {
+        return Err(MountSpecError::ContainsColon);
     }
     if !target.is_absolute() {
         return Err(MountSpecError::RelativeTarget);
@@ -766,6 +776,10 @@ fn push_validated_option(
 
 fn has_nul(value: &OsStr) -> bool {
     value.as_encoded_bytes().contains(&0)
+}
+
+fn has_colon(value: &OsStr) -> bool {
+    value.as_encoded_bytes().contains(&b':')
 }
 
 #[cfg(test)]
@@ -890,6 +904,22 @@ mod tests {
         assert!(matches!(
             MountSpec::parse("myvol:/dst:rprivate"),
             Err(MountSpecError::ConflictingOptions(_))
+        ));
+        assert!(matches!(
+            MountSpec::bind("/host/with:colon", "/dst"),
+            Err(MountSpecError::ContainsColon)
+        ));
+        assert!(matches!(
+            MountSpec::bind("/host/ok", "/dst/with:colon"),
+            Err(MountSpecError::ContainsColon)
+        ));
+        assert!(matches!(
+            MountSpec::try_from(&BindMount {
+                source: PathBuf::from("/host/with:colon"),
+                target: PathBuf::from("/dst"),
+                read_only: false,
+            }),
+            Err(MountSpecError::ContainsColon)
         ));
     }
 

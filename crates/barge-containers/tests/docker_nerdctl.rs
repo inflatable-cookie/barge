@@ -482,4 +482,23 @@ fn public_mount_spec_and_parser_surface_handles_edge_cases() {
         format!("sha256:{FULL_ID}")
     );
     assert!(parse_inspected_container("[]", InspectMode::Standard).is_err());
+
+    // Pin the observed 570-byte two-row nerdctl 2.3.1 label vector through the public API.
+    let volume = MountSpec::volume(
+        "shared-mariadb-0721de3e-000000-mysql-data",
+        "/var/lib/mysql",
+    )
+    .unwrap();
+    let bind = MountSpec::bind(
+        "/Users/dev/.barge0/shared-services/barge0-shared-mariadb-0721de3e/4356adb260ed9652c1b4c547fe8d8e0148cdd0fbfcf1293a0c586c9c50f98e67/.barge0/runtime/compose/mysql.conf",
+        "/docker-entrypoint-initdb.d/10-extra-databases.sql",
+    )
+    .unwrap()
+    .with_option(MountOption::ReadOnly)
+    .unwrap();
+    let estimate = barge_containers::nerdctl::estimate_mount_specs_label(&[volume, bind]);
+    assert_eq!(estimate.total_bytes, 570);
+    assert_eq!(estimate.safety_margin_bytes, 12);
+    assert_eq!(estimate.guarded_bytes, 582);
+    assert!(estimate.fits());
 }

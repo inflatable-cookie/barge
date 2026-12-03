@@ -40,58 +40,130 @@ pub const NERDCTL_MOUNTS_LABEL_BUDGET_BYTES: usize = 3900;
 /// Label key nerdctl <= 2.3.1 writes its JSON mount array under.
 const NERDCTL_MOUNTS_LABEL_KEY: &str = "nerdctl/mounts";
 
-/// nerdctl 2.3.1 stores named volume data under
-/// `/var/lib/nerdctl/<8-hex-socket-hash>/volumes/default/<name>/_data`.
-const NERDCTL_VOLUME_PATH_PREFIX_LEN: usize =
-    "/var/lib/nerdctl/00000000/volumes/default//_data".len();
+/// Width of nerdctl's per-socket data-store directory hash
+/// (`pkg/clientutil.getAddrHash`).
+const NERDCTL_VOLUME_STORE_ADDR_HASH_BYTES: usize = 8;
 
-/// Return `true` when an estimated `nerdctl/mounts` label size (key + value)
-/// stays within the conservative nerdctl <= 2.3.1 preflight budget.
-#[must_use]
-pub const fn nerdctl_mounts_label_fits(estimated_bytes: usize) -> bool {
-    estimated_bytes <= NERDCTL_MOUNTS_LABEL_BUDGET_BYTES
+/// Estimated `nerdctl/mounts` label size with nerdctl <= 2.3.1's 2% safety
+/// reserve applied before checking [`NERDCTL_MOUNTS_LABEL_BUDGET_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MountsLabelEstimate {
+    /// Raw byte length of `nerdctl/mounts` key plus compact JSON array value.
+    pub total_bytes: usize,
+    /// Conservative 2% safety reserve (`total_bytes.div_ceil(50)`).
+    pub safety_margin_bytes: usize,
+    /// `total_bytes + safety_margin_bytes`, compared against
+    /// [`NERDCTL_MOUNTS_LABEL_BUDGET_BYTES`].
+    pub guarded_bytes: usize,
 }
 
-/// Estimate the `nerdctl/mounts` label byte length (key plus compact JSON
-/// value) for a slice of [`MountSpec`] entries on nerdctl <= 2.3.1.
+impl MountsLabelEstimate {
+    /// Whether `guarded_bytes` fits within the conservative nerdctl <= 2.3.1
+    /// preflight budget.
+    #[must_use]
+    pub const fn fits(&self) -> bool {
+        nerdctl_mounts_label_fits(self.guarded_bytes)
+    }
+}
+
+/// Return `true` when a guarded `nerdctl/mounts` label size (key + value +
+/// reserve) stays strictly below the conservative nerdctl <= 2.3.1 preflight
+/// budget ([`NERDCTL_MOUNTS_LABEL_BUDGET_BYTES`]).
+#[must_use]
+pub const fn nerdctl_mounts_label_fits(guarded_bytes: usize) -> bool {
+    guarded_bytes < NERDCTL_MOUNTS_LABEL_BUDGET_BYTES
+}
+
+/// Conservative 2% safety reserve added to a raw `nerdctl/mounts` label byte
+/// estimate before checking [`nerdctl_mounts_label_fits`].
+#[must_use]
+pub const fn nerdctl_mounts_safety_margin(total_bytes: usize) -> usize {
+    total_bytes.div_ceil(50)
+}
+
+/// Render the exact `dockercompat.MountPoint` JSON row nerdctl 2.3.1 records
+/// inside `nerdctl/mounts` for one [`MountSpec`].
 ///
-/// Use [`nerdctl_mounts_label_fits`] to check whether the estimate fits safely
-/// below containerd's 4096-byte per-label ceiling before invoking `nerdctl`.
+/// nerdctl builds it from `dockercompat.MountPoint`, whose field order is
+/// `Type`, `Name`, `Source`, `Destination`, `Driver`, `Mode`, `RW`,
+/// `Propagation`. `Name` and `Driver` carry `omitempty` (present for volumes,
+/// omitted for binds). Named volumes resolve to
+/// `/var/lib/nerdctl/<8-hex-addr-hash>/volumes/default/<name>/_data`; an
+/// 8-zero placeholder keeps the byte length exact when the socket hash is
+/// unknown before runtime. Strings use Go's HTML-sensitive JSON escaping.
+#[must_use]
+pub fn nerdctl_mount_row_json(mount: &MountSpec) -> String {
+    let target = mount.target().to_string_lossy();
+    let mode = if mount.is_read_only() { "ro" } else { "" };
+    let rw = !mount.is_read_only();
+    match mount.source() {
+        MountSource::Bind(path) => {
+            let source = path.to_string_lossy();
+            format!(
+                "{{\"Type\":\"bind\",\"Source\":{},\"Destination\":{},\"Mode\":{},\"RW\":{rw},\"Propagation\":\"\"}}",
+                go_json_string(&source),
+                go_json_string(&target),
+                go_json_string(mode),
+            )
+        }
+        MountSource::Volume(name) => {
+            let source = format!(
+                "/var/lib/nerdctl/{}/volumes/default/{name}/_data",
+                "0".repeat(NERDCTL_VOLUME_STORE_ADDR_HASH_BYTES)
+            );
+            format!(
+                "{{\"Type\":\"volume\",\"Name\":{},\"Source\":{},\"Destination\":{},\"Driver\":\"local\",\"Mode\":{},\"RW\":{rw},\"Propagation\":\"\"}}",
+                go_json_string(name),
+                go_json_string(&source),
+                go_json_string(&target),
+                go_json_string(mode),
+            )
+        }
+    }
+}
+
+/// Render the exact `dockercompat.MountPoint` JSON row nerdctl 2.3.1 records
+/// for an option-less `--tmpfs=<target>` mount (`pkg/mountutil.ProcessFlagTmpfs`).
+#[must_use]
+pub fn nerdctl_tmpfs_row_json(target: &str) -> String {
+    format!(
+        "{{\"Type\":\"tmpfs\",\"Source\":\"tmpfs\",\"Destination\":{},\"Mode\":\"noexec,nosuid,nodev\",\"RW\":true,\"Propagation\":\"\"}}",
+        go_json_string(target),
+    )
+}
+
+/// Estimate the raw `nerdctl/mounts` label byte length (key plus compact JSON
+/// array value) for a slice of [`MountSpec`] entries on nerdctl <= 2.3.1.
 #[must_use]
 pub fn estimate_mount_specs_label_bytes(mounts: &[MountSpec]) -> usize {
-    if mounts.is_empty() {
-        return 0;
+    let rows_len: usize = mounts
+        .iter()
+        .map(|mount| nerdctl_mount_row_json(mount).len())
+        .sum();
+    NERDCTL_MOUNTS_LABEL_KEY.len() + 2 + rows_len + mounts.len().saturating_sub(1)
+}
+
+/// Estimate the `nerdctl/mounts` label size and 2% safety reserve for a slice
+/// of [`MountSpec`] entries on nerdctl <= 2.3.1.
+#[must_use]
+pub fn estimate_mount_specs_label(mounts: &[MountSpec]) -> MountsLabelEstimate {
+    let total_bytes = estimate_mount_specs_label_bytes(mounts);
+    let safety_margin_bytes = nerdctl_mounts_safety_margin(total_bytes);
+    MountsLabelEstimate {
+        total_bytes,
+        safety_margin_bytes,
+        guarded_bytes: total_bytes.saturating_add(safety_margin_bytes),
     }
-    let mut total = NERDCTL_MOUNTS_LABEL_KEY.len() + 2; // `[` and `]`
-    for (index, mount) in mounts.iter().enumerate() {
-        if index > 0 {
-            total += 1; // `,`
-        }
-        let dest_len = mount.target().as_os_str().as_encoded_bytes().len();
-        let rw_len = if mount.is_read_only() { 5 } else { 4 }; // "false" vs "true"
-        total += match mount.source() {
-            MountSource::Bind(path) => {
-                // {"Type":"bind","Source":"...","Destination":"...","RW":true}
-                let src_len = path.as_os_str().as_encoded_bytes().len();
-                r#"{"Type":"bind","Source":"","Destination":"","RW":}"#.len()
-                    + src_len
-                    + dest_len
-                    + rw_len
-            }
-            MountSource::Volume(name) => {
-                // {"Type":"volume","Name":"...","Source":"/var/lib/nerdctl/<8>/volumes/default/<name>/_data","Destination":"...","RW":true}
-                // Named volumes pay their platform name twice (in Name and Source).
-                let name_len = name.len();
-                r#"{"Type":"volume","Name":"","Source":"","Destination":"","RW":}"#.len()
-                    + name_len
-                    + NERDCTL_VOLUME_PATH_PREFIX_LEN
-                    + name_len
-                    + dest_len
-                    + rw_len
-            }
-        };
-    }
-    total
+}
+
+fn go_json_string(value: &str) -> String {
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 #[derive(Clone)]
@@ -544,26 +616,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nerdctl_2_3_1_mounts_label_budget_counts_binds_and_volumes() {
-        assert_eq!(estimate_mount_specs_label_bytes(&[]), 0);
-        let mounts = vec![
-            MountSpec::parse("/Users/dev/project:/workspace:ro").unwrap(),
-            MountSpec::parse("cargo_cache:/usr/local/cargo").unwrap(),
-        ];
-        let bytes = estimate_mount_specs_label_bytes(&mounts);
-        assert!(bytes > NERDCTL_MOUNTS_LABEL_KEY.len());
-        assert!(nerdctl_mounts_label_fits(bytes));
+    fn nerdctl_2_3_1_two_row_label_matches_observed_570_byte_vector() {
+        // Observed nerdctl 2.3.1 `nerdctl/mounts` two-row shape (one named
+        // volume + one read-only config bind): 556-byte JSON array + 14-byte
+        // key = 570 bytes.
+        let volume = MountSpec::volume(
+            "shared-mariadb-0721de3e-000000-mysql-data",
+            "/var/lib/mysql",
+        )
+        .unwrap();
+        let config_bind = MountSpec::bind(
+            "/Users/dev/.barge0/shared-services/barge0-shared-mariadb-0721de3e/4356adb260ed9652c1b4c547fe8d8e0148cdd0fbfcf1293a0c586c9c50f98e67/.barge0/runtime/compose/mysql.conf",
+            "/docker-entrypoint-initdb.d/10-extra-databases.sql",
+        )
+        .unwrap()
+        .with_option(crate::MountOption::ReadOnly)
+        .unwrap();
 
-        let many: Vec<MountSpec> = (0..40)
+        let vol_row = nerdctl_mount_row_json(&volume);
+        let bind_row = nerdctl_mount_row_json(&config_bind);
+        assert_eq!(
+            vol_row,
+            "{\"Type\":\"volume\",\"Name\":\"shared-mariadb-0721de3e-000000-mysql-data\",\"Source\":\"/var/lib/nerdctl/00000000/volumes/default/shared-mariadb-0721de3e-000000-mysql-data/_data\",\"Destination\":\"/var/lib/mysql\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}"
+        );
+        assert_eq!(
+            bind_row,
+            "{\"Type\":\"bind\",\"Source\":\"/Users/dev/.barge0/shared-services/barge0-shared-mariadb-0721de3e/4356adb260ed9652c1b4c547fe8d8e0148cdd0fbfcf1293a0c586c9c50f98e67/.barge0/runtime/compose/mysql.conf\",\"Destination\":\"/docker-entrypoint-initdb.d/10-extra-databases.sql\",\"Mode\":\"ro\",\"RW\":false,\"Propagation\":\"\"}"
+        );
+        let value = format!("[{vol_row},{bind_row}]");
+        assert_eq!(value.len(), 556);
+        let total = estimate_mount_specs_label_bytes(&[volume, config_bind]);
+        assert_eq!(total, 570);
+        assert_eq!(total, value.len() + NERDCTL_MOUNTS_LABEL_KEY.len());
+    }
+
+    #[test]
+    fn nerdctl_2_3_1_tmpfs_row_and_go_json_escaping_match_engine_format() {
+        assert_eq!(
+            nerdctl_tmpfs_row_json("/run/app/secrets"),
+            "{\"Type\":\"tmpfs\",\"Source\":\"tmpfs\",\"Destination\":\"/run/app/secrets\",\"Mode\":\"noexec,nosuid,nodev\",\"RW\":true,\"Propagation\":\"\"}"
+        );
+        let escaped = MountSpec::bind("/workspace/a<&>\u{2028}\u{2029}", "/workspace")
+            .unwrap()
+            .with_option(crate::MountOption::ReadOnly)
+            .unwrap();
+        let row = nerdctl_mount_row_json(&escaped);
+        assert!(row.contains("\\u003c\\u0026\\u003e\\u2028\\u2029"), "{row}");
+        assert_eq!(
+            estimate_mount_specs_label_bytes(&[]),
+            NERDCTL_MOUNTS_LABEL_KEY.len() + 2
+        );
+    }
+
+    #[test]
+    fn nerdctl_2_3_1_twenty_one_row_shape_and_two_percent_reserve() {
+        let source = format!("/{}", "s".repeat(61));
+        let target = format!("/{}", "d".repeat(27));
+        let writable = MountSpec::bind(&source, &target).unwrap();
+        let read_only = MountSpec::bind(&source, &target)
+            .unwrap()
+            .with_option(crate::MountOption::ReadOnly)
+            .unwrap();
+        assert_eq!(nerdctl_mount_row_json(&writable).len(), 171);
+        assert_eq!(nerdctl_mount_row_json(&read_only).len(), 174);
+
+        let mut mounts = vec![writable; 20];
+        mounts.push(read_only);
+        let estimate = estimate_mount_specs_label(&mounts);
+        assert_eq!(estimate.total_bytes, 3630);
+        assert_eq!(estimate.safety_margin_bytes, 73);
+        assert_eq!(estimate.guarded_bytes, 3703);
+        assert!(estimate.fits());
+
+        assert!(nerdctl_mounts_label_fits(
+            NERDCTL_MOUNTS_LABEL_BUDGET_BYTES - 1
+        ));
+        assert!(!nerdctl_mounts_label_fits(
+            NERDCTL_MOUNTS_LABEL_BUDGET_BYTES
+        ));
+
+        let many: Vec<MountSpec> = (0..25)
             .map(|i| {
-                MountSpec::parse(&format!(
-                    "long_project_volume_name_{i:02}:/workspace/very/deep/nested/mount/target_{i:02}"
-                ))
+                MountSpec::volume(
+                    format!("long_project_volume_name_{i:02}"),
+                    format!("/workspace/very/deep/nested/mount/target_{i:02}"),
+                )
                 .unwrap()
             })
             .collect();
-        let big = estimate_mount_specs_label_bytes(&many);
-        assert!(big > NERDCTL_MOUNTS_LABEL_BUDGET_BYTES);
-        assert!(!nerdctl_mounts_label_fits(big));
+        let over = estimate_mount_specs_label(&many);
+        assert!(!over.fits());
+        assert!(over.guarded_bytes >= NERDCTL_MOUNTS_LABEL_BUDGET_BYTES);
     }
 }
