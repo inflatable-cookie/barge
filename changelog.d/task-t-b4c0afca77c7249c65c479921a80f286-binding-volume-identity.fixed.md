@@ -1,0 +1,1 @@
+Binding destinations on a registered volume record the volume's UUID beside the inode. After a remount, `barge doctor` no longer reports "destination identity changed" for a destination that is still the same entry: it compares the UUID and inode. Records from before this change still read clean, and the next `bind adopt` or `bind apply` records the UUID.

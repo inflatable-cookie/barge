@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::bindings::{
-    observe, BindingKind, BindingRecord, BindingTarget, EntryIdentity, Observed,
+    entry_identity, observe, same_entry, volume_uuid_of, BindingKind, BindingRecord, BindingTarget,
+    EntryIdentity, Observed,
 };
 use crate::error::Result;
 use crate::layout::{Class, Layout};
@@ -147,10 +148,12 @@ impl BindingState {
     }
 }
 
-/// Where a volume is and where its classes sit.
+/// Where a volume is, where its classes sit and which volume it is.
 struct Facts {
     state: VolumeState,
     base: PathBuf,
+    mount: PathBuf,
+    uuid: String,
 }
 
 impl Barge {
@@ -170,6 +173,8 @@ impl Barge {
                 Facts {
                     state: state.clone(),
                     base: volume.base(),
+                    mount: volume.spec().mount.clone(),
+                    uuid: volume.spec().uuid.clone(),
                 },
             );
             volumes.push(VolumeReport {
@@ -324,7 +329,7 @@ fn binding_report(
                             reason: "the applied value is outside the class folder".to_string(),
                         }
                     }
-                    Ok(_) => changed_identity(record).unwrap_or(BindingState::Ok),
+                    Ok(_) => changed_identity(record, volume).unwrap_or(BindingState::Ok),
                     Err(_) => BindingState::Ok,
                 }
             }
@@ -335,15 +340,25 @@ fn binding_report(
 
 /// Whether the consumer replaced the destination while the link still resolves
 /// to the recorded path. Legacy records without an identity remain path-only.
-fn changed_identity(record: &BindingRecord) -> Option<BindingState> {
+/// The volume is registered and present here, so its UUID names the destination
+/// when the destination sits on its filesystem.
+fn changed_identity(record: &BindingRecord, volume: &Facts) -> Option<BindingState> {
     let expected = record.applied.identity?;
-    match crate::bindings::entry_identity(&record.applied.value) {
-        Ok(observed) if observed != expected => Some(BindingState::IdentityChanged {
-            expected_identity: expected,
-            observed_identity: observed,
-        }),
-        _ => None,
+    let destination = &record.applied.value;
+    let observed = entry_identity(destination).ok()?;
+    let live_volume = volume_uuid_of(&volume.mount, &volume.uuid, destination);
+    if same_entry(
+        expected,
+        record.recorded_volume_uuid(),
+        observed,
+        live_volume.as_deref(),
+    ) {
+        return None;
     }
+    Some(BindingState::IdentityChanged {
+        expected_identity: expected,
+        observed_identity: observed,
+    })
 }
 
 /// What a recorded scratch file is now. Unlike a link, it renders while the
