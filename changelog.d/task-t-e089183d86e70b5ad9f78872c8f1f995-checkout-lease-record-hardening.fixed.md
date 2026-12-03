@@ -1,1 +1,1 @@
-Route checkout lease-ID writes and removals through owner-checked atomic helpers and the shared project gate, refusing symlinked paths and names that collide with gates.
+Route checkout lease-ID reads, writes and removals through owner-checked helpers and the shared project gate. Preserve colliding gate and hold-lock inodes, protect environment records, and reject symlinked lease paths.

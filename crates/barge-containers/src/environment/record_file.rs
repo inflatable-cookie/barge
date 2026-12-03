@@ -8,7 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,11 +69,31 @@ pub fn remove(path: &Path) -> io::Result<()> {
 /// Read a lease record without following any directory component symlink.
 pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
     let (parent, name) = split(path)?;
-    reject_project_gate_name(name)?;
     let Some(dir) = Directory::open_optional_strict(parent)? else {
         return Ok(None);
     };
     dir.read(name, max_bytes)
+}
+
+/// Read a colliding lease record under the environment project's shared gate.
+///
+/// If no gate exists, read the existing record without creating store state.
+pub(crate) fn read_lease_strict(
+    path: &Path,
+    entry: &EnvironmentEntry,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let (parent, name) = split(path)?;
+    let Some(directory) = Directory::open_optional_strict(parent)? else {
+        return Ok(None);
+    };
+    let gate_name = format!("{}.lock", entry.project());
+    let Some(gate) = optional(directory.open_file(OsStr::new(&gate_name), OFlags::RDONLY))? else {
+        return directory.read(name, max_bytes);
+    };
+    directory.lock_shared_file(OsStr::new(&gate_name), &gate)?;
+    let _gate = SharedFileLock(gate);
+    directory.read(name, max_bytes)
 }
 
 /// Remove a lease record under the environment store's project gate.
@@ -81,7 +101,6 @@ pub(crate) fn read_strict(path: &Path, max_bytes: usize) -> io::Result<Option<Ve
 /// An absent parent or record is a no-op and does not create a gate file.
 pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Result<()> {
     let (parent, record_name) = split(path)?;
-    reject_project_gate_name(record_name)?;
     let Some(directory) = Directory::open_optional_strict(parent)? else {
         return Ok(());
     };
@@ -100,6 +119,36 @@ pub(crate) fn remove_under_admission(path: &Path, gate_name: &OsStr) -> io::Resu
     directory.remove(record_name)
 }
 
+/// Clear a lease record that aliases an environment store entry.
+///
+/// Lock entries are emptied in place so held descriptors keep their lock
+/// identity. Environment records are removed only when their contents are a
+/// valid lease ID, so a lease clear cannot unlink another environment record.
+pub(crate) fn remove_lease_under_admission(
+    path: &Path,
+    entry: &EnvironmentEntry,
+) -> io::Result<()> {
+    if !read_lease_strict(path, entry, usize::MAX)?.is_some_and(|bytes| is_lease_id_record(&bytes))
+    {
+        return Ok(());
+    }
+
+    let gate_name = format!("{}.lock", entry.project());
+    let admission = StoreAdmission::open_strict(path, OsStr::new(&gate_name))?;
+    if !admission
+        .read(usize::MAX)?
+        .is_some_and(|bytes| is_lease_id_record(&bytes))
+    {
+        return Ok(());
+    }
+
+    match entry {
+        EnvironmentEntry::Gate(_) => admission.clear_gate_contents(),
+        EnvironmentEntry::Record(_) => admission.remove(),
+        EnvironmentEntry::Holds(_) => admission.clear_locked_entry_contents(),
+    }
+}
+
 /// Exclusive admission for a lease record under the environment store's
 /// existing per-project lock file.
 #[must_use = "hold admission until the record operation finishes"]
@@ -113,15 +162,56 @@ impl StoreAdmission {
     /// Acquire the environment store's gate for a strict-path lease record.
     pub(crate) fn open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Self> {
         let (parent, name) = split(path)?;
-        reject_project_gate_name(name)?;
         let directory = Directory::open_strict(parent)?;
         Self::lock(directory, name, gate_name, LockWait::Blocking)?
             .ok_or_else(|| io::Error::other("blocking record admission unexpectedly returned busy"))
     }
 
+    /// Read the admitted record without following its final component.
+    pub(crate) fn read(&self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        self.directory.read(&self.name, max_bytes)
+    }
+
     /// Publish the record while holding store admission.
     pub(crate) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
         self.directory.publish(&self.name, bytes, Publish::Replace)
+    }
+
+    /// Replace bytes in a lock inode without replacing the inode itself.
+    pub(crate) fn publish_gate_contents(&self, bytes: &[u8]) -> io::Result<()> {
+        self.directory
+            .replace_contents(&self.name, &self.gate, bytes)
+    }
+
+    /// Replace bytes in a separately locked store entry without unlinking it.
+    pub(crate) fn publish_locked_entry_contents(&self, bytes: &[u8]) -> io::Result<()> {
+        let file = self
+            .directory
+            .open_file(&self.name, OFlags::RDWR | OFlags::CREATE)?;
+        if !self.directory.try_lock_file(&self.name, &file)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "store entry is held by another operation",
+            ));
+        }
+        let result = self.directory.replace_contents(&self.name, &file, bytes);
+        let unlock = file.unlock();
+        result.and(unlock)
+    }
+
+    /// Clear a lease value in a shared store entry while preserving its inode.
+    pub(crate) fn clear_locked_entry_contents(&self) -> io::Result<()> {
+        self.publish_locked_entry_contents(b"")
+    }
+
+    /// Clear a lease value in the admission inode while preserving its identity.
+    pub(crate) fn clear_gate_contents(&self) -> io::Result<()> {
+        self.publish_gate_contents(b"")
+    }
+
+    /// Remove an admitted non-lock entry and sync its directory.
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        self.directory.remove(&self.name)
     }
 
     fn lock(
@@ -150,7 +240,6 @@ impl StoreAdmission {
     #[cfg(test)]
     pub(crate) fn try_open_strict(path: &Path, gate_name: &OsStr) -> io::Result<Option<Self>> {
         let (parent, name) = split(path)?;
-        reject_project_gate_name(name)?;
         let directory = Directory::open_strict(parent)?;
         Self::lock(directory, name, gate_name, LockWait::Try)
     }
@@ -160,6 +249,14 @@ impl Drop for StoreAdmission {
     fn drop(&mut self) {
         // A fork can temporarily inherit the descriptor until exec.
         let _ = self.gate.unlock();
+    }
+}
+
+struct SharedFileLock(File);
+
+impl Drop for SharedFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -263,6 +360,15 @@ impl Directory {
         Ok(())
     }
 
+    pub(super) fn lock_shared_file(&self, name: &OsStr, file: &File) -> io::Result<()> {
+        file.lock_shared()?;
+        if let Err(error) = self.verify_lock_path(name, file) {
+            let _ = file.unlock();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub(super) fn try_lock_file(&self, name: &OsStr, file: &File) -> io::Result<bool> {
         match file.try_lock() {
             Ok(()) => {
@@ -356,6 +462,17 @@ impl Directory {
         Ok(())
     }
 
+    fn replace_contents(&self, name: &OsStr, file: &File, bytes: &[u8]) -> io::Result<()> {
+        self.verify_lock_path(name, file)?;
+        file.set_len(0)?;
+        let mut file = file;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        self.verify_lock_path(name, file)?;
+        self.0.sync_all()
+    }
+
     pub(super) fn open_file(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
         let fd = fs::openat(
             &self.0,
@@ -418,20 +535,63 @@ fn check_owned_directory(stat: &fs::Stat) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a filename can alias an environment project's persistent gate.
+/// Which environment store entry a lease filename can alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnvironmentEntry {
+    /// The project's exclusive transition gate.
+    Gate(String),
+    /// The project's persisted environment record.
+    Record(String),
+    /// The project's shared hold lock.
+    Holds(String),
+}
+
+impl EnvironmentEntry {
+    /// Project whose shared admission protects this entry.
+    pub(crate) fn project(&self) -> &str {
+        match self {
+            Self::Gate(project) | Self::Record(project) | Self::Holds(project) => project,
+        }
+    }
+}
+
+/// Classify names in the environment store's flat filename namespace.
 ///
-/// The environment store uses `<project>.lock`; reserve that filename shape
-/// even when this lease lives under a different profile/project pair. Match
-/// the ASCII suffix without regard to case for default case-insensitive APFS.
-pub(crate) fn is_project_gate_name(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
+/// Suffix matching is case insensitive for default case-insensitive APFS. The
+/// returned project is canonical lowercase because environment scopes require
+/// lowercase project names.
+pub(crate) fn environment_entry(name: &OsStr) -> Option<EnvironmentEntry> {
+    let name = name.to_str()?;
+    let (project, entry) = if let Some(project) = strip_suffix(name, ".holds.lock") {
+        (project, 2)
+    } else if let Some(project) = strip_suffix(name, ".lock") {
+        (project, 0)
+    } else {
+        let project = strip_suffix(name, ".json")?;
+        (project, 1)
     };
-    let Some((project, suffix)) = name.rsplit_once('.') else {
-        return false;
-    };
-    suffix.eq_ignore_ascii_case("lock")
-        && !project.is_empty()
+    if !valid_environment_project(project) {
+        return None;
+    }
+    let project = project.to_ascii_lowercase();
+    Some(match entry {
+        0 => EnvironmentEntry::Gate(project),
+        1 => EnvironmentEntry::Record(project),
+        _ => EnvironmentEntry::Holds(project),
+    })
+}
+
+fn strip_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let suffix_start = name.len().checked_sub(suffix.len())?;
+    let project = name.get(..suffix_start)?;
+    let actual_suffix = name.get(suffix_start..)?;
+    actual_suffix
+        .eq_ignore_ascii_case(suffix)
+        .then_some(project)
+}
+
+fn valid_environment_project(project: &str) -> bool {
+    !project.is_empty()
         && project.len() <= 200
         && project
             .as_bytes()
@@ -442,14 +602,15 @@ pub(crate) fn is_project_gate_name(name: &OsStr) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-fn reject_project_gate_name(name: &OsStr) -> io::Result<()> {
-    if is_project_gate_name(name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "lease record filename is reserved for an environment project gate",
-        ));
-    }
-    Ok(())
+/// Whether bytes encode a lease ID, after the same trimming used by lease APIs.
+pub(crate) fn is_lease_id_record(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        let id = text.trim();
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    })
 }
 
 fn absolute_path(path: &Path) -> io::Result<PathBuf> {

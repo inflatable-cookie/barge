@@ -17,30 +17,31 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 
 /// Read the lease ID recorded for `(profile, project)` under `record_dir`.
 ///
-/// Returns `None` when the inputs are invalid, the path is reserved for an
-/// environment gate, the record file does not exist, or its contents are not a
-/// valid lease ID.
+/// Returns `None` when the inputs are invalid, the record file does not exist,
+/// or its contents are not a valid lease ID.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
-    if conflicts_with_project_gate(&path) {
-        return None;
+    let bytes = match path.file_name().and_then(record_file::environment_entry) {
+        Some(entry) => record_file::read_lease_strict(&path, &entry, usize::MAX),
+        None => record_file::read_strict(&path, usize::MAX),
     }
-    let bytes = record_file::read_strict(&path, usize::MAX).ok()??;
+    .ok()??;
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();
     is_valid_lease_id(id).then(|| id.to_owned())
 }
 
-/// Atomically record `id` for `(profile, project)` under `record_dir`, or clear
-/// the record when `id` is `None`.
+/// Record `id` for `(profile, project)` under `record_dir`, or clear the record
+/// when `id` is `None`. Ordinary files publish atomically; a record that shares
+/// an environment lock inode is updated in place to preserve its lock identity.
 ///
 /// # Errors
 ///
 /// Returns [`LeaseError::InvalidInput`] if `profile`, `project`, or `id`
-/// contains path separators, traversal segments, invalid characters, or maps
-/// to an environment project's gate filename.
+/// contains path separators, traversal segments, or invalid characters.
 /// Returns [`LeaseError::Io`] if preparing `record_dir`, publishing the
-/// record, or removing it fails.
+/// record, or removing it fails. Names that overlap the environment store use
+/// the same project gate, preserving lock-file identities and existing state.
 pub fn record_lease(
     record_dir: &Path,
     profile: &str,
@@ -52,20 +53,21 @@ pub fn record_lease(
             "cannot record a Barge lease for `{profile}/{project}`"
         ))
     })?;
-    if conflicts_with_project_gate(&path) {
-        return Err(LeaseError::invalid_input(format!(
-            "lease record for `{profile}/{project}` conflicts with an environment project gate"
-        )));
-    }
-    let gate_name = format!("{project}.lock");
+    let entry = path.file_name().and_then(record_file::environment_entry);
+    let gate_project = entry
+        .as_ref()
+        .map_or(project, record_file::EnvironmentEntry::project);
+    let gate_name = format!("{gate_project}.lock");
     let Some(id) = id else {
-        return record_file::remove_under_admission(&path, OsStr::new(&gate_name)).map_err(
-            |source| LeaseError::Io {
-                operation: "remove lease record",
-                path: Some(path),
-                source,
-            },
-        );
+        let remove = match entry.as_ref() {
+            Some(entry) => record_file::remove_lease_under_admission(&path, entry),
+            None => record_file::remove_under_admission(&path, OsStr::new(&gate_name)),
+        };
+        return remove.map_err(|source| LeaseError::Io {
+            operation: "remove lease record",
+            path: Some(path),
+            source,
+        });
     };
     let trimmed = id.trim();
     if !is_valid_lease_id(trimmed) {
@@ -84,26 +86,56 @@ pub fn record_lease(
             path: Some(record_dir.to_path_buf()),
             source,
         })?;
-    admission
-        .publish(trimmed.as_bytes())
-        .map_err(|source| LeaseError::Io {
-            operation: "publish lease record",
-            path: Some(path),
-            source,
-        })?;
+    let publish = if let Some(entry) = entry {
+        let current = admission
+            .read(usize::MAX)
+            .map_err(|source| LeaseError::Io {
+                operation: "read colliding lease record",
+                path: Some(path.clone()),
+                source,
+            })?;
+        let lease_record = current
+            .as_deref()
+            .is_some_and(record_file::is_lease_id_record);
+        let unused_lock = matches!(
+            &entry,
+            record_file::EnvironmentEntry::Gate(_) | record_file::EnvironmentEntry::Holds(_)
+        ) && current.as_deref().is_none_or(<[u8]>::is_empty);
+        if current.is_some() && !lease_record && !unused_lock {
+            return Err(LeaseError::Io {
+                operation: "preserve environment store entry",
+                path: Some(path),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "environment store entry is not a lease record",
+                ),
+            });
+        }
+        match entry {
+            record_file::EnvironmentEntry::Gate(_) => {
+                admission.publish_gate_contents(trimmed.as_bytes())
+            }
+            record_file::EnvironmentEntry::Record(_) => admission.publish(trimmed.as_bytes()),
+            record_file::EnvironmentEntry::Holds(_) => {
+                admission.publish_locked_entry_contents(trimmed.as_bytes())
+            }
+        }
+    } else {
+        admission.publish(trimmed.as_bytes())
+    };
+    publish.map_err(|source| LeaseError::Io {
+        operation: "publish lease record",
+        path: Some(path),
+        source,
+    })?;
     Ok(())
 }
 
 /// Path of the lease-ID record file for `(profile, project)` under `record_dir`,
-/// or `None` if either segment is unsafe. This preserves the stable path mapping;
-/// record operations reject names reserved for an environment project gate.
+/// or `None` if either segment is unsafe. This preserves the stable path mapping,
+/// including names that share the environment store's flat namespace.
 pub fn lease_record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {
     record_path(record_dir, profile, project)
-}
-
-fn conflicts_with_project_gate(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(record_file::is_project_gate_name)
 }
 
 fn record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {

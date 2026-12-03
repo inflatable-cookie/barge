@@ -114,6 +114,7 @@ impl RecordStore {
 impl EnvironmentState for RecordStore {
     fn read(&self, scope: &Scope) -> io::Result<Option<EnvironmentRecord>> {
         record_file::read(&self.record_path(scope)?, MAX_RECORD_BYTES)?
+            .filter(|bytes| !record_file::is_lease_id_record(bytes))
             .map(|bytes| self.decode(&bytes))
             .transpose()
     }
@@ -124,6 +125,12 @@ impl EnvironmentState for RecordStore {
             return Ok(false);
         };
         let paths = Paths::new(scope);
+        if dir
+            .read(OsStr::new(&paths.record), MAX_RECORD_BYTES)?
+            .is_some_and(|bytes| record_file::is_lease_id_record(&bytes))
+        {
+            return Ok(true);
+        }
         let Some(gate) =
             record_file::optional(dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR))?
         else {
@@ -146,6 +153,12 @@ impl EnvironmentState for RecordStore {
         let dir = Directory::open(&self.directory)?;
         let gate = dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR | OFlags::CREATE)?;
         if !try_exclusive(&dir, &paths.gate, &gate)? {
+            return Ok(None);
+        }
+        if dir
+            .read(OsStr::new(&paths.record), MAX_RECORD_BYTES)?
+            .is_some_and(|bytes| record_file::is_lease_id_record(&bytes))
+        {
             return Ok(None);
         }
         Ok(Some(Box::new(FileAdmission {
@@ -187,6 +200,7 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
     fn read(&self) -> io::Result<Option<EnvironmentRecord>> {
         self.dir
             .read(OsStr::new(&self.paths.record), MAX_RECORD_BYTES)?
+            .filter(|bytes| !record_file::is_lease_id_record(bytes))
             .map(|bytes| self.store.decode(&bytes))
             .transpose()
     }
@@ -204,6 +218,16 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
             ));
         }
         self.store.decode(&bytes)?;
+        if self
+            .dir
+            .read(OsStr::new(&self.paths.record), MAX_RECORD_BYTES)?
+            .is_some_and(|existing| record_file::is_lease_id_record(&existing))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "environment record path is occupied by a checkout lease record",
+            ));
+        }
         self.dir
             .publish(OsStr::new(&self.paths.record), &bytes, Publish::Replace)
     }

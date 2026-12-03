@@ -1449,14 +1449,24 @@ fn checkout_lease_record_reads_and_clears_absence_without_creating_a_gate() {
 }
 
 #[test]
-fn checkout_lease_record_names_cannot_replace_environment_gates() {
+fn absent_colliding_lease_clear_does_not_create_an_environment_gate() {
+    for (profile, project, gate_project) in [("lock", "lock", "lock"), ("app", "lock", "app")] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let record_dir = temp.path().join("records");
+        fs::create_dir(&record_dir).expect("create record directory");
+        let gate_path = record_dir.join(format!("{gate_project}.lock"));
+
+        record_lease(&record_dir, profile, project, None).expect("clear absent colliding record");
+
+        assert!(!gate_path.exists(), "absent clear must not create a gate");
+    }
+}
+
+#[test]
+fn colliding_lease_records_preserve_environment_gate_inodes() {
     use crate::environment::{EnvironmentState, RecordStore, Scope};
 
-    for (profile, project, gate_project) in [
-        ("lock", "lock", "lock"),
-        ("app", "lock", "app"),
-        ("App", "lock", "app"),
-    ] {
+    for (profile, project, gate_project) in [("lock", "lock", "lock"), ("app", "lock", "app")] {
         let temp = tempfile::tempdir().expect("tempdir");
         let record_dir = temp.path().join("records");
         fs::create_dir(&record_dir).expect("create record directory");
@@ -1470,19 +1480,29 @@ fn checkout_lease_record_names_cannot_replace_environment_gates() {
         let lease_path = record_dir.join(format!("{profile}.{project}"));
         assert_eq!(
             lease_record_path(&record_dir, profile, project),
-            Some(lease_path)
+            Some(lease_path.clone())
         );
-        assert!(matches!(
-            record_lease(&record_dir, profile, project, Some("lease-1")),
-            Err(LeaseError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            record_lease(&record_dir, profile, project, None),
-            Err(LeaseError::InvalidInput(_))
-        ));
-        assert_eq!(recorded_lease(&record_dir, profile, project), None);
+
+        // Simulate a lease record written by the earlier flat-path API.
+        fs::write(&lease_path, "lease-old").expect("write prior lease record");
+        assert_eq!(
+            recorded_lease(&record_dir, profile, project).as_deref(),
+            Some("lease-old")
+        );
+        record_lease(&record_dir, profile, project, Some("lease-new"))
+            .expect("update colliding lease record in place");
+        assert_eq!(
+            recorded_lease(&record_dir, profile, project).as_deref(),
+            Some("lease-new")
+        );
         assert_eq!(
             fs::metadata(&gate_path).expect("gate still exists").ino(),
+            original_inode
+        );
+        record_lease(&record_dir, profile, project, None).expect("clear colliding lease record");
+        assert_eq!(recorded_lease(&record_dir, profile, project), None);
+        assert_eq!(
+            fs::metadata(&gate_path).expect("gate remains").ino(),
             original_inode
         );
         assert!(store
@@ -1490,6 +1510,114 @@ fn checkout_lease_record_names_cannot_replace_environment_gates() {
             .expect("gate remains usable")
             .is_some());
     }
+}
+
+#[test]
+fn lease_json_collision_preserves_environment_records_and_blocks_transitions() {
+    use crate::environment::{
+        BackendTarget, EngineRecord, EnvironmentRecord, EnvironmentState, Lifecycle, RecordStore,
+        Retention, Scope,
+    };
+    use crate::BackendId;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let environment_record = EnvironmentRecord::new(
+        1,
+        Lifecycle::Active,
+        Some("render".to_owned()),
+        BackendTarget::new(&BackendId::colima_nerdctl(), "fixture", "test")
+            .expect("valid backend target"),
+        EngineRecord::new("barge.environment.v1", Retention::Held, "app"),
+    );
+    {
+        let mut admission = store
+            .try_lock(&scope)
+            .expect("admit environment record")
+            .unwrap();
+        admission
+            .write(&environment_record)
+            .expect("write environment record");
+    }
+
+    assert_eq!(recorded_lease(&record_dir, "app", "json"), None);
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", Some("lease-new")),
+        Err(LeaseError::Io { .. })
+    ));
+    record_lease(&record_dir, "app", "json", None).expect("clear is a no-op for environment data");
+    assert_eq!(store.read(&scope).unwrap(), Some(environment_record));
+    assert!(store.try_lock(&scope).unwrap().is_some());
+}
+
+#[test]
+fn lease_record_in_environment_json_path_keeps_environment_admission_safe() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+
+    record_lease(&record_dir, "app", "json", Some("lease-old"))
+        .expect("write lease into an unused colliding path");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "json").as_deref(),
+        Some("lease-old")
+    );
+    assert_eq!(store.read(&scope).unwrap(), None);
+    assert!(store.busy(&scope).unwrap());
+    assert!(store.try_lock(&scope).unwrap().is_none());
+
+    record_lease(&record_dir, "app", "json", Some("lease-new"))
+        .expect("update colliding lease record");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "json").as_deref(),
+        Some("lease-new")
+    );
+    record_lease(&record_dir, "app", "json", None).expect("remove lease record");
+    assert_eq!(store.read(&scope).unwrap(), None);
+    assert!(store.try_lock(&scope).unwrap().is_some());
+}
+
+#[test]
+fn lease_holds_lock_collision_refuses_live_hold_and_preserves_inode() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let mut admission = store.try_lock(&scope).expect("admit hold").unwrap();
+    let hold = admission.hold().expect("create live hold");
+    drop(admission);
+
+    let holds_path = record_dir.join("app.holds.lock");
+    let original_inode = fs::metadata(&holds_path).expect("hold metadata").ino();
+    assert!(matches!(
+        record_lease(&record_dir, "app", "holds.lock", Some("lease-live")),
+        Err(LeaseError::Io { .. })
+    ));
+    assert!(store.busy(&scope).unwrap());
+    drop(hold);
+
+    record_lease(&record_dir, "app", "holds.lock", Some("lease-id"))
+        .expect("write lease into idle hold lock");
+    assert_eq!(
+        recorded_lease(&record_dir, "app", "holds.lock").as_deref(),
+        Some("lease-id")
+    );
+    record_lease(&record_dir, "app", "holds.lock", None).expect("clear lease in place");
+    assert_eq!(
+        fs::metadata(&holds_path).expect("hold file remains").ino(),
+        original_inode
+    );
+    assert!(!store.busy(&scope).unwrap());
 }
 
 #[test]
