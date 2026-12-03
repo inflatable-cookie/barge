@@ -1,6 +1,7 @@
-//! Container engine operations without Barge storage, configuration or a daemon.
+//! Container engine, Colima lifecycle, and lease coordination mechanics.
 
 pub mod colima;
+pub mod leases;
 mod podman;
 mod process;
 

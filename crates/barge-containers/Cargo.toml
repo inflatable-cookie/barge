@@ -9,7 +9,9 @@ repository.workspace = true
 description = "Container engine mechanics for Barge consumers"
 
 [dependencies]
+barge.workspace = true
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # Colima profile configs are YAML; this is the crate Effigy writes them with, so
 # the managed files match byte for byte across old and new consumers.
