@@ -675,6 +675,8 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged.plist
 ```
 
 The agent starts now and at every login, and launchd restarts it after an exit.
+The packaged plist marks `barged` as `Interactive` so launchd schedules it
+promptly for cold-boot display runs.
 Check that it is serving: `~/Library/Logs/barged.log` should show
 `listening on` and no config error. If you change the config or the binary
 later, restart it with `launchctl kickstart -k "gui/$(id -u)/com.barge.barged"`.

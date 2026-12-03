@@ -65,6 +65,9 @@ and requires a MAC address. A wake command can wake a registered machine that
 has no MAC. The registry stores it as `wake_command: string[]?`, and
 `machine status --json` includes the same field.
 
+The command runs in its own Unix session, so tearing down the caller's process
+group does not signal it.
+
 An optional `wake_timeout_s` sets how long Barge waits for this machine to
 answer after wake. It accepts 10–600 seconds. Remote runs default to 60 seconds
 when it is unset; the app's Wake uses this value when set and keeps its 120

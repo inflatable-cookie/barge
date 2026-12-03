@@ -151,6 +151,21 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: setsid(2) is async-signal-safe and gives the child its own
+        // session, process group, and no controlling terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     for name in ["PATH", "HOME"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
@@ -220,6 +235,49 @@ mod tests {
             .unwrap()
             .with_wake_command(Some(argv))
             .unwrap()
+    }
+
+    fn process_group(output: &str) -> i32 {
+        output
+            .split_whitespace()
+            .next()
+            .expect("ps prints a process group")
+            .parse::<i32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn wake_command_starts_in_its_own_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let script_path = temp.path().join("session");
+        let output_path = temp.path().join("session.txt");
+        // macOS calls the session-ID field `sess`; procps accepts it on Linux too.
+        script(&script_path, "/bin/ps -o pgid=,sess= -p \"$$\" > \"$1\"");
+        let machine = configured_machine(vec![
+            script_path.to_string_lossy().into_owned(),
+            output_path.to_string_lossy().into_owned(),
+        ]);
+
+        assert_eq!(
+            wake_configured(&machine, &UnexpectedSender).unwrap(),
+            WakeResult::Command
+        );
+
+        let child_output = std::fs::read_to_string(output_path).unwrap();
+        let child_pgid = process_group(&child_output);
+        let current_pid = std::process::id().to_string();
+        let current_output = std::process::Command::new("/bin/ps")
+            .args(["-o", "pgid=", "-p", current_pid.as_str()])
+            .output()
+            .unwrap();
+        assert!(current_output.status.success());
+        let current_output = String::from_utf8(current_output.stdout).unwrap();
+        let current_pgid = process_group(&current_output);
+
+        assert_ne!(
+            child_pgid, current_pgid,
+            "wake command has its own process group"
+        );
     }
 
     #[test]
