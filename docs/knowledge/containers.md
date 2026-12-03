@@ -69,15 +69,18 @@ reservation and succeeds if the ID has already gone.
   record files are refused. Lease names that overlap an environment gate, JSON
   record, or hold lock use an atomically published private sidecar at
   `.barge-lease-records/<profile>.<project>`. The sidecar contains the plain ID
-  and is the path returned by `lease_record_path`, so callers reading or
-  watching that path see the current lease. Clear markers live in its
-  `.cleared` subdirectory; clearing removes the public sidecar while preserving
-  the environment file and lock inodes. Legacy flat-path IDs remain readable,
-  but colliding raw files are never migrated or removed because their contents
-  may be environment state. A path matching an environment JSON record can
-  hold a lease only while that record is absent; environment transitions remain
-  blocked until the lease is cleared, and a lease cannot replace existing
-  environment data.
+  and is the canonical publication path returned by `lease_record_path`.
+  Existing flat-path collision IDs remain readable through `recorded_lease`;
+  an explicit update publishes the new value at the sidecar path and leaves the
+  old flat file intact. Callers should use the returned sidecar path for direct
+  reads after an update, since the old flat path may be an environment file or
+  lock gate. Clear markers live in its `.cleared` subdirectory; clearing removes
+  the public sidecar while preserving the environment file and lock inodes.
+  JSON-shaped values at an environment JSON path remain environment data even
+  when their bytes also pass lease-ID validation. A path matching an
+  environment JSON record can hold a lease only while that record is absent;
+  environment transitions remain blocked until the lease is cleared, and a
+  lease cannot replace existing environment data.
 - Return the lease after a normal stop or a failed start.
 
 `run_resolve` can adopt a consumer's existing lease by setting

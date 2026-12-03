@@ -18,7 +18,9 @@ pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 /// Read the lease ID recorded for `(profile, project)` under `record_dir`.
 ///
 /// Returns `None` when the inputs are invalid, the record file does not exist,
-/// or its contents are not a valid lease ID.
+/// or its contents are not a valid lease ID. At a colliding environment JSON
+/// path, JSON-shaped bytes remain environment data even when they pass the
+/// lease-ID character check.
 pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option<String> {
     let path = record_path(record_dir, profile, project)?;
     let bytes = match record_file::environment_entry_for_existing(&path).ok()? {
@@ -173,9 +175,11 @@ pub fn record_lease(
     Ok(())
 }
 
-/// Actual lease-ID record file for `(profile, project)`, or `None` if either
+/// Canonical publication path for `(profile, project)`, or `None` if either
 /// segment is unsafe. Names that overlap the environment namespace use a
-/// private sidecar path containing the plain lease ID.
+/// private sidecar path containing the plain lease ID. A pre-existing flat
+/// collision record remains readable through [`recorded_lease`]; the sidecar
+/// becomes its canonical path after the next write.
 pub fn lease_record_path(record_dir: &Path, profile: &str, project: &str) -> Option<PathBuf> {
     let path = record_path(record_dir, profile, project)?;
     if path

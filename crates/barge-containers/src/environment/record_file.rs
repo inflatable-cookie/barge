@@ -116,9 +116,11 @@ pub(crate) fn read_lease_record(
         Some(bytes) => is_environment_json_alias(path, entry, bytes)?,
         None => false,
     };
+    if environment_data {
+        return Ok(LeaseRecordState::EnvironmentData);
+    }
     match read_lease_override(path)? {
         LeaseRecordState::Missing => match legacy {
-            Some(_) if environment_data => Ok(LeaseRecordState::EnvironmentData),
             Some(bytes) => Ok(LeaseRecordState::Legacy(bytes)),
             None => Ok(LeaseRecordState::Missing),
         },
@@ -228,11 +230,11 @@ pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> 
             }
         }
     }
-    Ok(
-        read(&record_dir.join(format!("{project}.json")), usize::MAX)?
-            .as_deref()
-            .is_some_and(is_lease_id_record),
-    )
+    match read(&record_dir.join(format!("{project}.json")), usize::MAX)? {
+        Some(bytes) if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() => Ok(false),
+        Some(bytes) => Ok(is_lease_id_record(&bytes)),
+        None => Ok(false),
+    }
 }
 
 fn read_lease_override(path: &Path) -> io::Result<LeaseRecordState> {
@@ -288,7 +290,7 @@ pub(crate) fn remove_lease_under_admission(
     path: &Path,
     entry: &EnvironmentEntry,
 ) -> io::Result<()> {
-    let state = read_lease_record(path, entry)?;
+    let state = lease_state_for_removal(path, entry)?;
     if !lease_record_is_active(&state) {
         return Ok(());
     }
@@ -298,12 +300,19 @@ pub(crate) fn remove_lease_under_admission(
     if matches!(entry, EnvironmentEntry::Holds(_)) {
         admission.ensure_entry_unlocked()?;
     }
-    let state = read_lease_record(path, entry)?;
+    let state = lease_state_for_removal(path, entry)?;
     if !lease_record_is_active(&state) {
         return Ok(());
     }
 
     publish_lease_record(path, None)
+}
+
+fn lease_state_for_removal(path: &Path, entry: &EnvironmentEntry) -> io::Result<LeaseRecordState> {
+    match read_lease_record(path, entry)? {
+        LeaseRecordState::EnvironmentData => read_lease_override(path),
+        state => Ok(state),
+    }
 }
 
 fn lease_record_is_active(state: &LeaseRecordState) -> bool {

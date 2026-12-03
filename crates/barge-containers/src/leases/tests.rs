@@ -1494,6 +1494,10 @@ fn colliding_lease_records_preserve_environment_gate_inodes() {
             recorded_lease(&record_dir, profile, project).as_deref(),
             Some("lease-old")
         );
+        assert!(
+            !lease_path.exists(),
+            "the legacy ID is read through the API until the canonical sidecar is written"
+        );
         record_lease(&record_dir, profile, project, Some("lease-new"))
             .expect("publish colliding lease record in sidecar");
         assert_eq!(
@@ -1569,28 +1573,33 @@ fn lease_json_collision_preserves_environment_records_and_blocks_transitions() {
 }
 
 #[test]
-fn corrupt_environment_json_is_preserved_by_colliding_lease_write_and_clear() {
+fn json_shaped_legacy_ids_are_preserved_as_environment_data() {
     use crate::environment::{EnvironmentState, RecordStore, Scope};
 
-    let temp = tempfile::tempdir().expect("tempdir");
-    let record_dir = temp.path().join("records");
-    fs::create_dir(&record_dir).expect("create record directory");
-    let store = RecordStore::new(&record_dir);
-    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
-    let environment_path = record_dir.join("app.json");
-    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
-    fs::write(&environment_path, b"null").expect("write corrupt JSON");
+    for value in ["123", "true", "null"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let record_dir = temp.path().join("records");
+        fs::create_dir(&record_dir).expect("create record directory");
+        let store = RecordStore::new(&record_dir);
+        let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+        let environment_path = record_dir.join("app.json");
+        let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
+        fs::write(&environment_path, value).expect("write JSON-shaped legacy value");
 
-    assert!(store.read(&scope).is_err());
-    assert!(matches!(
-        record_lease(&record_dir, "app", "json", Some("lease-new")),
-        Err(LeaseError::Io { .. })
-    ));
-    record_lease(&record_dir, "app", "json", None).expect("clear leaves corrupt JSON alone");
+        assert_eq!(recorded_lease(&record_dir, "app", "json"), None);
+        assert!(store.read(&scope).is_err());
+        assert!(matches!(
+            record_lease(&record_dir, "app", "json", Some(value)),
+            Err(LeaseError::Io { .. })
+        ));
+        record_lease(&record_dir, "app", "json", None)
+            .expect("clear leaves JSON-shaped environment data alone");
 
-    assert_eq!(fs::read(&environment_path).unwrap(), b"null");
-    assert!(!public_lease_path.exists());
-    assert!(store.read(&scope).is_err());
+        assert_eq!(fs::read(&environment_path).unwrap(), value.as_bytes());
+        assert!(!public_lease_path.exists());
+        assert!(store.read(&scope).is_err());
+        assert!(!store.busy(&scope).unwrap());
+    }
 }
 
 #[test]
@@ -1623,7 +1632,37 @@ fn cleared_lease_marker_does_not_mask_a_later_environment_record() {
 }
 
 #[test]
-fn legacy_lease_shaped_json_bytes_are_never_deleted() {
+fn environment_json_overrides_an_active_collision_sidecar_until_cleared() {
+    use crate::environment::{EnvironmentState, RecordStore, Scope};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let record_dir = temp.path().join("records");
+    fs::create_dir(&record_dir).expect("create record directory");
+    let store = RecordStore::new(&record_dir);
+    let scope = Scope::new("app", Path::new("/checkout"), None).expect("valid scope");
+    let environment_path = record_dir.join("app.json");
+    let public_lease_path = lease_record_path(&record_dir, "app", "json").unwrap();
+
+    record_lease(&record_dir, "app", "json", Some("lease-old")).expect("publish lease");
+    fs::write(&environment_path, b"null").expect("write corrupt environment record");
+
+    assert_eq!(recorded_lease(&record_dir, "app", "json"), None);
+    assert!(store.read(&scope).is_err());
+    assert!(store.busy(&scope).unwrap());
+    assert!(matches!(
+        record_lease(&record_dir, "app", "json", Some("lease-new")),
+        Err(LeaseError::Io { .. })
+    ));
+    record_lease(&record_dir, "app", "json", None).expect("clear active sidecar");
+
+    assert_eq!(fs::read(&environment_path).unwrap(), b"null");
+    assert!(!public_lease_path.exists());
+    assert!(store.read(&scope).is_err());
+    assert!(!store.busy(&scope).unwrap());
+}
+
+#[test]
+fn legacy_flat_lease_id_is_preserved_when_the_sidecar_becomes_canonical() {
     use crate::environment::{EnvironmentState, RecordStore, Scope};
 
     let temp = tempfile::tempdir().expect("tempdir");
