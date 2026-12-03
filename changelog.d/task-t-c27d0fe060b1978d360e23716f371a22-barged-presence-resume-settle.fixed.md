@@ -1,0 +1,1 @@
+Desktop presence no longer reads a wake from sleep as user activity: a counter reset within 2 seconds of resume reads idle at once, and the normal five-minute rule applies after that. A wake whose reset is not proven reads active until its first idle transition, which comes 60 seconds after the last input, instead of five minutes.

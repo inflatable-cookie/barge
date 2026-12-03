@@ -19,10 +19,11 @@ use barge::run::UserActivitySource;
 use serde::{Deserialize, Serialize};
 
 use crate::power::{
-    Clock, ResumeObservation, ResumeTracker, SystemClock, UserActivity, RESUME_IDLE_SLACK_MS,
-    USER_ACTIVE_IDLE_THRESHOLD_MS,
+    Clock, ResumeReading, ResumeTracker, SystemClock, UserActivity, USER_ACTIVE_IDLE_THRESHOLD_MS,
 };
 use crate::{Error, Result};
+
+mod watches;
 
 /// Schema identifier for presence files written by `barged presence`.
 pub const PRESENCE_SCHEMA: &str = "barge.presence/1";
@@ -382,16 +383,20 @@ impl PresenceMonitor {
         match event {
             PresenceEvent::IdleThresholdReached => {
                 self.idle_monitor_available = true;
-                self.input_active = Some(false);
-                self.in_resume_grace = false;
-                if self.source.arm_user_active_watch().is_err() {
-                    self.idle_monitor_available = false;
-                    self.input_active = None;
-                }
+                // The watch fired at its threshold; read the counter so the
+                // post-resume sequence advances with the same reading.
+                let idle_ms = self
+                    .source
+                    .idle_time_ms()
+                    .unwrap_or_else(|| self.idle_threshold_ms());
+                self.apply_idle_reading(idle_ms);
             }
             PresenceEvent::UserActive => {
                 self.idle_monitor_available = true;
-                self.classify_user_active_event();
+                // The watch fires on a reset at this instant, so an unreadable
+                // counter reads as zero.
+                let idle_ms = self.source.idle_time_ms().unwrap_or(0);
+                self.apply_idle_reading(idle_ms);
             }
             PresenceEvent::IdleMonitorAvailable(available) => {
                 if available {
@@ -426,13 +431,8 @@ impl PresenceMonitor {
                         self.input_active = None;
                         self.in_resume_grace = false;
                     } else if self.idle_monitor_available {
-                        self.input_active = Some(false);
-                        self.in_resume_grace = true;
-                        if self.source.arm_user_active_watch().is_err() {
-                            self.idle_monitor_available = false;
-                            self.input_active = None;
-                            self.in_resume_grace = false;
-                        }
+                        // No input can have followed the notice, so the resume is proven.
+                        self.enter_idle(true);
                     }
                 }
             }
@@ -531,7 +531,7 @@ impl PresenceMonitor {
             let remaining_ms = self
                 .source
                 .idle_time_ms()
-                .map_or(0, |idle| USER_ACTIVE_IDLE_THRESHOLD_MS.saturating_sub(idle));
+                .map_or(0, |idle| self.idle_threshold_ms().saturating_sub(idle));
             Duration::from_millis(remaining_ms).max(Duration::from_secs(1))
         } else {
             refresh_cap
@@ -546,7 +546,7 @@ impl PresenceMonitor {
     fn arm_and_refresh_idle(&mut self) {
         if self
             .source
-            .arm_idle_watch(USER_ACTIVE_IDLE_THRESHOLD_MS)
+            .arm_idle_watch(self.idle_threshold_ms())
             .is_err()
         {
             self.idle_monitor_available = false;
@@ -565,70 +565,65 @@ impl PresenceMonitor {
             return;
         };
         self.idle_monitor_available = true;
-        let resume = self.resume_observation();
-        if let ResumeObservation::Unavailable = resume {
+        self.apply_idle_reading(idle_ms);
+    }
+
+    /// The idle threshold for the next idle transition: the post-resume bound
+    /// while a resume awaits its first idle transition, otherwise five minutes.
+    fn idle_threshold_ms(&self) -> u64 {
+        self.resume.idle_threshold_ms()
+    }
+
+    /// Advance the post-resume sequence with one reading of the idle counter
+    /// and apply what it says: proven resume is idle at once, a resume still
+    /// awaiting its first idle transition is active until that transition, and
+    /// otherwise the five-minute rule applies.
+    fn apply_idle_reading(&mut self, idle_ms: u64) {
+        let reading = match self.clock.monotonic() {
+            Some(now) => self.resume.reading(now, idle_ms),
+            None => ResumeReading::Unknown,
+        };
+        match reading {
+            ResumeReading::Unknown => {
+                self.input_active = None;
+                self.in_resume_grace = false;
+            }
+            ResumeReading::Proven => self.enter_idle(true),
+            ResumeReading::Idle => self.enter_idle(false),
+            ResumeReading::AwaitingIdle => self.enter_active(),
+            ResumeReading::Ordinary => {
+                if idle_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
+                    self.enter_idle(false);
+                } else {
+                    self.enter_active();
+                }
+            }
+        }
+    }
+
+    /// Record idle and watch for the next user input.
+    fn enter_idle(&mut self, resume_grace: bool) {
+        self.input_active = Some(false);
+        self.in_resume_grace = resume_grace;
+        if self.source.arm_user_active_watch().is_err() {
+            self.idle_monitor_available = false;
             self.input_active = None;
             self.in_resume_grace = false;
-            return;
         }
-        if let ResumeObservation::Since(elapsed) = resume {
-            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            if idle_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
-                self.input_active = Some(false);
-                self.in_resume_grace = true;
-                if self.source.arm_user_active_watch().is_err() {
-                    self.idle_monitor_available = false;
-                    self.input_active = None;
-                    self.in_resume_grace = false;
-                }
-                return;
-            }
-        }
+    }
+
+    /// Record activity and hold the idle watch at the current threshold. Holding
+    /// an unchanged threshold is a no-op, so repeated reads register nothing new.
+    fn enter_active(&mut self) {
+        self.input_active = Some(true);
         self.in_resume_grace = false;
-        if idle_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
-            self.input_active = Some(false);
-            if self.source.arm_user_active_watch().is_err() {
-                self.idle_monitor_available = false;
-                self.input_active = None;
-            }
-        } else {
-            self.input_active = Some(true);
-        }
-    }
-
-    fn classify_user_active_event(&mut self) {
-        match self.resume_observation() {
-            ResumeObservation::Unavailable => {
-                self.input_active = None;
-                self.in_resume_grace = false;
-            }
-            ResumeObservation::Since(elapsed) => {
-                let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-                let idle_ms = self.source.idle_time_ms().unwrap_or(0);
-                if idle_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
-                    self.input_active = Some(false);
-                    self.in_resume_grace = true;
-                    if self.source.arm_user_active_watch().is_err() {
-                        self.idle_monitor_available = false;
-                        self.input_active = None;
-                        self.in_resume_grace = false;
-                    }
-                } else {
-                    self.input_active = Some(true);
-                    self.in_resume_grace = false;
-                }
-            }
-            ResumeObservation::NotSeen => {
-                self.input_active = Some(true);
-                self.in_resume_grace = false;
-            }
-        }
-    }
-
-    fn resume_observation(&self) -> ResumeObservation {
-        match self.clock.monotonic() {
-            Some(monotonic) => self.resume.observation(monotonic),
-            None => ResumeObservation::Unavailable,
+        if self
+            .source
+            .arm_idle_watch(self.idle_threshold_ms())
+            .is_err()
+        {
+            self.idle_monitor_available = false;
+            self.input_active = None;
         }
     }
 
@@ -725,6 +720,7 @@ mod linux {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
     use zbus::MatchRule;
 
+    use super::watches::{WatchBus, WatchRegistry};
     use super::{
         MonotonicSystemClock, PresenceClock, PresenceEvent, PresenceMonitor, PresenceSource,
         SessionState,
@@ -745,17 +741,61 @@ mod linux {
     const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
     const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
-    #[derive(Debug, Default)]
-    struct WatchIds {
-        idle_watch_id: Option<u32>,
-        active_watch_id: Option<u32>,
-    }
-
     struct LinuxPresenceSource {
         session_conn: Connection,
         system_conn: Connection,
         own_uid: u32,
-        watches: Mutex<WatchIds>,
+        watches: Mutex<WatchRegistry>,
+    }
+
+    /// Mutter's `IdleMonitor` calls on the helper's session connection.
+    struct MutterWatches<'a>(&'a Connection);
+
+    impl WatchBus for MutterWatches<'_> {
+        fn add_idle_watch(&self, threshold_ms: u64) -> Result<u32> {
+            let reply = self
+                .0
+                .call_method(
+                    Some(MUTTER_IDLE_BUS),
+                    MUTTER_IDLE_PATH,
+                    Some(MUTTER_IDLE_IFACE),
+                    "AddIdleWatch",
+                    &(threshold_ms,),
+                )
+                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
+            reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Mutter idle watch ID: {e}")))
+        }
+
+        fn add_user_active_watch(&self) -> Result<u32> {
+            let reply = self
+                .0
+                .call_method(
+                    Some(MUTTER_IDLE_BUS),
+                    MUTTER_IDLE_PATH,
+                    Some(MUTTER_IDLE_IFACE),
+                    "AddUserActiveWatch",
+                    &(),
+                )
+                .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
+            reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Mutter watch ID: {e}")))
+        }
+
+        fn remove_watch(&self, id: u32) {
+            // Best effort: Mutter may already have dropped a watch that fired.
+            let _ = self.0.call_method(
+                Some(MUTTER_IDLE_BUS),
+                MUTTER_IDLE_PATH,
+                Some(MUTTER_IDLE_IFACE),
+                "RemoveWatch",
+                &(id,),
+            );
+        }
     }
 
     impl LinuxPresenceSource {
@@ -792,30 +832,23 @@ mod linux {
         }
     }
 
+    impl LinuxPresenceSource {
+        fn lock_watches(&self) -> std::sync::MutexGuard<'_, WatchRegistry> {
+            self.watches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn release_watches(&self) {
+            self.lock_watches()
+                .release(&MutterWatches(&self.session_conn));
+        }
+    }
+
     impl PresenceSource for LinuxPresenceSource {
         fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            watches.idle_watch_id = None;
-            watches.active_watch_id = None;
-            let reply = self
-                .session_conn
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddIdleWatch",
-                    &(threshold_ms,),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
-            let id: u32 = reply
-                .body()
-                .deserialize()
-                .map_err(|e| Error::new(format!("invalid Mutter idle watch ID: {e}")))?;
-            watches.idle_watch_id = Some(id);
-            Ok(())
+            self.lock_watches()
+                .arm_idle(&MutterWatches(&self.session_conn), threshold_ms)
         }
 
         fn idle_time_ms(&self) -> Option<u64> {
@@ -833,29 +866,8 @@ mod linux {
         }
 
         fn arm_user_active_watch(&self) -> Result<()> {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if watches.active_watch_id.is_some() {
-                return Ok(());
-            }
-            let reply = self
-                .session_conn
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddUserActiveWatch",
-                    &(),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
-            let id: u32 = reply
-                .body()
-                .deserialize()
-                .map_err(|e| Error::new(format!("invalid Mutter watch ID: {e}")))?;
-            watches.active_watch_id = Some(id);
-            Ok(())
+            self.lock_watches()
+                .arm_user_active(&MutterWatches(&self.session_conn))
         }
 
         fn is_idle_inhibited(&self) -> bool {
@@ -881,7 +893,7 @@ mod linux {
             session_conn: session_conn.clone(),
             system_conn: system_conn.clone(),
             own_uid,
-            watches: Mutex::new(WatchIds::default()),
+            watches: Mutex::new(WatchRegistry::default()),
         });
 
         let (tx, rx) = mpsc::channel::<PresenceEvent>();
@@ -913,10 +925,13 @@ mod linux {
         )?;
 
         let clock: Arc<dyn PresenceClock> = Arc::new(MonotonicSystemClock::default());
-        let mut monitor = PresenceMonitor::new(output, source, clock);
+        let mut monitor = PresenceMonitor::new(output, source.clone(), clock);
         let initial_session = query_logind_session(&system_conn, own_uid);
-        monitor.init(initial_session)?;
-        monitor.run_loop(&rx)
+        let result = monitor
+            .init(initial_session)
+            .and_then(|()| monitor.run_loop(&rx));
+        source.release_watches();
+        result
     }
 
     fn add_session_rules(conn: &Connection) -> Result<()> {
@@ -1027,20 +1042,7 @@ mod linux {
                     match (iface.as_str(), member.as_str()) {
                         (MUTTER_IDLE_IFACE, "WatchFired") => {
                             if let Ok(id) = message.body().deserialize::<u32>() {
-                                let event = {
-                                    let mut watches = source
-                                        .watches
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if watches.idle_watch_id == Some(id) {
-                                        Some(PresenceEvent::IdleThresholdReached)
-                                    } else if watches.active_watch_id == Some(id) {
-                                        watches.active_watch_id = None;
-                                        Some(PresenceEvent::UserActive)
-                                    } else {
-                                        None
-                                    }
-                                };
+                                let event = source.lock_watches().fired(id);
                                 if let Some(event) = event {
                                     let _ = tx.send(event);
                                 }
@@ -1815,6 +1817,7 @@ mod tests {
         inhibited: AtomicBool,
         armed_count: AtomicUsize,
         fail_idle_watch: AtomicBool,
+        idle_thresholds: Mutex<Vec<u64>>,
     }
 
     impl FakeSource {
@@ -1824,6 +1827,7 @@ mod tests {
                 inhibited: AtomicBool::new(false),
                 armed_count: AtomicUsize::new(0),
                 fail_idle_watch: AtomicBool::new(false),
+                idle_thresholds: Mutex::new(Vec::new()),
             }
         }
 
@@ -1833,10 +1837,11 @@ mod tests {
     }
 
     impl PresenceSource for FakeSource {
-        fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
+        fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
             if self.fail_idle_watch.load(Ordering::SeqCst) {
                 Err(Error::new("idle watch unavailable"))
             } else {
+                self.idle_thresholds.lock().unwrap().push(threshold_ms);
                 Ok(())
             }
         }
@@ -1972,8 +1977,8 @@ mod tests {
     }
 
     #[test]
-    fn user_active_inside_resume_grace_window_is_ignored() {
-        let temp = barge::testing::TempDir::new("barged-presence-resume").unwrap();
+    fn proven_resume_reset_reports_idle_at_once() {
+        let temp = barge::testing::TempDir::new("barged-presence-proven").unwrap();
         let out = temp.child("tom.json");
         let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
         let source = Arc::new(FakeSource::new(Some(1_000)));
@@ -1982,39 +1987,444 @@ mod tests {
         monitor.init(SessionState::ActiveGraphical).unwrap();
         assert_eq!(read_doc(&out).state, PresenceState::Active);
 
-        // Machine resumes from sleep: idle resets to 0 -> ResumeGrace (Idle).
-        clock.advance(5_000);
-        source.set_idle_ms(Some(0));
+        // The resume notice itself proves no input has followed it: idle at once,
+        // with no five-minute wait.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
         monitor
             .handle_event(PresenceEvent::PrepareForSleep {
                 starting: false,
                 monotonic: clock.monotonic(),
             })
             .unwrap();
-        let resume_doc = read_doc(&out);
-        let resume_inode = inode(&out);
-        assert_eq!(resume_doc.state, PresenceState::Idle);
-        assert_eq!(resume_doc.source, SOURCE_RESUME_GRACE);
-        assert_eq!(source.armed_count.load(Ordering::SeqCst), 1);
+        let resumed = read_doc(&out);
+        assert_eq!(resumed.state, PresenceState::Idle);
+        assert_eq!(resumed.source, SOURCE_RESUME_GRACE);
+        let resumed_inode = inode(&out);
 
-        // User-active watch fires 1s after resume (inside the 2s grace window):
-        // ignored, state stays Idle (resume_grace), watch is re-armed, no rewrite.
-        clock.advance(1_000);
-        source.set_idle_ms(Some(1_000));
+        // A reset within the 2 s proof window is still the resume itself: the
+        // file stays idle and is not rewritten.
+        clock.advance(1_500);
+        source.set_idle_ms(Some(0));
         monitor.handle_event(PresenceEvent::UserActive).unwrap();
-        assert_eq!(inode(&out), resume_inode);
+        assert_eq!(inode(&out), resumed_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    }
+
+    #[test]
+    fn ambiguous_reset_reads_active_then_idle_after_60_seconds_without_input() {
+        let temp = barge::testing::TempDir::new("barged-presence-ambiguous").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+
+        // A reset five seconds after resume cannot be proven the wake: the
+        // reading is active, bounded by the post-resume threshold.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+        assert_eq!(read_doc(&out).source, SOURCE_IDLE_MONITOR);
+        assert_eq!(source.idle_thresholds.lock().unwrap().last(), Some(&60_000));
+
+        // 55 seconds after that reset, still inside the 60-second bound: active.
+        clock.advance(50_000);
+        source.set_idle_ms(Some(50_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 60 seconds after the reset, the idle watch fires: idle.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(60_000));
+        monitor
+            .handle_event(PresenceEvent::IdleThresholdReached)
+            .unwrap();
+        let idle = read_doc(&out);
+        assert_eq!(idle.state, PresenceState::Idle);
+        assert_eq!(idle.source, SOURCE_IDLE_MONITOR);
+
+        // After that first idle transition, the normal five minutes applies to
+        // the next activity.
+        clock.advance(600_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+        assert_eq!(
+            source.idle_thresholds.lock().unwrap().last(),
+            Some(&300_000)
+        );
+    }
+
+    #[test]
+    fn input_during_the_window_stays_active() {
+        let temp = barge::testing::TempDir::new("barged-presence-window-input").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+
+        // Ambiguous reset at 5 s, then input at 20 s: both read active.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        clock.advance(15_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 40 s after the last input: still inside its 60-second bound.
+        clock.advance(40_000);
+        source.set_idle_ms(Some(40_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 60 s after the last input: idle.
+        clock.advance(20_000);
+        source.set_idle_ms(Some(60_000));
+        monitor
+            .handle_event(PresenceEvent::IdleThresholdReached)
+            .unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    }
+
+    #[test]
+    fn sampled_read_after_wake_and_input_reports_active() {
+        // A sampler that first reads after both the wake and one input sees only
+        // the input's reset. That reset is ambiguous, so it reads active.
+        let temp = barge::testing::TempDir::new("barged-presence-sampled").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        clock.advance(12_000);
+        source.set_idle_ms(Some(2_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+    }
+
+    #[test]
+    fn sleep_while_idle_then_resume_without_input_stays_idle() {
+        let temp = barge::testing::TempDir::new("barged-presence-idle-resume").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        // Idle for 20 minutes before suspend.
+        let source = Arc::new(FakeSource::new(Some(1_200_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        let idle_inode = inode(&out);
+
+        // Resume with the counter untouched: idle, and it stays idle.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_210_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        clock.advance(100_000);
+        source.set_idle_ms(Some(1_310_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(inode(&out), idle_inode);
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    }
+
+    #[test]
+    fn sleep_while_active_then_resume_without_input_becomes_idle_at_once() {
+        let temp = barge::testing::TempDir::new("barged-presence-active-resume").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Resume with nobody at the desk: idle right away, not after the
+        // five-minute idle watch.
+        clock.advance(20_000);
+        source.set_idle_ms(Some(20_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        let resumed = read_doc(&out);
+        assert_eq!(resumed.state, PresenceState::Idle);
+        assert_eq!(resumed.source, SOURCE_RESUME_GRACE);
+    }
+
+    /// Wake reset at 5 s, then input at 40 s, then quiet. Input past the old
+    /// 30-second window must keep the first-idle bound: the threshold stays 60 s
+    /// and idle comes 60 s after the last input, never five minutes.
+    fn wake_then_input_after_thirty_seconds(by_watch_events: bool) {
+        let temp = barge::testing::TempDir::new("barged-presence-after-window").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(10_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        source.idle_thresholds.lock().unwrap().clear();
+
+        // Wake reset at 5 s: active, the first idle transition 60 s ahead.
+        clock.advance(5_000);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Input at 40 s, past the old window: still active, still bounded.
+        clock.advance(35_000);
+        source.set_idle_ms(Some(0));
+        let input = if by_watch_events {
+            PresenceEvent::UserActive
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(input).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Quiet for 50 s after that input: still active.
+        clock.advance(50_000);
+        source.set_idle_ms(Some(50_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // 60 s after that input: the first idle transition.
+        clock.advance(10_000);
+        source.set_idle_ms(Some(60_000));
+        let idle = if by_watch_events {
+            PresenceEvent::IdleThresholdReached
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(idle).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert!(
+            source
+                .idle_thresholds
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|threshold| *threshold == 60_000),
+            "no five-minute threshold is armed before the first idle transition"
+        );
+    }
+
+    /// An untouched counter read at 1 s proves the resume, so the machine reads
+    /// idle. Mutter's wake reset at `reset_at_s` then falls under the normal rule:
+    /// active with the five-minute threshold. That is the accepted cost of the
+    /// planner's ruling for a wake reset after a proven idle.
+    fn early_proven_read_then_delayed_wake_reset(reset_at_s: u64, by_watch_events: bool) {
+        let temp = barge::testing::TempDir::new("barged-presence-early-proof").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_010_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        source.idle_thresholds.lock().unwrap().clear();
+
+        // A sampled read at 1 s sees the counter untouched since before the notice.
+        clock.advance(1_000);
+        source.set_idle_ms(Some(1_011_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
         assert_eq!(read_doc(&out).state, PresenceState::Idle);
         assert_eq!(read_doc(&out).source, SOURCE_RESUME_GRACE);
-        assert_eq!(source.armed_count.load(Ordering::SeqCst), 2);
 
-        // After the grace window (>2s since resume), real input (idle_ms = 50ms)
-        // transitions to Active (idle_monitor).
-        clock.advance(4_000);
-        source.set_idle_ms(Some(50));
+        // The wake reset: active, under the five-minute rule.
+        clock.advance((reset_at_s - 1) * 1_000);
+        source.set_idle_ms(Some(0));
+        let reset = if by_watch_events {
+            PresenceEvent::UserActive
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(reset).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+        assert_eq!(
+            source.idle_thresholds.lock().unwrap().last(),
+            Some(&300_000)
+        );
+
+        // 60 s after that reset: still active, not idle.
+        clock.advance(60_000);
+        source.set_idle_ms(Some(60_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+        // Five minutes after that reset: idle.
+        clock.advance(240_000);
+        source.set_idle_ms(Some(300_000));
+        let idle = if by_watch_events {
+            PresenceEvent::IdleThresholdReached
+        } else {
+            PresenceEvent::Refresh
+        };
+        monitor.handle_event(idle).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        assert!(
+            source
+                .idle_thresholds
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|threshold| *threshold == 300_000),
+            "after a proven idle, only the five-minute threshold is armed"
+        );
+    }
+
+    #[test]
+    fn delayed_wake_reset_after_proven_idle_is_five_minutes_on_sampled_reads() {
+        early_proven_read_then_delayed_wake_reset(5, false);
+    }
+
+    #[test]
+    fn delayed_wake_reset_after_proven_idle_is_five_minutes_on_watch_events() {
+        early_proven_read_then_delayed_wake_reset(5, true);
+    }
+
+    #[test]
+    fn a_reset_40_seconds_after_proven_idle_is_five_minutes_on_sampled_reads() {
+        early_proven_read_then_delayed_wake_reset(40, false);
+    }
+
+    #[test]
+    fn a_reset_40_seconds_after_proven_idle_is_five_minutes_on_watch_events() {
+        early_proven_read_then_delayed_wake_reset(40, true);
+    }
+
+    #[test]
+    fn real_input_long_after_proven_idle_uses_the_five_minute_threshold() {
+        let temp = barge::testing::TempDir::new("barged-presence-long-input").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_010_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+        clock.advance(1_000);
+        source.set_idle_ms(Some(1_011_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+        source.idle_thresholds.lock().unwrap().clear();
+
+        // Real input 600 s after the notice: active, with the normal threshold.
+        clock.advance(600_000);
+        source.set_idle_ms(Some(0));
         monitor.handle_event(PresenceEvent::UserActive).unwrap();
-        let active_doc = read_doc(&out);
-        assert_eq!(active_doc.state, PresenceState::Active);
-        assert_eq!(active_doc.source, SOURCE_IDLE_MONITOR);
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+        assert_eq!(
+            source.idle_thresholds.lock().unwrap().last(),
+            Some(&300_000)
+        );
+
+        // 61 s of quiet after that input is not idle.
+        clock.advance(61_000);
+        source.set_idle_ms(Some(61_000));
+        monitor.handle_event(PresenceEvent::Refresh).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
+    }
+
+    #[test]
+    fn input_after_30_seconds_keeps_the_first_idle_bound_on_sampled_reads() {
+        wake_then_input_after_thirty_seconds(false);
+    }
+
+    #[test]
+    fn input_after_30_seconds_keeps_the_first_idle_bound_on_watch_events() {
+        wake_then_input_after_thirty_seconds(true);
+    }
+
+    #[test]
+    fn an_early_wake_reset_does_not_hide_later_input() {
+        let temp = barge::testing::TempDir::new("barged-presence-early-wake").unwrap();
+        let out = temp.child("tom.json");
+        let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
+        let source = Arc::new(FakeSource::new(Some(1_200_000)));
+
+        let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+        monitor.init(SessionState::ActiveGraphical).unwrap();
+        clock.advance(10_000);
+        source.set_idle_ms(Some(1_210_000));
+        monitor
+            .handle_event(PresenceEvent::PrepareForSleep {
+                starting: false,
+                monotonic: clock.monotonic(),
+            })
+            .unwrap();
+
+        // Wake reset half a second after resume: proven, still idle.
+        clock.advance(500);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+        // Input ten seconds after resume is ambiguous: active.
+        clock.advance(9_500);
+        source.set_idle_ms(Some(0));
+        monitor.handle_event(PresenceEvent::UserActive).unwrap();
+        assert_eq!(read_doc(&out).state, PresenceState::Active);
     }
 
     #[test]

@@ -920,10 +920,9 @@ fn sample_logind_user_activity() -> UserActivity {
     ) else {
         return UserActivity::unknown();
     };
-    let Ok(sessions): std::result::Result<
-        Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)>,
-        _,
-    > = reply.body().deserialize() else {
+    // (id, uid, user, seat, object path) for each logind session.
+    type SessionRow = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
+    let Ok(sessions): std::result::Result<Vec<SessionRow>, _> = reply.body().deserialize() else {
         return UserActivity::unknown();
     };
     // SAFETY: geteuid has no preconditions and returns this process's effective UID.
@@ -961,7 +960,11 @@ fn sample_logind_user_activity() -> UserActivity {
         }));
     }
     evaluate_user_activity(&observed, || {
-        (mutter_idle_time_ms(), system_resume_observation())
+        let idle = mutter_idle_time_ms();
+        (
+            idle,
+            idle.map_or(ResumeReading::Unknown, system_resume_reading),
+        )
     })
 }
 
@@ -993,23 +996,55 @@ fn mutter_idle_time_ms() -> Option<u64> {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) const USER_ACTIVE_IDLE_THRESHOLD_MS: u64 = 5 * 60 * 1000;
 
-/// Timing tolerance for Mutter's idle counter around resume (2 seconds).
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) const RESUME_IDLE_SLACK_MS: u64 = 2_000;
-
-/// Whether the process can compare its current idle counter with a known resume.
+/// What one reading of the idle counter says about the resume. The tracker
+/// keeps the post-resume state, so every sampler reads the same story.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResumeObservation {
+pub(crate) enum ResumeReading {
     /// Resume evidence or synchronization is unavailable, so activity is unknown.
-    Unavailable,
-    /// No resume has been observed since this daemon began sampling.
-    NotSeen,
-    /// Time elapsed since the most recently observed resume.
-    Since(Duration),
+    Unknown,
+    /// No resume is pending: the five-minute rule applies.
+    Ordinary,
+    /// The counter was untouched since the resume notice: idle, as resume grace.
+    Proven,
+    /// A resume is pending its first idle transition: active. That transition
+    /// comes at `POST_RESUME_IDLE_MS` without input.
+    AwaitingIdle,
+    /// The first post-resume idle transition has happened and no input has
+    /// followed it: idle.
+    Idle,
 }
 
-/// Small state seam for tracking the monotonic instant logind reports a resume.
+/// Idle time that a counter reset within this many milliseconds of the resume
+/// notice proves to be the resume itself, with no input since.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const RESUME_PROOF_MS: u64 = 2_000;
+
+/// Idle threshold for the first idle transition after a resume that is not
+/// proven. The normal five-minute threshold applies again after that transition.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const POST_RESUME_IDLE_MS: u64 = 60_000;
+
+/// Input-instant readings jitter by the gap between the two reads that make
+/// them. A real input after a transition moves the instant by at least the
+/// idle time that preceded it, far beyond this tolerance.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const RESUME_INPUT_TOLERANCE_MS: u64 = 1_000;
+
+/// Where the post-resume sequence stands.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostResume {
+    /// No idle transition since the resume: active until the post-resume threshold.
+    AwaitingFirstIdle,
+    /// The first idle transition was reported. Idle holds until input after
+    /// `last_input`, a time since resume read from the counter.
+    IdleUntilInput { last_input: Duration, proven: bool },
+    /// Input followed the transition: the five-minute rule applies again.
+    Settled,
+}
+
+/// Small state seam for the logind resume instant and the post-resume sequence.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Debug, Default)]
 pub(crate) struct ResumeTracker {
@@ -1021,7 +1056,10 @@ pub(crate) struct ResumeTracker {
 enum ResumeEvidence {
     #[default]
     NotSeen,
-    ResumedAt(Duration),
+    Resumed {
+        at: Duration,
+        stage: PostResume,
+    },
     Unavailable,
 }
 
@@ -1041,9 +1079,13 @@ impl ResumeTracker {
         monotonic: Option<Duration>,
     ) {
         if !starting {
-            self.evidence = monotonic
-                .map(ResumeEvidence::ResumedAt)
-                .unwrap_or(ResumeEvidence::Unavailable);
+            self.evidence = match monotonic {
+                Some(at) => ResumeEvidence::Resumed {
+                    at,
+                    stage: PostResume::AwaitingFirstIdle,
+                },
+                None => ResumeEvidence::Unavailable,
+            };
         }
     }
 
@@ -1051,53 +1093,103 @@ impl ResumeTracker {
         self.evidence = ResumeEvidence::Unavailable;
     }
 
-    pub(crate) fn observation(&self, monotonic: Duration) -> ResumeObservation {
+    /// The idle threshold for the next idle transition.
+    pub(crate) fn idle_threshold_ms(&self) -> u64 {
         match self.evidence {
-            ResumeEvidence::NotSeen => ResumeObservation::NotSeen,
-            ResumeEvidence::ResumedAt(resumed) => {
-                ResumeObservation::Since(monotonic.saturating_sub(resumed))
+            ResumeEvidence::Resumed {
+                stage: PostResume::AwaitingFirstIdle,
+                ..
+            } => POST_RESUME_IDLE_MS,
+            _ => USER_ACTIVE_IDLE_THRESHOLD_MS,
+        }
+    }
+
+    /// Read the idle counter at `monotonic` and advance the post-resume sequence.
+    pub(crate) fn reading(&mut self, monotonic: Duration, idle_ms: u64) -> ResumeReading {
+        let (at, stage) = match &mut self.evidence {
+            ResumeEvidence::NotSeen => return ResumeReading::Ordinary,
+            ResumeEvidence::Unavailable => return ResumeReading::Unknown,
+            ResumeEvidence::Resumed { at, stage } => (*at, stage),
+        };
+        let elapsed = monotonic.saturating_sub(at);
+        let idle = Duration::from_millis(idle_ms);
+        // Time since resume of the last input the counter shows.
+        let last_input = elapsed.saturating_sub(idle);
+        let tolerance = Duration::from_millis(RESUME_INPUT_TOLERANCE_MS);
+        match *stage {
+            PostResume::Settled => return ResumeReading::Ordinary,
+            PostResume::IdleUntilInput {
+                last_input: reported,
+                proven,
+            } => {
+                if last_input <= reported + tolerance {
+                    return if proven {
+                        ResumeReading::Proven
+                    } else {
+                        ResumeReading::Idle
+                    };
+                }
+                // Input after the first idle transition ends the post-resume
+                // sequence, proven or not: the normal five-minute rule applies at
+                // once. A late wake reset that arrives after a proven idle is read
+                // by the same rule, which accepts a longer wait on that path.
+                *stage = PostResume::Settled;
+                return ResumeReading::Ordinary;
             }
-            ResumeEvidence::Unavailable => ResumeObservation::Unavailable,
+            PostResume::AwaitingFirstIdle => {}
+        }
+        if last_input <= Duration::from_millis(RESUME_PROOF_MS) {
+            *stage = PostResume::IdleUntilInput {
+                last_input,
+                proven: true,
+            };
+            ResumeReading::Proven
+        } else if idle_ms >= POST_RESUME_IDLE_MS {
+            *stage = PostResume::IdleUntilInput {
+                last_input,
+                proven: false,
+            };
+            ResumeReading::Idle
+        } else {
+            ResumeReading::AwaitingIdle
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn system_resume_observation() -> ResumeObservation {
+fn system_resume_reading(idle_ms: u64) -> ResumeReading {
     let Ok(notices) = notices() else {
-        return ResumeObservation::Unavailable;
+        return ResumeReading::Unknown;
     };
-    synchronized_resume_observation(
+    synchronized_resume_reading(
         || notices.boundary_after_barrier().map(|_| ()),
         || clock_time(libc::CLOCK_MONOTONIC),
+        idle_ms,
         resume_tracker(),
     )
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn synchronized_resume_observation(
+fn synchronized_resume_reading(
     synchronize: impl FnOnce() -> Result<()>,
     monotonic: impl FnOnce() -> Option<Duration>,
+    idle_ms: u64,
     tracker: &Mutex<ResumeTracker>,
-) -> ResumeObservation {
-    if synchronize().is_err() {
-        tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark_unavailable();
-        return ResumeObservation::Unavailable;
-    }
-    let Some(monotonic) = monotonic() else {
-        tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark_unavailable();
-        return ResumeObservation::Unavailable;
-    };
-    tracker
+) -> ResumeReading {
+    // Synchronize before taking the tracker lock: the barrier may record notices
+    // into it.
+    let synchronized = synchronize().is_ok();
+    let monotonic = if synchronized { monotonic() } else { None };
+    let mut tracker = tracker
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .observation(monotonic)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match monotonic {
+        Some(monotonic) => tracker.reading(monotonic, idle_ms),
+        None => {
+            tracker.mark_unavailable();
+            ResumeReading::Unknown
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1148,7 +1240,7 @@ pub(crate) fn classify_session(
     active: Option<bool>,
     locked_hint: Option<bool>,
     idle_time_ms: Option<u64>,
-    resume: ResumeObservation,
+    resume: ResumeReading,
 ) -> SessionObservation {
     let Some(session_type) = session_type else {
         return SessionObservation::unknown();
@@ -1165,15 +1257,24 @@ pub(crate) fn classify_session(
     let Some(idle_time_ms) = idle_time_ms else {
         return SessionObservation::unknown();
     };
-    if let ResumeObservation::Since(elapsed) = resume {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if idle_time_ms >= elapsed_ms.saturating_sub(RESUME_IDLE_SLACK_MS) {
+    match resume {
+        ResumeReading::Proven => {
             return SessionObservation::inactive(UserActivitySource::ResumeGrace);
         }
+        ResumeReading::Idle => {
+            return SessionObservation::inactive(UserActivitySource::IdleMonitor)
+        }
+        ResumeReading::AwaitingIdle => {
+            return SessionObservation {
+                activity: SessionActivity::Active,
+                source: UserActivitySource::IdleMonitor,
+            };
+        }
+        ResumeReading::Ordinary | ResumeReading::Unknown => {}
     }
     if idle_time_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
         SessionObservation::inactive(UserActivitySource::IdleMonitor)
-    } else if resume == ResumeObservation::Unavailable {
+    } else if resume == ResumeReading::Unknown {
         SessionObservation::unknown()
     } else {
         SessionObservation {
@@ -1212,9 +1313,9 @@ impl SessionObservation {
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn evaluate_user_activity(
     sessions: &[Option<ObservedSession>],
-    mut idle_observation: impl FnMut() -> (Option<u64>, ResumeObservation),
+    mut idle_observation: impl FnMut() -> (Option<u64>, ResumeReading),
 ) -> UserActivity {
-    let mut cached_idle: Option<(Option<u64>, ResumeObservation)> = None;
+    let mut cached_idle: Option<(Option<u64>, ResumeReading)> = None;
     let mut activities = Vec::with_capacity(sessions.len());
     for entry in sessions {
         let Some(session) = entry else {
@@ -1232,7 +1333,7 @@ pub(crate) fn evaluate_user_activity(
         {
             *cached_idle.get_or_insert_with(&mut idle_observation)
         } else {
-            (None, ResumeObservation::NotSeen)
+            (None, ResumeReading::Ordinary)
         };
         activities.push(classify_session(
             session.session_type.as_deref(),
@@ -1662,8 +1763,11 @@ mod tests {
         let second = live_or_subscribe(&mut slot, is_lost, || Ok(live()));
         assert!(second.is_ok(), "the next request subscribes");
         assert_eq!(
-            tracker.lock().unwrap().observation(Duration::from_secs(8)),
-            ResumeObservation::Unavailable,
+            tracker
+                .lock()
+                .unwrap()
+                .reading(Duration::from_secs(8), 8_000),
+            ResumeReading::Unknown,
             "a new stream cannot recover notices missed while disconnected"
         );
     }
@@ -1683,8 +1787,11 @@ mod tests {
         let replaced = live_or_subscribe(&mut slot, is_lost, || Ok(live())).unwrap();
         assert!(!Arc::ptr_eq(&first, &replaced));
         assert_eq!(
-            tracker.lock().unwrap().observation(Duration::from_secs(8)),
-            ResumeObservation::Unavailable,
+            tracker
+                .lock()
+                .unwrap()
+                .reading(Duration::from_secs(8), 8_000),
+            ResumeReading::Unknown,
             "replacing a lost stream preserves uncertainty about missed resumes"
         );
     }
@@ -2086,7 +2193,7 @@ mod tests {
             Some(true),
             Some(false),
             Some(1_000),
-            ResumeObservation::NotSeen,
+            ResumeReading::Ordinary,
         );
         assert_eq!(idle_session.activity, SessionActivity::Active);
         assert_eq!(idle_session.source, UserActivitySource::IdleMonitor);
@@ -2096,13 +2203,13 @@ mod tests {
                 Some(true),
                 Some(false),
                 Some(1_000),
-                ResumeObservation::NotSeen,
+                ResumeReading::Ordinary,
             )
             .activity,
             SessionActivity::Active
         );
         assert_eq!(
-            classify_session(Some("tty"), None, None, None, ResumeObservation::NotSeen).activity,
+            classify_session(Some("tty"), None, None, None, ResumeReading::Ordinary).activity,
             SessionActivity::Inactive
         );
         assert_eq!(
@@ -2111,7 +2218,7 @@ mod tests {
                 Some(false),
                 None,
                 None,
-                ResumeObservation::NotSeen,
+                ResumeReading::Ordinary,
             )
             .activity,
             SessionActivity::Inactive
@@ -2122,7 +2229,7 @@ mod tests {
                 Some(true),
                 Some(true),
                 Some(1_000),
-                ResumeObservation::NotSeen,
+                ResumeReading::Ordinary,
             )
             .activity,
             SessionActivity::Inactive
@@ -2135,7 +2242,7 @@ mod tests {
                 Some(true),
                 Some(false),
                 Some(1_000),
-                ResumeObservation::NotSeen
+                ResumeReading::Ordinary
             )
             .activity,
             SessionActivity::Unknown
@@ -2146,7 +2253,7 @@ mod tests {
                 None,
                 Some(false),
                 Some(1_000),
-                ResumeObservation::NotSeen,
+                ResumeReading::Ordinary,
             )
             .activity,
             SessionActivity::Unknown
@@ -2157,7 +2264,7 @@ mod tests {
                 Some(true),
                 Some(false),
                 None,
-                ResumeObservation::NotSeen,
+                ResumeReading::Ordinary,
             )
             .activity,
             SessionActivity::Unknown
@@ -2211,76 +2318,195 @@ mod tests {
             locked_hint: Some(false),
             own_user: true,
         });
+        let sample = |tracker: &mut ResumeTracker, monotonic_s: u64, idle_ms: u64| {
+            evaluate_user_activity(std::slice::from_ref(&session), || {
+                let reading = tracker.reading(Duration::from_secs(monotonic_s), idle_ms);
+                (Some(idle_ms), reading)
+            })
+        };
+        let noticed_at_1000 = || {
+            let mut tracker = ResumeTracker::default();
+            tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+            tracker
+        };
 
-        // A Mutter counter that advanced with time since resume is its reset,
-        // not user activity.
-        let resumed = evaluate_user_activity(std::slice::from_ref(&session), || {
-            (
-                Some(8_000),
-                ResumeObservation::Since(Duration::from_secs(8)),
-            )
-        });
-        assert_eq!(resumed.user_active, Some(false));
-        assert_eq!(resumed.source, UserActivitySource::ResumeGrace);
+        // A counter untouched since the notice is the resume: idle, as grace.
+        let mut tracker = noticed_at_1000();
+        let proven = sample(&mut tracker, 1_008, 8_000);
+        assert_eq!(proven.user_active, Some(false));
+        assert_eq!(proven.source, UserActivitySource::ResumeGrace);
 
-        // Fresh input makes idle time materially shorter than elapsed time.
-        let input_after_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
-            (
-                Some(1_000),
-                ResumeObservation::Since(Duration::from_secs(8)),
-            )
-        });
-        assert_eq!(input_after_resume.user_active, Some(true));
-        assert_eq!(input_after_resume.source, UserActivitySource::IdleMonitor);
+        // A reset five seconds after the notice may be the wake or input: active.
+        let mut tracker = noticed_at_1000();
+        let ambiguous = sample(&mut tracker, 1_005, 0);
+        assert_eq!(ambiguous.user_active, Some(true));
+        assert_eq!(ambiguous.source, UserActivitySource::IdleMonitor);
 
-        // Before any resume is observed, current idle-monitor behavior holds.
-        let no_resume = evaluate_user_activity(std::slice::from_ref(&session), || {
-            (Some(16_870), ResumeObservation::NotSeen)
-        });
-        assert_eq!(no_resume.user_active, Some(true));
-        assert_eq!(no_resume.source, UserActivitySource::IdleMonitor);
+        // Input 35 s after the notice is past the old reset window, but the first
+        // idle transition is still ahead: active, bounded at 60 s of idle.
+        let later_input = sample(&mut tracker, 1_040, 0);
+        assert_eq!(later_input.user_active, Some(true));
+        // Sixty seconds of idle after that input is the first idle transition.
+        let first_idle = sample(&mut tracker, 1_100, 60_000);
+        assert_eq!(first_idle.user_active, Some(false));
+        assert_eq!(first_idle.source, UserActivitySource::IdleMonitor);
+        // Idle holds until input; then the five-minute rule applies again.
+        let still_idle = sample(&mut tracker, 1_200, 160_000);
+        assert_eq!(still_idle.user_active, Some(false));
+        let quiet_after_input = sample(&mut tracker, 1_300, 1_000);
+        assert_eq!(quiet_after_input.user_active, Some(true));
+        assert_eq!(quiet_after_input.source, UserActivitySource::IdleMonitor);
+
+        // Before any resume is observed, the idle monitor's behaviour holds.
+        let mut no_resume = ResumeTracker::default();
+        let before_resume = sample(&mut no_resume, 1_000, 16_870);
+        assert_eq!(before_resume.user_active, Some(true));
+        assert_eq!(before_resume.source, UserActivitySource::IdleMonitor);
 
         // Missing idle time or an unavailable resume clock stays unknown.
         let idle_error = evaluate_user_activity(std::slice::from_ref(&session), || {
-            (None, ResumeObservation::NotSeen)
+            (None, ResumeReading::Ordinary)
         });
         assert_eq!(idle_error, UserActivity::unknown());
-        let clock_error = evaluate_user_activity(std::slice::from_ref(&session), || {
-            (Some(1_000), ResumeObservation::Unavailable)
-        });
+        let mut unavailable = ResumeTracker::default();
+        unavailable.observe_prepare_for_sleep(false, None);
+        let clock_error = sample(&mut unavailable, 1_000, 1_000);
         assert_eq!(clock_error, UserActivity::unknown());
     }
 
     #[test]
     fn resume_tracker_uses_the_logind_resume_instant() {
         let mut tracker = ResumeTracker::default();
+        // Before logind's notice nothing is pending, whatever the counter says.
         assert_eq!(
-            tracker.observation(Duration::from_secs(1_000)),
-            ResumeObservation::NotSeen
+            tracker.reading(Duration::from_secs(1_016), 16_000),
+            ResumeReading::Ordinary
         );
+        // A start-of-sleep notice starts no resume.
         tracker.observe_prepare_for_sleep(true, Some(Duration::from_secs(1_000)));
         assert_eq!(
-            tracker.observation(Duration::from_secs(1_001)),
-            ResumeObservation::NotSeen
+            tracker.reading(Duration::from_secs(1_016), 16_000),
+            ResumeReading::Ordinary
         );
+        // Only the end-of-sleep notice does, and its untouched counter is proven.
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
         assert_eq!(
-            tracker.observation(Duration::from_secs(1_016)),
-            ResumeObservation::Since(Duration::from_secs(16))
+            tracker.reading(Duration::from_secs(1_016), 16_000),
+            ResumeReading::Proven
         );
-        // Clock read jitter cannot invent a resume: only logind's end-of-sleep
-        // notice changes the tracker.
+    }
+
+    #[test]
+    fn resume_proof_edge_is_two_seconds() {
+        let reading_at = |elapsed_ms: u64, idle_ms: u64| {
+            let mut tracker = ResumeTracker::default();
+            tracker.observe_prepare_for_sleep(false, Some(Duration::ZERO));
+            tracker.reading(Duration::from_millis(elapsed_ms), idle_ms)
+        };
+        // An untouched counter reads at least the elapsed time: the resume itself.
+        assert_eq!(reading_at(90_000, 90_000), ResumeReading::Proven);
+        // A reset at the proof edge is still the resume; just after it is not proven.
+        assert_eq!(reading_at(2_000, 0), ResumeReading::Proven);
+        assert_eq!(reading_at(2_001, 0), ResumeReading::AwaitingIdle);
+        // A reset five seconds after resume is active until the first idle transition.
+        assert_eq!(reading_at(5_000, 50), ResumeReading::AwaitingIdle);
+    }
+
+    #[test]
+    fn sampled_reads_keep_the_first_idle_bound_after_input_past_the_proof_window() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        assert_eq!(tracker.idle_threshold_ms(), POST_RESUME_IDLE_MS);
+        // Wake reset at 5 s: active, the first idle transition still ahead.
         assert_eq!(
-            tracker.observation(Duration::from_secs(1_017)),
-            ResumeObservation::Since(Duration::from_secs(17))
+            tracker.reading(Duration::from_secs(1_005), 0),
+            ResumeReading::AwaitingIdle
         );
+        // Input at 35 s, past the old window: the bound still applies.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_040), 0),
+            ResumeReading::AwaitingIdle
+        );
+        // Sixty seconds after that input: the first idle transition.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_100), 60_000),
+            ResumeReading::Idle
+        );
+        // Idle holds until input, and the counter still shows no input since.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_200), 160_000),
+            ResumeReading::Idle
+        );
+        // Input after that transition: the five-minute rule again.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_300), 1_000),
+            ResumeReading::Ordinary
+        );
+        assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
+    }
+
+    #[test]
+    fn a_delayed_wake_reset_after_a_proven_idle_uses_the_five_minute_rule() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        // The counter untouched since before the notice reads proven at 1 s.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_001), 1_001_000),
+            ResumeReading::Proven
+        );
+        // Mutter's wake reset at 5 s after a proven idle is read by the normal
+        // rule: active, with the five-minute threshold.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_005), 0),
+            ResumeReading::Ordinary
+        );
+        assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
+        // 60 s of quiet does not flip it: this is the accepted cost of the ruling.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_065), 60_000),
+            ResumeReading::Ordinary
+        );
+        // Five minutes of quiet: the normal rule reads idle (the caller's
+        // threshold check sees idle time at the five-minute mark).
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_305), 300_000),
+            ResumeReading::Ordinary
+        );
+    }
+
+    #[test]
+    fn real_input_long_after_a_proven_idle_uses_the_five_minute_rule() {
+        let mut tracker = ResumeTracker::default();
+        tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_001), 1_001_000),
+            ResumeReading::Proven
+        );
+        // Still idle at 10 minutes: the counter shows no input since the notice,
+        // so the proven idle holds.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_600), 600_000),
+            ResumeReading::Proven
+        );
+        // Input 600 s after the notice: active under the normal rule.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_601), 0),
+            ResumeReading::Ordinary
+        );
+        // Quiet for 61 s after that input: still active, not idle at 60 s.
+        assert_eq!(
+            tracker.reading(Duration::from_secs(1_662), 61_000),
+            ResumeReading::Ordinary
+        );
+        assert_eq!(tracker.idle_threshold_ms(), USER_ACTIVE_IDLE_THRESHOLD_MS);
     }
 
     #[test]
     fn input_before_the_first_post_resume_read_still_counts_as_activity() {
         let mut tracker = ResumeTracker::default();
         tracker.observe_prepare_for_sleep(false, Some(Duration::from_secs(1_000)));
-        let resume = tracker.observation(Duration::from_secs(1_016));
+        let resume = tracker.reading(Duration::from_secs(1_060), 6_000);
+        assert_eq!(resume, ResumeReading::AwaitingIdle);
         let session = classify_session(
             Some("wayland"),
             Some(true),
@@ -2300,11 +2526,14 @@ mod tests {
             Some(Duration::ZERO),
         )]));
         assert_eq!(
-            tracker.lock().unwrap().observation(Duration::from_secs(8)),
-            ResumeObservation::NotSeen
+            tracker
+                .lock()
+                .unwrap()
+                .reading(Duration::from_secs(8), 8_000),
+            ResumeReading::Ordinary
         );
 
-        let resume = synchronized_resume_observation(
+        let resume = synchronized_resume_reading(
             || {
                 let mut tracker = tracker.lock().unwrap();
                 for (starting, monotonic) in queued.lock().unwrap().drain(..) {
@@ -2313,9 +2542,10 @@ mod tests {
                 Ok(())
             },
             || Some(Duration::from_secs(8)),
+            8_000,
             &tracker,
         );
-        assert_eq!(resume, ResumeObservation::Since(Duration::from_secs(8)));
+        assert_eq!(resume, ResumeReading::Proven);
         let activity = classify_session(
             Some("wayland"),
             Some(true),
@@ -2335,22 +2565,26 @@ mod tests {
             .unwrap()
             .observe_prepare_for_sleep(false, None);
         assert_eq!(
-            tracker.lock().unwrap().observation(Duration::from_secs(8)),
-            ResumeObservation::Unavailable
+            tracker
+                .lock()
+                .unwrap()
+                .reading(Duration::from_secs(8), 8_000),
+            ResumeReading::Unknown
         );
 
         let tracker = Mutex::new(ResumeTracker::default());
         assert_eq!(
-            synchronized_resume_observation(
+            synchronized_resume_reading(
                 || Err(Error::new("barrier failed")),
                 || Some(Duration::from_secs(8)),
+                8_000,
                 &tracker,
             ),
-            ResumeObservation::Unavailable
+            ResumeReading::Unknown
         );
         assert_eq!(
-            synchronized_resume_observation(|| Ok(()), || None, &tracker),
-            ResumeObservation::Unavailable
+            synchronized_resume_reading(|| Ok(()), || None, 8_000, &tracker),
+            ResumeReading::Unknown
         );
     }
 
@@ -2359,7 +2593,7 @@ mod tests {
         struct FakeLogind {
             sessions: Vec<Option<ObservedSession>>,
             idle_time_ms: Option<u64>,
-            resume: ResumeObservation,
+            resume: ResumeReading,
         }
         impl PowerBackend for FakeLogind {
             fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
@@ -2385,7 +2619,7 @@ mod tests {
         let old_input = FakeLogind {
             sessions: vec![gnome_session(false)],
             idle_time_ms: Some(USER_ACTIVE_IDLE_THRESHOLD_MS),
-            resume: ResumeObservation::NotSeen,
+            resume: ResumeReading::Ordinary,
         };
         assert_eq!(old_input.user_activity().user_active, Some(false));
         assert_eq!(
@@ -2396,14 +2630,14 @@ mod tests {
         let recent_input = FakeLogind {
             sessions: vec![gnome_session(false)],
             idle_time_ms: Some(16_870),
-            resume: ResumeObservation::NotSeen,
+            resume: ResumeReading::Ordinary,
         };
         assert_eq!(recent_input.user_activity().user_active, Some(true));
 
         let locked = FakeLogind {
             sessions: vec![gnome_session(true)],
             idle_time_ms: Some(1_000),
-            resume: ResumeObservation::NotSeen,
+            resume: ResumeReading::Ordinary,
         };
         assert_eq!(locked.user_activity().user_active, Some(false));
         assert_eq!(locked.user_activity().source, UserActivitySource::Logind);
@@ -2411,14 +2645,14 @@ mod tests {
         let no_monitor = FakeLogind {
             sessions: vec![gnome_session(false)],
             idle_time_ms: None,
-            resume: ResumeObservation::NotSeen,
+            resume: ResumeReading::Ordinary,
         };
         assert_eq!(no_monitor.user_activity(), UserActivity::unknown());
 
         let failed_read = FakeLogind {
             sessions: vec![None],
             idle_time_ms: Some(1_000),
-            resume: ResumeObservation::NotSeen,
+            resume: ResumeReading::Ordinary,
         };
         assert_eq!(failed_read.user_activity(), UserActivity::unknown());
     }
