@@ -266,9 +266,11 @@ impl Compose {
         flag(&mut args, mode == UpMode::Preserve, "--no-recreate");
         args.extend(options.pull.flag().map(OsString::from));
         let (status, conflict) = self.observe(&args, budget, OP, progress)?;
+        // nerdctl 2.3.1 can leave a container in the name store when recreating
+        // a service. An environment apply limits destructive recovery to
+        // objects verified by its admission inventory. A conflict reported
+        // after that inventory can name an object outside it.
         if !status.success() && self.is_nerdctl() && mode == UpMode::Standalone {
-            // nerdctl 2.3.1 can leave a container in the name store when
-            // recreating a service. Only an exact, owned ID may be cleared.
             if let Some(conflict) = conflict {
                 if self.clear_name_conflict(&conflict, budget)? {
                     let (status, _) = self.observe(&args, budget, OP, progress)?;

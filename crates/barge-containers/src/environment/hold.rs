@@ -1,5 +1,7 @@
 //! Attach an active generation and arm idle GC on the last release.
 
+use std::io;
+
 use super::ops::{held, read, state_error, write};
 use super::{
     Environment, EnvironmentState, Error, HoldGuard, Lifecycle, Retention, Scope, StateGuard,
@@ -34,13 +36,20 @@ impl<'state> Environment<'state> {
         {
             return Err(Error::Refused("environment record is inactive or foreign"));
         }
-        let guard = gate.hold().map_err(state_error("hold environment"))?;
+        let guard = gate.hold().map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                Error::Busy
+            } else {
+                state_error("hold environment")(error)
+            }
+        })?;
         if record.engine.retention == Retention::Held {
             let mut activity = [0u8; 16];
             getrandom::fill(&mut activity).map_err(|error| {
                 state_error("identify environment hold")(std::io::Error::other(error))
             })?;
-            // Fence deferred idle arms as well as timers already on disk.
+            // State adapters can use the activity marker to invalidate a prior idle arm.
+            // Standalone GC observes the latest deadline directly under admission.
             record.engine.idle_reap_activity = Some(activity);
             record.engine.clear_idle_timer();
             write(gate, &record)?;

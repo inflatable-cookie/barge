@@ -327,7 +327,8 @@ records, cooperative holds, reconcile, stop, retirement and idle GC. A caller
 supplies the resolved project, checkout identity, render and backend. Docker
 and nerdctl use the Compose adapter. `RecordStore` keeps standalone state in a
 caller-chosen directory, with one admission lock per project and a separate
-shared hold lock. Observation creates no state. An apply publishes a pending
+shared hold lock. Status checks take admission while probing the hold lock
+and create no state. An apply publishes a pending
 generation before engine work and publishes active only after inspecting the
 result. A caller can ensure and acquire a hold under one admission. Normal
 apply preserves existing IDs. Idle GC checks the current deadline

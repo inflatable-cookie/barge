@@ -11,6 +11,7 @@ use barge_containers::parse::{COMPOSE_PROJECT_LABEL, COMPOSE_SERVICE_LABEL};
 use barge_containers::{BackendId, Error as EngineError};
 
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TOKEN: &str = "0123456789abcdefABCDEF0123456789";
 
 fn deadline() -> Instant {
@@ -48,6 +49,9 @@ impl Fixture {
             rows: RefCell::default(),
             events: RefCell::default(),
             failed_remove: Cell::default(),
+            failed_stop: Cell::default(),
+            new_workload_on_stop: Cell::default(),
+            applied_image: Cell::default(),
             failed_apply: Cell::default(),
             failed_observe: Cell::default(),
             partial_apply: Cell::default(),
@@ -78,6 +82,12 @@ impl Fixture {
             .status)
     }
 
+    fn holds_path(&self) -> std::path::PathBuf {
+        self.store
+            .directory()
+            .join(format!("{}.holds.lock", self.scope.project()))
+    }
+
     fn resource(&self, kind: ResourceKind, name: &str) -> Resource {
         Resource::new(
             kind,
@@ -95,6 +105,9 @@ struct FakeBackend {
     rows: RefCell<Vec<Resource>>,
     events: RefCell<Vec<String>>,
     failed_remove: Cell<bool>,
+    failed_stop: Cell<bool>,
+    new_workload_on_stop: Cell<bool>,
+    applied_image: Cell<Option<&'static str>>,
     failed_apply: Cell<bool>,
     failed_observe: Cell<bool>,
     partial_apply: Cell<bool>,
@@ -139,7 +152,9 @@ impl EnvironmentBackend for FakeBackend {
         }
         let mut rows = self.rows.borrow_mut();
         rows.retain(|row| row.kind != ResourceKind::Container);
-        rows.push(self.container("running"));
+        let mut applied = self.container("running");
+        applied.image = self.applied_image.get().map(str::to_owned);
+        rows.push(applied);
         if self.partial_apply.get() {
             return Err(EngineError::InvalidOutput(
                 "apply failed after creating a container",
@@ -152,10 +167,20 @@ impl EnvironmentBackend for FakeBackend {
         self.events
             .borrow_mut()
             .push(format!("stop {}", resource.name));
-        for row in &mut *self.rows.borrow_mut() {
+        if self.failed_stop.get() {
+            return Err(EngineError::InvalidOutput("engine rejected the stop"));
+        }
+        let mut rows = self.rows.borrow_mut();
+        for row in &mut *rows {
             if row.id == resource.id {
                 row.status = Some("exited".into());
             }
+        }
+        if self.new_workload_on_stop.replace(false) {
+            let mut newcomer = self.container("running");
+            newcomer.id = NEW_ID.to_owned();
+            newcomer.name = "web-2".to_owned();
+            rows.push(newcomer);
         }
         Ok(())
     }
@@ -206,6 +231,11 @@ fn bare_library_creates_reuses_holds_reaps_resumes_and_retires() {
             .busy
     );
     assert_eq!(fixture.status().unwrap(), Status::Healthy);
+    let changed = Desired::new("other-render", &["web"]).unwrap();
+    assert!(matches!(
+        env.ensure(&changed, Retention::Held, ApplyMode::Recreate, deadline()),
+        Err(Error::Busy)
+    ));
     assert_eq!(
         env.stop(deadline()).unwrap().blocked,
         Some(KeepReason::Held)
@@ -277,12 +307,6 @@ fn adopts_a_legacy_record_and_labelled_stack_in_place_while_held() {
     let engine = format!(
         r#"{{"schema":"{schema}","retention":"held","project":"{}"}}"#,
         fixture.scope.project()
-    );
-    assert_eq!(
-        EngineRecord::decode(engine.as_bytes(), schema)
-            .unwrap()
-            .idle_reap_after_epoch_ms,
-        None
     );
     let bytes = format!(
         r#"{{"generation":7,"state":"active","desired":"render-digest","backend":{{"engine":"colima-nerdctl","context":"fixture-profile","source":"driver-default"}},"engine":{engine}}}"#
@@ -529,4 +553,346 @@ fn transition_admission_excludes_new_holds() {
     );
     drop(gate);
     assert!(fixture.environment().unwrap().hold().is_ok());
+}
+
+#[test]
+fn shared_hold_contention_is_busy_and_can_be_retried() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Persistent).unwrap();
+    let env = fixture.environment().unwrap();
+    drop(env.hold().unwrap());
+
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.holds_path())
+        .unwrap();
+    probe.try_lock().unwrap();
+    assert!(matches!(env.hold(), Err(Error::Busy)));
+    assert!(matches!(
+        env.ensure_held(
+            &fixture.desired,
+            Retention::Persistent,
+            ApplyMode::Preserve,
+            deadline()
+        ),
+        Err(Error::Busy)
+    ));
+    probe.unlock().unwrap();
+    assert!(env.hold().is_ok());
+    assert_eq!(fixture.backend.events.borrow().as_slice(), ["apply"]);
+}
+
+#[test]
+fn preserve_refuses_render_drift_on_a_live_stack() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Persistent).unwrap();
+    let env = fixture.environment().unwrap();
+    let changed = Desired::new("other-render", &["web"]).unwrap();
+    let before = fixture.store.read(&fixture.scope).unwrap();
+    assert_eq!(
+        env.reconcile(Some(&changed), deadline()).unwrap().status,
+        Status::Drifted
+    );
+    assert!(matches!(
+        env.ensure(&changed, Retention::Held, ApplyMode::Preserve, deadline()),
+        Err(Error::Refused(
+            "existing environment has a different render"
+        ))
+    ));
+    assert_eq!(fixture.store.read(&fixture.scope).unwrap(), before);
+    assert_eq!(fixture.backend.events.borrow().as_slice(), ["apply"]);
+}
+
+#[test]
+fn preserve_refuses_a_live_orphan_with_different_services() {
+    let fixture = Fixture::new("org.example").unwrap();
+    let mut worker = fixture.backend.container("running");
+    worker
+        .labels
+        .insert(COMPOSE_SERVICE_LABEL.to_owned(), "worker".to_owned());
+    fixture.backend.rows.borrow_mut().push(worker);
+    assert_eq!(fixture.status().unwrap(), Status::Orphaned);
+    assert!(matches!(
+        fixture.ensure(Retention::Held),
+        Err(Error::Refused(
+            "unrecorded live environment has a different service set"
+        ))
+    ));
+    assert_eq!(fixture.store.read(&fixture.scope).unwrap(), None);
+    assert!(fixture.backend.events.borrow().is_empty());
+}
+
+#[test]
+fn apply_refuses_to_attach_when_an_existing_id_changes_image() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.backend.applied_image.set(Some("original-image"));
+    fixture.ensure(Retention::Held).unwrap();
+    let env = fixture.environment().unwrap();
+    let changed = Desired::new("other-render", &["web"]).unwrap();
+    fixture.backend.applied_image.set(Some("changed-image"));
+
+    assert!(matches!(
+        env.ensure(&changed, Retention::Held, ApplyMode::Recreate, deadline()),
+        Err(Error::Refused(
+            "attached workload changed identity during apply"
+        ))
+    ));
+    let pending = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert_eq!(pending.state, Lifecycle::Pending);
+    assert_eq!(pending.desired.as_deref(), Some("render-digest"));
+    assert!(env.hold().is_err());
+}
+
+#[test]
+fn unhealthy_and_starting_workloads_are_drifted() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Persistent).unwrap();
+    let env = fixture.environment().unwrap();
+    for (status, expected) in [
+        ("running (health: starting)", Status::Drifted),
+        ("running (unhealthy)", Status::Drifted),
+        ("running (healthy)", Status::Healthy),
+    ] {
+        fixture.backend.rows.borrow_mut()[0].status = Some(status.into());
+        assert_eq!(
+            env.reconcile(Some(&fixture.desired), deadline())
+                .unwrap()
+                .status,
+            expected,
+            "{status}"
+        );
+        assert_eq!(
+            env.reconcile(None, deadline()).unwrap().status,
+            expected,
+            "{status} without a requested render"
+        );
+    }
+    assert_eq!(fixture.backend.events.borrow().as_slice(), ["apply"]);
+}
+
+#[test]
+fn stop_reports_a_new_live_workload_and_keeps_the_record_pending() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Persistent).unwrap();
+    fixture.backend.new_workload_on_stop.set(true);
+    let env = fixture.environment().unwrap();
+    let stopped = env.stop(deadline()).unwrap();
+
+    assert!(!stopped.ok());
+    assert_eq!(stopped.stopped.len(), 1);
+    assert_eq!(stopped.stopped[0].id, ID);
+    assert_eq!(stopped.remaining().len(), 1);
+    assert_eq!(stopped.remaining()[0].resource.id, NEW_ID);
+    assert!(stopped.remaining()[0].error.contains("new live workload"));
+    assert_eq!(fixture.status().unwrap(), Status::Drifted);
+    assert_eq!(
+        fixture.backend.events.borrow().as_slice(),
+        ["apply", "stop web-1"]
+    );
+    assert_eq!(env.stop(deadline()).unwrap().stopped[0].id, NEW_ID);
+    assert_eq!(fixture.status().unwrap(), Status::Stale);
+}
+
+#[test]
+fn failed_stop_retains_the_backend_cause_and_allows_retry() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Held).unwrap();
+    fixture.backend.failed_stop.set(true);
+    let env = fixture.environment().unwrap();
+    let failed = env.stop(deadline()).unwrap();
+
+    assert!(!failed.ok());
+    assert!(failed.stopped.is_empty());
+    assert_eq!(failed.remaining().len(), 1);
+    assert!(failed.remaining()[0]
+        .error
+        .contains("engine rejected the stop"));
+    assert_eq!(fixture.status().unwrap(), Status::Drifted);
+    fixture.backend.failed_stop.set(false);
+    assert_eq!(env.stop(deadline()).unwrap().stopped.len(), 1);
+    assert_eq!(fixture.status().unwrap(), Status::Stale);
+}
+
+#[test]
+fn legacy_v1_engine_record_without_a_timer_round_trips() {
+    let old = serde_json::json!({
+        "schema": "effigy.environment.v1",
+        "retention": "held",
+        "project": "legacy"
+    });
+    let bytes = serde_json::to_vec(&old).unwrap();
+    let decoded = EngineRecord::decode(&bytes, "effigy.environment.v1").unwrap();
+
+    assert_eq!(
+        decoded,
+        EngineRecord::new("effigy.environment.v1", Retention::Held, "legacy")
+    );
+    assert_eq!(serde_json::to_value(decoded).unwrap(), old);
+    assert!(EngineRecord::decode(&bytes, "other.schema").is_err());
+}
+
+#[test]
+fn gc_reaps_only_the_current_due_timer_and_retention_can_be_promoted() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Held).unwrap();
+    let env = fixture.environment().unwrap();
+    let active = fixture.store.read(&fixture.scope).unwrap().unwrap();
+
+    let mut first = env.hold().unwrap();
+    let activity = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert!(activity.engine.idle_reap_activity.is_some());
+    assert_eq!(activity.engine.idle_reap_after_epoch_ms, None);
+    env.release(&mut first, 100).unwrap();
+    let armed = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert_eq!(armed.generation, active.generation);
+    assert_eq!(armed.state, Lifecycle::Active);
+    assert_eq!(armed.engine.idle_reap_after_epoch_ms, Some(100));
+    assert_eq!(
+        env.gc(99, deadline()).unwrap().blocked,
+        Some(KeepReason::NotDue)
+    );
+
+    let mut second = env.hold().unwrap();
+    let reattached = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert_ne!(
+        reattached.engine.idle_reap_activity,
+        activity.engine.idle_reap_activity
+    );
+    assert_eq!(reattached.engine.idle_reap_after_epoch_ms, None);
+    assert_eq!(
+        env.gc(100, deadline()).unwrap().blocked,
+        Some(KeepReason::Held)
+    );
+    env.release(&mut second, 200).unwrap();
+    assert_eq!(
+        env.gc(100, deadline()).unwrap().blocked,
+        Some(KeepReason::NotDue)
+    );
+    assert_eq!(env.gc(200, deadline()).unwrap().stopped.len(), 1);
+    let stopped = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert_eq!(stopped.state, Lifecycle::Stopped);
+    assert_eq!(stopped.engine.idle_reap_after_epoch_ms, None);
+    assert_eq!(stopped.engine.idle_reap_token, None);
+
+    fixture.ensure(Retention::Held).unwrap();
+    let mut third = env.hold().unwrap();
+    env.release(&mut third, 300).unwrap();
+    assert_eq!(
+        fixture.ensure(Retention::Persistent).unwrap(),
+        BringUp::Reused
+    );
+    assert_eq!(fixture.ensure(Retention::Held).unwrap(), BringUp::Reused);
+    assert_eq!(
+        env.gc(300, deadline()).unwrap().blocked,
+        Some(KeepReason::Persistent)
+    );
+    let persistent = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert_eq!(persistent.engine.retention, Retention::Persistent);
+    assert_eq!(persistent.engine.idle_reap_after_epoch_ms, None);
+    assert_eq!(
+        fixture.backend.events.borrow().as_slice(),
+        ["apply", "stop web-1", "apply"]
+    );
+}
+
+#[test]
+fn unverifiable_holds_block_mutating_operations() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Held).unwrap();
+    // A directory in place of a hold file makes the holder observation fail.
+    std::fs::create_dir(fixture.holds_path()).unwrap();
+    let env = fixture.environment().unwrap();
+    let changed = Desired::new("other-render", &["web"]).unwrap();
+    assert!(matches!(
+        env.ensure(&changed, Retention::Held, ApplyMode::Recreate, deadline()),
+        Err(Error::State { .. })
+    ));
+    assert!(matches!(env.stop(deadline()), Err(Error::State { .. })));
+    assert!(matches!(
+        env.retire(VolumePolicy::Keep, deadline()),
+        Err(Error::State { .. })
+    ));
+    assert!(matches!(
+        env.gc(u64::MAX, deadline()),
+        Err(Error::State { .. })
+    ));
+    assert_eq!(fixture.backend.events.borrow().as_slice(), ["apply"]);
+}
+
+#[test]
+fn inactive_hold_leaves_record_and_hold_state_unchanged() {
+    let fixture = Fixture::new("org.example").unwrap();
+    let env = fixture.environment().unwrap();
+    assert!(matches!(
+        env.hold(),
+        Err(Error::Refused("environment has no active record"))
+    ));
+    assert_eq!(fixture.store.read(&fixture.scope).unwrap(), None);
+    assert!(!fixture.holds_path().exists());
+
+    fixture.ensure(Retention::Held).unwrap();
+    env.stop(deadline()).unwrap();
+    let stopped = fixture.store.read(&fixture.scope).unwrap().unwrap();
+    assert!(matches!(
+        env.hold(),
+        Err(Error::Refused("environment record is inactive or foreign"))
+    ));
+    assert_eq!(fixture.store.read(&fixture.scope).unwrap(), Some(stopped));
+    assert!(!fixture.holds_path().exists());
+
+    fixture.ensure(Retention::Held).unwrap();
+    fixture.backend.rows.borrow_mut().clear();
+    assert_eq!(fixture.status().unwrap(), Status::Stale);
+    let (up, _hold) = env
+        .ensure_held(
+            &fixture.desired,
+            Retention::Held,
+            ApplyMode::Preserve,
+            deadline(),
+        )
+        .unwrap();
+    assert!(matches!(up, BringUp::Applied { .. }));
+    assert_eq!(
+        env.stop(deadline()).unwrap().blocked,
+        Some(KeepReason::Held)
+    );
+}
+
+#[test]
+fn recorded_backend_keeps_its_source_and_an_unknown_engine_refuses_stop() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Persistent).unwrap();
+    let mut gate = fixture.store.try_lock(&fixture.scope).unwrap().unwrap();
+    let mut record = gate.read().unwrap().unwrap();
+    assert_eq!(record.backend.engine, fixture.backend.target.engine);
+    assert_eq!(record.backend.context, "fixture-profile");
+    assert_eq!(record.backend.source, "driver-default");
+    record.backend.engine = "unknown-engine".to_owned();
+    gate.write(&record).unwrap();
+    drop(gate);
+
+    assert_eq!(fixture.status().unwrap(), Status::ForeignHeld);
+    let refused = fixture.environment().unwrap().stop(deadline()).unwrap();
+    assert_eq!(refused.blocked, Some(KeepReason::Foreign));
+    assert_eq!(fixture.backend.events.borrow().as_slice(), ["apply"]);
+}
+
+#[test]
+fn caller_state_directories_isolate_admission_and_holders() {
+    let fixture = Fixture::new("org.example").unwrap();
+    fixture.ensure(Retention::Held).unwrap();
+    let env = fixture.environment().unwrap();
+    let _hold = env.hold().unwrap();
+    let other = RecordStore::new(
+        fixture
+            .store
+            .directory()
+            .with_file_name("other-checkout-state"),
+    );
+
+    assert!(fixture.store.busy(&fixture.scope).unwrap());
+    assert!(!other.busy(&fixture.scope).unwrap());
+    assert_eq!(other.read(&fixture.scope).unwrap(), None);
+    assert!(!other.directory().exists());
 }

@@ -35,7 +35,7 @@ pub enum Label {
     Checkout,
     /// Caller-defined owner.
     Owner,
-    /// Preserve the resource during normal retirement.
+    /// Keep a labelled volume during retirement.
     Persist,
     /// Service name on standalone resources.
     Service,

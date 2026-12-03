@@ -891,3 +891,48 @@ fn environment_compose_requires_the_recorded_docker_context() {
     )
     .is_ok());
 }
+
+#[test]
+fn nerdctl_environment_apply_leaves_late_name_conflicts_for_reconciliation() {
+    use barge_containers::environment::{ApplyMode, ComposeBackend, EnvironmentBackend};
+
+    let fixture = Fixture::new().unwrap();
+    fixture.inspect_row(ID, "demo", "exited").unwrap();
+    fixture.write("id", ID).unwrap();
+    let program = fixture
+        .engine(
+            "nerdctl",
+            r#"
+id=$(/bin/cat "$root/id")
+case "$*" in
+  *' up --detach'|*' up --detach --no-recreate')
+    printf 'name "demo-api-1" is already used by ID "%s"\n' "$id" >&2
+    exit 1
+    ;;
+  "container inspect $id") /bin/cat "$root/inspect" ;;
+  "rm $id") : > "$root/removed" ;;
+  *) exit 90 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Nerdctl::direct().with_program(program),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    let mut up = UpOptions::default();
+    up.detached = true;
+    let backend = ComposeBackend::new(compose, "default", "caller", up, 2, &|_| {}).unwrap();
+
+    for mode in [ApplyMode::Preserve, ApplyMode::Recreate] {
+        assert!(matches!(
+            backend.apply("demo", mode, Instant::now() + TIMEOUT),
+            Err(Error::Failed { status, .. }) if status.code() == Some(1)
+        ));
+    }
+    let calls = fixture.calls().unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert!(!fixture.path("removed").exists());
+}

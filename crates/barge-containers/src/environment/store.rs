@@ -35,6 +35,8 @@ pub trait StateGuard<'state>: Debug {
     fn write(&mut self, record: &EnvironmentRecord) -> io::Result<()>;
 
     /// Create a shared hold that can outlive transition admission.
+    ///
+    /// Return [`io::ErrorKind::WouldBlock`] on contention.
     fn hold(&mut self) -> io::Result<Box<dyn HoldGuard + 'state>>;
 }
 
@@ -122,7 +124,19 @@ impl EnvironmentState for RecordStore {
             return Ok(false);
         };
         let paths = Paths::new(scope);
-        Ok(busy(&dir, &paths.gate)? || busy(&dir, &paths.holds)?)
+        let Some(gate) =
+            record_file::optional(dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR))?
+        else {
+            // Holds are only created after admission exists.
+            return Ok(false);
+        };
+        if !try_exclusive(&dir, &paths.gate, &gate)? {
+            return Ok(true);
+        }
+        // Hold admission across the probe. A status read must not contend on
+        // the hold file while an attach or the last release uses it.
+        let _gate = FileLock(gate);
+        busy(&dir, &paths.holds)
     }
 
     fn try_lock(&self, scope: &Scope) -> io::Result<Option<Box<dyn StateGuard<'_> + '_>>> {

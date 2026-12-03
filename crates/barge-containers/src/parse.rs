@@ -881,6 +881,24 @@ demo-run-1\tExited (0) 1 second ago\t\tdemo-web\t/tmp/demo\tapp\tTrue\n";
     }
 
     #[test]
+    fn inspect_decodes_health_independently_of_lifecycle() {
+        for (health, expected) in [
+            ("starting", ContainerHealth::Starting),
+            ("unhealthy", ContainerHealth::Unhealthy),
+            ("healthy", ContainerHealth::Healthy),
+            ("none", ContainerHealth::Unspecified),
+        ] {
+            let input = format!(
+                r#"[{{"Id":"{FULL_ID}","Name":"/web","State":{{"Status":"running","Running":true,"Health":{{"Status":"{health}"}}}}}}]"#
+            );
+            let inspected = parse_inspected_container(&input, InspectMode::Standard).unwrap();
+            assert!(inspected.running);
+            assert_eq!(inspected.status, "running");
+            assert_eq!(inspected.health, expected, "{health}");
+        }
+    }
+
+    #[test]
     fn nerdctl_2_3_1_never_started_inspect_quirk_is_handled_strictly() {
         let never_started = format!(
             r#"[{{

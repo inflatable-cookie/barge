@@ -45,10 +45,12 @@ pub struct EngineRecord {
     /// Wall-clock deadline after which an idle hold can be reaped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reap_after_epoch_ms: Option<u64>,
-    /// Caller-provided release identity, when present in a prior record.
+    /// Release identity preserved for adapters reading prior records.
+    ///
+    /// Standalone GC reads the current deadline under admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reap_token: Option<String>,
-    /// Caller-provided activity identity, when present in a prior record.
+    /// Activity identity preserved for adapters and refreshed on a held attach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reap_activity: Option<[u8; 16]>,
 }
