@@ -7,7 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use barge::container::{
     ContainerClass, ContainerEndReason, ContainerLeaseOutcome, ContainerLeaseRequest,
@@ -81,6 +81,18 @@ fn local_process_receives_exact_environment_and_stdin() {
     let invocation = transport.prepare(&request).unwrap();
     assert_private_invocation(&request, &invocation);
     assert_private_output(&transport, &request);
+}
+
+#[test]
+fn shell_readonly_environment_names_round_trip() {
+    let mut request = request(&["/usr/bin/printenv", "UID"]);
+    request.env = Environment::from(BTreeMap::from([("UID".to_owned(), SECRET.to_owned())]));
+    let transport = LocalTransport::new();
+    assert_private_invocation(&request, &transport.prepare(&request).unwrap());
+    let output = transport.output(&request).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, format!("{SECRET}\n").as_bytes());
+    assert!(output.stderr.is_empty());
 }
 
 #[test]
@@ -322,6 +334,28 @@ fn deadline_closes_the_group_even_without_polling() {
         Some(libc::SIGKILL)
     );
     assert_group_closed(stdout, leader);
+}
+
+#[test]
+fn completion_before_deadline_is_preserved_for_a_late_poll() {
+    let mut request = request(&["/bin/sh", "-c", "printf done"]);
+    request.timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    let mut process = LocalTransport::new().spawn(&request).unwrap();
+    let mut output = Vec::new();
+    process
+        .take_stdout()
+        .unwrap()
+        .read_to_end(&mut output)
+        .unwrap();
+    assert_eq!(output, b"done");
+    // The pipe closes on exit. Delay the first poll until the deadline has
+    // passed to exercise the watchdog's recorded observation.
+    std::thread::sleep(
+        request.timeout.saturating_sub(started.elapsed()) + Duration::from_millis(50),
+    );
+    assert!(process.try_wait().unwrap().unwrap().success());
+    assert!(process.wait().unwrap().success());
 }
 
 #[test]

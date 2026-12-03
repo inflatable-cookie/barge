@@ -116,7 +116,8 @@ pub trait ProcessTransport {
     fn collect_file(&self, remote: &Path, local: &Path, timeout: Duration) -> Result<(), Error>;
 }
 
-/// Run directly on the local host under the current account.
+/// Run directly on the local host under the current account. Environment
+/// overrides use `python3` on the host's PATH.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct LocalTransport;
@@ -162,35 +163,51 @@ impl ProcessTransport for LocalTransport {
     }
 }
 
-// Read only the framed environment prefix. The suffix keeps command
-// substitution from stripping trailing newlines. The workload inherits the
-// remainder of stdin unchanged.
+// Read exactly the environment frame with unbuffered reads, then pass the
+// remaining stdin to exec. A shell would interpret names such as UID and PPID.
 const ENV_RELAY: &str = r#"
-set +x +v
-if [ -n "$1" ]; then CDPATH= cd -- "$1" >/dev/null || exit 125; fi
-shift
-load_environment() {
-    barge_transport_count=$1
-    shift
-    while [ "$barge_transport_count" -gt 0 ]; do
-        IFS= read -r barge_transport_line || return 125
-        barge_transport_entry=$(printf '%b.' "$barge_transport_line") || return 125
-        set -- "$@" "${barge_transport_entry%.}"
-        barge_transport_count=$((barge_transport_count - 1))
-    done
-    unset barge_transport_line barge_transport_entry barge_transport_count
-    export "$@" 2>/dev/null
-}
-if [ "$1" -gt 0 ]; then load_environment "$1" || exit 125; fi
-shift
-exec "$@"
+import os
+import signal
+import sys
+
+def read_exact(size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(0, min(size - len(data), 65536))
+        if not chunk:
+            raise EOFError
+        data.extend(chunk)
+    return bytes(data)
+
+try:
+    size = int.from_bytes(read_exact(8), "little")
+    frame = read_exact(size)
+    if not frame.endswith(b"\0"):
+        raise ValueError
+    env = os.environb.copy()
+    env.update(entry.split(b"=", 1) for entry in frame[:-1].split(b"\0"))
+    if sys.argv[1]:
+        os.chdir(sys.argv[1])
+    # Restore the defaults CPython changes at startup before replacing it.
+    for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, signal.SIG_DFL)
+    os.execvpe(sys.argv[2], sys.argv[2:], env)
+except (EOFError, OSError, ValueError):
+    sys.stderr.write("barge environment relay failed\n")
+    sys.exit(125)
 "#;
 
+const WORKDIR_RELAY: &str = r#"CDPATH= cd -- "$1" >/dev/null || exit 125; shift; exec "$@""#;
+
 fn append_exec(argv: &mut Vec<OsString>, request: &TransportSpec, workdir: Option<&Path>) {
-    if workdir.is_some() || !request.env.0.is_empty() {
-        argv.extend(["/bin/sh", "-c", ENV_RELAY, "barge-transport"].map(OsString::from));
+    if !request.env.0.is_empty() {
+        argv.extend(["python3", "-I", "-S", "-c", ENV_RELAY].map(OsString::from));
         argv.push(workdir.map_or_else(OsString::new, directory_arg));
-        argv.push(request.env.0.len().to_string().into());
+    } else if let Some(workdir) = workdir {
+        argv.extend(["/bin/sh", "-c", WORKDIR_RELAY, "barge-transport"].map(OsString::from));
+        argv.push(directory_arg(workdir));
     }
     argv.extend(request.argv.iter().cloned());
 }
@@ -215,9 +232,17 @@ fn private_input(request: &TransportSpec) -> io::Result<Option<File>> {
     }
     let mut file = tempfile::tempfile()?;
     let mut writer = BufWriter::new(&mut file);
-    for (key, value) in &request.env.0 {
-        let escaped = value.replace('\\', "\\\\").replace('\n', "\\n");
-        writeln!(writer, "{key}={escaped}")?;
+    if !request.env.0.is_empty() {
+        let size: u64 = request
+            .env
+            .0
+            .iter()
+            .map(|(key, value)| (key.len() + value.len() + 2) as u64)
+            .sum();
+        writer.write_all(&size.to_le_bytes())?;
+        for (key, value) in &request.env.0 {
+            write!(writer, "{key}={value}\0")?;
+        }
     }
     if let Some(bytes) = &request.stdin {
         writer.write_all(bytes)?;

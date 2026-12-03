@@ -39,8 +39,8 @@ impl<'colima> ColimaTransport<'colima> {
         })
     }
 
-    /// Prepare the secret-free client argv and private input. A container
-    /// with an environment override needs a POSIX shell at `/bin/sh`.
+    /// Prepare the secret-free client argv and private input. Environment
+    /// overrides use `python3` on the target's PATH.
     pub fn prepare(&self, request: &TransportSpec) -> Result<Invocation, Error> {
         request.validate()?;
         let stdin = request.stdin.is_some() || !request.env.0.is_empty();

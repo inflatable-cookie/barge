@@ -198,7 +198,7 @@ pub struct Running {
     started: Instant,
     timeout: Duration,
     status: Option<ExitStatus>,
-    watchdog: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    watchdog: Option<DeadlineWatchdog>,
     group_closed: bool,
 }
 
@@ -236,12 +236,24 @@ impl Running {
         if let Some(status) = self.status {
             return Ok(Some(status));
         }
-        if self.started.elapsed() >= self.timeout {
-            self.kill_group();
-            return Err(Error::Deadline(self.operation));
+        let status = self.peek_status()?;
+        if self.started.elapsed() < self.timeout {
+            self.status = status;
+            return Ok(status);
         }
-        self.status = self.peek_status()?;
-        Ok(self.status)
+        // The watchdog may already have killed the leader. Its observation
+        // at the deadline distinguishes that exit from an earlier completion.
+        let status = if let Some(watchdog) = self.watchdog.take() {
+            watchdog.finish().map_err(|source| self.io(source))?
+        } else {
+            status
+        };
+        if status.is_some() {
+            self.status = status;
+            return Ok(status);
+        }
+        self.kill_group();
+        Err(Error::Deadline(self.operation))
     }
 
     /// Wait to completion or deadline. Pipes taken with `spawn` must be drained
@@ -279,9 +291,8 @@ impl Running {
         if self.group_closed {
             return;
         }
-        if let Some((cancel, watchdog)) = self.watchdog.take() {
-            let _ = cancel.send(());
-            let _ = watchdog.join();
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.cancel();
         }
         let _ = self.signal(Signal::Kill);
         self.status = self.child.wait().ok();
@@ -290,43 +301,76 @@ impl Running {
 
     fn arm_deadline(&mut self) -> Result<(), Error> {
         let pgid = self.child.id();
-        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        let started = self.started;
+        let timeout = self.timeout;
         let (cancel, receiver) = mpsc::channel();
-        let watchdog = thread::Builder::new()
+        let thread = thread::Builder::new()
             .spawn(move || {
+                let remaining = timeout.saturating_sub(started.elapsed());
                 if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let status = peek_status(pgid);
+                    // Kill any stragglers even when the leader already exited.
                     let _ = signal_group(pgid, Signal::Kill);
+                    status
+                } else {
+                    Ok(None)
                 }
             })
-            .map_err(|source| Error::Io {
-                operation: self.operation,
-                source,
-            })?;
-        self.watchdog = Some((cancel, watchdog));
+            .map_err(|source| self.io(source))?;
+        self.watchdog = Some(DeadlineWatchdog { cancel, thread });
         Ok(())
     }
 
     fn peek_status(&self) -> Result<Option<ExitStatus>, Error> {
+        peek_status(self.child.id()).map_err(|source| self.io(source))
+    }
+
+    fn io(&self, source: io::Error) -> Error {
+        Error::Io {
+            operation: self.operation,
+            source,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeadlineWatchdog {
+    cancel: mpsc::Sender<()>,
+    thread: JoinHandle<io::Result<Option<ExitStatus>>>,
+}
+
+impl DeadlineWatchdog {
+    fn finish(self) -> io::Result<Option<ExitStatus>> {
+        // Keep the cancellation channel open while the deadline is processed.
+        let result = self.thread.join();
+        drop(self.cancel);
+        result.map_err(|_| io::Error::other("process deadline watchdog failed"))?
+    }
+
+    fn cancel(self) {
+        let _ = self.cancel.send(());
+        let _ = self.thread.join();
+    }
+}
+
+fn peek_status(id: u32) -> io::Result<Option<ExitStatus>> {
+    loop {
         // SAFETY: waitid only writes to the provided siginfo. WNOWAIT keeps
         // the child waitable so its PID cannot be reused before group teardown.
         let raw = unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
             if libc::waitid(
                 libc::P_PID,
-                self.child.id() as libc::id_t,
+                id as libc::id_t,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             ) != 0
             {
                 let source = io::Error::last_os_error();
-                return if source.kind() == io::ErrorKind::Interrupted {
-                    Ok(None)
-                } else {
-                    Err(Error::Io {
-                        operation: self.operation,
-                        source,
-                    })
-                };
+                if source.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(source);
             }
             if info.si_pid() == 0 {
                 return Ok(None);
@@ -338,7 +382,7 @@ impl Running {
                 _ => status,
             }
         };
-        Ok(Some(ExitStatus::from_raw(raw)))
+        return Ok(Some(ExitStatus::from_raw(raw)));
     }
 }
 
