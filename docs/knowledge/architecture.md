@@ -305,9 +305,11 @@ orphan sweeps behind advisory sweep locks under `<state_dir>/container-sweep-loc
 The `health` module runs one TCP, HTTP or command probe per call, and
 `health::readiness` repeats a probe under a total budget with cancellation and
 progress callbacks. Callers pass typed specs. Every attempt finishes within its
-timeout. Host names resolve on one process-wide thread with one lookup in
-flight, so a stalled resolver keeps that thread and later host-name attempts
-report `ResolverBusy` until it returns; IP literals never reach the resolver.
+timeout. Host names resolve on a helper thread per pending lookup, and
+attempts for one name share that lookup, so a stalled name blocks only itself.
+At most 16 lookups are pending; beyond that a new name reports `ResolverBusy`.
+A stalled system lookup cannot be cancelled, so its thread lives until the
+resolver returns. IP literals never reach the resolver.
 Diagnostics show no HTTP request target unless the caller labels the probe. Command probes run only on the local host, whose client group
 ends at the deadline; remote transports are refused until they can end guest
 processes. Command output is discarded, not captured, and HTTP bodies are never

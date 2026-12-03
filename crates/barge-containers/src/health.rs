@@ -4,13 +4,15 @@
 //! HTTP endpoint with the statuses it accepts, or a command run on the local
 //! host. This module executes one attempt at a time and reports what it
 //! observed. Every attempt finishes within its own timeout. Host names resolve
-//! on one helper thread for the whole process, with one request in flight; an
-//! attempt that finds it busy fails at once instead of queueing. IP literals
-//! never reach the resolver. Command output is discarded without being
-//! captured, and HTTP bodies are never read.
+//! on a helper thread per distinct pending lookup, so one stalled host never
+//! blocks another, and concurrent attempts for one host share one lookup. At
+//! most a fixed number of lookups are pending at once. IP literals never reach
+//! the resolver. Command output is discarded without being captured, and HTTP
+//! bodies are never read.
 //!
-//! A resolver that stalls keeps that one thread until the system resolver
-//! returns, and until then host-name attempts report `ResolverBusy`.
+//! A system lookup that stalls cannot be cancelled, so its thread lives until
+//! the resolver returns. The pending cap bounds how many such threads can
+//! exist; while the cap is full, a new host reports `ResolverBusy`.
 
 pub mod readiness;
 
@@ -18,14 +20,14 @@ pub use readiness::{
     wait_until_ready, ReadinessBudget, ReadinessConfig, ReadinessOutcome, ReadinessProgress,
 };
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -213,8 +215,8 @@ pub enum ProbeFailure {
     Unreachable,
     /// The attempt ran past its timeout.
     TimedOut,
-    /// Name resolution was still busy with an earlier request, so this attempt
-    /// did not start one. The attempt returned at once.
+    /// Too many host-name lookups are still outstanding, so this attempt did
+    /// not start one. The attempt returned at once.
     ResolverBusy,
     /// The peer sent no complete HTTP status line before it closed, or sent
     /// something that is not one.
@@ -231,9 +233,7 @@ impl fmt::Display for ProbeFailure {
         match self {
             Self::Unreachable => f.write_str("no connection could be made"),
             Self::TimedOut => f.write_str("the attempt ran past its timeout"),
-            Self::ResolverBusy => {
-                f.write_str("name resolution is still busy with an earlier request")
-            }
+            Self::ResolverBusy => f.write_str("too many name lookups are still outstanding"),
             Self::NoStatusLine => f.write_str("the peer sent no complete HTTP status line"),
             Self::CommandFailed { code: Some(code) } => {
                 write!(f, "the command exited with status {code}")
@@ -444,49 +444,56 @@ fn probe_exec<T: CommandProbeTransport + ?Sized>(
     }
 }
 
-/// One name lookup handed to the resolver thread.
-struct ResolveJob {
-    resolver: Resolver,
-    host: String,
-    port: u16,
-    reply: mpsc::SyncSender<io::Result<Vec<SocketAddr>>>,
+/// The most host-name lookups that may be pending at once. A system lookup that
+/// has stalled holds its thread, so this bounds how many threads a stalled
+/// resolver can hold.
+const MAX_PENDING_LOOKUPS: usize = 16;
+
+/// Identifies one pending lookup: the name, the port and the resolver. The
+/// resolver is part of the key so two resolvers never share an answer.
+type LookupKey = (String, u16, usize);
+
+/// One host-name lookup, shared by every attempt waiting on it. The first
+/// attempt starts it; later attempts for the same key wait for its answer.
+#[derive(Default)]
+struct Lookup {
+    answer: Mutex<Option<Result<Vec<SocketAddr>, ProbeFailure>>>,
+    ready: Condvar,
 }
 
-/// Set while the resolver thread owes an answer. A new host-name lookup starts
-/// only when this is clear, so at most one lookup is outstanding for the
-/// process, however many attempts have timed out on it.
-static RESOLVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+impl Lookup {
+    fn publish(&self, result: Result<Vec<SocketAddr>, ProbeFailure>) {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        *answer = Some(result);
+        self.ready.notify_all();
+    }
 
-/// The one resolver thread, started on first use. `None` when it could not be
-/// started, in which case host names are unreachable.
-static RESOLVER_THREAD: OnceLock<Option<mpsc::Sender<ResolveJob>>> = OnceLock::new();
-
-fn resolver_thread() -> Option<&'static mpsc::Sender<ResolveJob>> {
-    RESOLVER_THREAD
-        .get_or_init(|| {
-            let (sender, jobs) = mpsc::channel::<ResolveJob>();
-            thread::Builder::new()
-                .name("barge-health-resolve".to_owned())
-                .spawn(move || {
-                    for job in jobs {
-                        // A resolver that panics answers with an error rather than
-                        // leaving the flag set for good.
-                        let result =
-                            catch_unwind(AssertUnwindSafe(|| (job.resolver)(&job.host, job.port)))
-                                .unwrap_or_else(|_| Err(io::Error::other("resolver panicked")));
-                        RESOLVE_IN_FLIGHT.store(false, Ordering::Release);
-                        let _ = job.reply.send(result);
-                    }
-                })
-                .ok()?;
-            Some(sender)
-        })
-        .as_ref()
+    /// Wait for the answer, or for `timeout` to pass. `None` means the timeout
+    /// ended first.
+    fn wait(&self, deadline: Instant) -> Option<Result<Vec<SocketAddr>, ProbeFailure>> {
+        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(result) = answer.as_ref() {
+                return Some(result.clone());
+            }
+            let left = remaining(deadline)?;
+            let (guard, _) = self
+                .ready
+                .wait_timeout(answer, left)
+                .unwrap_or_else(PoisonError::into_inner);
+            answer = guard;
+        }
+    }
 }
+
+/// Every pending lookup, keyed by what it resolves.
+static LOOKUPS: LazyLock<Mutex<HashMap<LookupKey, Arc<Lookup>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Resolve `host` within the attempt's deadline. An IP literal is never looked
-/// up. A host name goes to the shared resolver thread; if that thread is still
-/// on an earlier lookup, this returns `ResolverBusy` at once and starts nothing.
+/// up. Otherwise the attempt joins a pending lookup for the same name, or
+/// starts one on its own thread if none is pending. It waits no longer than its
+/// own deadline, so a stalled lookup ends only the attempts waiting on it.
 fn resolve(
     resolver: Resolver,
     host: &str,
@@ -496,32 +503,51 @@ fn resolve(
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
-    let thread = resolver_thread().ok_or(ProbeFailure::Unreachable)?;
-    if RESOLVE_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err(ProbeFailure::ResolverBusy);
-    }
-    let (reply, answer) = mpsc::sync_channel(1);
-    let job = ResolveJob {
-        resolver,
-        host: host.to_owned(),
-        port,
-        reply,
+    remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
+    let key: LookupKey = (host.to_owned(), port, resolver as usize);
+    let lookup = {
+        let mut pending = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = pending.get(&key) {
+            Arc::clone(existing)
+        } else {
+            if pending.len() >= MAX_PENDING_LOOKUPS {
+                return Err(ProbeFailure::ResolverBusy);
+            }
+            let lookup = Arc::new(Lookup::default());
+            pending.insert(key.clone(), Arc::clone(&lookup));
+            let thread_lookup = Arc::clone(&lookup);
+            let thread_key = key.clone();
+            let host = host.to_owned();
+            let started = thread::Builder::new()
+                .name("barge-health-resolve".to_owned())
+                .spawn(move || {
+                    let result = match catch_unwind(AssertUnwindSafe(|| resolver(&host, port))) {
+                        Ok(Ok(addresses)) => Ok(addresses),
+                        Ok(Err(_)) | Err(_) => Err(ProbeFailure::Unreachable),
+                    };
+                    // Remove the entry before publishing, so a later attempt
+                    // starts a fresh lookup instead of reading this one.
+                    LOOKUPS
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&thread_key);
+                    thread_lookup.publish(result);
+                });
+            if started.is_err() {
+                pending.remove(&key);
+                return Err(ProbeFailure::Unreachable);
+            }
+            lookup
+        }
     };
-    if thread.send(job).is_err() {
-        RESOLVE_IN_FLIGHT.store(false, Ordering::Release);
-        return Err(ProbeFailure::Unreachable);
-    }
-    match answer.recv_timeout(remaining) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(ProbeFailure::Unreachable),
-        // The lookup keeps the flag until it returns, so the next host-name
-        // attempt reports `ResolverBusy` instead of starting another.
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(ProbeFailure::TimedOut),
-    }
+    lookup.wait(deadline).unwrap_or(Err(ProbeFailure::TimedOut))
+}
+
+/// The number of host-name lookups still pending. Tests use it to confirm a
+/// resolver is idle before the next test starts.
+#[cfg(test)]
+pub(crate) fn pending_lookups() -> usize {
+    LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner).len()
 }
 
 /// Connect to the first reachable address, sharing one deadline across

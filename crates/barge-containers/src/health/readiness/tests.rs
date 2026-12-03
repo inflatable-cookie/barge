@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::health::sealed::Sealed;
-use crate::health::tests::{silent_server, stalled_resolve};
+use crate::health::tests::{resolver_sandbox, silent_server, stalled_resolve};
 use crate::health::{CommandProbeTransport, HttpStatus, ProbeKind};
 use crate::transport::{LocalTransport, TransportSpec};
 use crate::{Environment, Error};
@@ -234,6 +234,7 @@ fn cancellation_set_during_progress_wins_over_a_passing_attempt() {
 
 #[test]
 fn a_stalled_resolver_is_bounded_by_the_wait_budget() {
+    let _sandbox = resolver_sandbox();
     let config = ReadinessConfig {
         probe: HealthProbe::new(
             ProbeKind::Tcp {

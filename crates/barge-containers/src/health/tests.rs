@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -372,12 +373,47 @@ fn a_probe_describes_its_target_without_query_arguments_or_secrets() {
 /// A resolver that outlives any probe deadline used here. The attempt must
 /// return on time regardless; this thread is left to finish on its own.
 pub(crate) fn stalled_resolve(_host: &str, _port: u16) -> io::Result<Vec<SocketAddr>> {
-    thread::sleep(Duration::from_secs(2));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !RESOLVER_GATE.load(Ordering::SeqCst) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
     Ok(Vec::new())
+}
+
+/// Holds stalled lookups until a sandbox ends, or five seconds pass.
+static RESOLVER_GATE: AtomicBool = AtomicBool::new(false);
+
+/// Serialises the tests that use the shared resolver, so one test's stalled
+/// lookups never occupy the pending cap during another.
+static RESOLVER_TESTS: Mutex<()> = Mutex::new(());
+
+/// Exclusive use of the shared resolver for one test. Dropping it releases any
+/// stalled lookups and waits until none remain pending.
+pub(crate) struct ResolverSandbox {
+    _guard: MutexGuard<'static, ()>,
+}
+
+pub(crate) fn resolver_sandbox() -> ResolverSandbox {
+    let guard = RESOLVER_TESTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    RESOLVER_GATE.store(false, Ordering::SeqCst);
+    ResolverSandbox { _guard: guard }
+}
+
+impl Drop for ResolverSandbox {
+    fn drop(&mut self) {
+        RESOLVER_GATE.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(5);
+        while pending_lookups() > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]
 fn a_stalled_resolver_cannot_hold_an_attempt_past_its_timeout() {
+    let _sandbox = resolver_sandbox();
     let kinds = [
         ProbeKind::Tcp {
             host: "stalled.test".to_owned(),
@@ -501,16 +537,138 @@ fn debug_output_of_every_public_wrapper_redacts_targets_and_values() {
 
 #[test]
 fn repeated_stalled_attempts_each_return_on_their_own_deadline() {
-    // Each attempt waits at most its 50ms timeout, and attempts that find the
-    // resolver still busy return at once. The resolver thread is shared, so
-    // no attempt adds a thread or a queued lookup.
+    let _sandbox = resolver_sandbox();
+    // Attempts for one stalled host share its lookup, so each waits only its
+    // own 50ms timeout and none starts a second thread.
     let started = Instant::now();
-    let mut busy = 0;
     for _ in 0..25 {
         let attempt = Instant::now();
         let outcome = run_attempt(
             &ProbeKind::Tcp {
-                host: "stalled.test".to_owned(),
+                host: "stalled-repeat.test".to_owned(),
+                port: 80,
+            },
+            Duration::from_millis(50),
+            &LocalTransport::new(),
+            stalled_resolve,
+        )
+        .expect("valid probe");
+        assert_eq!(outcome, ProbeOutcome::NotReady(ProbeFailure::TimedOut));
+        assert!(
+            attempt.elapsed() < Duration::from_millis(500),
+            "one stalled attempt returned on its deadline: {:?}",
+            attempt.elapsed()
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "all attempts returned promptly: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A resolver that answers at once with loopback, for a host name a test can
+/// reach.
+fn healthy_resolve(_host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+}
+
+#[test]
+fn a_stalled_lookup_does_not_block_an_unrelated_healthy_host() {
+    let _sandbox = resolver_sandbox();
+    let stalled = thread::spawn(|| {
+        run_attempt(
+            &ProbeKind::Tcp {
+                host: "stalled-unrelated.test".to_owned(),
+                port: 80,
+            },
+            Duration::from_millis(100),
+            &LocalTransport::new(),
+            stalled_resolve,
+        )
+    });
+    // Start the stalled lookup first, then prove a different healthy host still
+    // resolves and connects while that lookup is outstanding.
+    thread::sleep(Duration::from_millis(20));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let started = Instant::now();
+    let outcome = run_attempt(
+        &ProbeKind::Tcp {
+            host: "healthy-unrelated.test".to_owned(),
+            port,
+        },
+        Duration::from_secs(1),
+        &LocalTransport::new(),
+        healthy_resolve,
+    )
+    .expect("valid probe");
+    assert_eq!(outcome, ProbeOutcome::Ready);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the healthy host did not wait on the stalled lookup: {:?}",
+        started.elapsed()
+    );
+    let stalled_outcome = stalled.join().expect("stalled attempt thread");
+    assert_eq!(
+        stalled_outcome.expect("valid probe"),
+        ProbeOutcome::NotReady(ProbeFailure::TimedOut)
+    );
+}
+
+static SLOW_LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A resolver that takes a moment and counts its calls, for the shared-lookup
+/// test.
+fn slow_resolve(_host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    SLOW_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(500));
+    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+}
+
+#[test]
+fn concurrent_attempts_for_one_host_share_a_single_lookup() {
+    let _sandbox = resolver_sandbox();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            thread::spawn(move || {
+                run_attempt(
+                    &ProbeKind::Tcp {
+                        host: "shared-lookup.test".to_owned(),
+                        port,
+                    },
+                    Duration::from_secs(3),
+                    &LocalTransport::new(),
+                    slow_resolve,
+                )
+            })
+        })
+        .collect();
+    for worker in workers {
+        let outcome = worker.join().expect("attempt thread").expect("valid probe");
+        assert_eq!(outcome, ProbeOutcome::Ready);
+    }
+    assert_eq!(
+        SLOW_LOOKUPS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "four concurrent attempts made one lookup"
+    );
+}
+
+#[test]
+fn distinct_stalled_hosts_are_capped_so_resolver_threads_stay_bounded() {
+    let _sandbox = resolver_sandbox();
+    // Forty distinct stalled hosts exceed the pending cap, so some attempts
+    // must return ResolverBusy at once instead of starting another thread.
+    let started = Instant::now();
+    let mut busy = 0;
+    for index in 0..40 {
+        let attempt = Instant::now();
+        let outcome = run_attempt(
+            &ProbeKind::Tcp {
+                host: format!("cap-{index}.stalled.test"),
                 port: 80,
             },
             Duration::from_millis(50),
@@ -525,14 +683,14 @@ fn repeated_stalled_attempts_each_return_on_their_own_deadline() {
         }
         assert!(
             attempt.elapsed() < Duration::from_millis(500),
-            "one stalled attempt returned on its deadline: {:?}",
+            "one attempt returned on its deadline: {:?}",
             attempt.elapsed()
         );
     }
-    assert!(busy >= 1, "later attempts found the resolver busy");
+    assert!(busy >= 1, "the pending cap refused a new lookup");
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "all attempts returned promptly: {:?}",
+        "every attempt returned promptly: {:?}",
         started.elapsed()
     );
 }
