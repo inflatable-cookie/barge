@@ -3,6 +3,7 @@
 pub mod backend;
 mod cli_support;
 pub mod colima;
+pub mod compose;
 pub mod docker;
 pub mod health;
 pub mod leases;

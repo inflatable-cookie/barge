@@ -192,7 +192,7 @@ impl Docker {
             .map_err(|_| Error::InvalidOutput("Docker returned an invalid container listing row"))
     }
 
-    fn base_command(&self) -> Result<Command, Error> {
+    pub(crate) fn base_command(&self) -> Result<Command, Error> {
         if self.program.as_os_str().is_empty() || has_nul(self.program.as_os_str()) {
             return Err(Error::InvalidSpec("invalid Docker executable path"));
         }

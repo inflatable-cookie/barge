@@ -275,6 +275,9 @@ Oxide consumers have no dependency on it. Barged supplies mount selection,
 credentials and run lifecycle policy, including verification that cancelled
 containers are gone.
 
+The `compose` module runs caller-supplied Compose files on Docker and nerdctl,
+with typed progress and inventory, bounded exec, managed stop and retained-resource removal.
+
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the
 `colima start`, `status` and `stop` argv, drift and mount reads, cooperative

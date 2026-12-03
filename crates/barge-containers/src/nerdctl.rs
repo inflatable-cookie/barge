@@ -26,6 +26,7 @@ use crate::parse::{
     parse_container_rows, parse_inspected_container, parse_inspected_containers, ContainerRow,
     InspectMode, InspectedContainer, PS_ROW_FORMAT,
 };
+use crate::transport::{ColimaTransport, TransportSpec};
 use crate::{ContainerFilter, ContainerSpec, Engine, Error, Invocation};
 
 /// containerd refuses one label when `len(key) + len(value)` exceeds 4096 bytes
@@ -420,6 +421,29 @@ impl Nerdctl {
         )?;
         parse_container_rows(&stdout)
             .map_err(|_| Error::InvalidOutput("nerdctl returned an invalid container listing row"))
+    }
+
+    pub(crate) fn prepare_compose_command(
+        &self,
+        mut request: TransportSpec,
+    ) -> Result<Invocation, Error> {
+        if let NerdctlTransport::Colima { colima, profile } = &self.transport {
+            // Colima's nerdctl wrapper forwards some host variables as sudo
+            // argv and drops the rest. Run the same rootful engine through
+            // the VM transport, which sends overrides on private stdin.
+            request.argv.insert(0, OsString::from("nerdctl"));
+            request.user = Some("root".to_owned());
+            return ColimaTransport::new(colima, profile, None)?.prepare(&request);
+        }
+        let mut command = self.base_command()?;
+        command
+            .args(&request.argv)
+            .envs(&request.env.0)
+            .env("SSH_ASKPASS_REQUIRE", "never");
+        if let Some(dir) = request.workdir {
+            command.current_dir(dir);
+        }
+        Ok(Invocation::new(command, request.operation, request.timeout))
     }
 
     fn base_command(&self) -> Result<Command, Error> {
