@@ -1,9 +1,10 @@
-//! Container engines, Colima lifecycle, process transport, mount specs, and lease coordination.
+//! Container engines, Colima lifecycle, process transport, mount specs, lease coordination, and health probes.
 
 pub mod backend;
 mod cli_support;
 pub mod colima;
 pub mod docker;
+pub mod health;
 pub mod leases;
 pub mod mount_spec;
 pub mod nerdctl;

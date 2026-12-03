@@ -1,0 +1,1 @@
+Add TCP, HTTP and local command health probes with bounded readiness waits to `barge-containers::health`, ported from Effigy with typed specs. TCP and HTTP hosts must be an IP address or `localhost`; callers resolve other names before building a probe.
