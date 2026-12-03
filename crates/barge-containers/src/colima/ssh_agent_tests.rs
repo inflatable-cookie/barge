@@ -616,6 +616,8 @@ fn mounting_workload_refuses_when_the_repair_cannot_run() {
             Err(ColimaError::CommandFailed {
                 operation: "colima SSH-agent symlink repair",
                 code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
             })
         },
         ColimaAdviceMode::Automated,

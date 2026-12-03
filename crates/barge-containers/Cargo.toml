@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 description = "Container engine mechanics for Barge consumers"
 
+[features]
+testing = []
+
 [dependencies]
 barge.workspace = true
 libc.workspace = true

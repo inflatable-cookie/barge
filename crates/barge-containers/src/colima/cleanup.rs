@@ -12,10 +12,36 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{colima_profile_force_stop_advice, ColimaAdviceMode};
+use super::{colima_profile_force_stop_advice_for, ColimaAdviceMode};
 
 #[cfg(target_os = "macos")]
 pub(super) use macos::{process_executable, Host};
+
+// Test-only fake hosts cannot inspect macOS processes. Refuse any pidfile
+// rather than claiming a real process is absent or signalling it.
+#[cfg(all(not(target_os = "macos"), any(test, feature = "testing")))]
+pub(super) struct Host;
+#[cfg(all(not(target_os = "macos"), any(test, feature = "testing")))]
+impl Processes for Host {
+    fn start_time(&mut self, _pid: libc::pid_t) -> io::Result<Option<ProcessStart>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host process inspection unavailable",
+        ))
+    }
+    fn command(&mut self, _pid: libc::pid_t) -> io::Result<ProcessCommand> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host process inspection unavailable",
+        ))
+    }
+    fn kill(&mut self, _pid: libc::pid_t) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host process signalling unavailable",
+        ))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct PidFile {
@@ -248,11 +274,12 @@ pub(super) fn terminate(
     profile: &str,
     graceful_ok: bool,
     advice_mode: ColimaAdviceMode,
+    caller: &str,
 ) -> Result<Vec<String>, String> {
     cleanup(processes, instance, graceful_ok).map_err(|error| {
         format!(
             "{error}\n{} External limactl shell and SSH processes are not signalled.",
-            colima_profile_force_stop_advice(profile, advice_mode)
+            colima_profile_force_stop_advice_for(caller, profile, advice_mode)
         )
     })
 }

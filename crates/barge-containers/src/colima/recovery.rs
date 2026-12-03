@@ -2,22 +2,22 @@
 
 use super::{Colima, ColimaAdviceMode, ColimaError};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use std::path::{self, Path};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use super::cleanup::{self, Host};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use super::runtime::{run_capture_raw, CapturedCommandFailure, RawRunError};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use super::{colima_output_looks_like_runtime_state_loss, parse_colima_running};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use super::{
-    colima_profile_force_stop_advice, non_empty, validate_profile_name, COLIMA_START_TIMEOUT,
+    colima_profile_force_stop_advice_for, non_empty, validate_profile_name, COLIMA_START_TIMEOUT,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 use crate::Error;
 
 /// A phase reported just before an explicit Colima recovery or reset enters it.
@@ -92,7 +92,7 @@ impl Colima {
         self.recover_or_reset_profile(profile, Action::Reset, advice_mode, progress)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", test, feature = "testing")))]
     fn recover_or_reset_profile(
         &self,
         _profile: &str,
@@ -105,7 +105,7 @@ impl Colima {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test, feature = "testing"))]
     fn recover_or_reset_profile(
         &self,
         profile: &str,
@@ -113,11 +113,14 @@ impl Colima {
         advice_mode: ColimaAdviceMode,
         progress: ColimaRecoveryProgress<'_>,
     ) -> Result<ColimaRecoveryReport, ColimaError> {
-        validate_profile_name(profile)?;
         let operation = "Colima profile recovery";
+        super::runtime::require_macos_host(self.host_os(), operation)?;
+        validate_profile_name(profile)?;
         self.require_managed(profile, operation)?;
         let instance_name = lima_instance_name(profile)?;
-        self.require_colima_home(operation)?;
+        if action == Action::Reset || self.home().exists() {
+            self.require_colima_home(operation)?;
+        }
         let _lock = self.exclusive_profile_lock(profile, operation)?;
         let home = absolute_home(self.home())?;
         // Resolve both homes once so status, restart (with its neutral cwd)
@@ -129,6 +132,17 @@ impl Colima {
             .unwrap_or_else(|| home.join("_lima"));
         let lima_home = absolute_home(&lima_home)?;
         let instance = lima_home.join(instance_name);
+        if !home.is_dir() {
+            match std::fs::symlink_metadata(&instance) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(ColimaError::Refused {
+                    operation,
+                    message:
+                        "Colima home is missing but the Lima instance exists or cannot be inspected"
+                            .to_owned(),
+                }),
+            }
+        }
         let mut colima = self.clone().with_lima_home(lima_home);
         colima.home = home;
 
@@ -138,14 +152,16 @@ impl Colima {
                 format!("[check] resetting Colima profile `{profile}` to a fully stopped state")
             }
         }];
-        colima.stop_and_clean(
-            profile,
-            &instance,
-            action,
-            advice_mode,
-            progress,
-            &mut steps,
-        )?;
+        if colima.home().is_dir() {
+            colima.stop_and_clean(
+                profile,
+                &instance,
+                action,
+                advice_mode,
+                progress,
+                &mut steps,
+            )?;
+        }
         if action == Action::Recover {
             match colima.restart_and_verify(profile, progress, &mut steps) {
                 Ok(()) => {}
@@ -166,9 +182,9 @@ impl Colima {
                     )?;
                     colima
                         .restart_and_verify(profile, progress, &mut steps)
-                        .map_err(RawRunError::into_redacted)?;
+                        .map_err(RawRunError::into_public_error)?;
                 }
-                Err(error) => return Err(error.into_redacted()),
+                Err(error) => return Err(error.into_public_error()),
             }
         }
         Ok(ColimaRecoveryReport {
@@ -178,7 +194,7 @@ impl Colima {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 impl Colima {
     fn stop_and_clean(
         &self,
@@ -202,11 +218,18 @@ impl Colima {
         };
 
         progress(ColimaRecoveryPhase::TerminatingProcesses);
-        let cleaned = cleanup::terminate(&mut Host, instance, profile, graceful_ok, advice_mode)
-            .map_err(|error| ColimaError::Refused {
-                operation: "Colima profile pidfile cleanup",
-                message: format!("{}\n{error}", steps.join("\n")),
-            })?;
+        let cleaned = cleanup::terminate(
+            &mut Host,
+            instance,
+            profile,
+            graceful_ok,
+            advice_mode,
+            self.caller_name(),
+        )
+        .map_err(|error| ColimaError::Refused {
+            operation: "Colima profile pidfile cleanup",
+            message: format!("{}\n{error}", steps.join("\n")),
+        })?;
         steps.extend(cleaned);
 
         progress(ColimaRecoveryPhase::VerifyingStopped);
@@ -236,7 +259,7 @@ impl Colima {
             message: format!(
                 "{}\n{reason}; refusing to proceed. {}",
                 steps.join("\n"),
-                colima_profile_force_stop_advice(profile, advice_mode),
+                colima_profile_force_stop_advice_for(self.caller_name(), profile, advice_mode),
             ),
         })
     }
@@ -323,7 +346,7 @@ impl Colima {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StopStatus {
     Running,
@@ -331,7 +354,7 @@ enum StopStatus {
     EmptyRuntime,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 fn classify_stop_status(success: bool, stdout: &str, stderr: &str) -> Option<StopStatus> {
     if colima_output_looks_like_runtime_state_loss(stdout, stderr) {
         Some(StopStatus::EmptyRuntime)
@@ -347,7 +370,7 @@ fn classify_stop_status(success: bool, stdout: &str, stderr: &str) -> Option<Sto
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 fn lima_instance_name(profile: &str) -> Result<String, ColimaError> {
     // Colima normalizes these aliases before choosing the instance and
     // colima.yaml. Require its canonical name so the declared profile and
@@ -372,7 +395,7 @@ fn lima_instance_name(profile: &str) -> Result<String, ColimaError> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test, feature = "testing"))]
 fn absolute_home(home: &Path) -> Result<std::path::PathBuf, ColimaError> {
     path::absolute(home).map_err(|source| {
         Error::Io {

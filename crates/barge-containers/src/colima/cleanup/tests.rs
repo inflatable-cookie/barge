@@ -226,6 +226,7 @@ fn interactive_refusal_names_manual_force_stop_and_verification() {
         "dev",
         false,
         ColimaAdviceMode::Interactive,
+        "Barge",
     )
     .unwrap_err();
     assert_eq!(error, "missing profile pidfile(s): ha.pid, vz.pid\nVerify profile pidfile ownership before manually running `colima stop -p dev --force`; this stops every container on the shared profile. Barge did not run it. External limactl shell and SSH processes are not signalled.");
@@ -242,6 +243,7 @@ fn automated_refusal_omits_force_stop_advice() {
         "dev",
         false,
         ColimaAdviceMode::Automated,
+        "Barge",
     )
     .unwrap_err();
     assert!(error.contains("report the degraded profile to the host operator"));

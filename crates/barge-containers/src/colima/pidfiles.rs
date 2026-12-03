@@ -75,7 +75,7 @@ impl Colima {
         workdir: &Path,
         timeout: Duration,
     ) -> Result<HealthCheckPidFilePrune, ColimaError> {
-        self.prune_health_check_pidfiles_for_os(std::env::consts::OS, profile, workdir, timeout)
+        self.prune_health_check_pidfiles_for_os(self.host_os(), profile, workdir, timeout)
     }
 
     pub(super) fn prune_health_check_pidfiles_for_os(
@@ -114,6 +114,10 @@ impl Colima {
                 ColimaError::CommandFailed {
                     operation: PRUNE_OPERATION,
                     code: output.status.code(),
+                    stdout: super::runtime::sanitize_output(&stdout),
+                    stderr: super::runtime::sanitize_output(&String::from_utf8_lossy(
+                        &output.stderr,
+                    )),
                 }
             }
         })

@@ -204,7 +204,7 @@ impl Colima {
         profile: &str,
         deadline: Option<Instant>,
     ) -> SshAgentSocketHealth {
-        self.inspect_ssh_agent_socket_for_os(std::env::consts::OS, profile, deadline)
+        self.inspect_ssh_agent_socket_for_os(self.host_os(), profile, deadline)
     }
 
     pub(super) fn inspect_ssh_agent_socket_for_os(
@@ -256,7 +256,7 @@ impl Colima {
         &self,
         profile: &str,
     ) -> Result<SshAgentSymlinkRepair, ColimaError> {
-        self.repair_ssh_agent_symlink_for_os(std::env::consts::OS, profile)
+        self.repair_ssh_agent_symlink_for_os(self.host_os(), profile)
     }
 
     pub(super) fn repair_ssh_agent_symlink_for_os(
@@ -356,6 +356,44 @@ pub fn ssh_agent_bring_up_decision(
     repair: impl FnOnce() -> Result<SshAgentSymlinkRepair, ColimaError>,
     advice_mode: ColimaAdviceMode,
 ) -> SshAgentSocketOutcome {
+    ssh_agent_bring_up_decision_for("Barge", profile, mounts_agent, probe, repair, advice_mode)
+}
+
+impl Colima {
+    /// Choose SSH-agent bring-up behavior using this handle's caller name.
+    pub fn ssh_agent_bring_up_decision(
+        &self,
+        profile: &str,
+        mounts_agent: bool,
+        probe: impl FnOnce() -> SshAgentSocketHealth,
+        repair: impl FnOnce() -> Result<SshAgentSymlinkRepair, ColimaError>,
+        advice_mode: ColimaAdviceMode,
+    ) -> SshAgentSocketOutcome {
+        ssh_agent_bring_up_decision_for(
+            self.caller_name(),
+            profile,
+            mounts_agent,
+            probe,
+            repair,
+            advice_mode,
+        )
+    }
+}
+
+/// Choose SSH-agent bring-up behavior, naming the calling tool in advice.
+pub fn ssh_agent_bring_up_decision_for(
+    caller: &str,
+    profile: &str,
+    mounts_agent: bool,
+    probe: impl FnOnce() -> SshAgentSocketHealth,
+    repair: impl FnOnce() -> Result<SshAgentSymlinkRepair, ColimaError>,
+    advice_mode: ColimaAdviceMode,
+) -> SshAgentSocketOutcome {
+    let caller = if caller.trim().is_empty() {
+        "Barge"
+    } else {
+        caller.trim()
+    };
     if !mounts_agent {
         return SshAgentSocketOutcome::Proceed { relinked: None };
     }
@@ -389,7 +427,7 @@ pub fn ssh_agent_bring_up_decision(
     SshAgentSocketOutcome::Refuse(format!(
         "workspace SSH-agent forwarding {detail} on Colima profile `{profile}`. The workspace \
          mounts the host agent at {FORWARDED_SSH_AGENT_SOCKET}, and its container cannot start without \
-         a live socket there. Barge did not start the workspace: no live guest agent socket \
+         a live socket there. {caller} did not start the workspace: no live guest agent socket \
          could be linked. {fix}"
     ))
 }

@@ -25,6 +25,18 @@ pub enum ColimaObservation {
     Unavailable,
 }
 
+/// A status observation with diagnostics when classification is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ColimaObservationDetail {
+    /// The profile is running.
+    Running,
+    /// The profile is stopped or does not exist.
+    Stopped,
+    /// The probe could not tell.
+    Unavailable { detail: String },
+}
+
 /// Health of a profile, combining the inventory row with Colima's own probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
