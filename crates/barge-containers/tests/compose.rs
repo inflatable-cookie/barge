@@ -783,3 +783,156 @@ fn expired_up_budget_never_starts_an_engine() {
     ));
     assert!(!fixture.path("calls").exists());
 }
+
+#[test]
+fn environment_compose_preserve_and_exact_resource_removal_use_the_engine_dialect() {
+    use barge_containers::environment::{
+        ApplyMode, ComposeBackend, EnvironmentBackend, ResourceKind,
+    };
+
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "nerdctl",
+            r#"
+case "$*" in
+  'ps --all --no-trunc --filter label=com.docker.compose.project=demo --format {{.ID}}')
+    printf '%s\n' 'c0ffee1234567890c0ffee1234567890c0ffee1234567890c0ffee1234567890' ;;
+  'container inspect '*) /bin/cat "$root/inspect" ;;
+  'network ls --filter label=com.docker.compose.project=demo --format {{.Name}}')
+    printf '%s\n' 'demo-default' ;;
+  'network inspect '*) /bin/cat "$root/network" ;;
+  'network rm ba5eba1112345678ba5eba1112345678ba5eba1112345678ba5eba1112345678') ;;
+  'volume ls --filter label=com.docker.compose.project=demo --quiet') ;;
+  *' up --detach --no-recreate') ;;
+  *) exit 91 ;;
+esac
+"#,
+        )
+        .unwrap();
+    fixture.inspect_row(ID, "demo", "running").unwrap();
+    fixture
+        .write(
+            "network",
+            json!([{"Id": OTHER_ID, "Name": "demo-default", "Labels": {"com.docker.compose.project":"demo"}}]).to_string(),
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Nerdctl::direct().with_program(program),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    let mut up = UpOptions::default();
+    up.detached = true;
+    let backend = ComposeBackend::new(compose, "default", "caller", up, 2, &|_| {}).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let rows = backend.inventory("demo", deadline).unwrap();
+    assert_eq!(rows.len(), 2);
+    let network = rows
+        .iter()
+        .find(|row| row.kind == ResourceKind::Network)
+        .unwrap();
+    assert_eq!(network.id, OTHER_ID);
+
+    backend
+        .apply("demo", ApplyMode::Preserve, deadline)
+        .unwrap();
+    let mut changed = network.clone();
+    changed
+        .labels
+        .insert("org.example.owner".to_owned(), "different".to_owned());
+    assert!(backend.remove(&changed, deadline).is_err());
+    backend.remove(network, deadline).unwrap();
+    let calls = fixture.calls().unwrap();
+    assert!(calls.contains("network inspect demo-default"));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("network rm "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn environment_compose_requires_the_recorded_docker_context() {
+    use barge_containers::environment::ComposeBackend;
+
+    let mut up = UpOptions::default();
+    up.detached = true;
+    let model = |engine| Compose::new(ComposeSpec::new(engine, "demo", vec!["compose.yml".into()]));
+    let progress = |_| {};
+    assert!(ComposeBackend::new(
+        model(Docker::new()).unwrap(),
+        "default",
+        "caller",
+        up,
+        2,
+        &progress
+    )
+    .is_err());
+    assert!(ComposeBackend::new(
+        model(Docker::new().with_context("one")).unwrap(),
+        "other",
+        "caller",
+        up,
+        2,
+        &progress
+    )
+    .is_err());
+    assert!(ComposeBackend::new(
+        model(Docker::new().with_context("one")).unwrap(),
+        "one",
+        "caller",
+        up,
+        2,
+        &progress
+    )
+    .is_ok());
+}
+
+#[test]
+fn nerdctl_environment_apply_leaves_late_name_conflicts_for_reconciliation() {
+    use barge_containers::environment::{ApplyMode, ComposeBackend, EnvironmentBackend};
+
+    let fixture = Fixture::new().unwrap();
+    fixture.inspect_row(ID, "demo", "exited").unwrap();
+    fixture.write("id", ID).unwrap();
+    let program = fixture
+        .engine(
+            "nerdctl",
+            r#"
+id=$(/bin/cat "$root/id")
+case "$*" in
+  *' up --detach'|*' up --detach --no-recreate')
+    printf 'name "demo-api-1" is already used by ID "%s"\n' "$id" >&2
+    exit 1
+    ;;
+  "container inspect $id") /bin/cat "$root/inspect" ;;
+  "rm $id") : > "$root/removed" ;;
+  *) exit 90 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Nerdctl::direct().with_program(program),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+    let mut up = UpOptions::default();
+    up.detached = true;
+    let backend = ComposeBackend::new(compose, "default", "caller", up, 2, &|_| {}).unwrap();
+
+    for mode in [ApplyMode::Preserve, ApplyMode::Recreate] {
+        assert!(matches!(
+            backend.apply("demo", mode, Instant::now() + TIMEOUT),
+            Err(Error::Failed { status, .. }) if status.code() == Some(1)
+        ));
+    }
+    let calls = fixture.calls().unwrap();
+    assert_eq!(calls.lines().count(), 2, "{calls}");
+    assert!(!fixture.path("removed").exists());
+}

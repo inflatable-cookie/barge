@@ -7,6 +7,7 @@
 //! Compose secrets for nerdctl startup secrets and the private exec
 //! environment for values needed by an exec process.
 
+mod environment;
 mod inventory;
 mod progress;
 mod teardown;
@@ -246,20 +247,33 @@ impl Compose {
         timeout: Duration,
         mut progress: impl FnMut(ProgressEvent),
     ) -> Result<(), Error> {
+        self.up_inner(options, UpMode::Standalone, timeout, &mut progress)
+    }
+
+    fn up_inner(
+        &self,
+        options: &UpOptions,
+        mode: UpMode,
+        timeout: Duration,
+        progress: &mut impl FnMut(ProgressEvent),
+    ) -> Result<(), Error> {
         const OP: &str = "compose up";
         let budget = Budget::new(timeout, OP)?;
         let mut args = vec![OsString::from("up")];
         flag(&mut args, options.detached, "--detach");
         flag(&mut args, options.build, "--build");
         flag(&mut args, options.remove_orphans, "--remove-orphans");
+        flag(&mut args, mode == UpMode::Preserve, "--no-recreate");
         args.extend(options.pull.flag().map(OsString::from));
-        let (status, conflict) = self.observe(&args, budget, OP, &mut progress)?;
-        if !status.success() && self.is_nerdctl() {
-            // nerdctl 2.3.1 can leave a container in the name store when
-            // recreating a service. Only an exact, owned ID may be cleared.
+        let (status, conflict) = self.observe(&args, budget, OP, progress)?;
+        // nerdctl 2.3.1 can leave a container in the name store when recreating
+        // a service. An environment apply limits destructive recovery to
+        // objects verified by its admission inventory. A conflict reported
+        // after that inventory can name an object outside it.
+        if !status.success() && self.is_nerdctl() && mode == UpMode::Standalone {
             if let Some(conflict) = conflict {
                 if self.clear_name_conflict(&conflict, budget)? {
-                    let (status, _) = self.observe(&args, budget, OP, &mut progress)?;
+                    let (status, _) = self.observe(&args, budget, OP, progress)?;
                     return require_success(OP, status);
                 }
             }
@@ -435,6 +449,13 @@ impl Compose {
     fn is_nerdctl(&self) -> bool {
         matches!(self.spec.target, ComposeTarget::Nerdctl(_))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpMode {
+    Standalone,
+    Preserve,
+    Reconcile,
 }
 
 fn checked_output(invocation: Invocation, operation: &'static str) -> Result<Output, Error> {

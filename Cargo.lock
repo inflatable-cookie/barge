@@ -293,7 +293,9 @@ name = "barge-containers"
 version = "0.1.0"
 dependencies = [
  "barge",
+ "getrandom 0.4.3",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
