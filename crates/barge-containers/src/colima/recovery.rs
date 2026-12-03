@@ -132,6 +132,17 @@ impl Colima {
             .unwrap_or_else(|| home.join("_lima"));
         let lima_home = absolute_home(&lima_home)?;
         let instance = lima_home.join(instance_name);
+        if !home.is_dir() {
+            match std::fs::symlink_metadata(&instance) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(ColimaError::Refused {
+                    operation,
+                    message:
+                        "Colima home is missing but the Lima instance exists or cannot be inspected"
+                            .to_owned(),
+                }),
+            }
+        }
         let mut colima = self.clone().with_lima_home(lima_home);
         colima.home = home;
 

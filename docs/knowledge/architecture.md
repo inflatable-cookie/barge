@@ -291,7 +291,8 @@ files. Each requires a managed profile. The `testing` feature permits a host OS
 override for fake runners on other platforms; its non-macOS recovery refuses
 process inspection when a pidfile exists. Control-command failures expose
 bounded, sanitized output, and status detail retains unavailable probe output.
-The caller can name itself in operator advice.
+The caller can name itself in operator advice. Recovery creates a missing Colima
+home only when the corresponding Lima instance is also absent.
 
 The standalone `Colima` API adopts ready profiles under a shared lock.
 Merging drift requires an exclusive lock, an idle profile, and a readable mount

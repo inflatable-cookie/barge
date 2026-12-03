@@ -360,6 +360,7 @@ fn degraded_start_detection_needs_the_degraded_exit_and_the_agent_socket() {
 fn degraded_start_recovers_by_repairing_the_socket_then_starting_units() {
     let calls = RefCell::new(Vec::new());
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Automated,
         || {
@@ -385,6 +386,7 @@ fn degraded_start_recovers_by_repairing_the_socket_then_starting_units() {
 fn degraded_start_without_a_live_guest_agent_refuses_without_unit_start() {
     let calls = RefCell::new(Vec::new());
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Automated,
         || {
@@ -405,6 +407,7 @@ fn degraded_start_without_a_live_guest_agent_refuses_without_unit_start() {
     };
     assert_eq!(calls.into_inner(), ["repair"]);
     assert!(message.contains("no live forwarded SSH-agent socket"));
+    assert!(message.contains("CustomTool did not stop or restart"));
     assert!(message.contains("report the degraded profile to the host operator"));
     assert!(!message.contains("colima stop"));
     assert!(!message.contains("colima restart"));
@@ -413,6 +416,7 @@ fn degraded_start_without_a_live_guest_agent_refuses_without_unit_start() {
 #[test]
 fn degraded_start_refuses_when_runtime_units_do_not_recover() {
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Automated,
         || {
@@ -434,6 +438,7 @@ fn degraded_start_refuses_when_runtime_units_do_not_recover() {
 fn degraded_start_refuses_when_the_repair_command_cannot_run() {
     let calls = RefCell::new(Vec::new());
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Interactive,
         || {
@@ -462,6 +467,7 @@ fn degraded_start_refuses_when_the_repair_command_cannot_run() {
 fn degraded_start_with_an_already_live_socket_continues_to_units() {
     let calls = RefCell::new(Vec::new());
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Automated,
         || {
@@ -488,6 +494,7 @@ fn degraded_start_with_an_already_live_socket_continues_to_units() {
 fn degraded_start_refuses_a_foreign_path_without_unit_start() {
     let calls = RefCell::new(Vec::new());
     let result = recover_degraded_ssh_auth_start(
+        "CustomTool",
         "dev",
         ColimaAdviceMode::Automated,
         || {
@@ -595,6 +602,7 @@ fn runtime_readiness_subsecond_final_probe_never_reports_zero_seconds_and_names_
 fn warm_colima_profile_is_reused_without_starting_units() {
     let mut wait_timeouts = Vec::new();
     let started = ensure_running_profile_runtime_ready(
+        "CustomTool",
         "dev",
         Duration::from_secs(30),
         ColimaAdviceMode::Automated,
@@ -615,6 +623,7 @@ fn stopped_runtime_units_are_started_without_restarting_the_vm() {
     let mut attempts = 0;
     let mut unit_starts = 0;
     let started = ensure_running_profile_runtime_ready(
+        "CustomTool",
         "dev",
         Duration::from_secs(30),
         ColimaAdviceMode::Automated,
@@ -644,6 +653,7 @@ fn runtime_that_survives_the_bounded_unit_start_is_refused_not_restarted() {
     let mut attempts = 0;
     let mut unit_starts = 0;
     let error = ensure_running_profile_runtime_ready(
+        "CustomTool",
         "dev",
         Duration::from_secs(30),
         ColimaAdviceMode::Automated,
@@ -663,7 +673,7 @@ fn runtime_that_survives_the_bounded_unit_start_is_refused_not_restarted() {
     let rendered = error.to_string();
     assert!(rendered.contains("`dev`"), "names the profile: {rendered}");
     assert!(
-        rendered.contains("did not stop or restart the profile"),
+        rendered.contains("CustomTool did not stop or restart the profile"),
         "the refusal states what it did not do: {rendered}"
     );
     assert!(rendered.contains("report the degraded profile to the host operator"));
@@ -677,6 +687,7 @@ fn runtime_that_survives_the_bounded_unit_start_is_refused_not_restarted() {
 #[test]
 fn failed_unit_start_is_refused_without_a_vm_restart() {
     let error = ensure_running_profile_runtime_ready(
+        "CustomTool",
         "dev",
         Duration::from_secs(30),
         ColimaAdviceMode::Automated,

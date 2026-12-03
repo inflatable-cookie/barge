@@ -23,7 +23,7 @@ case "$1" in
     if [ -f "$COLIMA_HOME/large" ]; then head -c 20000 /dev/zero | tr '\000' x >&2; exit 4; fi
     if [ -f "$COLIMA_HOME/unavailable" ]; then printf 'probe\001 failed\n' >&2; exit 4; fi
     if [ -f "$COLIMA_HOME/workspace/running" ]; then echo 'colima is running'; else echo 'colima is not running'; exit 1; fi ;;
-  list) printf '{"name":"workspace","status":"Stopped","runtime":"containerd","cpus":4,"memory":8589934592,"disk":107374182400}\n' ;;
+  list) if [ -f "$COLIMA_HOME/low-memory" ]; then printf '{"name":"workspace","status":"Running","runtime":"containerd","cpus":4,"memory":1073741824,"disk":107374182400}\n'; exit 0; fi; printf '{"name":"workspace","status":"Stopped","runtime":"containerd","cpus":4,"memory":8589934592,"disk":107374182400}\n' ;;
   start) touch "$COLIMA_HOME/workspace/running" ;;
   stop) if [ -f "$COLIMA_HOME/fail" ]; then printf 'out\001put'; printf 'error detail' >&2; exit 9; fi; rm -f "$COLIMA_HOME/workspace/running" ;;
   nerdctl) : ;;
@@ -48,6 +48,16 @@ esac
         .with_managed(spec)
         .unwrap();
     let mode = ColimaAdviceMode::Automated;
+    let instance = root.path().join("lima/colima-workspace");
+    fs::create_dir_all(&instance).unwrap();
+    let error = colima
+        .recover_profile("workspace", mode, &mut |_| panic!("must not enter a phase"))
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Lima instance exists or cannot be inspected"));
+    assert!(!home.exists());
+    fs::remove_dir(&instance).unwrap();
     let mut phases = Vec::new();
     assert!(colima
         .reset_profile("workspace", mode, &mut |_| {})
@@ -61,6 +71,13 @@ esac
         ColimaObservationDetail::Running
     );
     colima.prepare("workspace", None).unwrap();
+    fs::write(home.join("low-memory"), "").unwrap();
+    let custom = colima.clone().with_caller_name("CustomTool");
+    let error = custom
+        .ensure_profile_running("workspace", None, mode)
+        .unwrap_err();
+    assert!(error.to_string().contains("CustomTool did not restart it"));
+    fs::remove_file(home.join("low-memory")).unwrap();
     let (_, guard) = colima
         .ensure_profile_running("workspace", None, mode)
         .unwrap();

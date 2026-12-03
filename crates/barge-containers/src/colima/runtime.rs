@@ -776,6 +776,7 @@ impl Colima {
             None => {}
         }
         ensure_running_profile_runtime_ready(
+            self.caller_name(),
             profile,
             COLIMA_RUNNING_PROFILE_GRACE,
             advice_mode,
@@ -942,7 +943,8 @@ impl Colima {
                     return Err(ColimaError::Refused {
                         operation: "Colima profile resources",
                         message: format!(
-                            "Colima profile `{profile}` is running with {actual_gib}GiB RAM (requires {planned_gib}GiB); Barge did not restart it. Restart it deliberately with `colima restart {profile}`.\n{detail}",
+                            "Colima profile `{profile}` is running with {actual_gib}GiB RAM (requires {planned_gib}GiB); {} did not restart it. Restart it deliberately with `colima restart {profile}`.\n{detail}",
+                            self.caller_name(),
                             planned_gib = resources.memory_gib
                         ),
                     });
@@ -950,6 +952,7 @@ impl Colima {
             }
         }
         ensure_running_profile_runtime_ready(
+            self.caller_name(),
             profile,
             COLIMA_RUNNING_PROFILE_GRACE,
             advice_mode,
@@ -1130,6 +1133,7 @@ impl Colima {
         advice_mode: ColimaAdviceMode,
     ) -> Result<(), ColimaError> {
         recover_degraded_ssh_auth_start(
+            self.caller_name(),
             profile,
             advice_mode,
             || self.repair_ssh_agent_symlink(profile),
@@ -1302,6 +1306,7 @@ pub(super) fn is_degraded_ssh_auth_start_failure(failure: &CapturedCommandFailur
 /// symlink, then start containerd and BuildKit. The VM is never stopped or
 /// restarted.
 pub(super) fn recover_degraded_ssh_auth_start(
+    caller: &str,
     profile: &str,
     advice_mode: ColimaAdviceMode,
     mut repair: impl FnMut() -> Result<SshAgentSymlinkRepair, ColimaError>,
@@ -1316,6 +1321,7 @@ pub(super) fn recover_degraded_ssh_auth_start(
         }
         Ok(SshAgentSymlinkRepair::NoLiveAgent) => {
             return Err(degraded_start_refusal(
+                caller,
                 profile,
                 "no live forwarded SSH-agent socket exists in the VM to link",
                 advice_mode,
@@ -1323,6 +1329,7 @@ pub(super) fn recover_degraded_ssh_auth_start(
         }
         Ok(SshAgentSymlinkRepair::Foreign) => {
             return Err(degraded_start_refusal(
+                caller,
                 profile,
                 "/run/host-services/ssh-auth.sock is a regular file or directory, which Barge never replaces",
                 advice_mode,
@@ -1330,6 +1337,7 @@ pub(super) fn recover_degraded_ssh_auth_start(
         }
         Ok(SshAgentSymlinkRepair::Failed) => {
             return Err(degraded_start_refusal(
+                caller,
                 profile,
                 "the symlink repair did not produce a live socket",
                 advice_mode,
@@ -1337,6 +1345,7 @@ pub(super) fn recover_degraded_ssh_auth_start(
         }
         Err(error) => {
             return Err(degraded_start_refusal(
+                caller,
                 profile,
                 &format!("symlink repair: {error}"),
                 advice_mode,
@@ -1347,17 +1356,24 @@ pub(super) fn recover_degraded_ssh_auth_start(
     // start is idempotent when they are already running.
     if let Err(start_error) = start_units() {
         return Err(degraded_start_refusal(
+            caller,
             profile,
             &format!("unit start: {start_error}"),
             advice_mode,
         ));
     }
     wait_for_runtime(COLIMA_RUNTIME_READY_TIMEOUT).map_err(|error| {
-        degraded_start_refusal(profile, &format!("runtime probe: {error}"), advice_mode)
+        degraded_start_refusal(
+            caller,
+            profile,
+            &format!("runtime probe: {error}"),
+            advice_mode,
+        )
     })
 }
 
 fn degraded_start_refusal(
+    caller: &str,
     profile: &str,
     detail: &str,
     advice_mode: ColimaAdviceMode,
@@ -1365,7 +1381,7 @@ fn degraded_start_refusal(
     ColimaError::Refused {
         operation: "Colima start",
         message: format!(
-            "Colima profile `{profile}` exited DEGRADED on the forwarded SSH-agent socket and did not recover in place\n{detail}\nBarge did not stop or restart the profile because that stops every stack on it.\nnext: retry, {}",
+            "Colima profile `{profile}` exited DEGRADED on the forwarded SSH-agent socket and did not recover in place\n{detail}\n{caller} did not stop or restart the profile because that stops every stack on it.\nnext: retry, {}",
             operator_recovery_advice(profile, advice_mode)
         ),
     }
@@ -1383,6 +1399,7 @@ fn operator_recovery_advice(profile: &str, advice_mode: ColimaAdviceMode) -> Str
 }
 
 pub(super) fn ensure_running_profile_runtime_ready(
+    caller: &str,
     profile: &str,
     grace: Duration,
     advice_mode: ColimaAdviceMode,
@@ -1402,6 +1419,7 @@ pub(super) fn ensure_running_profile_runtime_ready(
                 Ok(()) => match wait_for_runtime(COLIMA_UNIT_START_TIMEOUT) {
                     Ok(()) => Ok(true),
                     Err(probe_error) => Err(runtime_unit_start_refusal(
+                        caller,
                         profile,
                         &readiness_error,
                         None,
@@ -1410,6 +1428,7 @@ pub(super) fn ensure_running_profile_runtime_ready(
                     )),
                 },
                 Err(start_error) => Err(runtime_unit_start_refusal(
+                    caller,
                     profile,
                     &readiness_error,
                     Some(&start_error),
@@ -1422,6 +1441,7 @@ pub(super) fn ensure_running_profile_runtime_ready(
 }
 
 fn runtime_unit_start_refusal(
+    caller: &str,
     profile: &str,
     readiness_error: &str,
     start_error: Option<&str>,
@@ -1434,7 +1454,7 @@ fn runtime_unit_start_refusal(
     ColimaError::Refused {
         operation: "Colima runtime readiness",
         message: format!(
-            "Colima profile `{profile}` is running but containerd/BuildKit are not ready\nStarting those units inside the VM did not recover them within {}s; Barge did not stop or restart the profile because that stops every stack on it.\nfirst readiness probe: {readiness_error}{start}\nruntime probe after unit start: {probe_error}\nnext: retry, {}",
+            "Colima profile `{profile}` is running but containerd/BuildKit are not ready\nStarting those units inside the VM did not recover them within {}s; {caller} did not stop or restart the profile because that stops every stack on it.\nfirst readiness probe: {readiness_error}{start}\nruntime probe after unit start: {probe_error}\nnext: retry, {}",
             COLIMA_UNIT_START_TIMEOUT.as_secs(),
             operator_recovery_advice(profile, advice_mode),
         ),
