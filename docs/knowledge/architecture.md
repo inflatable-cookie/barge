@@ -266,11 +266,14 @@ compatibility, freshness or what a root contains.
 
 ## Container crate
 
-`barge-containers` owns the container spec, the Podman adapter and bounded
-subprocess execution. It runs with a local image and needs no Barge
-configuration, CLI or daemon. The storage library and its Oxide consumers
-have no dependency on it. Barged supplies mount selection, credentials and
-run lifecycle policy, including verification that cancelled containers are gone.
+`barge-containers` owns the container spec, the Podman, Docker and nerdctl
+(direct and Colima-backed) engine adapters, typed bind/volume mount specs,
+backend capability descriptors, output/inspect parsers (preserving nerdctl
+2.3.1 quirks), and bounded subprocess execution. It runs with a local image
+and needs no Barge configuration, CLI or daemon. The storage library and its
+Oxide consumers have no dependency on it. Barged supplies mount selection,
+credentials and run lifecycle policy, including verification that cancelled
+containers are gone.
 
 The `colima` module holds the caller's managed profiles: their `colima.yaml`
 prepare and merge (same paths and keys Effigy writes), resource plans, the

@@ -1,0 +1,1 @@
+Add `Docker` and `Nerdctl` (direct and Colima-backed) `Engine` adapters, typed `MountSpec` parsing/rendering, backend capability descriptors, and `ps`/`inspect`/`stats` output parsers (preserving nerdctl 2.3.1 quirks) to `barge-containers`.

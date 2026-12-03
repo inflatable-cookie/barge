@@ -1,12 +1,22 @@
-//! Container engines, Colima lifecycle, process transport, lease coordination, and health probes.
+//! Container engines, Colima lifecycle, process transport, mount specs, lease coordination, and health probes.
 
+pub mod backend;
+mod cli_support;
 pub mod colima;
+pub mod docker;
 pub mod health;
 pub mod leases;
+pub mod mount_spec;
+pub mod nerdctl;
+pub mod parse;
 mod podman;
 mod process;
 pub mod transport;
 
+pub use backend::{BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind};
+pub use docker::Docker;
+pub use mount_spec::{BindScope, MountOption, MountSource, MountSpec, MountSpecError};
+pub use nerdctl::Nerdctl;
 pub use podman::{Podman, Systemd};
 pub use process::{Invocation, Running};
 
@@ -65,7 +75,7 @@ impl std::error::Error for Error {
 }
 
 /// A host path mounted at an absolute path inside a container.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindMount {
     /// Host file, directory or socket.
     pub source: PathBuf,
