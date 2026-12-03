@@ -49,6 +49,11 @@ enum Input {
     Pipe,
 }
 
+struct PrefixedInput {
+    prefix: File,
+    source: Option<File>,
+}
+
 impl Invocation {
     /// Wrap a local command, such as a service-manager control call. The
     /// supplied operation is a static label safe to include in diagnostics.
@@ -69,7 +74,8 @@ impl Invocation {
     }
 
     /// Use a private file as stdin, starting from its current offset. When a
-    /// transport supplies an input prefix, the file must be a regular file.
+    /// transport supplies a prefix, the file streams after it under the
+    /// invocation deadline.
     pub fn with_input(mut self, input: Option<File>) -> Self {
         self.stdin = input.map_or(Input::Closed, Input::File);
         self
@@ -255,6 +261,7 @@ impl Invocation {
     }
 
     fn start(mut self, stdout: Stdio, stderr: Stdio) -> Result<Running, Error> {
+        let started = Instant::now();
         // Colima falls back to its default home if the configured one is
         // missing. Check at launch so an invocation can be prepared earlier.
         if self
@@ -266,7 +273,7 @@ impl Invocation {
                 "Colima home is not an existing directory",
             ));
         }
-        let (stdin, prefix) = self.prepare_stdin()?;
+        let (stdin, prefixed) = self.prepare_stdin();
         self.command.stdin(stdin).stdout(stdout).stderr(stderr);
         // SAFETY: setsid(2) is async-signal-safe. A new session also creates a
         // new process group and detaches the child from any controlling TTY.
@@ -278,13 +285,13 @@ impl Invocation {
                 Ok(())
             });
         }
-        let started = Instant::now();
         let child = self.command.spawn().map_err(|source| Error::Io {
             operation: self.operation,
             source,
         })?;
         let mut running = Running {
             child,
+            stdin_feeder: None,
             operation: self.operation,
             started,
             timeout: self.timeout,
@@ -292,40 +299,35 @@ impl Invocation {
             watchdog: None,
             group_closed: false,
         };
-        if let Some(prefix) = prefix {
+        if let Some(PrefixedInput { prefix, source }) = prefixed {
             running.send_stdin_prefix(prefix)?;
+            if let Some(file) = source {
+                running.stream_stdin_file(file)?;
+            }
         }
         Ok(running)
     }
 
-    fn prepare_stdin(&mut self) -> Result<(Stdio, Option<File>), Error> {
+    fn prepare_stdin(&mut self) -> (Stdio, Option<PrefixedInput>) {
         let input = std::mem::replace(&mut self.stdin, Input::Closed);
-        let prefix = self.stdin_prefix.take();
-        let stdin = match (input, prefix) {
-            (Input::Pipe, prefix) => return Ok((Stdio::piped(), prefix)),
-            (Input::Closed, prefix) => prefix.map_or_else(Stdio::null, Stdio::from),
-            (Input::File(file), None) => Stdio::from(file),
-            (Input::File(mut file), Some(mut prefix)) => {
-                let metadata = file.metadata().map_err(|source| self.io(source))?;
-                if !metadata.is_file() {
-                    return Err(Error::InvalidSpec(
-                        "transport input with a prefix needs a regular file or a stdin pipe",
-                    ));
-                }
-                let offset = file.stream_position().map_err(|source| self.io(source))?;
-                prefix
-                    .seek(SeekFrom::End(0))
-                    .map_err(|source| self.io(source))?;
-                io::copy(
-                    &mut file.take(metadata.len().saturating_sub(offset)),
-                    &mut prefix,
-                )
-                .map_err(|source| self.io(source))?;
-                prefix.rewind().map_err(|source| self.io(source))?;
-                Stdio::from(prefix)
-            }
-        };
-        Ok((stdin, None))
+        match (input, self.stdin_prefix.take()) {
+            (Input::Pipe, prefix) => (
+                Stdio::piped(),
+                prefix.map(|prefix| PrefixedInput {
+                    prefix,
+                    source: None,
+                }),
+            ),
+            (Input::Closed, prefix) => (prefix.map_or_else(Stdio::null, Stdio::from), None),
+            (Input::File(file), None) => (Stdio::from(file), None),
+            (Input::File(file), Some(prefix)) => (
+                Stdio::piped(),
+                Some(PrefixedInput {
+                    prefix,
+                    source: Some(file),
+                }),
+            ),
+        }
     }
 
     fn io(&self, source: io::Error) -> Error {
@@ -383,6 +385,7 @@ impl Signal {
 #[derive(Debug)]
 pub struct Running {
     child: Child,
+    stdin_feeder: Option<Child>,
     operation: &'static str,
     started: Instant,
     timeout: Duration,
@@ -392,6 +395,26 @@ pub struct Running {
 }
 
 impl Running {
+    fn stream_stdin_file(&mut self, file: File) -> Result<(), Error> {
+        let pipe = self.child.stdin.take().ok_or(Error::InvalidSpec(
+            "streaming transport input needs a stdin pipe",
+        ))?;
+        if self.started.elapsed() >= self.timeout {
+            return Err(Error::Deadline(self.operation));
+        }
+        // File reads and pipe backpressure stay in a subprocess which the
+        // invocation can stop and reap. Inherited stdin preserves the offset.
+        let feeder = Command::new("/bin/cat")
+            .stdin(file)
+            .stdout(pipe)
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|source| self.io(source))?;
+        self.stdin_feeder = Some(feeder);
+        Ok(())
+    }
+
     fn send_stdin_prefix(&mut self, mut prefix: File) -> Result<(), Error> {
         let operation = self.operation;
         let io_error = |source| Error::Io { operation, source };
@@ -461,6 +484,7 @@ impl Running {
         }
         let status = self.peek_status()?;
         if self.started.elapsed() < self.timeout {
+            self.check_stdin_feeder()?;
             self.status = status;
             return Ok(status);
         }
@@ -522,13 +546,17 @@ impl Running {
         if let Some(watchdog) = self.watchdog.take() {
             watchdog.cancel();
         }
-        let _ = self.signal(Signal::Kill);
+        kill_groups(self.child.id(), self.stdin_feeder.as_ref().map(Child::id));
+        if let Some(mut feeder) = self.stdin_feeder.take() {
+            let _ = feeder.wait();
+        }
         self.status = self.child.wait().ok();
         self.group_closed = true;
     }
 
     fn arm_deadline(&mut self) -> Result<(), Error> {
         let pgid = self.child.id();
+        let feeder_pgid = self.stdin_feeder.as_ref().map(Child::id);
         let started = self.started;
         let timeout = self.timeout;
         let (cancel, receiver) = mpsc::channel();
@@ -538,7 +566,7 @@ impl Running {
                 if receiver.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
                     let status = peek_status(pgid);
                     // Kill any stragglers even when the leader already exited.
-                    let _ = signal_group(pgid, Signal::Kill);
+                    kill_groups(pgid, feeder_pgid);
                     status
                 } else {
                     Ok(None)
@@ -551,6 +579,19 @@ impl Running {
 
     fn peek_status(&self) -> Result<Option<ExitStatus>, Error> {
         peek_status(self.child.id()).map_err(|source| self.io(source))
+    }
+
+    fn check_stdin_feeder(&self) -> Result<(), Error> {
+        if let Some(feeder) = &self.stdin_feeder {
+            let status = peek_status(feeder.id()).map_err(|source| self.io(source))?;
+            // Commands can legitimately stop reading before EOF.
+            if status
+                .is_some_and(|status| !status.success() && status.signal() != Some(libc::SIGPIPE))
+            {
+                return Err(self.io(io::Error::other("could not stream transport input")));
+            }
+        }
+        Ok(())
     }
 
     fn io(&self, source: io::Error) -> Error {
@@ -616,7 +657,7 @@ fn peek_status(id: u32) -> io::Result<Option<ExitStatus>> {
 
 fn signal_group(id: u32, signal: Signal) -> io::Result<()> {
     let pgid = i32::try_from(id).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: setsid(2) created this group and its leader remains waitable.
+    // SAFETY: Barge created this group and its leader remains waitable.
     if unsafe { libc::kill(-pgid, signal.raw()) } == -1 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
@@ -624,6 +665,13 @@ fn signal_group(id: u32, signal: Signal) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn kill_groups(client: u32, stdin_feeder: Option<u32>) {
+    let _ = signal_group(client, Signal::Kill);
+    if let Some(feeder) = stdin_feeder {
+        let _ = signal_group(feeder, Signal::Kill);
+    }
 }
 
 impl Drop for Running {

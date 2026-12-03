@@ -738,6 +738,8 @@ fi
 
     let mut input = tempfile::tempfile().unwrap();
     input.write_all(b"skip file input\n").unwrap();
+    // The workload reads one line and closes stdin while the file has data left.
+    input.set_len(4 * 1024 * 1024).unwrap();
     input.seek(SeekFrom::Start(5)).unwrap();
     let output = compose
         .exec_invocation(&request, TIMEOUT)
@@ -771,6 +773,58 @@ fn colima_interactive_input_prefix_respects_the_deadline() {
         invocation.with_piped_stdin().spawn(),
         Err(Error::Deadline("compose exec"))
     ));
+}
+
+#[test]
+fn colima_exec_stops_streaming_regular_file_input_at_the_deadline() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "colima",
+            r#"
+while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
+entry='WORKLOAD=fixture-guest-secret'
+frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
+/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+/usr/bin/grep -aqF "$entry" "$root/input" || exit 90
+printf 'ready\n'
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+    let colima = Colima::new(fixture.0.path(), "containerd").with_program(program);
+    let spec = ComposeSpec::new(
+        Nerdctl::colima(colima, "vm").unwrap(),
+        "demo",
+        vec!["compose.yml".into()],
+    );
+    let compose = Compose::new(spec).unwrap();
+    let mut request = ExecSpec::new("api", vec!["command".into()]);
+    request.interactive = true;
+    request.env = BTreeMap::from([("WORKLOAD".into(), "fixture-guest-secret".into())]).into();
+    let input = tempfile::tempfile().unwrap();
+    let input_len = 32 * 1024 * 1024;
+    input.set_len(input_len).unwrap();
+    let mut cursor = input.try_clone().unwrap();
+    let invocation = compose
+        .exec_invocation(&request, Duration::from_secs(2))
+        .unwrap();
+
+    let started = Instant::now();
+    let mut running = invocation.with_input(Some(input)).spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(running.take_stdout().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    assert!(matches!(
+        running.wait(),
+        Err(Error::Deadline("compose exec"))
+    ));
+    assert!(started.elapsed() < TIMEOUT);
+    // A clone shares the input file offset. Eager staging would have read it
+    // all before the client started, even though it never read past the frame.
+    assert!(cursor.stream_position().unwrap() < input_len);
 }
 
 #[test]
