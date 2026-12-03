@@ -3,16 +3,13 @@
 //! The caller parses its own manifest into typed specs: a TCP address, an
 //! HTTP endpoint with the statuses it accepts, or a command run on the local
 //! host. This module executes one attempt at a time and reports what it
-//! observed. Every attempt finishes within its own timeout. Host names resolve
-//! on a helper thread per distinct pending lookup, so one stalled host never
-//! blocks another, and concurrent attempts for one host share one lookup. At
-//! most a fixed number of lookups are pending at once. IP literals never reach
-//! the resolver. Command output is discarded without being captured, and HTTP
-//! bodies are never read.
+//! observed. Every attempt finishes within its own timeout.
 //!
-//! A system lookup that stalls cannot be cancelled, so its thread lives until
-//! the resolver returns. The pending cap bounds how many such threads can
-//! exist; while the cap is full, a new host reports `ResolverBusy`.
+//! Network probes accept an IP address or `localhost` as their host and nothing
+//! else. Barge never resolves a name, so no lookup can stall, outlive an attempt
+//! or hold a thread. A caller that has a host name resolves it before it builds
+//! the spec. Command output is discarded without being captured, and HTTP bodies
+//! are never read.
 
 pub mod readiness;
 
@@ -20,15 +17,11 @@ pub use readiness::{
     wait_until_ready, ReadinessBudget, ReadinessConfig, ReadinessOutcome, ReadinessProgress,
 };
 
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::process::ExitStatus;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::transport::{LocalTransport, TransportSpec};
@@ -37,10 +30,6 @@ use crate::{Environment, Error};
 /// The most bytes read while looking for the end of the HTTP status line. A
 /// peer that streams past this without a line break is not answering.
 const STATUS_LINE_LIMIT: usize = 512;
-
-/// Resolves a host and port to socket addresses. The system resolver is the
-/// only one a caller gets; tests substitute one that stalls.
-pub(crate) type Resolver = fn(&str, u16) -> io::Result<Vec<SocketAddr>>;
 
 mod sealed {
     pub trait Sealed {}
@@ -73,14 +62,15 @@ impl CommandProbeTransport for LocalTransport {
 pub enum ProbeKind {
     /// A TCP connection to `host:port` succeeds.
     Tcp {
-        /// Host name or IP address.
+        /// An IP address or `localhost`. Other names are rejected.
         host: String,
         /// Port to connect to.
         port: u16,
     },
     /// A `GET` over HTTP/1.1 to `host:port` answers an accepted status.
     Http {
-        /// Host name or IP address. Also sent as the `Host` header.
+        /// An IP address or `localhost`, also sent as the `Host` header. Other
+        /// names are rejected.
         host: String,
         /// Port to connect to.
         port: u16,
@@ -210,14 +200,11 @@ pub enum ProbeOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProbeFailure {
-    /// No connection was made: the host did not resolve, or the connection
-    /// was refused or reset.
+    /// No connection was made: the connection was refused or reset, or no
+    /// address could be used.
     Unreachable,
     /// The attempt ran past its timeout.
     TimedOut,
-    /// Too many host-name lookups are still outstanding, so this attempt did
-    /// not start one. The attempt returned at once.
-    ResolverBusy,
     /// The peer sent no complete HTTP status line before it closed, or sent
     /// something that is not one.
     NoStatusLine,
@@ -233,7 +220,6 @@ impl fmt::Display for ProbeFailure {
         match self {
             Self::Unreachable => f.write_str("no connection could be made"),
             Self::TimedOut => f.write_str("the attempt ran past its timeout"),
-            Self::ResolverBusy => f.write_str("too many name lookups are still outstanding"),
             Self::NoStatusLine => f.write_str("the peer sent no complete HTTP status line"),
             Self::CommandFailed { code: Some(code) } => {
                 write!(f, "the command exited with status {code}")
@@ -282,7 +268,7 @@ pub fn run_probe<T: CommandProbeTransport + ?Sized>(
     transport: &T,
 ) -> Result<ProbeOutcome, HealthError> {
     validate(probe)?;
-    run_attempt(&probe.kind, probe.timeout, transport, system_resolve)
+    run_attempt(&probe.kind, probe.timeout, transport)
 }
 
 /// One attempt with an already-validated kind and an explicit timeout. The
@@ -291,16 +277,15 @@ pub(crate) fn run_attempt<T: CommandProbeTransport + ?Sized>(
     kind: &ProbeKind,
     timeout: Duration,
     transport: &T,
-    resolver: Resolver,
 ) -> Result<ProbeOutcome, HealthError> {
     match kind {
-        ProbeKind::Tcp { host, port } => Ok(probe_tcp(resolver, host, *port, timeout)),
+        ProbeKind::Tcp { host, port } => Ok(probe_tcp(host, *port, timeout)),
         ProbeKind::Http {
             host,
             port,
             path,
             status,
-        } => Ok(probe_http(resolver, host, *port, path, *status, timeout)),
+        } => Ok(probe_http(host, *port, path, *status, timeout)),
         ProbeKind::Exec { argv, env } => probe_exec(transport, argv, env, timeout),
     }
 }
@@ -342,17 +327,15 @@ pub(crate) fn validate(probe: &HealthProbe) -> Result<(), HealthError> {
     }
 }
 
+/// Accept an IP address or `localhost`, in any case. Anything else is a host
+/// name, which Barge does not resolve; the caller resolves it first.
 fn validate_host(host: &str) -> Result<(), HealthError> {
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|byte| is_space_or_control(byte) || byte == b'/')
-    {
-        return Err(HealthError::InvalidSpec(
-            "probe host must be a name or address with no whitespace or `/`",
-        ));
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok() {
+        return Ok(());
     }
-    Ok(())
+    Err(HealthError::InvalidSpec(
+        "probe host must be an IP address or `localhost`; resolve other names before building the probe",
+    ))
 }
 
 fn is_space_or_control(byte: u8) -> bool {
@@ -375,21 +358,15 @@ fn host_header(host: &str) -> String {
     }
 }
 
-/// The system resolver, used by every public probe.
-fn system_resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    Ok((host, port).to_socket_addrs()?.collect())
-}
-
-fn probe_tcp(resolver: Resolver, host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
+fn probe_tcp(host: &str, port: u16, timeout: Duration) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    match connect(resolver, host, port, deadline) {
+    match connect(host, port, deadline) {
         Ok(_) => ProbeOutcome::Ready,
         Err(failure) => ProbeOutcome::NotReady(failure),
     }
 }
 
 fn probe_http(
-    resolver: Resolver,
     host: &str,
     port: u16,
     path: &str,
@@ -397,7 +374,7 @@ fn probe_http(
     timeout: Duration,
 ) -> ProbeOutcome {
     let deadline = Instant::now() + timeout;
-    let mut stream = match connect(resolver, host, port, deadline) {
+    let mut stream = match connect(host, port, deadline) {
         Ok(stream) => stream,
         Err(failure) => return ProbeOutcome::NotReady(failure),
     };
@@ -444,124 +421,26 @@ fn probe_exec<T: CommandProbeTransport + ?Sized>(
     }
 }
 
-/// The most host-name lookups that may be pending at once. A system lookup that
-/// has stalled holds its thread, so this bounds how many threads a stalled
-/// resolver can hold.
-const MAX_PENDING_LOOKUPS: usize = 16;
-
-/// Identifies one pending lookup: the name, the port and the resolver. The
-/// resolver is part of the key so two resolvers never share an answer.
-type LookupKey = (String, u16, usize);
-
-/// One host-name lookup, shared by every attempt waiting on it. The first
-/// attempt starts it; later attempts for the same key wait for its answer.
-#[derive(Default)]
-struct Lookup {
-    answer: Mutex<Option<Result<Vec<SocketAddr>, ProbeFailure>>>,
-    ready: Condvar,
-}
-
-impl Lookup {
-    fn publish(&self, result: Result<Vec<SocketAddr>, ProbeFailure>) {
-        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
-        *answer = Some(result);
-        self.ready.notify_all();
+/// The addresses a validated host connects to, in the order to try them.
+/// `localhost` tries the IPv4 loopback, then the IPv6 one.
+fn addresses(host: &str, port: u16) -> Vec<SocketAddr> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
+        ];
     }
-
-    /// Wait for the answer, or for `timeout` to pass. `None` means the timeout
-    /// ended first.
-    fn wait(&self, deadline: Instant) -> Option<Result<Vec<SocketAddr>, ProbeFailure>> {
-        let mut answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(result) = answer.as_ref() {
-                return Some(result.clone());
-            }
-            let left = remaining(deadline)?;
-            let (guard, _) = self
-                .ready
-                .wait_timeout(answer, left)
-                .unwrap_or_else(PoisonError::into_inner);
-            answer = guard;
-        }
-    }
+    host.parse::<IpAddr>()
+        .map(|address| vec![SocketAddr::new(address, port)])
+        .unwrap_or_default()
 }
 
-/// Every pending lookup, keyed by what it resolves.
-static LOOKUPS: LazyLock<Mutex<HashMap<LookupKey, Arc<Lookup>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Resolve `host` within the attempt's deadline. An IP literal is never looked
-/// up. Otherwise the attempt joins a pending lookup for the same name, or
-/// starts one on its own thread if none is pending. It waits no longer than its
-/// own deadline, so a stalled lookup ends only the attempts waiting on it.
-fn resolve(
-    resolver: Resolver,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<Vec<SocketAddr>, ProbeFailure> {
-    if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(address, port)]);
-    }
-    remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
-    let key: LookupKey = (host.to_owned(), port, resolver as usize);
-    let lookup = {
-        let mut pending = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = pending.get(&key) {
-            Arc::clone(existing)
-        } else {
-            if pending.len() >= MAX_PENDING_LOOKUPS {
-                return Err(ProbeFailure::ResolverBusy);
-            }
-            let lookup = Arc::new(Lookup::default());
-            pending.insert(key.clone(), Arc::clone(&lookup));
-            let thread_lookup = Arc::clone(&lookup);
-            let thread_key = key.clone();
-            let host = host.to_owned();
-            let started = thread::Builder::new()
-                .name("barge-health-resolve".to_owned())
-                .spawn(move || {
-                    let result = match catch_unwind(AssertUnwindSafe(|| resolver(&host, port))) {
-                        Ok(Ok(addresses)) => Ok(addresses),
-                        Ok(Err(_)) | Err(_) => Err(ProbeFailure::Unreachable),
-                    };
-                    // Remove the entry before publishing, so a later attempt
-                    // starts a fresh lookup instead of reading this one.
-                    LOOKUPS
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&thread_key);
-                    thread_lookup.publish(result);
-                });
-            if started.is_err() {
-                pending.remove(&key);
-                return Err(ProbeFailure::Unreachable);
-            }
-            lookup
-        }
-    };
-    lookup.wait(deadline).unwrap_or(Err(ProbeFailure::TimedOut))
-}
-
-/// The number of host-name lookups still pending. Tests use it to confirm a
-/// resolver is idle before the next test starts.
-#[cfg(test)]
-pub(crate) fn pending_lookups() -> usize {
-    LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner).len()
-}
-
-/// Connect to the first reachable address, sharing one deadline across
-/// resolution and every connection attempt. The returned stream has no
-/// timeouts set.
-fn connect(
-    resolver: Resolver,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<TcpStream, ProbeFailure> {
-    let addresses = resolve(resolver, host, port, deadline)?;
+/// Connect to the first reachable address, sharing one deadline across every
+/// connection attempt. No name is resolved: [`validate`] has already accepted
+/// only an address or `localhost`. The returned stream has no timeouts set.
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, ProbeFailure> {
     let mut failure = ProbeFailure::Unreachable;
-    for address in addresses {
+    for address in addresses(host, port) {
         let remaining = remaining(deadline).ok_or(ProbeFailure::TimedOut)?;
         match TcpStream::connect_timeout(&address, remaining) {
             Ok(stream) => return Ok(stream),

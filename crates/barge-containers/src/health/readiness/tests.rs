@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::health::sealed::Sealed;
-use crate::health::tests::{resolver_sandbox, silent_server, stalled_resolve};
+use crate::health::tests::silent_server;
 use crate::health::{CommandProbeTransport, HttpStatus, ProbeKind};
 use crate::transport::{LocalTransport, TransportSpec};
 use crate::{Environment, Error};
@@ -233,8 +233,9 @@ fn cancellation_set_during_progress_wins_over_a_passing_attempt() {
 }
 
 #[test]
-fn a_stalled_resolver_is_bounded_by_the_wait_budget() {
-    let _sandbox = resolver_sandbox();
+fn a_host_name_fails_the_wait_before_any_attempt() {
+    // Barge does not resolve names, so a wait for a host name is refused up
+    // front rather than spending its budget on attempts that cannot start.
     let config = ReadinessConfig {
         probe: HealthProbe::new(
             ProbeKind::Tcp {
@@ -244,26 +245,26 @@ fn a_stalled_resolver_is_bounded_by_the_wait_budget() {
             Duration::from_millis(200),
         ),
         budget: ReadinessBudget {
-            total: Duration::from_millis(200),
+            total: Duration::from_secs(5),
             poll_interval: Duration::from_millis(5),
         },
     };
+    let mut calls = 0;
     let started = Instant::now();
-    let outcome = wait_with_resolver(
+    let error = wait_until_ready(
         &config,
         &LocalTransport::new(),
         &never_cancelled,
-        &mut |_| {},
-        stalled_resolve,
+        &mut |_| {
+            calls += 1;
+        },
     )
-    .expect("valid wait");
-    assert!(
-        matches!(outcome, ReadinessOutcome::TimedOut { .. }),
-        "{outcome:?}"
-    );
+    .expect_err("a host name is refused");
+    assert!(matches!(error, HealthError::InvalidSpec(_)), "{error:?}");
+    assert_eq!(calls, 0, "no attempt was started");
     assert!(
         started.elapsed() < Duration::from_secs(1),
-        "resolution could not hold the wait: {:?}",
+        "the refusal was immediate: {:?}",
         started.elapsed()
     );
 }

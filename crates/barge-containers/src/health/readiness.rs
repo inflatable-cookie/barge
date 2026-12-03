@@ -8,8 +8,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{run_attempt, system_resolve, validate, CommandProbeTransport};
-use super::{HealthError, HealthProbe, ProbeFailure, ProbeOutcome, Resolver};
+use super::{run_attempt, validate, CommandProbeTransport};
+use super::{HealthError, HealthProbe, ProbeFailure, ProbeOutcome};
 
 /// The longest a pause runs before it checks for cancellation again.
 const CANCEL_CHECK: Duration = Duration::from_millis(10);
@@ -87,25 +87,14 @@ pub enum ReadinessOutcome {
 /// Command probes run on the local host through `transport`; TCP and HTTP
 /// probes ignore it.
 ///
-/// An invalid probe spec is an error before any attempt. A command that
-/// cannot start is also an error, since no later attempt would differ.
+/// An invalid probe spec is an error before any attempt, including a host that
+/// is neither an IP address nor `localhost`. A command that cannot start is also
+/// an error, since no later attempt would differ.
 pub fn wait_until_ready<T: CommandProbeTransport + ?Sized>(
     config: &ReadinessConfig,
     transport: &T,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(&ReadinessProgress<'_>),
-) -> Result<ReadinessOutcome, HealthError> {
-    wait_with_resolver(config, transport, cancel, progress, system_resolve)
-}
-
-/// [`wait_until_ready`] with the resolver supplied, so tests can stall name
-/// resolution.
-pub(crate) fn wait_with_resolver<T: CommandProbeTransport + ?Sized>(
-    config: &ReadinessConfig,
-    transport: &T,
-    cancel: &dyn Fn() -> bool,
-    progress: &mut dyn FnMut(&ReadinessProgress<'_>),
-    resolver: Resolver,
 ) -> Result<ReadinessOutcome, HealthError> {
     validate(&config.probe)?;
     let started = Instant::now();
@@ -141,7 +130,7 @@ pub(crate) fn wait_with_resolver<T: CommandProbeTransport + ?Sized>(
         attempts += 1;
         let timeout = config.probe.timeout.min(left);
         let cut_by_budget = timeout < config.probe.timeout;
-        match run_attempt(&config.probe.kind, timeout, transport, resolver)? {
+        match run_attempt(&config.probe.kind, timeout, transport)? {
             ProbeOutcome::Ready => return Ok(ReadinessOutcome::Ready { attempts }),
             // A definite answer cannot change while the budget runs, so the
             // wait ends now with the status the service gave.
