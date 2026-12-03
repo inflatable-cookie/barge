@@ -568,15 +568,10 @@ impl Compose {
         budget: Budget<'_>,
         operation: &'static str,
     ) -> Result<Invocation, Error> {
-        let (env, workdir) = if self.spec.files.is_empty() {
-            (Environment::default(), None)
-        } else {
-            (self.spec.env.clone(), self.spec.working_dir.as_deref())
-        };
         self.prepare(
             args.iter().map(OsString::from).collect(),
-            env,
-            workdir,
+            Environment::default(),
+            None,
             budget,
             operation,
         )

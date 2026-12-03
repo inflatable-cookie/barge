@@ -176,7 +176,7 @@ impl Compose {
         }
         let ids = ids.iter().map(String::as_str).collect();
         let output = self.inspect_output(&ids, budget)?;
-        let rows = self.decode_inspect(&output, &ids)?;
+        let rows = self.decode_inspect(&output, &ids, false)?;
         let network: Vec<InspectNetwork> = serde_json::from_slice(&output)
             .map_err(|_| Error::InvalidOutput("invalid Compose inspect ports"))?;
         rows.into_iter()
@@ -246,7 +246,18 @@ impl Compose {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.decode_inspect(&self.inspect_output(ids, budget)?, ids)
+        self.decode_inspect(&self.inspect_output(ids, budget)?, ids, false)
+    }
+
+    pub(super) fn inspect_one_allow_empty(
+        &self,
+        id: &str,
+        budget: Budget<'_>,
+    ) -> Result<Option<InspectedContainer>, Error> {
+        let ids = BTreeSet::from([id]);
+        let output = self.inspect_output(&ids, budget)?;
+        let mut rows = self.decode_inspect(&output, &ids, true)?;
+        Ok(rows.pop())
     }
 
     fn inspect_output(&self, ids: &BTreeSet<&str>, budget: Budget<'_>) -> Result<Vec<u8>, Error> {
@@ -262,6 +273,7 @@ impl Compose {
         &self,
         bytes: &[u8],
         ids: &BTreeSet<&str>,
+        allow_empty: bool,
     ) -> Result<Vec<InspectedContainer>, Error> {
         let mode = if self.is_nerdctl() {
             InspectMode::AllowNerdctlNeverStarted
@@ -272,6 +284,9 @@ impl Compose {
             .map_err(|_| Error::InvalidOutput("invalid Compose container inspect output"))?;
         let rows = parse_inspected_containers(stdout, mode)
             .map_err(|_| Error::InvalidOutput("invalid Compose container inspect output"))?;
+        if allow_empty && rows.is_empty() {
+            return Ok(rows);
+        }
         if rows.len() != ids.len()
             || rows
                 .iter()
