@@ -30,6 +30,10 @@ fn tray_icon() -> tauri::image::Image<'static> {
     tauri::include_image!("icons/tray-template@2x.png")
 }
 
+fn should_prevent_exit(code: Option<i32>, has_open_windows: bool) -> bool {
+    code.is_none() && !has_open_windows
+}
+
 fn run() -> tauri::Result<()> {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -149,8 +153,38 @@ fn run() -> tauri::Result<()> {
                 });
             }
         }
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+            if should_prevent_exit(*code, !app.webview_windows().is_empty()) {
+                api.prevent_exit();
+            }
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_prevent_exit;
+
+    #[test]
+    fn prevents_unrequested_exit_when_no_windows_are_open() {
+        assert!(should_prevent_exit(None, false));
+    }
+
+    #[test]
+    fn allows_unrequested_exit_when_a_window_is_open() {
+        assert!(!should_prevent_exit(None, true));
+    }
+
+    #[test]
+    fn allows_explicit_exit_when_no_windows_are_open() {
+        assert!(!should_prevent_exit(Some(0), false));
+    }
+
+    #[test]
+    fn allows_explicit_exit_when_a_window_is_open() {
+        assert!(!should_prevent_exit(Some(0), true));
+    }
 }

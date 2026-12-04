@@ -66,8 +66,12 @@ After using the cards once more (PR #106) Tom asked for:
     launch" setting (on by default);
   - launching the app again while it runs reopens the window (macOS
     `RunEvent::Reopen`);
-- **Window on demand:** also opened from the menu. The app shows a Dock icon
-  only while the window is open (`ActivationPolicy::Accessory` otherwise).
+- **Window on demand:** also opened from the menu. Closing the main window
+  (red close button or Cmd+W) destroys it, hides the Dock icon and leaves the
+  menu-bar app running (`ActivationPolicy::Accessory`). Open Barge, Settings,
+  Storage or macOS Reopen builds or shows the window again and restores the
+  Dock icon (`ActivationPolicy::Regular`). Quit in the menu, Cmd+Q, and the
+  app's explicit quit command exit the process.
   An unbundled dev build has no bundle icon, so the app sets the Dock icon
   itself on every switch to Regular, again shortly after (the Dock creates the
   tile asynchronously), and once more when AppKit has finished launching,
