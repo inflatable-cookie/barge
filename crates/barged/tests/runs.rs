@@ -3000,6 +3000,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        image: None,
         version: Default::default(),
         prepare: None,
         command_offline: false,
@@ -3221,6 +3222,7 @@ fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
         let request = RunRequest {
             platform: PlatformConstraint::Any,
             needs: Default::default(),
+            image: None,
             version: Default::default(),
             prepare: None,
             command_offline: false,
@@ -3641,6 +3643,8 @@ fn wait_for_stream_output(
 
 #[test]
 fn remote_run_with_podman_image_reports_state_result_and_argv() {
+    const DEFAULT_IMAGE: &str = "localhost/barge-run:fedora45";
+    const CUSTOM_IMAGE: &str = "localhost/barge-run:custom";
     let env_dir = TempDir::new("barged-fake-podman").unwrap();
     let bin_dir = env_dir.child("bin");
     let home_dir = env_dir.child("home");
@@ -3684,7 +3688,7 @@ fn remote_run_with_podman_image_reports_state_result_and_argv() {
             r#"#!/bin/sh
 case "$1" in
   image)
-    if [ "$2" = "exists" ] && [ "$3" = "localhost/barge-run:fedora45" ]; then
+    if [ "$2" = "exists" ] && {{ [ "$3" = "{default_image}" ] || [ "$3" = "{custom_image}" ]; }}; then
       exit 0
     fi
     if [ "$2" = "inspect" ]; then
@@ -3772,7 +3776,9 @@ esac
 exit 1
 "#,
             log = argv_log.display(),
-            pid_dir = bin_dir.display()
+            pid_dir = bin_dir.display(),
+            default_image = DEFAULT_IMAGE,
+            custom_image = CUSTOM_IMAGE
         ),
     );
 
@@ -3782,14 +3788,22 @@ exit 1
         user: "tester".to_string(),
         transient_units: true,
     };
-    let server = TestServer::start_with_image(
-        true,
-        3600,
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Managed),
+            volume: Some("Builds".into()),
+            log_retention_s: 3600,
+            image: Some(DEFAULT_IMAGE.into()),
+            images: BTreeMap::from([
+                ("playwright".into(), DEFAULT_IMAGE.into()),
+                ("custom".into(), CUSTOM_IMAGE.into()),
+            ]),
+            ..RunsConfig::default()
+        },
         Some(host_env),
         Arc::new(NoPower),
-        1 << 30,
-        DEFAULT_RUN_MAX_SEED_BYTES,
-        Some("localhost/barge-run:fedora45".to_string()),
+        None,
     );
 
     // Plain /v1/state omits run_image to stay compatible with older clients.
@@ -3800,6 +3814,17 @@ exit 1
         plain_json.get("run_image").is_none(),
         "plain /v1/state must omit run_image: {plain_body}"
     );
+    assert!(plain_json.get("run_images").is_none(), "{plain_body}");
+    let plain_state: barge_machine::State = serde_json::from_value(plain_json.clone()).unwrap();
+    assert!(plain_state.run_images.is_empty());
+    assert_eq!(serde_json::to_value(plain_state).unwrap(), plain_json);
+
+    let (status, body) = server.request("GET", "/v1/state?runs=1", None);
+    assert_eq!(status, 200, "{body}");
+    let state: barge_machine::State = serde_json::from_str(&body).unwrap();
+    assert!(state.run_capabilities.iter().any(|cap| cap == "images"));
+    assert_eq!(state.run_images, ["custom", "playwright"]);
+    assert!(!body.contains(CUSTOM_IMAGE), "{body}");
 
     // /v1/state?load=1 and /v1/state?image=1 both report run_image with its ID.
     for query in ["/v1/state?load=1", "/v1/state?image=1"] {
@@ -3807,7 +3832,7 @@ exit 1
         assert_eq!(status, 200);
         let state: barge_machine::State = serde_json::from_str(&body).unwrap();
         let img = state.run_image.expect("run_image present on opt-in state");
-        assert_eq!(img.reference, "localhost/barge-run:fedora45");
+        assert_eq!(img.reference, DEFAULT_IMAGE);
         assert_eq!(img.id.as_deref(), Some("sha256:feedface01234567"));
     }
 
@@ -3844,7 +3869,11 @@ exit 1
         0,
         RunOwner::Worktree("wt-podman".to_string()),
     );
-    let result = run_and_wait(&server, &start_req);
+    let legacy_json = serde_json::to_value(&start_req).unwrap();
+    assert!(legacy_json.get("image").is_none());
+    let legacy_request: RunStartRequest = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&legacy_request).unwrap(), legacy_json);
+    let result = run_and_wait(&server, &legacy_request);
     let (status, log_body) = server.request("GET", &result.log.location, None);
     assert_eq!(status, 200);
     let log_doc: RunLogResponse = serde_json::from_str(&log_body).unwrap();
@@ -3854,10 +3883,7 @@ exit 1
         RunOutcome::Exited { code: 0 },
         "log:\n{log_text}"
     );
-    assert_eq!(
-        result.image.as_deref(),
-        Some("localhost/barge-run:fedora45")
-    );
+    assert_eq!(result.image.as_deref(), Some(DEFAULT_IMAGE));
     assert!(
         log_text.contains("in-image:1.97.1:yes"),
         "environment values must reach the container command unchanged: {log_text:?}"
@@ -3889,6 +3915,8 @@ exit 1
     assert!(lines.contains(&"/.barge-status"), "{recorded}");
     assert!(lines.contains(&"--env-file"), "{recorded}");
     assert!(lines.contains(&"--pull=never"), "{recorded}");
+    assert!(lines.contains(&DEFAULT_IMAGE), "{recorded}");
+    assert!(!lines.contains(&CUSTOM_IMAGE), "{recorded}");
     assert!(!recorded.contains("CUSTOM_FLAG=yes"), "{recorded}");
     assert!(!recorded.contains("RUSTUP_TOOLCHAIN=1.97.1"), "{recorded}");
     assert!(
@@ -3959,7 +3987,7 @@ exit 1
         .contains("first\nsecond"));
 
     // Direct binary execution with no shell or Python wrapper (shell-less image path).
-    let direct_req = RunStartRequest::new(
+    let mut direct_req = RunStartRequest::new(
         "podman-direct-bin",
         repo,
         &fixture.head,
@@ -3970,10 +3998,22 @@ exit 1
         0,
         RunOwner::Worktree("wt-podman".to_string()),
     );
-    assert_eq!(
-        run_and_wait(&server, &direct_req).outcome,
-        RunOutcome::Exited { code: 0 }
-    );
+    for name in ["unknown", CUSTOM_IMAGE] {
+        direct_req.image = Some(name.into());
+        let (status, body) = server.post_json("/v1/runs/start", &direct_req);
+        assert_eq!(status, 409, "{body}");
+        let error: DaemonError = serde_json::from_str(&body).unwrap();
+        assert_eq!(error.error, "refused");
+        assert!(error.message.contains(name), "{error:?}");
+    }
+    fs::write(&argv_log, "").unwrap();
+    direct_req.image = Some("custom".into());
+    let result = run_and_wait(&server, &direct_req);
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
+    assert_eq!(result.image.as_deref(), Some(CUSTOM_IMAGE));
+    let argv = fs::read_to_string(&argv_log).unwrap();
+    assert!(argv.lines().any(|arg| arg == CUSTOM_IMAGE), "{argv}");
+    assert!(!argv.lines().any(|arg| arg == DEFAULT_IMAGE), "{argv}");
 
     // New top-level Cargo-home files persist to the host and are visible in a
     // subsequent run alongside host config.toml.
@@ -5107,6 +5147,7 @@ exit 1
 
 #[test]
 fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
+    const IMAGE: &str = "localhost/barge-run:test";
     let env_dir = TempDir::new("barged-v2-image").unwrap();
     let bin_dir = env_dir.child("bin");
     let home = env_dir.child("home");
@@ -5116,9 +5157,15 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
         fs::create_dir_all(dir).unwrap();
     }
     write_phase_fake_podman(&bin_dir, &argv_log, &env_log);
-    let server = TestServer::start_with_image(
-        true,
-        60,
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Managed),
+            volume: Some("Builds".into()),
+            log_retention_s: 60,
+            images: BTreeMap::from([("custom".into(), IMAGE.into())]),
+            ..RunsConfig::default()
+        },
         Some(HostEnv {
             home: home.clone(),
             path: format!("{}:/usr/bin:/bin", bin_dir.display()),
@@ -5127,9 +5174,7 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
             transient_units: false,
         }),
         Arc::new(NoPower),
-        1 << 30,
-        DEFAULT_RUN_MAX_SEED_BYTES,
-        Some("localhost/barge-run:test".into()),
+        None,
     );
     let fixture = GitFixture::new(&[
         ("Cargo.lock", ""),
@@ -5142,11 +5187,13 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
     upload_bundle(&server, "seed-generic-image", repo, &fixture);
     let mut request = sleep_run("generic-image", repo, &fixture, 0, 10_000);
     request.version = RunVersion::V2;
+    request.image = Some("custom".into());
     request.prepare = Some(shell_argv(r#"touch "$BARGE_SCRATCH_DIR/prepared""#));
     request.command = shell_argv(r#"test -f "$BARGE_SCRATCH_DIR/prepared""#);
     request.command_offline = true;
     let result = run_and_wait(&server, &request);
     assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
+    assert_eq!(result.image.as_deref(), Some(IMAGE));
 
     let argv = fs::read_to_string(argv_log).unwrap();
     let phases: Vec<_> = argv
@@ -5156,6 +5203,10 @@ fn v2_podman_mounts_the_same_generic_places_for_both_phases() {
     let [prepare, command] = phases.as_slice() else {
         panic!("expected exactly two Podman runs, got {argv}");
     };
+    assert!(
+        prepare.contains(&IMAGE) && command.contains(&IMAGE),
+        "{argv}"
+    );
     assert!(prepare.contains(&"barge-run-prep-generic-image"));
     assert!(prepare.contains(&"--network=host"));
     assert!(command.contains(&"barge-run-cmd-generic-image"));
@@ -5208,6 +5259,9 @@ fn cwd_runs_both_phases_in_subdirectory_and_refuses_invalid_missing_or_escaped()
     assert_eq!(status, 200, "{runs_state}");
     let runs_doc: barge_machine::State = serde_json::from_str(&runs_state).unwrap();
     assert!(runs_doc.run_capabilities.iter().any(|cap| cap == "cwd"));
+    assert!(runs_doc.run_capabilities.iter().any(|cap| cap == "images"));
+    assert!(runs_doc.run_images.is_empty());
+    assert!(!runs_state.contains("run_images"), "{runs_state}");
     assert!(runs_doc
         .run_capabilities
         .iter()
@@ -5368,6 +5422,7 @@ fn run_remote_refuses_daemon_without_cwd_capability() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        image: None,
         version: RunVersion::V2,
         prepare: None,
         command_offline: false,

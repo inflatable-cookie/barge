@@ -30,6 +30,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
     RunRequest {
         platform,
         needs: Capabilities::default(),
+        image: None,
         version: Default::default(),
         prepare: None,
         command_offline: false,
@@ -937,6 +938,7 @@ fn filtered_display_remote_falls_back_to_host() {
             }),
             labels: vec![],
             run_capabilities: vec![],
+            run_images: Vec::new(),
         },
     )]);
     assert!(matches!(
@@ -1704,7 +1706,97 @@ fn awake(load: barge::run::RemoteLoad) -> barge::run::RemoteLiveState {
         load: Some(load),
         labels: Vec::new(),
         run_capabilities: vec!["cwd".to_owned()],
+        run_images: Vec::new(),
     }
+}
+
+#[test]
+fn named_image_placement_requires_both_advertisements_and_excludes_local_targets() {
+    use barge::run::RemoteLiveState;
+
+    let fixture = Fixture::new();
+    let awake = |capabilities: &[&str], images: &[&str]| RemoteLiveState::Awake {
+        load: None,
+        labels: Vec::new(),
+        run_capabilities: capabilities.iter().map(|name| (*name).to_owned()).collect(),
+        run_images: images.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let probe = MapProbe::from_entries([
+        ("old", awake(&[], &["playwright"])),
+        ("other-image", awake(&["images"], &["cuda"])),
+        ("compatible", awake(&["images"], &["playwright"])),
+        ("sleeping", RemoteLiveState::Asleep),
+    ]);
+    let mut requested = request(&fixture, PlatformConstraint::Any);
+    requested.image = Some("playwright".into());
+    declare_remotes(
+        &fixture,
+        &[
+            remote("old", 4),
+            remote("other-image", 4),
+            remote("compatible", 1),
+        ],
+    );
+
+    let Resolution::Remote {
+        lease, candidates, ..
+    } = fixture
+        .barge
+        .run_resolve_with_probe(&requested, None, &mut |_| {}, &probe)
+        .unwrap()
+    else {
+        panic!("expected a remote lease for the requested image");
+    };
+    assert_eq!(lease.machine(), "compatible");
+    for (machine, message) in [
+        ("old", "does not support named run images"),
+        ("other-image", "does not advertise run image profile"),
+    ] {
+        assert!(
+            candidates.iter().any(|candidate| {
+                candidate.target == machine
+                    && candidate.status == CandidateStatus::Skipped
+                    && candidate.note.contains(message)
+                    && candidate.note.contains("playwright")
+            }),
+            "{candidates:?}"
+        );
+    }
+
+    declare_remotes(&fixture, &[remote("old", 4), remote("sleeping", 1)]);
+    let preview = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(preview, RunPreview::Remote { machine, .. } if machine == "sleeping"));
+    let unprobed = fixture.barge.run_preview(&requested).unwrap();
+    assert!(matches!(unprobed, RunPreview::Remote { .. }));
+
+    declare_remotes(&fixture, &[remote("old", 4)]);
+    let denied = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(denied, RunPreview::Denied { .. }));
+    requested.image = None;
+    let default = fixture
+        .barge
+        .run_preview_with_probe(&requested, &probe)
+        .unwrap();
+    assert!(matches!(default, RunPreview::Remote { machine, .. } if machine == "old"));
+
+    declare_target(&fixture, &[format!("{CONTAINER_OS}-any")]);
+    declare_profile(&fixture);
+    requested.platform = PlatformConstraint::Os(CONTAINER_OS.to_owned());
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::LocalContainer { .. }
+    ));
+    requested.image = Some("playwright".into());
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::Denied { .. }
+    ));
 }
 
 #[test]
@@ -1727,6 +1819,7 @@ fn placement_requires_every_label_even_for_display_runs() {
                 load: None,
                 labels: vec!["Clang".into(), "fast".into()],
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         ("asleep", RemoteLiveState::Asleep),
@@ -1736,6 +1829,7 @@ fn placement_requires_every_label_even_for_display_runs() {
                 load: None,
                 labels: vec!["fast".into(), "clang".into(), "extra".into()],
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
     ]);
@@ -2179,6 +2273,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         (
@@ -2187,6 +2282,7 @@ fn daemon_without_load_block_places_by_slots_alone() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
     ]);
@@ -2361,6 +2457,7 @@ fn stalled_remote_probe_does_not_hold_account_lock() {
             RemoteLiveState::Awake {
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
                 load: Some(RemoteLoad {
                     mem_available_bytes: Some(20 * common::GIB),
                     ..Default::default()
@@ -2448,6 +2545,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         (
@@ -2456,6 +2554,7 @@ fn older_daemons_and_display_targets_preserve_declaration_order() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
     ]);
@@ -2586,6 +2685,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
                     run_capabilities: Vec::new(),
+                    run_images: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2599,6 +2699,7 @@ fn hold_released_during_another_probe_is_probed_before_leasing() {
                 return RemoteLiveState::Awake {
                     labels: Vec::new(),
                     run_capabilities: Vec::new(),
+                    run_images: Vec::new(),
                     load: Some(RemoteLoad {
                         mem_available_bytes: Some(20 * common::GIB),
                         user_active: Some(true),
@@ -2685,6 +2786,7 @@ fn old_daemon_awake_does_not_beat_asleep_warm_slot() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         ("sleeper", RemoteLiveState::Asleep),
@@ -2864,6 +2966,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
             load: None,
             labels: Vec::new(),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         },
     )]);
     // Declare only `old-pc` first so fallback to host shows the skip note.
@@ -2914,6 +3017,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         (
@@ -2922,6 +3026,7 @@ fn cwd_placement_skips_old_daemon_and_status_shows_cwd() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: vec!["cwd".to_owned()],
+                run_images: Vec::new(),
             },
         ),
     ]);
@@ -2959,6 +3064,7 @@ fn cwd_normalises_dot_and_empty_and_rejects_invalid_before_placement() {
             load: None,
             labels: Vec::new(),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         },
     )]);
 
@@ -3312,6 +3418,7 @@ fn placement_skips_awake_machine_that_does_not_support_submodules() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: Vec::new(),
+                run_images: Vec::new(),
             },
         ),
         (
@@ -3320,6 +3427,7 @@ fn placement_skips_awake_machine_that_does_not_support_submodules() {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: vec!["submodules".to_owned()],
+                run_images: Vec::new(),
             },
         ),
     ]);

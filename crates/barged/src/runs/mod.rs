@@ -94,7 +94,8 @@ struct PipelineOutput {
     outputs: Vec<OutputRecord>,
 }
 
-struct PreparedRun {
+struct PreparedRun<'a> {
+    image: Option<&'a str>,
     barge: Barge,
     volume: String,
     builds_area: Area,
@@ -112,6 +113,7 @@ struct PreparedRun {
 }
 
 struct SyncInput<'a> {
+    image: Option<&'a str>,
     volume: &'a str,
     request: &'a RunStartRequest,
     repo_hash: &'a str,
@@ -166,6 +168,7 @@ pub struct RunManager {
     git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
+    images: BTreeMap<String, String>,
     keep_awake_after_s: u64,
     /// Daemon state directory, where the podman-use marker lives.
     state_dir: Option<PathBuf>,
@@ -216,6 +219,7 @@ impl RunManager {
             git_https_rewrite: config.git_https_rewrite,
             git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
             image: config.image.clone(),
+            images: config.images.clone(),
             keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
             state_dir: None,
             machine_id: String::new(),
@@ -234,9 +238,9 @@ impl RunManager {
 
     /// Validate runtime prerequisites at daemon startup. First removes what an
     /// earlier daemon left running, whatever this configuration says, and fails
-    /// startup if that cannot be verified. When `runs.enabled` and `runs.image`
-    /// are both set, verifies the image exists in podman and records its image
-    /// ID for `/v1/state`.
+    /// startup if that cannot be verified. When runs are enabled, verifies all
+    /// configured images exist in local Podman storage and records the default
+    /// image ID for `/v1/state`.
     pub fn validate_startup(&self) -> crate::Result<()> {
         exec::validate_operator_env(&self.env)?;
         let marker = self
@@ -258,15 +262,20 @@ impl RunManager {
             )
         })?;
         self.login_env.snapshot(mode, &self.host_env)?;
-        if let Some(image) = self.image.as_deref() {
+        if self.image.is_some() || !self.images.is_empty() {
             // Recorded before any container can start, so a later start that cannot
             // verify cleanup refuses to proceed, whatever the image setting then is.
             let marker = marker.ok_or_else(|| {
-                crate::Error::new("runs.image needs a daemon state directory to record podman use")
+                crate::Error::new("run images need a daemon state directory to record Podman use")
             })?;
             transient::record_podman_use(&marker).map_err(crate::Error::new)?;
-            let info = exec::validate_image(&self.host_env, image)?;
+        }
+        if let Some(image) = self.image.as_deref() {
+            let info = exec::validate_image(&self.host_env, "runs.image", image)?;
             *lock(&self.resolved_image) = Some(info);
+        }
+        for (name, image) in &self.images {
+            exec::validate_image(&self.host_env, &format!("runs.images[{name:?}]"), image)?;
         }
         Ok(())
     }
@@ -288,6 +297,10 @@ impl RunManager {
 
     pub(crate) fn mode(&self) -> Option<RunMode> {
         self.mode.filter(|_| self.enabled)
+    }
+
+    pub(crate) fn image_profiles(&self) -> impl Iterator<Item = &String> {
+        self.images.keys()
     }
 
     pub(crate) fn labels(&self) -> &[String] {
@@ -569,6 +582,21 @@ impl RunManager {
         mut request: RunStartRequest,
     ) -> std::result::Result<RunStartResponse, RunError> {
         let volume = self.require_enabled()?.to_string();
+        let image = match &request.image {
+            Some(name) => {
+                barge::run::validate_image_profile(name).map_err(|error| RunError::Conflict {
+                    code: "refused",
+                    message: error.to_string(),
+                })?;
+                Some(self.images.get(name).ok_or_else(|| RunError::Conflict {
+                    code: "refused",
+                    message: format!(
+                        "run image profile {name:?} is not configured on this machine"
+                    ),
+                })?)
+            }
+            None => self.image.as_ref(),
+        };
         if !request
             .required_labels
             .iter()
@@ -620,7 +648,7 @@ impl RunManager {
         for host in &request.git_relay_hosts {
             validate_host(host).map_err(|error| RunError::BadRequest(error.to_string()))?;
         }
-        if request.command_offline && self.image.is_none() {
+        if request.command_offline && image.is_none() {
             return Err(RunError::BadRequest(
                 "command_offline requires a configured runs.image".to_string(),
             ));
@@ -701,6 +729,7 @@ impl RunManager {
 
         let response = RunStartResponse::new(request.request_id.clone());
         let manager = Arc::clone(self);
+        let image = image.cloned();
         thread::spawn(move || {
             let mut slot_guard = SlotGuard::new(
                 Arc::clone(&manager.registry),
@@ -710,6 +739,7 @@ impl RunManager {
             manager.execute_run(
                 &volume,
                 request,
+                image,
                 secrets,
                 repo_hash,
                 staged_upload,
@@ -892,6 +922,7 @@ impl RunManager {
         &self,
         volume: &str,
         request: RunStartRequest,
+        image: Option<String>,
         secrets: Vec<ResolvedSecret>,
         repo_hash: String,
         staged_upload: StagedUpload,
@@ -918,6 +949,7 @@ impl RunManager {
 
         let pipeline = catch_unwind(AssertUnwindSafe(|| {
             let prepared = self.prepare_sync_stage(SyncInput {
+                image: image.as_deref(),
                 volume,
                 request: &request,
                 repo_hash: &repo_hash,
@@ -991,18 +1023,19 @@ impl RunManager {
             area: output.area,
             outputs,
             source_mode: Some(source_mode),
-            image: self.image.clone(),
+            image,
             mode: self.mode(),
             labels: self.labels.clone(),
         };
         handle.finish(finished_ms, result);
     }
 
-    fn prepare_sync_stage(
+    fn prepare_sync_stage<'a>(
         &self,
-        sync: SyncInput<'_>,
-    ) -> std::result::Result<PreparedRun, StageFailure> {
+        sync: SyncInput<'a>,
+    ) -> std::result::Result<PreparedRun<'a>, StageFailure> {
         let SyncInput {
+            image,
             volume,
             request,
             repo_hash,
@@ -1202,32 +1235,33 @@ impl RunManager {
                 area: area_use(&builds_area, &build_root.id),
             })?;
 
-        let (shared_cargo_home, cargo_home_hold) =
-            if request.version.is_legacy() && self.image.is_some() {
-                let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
-                    .map_err(StageFailure::sync_from_run_error)?;
-                let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
-                    .map_err(StageFailure::sync_from_run_error)?;
-                let hold = cargo_area
-                    .try_hold(&cargo_root.id, Mode::Shared)
-                    .map_err(|e| {
-                        StageFailure::sync(format!(
-                            "cannot hold shared cargo home {}: {e}",
-                            cargo_root.id
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        StageFailure::sync(format!(
-                            "shared cargo home {} is exclusively held",
-                            cargo_root.id
-                        ))
-                    })?;
-                (Some(cargo_root.path), Some(hold))
-            } else {
-                (None, None)
-            };
+        let (shared_cargo_home, cargo_home_hold) = if request.version.is_legacy() && image.is_some()
+        {
+            let cargo_area = declare_area(&barge, volume, CARGO_HOME_AREA)
+                .map_err(StageFailure::sync_from_run_error)?;
+            let cargo_root = ensure_adopted_root(&cargo_area, CARGO_HOME_ROOT_ID, "cargo-home")
+                .map_err(StageFailure::sync_from_run_error)?;
+            let hold = cargo_area
+                .try_hold(&cargo_root.id, Mode::Shared)
+                .map_err(|e| {
+                    StageFailure::sync(format!(
+                        "cannot hold shared cargo home {}: {e}",
+                        cargo_root.id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    StageFailure::sync(format!(
+                        "shared cargo home {} is exclusively held",
+                        cargo_root.id
+                    ))
+                })?;
+            (Some(cargo_root.path), Some(hold))
+        } else {
+            (None, None)
+        };
 
         Ok(PreparedRun {
+            image,
             barge,
             volume: volume.to_owned(),
             builds_area,
@@ -1249,7 +1283,7 @@ impl RunManager {
         &self,
         request: &RunStartRequest,
         secrets: Vec<ResolvedSecret>,
-        mut prepared: PreparedRun,
+        mut prepared: PreparedRun<'_>,
         handle: &Arc<RunHandle>,
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> std::result::Result<PipelineOutput, StageFailure> {
@@ -1259,6 +1293,7 @@ impl RunManager {
             );
         }
         let PreparedRun {
+            image,
             barge: _,
             volume: _,
             builds_area,
@@ -1275,12 +1310,11 @@ impl RunManager {
             run_env,
         } = prepared;
 
-        if self.image.is_some() {
+        if image.is_some() {
             exec::ensure_cargo_cache_dirs(&self.host_env.home);
         }
         let toolchain_container =
-            self.image
-                .as_deref()
+            image
                 .zip(shared_cargo_home.as_deref())
                 .map(|(image, cargo_home)| ContainerRun {
                     image,
@@ -1296,8 +1330,7 @@ impl RunManager {
                     secrets_dir: None,
                 });
         let command_container =
-            self.image
-                .as_deref()
+            image
                 .zip(shared_cargo_home.as_deref())
                 .map(|(image, cargo_home)| ContainerRun {
                     image,
@@ -1418,7 +1451,7 @@ impl RunManager {
         &self,
         request: &RunStartRequest,
         secrets: &[ResolvedSecret],
-        prepared: &PreparedRun,
+        prepared: &PreparedRun<'_>,
         redactor: &SecretRedactor,
         started: Instant,
         handle: &Arc<RunHandle>,
@@ -1497,7 +1530,7 @@ impl RunManager {
         &self,
         request: &RunStartRequest,
         secrets: Vec<ResolvedSecret>,
-        mut prepared: PreparedRun,
+        mut prepared: PreparedRun<'_>,
         places: RunPlaces,
         handle: &Arc<RunHandle>,
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
@@ -1574,7 +1607,7 @@ impl RunManager {
                     secret.phases.contains(&phase)
                         && matches!(secret.present, SecretPresentation::Git { .. })
                 });
-            let shared_dir = if self.image.is_some() && needs_cred_socket {
+            let shared_dir = if prepared.image.is_some() && needs_cred_socket {
                 match transient::shared_socket_dir(&self.host_env) {
                     Ok(dir) => dir,
                     Err(reason) => {
@@ -1619,7 +1652,7 @@ impl RunManager {
                     };
                 }
             }
-            let container = self.image.as_deref().map(|image| ContainerRun {
+            let container = prepared.image.map(|image| ContainerRun {
                 image,
                 name: exec::container_name(&request.request_id, container_phase),
                 host_env: &self.host_env,
@@ -2036,12 +2069,12 @@ mod tests {
     }
 
     #[test]
-    fn enabling_an_image_records_podman_use_before_any_run_can_start() {
+    fn named_images_are_checked_and_record_podman_use_before_any_run_can_start() {
         let temp = TempDir::new("barged-record-use").expect("temp dir");
         let config = RunsConfig {
             enabled: true,
             mode: Some(RunMode::Managed),
-            image: Some("localhost/barge-run:fedora45".to_string()),
+            images: BTreeMap::from([("custom".into(), "localhost/barge-run:custom".into())]),
             ..RunsConfig::default()
         };
         let (runs, state) = manager(&temp, &config);
@@ -2051,13 +2084,26 @@ mod tests {
             .join(transient::PODMAN_USED_MARKER);
         assert!(!marker.exists(), "a fresh install has not run podman");
 
-        runs.validate_startup().expect("startup with an image");
+        runs.validate_startup().expect("startup with named images");
 
         assert!(
             marker.is_file(),
             "the marker must exist after startup with an image"
         );
-        let _ = state;
+        let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+        assert!(
+            calls.contains("podman image exists localhost/barge-run:custom"),
+            "{calls}"
+        );
+
+        let podman = temp.child("bin").join("podman");
+        fs::write(&podman, "#!/bin/sh\n[ \"$1\" != image ]\n").unwrap();
+        let error = runs.validate_startup().unwrap_err();
+        assert!(
+            error.message().contains("runs.images[\"custom\"]"),
+            "{error}"
+        );
+        assert!(error.message().contains("is missing"), "{error}");
     }
 
     #[test]

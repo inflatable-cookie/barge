@@ -440,6 +440,7 @@ fn named_secrets_phase_scoping_file_cleanup_git_scope_and_redaction() {
     let mut request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        image: None,
         version: RunVersion::V2,
         prepare: Some(shell_argv(
             r#"

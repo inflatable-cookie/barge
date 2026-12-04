@@ -82,6 +82,7 @@ enum DisplayPlacement<'a> {
 impl Barge {
     fn host_display_capable(request: &RunRequest, targets: &super::targets::Targets) -> bool {
         targets.host_display()
+            && request.image.is_none()
             && request.fallback != super::Fallback::RemoteOnly
             && request
                 .platform
