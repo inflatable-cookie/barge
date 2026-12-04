@@ -167,6 +167,10 @@ pub struct RunRequest {
     pub command_offline: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Client-side version 2 environment defaults, merged remotely only when
+    /// the connected daemon advertises `env_places` and never over `env`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_place_defaults: BTreeMap<String, String>,
     pub budget: Duration,
     pub fallback: Fallback,
     /// Project name to adopt for a local container placement.
@@ -228,6 +232,8 @@ struct RunRequestWire {
     command_offline: bool,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    env_place_defaults: BTreeMap<String, String>,
     budget: Duration,
     fallback: Fallback,
     #[serde(default)]
@@ -257,6 +263,7 @@ impl From<RunRequestWire> for RunRequest {
             cwd: wire.cwd.filter(|value| !value.is_empty() && value != "."),
             command_offline: wire.command_offline,
             env: wire.env,
+            env_place_defaults: wire.env_place_defaults,
             budget: wire.budget,
             fallback: if wire.platform.remote {
                 Fallback::RemoteOnly

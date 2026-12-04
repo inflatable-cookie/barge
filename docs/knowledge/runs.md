@@ -483,6 +483,14 @@ and does not invoke a shell. Other variables, `argv` and sealed secret values
 remain unchanged. Daemons that support this behavior advertise
 `"env_places"` in `run_capabilities` from `GET /v1/state?runs=1`.
 
+Callers may put cache-path fallbacks in the client-side
+`RunRequest.env_place_defaults` map. After connecting or waking the machine,
+`barge-machine` merges those entries into the outgoing v2 `env` only when the
+live daemon advertises `"env_places"`; an explicit `RunRequest.env` entry
+wins. The defaults are not a separate daemon protocol field, and are omitted
+for older daemons. Non-empty defaults are refused on v1 remote runs. Local
+native runs ignore them.
+
 An optional `prepare` argv runs at `Preparing` before `Running`, in the same
 work tree and with the same places as `command`. Both phases run directly or
 in separate containers using the configured image. Output from prepare

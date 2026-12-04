@@ -44,6 +44,7 @@ fn request(fixture: &Fixture, platform: PlatformConstraint) -> RunRequest {
         command: vec!["check".to_owned()],
         cwd: None,
         env: Default::default(),
+        env_place_defaults: Default::default(),
         budget: Duration::from_secs(30),
         fallback: Fallback::LocalAllowed,
         container_project: None,
@@ -3234,6 +3235,61 @@ fn submodules_request_field_roundtrips_and_requires_v2() {
     direct_v1.submodules = Some(SubmoduleMode::Checkout);
     assert!(fixture.barge.run_preview(&direct_v1).is_err());
     assert!(resolve_err_not_ready(&fixture, &direct_v1));
+}
+
+#[test]
+fn env_place_defaults_roundtrip_and_default_to_empty() {
+    let fixture = Fixture::new();
+    let request: RunRequest = serde_json::from_value(json!({
+        "version": 2,
+        "env_place_defaults": {
+            "CARGO_HOME": "$BARGE_SHARED_CACHE_DIR/cargo"
+        },
+        "source": {"repo": "r", "base": "b", "tree": "t"},
+        "command": ["check"],
+        "budget": {"secs": 30, "nanos": 0},
+        "fallback": "remote_only",
+        "owner": serde_json::to_value(RunOwner::Checkout(fixture.home.clone())).unwrap(),
+    }))
+    .unwrap();
+    assert_eq!(
+        request.env_place_defaults.get("CARGO_HOME"),
+        Some(&"$BARGE_SHARED_CACHE_DIR/cargo".to_owned())
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["env_place_defaults"]["CARGO_HOME"],
+        "$BARGE_SHARED_CACHE_DIR/cargo"
+    );
+
+    let mut empty = request;
+    empty.env_place_defaults.clear();
+    assert_eq!(
+        serde_json::to_value(empty)
+            .unwrap()
+            .get("env_place_defaults"),
+        None
+    );
+}
+
+#[test]
+fn local_native_run_ignores_env_place_defaults() {
+    use barge::run::RunVersion;
+
+    let fixture = Fixture::new();
+    let mut request = request(&fixture, PlatformConstraint::Local);
+    request.version = RunVersion::V2;
+    request.fallback = Fallback::LocalAllowed;
+    request.env_place_defaults.insert(
+        "BARGE_LOCAL_DEFAULT_PROBE".to_owned(),
+        "must-not-be-injected".to_owned(),
+    );
+    request.command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "test -z \"${BARGE_LOCAL_DEFAULT_PROBE:-}\"".to_owned(),
+    ];
+    let result = fixture.barge.run_local(&request).unwrap();
+    assert_eq!(result.outcome, RunOutcome::Exited { code: 0 });
 }
 
 fn resolve_err_not_ready(fixture: &Fixture, requested: &RunRequest) -> bool {

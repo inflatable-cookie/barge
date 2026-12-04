@@ -102,6 +102,7 @@ fn request(home: &Path, platform: PlatformConstraint, fallback: Fallback) -> Run
         command: vec!["check".to_owned()],
         cwd: None,
         env: Default::default(),
+        env_place_defaults: Default::default(),
         budget: Duration::from_secs(30),
         fallback,
         container_project: None,
