@@ -139,7 +139,7 @@ have `bytes: null`.
 ## Run documents
 
 `barge run resolve` and `barge run remote` read a bare request object from stdin. The fields are
-`platform`, `needs`, `source`, `command`, optional `cwd`, `env`, `budget`, `fallback`, optional
+`platform`, `needs`, optional `image`, `source`, `command`, optional `cwd`, `env`, `budget`, `fallback`, optional
 `container_project`, `owner`, and the optional `outputs` and `outputs_max_bytes`.
 
 - `platform` is a platform string such as `"linux-x86_64"`, `"linux-any"`,
@@ -153,6 +153,18 @@ have `bytes: null`.
   while `+remote` sets `fallback` to `remote_only`.
   `barge run resolve` and `barge run remote` also take `--platform <string>`,
   which replaces this field and merges its needs the same way.
+- `image` selects a [named run image profile](../runs.md#named-run-images) for
+  either remote run version. A `+image=<name>` suffix sets this field, including
+  on a `--platform` override. A platform override without the suffix keeps the
+  current profile. Serializing a request writes the profile as a top-level
+  `image` field and omits it when unset.
+
+  Daemons with runs enabled advertise `"images"` in `run_capabilities`
+  and sorted configured names in `run_images` on `GET /v1/state?runs=1`.
+  `run_images` is additive and omitted when empty. `POST /v1/runs/start`
+  carries the requested profile as `image` and omits the field when unset
+  for compatibility with older daemons. An unknown profile returns HTTP 409
+  with error code `refused`.
 - `needs` can include `min_cores`, `min_memory_bytes`, `gpu`,
   `min_vram_bytes`, `display` and `labels` (an array of strings). Omitted
   minimums, false booleans and an empty label list add no requirements.
@@ -327,7 +339,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |

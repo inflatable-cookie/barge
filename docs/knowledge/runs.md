@@ -96,9 +96,10 @@ platform may be `local`:
 | `memory=16g` | at least 16 GiB of memory |
 | `vram=8g` | at least 8 GiB of VRAM |
 | `label=oxide` | a label the machine reports (repeatable) |
+| `image=playwright` | an [image profile](#named-run-images) on a remote machine |
 
 Examples: `any+display+remote`, `any+display`, `linux-x86_64+gpu`, `any+cores=8+memory=16g`,
-`linux+label=oxide`, `local+display`.
+`linux+label=oxide`, `local+display`, `linux-x86_64+image=cuda+gpu`.
 
 - `darwin` is canonical and `macos` is an alias. `arm64` and `aarch64` are
   equivalent, as are `amd64` and `x86_64`. Known OSes are `darwin` and
@@ -121,7 +122,8 @@ Examples: `any+display+remote`, `any+display`, `linux-x86_64+gpu`, `any+cores=8+
   `barge run resolve --platform` and `barge run remote --platform`, which
   replace the platform. Their needs merge into the request's `needs`. Where
   both give a need, the stricter value wins: flags are ORed, minimums take the
-  larger value, and labels form a union. An overlap is never an error.
+  larger value, and labels form a union. An `image` suffix overrides the
+  request's image profile. A platform with no image suffix keeps it.
 - A platform string that is read alone, such as a target's platform or a
   consumer's `PlatformConstraint` parse, refuses the `+` suffix rather than
   dropping it. Read a string with needs through `PlatformRequirement::parse`,
@@ -135,6 +137,22 @@ no lease unless host capabilities must be read. With a display need it considers
 `local_only` does. Unlike `fallback: "local_only"`, it never uses a container,
 and `remote_only` with `local` is denied as `fallback_forbidden`. Keep
 `local_only` for requests that may still use a local container.
+
+### Named run images
+
+Use `any+image=playwright` or set `RunRequest.image` to select a profile from
+the host operator's [run image allowlist](../install-barged.md#named-image-profiles-runsimages).
+Names match `[a-z0-9][a-z0-9._-]*` and can have up to 64 characters. A platform
+string accepts a single image suffix, and the `local` platform rejects it.
+
+Only remote daemons can satisfy a named image request. Placement skips an
+awake daemon that lacks the `images` capability or the requested profile, and
+names the reason in its candidate notes. Sleeping and unprobed machines are
+eligible. `barge_machine::run_remote` checks the connected daemon after wake
+and refuses before syncing source if either advertisement is missing.
+At run start, the daemon resolves the name through its own allowlist and
+refuses unknown names. When the request omits an image, the daemon uses
+`runs.image` if configured, or runs natively.
 
 ## Resolution order
 
@@ -209,7 +227,7 @@ the daemon lacks `"cwd"`, and older daemons reject unknown fields on
 honours `cwd` by resolving it inside the owner's checkout and spawning the
 phases in that directory, enforces `budget` across `prepare` and `command`
 (killing the child process group as `budget_expired` on expiry), and refuses non-empty
-`outputs` (`outputs_max_bytes`), `secrets`, `container_project` or a zero
+`outputs` (`outputs_max_bytes`), `secrets`, `container_project`, `image` or a zero
 `budget` as usage errors.
 
 `remote_only` stops after the remote attempt and never falls back; when every
@@ -500,8 +518,8 @@ phase. If prepare ends the run, the result carries its outcome and
 `failed_stage: "preparing"`. The command never starts in that case.
 
 Prepare has network access. Set `command_offline: true` to launch the command
-with Podman's `--network=none`. The daemon refuses this option without
-`runs.image`. Both phases receive the [configured run
+with Podman's `--network=none`. This option requires the run to use a Podman
+image. Both phases receive the [configured run
 environment](../install-barged.md#run-environment-runsenv) and Git URL
 rewrites. Callers own tool-specific setup, including cache variables and
 preflight commands. No package caches are baked into the reference run image;
@@ -680,7 +698,7 @@ own tree and ignores them.
 
 A `RunResult` ties the outcome to the machine and actual platform, the
 repository URL, base commit, optional patch digest, optional `source_mode`
-(`bundle`, `seed` or `archive`), optional `image` (the configured `runs.image`
+(`bundle`, `seed` or `archive`), optional `image` (the resolved local Podman
 reference) and resulting tree ID. Remote results include the daemon's
 configured `mode` and any `labels`. Local results and older daemon results
 can omit both.

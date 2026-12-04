@@ -80,6 +80,7 @@ impl RemoteStateProbe for DaemonStateProbe {
                         .value
                         .mode
                         .map_or_else(Vec::new, |_| reached.value.run_capabilities),
+                    run_images: reached.value.run_images,
                     load: reached.value.load.map(|load| RemoteLoad {
                         mem_available_bytes: load.mem_available_bytes,
                         mem_total_bytes: load.mem_total_bytes,
@@ -212,6 +213,9 @@ fn run(
         .validate_submodules(request.submodules)
         .map_err(|error| Error::usage(error.to_string()))?;
     validate_env_place_defaults(request)?;
+    request
+        .validate_image()
+        .map_err(|error| Error::usage(error.to_string()))?;
     if request.version.is_legacy() && !request.secrets.is_empty() {
         return Err(Error::usage("secrets require run version 2"));
     }
@@ -258,6 +262,7 @@ fn run(
                         state.run_capabilities.iter().any(|cap| cap == "submodules");
                     let env_places_supported =
                         state.run_capabilities.iter().any(|cap| cap == "env_places");
+                    let images_supported = state.run_capabilities.iter().any(|cap| cap == "images");
                     let identity = RemoteIdentity {
                         machine_id: state.machine_id,
                         mode: state.mode,
@@ -265,6 +270,8 @@ fn run(
                         supports_cwd,
                         submodules_supported,
                         env_places_supported,
+                        images_supported,
+                        run_images: state.run_images,
                     };
                     Ok((state.power, (client.clone(), identity)))
                 })
@@ -342,6 +349,8 @@ struct RemoteIdentity {
     supports_cwd: bool,
     submodules_supported: bool,
     env_places_supported: bool,
+    images_supported: bool,
+    run_images: Vec<String>,
 }
 
 fn validate_env_place_defaults(request: &RunRequest) -> Result<()> {
@@ -434,6 +443,27 @@ fn execute_with_secrets(
             Error::refused("remote daemon does not advertise submodule support"),
             cancelled,
         ));
+    }
+    if let Some(image) = &request.image {
+        let refusal = if !identity.images_supported {
+            Some(format!(
+                "remote daemon does not support named run images (required profile {image:?})"
+            ))
+        } else if !identity.run_images.contains(image) {
+            Some(format!(
+                "remote daemon does not advertise run image profile {image:?}"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return Ok(before_start(
+                result,
+                RunStage::Syncing,
+                Error::refused(reason),
+                cancelled,
+            ));
+        }
     }
     if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
         return Ok(before_start(
@@ -735,6 +765,7 @@ fn sync(
         start.command_offline = request.command_offline;
         start.submodules = request.submodules;
         start.required_labels.clone_from(&request.needs.labels);
+        start.image.clone_from(&request.image);
         start.outputs = request.outputs.clone();
         start.outputs_max_bytes = request.outputs_max_bytes;
         if mode != RunSourceMode::Bundle {

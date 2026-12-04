@@ -179,6 +179,7 @@ fn read_request(flags: RunFlags) -> Result<RunRequest> {
     if let Some(platform) = flags.platform {
         request.set_platform(platform);
     }
+    request.validate_image()?;
     if let Some(cwd) = flags.cwd {
         request.cwd = cwd;
     }

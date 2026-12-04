@@ -1167,7 +1167,9 @@ impl Daemon {
                     "cwd".to_string(),
                     "submodules".to_string(),
                     "env_places".to_string(),
+                    "images".to_string(),
                 ];
+                state.run_images = self.runs.image_profiles().cloned().collect();
             }
         }
         if include_power {

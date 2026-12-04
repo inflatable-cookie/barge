@@ -165,6 +165,9 @@ pub struct State {
     /// Run capabilities advertised by `barged`, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_capabilities: Vec<String>,
+    /// Operator-allowlisted image profile names, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_images: Vec<String>,
 }
 
 impl State {
@@ -189,6 +192,7 @@ impl State {
             keep_awake_until_unix_ms: None,
             run_mounts: Vec::new(),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         }
     }
 
@@ -861,6 +865,9 @@ pub struct RunStartRequest {
     /// Required labels, checked again by the daemon before starting the run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_labels: Vec<String>,
+    /// Named image profile from the daemon's operator allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// Wall-clock execution budget in milliseconds.
     pub budget_ms: u64,
     /// Slot number from the caller's machine lease; concurrent runs on the same
@@ -952,6 +959,7 @@ impl RunStartRequest {
             command_offline: false,
             env,
             required_labels: Vec::new(),
+            image: None,
             budget_ms,
             slot,
             owner,

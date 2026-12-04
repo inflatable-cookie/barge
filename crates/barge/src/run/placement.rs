@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::machine_state::{MachineState, Unavailable};
 use super::targets::{RemoteTarget, WhenUserActive};
-use super::{Capabilities, DenyReason};
+use super::{DenyReason, RunRequest};
 use crate::os::{HostLoad, MemoryPressure};
 
 /// Evidence source for a daemon's user-activity observation.
@@ -87,6 +87,7 @@ mod tests {
             }),
             labels: Vec::new(),
             run_capabilities: Vec::new(),
+            run_images: Vec::new(),
         };
 
         assert_eq!(
@@ -107,6 +108,7 @@ pub enum RemoteLiveState {
         load: Option<RemoteLoad>,
         labels: Vec<String>,
         run_capabilities: Vec<String>,
+        run_images: Vec<String>,
     },
     /// The machine is asleep or unreachable (no live state; passes filters and
     /// will be woken on execution).
@@ -155,6 +157,23 @@ impl RemoteLiveState {
 
     fn supports_submodules(&self) -> bool {
         self.has_capability("submodules")
+    }
+
+    fn image_skip_reason(&self, image: &str) -> Option<String> {
+        let Self::Awake { run_images, .. } = self else {
+            return None;
+        };
+        if !self.has_capability("images") {
+            Some(format!(
+                "daemon does not support named run images (required profile {image:?})"
+            ))
+        } else if !run_images.iter().any(|name| name == image) {
+            Some(format!(
+                "daemon does not advertise run image profile {image:?}"
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -246,15 +265,14 @@ struct EligibleRemote<'a> {
     load_per_core: Option<f64>,
 }
 
-/// Identify targets to probe outside the account lock. Labels and submodule
-/// support must be checked before counting a slot or hold toward placement.
+/// Identify targets to probe outside the account lock. Requirements that can
+/// rule out a daemon are checked before counting its slots or holds.
 pub(super) fn machines_to_probe<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
-    needs: &Capabilities,
-    submodules: bool,
+    request: &RunRequest,
 ) -> Vec<String> {
-    if !needs.labels.is_empty() || submodules {
+    if !request.needs.labels.is_empty() || request.submodules.is_some() || request.image.is_some() {
         return targets.map(|target| target.machine.clone()).collect();
     }
     let mut machines = Vec::new();
@@ -296,10 +314,8 @@ pub(super) fn sample_remotes(
 pub(super) fn evaluate_remotes<'a>(
     records: &MachineState,
     targets: impl Iterator<Item = &'a RemoteTarget>,
-    repo: &str,
-    needs: &Capabilities,
+    request: &RunRequest,
     has_cwd: bool,
-    submodules: bool,
     live_states: &BTreeMap<String, RemoteLiveState>,
 ) -> RemoteEvaluation<'a> {
     let mut eligible: Vec<EligibleRemote<'a>> = Vec::new();
@@ -307,7 +323,8 @@ pub(super) fn evaluate_remotes<'a>(
     let mut first_full: Option<String> = None;
     let mut filtered_details: Vec<String> = Vec::new();
     let mut held = false;
-    let display = needs.display;
+    let display = request.needs.display;
+    let submodules = request.submodules.is_some();
 
     for (index, target) in targets.enumerate() {
         let machine = target.machine.as_str();
@@ -324,7 +341,21 @@ pub(super) fn evaluate_remotes<'a>(
             });
             continue;
         }
-        let missing: Vec<_> = needs
+        if let Some(reason) = request
+            .image
+            .as_deref()
+            .and_then(|image| observed.image_skip_reason(image))
+        {
+            filtered_details.push(format!("{machine}: {reason}"));
+            candidates.push(CandidateNote {
+                target: machine.to_owned(),
+                status: CandidateStatus::Skipped,
+                note: reason,
+            });
+            continue;
+        }
+        let missing: Vec<_> = request
+            .needs
             .labels
             .iter()
             .filter(|label| !observed.labels().contains(label))
@@ -427,7 +458,7 @@ pub(super) fn evaluate_remotes<'a>(
             record
                 .slots
                 .range(..target.max)
-                .find(|(_, slot)| slot.lease.is_none() && slot.repo == repo)
+                .find(|(_, slot)| slot.lease.is_none() && slot.repo == request.source.repo)
                 .map(|(&slot, _)| slot)
         });
         let (slot, warm) = match warm_slot {
