@@ -30,6 +30,11 @@ pub fn now_ms() -> u64 {
 #[derive(Clone, Debug, Serialize)]
 pub struct MachineView {
     pub name: String,
+    pub kind: &'static str,
+    pub vm_provider: Option<String>,
+    pub platform: Option<String>,
+    pub display_only: bool,
+    pub presence_supported: bool,
     pub hostname: String,
     pub mac: String,
     pub mode: &'static str,
@@ -195,6 +200,32 @@ impl Entry {
         let load = self.state.as_ref().and_then(|state| state.load.as_ref());
         MachineView {
             name: machine.name().to_owned(),
+            kind: if machine.wake_command().is_some() {
+                "vm"
+            } else {
+                "machine"
+            },
+            vm_provider: machine
+                .wake_command()
+                .and_then(|argv| argv.first())
+                .and_then(|program| {
+                    (std::path::Path::new(program).file_name()? == "tart")
+                        .then(|| "Tart".to_owned())
+                }),
+            platform: None,
+            display_only: false,
+            presence_supported: load.is_some_and(|load| {
+                load.user_active_source != barge::run::UserActivitySource::Unknown
+                    || (load.presence_override
+                        && load
+                            .presence_override_expires_at_unix_ms
+                            .is_none_or(|expiry| {
+                                local_deadline(expiry).is_some_and(|deadline| deadline > now)
+                            }))
+                    || load.presence_hold.as_ref().is_some_and(|hold| {
+                        local_deadline(hold.until_unix_ms).is_some_and(|deadline| deadline > now)
+                    })
+            }),
             hostname: machine.hostname().to_owned(),
             mac: machine.mac().unwrap_or("").to_owned(),
             mode: self
@@ -352,7 +383,12 @@ impl Observations {
     }
 
     pub fn snapshot(&self, now: u64) -> Vec<MachineView> {
-        self.entries.iter().map(|entry| entry.view(now)).collect()
+        let mut views: Vec<_> = self.entries.iter().map(|entry| entry.view(now)).collect();
+        let targets = barge::Barge::open_read_only()
+            .ok()
+            .and_then(|barge| barge.run_targets().ok().flatten());
+        enrich_targets(&mut views, targets.as_ref());
+        views
     }
 
     /// Whether any machine is waiting on an action, so it should be polled fast.
@@ -366,6 +402,21 @@ impl Observations {
         self.entries
             .iter_mut()
             .find(|entry| entry.machine.name() == name)
+    }
+}
+
+fn enrich_targets(views: &mut [MachineView], targets: Option<&barge::run::RunTargetsView>) {
+    if let Some(targets) = targets {
+        for view in views {
+            if let Some(target) = targets
+                .remote_targets()
+                .iter()
+                .find(|target| target.machine() == view.name)
+            {
+                view.platform = Some(target.platform().to_owned());
+                view.display_only = target.display_only();
+            }
+        }
     }
 }
 
@@ -641,6 +692,62 @@ mod tests {
 
     fn sleep_action(sent_at_ms: u64) -> LastAction {
         LastAction::power(PowerActionKind::Sleep, sent_at_ms, 15)
+    }
+
+    #[test]
+    fn machine_kind_and_presence_follow_registry_and_observation() {
+        let physical = Entry::unseen(pc(), true).view(T0);
+        assert_eq!(
+            (physical.kind, physical.vm_provider.as_deref()),
+            ("machine", None)
+        );
+        let tart = pc()
+            .with_wake_command(Some(vec!["/opt/bin/tart".into(), "run".into()]))
+            .unwrap();
+        let generic = pc().with_wake_command(Some(vec!["other".into()])).unwrap();
+        let mut entry = Entry::unseen(tart, true);
+        assert_eq!(
+            (entry.view(T0).kind, entry.view(T0).vm_provider.as_deref()),
+            ("vm", Some("Tart"))
+        );
+        let generic = Entry::unseen(generic, true).view(T0);
+        assert_eq!((generic.kind, generic.vm_provider.as_deref()), ("vm", None));
+        entry.state = Some(awake(T0).with_load(Some(barge_machine::MachineLoad {
+            user_active: Some(false),
+            ..Default::default()
+        })));
+        assert!(!entry.view(T0).presence_supported);
+        entry
+            .state
+            .as_mut()
+            .unwrap()
+            .load
+            .as_mut()
+            .unwrap()
+            .user_active_source = barge::run::UserActivitySource::Logind;
+        assert!(entry.view(T0).presence_supported);
+        let load = entry.state.as_mut().unwrap().load.as_mut().unwrap();
+        load.user_active_source = barge::run::UserActivitySource::Unknown;
+        load.presence_override = true;
+        assert!(entry.view(T0).presence_supported);
+    }
+
+    #[test]
+    fn targets_enrich_only_matching_machines_and_absence_is_safe() {
+        let temp = barge::testing::TempDir::new("app-targets").unwrap();
+        let barge = barge::Barge::open_read_only_with(
+            temp.path(),
+            barge::os::platform(),
+            std::sync::Arc::new(barge::clock::SystemClock::new()),
+        )
+        .unwrap();
+        let mut views = vec![Entry::unseen(pc(), true).view(T0)];
+        enrich_targets(&mut views, barge.run_targets().unwrap().as_ref());
+        assert_eq!(views[0].platform, None);
+        std::fs::write(temp.path().join("run-targets.json"), r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1,"display_only":true,"capabilities":{"display":true}}]}"#).unwrap();
+        enrich_targets(&mut views, barge.run_targets().unwrap().as_ref());
+        assert_eq!(views[0].platform.as_deref(), Some("linux-x86_64"));
+        assert!(views[0].display_only);
     }
 
     #[test]

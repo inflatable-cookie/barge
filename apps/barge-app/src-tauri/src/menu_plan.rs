@@ -164,6 +164,11 @@ mod tests {
         });
         MachineView {
             name: name.into(),
+            kind: "machine",
+            vm_provider: None,
+            platform: None,
+            display_only: false,
+            presence_supported: true,
             hostname: "linux-pc.local".into(),
             mac: "00:11:22:33:44:55".into(),
             mode: "lan",

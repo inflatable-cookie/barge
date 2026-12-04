@@ -55,6 +55,7 @@ const status = (fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): 
 });
 const linuxPc = (fields: Partial<MachineView> & Pick<MachineView, "status">): MachineView => ({
   name: "linux-pc",
+  kind: "machine", vm_provider: null, platform: null, display_only: false, presence_supported: true,
   hostname: "linux-pc.local",
   mac: "00:11:22:33:44:55",
   mode: "lan",

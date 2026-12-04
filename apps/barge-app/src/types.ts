@@ -64,6 +64,11 @@ export interface MachineStatus {
   waiting: boolean;
 }
 export interface MachineView {
+  kind: "machine" | "vm";
+  vm_provider: string | null;
+  platform: string | null;
+  display_only: boolean;
+  presence_supported: boolean;
   name: string;
   hostname: string;
   mac: string;
