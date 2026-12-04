@@ -225,9 +225,10 @@ curl -fsSL https://sh.rustup.rs | sudo -Hu barge /bin/sh -s -- -y --no-modify-pa
 
 For version 2 native Rust runs, include the service account's `.cargo/bin` in
 [`runs.env.PATH`](#run-environment-runsenv). For Bazzite's Podman runs, build the
-base image as `barge`; add the SDKs your workloads need as described in
-[Customizing the run image](#customizing-the-run-image). The service account
-needs read access to the image build context.
+base and any customized image as `barge`: rootless Podman stores images per
+account, and `barged` can only use images in its own store. Add the SDKs your
+workloads need as described in [Customizing the run image](#customizing-the-run-image),
+and give `barge` read access to each image build context.
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
@@ -524,11 +525,19 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ```
 
-Build the operator image from the directory containing `Containerfile.runs`,
-then set its reference in the daemon's `runs` block:
+Build the operator image from a directory readable by the account running
+`barged`. On a workstation installation, run this as that account:
 
 ```sh
 podman build -t localhost/barge-run:custom -f Containerfile.runs .
+```
+
+On a managed Bazzite installation, build it as the `barge` service account so
+the image lands in the same rootless Podman store as the base image:
+
+```sh
+sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
+  podman build -t localhost/barge-run:custom -f Containerfile.runs .
 ```
 
 When the Node.js or Bun layers are included, pass their matching checksums with
@@ -579,15 +588,15 @@ pinned toolchains for read-only mounts. A writable rustup mount lets runs instal
 toolchains, but concurrent runs share that state. Mount only paths whose
 contents may be exposed to run commands.
 
-`barged` passes `--security-opt=label=disable` so enforcing SELinux
-hosts such as Bazzite can access these bind mounts without relabeling host
-files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
-`SIGTERM`/`SIGINT` across startup and forwards them to the command's process
-group so runs work in any Linux image (even shell-less or `FROM scratch`
-images). Add
-`"image": "localhost/barge-run:base"` inside the `"runs"` block of
-`~/.config/barged/config.json` (after validating the image with a canary run if
-upgrading from an older tag). At startup `barged` checks
+`barged` passes `--security-opt=label=disable` so enforcing SELinux hosts such
+as Bazzite can access these bind mounts without relabeling host files, and
+embeds a static, zero-libc helper (`/.barge-exec`) that blocks `SIGTERM`/`SIGINT`
+across startup and forwards them to the command's process group so runs work in
+any Linux image (even shell-less or `FROM scratch` images). Set `runs.image` in
+`~/.config/barged/config.json` to `localhost/barge-run:custom` when using your
+layered image, or `localhost/barge-run:base` when the base alone is sufficient.
+Validate an image with a canary run when upgrading from an older tag. At startup
+`barged` checks
 `podman image exists` and exits with the build command if the image is missing.
 
 `barged` does not run podman inside its own sandbox. Each podman call starts as
@@ -617,14 +626,23 @@ systemctl --user restart barged
 ```
 
 Replace `/path/to/barge-volume` with the mount point of the volume named in
-`runs.volume`. To update the image later, rebuild with `--pull=newer --no-cache`
-(under the `barge` account on a managed install) and restart `barged` so
-`/v1/state` reports the new image ID:
+`runs.volume`. To update a base-only image, rebuild the base. For a customized
+image, rebuild the base first and then rebuild the custom layer so its `FROM`
+uses the new base. On managed Linux, run both builds as `barge` and restart the
+service through that account:
 
 ```sh
-podman build --pull=newer --no-cache -t localhost/barge-run:base packaging/barged/run-image
-systemctl --user restart barged
+sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
+  podman build --pull=newer --no-cache -t localhost/barge-run:base packaging/barged/run-image
+# For custom installations only; skip when runs.image points directly to :base.
+sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
+  podman build --no-cache -t localhost/barge-run:custom -f Containerfile.runs .
+sudo systemctl --user --machine=barge@.host restart barged
 ```
+
+For workstation installs, run the same build sequence as the `barged` account
+and restart with `systemctl --user restart barged`. After restart,
+`/v1/state` reports the new image ID.
 
 ### Named image profiles (`runs.images`)
 
@@ -634,7 +652,7 @@ local Podman storage before restarting `barged`.
 
 ```json
 {
-  "image": "localhost/barge-run:ubuntu24.04",
+  "image": "localhost/barge-run:base",
   "images": {
     "playwright": "localhost/barge-run:playwright",
     "cuda": "localhost/barge-run:cuda"
