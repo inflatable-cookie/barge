@@ -542,6 +542,27 @@ podman build --pull=newer --no-cache -t localhost/barge-run:ubuntu24.04 packagin
 systemctl --user restart barged
 ```
 
+### Named image profiles (`runs.images`)
+
+On a managed Linux host, add an `images` map inside `runs` for workloads
+that need different tools. Build or load each image into the daemon account's
+local Podman storage before restarting `barged`.
+
+```json
+{
+  "image": "localhost/barge-run:ubuntu24.04",
+  "images": {
+    "playwright": "localhost/barge-run:playwright",
+    "cuda": "localhost/barge-run:cuda"
+  }
+}
+```
+
+`barged` checks every configured reference at startup and runs with
+`--pull=never`. Callers select an allowlisted name with
+`--platform=any+image=playwright` or the [typed request](knowledge/runs.md#named-run-images).
+`runs.image` is the optional default for jobs without a profile.
+
 ### Private Git dependencies and run secrets
 
 `barged` requires no stored Git token. On `managed` machines, version 2 runs use

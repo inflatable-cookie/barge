@@ -240,22 +240,10 @@ impl Barge {
         }
         let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
         let records = MachineState::read(self.state_dir())?;
-        let to_probe = placement::machines_to_probe(
-            &records,
-            targets.matching_remote(request),
-            &request.needs,
-            request.submodules.is_some(),
-        );
+        let to_probe =
+            placement::machines_to_probe(&records, targets.matching_remote(request), request);
         let live_states = placement::sample_remotes(&to_probe, probe);
-        let eval = placement::evaluate_remotes(
-            &records,
-            matching,
-            &request.source.repo,
-            &request.needs,
-            has_cwd,
-            request.submodules.is_some(),
-            &live_states,
-        );
+        let eval = placement::evaluate_remotes(&records, matching, request, has_cwd, &live_states);
         let machine = match eval.selected {
             Some(selected) => {
                 let why = placement::explain_remote(&selected);
@@ -281,12 +269,8 @@ impl Barge {
         let state = self.state_dir();
         let targets = Targets::read(state)?;
         let records = MachineState::read(state)?;
-        let to_probe = placement::machines_to_probe(
-            &records,
-            targets.matching_remote(request),
-            &request.needs,
-            request.submodules.is_some(),
-        );
+        let to_probe =
+            placement::machines_to_probe(&records, targets.matching_remote(request), request);
         Ok(placement::sample_remotes(&to_probe, probe))
     }
 
@@ -400,25 +384,19 @@ impl Barge {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
-        let missing: Vec<String> = placement::machines_to_probe(
-            &records,
-            targets.matching_remote(request),
-            &request.needs,
-            request.submodules.is_some(),
-        )
-        .into_iter()
-        .filter(|machine| !live_states.contains_key(machine))
-        .collect();
+        let missing: Vec<String> =
+            placement::machines_to_probe(&records, targets.matching_remote(request), request)
+                .into_iter()
+                .filter(|machine| !live_states.contains_key(machine))
+                .collect();
         if !missing.is_empty() {
             return Ok(TryLease::NeedProbe(missing));
         }
         let eval = placement::evaluate_remotes(
             &records,
             targets.matching_remote(request),
-            &request.source.repo,
-            &request.needs,
+            request,
             has_cwd,
-            request.submodules.is_some(),
             live_states,
         );
         let Some(selected) = eval.selected else {

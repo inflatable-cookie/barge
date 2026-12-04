@@ -552,12 +552,13 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **Submodule cap:** `runs.max_submodule_bytes` limits fetched Git bytes
   across one v2 run's submodule materialisation into `barged/mirrors`. The
   default is 2147483648 (2 GiB).
-- **Run image:** on managed Linux machines, optional `runs.image` names a local Podman image (such as
+- **Run image:** on managed Linux machines, optional `runs.image` names the default local Podman image (such as
   `localhost/barge-run:ubuntu24.04`, built from
   `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
-  reference in `RunResult.image`. Each run phase executes
+  selected reference in `RunResult.image`. Operators can also configure
+  [named image profiles](runs.md#named-run-images). Each containerized run phase executes
   inside `podman run --rm --init --userns=keep-id
   --security-opt=label=disable --entrypoint=` via `barged`'s embedded static, zero-libc
   `/.barge-exec __exec-wait` helper (requiring no shell, Python, or libc in the
@@ -603,7 +604,7 @@ platform runs and execute commands it is sent, strictly within these limits:
   to start if that cannot be verified, so the service manager retries. When a
   stop fails, the container is killed and removed; direct runs repeat that about
   once a second until the client exits. Startup records `podman-runs-used` in the
-  daemon state directory once `runs.image` is enabled. Without the marker, startup does not call the user manager or podman at
+  daemon state directory when any run image is configured. Without the marker, startup does not call the user manager or podman at
   all, so a fresh install starts even with the tools installed and the manager
   down. With the marker, a tool missing from `PATH` or a failed check refuses
   startup. Off Linux, podman runs directly

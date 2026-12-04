@@ -1377,6 +1377,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Capabilities::default(),
+        image: None,
         version: Default::default(),
         prepare: None,
         command_offline: false,

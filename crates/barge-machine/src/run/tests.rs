@@ -38,6 +38,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        image: None,
         version: Default::default(),
         prepare: None,
         command_offline: false,
@@ -2410,6 +2411,7 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
     let request = RunRequest {
         platform: PlatformConstraint::Any,
         needs: Default::default(),
+        image: None,
         version: RunVersion::V2,
         prepare: None,
         command_offline: false,
@@ -2460,13 +2462,31 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
 }
 
 #[test]
-fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support() {
+fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
     use crate::protocol::RunStartResponse;
     use crate::{Machine, Registry};
     use barge::run::RunVersion;
     use std::net::TcpListener;
 
-    for (submodules_supported, expect_hosts_field) in [(false, false), (true, true)] {
+    for (submodules_supported, requested_image, images_supported, advertised_image, refusal) in [
+        (false, None, false, None, None),
+        (true, None, false, None, None),
+        (true, Some("custom"), true, Some("custom"), None),
+        (
+            true,
+            Some("custom"),
+            false,
+            Some("custom"),
+            Some("does not support named run images"),
+        ),
+        (
+            true,
+            Some("custom"),
+            true,
+            Some("other"),
+            Some("does not advertise run image profile"),
+        ),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let wake_marker = tmp.path().join("awake");
         let wake_script = tmp.path().join("wake");
@@ -2481,6 +2501,8 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
         let port = listener.local_addr().unwrap().port();
         let start_json = Arc::new(Mutex::new(Option::<String>::None));
         let start_json_srv = Arc::clone(&start_json);
+        let synced = Arc::new(AtomicBool::new(false));
+        let synced_srv = Arc::clone(&synced);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
         let server = std::thread::spawn(move || {
@@ -2546,6 +2568,12 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
                                 if submodules_supported {
                                     capabilities.push("env_places");
                                 }
+                                if images_supported {
+                                    capabilities.push("images");
+                                }
+                                if let Some(image) = advertised_image {
+                                    state["run_images"] = serde_json::json!([image]);
+                                }
                                 state["run_capabilities"] = serde_json::json!(capabilities);
                             }
                             let body = state.to_string();
@@ -2556,6 +2584,7 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
                             );
                             let _ = stream.write_all(resp.as_bytes());
                         } else if req_line.starts_with("POST /v1/runs/have") {
+                            synced_srv.store(true, Ordering::Relaxed);
                             let body = serde_json::to_string(&RunHaveResponse::new(
                                 "https://git.internal.example/org/app.git",
                                 vec![BASE.to_owned()],
@@ -2668,6 +2697,7 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
         let request = RunRequest {
             platform: PlatformConstraint::Any,
             needs: Default::default(),
+            image: requested_image.map(str::to_owned),
             version: RunVersion::V2,
             prepare: Some(vec!["true".to_owned()]),
             command_offline: false,
@@ -2702,7 +2732,7 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
             submodules: None,
         };
         let Resolution::Remote { lease, .. } =
-            barge.run_resolve(&request, None, &mut |_| {}).unwrap()
+            run_resolve(&barge, &request, None, &mut |_| {}).unwrap()
         else {
             panic!("expected remote lease");
         };
@@ -2710,9 +2740,33 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
 
+        assert!(
+            wake_marker.exists(),
+            "the initially asleep daemon was woken"
+        );
+        if let Some(refusal) = refusal {
+            assert!(
+                matches!(
+                    result.outcome,
+                    RunOutcome::Infrastructure { stage: RunStage::Syncing, ref reason }
+                        if reason.contains(refusal) && reason.contains("custom")
+                ),
+                "{result:?}"
+            );
+            assert!(!synced.load(Ordering::Relaxed));
+            assert!(start_json.lock().unwrap().is_none());
+            continue;
+        }
         assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
         let raw_start = start_json.lock().unwrap().clone().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw_start).unwrap();
+        assert_eq!(
+            parsed.get("image").and_then(serde_json::Value::as_str),
+            requested_image
+        );
+        if requested_image.is_none() {
+            assert!(parsed.get("image").is_none(), "{raw_start}");
+        }
         assert_eq!(parsed["env"]["CARGO_HOME"], "/explicit/cargo");
         assert_eq!(
             parsed["env"].get("BUN_INSTALL_CACHE_DIR").is_some(),
@@ -2722,10 +2776,10 @@ fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support
         assert!(parsed.get("env_place_defaults").is_none(), "{raw_start}");
         assert_eq!(
             parsed.get("git_relay_hosts").is_some(),
-            expect_hosts_field,
+            submodules_supported,
             "{raw_start}"
         );
-        if expect_hosts_field {
+        if submodules_supported {
             let hosts = parsed["git_relay_hosts"].as_array().unwrap();
             assert!(hosts.iter().any(|h| h == "github.com"), "{hosts:?}");
             assert!(

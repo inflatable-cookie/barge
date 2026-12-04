@@ -291,16 +291,16 @@ fn container_status_path(build_root: &Path, container_name: &str) -> PathBuf {
 }
 
 /// Validate that `image` exists locally in podman and inspect its image ID.
-pub(crate) fn validate_image(host: &HostEnv, image: &str) -> Result<RunImage> {
+pub(crate) fn validate_image(host: &HostEnv, field: &str, image: &str) -> Result<RunImage> {
     let engine = transient::engine(host);
     let exists = engine.image_exists(image).map_err(|error| {
         Error::new(format!(
-            "runs.image {image:?} is configured, but its local Podman image could not be checked: {error}"
+            "{field} {image:?} is configured, but its local Podman image could not be checked: {error}"
         ))
     })?;
     if !exists {
         return Err(Error::new(format!(
-            "configured runs.image {image:?} is missing; build it with: podman build -t {image} packaging/barged/run-image"
+            "configured {field} {image:?} is missing; build it with: podman build -t {image} packaging/barged/run-image"
         )));
     }
 
@@ -2343,11 +2343,12 @@ exit 1
         );
         let host_env = run_host(&temp, &bin_dir);
 
-        let ok = validate_image(&host_env, "localhost/barge-run:fedora45").expect("present image");
+        let ok = validate_image(&host_env, "runs.image", "localhost/barge-run:fedora45")
+            .expect("present image");
         assert_eq!(ok.reference, "localhost/barge-run:fedora45");
         assert_eq!(ok.id.as_deref(), Some("sha256:0123456789abcdef"));
 
-        let err = validate_image(&host_env, "localhost/barge-run:missing")
+        let err = validate_image(&host_env, "runs.image", "localhost/barge-run:missing")
             .expect_err("missing image must fail");
         assert!(
             err.message()

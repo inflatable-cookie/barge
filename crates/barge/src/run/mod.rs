@@ -41,7 +41,7 @@ pub use placement::{
     CandidateNote, CandidateStatus, NoRemoteStateProbe, RemoteLiveState, RemoteLoad,
     RemoteStateProbe, UserActivitySource,
 };
-pub use platform::{PlatformConstraint, PlatformRequirement};
+pub use platform::{validate_image_profile, PlatformConstraint, PlatformRequirement};
 pub use targets::{
     read_git_relay_policy, GitRelayPolicy, LocalContainerTargetView, RemoteRunTargetView,
     RunTargetCapabilitiesView, RunTargetsView, SkippedRemoteTargetView, WhenUserActive,
@@ -142,7 +142,7 @@ impl From<RunVersion> for u32 {
 /// A request for a platform and its minimum capabilities.
 ///
 /// Its `platform` may be a platform string with need suffixes, such as
-/// `any+display`. Those needs merge into `needs` when the request is read.
+/// `any+display`. Those needs merge into the request when it is read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RunRequestWire")]
 pub struct RunRequest {
@@ -151,6 +151,9 @@ pub struct RunRequest {
     pub platform: PlatformConstraint,
     #[serde(default)]
     pub needs: Capabilities,
+    /// Operator-allowlisted image profile required on the remote daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub source: RunSource,
     /// Omitted means legacy execution (version 1).
     #[serde(default, skip_serializing_if = "RunVersion::is_legacy")]
@@ -195,13 +198,30 @@ pub struct RunRequest {
 
 impl RunRequest {
     /// Replace the platform with one read from a platform string, and merge
-    /// its needs into the request's own needs.
+    /// its needs into the request's own needs. A named image in the platform
+    /// string replaces the request's image.
     pub fn set_platform(&mut self, requirement: PlatformRequirement) {
         self.platform = requirement.platform;
         self.needs.merge(&requirement.needs);
+        if requirement.image.is_some() {
+            self.image = requirement.image;
+        }
         if requirement.remote {
             self.fallback = Fallback::RemoteOnly;
         }
+    }
+
+    /// Validate the optional image profile and its use with the platform.
+    pub fn validate_image(&self) -> Result<()> {
+        if let Some(image) = &self.image {
+            validate_image_profile(image)?;
+            if self.platform == PlatformConstraint::Local {
+                return Err(crate::Error::usage(format!(
+                    "image profile {image:?} requires a remote platform"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Set or clear the checkout-relative working directory after validating
@@ -220,6 +240,8 @@ struct RunRequestWire {
     platform: PlatformRequirement,
     #[serde(default)]
     needs: Capabilities,
+    #[serde(default)]
+    image: Option<String>,
     source: RunSource,
     #[serde(default)]
     version: RunVersion,
@@ -256,6 +278,7 @@ impl From<RunRequestWire> for RunRequest {
         Self {
             platform: wire.platform.platform,
             needs,
+            image: wire.platform.image.or(wire.image),
             source: wire.source,
             version: wire.version,
             prepare: wire.prepare,
@@ -734,6 +757,7 @@ impl Barge {
     ) -> Result<Resolution> {
         let _ = validate_cwd(request.cwd.as_deref())?;
         request.version.validate_submodules(request.submodules)?;
+        request.validate_image()?;
         if request.platform == PlatformConstraint::Local {
             return self.resolve_local(request, wait, progress, lock);
         }
@@ -926,6 +950,7 @@ impl Barge {
     ) -> Result<RunPreview> {
         let _ = validate_cwd(request.cwd.as_deref())?;
         request.version.validate_submodules(request.submodules)?;
+        request.validate_image()?;
         if request.platform == PlatformConstraint::Local {
             return self.preview_local(request, lock);
         }
@@ -1110,6 +1135,7 @@ impl Barge {
     /// Whether the host matches a `local_allowed` request's platform and capabilities.
     fn host_matches_local(&self, request: &RunRequest, targets: &Targets) -> bool {
         request.fallback == Fallback::LocalAllowed
+            && request.image.is_none()
             && request
                 .platform
                 .matches_target(std::env::consts::OS, Some(std::env::consts::ARCH))
@@ -1137,7 +1163,7 @@ impl Barge {
                 remote_denial.unwrap_or(DenyReason::FallbackForbidden),
             ));
         }
-        if !request.needs.labels.is_empty() {
+        if !request.needs.labels.is_empty() || request.image.is_some() {
             return Ok(FallbackPlacement::Denied(
                 remote_denial.unwrap_or(DenyReason::UnmetCapability),
             ));
@@ -1164,11 +1190,16 @@ impl Barge {
     /// Execute a locally placed native run in the owner's checkout (or its
     /// `cwd` subdirectory), enforcing `budget` across `prepare` and `command`.
     /// Refuses non-empty `outputs`, `outputs_max_bytes`, `secrets`,
-    /// `container_project`, or a zero `budget` as usage errors.
+    /// `container_project`, a named `image` or a zero `budget` as usage errors.
     pub fn run_local(&self, request: &RunRequest) -> Result<RunResult> {
         if request.fallback == Fallback::RemoteOnly {
             return Err(crate::Error::refused(
                 "local execution is forbidden when fallback is remote_only",
+            ));
+        }
+        if request.image.is_some() {
+            return Err(crate::Error::usage(
+                "image profiles require remote execution",
             ));
         }
         if request.budget.is_zero() {

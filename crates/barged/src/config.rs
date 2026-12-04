@@ -175,9 +175,12 @@ pub struct RunsConfig {
     #[serde(default = "default_run_git_https_rewrite_hosts")]
     pub git_https_rewrite_hosts: Vec<String>,
     /// Optional local podman image reference (for example
-    /// `localhost/barge-run:fedora45`) in which every remote run executes.
+    /// `localhost/barge-run:fedora45`) for runs without a named profile.
     #[serde(default)]
     pub image: Option<String>,
+    /// Operator-allowlisted profile names and their local Podman image references.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, String>,
     /// Fixed environment for remote run phases. Overrides caller values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -203,6 +206,7 @@ impl Default for RunsConfig {
                 .map(|host| (*host).to_string())
                 .collect(),
             image: None,
+            images: BTreeMap::new(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
         }
@@ -388,14 +392,18 @@ impl Config {
         crate::runs::exec::validate_operator_env(&self.runs.env)?;
         self.validate_mounts(false)?;
         if let Some(image) = &self.runs.image {
-            if image.is_empty()
-                || image.starts_with('-')
-                || image.chars().any(|ch| ch.is_whitespace() || ch == '\0')
-            {
+            validate_image_reference("runs.image", image)?;
+        }
+        for (name, image) in &self.runs.images {
+            let field = format!("runs.images[{name:?}]");
+            barge::run::validate_image_profile(name)
+                .map_err(|error| Error::new(format!("{field}: {error}")))?;
+            if image.contains("://") {
                 return Err(Error::new(format!(
-                    "runs.image {image:?} must be a non-empty image reference without whitespace or leading '-'"
+                    "{field} {image:?} must be a local Podman image reference"
                 )));
             }
+            validate_image_reference(&field, image)?;
         }
         if let Some(presence) = &self.presence {
             let dir_str = presence.dir.to_string_lossy();
@@ -606,9 +614,24 @@ impl RunsConfig {
             Some(RunMode::Workstation) if self.image.is_some() => Err(Error::new(
                 "runs.image requires runs.mode to be \"managed\"",
             )),
+            Some(RunMode::Workstation) if !self.images.is_empty() => Err(Error::new(
+                "runs.images requires runs.mode to be \"managed\"",
+            )),
             Some(_) => Ok(()),
         }
     }
+}
+
+fn validate_image_reference(field: &str, image: &str) -> Result<()> {
+    if image.is_empty()
+        || image.starts_with('-')
+        || image.chars().any(|ch| ch.is_whitespace() || ch == '\0')
+    {
+        return Err(Error::new(format!(
+            "{field} {image:?} must be a non-empty image reference without whitespace or leading '-'"
+        )));
+    }
+    Ok(())
 }
 
 // Resolve existing ancestors too, so protection works before state files exist.
@@ -805,6 +828,7 @@ mod tests {
         let config = Config::parse(minimal_lan).unwrap();
         assert_eq!(config.power.keep_awake_after_s, DEFAULT_KEEP_AWAKE_AFTER_S);
         assert!(!config.runs.enabled);
+        assert!(config.runs.images.is_empty());
         assert_eq!(config.runs.log_retention_s, DEFAULT_RUN_LOG_RETENTION_S);
         assert_eq!(config.runs.outputs_max_bytes, DEFAULT_RUN_OUTPUTS_MAX_BYTES);
         assert_eq!(config.runs.max_seed_bytes, DEFAULT_RUN_MAX_SEED_BYTES);
@@ -840,6 +864,44 @@ mod tests {
                 "expected invalid runs.image {bad_image:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn named_run_images_require_valid_names_references_and_managed_mode() {
+        let mut doc = serde_json::json!({
+            "listen": "192.0.2.20:9777",
+            "mode": "lan",
+            "runs": {
+                "enabled": true,
+                "mode": "managed",
+                "volume": "Builds",
+                "images": {"custom": "localhost/barge-run:test"}
+            }
+        });
+        let config = Config::parse(doc.to_string().as_bytes()).unwrap();
+        assert_eq!(config.runs.images["custom"], "localhost/barge-run:test");
+        assert!(config.runs.image.is_none());
+
+        for (name, image) in [
+            ("", "localhost/run:test"),
+            ("../bad", "localhost/run:test"),
+            ("Upper", "localhost/run:test"),
+            ("custom", ""),
+            ("custom", "-flag"),
+            ("custom", "localhost/bad image:test"),
+            ("custom", "docker://registry.example/run:test"),
+        ] {
+            let mut invalid = doc.clone();
+            invalid["runs"]["images"] = serde_json::json!({(name): image});
+            let error = Config::parse(invalid.to_string().as_bytes()).unwrap_err();
+            assert!(
+                error.message().contains(&format!("runs.images[{name:?}]")),
+                "{error}"
+            );
+        }
+        doc["runs"]["mode"] = serde_json::json!("workstation");
+        let error = Config::parse(doc.to_string().as_bytes()).unwrap_err();
+        assert!(error.message().contains("runs.images requires runs.mode"));
     }
 
     #[test]

@@ -28,13 +28,15 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// A platform string with its capability needs: `<platform>[+<need>]...`.
 ///
 /// Needs are `display`, `gpu`, `remote`, `cores=N`, `memory=SIZE`, `vram=SIZE` and
-/// `label=NAME`. Each scalar need may appear once; labels may repeat. `SIZE`
+/// `label=NAME` and `image=NAME`. Each scalar need may appear once; labels may repeat. `SIZE`
 /// is a whole number with a `g` or `m` suffix, in binary units.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlatformRequirement {
     pub platform: PlatformConstraint,
     pub needs: Capabilities,
     pub remote: bool,
+    /// Operator-allowlisted image profile on a remote daemon.
+    pub image: Option<String>,
 }
 
 impl PlatformRequirement {
@@ -71,6 +73,7 @@ impl<'de> Deserialize<'de> for PlatformRequirement {
                     platform,
                     needs: Capabilities::default(),
                     remote: false,
+                    image: None,
                 })
             }
         }
@@ -172,9 +175,18 @@ fn parse_requirement(input: &str, host: Host) -> Result<PlatformRequirement> {
     let platform = parse_platform(platform_text, host)?;
     let mut needs = Capabilities::default();
     let mut remote = false;
+    let mut image = None;
     for need in parts {
         if need == "remote" {
             set_flag(&mut remote, "remote", input)?;
+        } else if let Some(name) = need.strip_prefix("image=") {
+            validate_image_profile(name)?;
+            if platform == PlatformConstraint::Local {
+                return Err(Error::usage(format!(
+                    "need {need:?} requires a remote platform in {input:?}"
+                )));
+            }
+            set_once(&mut image, name.to_owned(), "image", input)?;
         } else {
             apply_need(&mut needs, need, input)?;
         }
@@ -188,7 +200,26 @@ fn parse_requirement(input: &str, host: Host) -> Result<PlatformRequirement> {
         platform,
         needs,
         remote,
+        image,
     })
+}
+
+/// Validate the name of an operator-allowlisted run image profile.
+pub fn validate_image_profile(name: &str) -> Result<()> {
+    fn alphanumeric(byte: u8) -> bool {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit()
+    }
+
+    let mut bytes = name.bytes();
+    if name.len() <= 64
+        && bytes.next().is_some_and(alphanumeric)
+        && bytes.all(|byte| alphanumeric(byte) || b"._-".contains(&byte))
+    {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "invalid image profile {name:?}: expected [a-z0-9][a-z0-9._-]* (1 to 64 characters)"
+    )))
 }
 
 /// Apply one `+` suffix to the needs. Each scalar need may appear once.
@@ -206,7 +237,7 @@ fn apply_need(needs: &mut Capabilities, need: &str, input: &str) -> Result<()> {
         ("display" | "gpu", Some(_)) => Err(Error::usage(format!(
             "need {name:?} takes no value in {input:?}"
         ))),
-        ("cores" | "memory" | "vram" | "label", None) => Err(Error::usage(format!(
+        ("cores" | "memory" | "vram" | "label" | "image", None) => Err(Error::usage(format!(
             "need {name:?} needs a value in {input:?}"
         ))),
         ("cores", Some(value)) => {
@@ -656,11 +687,44 @@ mod tests {
             platform,
             needs,
             remote: false,
+            image: None,
         }
     }
 
     fn parse_requirement_at(input: &str) -> Result<PlatformRequirement> {
         super::parse_requirement(input, APPLE_SILICON)
+    }
+
+    #[test]
+    fn image_profiles_follow_the_platform_and_other_needs() {
+        let any = PlatformRequirement::parse("any+image=playwright").unwrap();
+        assert_eq!(any.platform, PlatformConstraint::Any);
+        assert_eq!(any.image.as_deref(), Some("playwright"));
+
+        let linux = PlatformRequirement::parse("linux-x86_64+image=cuda+gpu").unwrap();
+        assert_eq!(linux.platform, exact("linux", "x86_64"));
+        assert_eq!(linux.image.as_deref(), Some("cuda"));
+        assert!(linux.needs.gpu);
+
+        assert!(super::validate_image_profile(&"a".repeat(64)).is_ok());
+        assert!(super::validate_image_profile(&"a".repeat(65)).is_err());
+        assert!(super::validate_image_profile("0a.b-c_d").is_ok());
+        for input in [
+            "any+image",
+            "any+image=",
+            "any+image=../bad",
+            "any+image=Some",
+            "any+image=é",
+            "any+image=my profile",
+            "any+image=good+image=other",
+            "any+image=good+image=good",
+            "local+image=good",
+        ] {
+            let error = PlatformRequirement::parse(input).unwrap_err();
+            assert!(error.to_string().contains("image"), "{input}: {error}");
+        }
+        let error = PlatformRequirement::parse("any+image=../bad").unwrap_err();
+        assert!(error.to_string().contains("../bad"));
     }
 
     const GIB_BYTES: u64 = 1024 * 1024 * 1024;
@@ -906,5 +970,31 @@ mod tests {
         assert_eq!(request.platform, PlatformConstraint::Local);
         assert!(request.needs.display);
         assert_eq!(request.needs.min_cores, Some(2));
+    }
+
+    #[test]
+    fn platform_image_overrides_the_request_only_when_specified() {
+        let mut json = request_json(serde_json::json!("any"), serde_json::json!({}));
+        json["image"] = serde_json::json!("default");
+        let request: RunRequest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(request.image.as_deref(), Some("default"));
+
+        json["platform"] = serde_json::json!("any+image=playwright");
+        let mut request: RunRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(request.image.as_deref(), Some("playwright"));
+        request.set_platform(PlatformRequirement::parse("linux+gpu").unwrap());
+        assert_eq!(request.image.as_deref(), Some("playwright"));
+        request.set_platform(PlatformRequirement::parse("linux+image=cuda").unwrap());
+        assert_eq!(request.image.as_deref(), Some("cuda"));
+        assert!(request.needs.gpu);
+
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["image"], "cuda");
+        assert_eq!(
+            serde_json::from_value::<RunRequest>(encoded).unwrap(),
+            request
+        );
+        request.set_platform(PlatformRequirement::parse("local").unwrap());
+        assert!(request.validate_image().is_err());
     }
 }

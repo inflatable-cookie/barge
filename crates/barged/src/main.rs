@@ -88,6 +88,11 @@ fn run(arguments: &[String]) -> Result<()> {
             "runs.image requires Linux; remove it for native managed runs",
         ));
     }
+    if cfg!(not(target_os = "linux")) && config.runs.enabled && !config.runs.images.is_empty() {
+        return Err(Error::new(
+            "runs.images requires Linux; remove it for native managed runs",
+        ));
+    }
     if config.listen.ip().is_unspecified() {
         eprintln!("barged: warning: listening on all interfaces");
     }
