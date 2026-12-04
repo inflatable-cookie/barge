@@ -482,8 +482,10 @@ RUN apt-get update \
 For Node.js 22 and Bun, pin each release and provide its official SHA-256 for
 the selected architecture. These snippets follow the checksum pattern used by
 the former bundled image. Use `arm64` for `NODE_ARCH` and `aarch64` for
-`BUN_ARCH` on ARM64, and pass the matching values as `NODE_SHA256` and
-`BUN_SHA256` build arguments when those layers are included:
+`BUN_ARCH` on ARM64. Keep the architecture and checksum build arguments from
+the initial build and pass the same values on every rebuild. The examples below
+use the pinned x64 release checksums; use the matching ARM64 checksums when
+building for that architecture.
 
 ```dockerfile
 ARG NODE_VERSION=22.23.5
@@ -529,7 +531,12 @@ Build the operator image from a directory readable by the account running
 `barged`. On a workstation installation, run this as that account:
 
 ```sh
-podman build -t localhost/barge-run:custom -f Containerfile.runs .
+podman build \
+  --build-arg NODE_ARCH=x64 \
+  --build-arg NODE_SHA256=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 \
+  --build-arg BUN_ARCH=x64 \
+  --build-arg BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+  -t localhost/barge-run:custom -f Containerfile.runs .
 ```
 
 On a managed Bazzite installation, build it as the `barge` service account so
@@ -537,12 +544,17 @@ the image lands in the same rootless Podman store as the base image:
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
-  podman build -t localhost/barge-run:custom -f Containerfile.runs .
+  podman build \
+    --build-arg NODE_ARCH=x64 \
+    --build-arg NODE_SHA256=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 \
+    --build-arg BUN_ARCH=x64 \
+    --build-arg BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+    -t localhost/barge-run:custom -f Containerfile.runs .
 ```
 
-When the Node.js or Bun layers are included, pass their matching checksums with
-`--build-arg NODE_SHA256=<digest>` or `--build-arg BUN_SHA256=<digest>`.
-Remove any unused tool layer and its build argument.
+If a tool layer is omitted, remove its architecture and checksum arguments. For
+ARM64, use `NODE_ARCH=arm64` and `BUN_ARCH=aarch64` with the official SHA-256
+values for those archives.
 
 ```json
 "image": "localhost/barge-run:custom"
@@ -636,7 +648,12 @@ sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
   podman build --pull=newer --no-cache -t localhost/barge-run:base packaging/barged/run-image
 # For custom installations only; skip when runs.image points directly to :base.
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
-  podman build --no-cache -t localhost/barge-run:custom -f Containerfile.runs .
+  podman build --no-cache \
+    --build-arg NODE_ARCH=x64 \
+    --build-arg NODE_SHA256=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8 \
+    --build-arg BUN_ARCH=x64 \
+    --build-arg BUN_SHA256=94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+    -t localhost/barge-run:custom -f Containerfile.runs .
 sudo systemctl --user --machine=barge@.host restart barged
 ```
 
