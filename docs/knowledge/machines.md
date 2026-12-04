@@ -552,9 +552,12 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **Submodule cap:** `runs.max_submodule_bytes` limits fetched Git bytes
   across one v2 run's submodule materialisation into `barged/mirrors`. The
   default is 2147483648 (2 GiB).
-- **Run image:** on managed Linux machines, optional `runs.image` names the default local Podman image (such as
-  `localhost/barge-run:ubuntu24.04`, built from
-  `packaging/barged/run-image/Containerfile`). `barged` verifies the image with
+- **Run image:** on managed Linux machines, optional `runs.image` names the
+  default local Podman image (such as `localhost/barge-run:base`, the minimal
+  image built from `packaging/barged/run-image/Containerfile`). Operators can
+  layer their own SDKs on this image or mount host-managed tools; see the
+  [customization guide](../install-barged.md#customizing-the-run-image).
+  `barged` verifies the image with
   `podman image exists` at startup, reports `{reference, id}` as `run_image` in
   opt-in `GET /v1/state` responses (`?load=1` or `?image=1`), and records the
   selected reference in `RunResult.image`. Operators can also configure

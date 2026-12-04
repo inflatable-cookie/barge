@@ -215,7 +215,7 @@ sudo -Hu barge "$service_home/.local/bin/barge" volume register \
 ```
 
 Save `.config/barged/config.json` in the service home with mode `0600` and
-owner `barge`. Install the [run-path drop-in](#optional-containerized-remote-runs-runsimage)
+owner `barge`. Install the [run-path drop-in](#customizing-the-run-image)
 under that account, with the dedicated mount substituted. Install rustup in
 the service home for Rust runs.
 
@@ -225,12 +225,13 @@ curl -fsSL https://sh.rustup.rs | sudo -Hu barge /bin/sh -s -- -y --no-modify-pa
 
 For version 2 native Rust runs, include the service account's `.cargo/bin` in
 [`runs.env.PATH`](#run-environment-runsenv). For Bazzite's Podman runs, build the
-image as `barge` and set `runs.image` to its reference. The service account
+base image as `barge`; add the SDKs your workloads need as described in
+[Customizing the run image](#customizing-the-run-image). The service account
 needs read access to the image build context.
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
-  podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
+  podman build -t localhost/barge-run:base packaging/barged/run-image
 sudo systemctl --user --machine=barge@.host daemon-reload
 sudo systemctl --user --machine=barge@.host enable --now barged
 sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
@@ -447,17 +448,98 @@ Startup refuses `HOME`, `USER`, `TMPDIR`, `TMP`, `TEMP`, `CARGO_TARGET_DIR`
 and the four [Barge place variables](knowledge/runs.md#version-2-places-and-phases)
 in `runs.env`. Callers can set `CARGO_TARGET_DIR` on v2 requests.
 
-### Optional: containerized remote runs (`runs.image`)
+### Customizing the run image
 
-On managed Linux hosts such as Bazzite that lack native C/GTK/WebKitGTK/ALSA/udev
-headers or JS tooling, build the Ubuntu 24.04 LTS reference Podman image from
-the repository and point `runs.image` at it:
+The reference `barge-run:base` is a tool-agnostic Ubuntu 24.04 image pinned by
+digest. It contains only the runtime and sync tools needed by `barged`: Git,
+CA certificates, curl, archive utilities, process tools and Perl. Build it
+from the repository with Podman:
 
 ```sh
-podman build -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
+podman build -t localhost/barge-run:base packaging/barged/run-image
 ```
 
-The reference image leaves Rust installation to the operator. For v1,
+Use the base directly when its tools are enough. To add SDKs, create an
+operator-owned `Containerfile.runs` and layer it on the base:
+
+```dockerfile
+FROM localhost/barge-run:base
+
+# Add only the toolchains and libraries required by these workloads.
+```
+
+For Rust projects that compile native code, add C/C++ tools and common native
+dependencies:
+
+```dockerfile
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential clang cmake pkg-config libssl-dev protobuf-compiler libprotobuf-dev \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+For Node.js 22 and Bun, pin each release and provide its official SHA-256 for
+the selected architecture. These snippets follow the checksum pattern used by
+the former bundled image. Use `arm64` for `NODE_ARCH` and `aarch64` for
+`BUN_ARCH` on ARM64, and pass the matching values as `NODE_SHA256` and
+`BUN_SHA256` build arguments when those layers are included:
+
+```dockerfile
+ARG NODE_VERSION=22.23.5
+ARG NODE_ARCH=x64
+ARG NODE_SHA256
+RUN set -eu; \
+    archive="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
+    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${archive}" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "$NODE_SHA256" "/tmp/${archive}" | sha256sum -c -; \
+    prefix="node-v${NODE_VERSION}-linux-${NODE_ARCH}"; \
+    tar -xJf "/tmp/${archive}" -C /usr/local --strip-components=1 --no-same-owner \
+      "${prefix}/bin" "${prefix}/include" "${prefix}/lib" "${prefix}/share"; \
+    corepack enable; \
+    rm "/tmp/${archive}"
+
+ARG BUN_VERSION=1.4.5
+ARG BUN_ARCH=x64
+ARG BUN_SHA256
+RUN set -eu; \
+    archive="bun-linux-${BUN_ARCH}.zip"; \
+    curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${archive}" \
+      -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "$BUN_SHA256" "/tmp/${archive}" | sha256sum -c -; \
+    unzip -q "/tmp/${archive}" "bun-linux-${BUN_ARCH}/bun" -d /tmp; \
+    install -m 0755 "/tmp/bun-linux-${BUN_ARCH}/bun" /usr/local/bin/bun; \
+    ln -s bun /usr/local/bin/bunx; \
+    rm -rf "/tmp/${archive}" /tmp/bun-linux-${BUN_ARCH}
+```
+
+For Linux desktop or Tauri builds, add GTK/WebKit and related development
+libraries only when needed:
+
+```dockerfile
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev \
+      libsoup-3.0-dev libglib2.0-dev libasound2-dev libudev-dev libdbus-1-dev dbus \
+      libwayland-dev libx11-dev libxkbcommon-dev libayatana-appindicator3-dev librsvg2-dev \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+Build the operator image from the directory containing `Containerfile.runs`,
+then set its reference in the daemon's `runs` block:
+
+```sh
+podman build -t localhost/barge-run:custom -f Containerfile.runs .
+```
+
+When the Node.js or Bun layers are included, pass their matching checksums with
+`--build-arg NODE_SHA256=<digest>` or `--build-arg BUN_SHA256=<digest>`.
+Remove any unused tool layer and its build argument.
+
+```json
+"image": "localhost/barge-run:custom"
+```
+
+The base image leaves Rust installation to the operator. For v1,
 `barged` bind-mounts the host user's
 `~/.rustup` read-write and mounts one volume-wide shared Barge-managed Cargo
 home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`,
@@ -472,16 +554,18 @@ keeping the host `~/.cargo` directory and all `credentials*` files (including
 atomic replacements or new credential-name variants created during a run)
 completely outside the container's mount namespace. For v2, the daemon mounts the
 [generic places](knowledge/runs.md#version-2-places-and-phases) and the operator's
-`runs.mounts` at their host paths. For example, with the Bazzite `barge` account:
+`runs.mounts` at their host paths. Mount frequently updated host tools read-only
+so you can update them on the host without rebuilding the image. For example,
+with the Bazzite `barge` account:
 
 ```json
 "mounts": [
-  {"path": "/var/lib/barge/.rustup", "writable": false},
-  {"path": "/var/lib/barge/.cargo/bin", "writable": false}
+  {"path": "/var/home/barge/.rustup", "writable": false},
+  {"path": "/var/home/barge/.cargo/bin", "writable": false}
 ],
 "env": {
-  "PATH": "/var/lib/barge/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
-  "RUSTUP_HOME": "/var/lib/barge/.rustup"
+  "PATH": "/var/home/barge/.cargo/bin:/usr/local/bin:/usr/bin:/bin",
+  "RUSTUP_HOME": "/var/home/barge/.rustup"
 }
 ```
 
@@ -501,7 +585,7 @@ files, and embeds a static, zero-libc helper (`/.barge-exec`) that blocks
 `SIGTERM`/`SIGINT` across startup and forwards them to the command's process
 group so runs work in any Linux image (even shell-less or `FROM scratch`
 images). Add
-`"image": "localhost/barge-run:ubuntu24.04"` inside the `"runs"` block of
+`"image": "localhost/barge-run:base"` inside the `"runs"` block of
 `~/.config/barged/config.json` (after validating the image with a canary run if
 upgrading from an older tag). At startup `barged` checks
 `podman image exists` and exits with the build command if the image is missing.
@@ -538,7 +622,7 @@ Replace `/path/to/barge-volume` with the mount point of the volume named in
 `/v1/state` reports the new image ID:
 
 ```sh
-podman build --pull=newer --no-cache -t localhost/barge-run:ubuntu24.04 packaging/barged/run-image
+podman build --pull=newer --no-cache -t localhost/barge-run:base packaging/barged/run-image
 systemctl --user restart barged
 ```
 
