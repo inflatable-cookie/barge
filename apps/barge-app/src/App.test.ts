@@ -36,6 +36,8 @@ function fixture(volumes: VolumeSummary[] = []): AppApi {
     removeMachine: vi.fn(),
     beginMachineAction: vi.fn(),
     machineAction: vi.fn(),
+    presenceAllow: vi.fn(),
+    presenceAuto: vi.fn(),
     moonlight: vi.fn(),
   };
   // A recorded click answers with the machines as they stand; a test that wants
@@ -192,7 +194,9 @@ describe("Machines", () => {
   function machine(fields: Partial<MachineView> & { status: MachineStatus }): MachineView {
     return {
       name: "linux-pc", hostname: "linux-pc.local", mac: "00:11:22:33:44:55", mode: "lan", paired: true, address: "linux-pc.local",
-      daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), keep_awake_until_unix_ms: null, ...fields,
+      daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), keep_awake_until_unix_ms: null,
+      presence_override: false, presence_override_expires_at_unix_ms: null, presence_hold_until_unix_ms: null,
+      ...fields,
     };
   }
   const offline = () => machine({
@@ -209,6 +213,9 @@ describe("Machines", () => {
   });
   const awake = () => machine({ status: status({ phase: "awake", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
   const awakeUntilMachine = (deadline: number) => ({ ...awake(), keep_awake_until_unix_ms: deadline });
+  const overrideMachine = (deadline: number) => ({
+    ...awake(), presence_override: true, presence_override_expires_at_unix_ms: deadline,
+  });
   const stillOn = () => machine({ status: status({ phase: "still_on", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
   const pendingSleep = (reachable = true) => machine({
     reachable,
@@ -249,6 +256,73 @@ describe("Machines", () => {
     const promise = new Promise<T>((resolve, reject) => { finish = resolve; fail = reject; });
     return { promise, finish, fail };
   }
+
+  it("allows runs and returns to automatic presence from the same switch", async () => {
+    const api = fixture();
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    vi.mocked(api.presenceAllow).mockImplementation(async () => {
+      vi.mocked(api.machines).mockResolvedValue([overrideMachine(now() + 30 * 60_000)]);
+    });
+    vi.mocked(api.presenceAuto).mockImplementation(async () => {
+      vi.mocked(api.machines).mockResolvedValue([awake()]);
+    });
+    render(App, { props: { api } });
+    const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
+    expect(control).not.toBeChecked();
+
+    await fireEvent.click(control);
+    expect(api.presenceAllow).toHaveBeenCalledExactlyOnceWith("linux-pc");
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(control).toBeChecked();
+    expect(control).toHaveAccessibleDescription("30 min left");
+
+    await fireEvent.click(control);
+    expect(api.presenceAuto).toHaveBeenCalledExactlyOnceWith("linux-pc");
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(control).not.toBeChecked();
+    expect(control).not.toHaveAccessibleDescription();
+  });
+
+  it("keeps automatic presence when the daemon refuses to allow runs", async () => {
+    const api = fixture();
+    const command = deferred();
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    vi.mocked(api.presenceAllow).mockReturnValue(command.promise);
+    render(App, { props: { api } });
+    const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
+    await fireEvent.click(control);
+    expect(control).toBeDisabled();
+    expect(control).toHaveAccessibleDescription("Updating presence…");
+
+    command.fail(new Error("a client presence hold is active"));
+    await screen.findByText("Could not allow runs while active on linux-pc: a client presence hold is active");
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(control).not.toBeChecked();
+  });
+
+  it("shows the remaining time and turns off at expiry between polls", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = fixture();
+    vi.mocked(api.machines).mockResolvedValue([overrideMachine(now() + 5_000)]);
+    render(App, { props: { api } });
+    const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
+    expect(control).toBeChecked();
+    expect(control).toHaveAccessibleDescription("5 s left");
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(control).not.toBeChecked();
+    expect(control).not.toHaveAccessibleDescription();
+    expect(api.presenceAuto).not.toHaveBeenCalled();
+  });
+
+  it("disables the switch for a live client presence hold", async () => {
+    const api = fixture();
+    vi.mocked(api.machines).mockResolvedValue([{ ...awake(), presence_hold_until_unix_ms: now() + 30_000 }]);
+    render(App, { props: { api } });
+    const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
+    expect(control).toBeDisabled();
+    expect(control).toHaveAccessibleDescription("A client presence hold is active.");
+    expect(control).not.toBeChecked();
+  });
 
   it("shows an empty state with Add by address when nothing is registered or discovered", async () => {
     render(App, { props: { api: fixture() } });

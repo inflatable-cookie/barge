@@ -79,8 +79,12 @@ pub use wol::{
 pub const REGISTRY_SCHEMA: &str = "barge.machines/1";
 /// The schema of the state `barged` reports.
 pub const STATE_SCHEMA: &str = "barge.machine-state/2";
-/// Schema for presence hold and release responses.
+/// Schema for presence control responses.
 pub const PRESENCE_RESULT_SCHEMA: &str = "barge.presence-result/1";
+/// Default presence-allow duration in seconds.
+pub const DEFAULT_PRESENCE_ALLOW_TTL_S: u64 = 1800;
+/// Inclusive range for a presence-allow duration in whole seconds.
+pub const PRESENCE_ALLOW_TTL_S: std::ops::RangeInclusive<u64> = 60..=86_400;
 /// The schema of a power request sent to `barged`.
 pub const POWER_REQUEST_SCHEMA: &str = "barge.power-request/1";
 /// The schema of `barged`'s acceptance of a power request.

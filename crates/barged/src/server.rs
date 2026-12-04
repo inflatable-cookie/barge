@@ -19,10 +19,11 @@ use barge_machine::{
     MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
     PowerResult, PowerState, PresenceHold, PresenceResult, RunCancelRequest,
     RunGitCredentialRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, PAIR_DECISION_SCHEMA,
-    PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
-    RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER,
-    RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
+    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, DEFAULT_PRESENCE_ALLOW_TTL_S,
+    PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_ALLOW_TTL_S,
+    PRESENCE_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA,
+    RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER,
+    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use sha2::{Digest, Sha256};
@@ -131,7 +132,7 @@ impl LoadProbe for SystemLoadProbe {
             },
             user_active_via: (activity.source == UserActivitySource::PresenceFile)
                 .then(|| "presence_file".to_string()),
-            presence_hold: None,
+            ..MachineLoad::default()
         };
         (!load.is_empty()).then_some(load)
     }
@@ -141,6 +142,16 @@ struct CachedLoad {
     observed_at_unix_ms: u64,
     load: Option<MachineLoad>,
 }
+
+#[derive(Default)]
+struct PresenceControls {
+    holds: HashMap<String, PresenceHold>,
+    allow_until_unix_ms: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyPresenceRequest {}
 
 /// Which listener a request came in on. Pairing and client management are a
 /// LAN act, so they are served only on the LAN surface; the tailnet surface
@@ -174,7 +185,7 @@ pub struct Daemon {
     offloop_in_flight: Arc<AtomicUsize>,
     load_probe: Arc<dyn LoadProbe>,
     load_cache: Mutex<Option<CachedLoad>>,
-    presence_holds: Mutex<HashMap<String, PresenceHold>>,
+    presence: Mutex<PresenceControls>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -482,7 +493,7 @@ impl Daemon {
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
             load_probe,
             load_cache: Mutex::new(None),
-            presence_holds: Mutex::new(HashMap::new()),
+            presence: Mutex::default(),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -964,6 +975,8 @@ impl Daemon {
             }
             ("POST", "/v1/presence/hold") => self.presence_hold(body, &caller),
             ("POST", "/v1/presence/release") => self.presence_release(body, &caller),
+            ("POST", "/v1/presence/allow") => self.presence_allow(body),
+            ("POST", "/v1/presence/auto") => self.presence_auto(body),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),
             (
@@ -972,7 +985,9 @@ impl Daemon {
                 | "/v1/power"
                 | "/v1/power/cancel"
                 | "/v1/presence/hold"
-                | "/v1/presence/release"),
+                | "/v1/presence/release"
+                | "/v1/presence/allow"
+                | "/v1/presence/auto"),
             ) => Err(method_not_allowed(known.to_string(), method)),
             (_, other) => Err((
                 404,
@@ -1136,17 +1151,7 @@ impl Daemon {
                 tailnet.and_then(|node| node.ipv4),
             );
         if include_load {
-            let mut load = self.sampled_load(now);
-            let mut holds = lock(&self.presence_holds);
-            holds.retain(|_, hold| hold.until_unix_ms > now);
-            if let Some(hold) = holds.values().max_by_key(|hold| hold.until_unix_ms) {
-                let load = load.get_or_insert_with(MachineLoad::default);
-                load.user_active = Some(true);
-                load.user_active_source = UserActivitySource::IdleMonitor;
-                load.user_active_via = Some("hold".to_string());
-                load.presence_hold = Some(hold.clone());
-            }
-            state = state.with_load(load);
+            state = state.with_load(self.load_with_presence(now));
         }
         if include_image {
             state = state.with_run_image(self.runs.run_image());
@@ -1169,6 +1174,32 @@ impl Daemon {
             state = state.with_keep_awake_until(self.runs.keep_awake_until_unix_ms());
         }
         Ok((200, encode(&state)?))
+    }
+
+    fn load_with_presence(&self, now: u64) -> Option<MachineLoad> {
+        // Manual controls apply to each response so changes and expiry bypass the probe cache.
+        let mut load = self.sampled_load(now);
+        let mut presence = lock(&self.presence);
+        presence.holds.retain(|_, hold| hold.until_unix_ms > now);
+        presence.allow_until_unix_ms = presence.allow_until_unix_ms.filter(|until| *until > now);
+        if let Some(hold) = presence
+            .holds
+            .values()
+            .max_by_key(|hold| hold.until_unix_ms)
+        {
+            let load = load.get_or_insert_with(MachineLoad::default);
+            load.user_active = Some(true);
+            load.user_active_source = UserActivitySource::IdleMonitor;
+            load.user_active_via = Some("hold".to_string());
+            load.presence_hold = Some(hold.clone());
+        } else if let Some(until) = presence.allow_until_unix_ms {
+            let load = load.get_or_insert_with(MachineLoad::default);
+            load.user_active = Some(false);
+            load.user_active_via = None;
+            load.presence_override = true;
+            load.presence_override_expires_at_unix_ms = Some(until);
+        }
+        load
     }
 
     fn presence_hold(&self, body: &str, caller: &PeerNode) -> Answer {
@@ -1194,13 +1225,12 @@ impl Daemon {
                 ),
             ));
         }
-        let until = self
-            .clock
-            .now_unix_ms()
-            .saturating_add(request.ttl_s * 1000);
-        let mut holds = lock(&self.presence_holds);
-        holds.retain(|_, hold| hold.until_unix_ms > self.clock.now_unix_ms());
-        holds.insert(
+        let now = self.clock.now_unix_ms();
+        let until = now.saturating_add(request.ttl_s * 1000);
+        let mut presence = lock(&self.presence);
+        presence.holds.retain(|_, hold| hold.until_unix_ms > now);
+        presence.allow_until_unix_ms = None;
+        presence.holds.insert(
             caller.stable_id.clone(),
             PresenceHold {
                 until_unix_ms: until,
@@ -1208,28 +1238,58 @@ impl Daemon {
                 client: caller.name.clone(),
             },
         );
-        Ok((
-            200,
-            encode(&PresenceResult {
-                schema: PRESENCE_RESULT_SCHEMA.to_string(),
-                until_unix_ms: Some(until),
-            })?,
-        ))
+        presence_result(Some(until))
     }
 
     fn presence_release(&self, body: &str, caller: &PeerNode) -> Answer {
+        let _: EmptyPresenceRequest = self.document(body)?;
+        lock(&self.presence).holds.remove(&caller.stable_id);
+        presence_result(None)
+    }
+
+    fn presence_allow(&self, body: &str) -> Answer {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Request {}
-        let _: Request = self.document(body)?;
-        lock(&self.presence_holds).remove(&caller.stable_id);
-        Ok((
-            200,
-            encode(&PresenceResult {
-                schema: PRESENCE_RESULT_SCHEMA.to_string(),
-                until_unix_ms: None,
-            })?,
-        ))
+        struct Request {
+            #[serde(default = "default_ttl")]
+            ttl_s: u64,
+        }
+        const fn default_ttl() -> u64 {
+            DEFAULT_PRESENCE_ALLOW_TTL_S
+        }
+        let request: Request = self.document(body)?;
+        let ttl_s = request.ttl_s;
+        if !PRESENCE_ALLOW_TTL_S.contains(&ttl_s) {
+            return Err((
+                400,
+                failure(
+                    "bad_request",
+                    format!(
+                        "ttl_s must be between {} and {}",
+                        PRESENCE_ALLOW_TTL_S.start(),
+                        PRESENCE_ALLOW_TTL_S.end()
+                    ),
+                ),
+            ));
+        }
+        let mut presence = lock(&self.presence);
+        let now = self.clock.now_unix_ms();
+        presence.holds.retain(|_, hold| hold.until_unix_ms > now);
+        if !presence.holds.is_empty() {
+            return Err((
+                409,
+                failure("presence_held", "a client presence hold is active"),
+            ));
+        }
+        let until = now.saturating_add(ttl_s * 1000);
+        presence.allow_until_unix_ms = Some(until);
+        presence_result(Some(until))
+    }
+
+    fn presence_auto(&self, body: &str) -> Answer {
+        let _: EmptyPresenceRequest = self.document(body)?;
+        lock(&self.presence).allow_until_unix_ms = None;
+        presence_result(None)
     }
 
     fn power(&self, body: &str, caller: &PeerNode) -> Answer {
@@ -2043,6 +2103,16 @@ fn schema_mismatch(expected: &str, actual: &str) -> Refusal {
             format!("expected schema {expected}, not {actual:?}"),
         ),
     )
+}
+
+fn presence_result(until_unix_ms: Option<u64>) -> Answer {
+    Ok((
+        200,
+        encode(&PresenceResult {
+            schema: PRESENCE_RESULT_SCHEMA.to_string(),
+            until_unix_ms,
+        })?,
+    ))
 }
 
 fn encode<T: serde::Serialize>(document: &T) -> std::result::Result<String, Refusal> {

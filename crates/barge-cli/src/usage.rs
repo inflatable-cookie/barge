@@ -113,6 +113,10 @@ usage: barge machine presence hold [--json] <name> [--for 3m] [--reason TEXT]
   machine presence hold <name>          report the user active temporarily
 usage: barge machine presence release [--json] <name>
   machine presence release <name>       release this client's presence hold
+usage: barge machine presence allow [--json] <name> [--ttl 30m]
+  machine presence allow <name>         temporarily allow runs while active
+usage: barge machine presence auto [--json] <name>
+  machine presence auto <name>          restore automatic presence
 usage: barge machine hold [--json] <id> [--reason TEXT]
   machine hold <id> [--reason TEXT]       stop new run leases on a machine
 usage: barge machine release [--json] <id>

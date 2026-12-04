@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use barge_machine::{
     local_hostname, parse_public_key, sanitize_machine_name, CancelResult, DaemonClient, KeyPair,
-    Machine, MachineLink, PairRole, PairStatus, Path, PowerActionKind, Registry, UdpSender,
-    DEFAULT_POWER_DELAY_S,
+    Machine, MachineLink, PairRole, PairStatus, Path, PowerActionKind, PresenceResult, Registry,
+    UdpSender, DEFAULT_POWER_DELAY_S, DEFAULT_PRESENCE_ALLOW_TTL_S,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -675,6 +675,34 @@ pub async fn machines_action(
 ) -> Result<(), String> {
     let observations = Arc::clone(&state.0);
     super::blocking(move || action(&observations, &name, &operation)).await
+}
+
+#[tauri::command]
+pub async fn machines_presence_allow(name: String) -> Result<(), String> {
+    super::blocking(move || {
+        send_presence(&name, |daemon| {
+            daemon.presence_allow(DEFAULT_PRESENCE_ALLOW_TTL_S)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn machines_presence_auto(name: String) -> Result<(), String> {
+    super::blocking(move || send_presence(&name, DaemonClient::presence_auto)).await
+}
+
+fn send_presence(
+    name: &str,
+    send: impl Fn(&DaemonClient) -> barge_machine::Result<PresenceResult>,
+) -> Result<(), String> {
+    let registry = Registry::discover().map_err(|error| error.to_string())?;
+    let machine = registry.get(name).map_err(|error| error.to_string())?;
+    let reached = routes(&registry, &machine)?
+        .run(send)
+        .map_err(|error| error.to_string())?;
+    remember_quietly(&registry, machine.name(), reached.path);
+    Ok(())
 }
 
 /// Record the operator's click at once, so the card and the menu show its wait

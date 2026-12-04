@@ -740,6 +740,26 @@ fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
         .client
         .presence_hold(Duration::from_secs(30), "unauthorized")
         .is_err());
+    assert!(harness.client.presence_allow(60).is_err());
+    assert!(harness.client.presence_auto().is_err());
+    client1.presence_allow(60).unwrap();
+    assert!(
+        client2
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_override
+    );
+    client1.presence_auto().unwrap();
+    assert!(
+        !client2
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_override
+    );
     client1
         .presence_hold(Duration::from_secs(30), "first")
         .unwrap();
@@ -1326,8 +1346,7 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
             load_per_core: Some(0.25),
             user_active: Some(true),
             user_active_source: barge_machine::UserActivitySource::Logind,
-            user_active_via: None,
-            presence_hold: None,
+            ..Default::default()
         },
     ))));
     let daemon = Arc::new(
@@ -1411,6 +1430,14 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     let resolution = barge_machine::run_resolve(&barge, &request, None, &mut |_| {}).unwrap();
     assert!(matches!(resolution, Resolution::LocalNative { .. }));
 
+    let client = DaemonClient::at(format!("http://{addr}"));
+    client.presence_allow(60).unwrap();
+    let preview = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "bazzite"));
+    client.presence_auto().unwrap();
+    let preview = barge_machine::run_preview(&barge, &request).unwrap();
+    assert!(matches!(preview, RunPreview::LocalNative { .. }));
+
     // 2. User inactive, but RAM below 7.5 GiB default floor -> skipped, falls back to host.
     *probe.0.lock().unwrap() = Some(barge_machine::MachineLoad {
         mem_available_bytes: Some(5 * 1024 * 1024 * 1024),
@@ -1442,7 +1469,6 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     ));
     assert_eq!(preview.why(), "bazzite: 2 of 2 free, 21 GiB available");
 
-    let client = DaemonClient::at(format!("http://{addr}"));
     client
         .presence_hold(Duration::from_secs(30), "streaming")
         .unwrap();
@@ -1647,6 +1673,104 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::IdleMonitor
     );
     assert_eq!(multi.user_active_via.as_deref(), Some("presence_file"));
+
+    let post_allow = |body: &str| {
+        raw_at(
+            addr,
+            &format!(
+                "POST /v1/presence/allow HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    for invalid in [r#"{"ttl_s":59}"#, r#"{"ttl_s":86401}"#, r#"{"ttl_s":null}"#] {
+        assert_eq!(post_allow(invalid).0, 400, "{invalid}");
+    }
+    let (status, reply) = post_allow("{}");
+    assert_eq!(status, 200);
+    let default_allow: barge_machine::PresenceResult = serde_json::from_str(&reply).unwrap();
+    assert_eq!(default_allow.until_unix_ms, Some(clock.now() + 1_800_000));
+    assert!(client.state().unwrap().load.is_none());
+
+    let (status, body) = raw_at(
+        addr,
+        "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    let legacy: Pre196State = serde_json::from_str(&body).unwrap();
+    let old_load = legacy.load.unwrap();
+    assert_eq!(old_load.user_active, Some(false));
+    assert_eq!(
+        old_load.user_active_source,
+        Pre196UserActivitySource::IdleMonitor
+    );
+    let state: State = serde_json::from_str(&body).unwrap();
+    let allowed = state.load.unwrap();
+    assert!(allowed.presence_override);
+    assert_eq!(
+        allowed.presence_override_expires_at_unix_ms,
+        default_allow.until_unix_ms
+    );
+
+    let assert_automatic = || {
+        let (status, body) = raw_at(
+            addr,
+            "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        let state: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(state["load"]["user_active"], true);
+        assert_eq!(state["load"]["user_active_via"], "presence_file");
+        assert!(state["load"].get("presence_override").is_none());
+        assert!(state["load"]
+            .get("presence_override_expires_at_unix_ms")
+            .is_none());
+    };
+    assert_eq!(client.presence_auto().unwrap().until_unix_ms, None);
+    assert_automatic();
+
+    assert_eq!(
+        client.presence_allow(60).unwrap().until_unix_ms,
+        Some(clock.now() + 60_000)
+    );
+    clock.advance(59_999);
+    assert!(
+        client
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_override
+    );
+    clock.advance(1);
+    assert_automatic();
+
+    client.presence_allow(86_400).unwrap();
+    client
+        .presence_hold(Duration::from_secs(30), "streaming")
+        .unwrap();
+    let held = client.state_with_load().unwrap().load.unwrap();
+    assert_eq!(held.user_active, Some(true));
+    assert!(held.presence_hold.is_some());
+    assert!(!held.presence_override);
+    assert_eq!(held.presence_override_expires_at_unix_ms, None);
+    assert_eq!(post_allow("{}").0, 409);
+    client.presence_release().unwrap();
+    assert_automatic();
+
+    client
+        .presence_hold(Duration::from_secs(30), "streaming")
+        .unwrap();
+    client.presence_auto().unwrap();
+    assert!(client
+        .state_with_load()
+        .unwrap()
+        .load
+        .unwrap()
+        .presence_hold
+        .is_some());
+    client.presence_release().unwrap();
+    assert_automatic();
 
     // 5. After max_age_s (600s) passes without heartbeats -> stale -> unknown.
     clock.advance(605_000);

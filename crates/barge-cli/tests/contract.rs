@@ -27,6 +27,90 @@ use support::{
 
 use serde_json::{json, Value};
 
+#[test]
+fn machine_presence_allow_and_auto() {
+    let fixture = Fixture::new();
+    let (port, requests) = stub_daemon_routes(vec![
+        (
+            "/v1/presence/allow",
+            200,
+            r#"{"schema":"barge.presence-result/1","until_unix_ms":1800042}"#,
+        ),
+        (
+            "/v1/presence/auto",
+            200,
+            r#"{"schema":"barge.presence-result/1","until_unix_ms":null}"#,
+        ),
+        (
+            "/v1/state",
+            200,
+            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","load":{"user_active":false,"user_active_source":"idle_monitor","presence_override":true,"presence_override_expires_at_unix_ms":1800042}}"#,
+        ),
+    ]);
+    register_machine(&fixture, port);
+    let allowed = fixture.json(&["machine", "presence", "allow", "pc"]);
+    assert_eq!(
+        parse_document(&allowed),
+        json!({
+            "schema": "barge.machine-presence/1",
+            "data": {"machine_name": "pc", "until_unix_ms": 1_800_042}
+        })
+    );
+    let args = ["machine", "presence", "allow", "pc", "--ttl"];
+    for ttl in ["2m", "90"] {
+        let output = fixture.run(&[args.as_slice(), &[ttl]].concat());
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).starts_with("runs allowed while active on pc until "));
+    }
+    for ttl in ["0", "86401s", "18446744073709551615m"] {
+        let output = fixture.run(&[args.as_slice(), &[ttl]].concat());
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains("--ttl must be 60-86400 seconds"));
+    }
+    let status = fixture.run(&["machine", "status", "pc"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let output = stdout(&status);
+    assert!(output.contains("runs allowed while active until "));
+    assert!(!output.contains("user idle"));
+    let status = parse_document(&fixture.json(&["machine", "status", "pc"]));
+    assert_eq!(
+        status["data"]["machine_state"]["load"]["presence_override"],
+        true
+    );
+    let auto = fixture.json(&["machine", "presence", "auto", "pc"]);
+    assert_eq!(
+        parse_document(&auto),
+        json!({
+            "schema": "barge.machine-presence/1",
+            "data": {"machine_name": "pc", "until_unix_ms": null}
+        })
+    );
+    let auto = fixture.run(&["machine", "presence", "auto", "pc"]);
+    assert!(auto.status.success(), "{}", stderr(&auto));
+    assert_eq!(stdout(&auto).trim(), "automatic presence restored on pc");
+
+    let requests = requests.lock().unwrap();
+    let bodies = |path: &str| {
+        let prefix = format!("POST {path} ");
+        requests
+            .iter()
+            .filter(|request| request.starts_with(&prefix))
+            .map(|request| {
+                serde_json::from_str::<Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bodies("/v1/presence/allow"),
+        [
+            json!({"ttl_s": 1800}),
+            json!({"ttl_s": 120}),
+            json!({"ttl_s": 90})
+        ]
+    );
+    assert_eq!(bodies("/v1/presence/auto"), [json!({}), json!({})]);
+}
+
 /// `barge volume register` plus the layout and folders the rest needs.
 fn fixture() -> Fixture {
     let fixture = Fixture::new();

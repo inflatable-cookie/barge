@@ -253,6 +253,7 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   and `GET /v1/state?power=1` to opt in to
   `keep_awake_until_unix_ms` while a post-run idle-sleep lock is held,
   `POST /v1/presence/hold`, `POST /v1/presence/release`,
+  `POST /v1/presence/allow`, `POST /v1/presence/auto`,
   `POST /v1/power` (`{action, delay_s}`), `POST /v1/power/cancel`, the LAN pairing and client
   endpoints (`POST /v1/pair`, `GET /v1/pair/<id>`, `GET /v1/pair/pending`,
   `POST /v1/pair/<id>/approve`, `POST /v1/pair/<id>/deny`, `GET /v1/clients`,
@@ -265,16 +266,15 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   a `schema` field, under the same contract as the CLI's JSON; a non-2xx
   response is a `barge.daemon-error/1` document. State reports the action
   counting down and its deadline when one is pending, and a second action is
-  refused `409` until that countdown fires or is cancelled. Placement probes
-  and `machine status` request `load=1`; other state probes use the legacy
-  shape. The `load` block
+  refused `409` until that countdown fires or is cancelled. Placement probes,
+  `machine status` and the menu-bar app request `load=1`. The `load` block
   carries optional `mem_available_bytes`, `mem_total_bytes`, `mem_pressure`
   (Linux PSI `some avg10` as a fraction), `load_per_core` (1-minute loadavg
   divided by online cores), `user_active` and `user_active_source`. The source
   is `idle_monitor`, `resume_grace`, `logind` or `unknown`. With configured presence,
   the daemon reports `user_active_source: "idle_monitor"` to stay within the
   existing enum set and adds `user_active_via: "presence_file"` for the
-  precise origin. User activity is
+  precise origin. In [automatic presence mode](#allow-runs-while-active), user activity is
   true when a live client hold exists, or when a seated graphical logind session
   is active and unlocked (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
   minutes (or when `presence` is configured and a fresh presence file reports
@@ -384,6 +384,35 @@ five-second desktop load cache. Old clients ignore the additive fields and see
 an activity source they already understand. `idle_monitor` groups this with
 other interactive presence evidence; it does not mean the hold measured desktop
 input.
+
+### Allow runs while active
+
+`barge machine presence allow <machine> [--ttl 30m]` temporarily lets remote
+runs through the presence check while you use the desktop, including through
+Moonlight. The TTL defaults to 30 minutes and accepts 60–86,400 seconds as
+whole seconds, seconds with an `s` suffix, or minutes with an `m` suffix.
+`barge machine presence auto <machine>` restores automatic presence immediately.
+`barge machine status` shows the active override and its expiry.
+
+The override is machine-wide and lives in daemon memory until it expires,
+is cleared, or the daemon restarts. A new `allow` replaces its deadline. A
+client presence hold cancels the override when set, and any live hold makes
+`allow` fail with HTTP 409 (`presence_held`). Releasing or expiring a hold
+returns to automatic presence. `auto` leaves client holds in effect.
+
+Both endpoints use the same authentication as presence holds.
+`POST /v1/presence/allow` accepts `{"ttl_s":1800}` or `{}` for the default.
+`POST /v1/presence/auto` takes `{}` and succeeds even if the override is already
+off. Both return the [presence result](#client-presence-holds) with the expiry
+for `allow` and a null deadline for `auto`.
+
+While the override is live, `GET /v1/state?load=1` reports
+`load.user_active: false` with an existing `user_active_source` value,
+`presence_override: true`, and `presence_override_expires_at_unix_ms`.
+The override fields are omitted in automatic mode. Expiry and reset take
+effect on the next state read, independently of the desktop load cache.
+Older clients ignore the additive fields and use the effective `user_active`
+value for admission. Memory, load and other placement checks still apply.
 
 ### Desktop presence files
 

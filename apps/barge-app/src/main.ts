@@ -38,6 +38,8 @@ const api: AppApi = {
   removeMachine: (name) => invoke("machines_remove", { name }),
   beginMachineAction: (name, operation) => invoke<MachineView[]>("machines_begin", { name, operation }),
   machineAction: (name, operation) => invoke("machines_action", { name, operation }),
+  presenceAllow: (name) => invoke("machines_presence_allow", { name }),
+  presenceAuto: (name) => invoke("machines_presence_auto", { name }),
   moonlight: () => invoke("open_moonlight"),
 };
 // The window builder marks a frameless macOS window (commands/window.rs).
