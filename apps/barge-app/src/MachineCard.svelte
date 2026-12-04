@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Card, IconButton, Menu, StatusIndicator, Switch, type MenuItem } from "@inflatable-cookie/poodle-svelte";
+  import { Card, IconButton, Menu, Pill, StatusIndicator, Switch, type MenuItem } from "@inflatable-cookie/poodle-svelte";
   import { offerIcons } from "./icons";
   import { awakeUntilLabel, countdownSeconds, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
   import type { MachineView, Offer } from "./types";
@@ -60,7 +60,11 @@
     </div>
     <div class="body">
       <div class="head">
-        <h2>{machine.name}</h2>
+        <div class="identity">
+          <h2>{machine.name}</h2>
+          {#if machine.kind === "vm"}<Pill size="sm" tone="neutral">{machine.vm_provider ? `${machine.vm_provider} VM` : "VM"}</Pill>{/if}
+          {#if machine.display_only}<Pill size="sm" tone="neutral">Display only</Pill>{/if}
+        </div>
         <div class="actions-menu">
           <Menu items={menu} size="sm" placement="bottom-end" ariaLabel={`${machine.name} actions`} triggerAriaLabel={`Actions for ${machine.name}`} onAction={(value) => { if (value === "details") onDetails(); else onOffer(value as Offer); }}>
             {#snippet trigger()}
@@ -70,8 +74,9 @@
         </div>
       </div>
       <StatusIndicator status={tone(status)} label={stateLabel(status, now)} />
-      <p class="muted">{machine.mode === "lan" ? "LAN" : "Tailscale"} · {machine.address}</p>
+      <p class="muted">{machine.kind === "vm" ? (machine.vm_provider ? `${machine.vm_provider} VM` : "Local VM") : (machine.mode === "lan" ? "LAN" : "Tailscale")}{machine.platform ? ` · ${machine.platform}` : ""} · {machine.address}</p>
       {#if awakeUntil}<p class="note">{awakeUntil}</p>{/if}
+      {#if machine.presence_supported}
       <div class="presence-control">
         <Switch
           label="Allow runs while active"
@@ -83,6 +88,7 @@
         />
         {#if presenceNote}<p class="muted" id={presenceNoteId}>{presenceNote}</p>{/if}
       </div>
+      {/if}
       {#if unreachablePending}
         <p class="note">Can't reach the machine. A cancel can't be confirmed until it answers again.</p>
       {/if}
@@ -91,6 +97,8 @@
 </Card>
 
 <style>
+  .identity { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+
   .presence-control {
     display: flex;
     flex-direction: column;

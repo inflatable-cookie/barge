@@ -193,6 +193,7 @@ describe("Machines", () => {
   const AWAKE = ["Restart", "Shut down", "Open Moonlight", "Details"];
   function machine(fields: Partial<MachineView> & { status: MachineStatus }): MachineView {
     return {
+      kind: "machine", vm_provider: null, platform: null, display_only: false, presence_supported: true,
       name: "linux-pc", hostname: "linux-pc.local", mac: "00:11:22:33:44:55", mode: "lan", paired: true, address: "linux-pc.local",
       daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), keep_awake_until_unix_ms: null,
       presence_override: false, presence_override_expires_at_unix_ms: null, presence_hold_until_unix_ms: null,
@@ -225,6 +226,27 @@ describe("Machines", () => {
   const goingDown = (action: "sleep" | "shutdown") => machine({ status: status({ phase: "going_down", action, waiting: true }) });
   const restarting = () => machine({ status: status({ phase: "restarting", action: "restart", waiting: true }) });
   const didNotWake = () => machine({ reachable: false, status: status({ phase: "did_not_wake", offers: ["wake"] }) });
+
+  it("separates virtual machines and shows their identity and applicable controls", async () => {
+    const api = fixture();
+    const vm = machine({ name: "display", kind: "vm", vm_provider: "Tart", platform: "darwin-arm64", display_only: true, presence_supported: false, status: status({ phase: "awake" }) });
+    vi.mocked(api.machines).mockResolvedValue([vm, awake()]);
+    render(App, { props: { api } });
+    const vmCard = await screen.findByLabelText("display machine");
+    expect(screen.getByRole("heading", { name: "Virtual Machines" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Machines", level: 2 })).toBeInTheDocument();
+    expect(within(vmCard).getByText("Tart VM")).toBeInTheDocument();
+    expect(within(vmCard).getByText("Display only")).toBeInTheDocument();
+    expect(within(vmCard).queryByRole("switch", { name: "Allow runs while active" })).not.toBeInTheDocument();
+    expect(within(await card()).getByRole("switch", { name: "Allow runs while active" })).toBeInTheDocument();
+    const [trigger] = within(vmCard).getAllByRole("button", { name: "Actions for display" });
+    await fireEvent.click(trigger);
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Details" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Tart VM")).toBeInTheDocument();
+    expect(within(dialog).getByText("darwin-arm64")).toBeInTheDocument();
+    expect(within(dialog).getByText("Command")).toBeInTheDocument();
+  });
 
   const MENU_BUTTON = "Actions for linux-pc";
 

@@ -139,6 +139,7 @@ Quit
   - **One countdown:** it appears in the state label only ("Sleeping in 6 s").
     The button carries the progress in its ring, with no seconds beneath it; a
     waiting state says its progress once the same way.
+  - **Identity:** command-woken machines are labelled as VMs (Tart when recognized); other machines are physical. When both kinds exist, cards are grouped under Machines and Virtual Machines. Available run-target platform and display-only metadata appear on the cards; details show kind and wake method. Run-target metadata is best-effort and does not change the registry.
   - **Beside it:** the name with one `[...]` button at the card's top right, the
     state label, and a muted line with the mode and address
     (`LAN · linux-pc.local`). An offline machine folds its last observation into
@@ -149,7 +150,7 @@ Quit
     Details alone. (The native menu-bar menu keeps its ellipses: Restart…,
     Shut down…, Details….) Both the power button
     and the menu button have an accessible label and a tooltip.
-  - **Allow runs while active:** the switch on each machine card enables the
+  - **Allow runs while active:** when the daemon reports a known presence source or an active override or hold, the switch enables the
     [presence override](machines.md#allow-runs-while-active) for 30 minutes and
     shows the time left. Switch it off to restore automatic presence.
     The control is disabled while the machine is unreachable or a client

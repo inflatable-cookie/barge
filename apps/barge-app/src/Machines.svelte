@@ -36,6 +36,8 @@
   let { api, refreshInterval }: { api: AppApi; refreshInterval: number } = $props();
   let machines = $state<MachineView[]>([]);
   let discovered = $state<DiscoveredMachineView[]>([]);
+  let physicalMachines = $derived(machines.filter((machine) => machine.kind === "machine"));
+  let virtualMachines = $derived(machines.filter((machine) => machine.kind === "vm"));
   let pendingPairs = $state<PendingPairPrompt[]>([]);
   /** False until the first registry snapshot returns: never the empty state. */
   let loaded = $state(false);
@@ -488,21 +490,24 @@
     <Button variant="secondary" onClick={openAddByAddress}>Add by address</Button>
   </div>
 {:else}
-  {#if machines.length > 0}
-    <div class="cards">
-      {#each machines as machine (machine.name)}
-        <MachineCard
-          {machine}
-          {now}
-          busy={working === machine.name}
-          presencePending={updatingPresence.has(machine.name)}
-          onPresenceChange={(allow) => void changePresence(machine.name, allow)}
-          onOffer={(offer) => act(machine, offer)}
-          onDetails={() => openDetails(machine)}
-        />
-      {/each}
-    </div>
-  {/if}
+  {#each [{ label: "Machines", items: physicalMachines }, { label: "Virtual Machines", items: virtualMachines }] as group (group.label)}
+    {#if group.items.length > 0}
+      {#if physicalMachines.length > 0 && virtualMachines.length > 0}<h2 class="section-label">{group.label}</h2>{/if}
+      <div class="cards">
+        {#each group.items as machine (machine.name)}
+          <MachineCard
+            {machine}
+            {now}
+            busy={working === machine.name}
+            presencePending={updatingPresence.has(machine.name)}
+            onPresenceChange={(allow) => void changePresence(machine.name, allow)}
+            onOffer={(offer) => act(machine, offer)}
+            onDetails={() => openDetails(machine)}
+          />
+        {/each}
+      </div>
+    {/if}
+  {/each}
 
   {#if discovered.length > 0}
     <h2 class="section-label">Found on network</h2>
@@ -529,6 +534,9 @@
 >
   {#if details}
     <div class="facts">
+      <DetailItem presentation="simple" label="Kind" value={details.kind === "machine" ? "Physical machine" : details.vm_provider ? `${details.vm_provider} VM` : "Virtual machine"} />
+      {#if details.platform}<DetailItem presentation="simple" label="Platform" value={details.platform} />{/if}
+      <DetailItem presentation="simple" label="Wake method" value={details.kind === "vm" ? "Command" : "Wake-on-LAN"} />
       <DetailItem presentation="simple" label="Connection" value={details.mode === "lan" ? "LAN" : "Tailscale"} />
       <DetailItem presentation="simple" label="Address" value={details.address} />
       <DetailItem presentation="simple" label="Port" value={String(details.daemon_port)} />
