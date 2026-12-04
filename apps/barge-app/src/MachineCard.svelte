@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { Card, IconButton, Menu, StatusIndicator, type MenuItem } from "@inflatable-cookie/poodle-svelte";
+  import { Card, IconButton, Menu, StatusIndicator, Switch, type MenuItem } from "@inflatable-cookie/poodle-svelte";
   import { offerIcons } from "./icons";
-  import { awakeUntilLabel, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
+  import { awakeUntilLabel, countdownSeconds, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
   import type { MachineView, Offer } from "./types";
 
-  let { machine, now, busy, onOffer, onDetails }: {
+  let { machine, now, busy, presencePending, onPresenceChange, onOffer, onDetails }: {
     machine: MachineView;
     now: number;
     busy: boolean;
+    presencePending: boolean;
+    onPresenceChange: (allow: boolean) => void;
     onOffer: (offer: Offer) => void;
     onDetails: () => void;
   } = $props();
@@ -25,6 +27,22 @@
     { value: "details", label: "Details" },
   ]);
   let unreachablePending = $derived(status.phase === "pending" && !machine.reachable);
+  const presenceNoteId = $props.id();
+  let presenceExpiry = $derived(machine.presence_override_expires_at_unix_ms);
+  let presenceAllowed = $derived(machine.presence_override && (presenceExpiry === null || presenceExpiry > now));
+  let switchChecked = $state(false);
+  $effect(() => {
+    // The switch responds to the click immediately, then follows the daemon's observation.
+    if (!presencePending) switchChecked = presenceAllowed;
+  });
+  let holdActive = $derived((machine.presence_hold_until_unix_ms ?? 0) > now);
+  let presenceNote = $derived.by(() => {
+    if (presencePending) return "Updating presence…";
+    if (holdActive) return "A client presence hold is active.";
+    if (!presenceAllowed || presenceExpiry === null) return null;
+    const seconds = countdownSeconds(presenceExpiry, now);
+    return seconds < 60 ? `${seconds} s left` : `${Math.ceil(seconds / 60)} min left`;
+  });
 </script>
 
 <Card variant="outlined" ariaLabel={`${machine.name} machine`}>
@@ -54,9 +72,33 @@
       <StatusIndicator status={tone(status)} label={stateLabel(status, now)} />
       <p class="muted">{machine.mode === "lan" ? "LAN" : "Tailscale"} · {machine.address}</p>
       {#if awakeUntil}<p class="note">{awakeUntil}</p>{/if}
+      <div class="presence-control">
+        <Switch
+          label="Allow runs while active"
+          size="sm"
+          bind:checked={switchChecked}
+          disabled={busy || presencePending || !machine.reachable || holdActive}
+          describedBy={presenceNote ? presenceNoteId : null}
+          onCheckedChange={onPresenceChange}
+        />
+        {#if presenceNote}<p class="muted" id={presenceNoteId}>{presenceNote}</p>{/if}
+      </div>
       {#if unreachablePending}
         <p class="note">Can't reach the machine. A cancel can't be confirmed until it answers again.</p>
       {/if}
     </div>
   </div>
 </Card>
+
+<style>
+  .presence-control {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 4px;
+  }
+
+  .presence-control p {
+    margin: 0;
+  }
+</style>

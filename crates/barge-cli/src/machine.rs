@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use barge::{Barge, Error, ErrorKind, Result};
@@ -8,6 +9,7 @@ use barge_machine::{
     DiscoveredMachine, KeyPair, Machine, MachineLink, MatchProbe, MdnsBrowser, NetworkProbe,
     PairRole, PairStatus, Path, PowerActionKind, PowerState, Registry, State, UdpMdnsBrowser,
     UdpSender, WakeResult, DEFAULT_DISCOVER_TIMEOUT, DEFAULT_POWER_DELAY_S,
+    DEFAULT_PRESENCE_ALLOW_TTL_S, PRESENCE_ALLOW_TTL_S,
 };
 use serde_json::json;
 
@@ -120,48 +122,39 @@ fn presence<S: DatagramSender, B: MdnsBrowser>(
     json: bool,
     env: &Env<'_, S, B>,
 ) -> Result<()> {
-    let (command, args) = rest
-        .split_first()
-        .ok_or_else(|| Error::usage("machine presence needs hold or release"))?;
-    let is_hold = match command.as_str() {
-        "hold" => true,
-        "release" => false,
-        _ => return Err(Error::usage("machine presence needs hold or release")),
-    };
-    let options = if is_hold {
-        Options::parse(args, &["for", "reason"], &[])?
-    } else {
-        Options::parse(args, &[], &[])?
+    const USAGE: &str = "machine presence needs hold, release, allow or auto";
+    let (verb, args) = rest.split_first().ok_or_else(|| Error::usage(USAGE))?;
+    let (options, command) = match verb.as_str() {
+        "hold" => {
+            let options = Options::parse(args, &["for", "reason"], &[])?;
+            let ttl = Duration::from_secs(presence_ttl(&options, "for", 180, 30..=900, "3m")?);
+            let reason = options.get("reason").unwrap_or_default();
+            (options, PresenceCommand::Hold { ttl, reason })
+        }
+        "allow" => {
+            let options = Options::parse(args, &["ttl"], &[])?;
+            let ttl = presence_ttl(
+                &options,
+                "ttl",
+                DEFAULT_PRESENCE_ALLOW_TTL_S,
+                PRESENCE_ALLOW_TTL_S,
+                "30m",
+            )?;
+            (options, PresenceCommand::Allow(ttl))
+        }
+        "release" => (Options::parse(args, &[], &[])?, PresenceCommand::Release),
+        "auto" => (Options::parse(args, &[], &[])?, PresenceCommand::Auto),
+        _ => return Err(Error::usage(USAGE)),
     };
     let name = options.single("machine presence", "name")?;
-    let ttl = match options.get("for") {
-        None => 180,
-        Some(value) => {
-            let (number, multiplier) = if let Some(n) = value.strip_suffix('m') {
-                (n, 60_u64)
-            } else if let Some(n) = value.strip_suffix('s') {
-                (n, 1)
-            } else {
-                (value.as_str(), 1)
-            };
-            number
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(multiplier))
-                .filter(|n| (30..=900).contains(n))
-                .ok_or_else(|| Error::usage("--for must be 30-900 seconds (for example 3m)"))?
-        }
-    };
-    let reason = options.get("reason").unwrap_or_default();
     let registry = (env.discover)()?;
     let machine = registry.get(&name).map_err(machine_error)?;
     let reached = machine_link(&registry, &machine)?
-        .run(|client| {
-            if is_hold {
-                client.presence_hold(Duration::from_secs(ttl), &reason)
-            } else {
-                client.presence_release()
-            }
+        .run(|client| match &command {
+            PresenceCommand::Hold { ttl, reason } => client.presence_hold(*ttl, reason),
+            PresenceCommand::Release => client.presence_release(),
+            PresenceCommand::Allow(ttl) => client.presence_allow(*ttl),
+            PresenceCommand::Auto => client.presence_auto(),
         })
         .map_err(machine_error)?;
     remember_route(&registry, machine.name(), reached.path)?;
@@ -173,16 +166,55 @@ fn presence<S: DatagramSender, B: MdnsBrowser>(
                 ("until_unix_ms", json!(reached.value.until_unix_ms)),
             ],
         )?;
-    } else if let Some(until) = reached.value.until_unix_ms {
-        println!(
-            "presence held on {} until {} local",
-            machine.name(),
-            human::local_clock(until)
-        );
     } else {
-        println!("presence released on {}", machine.name());
+        let message = match command {
+            PresenceCommand::Hold { .. } => "presence held",
+            PresenceCommand::Release => "presence released",
+            PresenceCommand::Allow(_) => "runs allowed while active",
+            PresenceCommand::Auto => "automatic presence restored",
+        };
+        print!("{message} on {}", machine.name());
+        if let Some(until) = reached.value.until_unix_ms {
+            print!(" until {} local", human::local_clock(until));
+        }
+        println!();
     }
     Ok(())
+}
+
+enum PresenceCommand {
+    Hold { ttl: Duration, reason: String },
+    Release,
+    Allow(u64),
+    Auto,
+}
+
+fn presence_ttl(
+    options: &Options,
+    flag: &str,
+    default: u64,
+    range: RangeInclusive<u64>,
+    example: &str,
+) -> Result<u64> {
+    let Some(value) = options.get(flag) else {
+        return Ok(default);
+    };
+    let (number, multiplier) = match value.strip_suffix('m') {
+        Some(number) => (number, 60_u64),
+        None => (value.strip_suffix('s').unwrap_or(&value), 1),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(multiplier))
+        .filter(|seconds| range.contains(seconds))
+        .ok_or_else(|| {
+            Error::usage(format!(
+                "--{flag} must be {}-{} seconds (for example {example})",
+                range.start(),
+                range.end()
+            ))
+        })
 }
 
 fn hold(rest: &[String], json: bool) -> Result<()> {
@@ -926,6 +958,13 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
             }
         }
         if let Some(load) = state.load {
+            if load.presence_override {
+                let expiry = load
+                    .presence_override_expires_at_unix_ms
+                    .map(|until| format!(" until {} local", human::local_clock(until)))
+                    .unwrap_or_default();
+                println!("  runs allowed while active{expiry}");
+            }
             if let Some(hold) = &load.presence_hold {
                 println!(
                     "  presence hold: {} ({}) until {} local",
@@ -947,7 +986,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
             if let Some(load_per_core) = load.load_per_core {
                 details.push(format!("load/core {load_per_core:.2}"));
             }
-            if let Some(user_active) = load.user_active {
+            if let Some(user_active) = load.user_active.filter(|_| !load.presence_override) {
                 details.push(if user_active {
                     "user active".to_string()
                 } else {

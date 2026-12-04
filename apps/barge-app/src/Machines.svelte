@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { listen } from "@tauri-apps/api/event";
   import MachineCard from "./MachineCard.svelte";
   import FoundMachineCard from "./FoundMachineCard.svelte";
@@ -43,6 +44,7 @@
   let error = $state("");
   let working = $state("");
   let actingPair = $state("");
+  const updatingPresence = new SvelteSet<string>();
 
   let addByAddressOpen = $state(false);
   let addressInput = $state("");
@@ -168,6 +170,24 @@
       confirm = { kind: "power", name: machine.name, offer };
     } else {
       void perform(machine.name, offer);
+    }
+  }
+
+  async function changePresence(name: string, allow: boolean) {
+    if (updatingPresence.has(name)) return;
+    updatingPresence.add(name);
+    error = "";
+    try {
+      if (allow) await api.presenceAllow(name);
+      else await api.presenceAuto(name);
+    } catch (reason) {
+      const action = allow ? "allow runs while active" : "restore automatic presence";
+      error = `Could not ${action} on ${name}: ${describe(reason)}`;
+    } finally {
+      // Discard window snapshots that started before this change settled.
+      machineEpoch += 1;
+      await refresh();
+      updatingPresence.delete(name);
     }
   }
 
@@ -475,6 +495,8 @@
           {machine}
           {now}
           busy={working === machine.name}
+          presencePending={updatingPresence.has(machine.name)}
+          onPresenceChange={(allow) => void changePresence(machine.name, allow)}
           onOffer={(offer) => act(machine, offer)}
           onDetails={() => openDetails(machine)}
         />

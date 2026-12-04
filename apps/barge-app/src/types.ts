@@ -31,6 +31,8 @@ export interface AppApi {
   /** Records the click in the shared state at once and returns the machines as they now stand. */
   beginMachineAction(name: string, operation: string): Promise<MachineView[]>;
   machineAction(name: string, operation: string): Promise<void>;
+  presenceAllow(name: string): Promise<void>;
+  presenceAuto(name: string): Promise<void>;
   moonlight(): Promise<void>;
 }
 
@@ -74,6 +76,9 @@ export interface MachineView {
   seen_at_unix_ms: number | null;
   /** The post-run awake deadline, converted to this Mac's clock. */
   keep_awake_until_unix_ms: number | null;
+  presence_override: boolean;
+  presence_override_expires_at_unix_ms: number | null;
+  presence_hold_until_unix_ms: number | null;
   status: MachineStatus;
 }
 export interface DiscoveredMachineView {

@@ -21,8 +21,8 @@ use crate::{
     PendingPairList, PowerActionKind, PowerRequest, PowerResult, PresenceResult, Result, State,
     CANCEL_RESULT_SCHEMA, CLIENTS_SCHEMA, CLIENT_REVOKED_SCHEMA, MAX_POWER_DELAY_S,
     PAIR_APPROVED_SCHEMA, PAIR_DENIED_SCHEMA, PAIR_PENDING_SCHEMA, PAIR_RESPONSE_SCHEMA,
-    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, PRESENCE_RESULT_SCHEMA, RUN_OUTPUT_SHA256_HEADER,
-    STATE_SCHEMA,
+    PAIR_STATUS_SCHEMA, POWER_RESULT_SCHEMA, PRESENCE_ALLOW_TTL_S, PRESENCE_RESULT_SCHEMA,
+    RUN_OUTPUT_SHA256_HEADER, STATE_SCHEMA,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,6 +207,12 @@ impl DaemonClient {
         self.decode(status, &body, STATE_SCHEMA)
     }
 
+    /// `GET /v1/state?load=1&power=1`, including presence and the awake deadline.
+    pub fn state_with_load_and_power(&self) -> Result<State> {
+        let (status, body) = self.get("/v1/state?load=1&power=1", true)?;
+        self.decode(status, &body, STATE_SCHEMA)
+    }
+
     /// `GET /v1/state?load=1&runs=1`, including load and run metadata.
     pub fn state_with_runs(&self) -> Result<State> {
         let (status, body) = self.get("/v1/state?load=1&runs=1", true)?;
@@ -241,6 +247,31 @@ impl DaemonClient {
     /// Release this client's presence hold.
     pub fn presence_release(&self) -> Result<PresenceResult> {
         let (status, body) = self.post("/v1/presence/release", &serde_json::json!({}), true)?;
+        self.decode(status, &body, PRESENCE_RESULT_SCHEMA)
+    }
+
+    /// Temporarily allow runs regardless of desktop activity.
+    ///
+    /// A live client presence hold prevents the override.
+    pub fn presence_allow(&self, ttl_s: u64) -> Result<PresenceResult> {
+        if !PRESENCE_ALLOW_TTL_S.contains(&ttl_s) {
+            return Err(Error::usage(format!(
+                "presence allow duration must be {}-{} whole seconds",
+                PRESENCE_ALLOW_TTL_S.start(),
+                PRESENCE_ALLOW_TTL_S.end()
+            )));
+        }
+        let (status, body) = self.post(
+            "/v1/presence/allow",
+            &serde_json::json!({ "ttl_s": ttl_s }),
+            true,
+        )?;
+        self.decode(status, &body, PRESENCE_RESULT_SCHEMA)
+    }
+
+    /// Clear the manual override and resume automatic presence reporting.
+    pub fn presence_auto(&self) -> Result<PresenceResult> {
+        let (status, body) = self.post("/v1/presence/auto", &serde_json::json!({}), true)?;
         self.decode(status, &body, PRESENCE_RESULT_SCHEMA)
     }
 

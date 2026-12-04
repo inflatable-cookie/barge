@@ -174,6 +174,9 @@ mod tests {
             error: None,
             seen_at_unix_ms: observation.map(|_| NOW),
             keep_awake_until_unix_ms,
+            presence_override: false,
+            presence_override_expires_at_unix_ms: None,
+            presence_hold_until_unix_ms: None,
             status,
         }
     }

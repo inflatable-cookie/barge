@@ -114,7 +114,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
 | `barge.machine-client-revoked/1` | `machine_name: string`, `client_id: string` | machine revoke |
 | `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?`, `wake_timeout_s: int?` | machine status; wake fields are null when no override is configured |
-| `barge.machine-presence/1` | `machine_name: string`, `until_unix_ms: int?` | set or release this client's presence hold |
+| `barge.machine-presence/1` | `machine_name: string`, `until_unix_ms: int?` | expiry after `presence hold` or `presence allow`, null after `presence release` or `presence auto` |
 | `barge.machine-held/1` | `machine_id: string`, `reason: string?` | machine hold |
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |
@@ -340,7 +340,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
 | `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
-| `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}` |
+| `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |
 | `worktree-pool` | `repo: string`, `pool: string`, `warm: int`, `max: int`, `location?: string`, `unavailable?: string`, `roots: [worktree-root]` |

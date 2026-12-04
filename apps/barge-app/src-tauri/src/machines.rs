@@ -42,6 +42,10 @@ pub struct MachineView {
     pub seen_at_unix_ms: Option<u64>,
     /// The daemon's linger deadline, converted to this Mac's clock at receipt.
     pub keep_awake_until_unix_ms: Option<u64>,
+    pub presence_override: bool,
+    /// Presence deadlines use this Mac's clock, like the linger deadline.
+    pub presence_override_expires_at_unix_ms: Option<u64>,
+    pub presence_hold_until_unix_ms: Option<u64>,
     pub status: Status,
 }
 
@@ -181,13 +185,14 @@ impl Entry {
             || machine_state::status(&input),
             |seconds| machine_state::status_with_wake_timeout(&input, seconds * 1000),
         );
-        let keep_awake_until_unix_ms = self.state.as_ref().and_then(|state| {
-            state.keep_awake_until_unix_ms.map(|deadline| {
+        let local_deadline = |deadline: u64| {
+            self.state.as_ref().map(|state| {
                 self.seen_at
                     .unwrap_or(now)
                     .saturating_add(deadline.saturating_sub(state.observed_at_unix_ms))
             })
-        });
+        };
+        let load = self.state.as_ref().and_then(|state| state.load.as_ref());
         MachineView {
             name: machine.name().to_owned(),
             hostname: machine.hostname().to_owned(),
@@ -207,7 +212,18 @@ impl Entry {
             reachable: self.reachable,
             error: self.error.clone(),
             seen_at_unix_ms: self.seen_at,
-            keep_awake_until_unix_ms,
+            keep_awake_until_unix_ms: self
+                .state
+                .as_ref()
+                .and_then(|state| state.keep_awake_until_unix_ms)
+                .and_then(local_deadline),
+            presence_override: load.is_some_and(|load| load.presence_override),
+            presence_override_expires_at_unix_ms: load
+                .and_then(|load| load.presence_override_expires_at_unix_ms)
+                .and_then(local_deadline),
+            presence_hold_until_unix_ms: load
+                .and_then(|load| load.presence_hold.as_ref())
+                .and_then(|hold| local_deadline(hold.until_unix_ms)),
             status,
         }
     }
@@ -252,6 +268,11 @@ impl Observations {
                 Some(index) => previous.swap_remove(index),
                 None => Entry::unseen(poll.machine.clone(), poll.lan),
             };
+            // A periodic poll can still be in flight when an action forces a refresh.
+            if entry.seen_at.is_some_and(|seen| seen > poll.started_at_ms) {
+                self.entries.push(entry);
+                continue;
+            }
             entry.machine = poll.machine;
             entry.lan = poll.lan;
             entry.path = poll.path;
@@ -455,7 +476,7 @@ pub fn refresh_registry_with(
                     let lan = matches!(&key, Ok(Some(_)));
                     let (result, path, machine_pending) = match key
                         .and_then(|_| link(registry, machine))
-                        .map(|routes| routes.run(|daemon| daemon.state_with_power()))
+                        .map(|routes| routes.run(DaemonClient::state_with_load_and_power))
                     {
                         Ok(Ok(reached)) => {
                             // Pairing requests are a LAN act, so they are read only over the LAN.
@@ -620,6 +641,20 @@ mod tests {
 
     fn sleep_action(sent_at_ms: u64) -> LastAction {
         LastAction::power(PowerActionKind::Sleep, sent_at_ms, 15)
+    }
+
+    #[test]
+    fn an_older_poll_cannot_restore_a_cleared_presence_override() {
+        let mut observations = Observations::default();
+        let allowed = awake(T0).with_load(Some(barge_machine::MachineLoad {
+            user_active: Some(false),
+            presence_override: true,
+            presence_override_expires_at_unix_ms: Some(T0 + 60_000),
+            ..Default::default()
+        }));
+        observations.apply(vec![poll(T0 + 2, Ok(awake(T0 + 2)))]);
+        observations.apply(vec![poll(T0, Ok(allowed))]);
+        assert!(!observations.snapshot(T0 + 3)[0].presence_override);
     }
 
     #[test]
@@ -1006,8 +1041,8 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut stream).unwrap();
                 let text = String::from_utf8_lossy(&request);
-                let body = if text.starts_with("GET /v1/state?power=1 ") {
-                    r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1"}"#
+                let body = if text.starts_with("GET /v1/state?load=1&power=1 ") {
+                    r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","load":{"user_active":false,"user_active_source":"idle_monitor","presence_override":true,"presence_override_expires_at_unix_ms":1800042}}"#
                 } else {
                     r#"{"schema":"barge.pair-pending/1","requests":[{"request_id":"req-1","client_name":"Steam Deck","code":"340092","created_at_unix_ms":100,"expires_at_unix_ms":120100}]}"#
                 };
@@ -1026,6 +1061,13 @@ mod tests {
         let notifier = RecordingNotifier::default();
 
         refresh_registry_with(&registry, &observations, &pending, &notifier).unwrap();
+        let machines = observations.lock().unwrap().snapshot(now_ms());
+        let machine = &machines[0];
+        assert!(machine.presence_override);
+        assert_eq!(
+            machine.presence_override_expires_at_unix_ms,
+            Some(machine.seen_at_unix_ms.unwrap() + 1_800_000)
+        );
         assert_eq!(pending.lock().unwrap().snapshot().len(), 1);
         assert_eq!(notifier.0.lock().unwrap().len(), 1);
         assert_eq!(notifier.0.lock().unwrap()[0].code, "340092");

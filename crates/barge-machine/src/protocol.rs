@@ -37,7 +37,7 @@ pub struct MachineLoad {
     /// 1-minute load average divided by online CPU cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_per_core: Option<f64>,
-    /// True when a client hold is live or an unlocked graphical session is active.
+    /// Effective activity used for run placement, including manual presence controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_active: Option<bool>,
     /// Evidence source for `user_active`; `unknown` means the daemon could not determine it.
@@ -49,6 +49,12 @@ pub struct MachineLoad {
     /// The live client hold with the latest expiry, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_hold: Option<PresenceHold>,
+    /// Whether a manual override is allowing runs regardless of desktop activity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence_override: bool,
+    /// Expiry of the manual override in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_override_expires_at_unix_ms: Option<u64>,
 }
 
 /// A client presence hold reported in the load block.
@@ -62,12 +68,12 @@ pub struct PresenceHold {
     pub client: String,
 }
 
-/// Result of setting or releasing the caller's presence hold.
+/// Result of changing a presence hold or the presence-allow override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceResult {
     /// Response schema.
     pub schema: String,
-    /// Expiry of the caller's hold, or null after release.
+    /// Expiry of the hold or override, or null after release or reset.
     pub until_unix_ms: Option<u64>,
 }
 
@@ -1239,6 +1245,17 @@ impl RunLogResponse {
 mod tests {
     use super::*;
     use barge::run::{OutputStatus, RunOutcome};
+
+    #[test]
+    fn older_machine_load_defaults_to_automatic_presence() {
+        let load: MachineLoad =
+            serde_json::from_str(r#"{"user_active":true,"user_active_source":"idle_monitor"}"#)
+                .unwrap();
+        assert_eq!(load.user_active, Some(true));
+        assert_eq!(load.user_active_source, UserActivitySource::IdleMonitor);
+        assert!(!load.presence_override);
+        assert_eq!(load.presence_override_expires_at_unix_ms, None);
+    }
 
     #[test]
     fn response_enums_tolerate_future_values() {

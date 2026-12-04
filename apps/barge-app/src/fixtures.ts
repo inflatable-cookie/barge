@@ -65,6 +65,9 @@ const linuxPc = (fields: Partial<MachineView> & Pick<MachineView, "status">): Ma
   error: null,
   seen_at_unix_ms: now,
   keep_awake_until_unix_ms: null,
+  presence_override: false,
+  presence_override_expires_at_unix_ms: null,
+  presence_hold_until_unix_ms: null,
   ...fields,
 });
 
@@ -158,6 +161,8 @@ const api: AppApi = {
   removeMachine: async () => {},
   beginMachineAction: async () => machineFor[scenario] ?? [],
   machineAction: async () => {},
+  presenceAllow: async () => {},
+  presenceAuto: async () => {},
   moonlight: async () => {},
 };
 

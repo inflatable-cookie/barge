@@ -110,6 +110,8 @@ fn run() -> tauri::Result<()> {
             commands::machines::machines_remove,
             commands::machines::machines_begin,
             commands::machines::machines_action,
+            commands::machines::machines_presence_allow,
+            commands::machines::machines_presence_auto,
             commands::storage::storage_volumes,
             commands::window::open_main_window,
             commands::window::quit_app,

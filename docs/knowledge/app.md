@@ -149,8 +149,11 @@ Quit
     Details alone. (The native menu-bar menu keeps its ellipses: Restart…,
     Shut down…, Details….) Both the power button
     and the menu button have an accessible label and a tooltip.
-  - **Height:** the card is the power button and its text, with no row of icons
-    along the bottom.
+  - **Allow runs while active:** the switch on each machine card enables the
+    [presence override](machines.md#allow-runs-while-active) for 30 minutes and
+    shows the time left. Switch it off to restore automatic presence.
+    The control is disabled while the machine is unreachable or a client
+    presence hold is active.
   - Only the actions the state offers appear. Restart and Shut down name the
     machine and ask first. Moonlight launch, which the MoonDeck Remote user
     relies on, is an action the awake card offers.
@@ -310,7 +313,8 @@ Tauri Rust host (apps/barge-app/src-tauri)
   - `SidebarNav` for the window's navigation (Machines, Storage, Activity,
     Settings);
   - `Card` for a machine, `IconButton` for its power button, `Menu` for its
-    actions, and `Dialog` with `DetailItem` for its details;
+    actions, `Switch` for its presence override, and `Dialog` with `DetailItem`
+    for its details;
   - `StatusIndicator` for observed state, and `TimeAgo` outside Machines;
   - `ConfirmAction` and `AlertDialog` for confirmations;
   - `Progress` for countdowns and move progress;
