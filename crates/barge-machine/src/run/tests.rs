@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -52,6 +52,7 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
         command: vec!["test".to_owned()],
         cwd: None,
         env: Default::default(),
+        env_place_defaults: Default::default(),
         budget: Duration::from_secs(10),
         fallback: Fallback::RemoteOnly,
         container_project: None,
@@ -609,6 +610,27 @@ fn a_machine_wake_timeout_overrides_the_remote_default() {
 
     let machine = machine.with_wake_timeout_s(Some(150)).unwrap();
     assert_eq!(wake_timeout(&machine), Duration::from_secs(150));
+}
+
+#[test]
+fn remote_run_rejects_reserved_place_defaults_and_v1_place_defaults_before_connecting() {
+    let (_tmp, lease, mut request) = fixture();
+    request.version = barge::run::RunVersion::V2;
+    request
+        .env_place_defaults
+        .insert("BARGE_CACHE_DIR".to_owned(), "literal".to_owned());
+    let error = run_remote(&lease, &request, &mut |_| {}).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Usage);
+    assert!(error.message().contains("reserved"), "{error}");
+
+    request.env_place_defaults.clear();
+    request
+        .env_place_defaults
+        .insert("CARGO_HOME".to_owned(), "cache".to_owned());
+    request.version = barge::run::RunVersion::V1;
+    let error = run_remote(&lease, &request, &mut |_| {}).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Usage);
+    assert!(error.message().contains("require run version 2"), "{error}");
 }
 
 struct NoPackets;
@@ -2402,6 +2424,7 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
         command: vec!["test".to_owned()],
         cwd: None,
         env: Default::default(),
+        env_place_defaults: Default::default(),
         budget: Duration::from_secs(10),
         fallback: Fallback::RemoteOnly,
         container_project: None,
@@ -2437,13 +2460,23 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
 }
 
 #[test]
-fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_supported() {
+fn cold_wake_start_merges_place_defaults_only_when_the_daemon_advertises_support() {
     use crate::protocol::RunStartResponse;
     use crate::{Machine, Registry};
     use barge::run::RunVersion;
     use std::net::TcpListener;
 
     for (submodules_supported, expect_hosts_field) in [(false, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let wake_marker = tmp.path().join("awake");
+        let wake_script = tmp.path().join("wake");
+        std::fs::write(
+            &wake_script,
+            format!("#!/bin/sh\ntouch '{}'\n", wake_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wake_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wake_marker_srv = wake_marker.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let start_json = Arc::new(Mutex::new(Option::<String>::None));
@@ -2496,16 +2529,24 @@ fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_suppo
                         .to_string();
                         let req_line = head.lines().next().unwrap_or("");
                         if req_line.starts_with("GET /v1/state") {
+                            let awake = wake_marker_srv.exists();
                             let mut state = serde_json::json!({
                                 "schema": "barge.machine-state/2",
-                                "power": "awake",
+                                "power": if awake { "awake" } else { "asleep" },
                                 "observed_at_unix_ms": 42,
                                 "machine_id": "mid-1",
                                 "mode": "managed",
                                 "sealing_public_key": "11".repeat(32),
                             });
-                            if submodules_supported {
-                                state["run_capabilities"] = serde_json::json!(["submodules"]);
+                            if awake {
+                                let mut capabilities = Vec::new();
+                                if submodules_supported {
+                                    capabilities.push("submodules");
+                                }
+                                if submodules_supported {
+                                    capabilities.push("env_places");
+                                }
+                                state["run_capabilities"] = serde_json::json!(capabilities);
                             }
                             let body = state.to_string();
                             let resp = format!(
@@ -2599,7 +2640,6 @@ fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_suppo
             }
         });
 
-        let tmp = tempfile::tempdir().unwrap();
         let account = tmp.path().join("account");
         let barge = barge::Barge::open_with(
             account.clone(),
@@ -2613,6 +2653,8 @@ fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_suppo
                 Machine::new_without_mac("pc", "127.0.0.1")
                     .unwrap()
                     .with_daemon_port(port)
+                    .unwrap()
+                    .with_wake_command(Some(vec![wake_script.display().to_string()]))
                     .unwrap(),
             )
             .unwrap();
@@ -2639,7 +2681,17 @@ fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_suppo
             },
             command: vec!["test".to_owned()],
             cwd: None,
-            env: Default::default(),
+            env: BTreeMap::from([("CARGO_HOME".to_owned(), "/explicit/cargo".to_owned())]),
+            env_place_defaults: BTreeMap::from([
+                (
+                    "CARGO_HOME".to_owned(),
+                    "$BARGE_SHARED_CACHE_DIR/cargo".to_owned(),
+                ),
+                (
+                    "BUN_INSTALL_CACHE_DIR".to_owned(),
+                    "$BARGE_SHARED_CACHE_DIR/bun".to_owned(),
+                ),
+            ]),
             budget: Duration::from_secs(10),
             fallback: Fallback::RemoteOnly,
             container_project: None,
@@ -2661,6 +2713,13 @@ fn start_request_omits_git_relay_hosts_for_older_daemons_and_sends_it_when_suppo
         assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
         let raw_start = start_json.lock().unwrap().clone().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw_start).unwrap();
+        assert_eq!(parsed["env"]["CARGO_HOME"], "/explicit/cargo");
+        assert_eq!(
+            parsed["env"].get("BUN_INSTALL_CACHE_DIR").is_some(),
+            submodules_supported,
+            "{raw_start}"
+        );
+        assert!(parsed.get("env_place_defaults").is_none(), "{raw_start}");
         assert_eq!(
             parsed.get("git_relay_hosts").is_some(),
             expect_hosts_field,

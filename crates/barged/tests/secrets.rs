@@ -488,6 +488,7 @@ echo "command_phase_clean"
             patch: None,
         },
         env: BTreeMap::new(),
+        env_place_defaults: BTreeMap::new(),
         budget: Duration::from_secs(20),
         fallback: Fallback::RemoteOnly,
         container_project: None,

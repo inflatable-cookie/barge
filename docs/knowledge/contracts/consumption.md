@@ -165,8 +165,12 @@ have `bytes: null`.
   `..`, NUL bytes, or `.git`, up to 4096 bytes; `.` and `""` normalise to
   unset). `barge run resolve` and `barge run remote` also take `--cwd <path>`
   to set or override `cwd`. `env` maps names to string
-  values and defaults to `{}`. `budget` is an object with integer `secs`
-  and `nanos`.
+  values and defaults to `{}`. Optional `env_place_defaults` is a separate
+  map of version 2 remote defaults. `barge-machine` merges it into the outgoing
+  environment only after connecting to a daemon that advertises `env_places`;
+  explicit `env` values win, and older daemons receive no defaults. Non-empty
+  defaults require version 2. Local native runs ignore this field. `budget`
+  is an object with integer `secs` and `nanos`.
 - For [remote execution](../runs.md#request-versions), `version` is `1`
   by default. Version `2` accepts an optional `prepare` argv,
   `command_offline` (default `false`), `submodules` (`"checkout"`, default

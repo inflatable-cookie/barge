@@ -211,6 +211,7 @@ fn run(
         .version
         .validate_submodules(request.submodules)
         .map_err(|error| Error::usage(error.to_string()))?;
+    validate_env_place_defaults(request)?;
     if request.version.is_legacy() && !request.secrets.is_empty() {
         return Err(Error::usage("secrets require run version 2"));
     }
@@ -255,12 +256,15 @@ fn run(
                     let supports_cwd = state.run_capabilities.iter().any(|cap| cap == "cwd");
                     let submodules_supported =
                         state.run_capabilities.iter().any(|cap| cap == "submodules");
+                    let env_places_supported =
+                        state.run_capabilities.iter().any(|cap| cap == "env_places");
                     let identity = RemoteIdentity {
                         machine_id: state.machine_id,
                         mode: state.mode,
                         sealing_public_key,
                         supports_cwd,
                         submodules_supported,
+                        env_places_supported,
                     };
                     Ok((state.power, (client.clone(), identity)))
                 })
@@ -337,6 +341,34 @@ struct RemoteIdentity {
     sealing_public_key: Option<[u8; 32]>,
     supports_cwd: bool,
     submodules_supported: bool,
+    env_places_supported: bool,
+}
+
+fn validate_env_place_defaults(request: &RunRequest) -> Result<()> {
+    if request.version.is_legacy() && !request.env_place_defaults.is_empty() {
+        return Err(Error::usage("env_place_defaults require run version 2"));
+    }
+
+    const RESERVED_ENV: &[&str] = &["TMPDIR", "TMP", "TEMP", "HOME", "PATH", "USER"];
+
+    for (key, value) in &request.env_place_defaults {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(Error::usage(format!(
+                "invalid environment key {key:?} in env_place_defaults"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(Error::usage(format!(
+                "environment variable {key:?} in env_place_defaults contains a NUL byte"
+            )));
+        }
+        if key.starts_with("BARGE_") || RESERVED_ENV.contains(&key.as_str()) {
+            return Err(Error::usage(format!(
+                "environment variable {key:?} in env_place_defaults is reserved"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -439,6 +471,15 @@ fn execute_with_secrets(
         Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
         Err(error) => return Ok(before_start(result, error.stage, error.error, cancelled)),
     };
+
+    if request.version == barge::run::RunVersion::V2 && identity.env_places_supported {
+        for (key, value) in &request.env_place_defaults {
+            start
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
 
     let relay_active = effective_relay.is_enabled()
         && identity.sealing_public_key.is_some()
