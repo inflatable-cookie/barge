@@ -97,26 +97,6 @@ impl Hold {
         self.set_inheritable(true)?;
         Ok(self)
     }
-
-    /// Hand the lock to a command without recording a release. The command
-    /// can outlive this handle and so can its descendants.
-    pub(crate) fn into_spawn_file(mut self) -> Result<File> {
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| Error::unknown_state("hold has no descriptor"))?;
-        // On Unix, try_clone duplicates atomically with close-on-exec and
-        // above the stdio descriptors, which a command may redirect.
-        let child_file = file.try_clone().map_err(|source| {
-            Error::io(
-                "cannot duplicate the hold lock for",
-                &self.root_path,
-                &source,
-            )
-        })?;
-        drop(self.file.take());
-        Ok(child_file)
-    }
 }
 
 impl Drop for Hold {

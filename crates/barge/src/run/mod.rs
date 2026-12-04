@@ -1232,7 +1232,11 @@ impl Barge {
 
         let checkout = match &request.owner {
             RunOwner::Checkout(path) => path.clone(),
-            RunOwner::Worktree(id) => PathBuf::from(self.worktree_lease_by_id(id)?.path),
+            RunOwner::Worktree(_) => {
+                return Err(crate::Error::usage(
+                    "worktree pools have been removed; pass a checkout path",
+                ));
+            }
         };
         let work_dir = resolve_cwd(&checkout, cwd.as_deref())?;
 
@@ -1307,9 +1311,10 @@ impl Barge {
             .process_group(0);
 
         let mut child = match &request.owner {
-            RunOwner::Worktree(id) => {
-                let hold = self.worktree_hold(id, crate::Mode::Shared)?;
-                hold.spawn(cmd)?
+            RunOwner::Worktree(_) => {
+                return Err(crate::Error::usage(
+                    "worktree pools have been removed; pass a checkout path",
+                ));
             }
             RunOwner::Checkout(_) => cmd
                 .spawn()

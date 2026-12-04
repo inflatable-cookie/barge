@@ -31,17 +31,15 @@ mod status;
 mod survey;
 mod usage;
 mod volume;
-mod worktree;
 
 use crate::output::report_error;
 use crate::usage::{help_for, usage_text};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    // Everything after the first `--` belongs to the child process of
-    // `worktree run`: a `--json` or `--help` there is passed to the command
-    // untouched and never read by barge. Only the arguments before it can
-    // carry barge's own flags, at any position in the command line.
+    // Everything after the first `--` is left untouched rather than parsed as
+    // barge flags. Only the arguments before it can carry barge's own flags, at
+    // any position in the command line.
     let separator = arguments.iter().position(|argument| argument == "--");
     let (before, after) = match separator {
         Some(index) => (arguments[..index].to_vec(), arguments[index..].to_vec()),
@@ -168,10 +166,6 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
         }
         "run" => {
             run::run(rest, json)?;
-            ExitCode::SUCCESS
-        }
-        "worktree" => {
-            worktree::worktree(rest, json)?;
             ExitCode::SUCCESS
         }
         other => {

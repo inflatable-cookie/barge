@@ -27,7 +27,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::root::MARKER_NAME;
@@ -146,103 +146,6 @@ impl Tree {
         remove_opened(self, &same_device)
     }
 
-    /// Remove one relative entry using the same walk and filesystem boundary.
-    pub(crate) fn remove_entry(&self, relative: &Path) -> Result<Removed> {
-        let root_device = device_of(&self.directory)
-            .map_err(|source| Error::io("cannot inspect", &self.path, &source))?;
-        let path = self.path.join(relative);
-        let mut removed = Removed::default();
-        if let Some((directory, name)) = self.entry_parent(relative, root_device)? {
-            removed.removed = remove_child(
-                &directory,
-                name,
-                &path,
-                &Walk {
-                    root_device,
-                    device: &same_device,
-                    recovery: Recovery::None,
-                },
-                0,
-                &mut removed,
-            )?;
-        } else {
-            removed.removed = true; // An absent entry needs no removal.
-        }
-        Ok(removed)
-    }
-
-    /// Open a relative regular file, without traversing symlinks or mounts.
-    pub(crate) fn open_file(&self, relative: &Path) -> Result<Option<File>> {
-        let root_device = device_of(&self.directory)
-            .map_err(|source| Error::io("cannot inspect", &self.path, &source))?;
-        let Some((parent, name)) = self.entry_parent(relative, root_device)? else {
-            return Ok(None);
-        };
-        let path = self.path.join(relative);
-        let name = name
-            .to_str()
-            .ok_or_else(|| Error::usage("file name must be UTF-8"))?;
-        let file = match super::open_marker_at(&parent, name) {
-            Ok(file) => file,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(Error::io("cannot open", &path, &source)),
-        };
-        let metadata = file
-            .metadata()
-            .map_err(|source| Error::io("cannot inspect", &path, &source))?;
-        if !metadata.is_file() || metadata.dev() != root_device {
-            return Err(Error::refused(format!(
-                "{} is not a regular file on the checkout filesystem",
-                path.display()
-            )));
-        }
-        Ok(Some(file))
-    }
-
-    fn entry_parent<'a>(
-        &self,
-        relative: &'a Path,
-        device: u64,
-    ) -> Result<Option<(File, &'a OsStr)>> {
-        let mut parts = relative.components().peekable();
-        let mut path = self.path.clone();
-        let mut directory = self
-            .directory
-            .try_clone()
-            .map_err(|source| Error::io("cannot open", &path, &source))?;
-        while let Some(Component::Normal(name)) = parts.next() {
-            if parts.peek().is_none() {
-                return Ok(Some((directory, name)));
-            }
-            path.push(name);
-            directory = match open_at(Some(&directory), name) {
-                Ok(directory) => directory,
-                Err(source)
-                    if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    return Ok(None)
-                }
-                Err(source) => return Err(Error::io("cannot open", &path, &source)),
-            };
-            if device_of(&directory)
-                .map_err(|source| Error::io("cannot inspect", &path, &source))?
-                != device
-            {
-                return Err(Error::refused(format!(
-                    "{} is on another filesystem",
-                    path.display()
-                )));
-            }
-        }
-        Err(Error::usage(format!(
-            "{} is not a relative entry path",
-            relative.display()
-        )))
-    }
-
     /// The testable core of [`Tree::remove`].
     #[cfg(test)]
     pub(crate) fn remove_with(self, device: DeviceFn<'_>) -> Result<Removed> {
@@ -279,7 +182,7 @@ fn remove_opened(tree: Tree, device: DeviceFn<'_>) -> Result<Removed> {
     let walk = Walk {
         root_device,
         device,
-        recovery: Recovery::Trash,
+        recovery: Recovery,
     };
     let marker = OsStr::new(MARKER_NAME);
     let mut removed = Removed::default();
@@ -773,28 +676,6 @@ mod tests {
         assert!(tree.holds_only(&[OsStr::new("file")]).unwrap());
         assert!(tree.remove().unwrap().removed);
         assert!(!root.exists());
-    }
-
-    #[test]
-    fn entry_removal_does_not_repair_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        if crate::os::running_as_root() {
-            return;
-        }
-        let temp = crate::testing::TempDir::new("tree-entry-permissions").unwrap();
-        let root = temp.folder("root").unwrap();
-        let nested = root.join("readonly");
-        std::fs::create_dir(&nested).unwrap();
-        std::fs::write(nested.join("file"), b"data").unwrap();
-        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = Tree::open(&root)
-            .unwrap()
-            .remove_entry(Path::new("readonly"));
-        let mode = std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777;
-        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(result.is_err());
-        assert_eq!(mode, 0o555);
-        assert!(nested.join("file").exists());
     }
 
     #[test]

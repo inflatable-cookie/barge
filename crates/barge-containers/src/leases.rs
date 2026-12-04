@@ -230,30 +230,13 @@ pub fn classify_open_barge_result(
     }
 }
 
-/// Resolve the Barge owner for `checkout`: [`ContainerOwner::Worktree`] if it
-/// matches an active Barge worktree lease root, otherwise
-/// [`ContainerOwner::Checkout`].
-///
-/// # Errors
-///
-/// Returns [`LeaseError::Barge`] if Barge's worktree status cannot be read.
+/// Resolve the Barge owner for `checkout` as [`ContainerOwner::Checkout`].
 pub fn resolve_container_owner(
-    barge: &Barge,
+    _barge: &Barge,
     checkout: &Path,
     invocation_cwd: &Path,
 ) -> Result<ContainerOwner, LeaseError> {
     let canonical = canonical_or_absolute(checkout, invocation_cwd);
-    let pools = barge.worktree_status(None)?;
-    for pool in pools {
-        for root in pool.roots {
-            let Some(lease_id) = root.lease_id.as_deref() else {
-                continue;
-            };
-            if root_matches_checkout(barge, lease_id, &root.path, &canonical) {
-                return Ok(ContainerOwner::Worktree(lease_id.to_owned()));
-            }
-        }
-    }
     Ok(ContainerOwner::Checkout(canonical))
 }
 
@@ -375,21 +358,4 @@ fn canonical_or_absolute(path: &Path, invocation_cwd: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     invocation_cwd.join(path)
-}
-
-fn root_matches_checkout(
-    barge: &Barge,
-    lease_id: &str,
-    root_path: &Path,
-    canonical_checkout: &Path,
-) -> bool {
-    let mut candidates = vec![root_path.to_path_buf(), root_path.join("checkout")];
-    if let Ok(lease) = barge.worktree_lease_by_id(lease_id) {
-        candidates.push(PathBuf::from(lease.path));
-    }
-    candidates.into_iter().any(|candidate| {
-        fs::canonicalize(&candidate)
-            .map(|resolved| resolved == canonical_checkout)
-            .unwrap_or_else(|_| candidate == canonical_checkout)
-    })
 }

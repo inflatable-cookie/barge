@@ -424,3 +424,56 @@ fn old_records_remain_readable_and_unknown_new_owners_are_refused() {
         ErrorKind::Refused
     );
 }
+
+#[test]
+fn legacy_worktree_owner_records_deserialize_and_report_owner_ended() {
+    let fixture = Fixture::new();
+    fixture.register();
+    let barge = &fixture.barge;
+    declare(barge, &[("effigy", 1)]);
+    let leases_dir = barge.state_dir().join("container-leases");
+    fs::create_dir_all(&leases_dir).unwrap();
+    fs::write(
+        leases_dir.join("legacy-wt.json"),
+        json!({
+            "schema": "barge.container-lease/1",
+            "id": "legacy-wt",
+            "profile": "effigy",
+            "project": "legacy-project",
+            "owner": { "worktree": "deadbeef" },
+            "class": "worker",
+            "hold": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = barge.container_status().unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].id, "legacy-wt");
+    assert_eq!(
+        status[0].owner,
+        ContainerOwner::Worktree("deadbeef".to_owned())
+    );
+    assert_eq!(
+        status[0].ended,
+        Some(ContainerEnding {
+            reason: ContainerEndReason::OwnerEnded,
+            remove_volumes: true,
+        })
+    );
+    assert_eq!(
+        barge
+            .container_lease(&ContainerLeaseRequest {
+                profile: "effigy".to_owned(),
+                project: "new-project".to_owned(),
+                owner: ContainerOwner::Worktree("deadbeef".to_owned()),
+                class: ContainerClass::Worker,
+                hold: false,
+                wait: None,
+            })
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Refused
+    );
+}

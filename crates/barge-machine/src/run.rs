@@ -7,7 +7,7 @@ mod wake;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use barge::run::{
@@ -204,6 +204,11 @@ fn run(
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
     // A bad declaration is the caller's error: refuse it before any contact.
+    if matches!(request.owner, RunOwner::Worktree(_)) {
+        return Err(Error::usage(
+            "worktree pools have been removed; pass a checkout path",
+        ));
+    }
     request
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)
@@ -700,7 +705,10 @@ fn sync(
     })?;
     let id =
         auth::hex(&auth::random(16).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?);
-    let source = Source::prepare(&request.source, || checkout(lease, &request.owner))?;
+    if matches!(request.owner, RunOwner::Worktree(_)) {
+        return Err(Error::usage("worktree pools have been removed; pass a checkout path").into());
+    }
+    let source = Source::prepare(&request.source, || checkout(&request.owner))?;
     let have_request = RunHaveRequest::new(&request.source.repo, source.commits.clone());
     let have = sync_request_with_wake_retry(
         client,
@@ -844,17 +852,12 @@ fn sync_request_with_wake_retry<T>(
     }
 }
 
-fn checkout(lease: &MachineLease, owner: &RunOwner) -> Result<PathBuf> {
+fn checkout(owner: &RunOwner) -> Result<PathBuf> {
     match owner {
         RunOwner::Checkout(path) => Ok(path.clone()),
-        RunOwner::Worktree(id) => barge::Barge::open_read_only_with(
-            lease.state_dir().to_owned(),
-            barge::os::platform(),
-            Arc::new(barge::SystemClock::new()),
-        )
-        .and_then(|barge| barge.worktree_lease_by_id(id))
-        .map(|lease| PathBuf::from(lease.path))
-        .map_err(|error| Error::new(ErrorKind::Io, error.to_string())),
+        RunOwner::Worktree(_) => Err(Error::usage(
+            "worktree pools have been removed; pass a checkout path",
+        )),
     }
 }
 

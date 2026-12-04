@@ -230,8 +230,7 @@ or off per kind, and the theme (Poodle's system, light or dark).
 
 ### Out of the first release
 
-Worktrees (with the worktree lane), agent control, app updates, applying
-prune, and machine metrics beyond power state.
+Agent control, app updates, applying prune, and machine metrics beyond power state.
 
 ## Interaction rules
 
@@ -389,7 +388,7 @@ opens on launch, so the app is usable even when macOS hides its menu-bar item.
    through `longhorn-operation`.
 5. **Activity and notifications.**
 
-Later: agent control, app updates, Keychain keys, and worktrees.
+Later: agent control, app updates, and Keychain keys.
 
 Instead of a separate visual design pass, Tom reviews the running app after
 steps 1 and 2: with Poodle supplying the components, the build is the

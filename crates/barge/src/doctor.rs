@@ -15,7 +15,6 @@ use crate::error::Result;
 use crate::layout::{Class, Layout};
 use crate::volume::{Volume, VolumeState};
 use crate::workflow::{self, FileContents};
-use crate::worktree::{self, WorktreeCloneProblem};
 use crate::Barge;
 
 /// Everything doctor found, and whether it is all ok.
@@ -28,8 +27,6 @@ pub struct DoctorReport {
     /// Areas whose recorded folder is missing while their roots sit elsewhere on
     /// the volume: a relocation that stopped between its rename and its record.
     pub misplaced_areas: Vec<MisplacedArea>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub worktree_clone_problems: Vec<WorktreeCloneProblem>,
 }
 
 impl DoctorReport {
@@ -45,7 +42,6 @@ impl DoctorReport {
                 .filter(|binding| !binding.state.is_ok())
                 .count()
             + self.misplaced_areas.len()
-            + self.worktree_clone_problems.len()
     }
 }
 
@@ -216,17 +212,14 @@ impl Barge {
                 });
             }
         }
-        let worktree_clone_problems = worktree::clone_problems(self)?;
         let ok = volumes.iter().all(VolumeReport::ok)
             && bindings.iter().all(|binding| binding.state.is_ok())
-            && misplaced_areas.is_empty()
-            && worktree_clone_problems.is_empty();
+            && misplaced_areas.is_empty();
         Ok(DoctorReport {
             ok,
             volume_reports: volumes,
             binding_reports: bindings,
             misplaced_areas,
-            worktree_clone_problems,
         })
     }
 

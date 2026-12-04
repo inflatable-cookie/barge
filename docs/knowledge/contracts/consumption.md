@@ -101,7 +101,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.bind-plan/2` | `plan: link-plan` | bind plan |
 | `barge.binding/1` | `action: string`, `binding: binding-record`, `previous_identity?: entry-identity?` | bind apply, bind adopt, bind undo |
 | `barge.move/1` | `report: move-report` | move apply |
-| `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` | doctor |
+| `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]` | doctor |
 | `barge.init/1` | `project: string`, `path: string`, `action: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `warnings: [string]` | init |
 | `barge.init-check/1` | `project: string`, `path: string`, `block_state: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `diff: [string]`, `warnings: [string]` | init --check |
 | `barge.machine-discover/1` | `discovered: [discovered-machine]` | machine discover |
@@ -119,10 +119,6 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |
 | `barge.machine-cancel/1` | `machine_name: string`, `cancelled: bool` | machine cancel |
-| `barge.worktree-lease/1` | `lease: worktree-lease` | worktree lease, worktree lease get |
-| `barge.worktree-return/1` | `action: string`, `lease: worktree-lease` | worktree return |
-| `barge.worktree-status/1` | `pools: [worktree-pool]` | worktree status |
-| `barge.worktree-prune/1` | `dry_run: bool`, `worktree_prune: [worktree-prune]` | worktree prune |
 | `barge.container-status/1` | `leases: [container-lease-status]` | container status |
 | `barge.container-return/1` | `id: string` | container return |
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
@@ -327,7 +323,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
 | `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity`, `expected_volume?: string`, `observed_volume?: string` |
 | `misplaced-area` | `area: string`, `recorded: string`, `found: string` |
-| `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `worktree_clone_problems?: [worktree-clone-problem]` |
+| `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]` |
 | `move-report` | `plan: move-plan`, `doctor: doctor-report?`, `doctor_error: string?` |
 | `move-plan` | `schema: string`, `volume: string`, `volume_spec: volume-spec`, `class: string`, `source: string`, `source_identity: move-identity`, `destination: string`, `destination_parent_identity: move-identity`, `create_directory?: string`, `bindings: [move-binding]`, `unrecorded_links: [unrecorded-link]`, `layout: move-layout?`, `areas: [move-area]`, `consumers: [string]`, `manual_steps: [string]` |
 | `move-identity` | `dev: int`, `ino: int` |
@@ -342,11 +338,6 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
-| `worktree-lease` | `schema: string`, `lease_id: string`, `request: string`, `repo: string`, `base: string`, `base_name?: string`, `branch: string`, `label?: string`, `pool: string`, `root_id: string`, `path: string`, `head: string`, `warm_kept?: [string]`, `warm_removed?: [string]`, `state: string`, `disposable: bool`, `created_unix_ms: int`, `updated_unix_ms: int` |
-| `worktree-pool` | `repo: string`, `pool: string`, `warm: int`, `max: int`, `location?: string`, `unavailable?: string`, `roots: [worktree-root]` |
-| `worktree-root` | `id: string`, `path: string`, `held: bool`, `state: string`, `lease_id?: string`, `request?: string`, `branch?: string` |
-| `worktree-prune` | `repo: string`, `created: int`, `evicted: [string]`, `finished: [string]` |
-| `worktree-clone-problem` | `repo: string`, `path?: string`, `reason: string` |
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |
 | `container-owner` | `worktree?: string`, `checkout?: string` |
 | `container-ending` | `reason: string`, `remove_volumes: bool` |
@@ -367,7 +358,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 
 `doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
 
-A container owner carries exactly one field, `worktree` (a lease ID) or
-`checkout` (an absolute path). Lease class is `worker` or `interactive`.
+A container owner carries `checkout` (an absolute path) or, in legacy records,
+`worktree` (a legacy lease ID). Lease class is `worker` or `interactive`.
 An ending has reason `owner_ended` or `hold_released`. See the [container
 lifecycle](../containers.md#lifecycle).

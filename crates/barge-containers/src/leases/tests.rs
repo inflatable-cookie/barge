@@ -957,89 +957,11 @@ fn full_error_and_wait_notice_name_worktree_and_checkout_holders_and_handle_stat
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let barge = Barge::open_with(&state_dir, os, clock).expect("open barge");
 
-    barge
-        .register_volume(
-            barge::VolumeRegistration::new("Builds", mount.clone())
-                .uuid(Some("11111111-1111-1111-1111-111111111111"))
-                .reserve_bytes(0)
-                .floor_bytes(0),
-        )
-        .expect("register volume");
-    barge
-        .set_layout(
-            barge::Class::Worktrees,
-            barge::Placement {
-                volume: "Builds".to_owned(),
-                path: "worktrees".to_owned(),
-                absent: barge::Absent::Fail,
-            },
-        )
-        .expect("set layout");
-
-    let origin = temp.path().join("origin");
-    fs::create_dir_all(&origin).expect("mkdir origin");
-    let run_git = |args: &[&str]| -> String {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&origin)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .output()
-            .expect("run git");
-        assert!(output.status.success(), "git failed");
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    };
-    run_git(&["init", "--quiet", "-b", "main"]);
-    fs::write(origin.join("README.md"), "ok\n").expect("write readme");
-    run_git(&["add", "-A"]);
-    run_git(&["commit", "--quiet", "-m", "base"]);
-    let base = run_git(&["rev-parse", "HEAD"]);
-    let canonical_origin = fs::canonicalize(&origin).expect("canonical origin");
-    let repo_id = canonical_origin.to_string_lossy().to_ascii_lowercase();
-    fs::write(
-        state_dir.join("worktree-pools.json"),
-        json!({
-            "schema": barge::worktree::POOLS_SCHEMA,
-            "pools": [{
-                "repo": repo_id,
-                "origin": canonical_origin.to_string_lossy(),
-                "warm": 1,
-                "max": 2
-            }]
-        })
-        .to_string(),
-    )
-    .expect("write pools");
     fs::write(
         state_dir.join("container-profiles.json"),
         json!({ "profiles": [{ "name": "dev", "max": 3 }] }).to_string(),
     )
     .expect("write container-profiles.json");
-
-    let wt_lease = barge
-        .worktree_lease(
-            barge::worktree::LeaseRequest {
-                repo: canonical_origin.to_string_lossy().into_owned(),
-                base,
-                base_name: Some("main".to_owned()),
-                branch: "task/holder-names".to_owned(),
-                request: "req-holder-1".to_owned(),
-                label: None,
-            },
-            Duration::ZERO,
-        )
-        .expect("lease worktree");
-
-    // Also verify resolve_container_owner matches the worktree lease and falls back for plain checkouts.
-    let wt_owner =
-        resolve_container_owner(&barge, Path::new(&wt_lease.path), temp.path()).expect("wt owner");
-    assert_eq!(
-        wt_owner,
-        ContainerOwner::Worktree(wt_lease.lease_id.clone())
-    );
 
     let plain_checkout = temp.path().join("plain-checkout");
     let retained_checkout = temp.path().join("retained-checkout");
@@ -1060,18 +982,23 @@ fn full_error_and_wait_notice_name_worktree_and_checkout_holders_and_handle_stat
         ContainerOwner::Checkout(canonical_plain.clone())
     );
 
-    let wt_req = ContainerLeaseRequest {
-        profile: "dev".to_owned(),
-        project: "proj-wt".to_owned(),
-        owner: ContainerOwner::Worktree(wt_lease.lease_id.clone()),
-        class: ContainerClass::Worker,
-        hold: true,
-        wait: None,
-    };
-    let _wt_container_lease = match barge.container_lease(&wt_req).expect("wt container lease") {
-        ContainerLeaseOutcome::Leased(lease) => lease,
-        _ => panic!("expected wt container lease"),
-    };
+    // A legacy worktree lease record still deserializes and formats as worktree:<id>.
+    let leases_dir = state_dir.join("container-leases");
+    fs::create_dir_all(&leases_dir).expect("mkdir container-leases");
+    fs::write(
+        leases_dir.join("legacy-wt-lease.json"),
+        json!({
+            "schema": "barge.container-lease/1",
+            "id": "legacy-wt-lease",
+            "profile": "dev",
+            "project": "proj-wt",
+            "owner": { "worktree": "wt-legacy-1" },
+            "class": "worker",
+            "hold": false
+        })
+        .to_string(),
+    )
+    .expect("write legacy container lease");
 
     let checkout_req = worker_request("dev", "proj-checkout", &canonical_plain, true);
     let _checkout_lease = match barge
@@ -1116,6 +1043,11 @@ fn full_error_and_wait_notice_name_worktree_and_checkout_holders_and_handle_stat
         "proj-retained",
         Err("simulated teardown failure".to_owned()),
     );
+    runtime.set_teardown_result(
+        "dev",
+        "proj-wt",
+        Err("simulated legacy teardown failure".to_owned()),
+    );
 
     let waiter_req = worker_request("dev", "proj-waiter", &waiter_checkout, false);
     let opts = LeaseAcquireOptions::new(Duration::from_millis(30), Duration::from_millis(15));
@@ -1136,7 +1068,11 @@ fn full_error_and_wait_notice_name_worktree_and_checkout_holders_and_handle_stat
         full.holders[1].ended_reason,
         Some(ContainerEndReason::HoldReleased)
     );
-    assert_eq!(full.holders[2].owner, wt_lease.path);
+    assert_eq!(full.holders[2].owner, "worktree:wt-legacy-1");
+    assert_eq!(
+        full.holders[2].ended_reason,
+        Some(ContainerEndReason::OwnerEnded)
+    );
     assert!(!full.holders.iter().any(|h| h.project == "proj-interactive"));
 
     let msg = err.to_string();

@@ -43,8 +43,8 @@ A **class** is one kind of heavy developer data. It declares:
 - **durability:** `expendable` (Barge may prune it) or `kept` (Barge never
   deletes it);
 - **lifecycle:** expiry and pruning for expendable classes; none for kept ones;
-- **owner:** whether Barge owns its roots (scratch, worktree pools, consumer
-  areas) or another tool owns the contents and Barge only places them (caches,
+- **owner:** whether Barge owns its roots (scratch, consumer
+  areas) or another tool owns the contents and Barge only places them (worktrees, caches,
   VM disks);
 - **absent policy:** `Fail` or `Fallback(path)`, as for areas today.
 
@@ -53,7 +53,7 @@ The six resource classes:
 | Class | Durability | Contents owned by | Examples |
 |---|---|---|---|
 | `scratch` | expendable, with expiry | Barge | test runs, agent scratch per project |
-| `worktrees` | expendable, LRU | Barge | warm git worktree pools, Paseo and Nucleus workspaces |
+| `worktrees` | expendable, LRU | the consumer | Paseo and Nucleus workspaces |
 | `builds` | expendable, LRU | the consumer, via areas | Oxide's pool and outputs |
 | `caches` | expendable, LRU | the tool | Cargo registry and git, npm, bun, pip |
 | `vms` | kept | the tool | Colima disks, Tart's home, Parallels VMs |

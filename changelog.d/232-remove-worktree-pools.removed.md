@@ -1,0 +1,1 @@
+Remove worktree pools (`barge worktree`, `barge::worktree`, and `worktree_clone_problems` in `doctor`), keeping `Class::Worktrees` placement and legacy `ContainerOwner::Worktree` / `RunOwner::Worktree` deserialization compatibility.

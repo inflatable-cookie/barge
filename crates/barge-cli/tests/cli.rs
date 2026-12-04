@@ -1110,39 +1110,37 @@ fn machine_pair_writes_owner_only_credentials_and_unpair_removes_them() {
 #[test]
 fn help_ignores_options_and_never_runs_the_command() {
     let fixture = Fixture::new();
-    // Options before --help select by command words only: the lease lines,
-    // not the generic worktree list.
-    let lease = fixture.run(&["worktree", "lease", "--repo", "R", "--help"]);
-    assert_eq!(lease.status.code(), Some(0), "{}", stderr(&lease));
-    let text = stdout(&lease);
-    assert!(text.contains("worktree lease --repo"), "{text}");
-    assert!(text.contains("worktree lease get"), "{text}");
-    for other in [
-        "worktree return",
-        "worktree run",
-        "worktree status",
-        "worktree prune",
-    ] {
+    // Options before --help select by command words only: the resolve lines,
+    // not the full run list.
+    let resolve = fixture.run(&["run", "resolve", "--platform", "linux", "--help"]);
+    assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
+    let text = stdout(&resolve);
+    assert!(text.contains("usage: barge run resolve"), "{text}");
+    assert!(text.contains("run resolve"), "{text}");
+    for other in ["run remote", "run targets", "run log", "run status"] {
         assert!(!text.contains(other), "{text} names {other}");
     }
-    assert!(stderr(&lease).is_empty(), "{}", stderr(&lease));
+    assert!(stderr(&resolve).is_empty(), "{}", stderr(&resolve));
 
-    let get = fixture.run(&["worktree", "lease", "get", "--help"]);
-    assert_eq!(get.status.code(), Some(0), "{}", stderr(&get));
-    let text = stdout(&get);
-    assert!(text.contains("usage: barge worktree lease get"), "{text}");
-    assert!(text.contains("worktree lease get"), "{text}");
+    let hold = fixture.run(&["machine", "presence", "hold", "--help"]);
+    assert_eq!(hold.status.code(), Some(0), "{}", stderr(&hold));
+    let text = stdout(&hold);
     assert!(
-        !text.contains("worktree lease --repo"),
-        "{text} names the creation line"
+        text.contains("usage: barge machine presence hold"),
+        "{text}"
     );
-    assert!(stderr(&get).is_empty(), "{}", stderr(&get));
+    assert!(text.contains("machine presence hold"), "{text}");
+    assert!(
+        !text.contains("machine presence release"),
+        "{text} names release"
+    );
+    assert!(stderr(&hold).is_empty(), "{}", stderr(&hold));
 
-    let status = fixture.run(&["worktree", "status", "--repo", "R", "--help"]);
+    let status = fixture.run(&["container", "status", "--help"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     let text = stdout(&status);
-    assert!(text.contains("usage: barge worktree status"), "{text}");
-    assert!(!text.contains("worktree lease"), "{text}");
+    assert!(text.contains("usage: barge container status"), "{text}");
+    assert!(!text.contains("container return"), "{text}");
     assert!(stderr(&status).is_empty(), "{}", stderr(&status));
 
     // An extra positional does not run status: exit 0 with usage, and a
@@ -1302,7 +1300,7 @@ fn json_may_trail_a_command_and_matches_the_leading_form() {
     let fixture = Fixture::new();
     assert!(register(&fixture).status.success());
 
-    for command in [&["doctor"][..], &["worktree", "status"][..]] {
+    for command in [&["doctor"][..], &["container", "status"][..]] {
         let mut leading = vec!["--json"];
         leading.extend_from_slice(command);
         let mut trailing: Vec<&str> = command.to_vec();
@@ -1334,14 +1332,14 @@ fn json_may_trail_a_command_and_matches_the_leading_form() {
 fn every_command_answers_help_without_doing_anything() {
     let fixture = Fixture::new();
     for command in [
-        vec!["worktree", "--help"],
-        vec!["worktree", "-h"],
-        vec!["worktree", "lease", "--help"],
+        vec!["container", "--help"],
+        vec!["container", "-h"],
+        vec!["run", "resolve", "--help"],
         vec!["scratch", "--help"],
         vec!["doctor", "--help"],
         vec!["machine", "--help"],
         vec!["--help"],
-        vec!["help", "worktree"],
+        vec!["help", "container"],
     ] {
         let output = fixture.run(&command);
         assert_eq!(output.status.code(), Some(0), "{command:?}");
@@ -1356,11 +1354,11 @@ fn every_command_answers_help_without_doing_anything() {
             stderr(&output)
         );
     }
-    let lease = fixture.run(&["worktree", "lease", "--help"]);
+    let container = fixture.run(&["container", "status", "--help"]);
     assert!(
-        stdout(&lease).contains("worktree lease"),
-        "lease help names the lease verbs: {}",
-        stdout(&lease)
+        stdout(&container).contains("container status"),
+        "container help names the status verb: {}",
+        stdout(&container)
     );
     let machine = fixture.run(&["machine", "--help"]);
     assert!(

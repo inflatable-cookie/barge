@@ -3,8 +3,9 @@
 An initiator supplies a platform constraint, minimum capabilities, source
 identity, an argument vector, an optional checkout-relative working directory
 (`cwd`), explicit environment entries, a wall-clock budget, a fallback policy,
-an optional local container project name, and an owner. The owner identifies a
-worktree lease or an absolute checkout path.
+an optional local container project name, and an owner. The owner identifies an
+absolute checkout path (legacy worktree lease IDs remain readable in stored
+records, while new runs require a checkout path).
 
 Barge resolves the request. The initiator executes local work and records the
 result. A remote resolution reserves capacity, and the `barge-machine` client
@@ -328,7 +329,7 @@ finished. If the initiator disappears, the existing
 Build a `RunRequest` with the exact base commit, expected Git tree ID,
 argument vector, optional `cwd`, environment and execution budget. For dirty
 source, supply an initiator-local binary patch against the base that reproduces
-the expected tree, including any intended new files. The checkout or worktree
+the expected tree, including any intended new files. The checkout
 named by `owner` supplies the local Git objects. A supplied bundle or tree
 archive can be used instead (not both).
 

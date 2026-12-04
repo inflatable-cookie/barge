@@ -17,6 +17,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::Serialize;
 
@@ -25,7 +26,6 @@ use crate::error::{Error, Result};
 use crate::layout::{Class, Layout};
 use crate::state::{publish, validate_name};
 use crate::volume::VolumeState;
-use crate::worktree::git;
 use crate::Barge;
 
 /// The file `init` owns in a repository. It is never committed.
@@ -447,11 +447,40 @@ pub struct WorkflowBlock {
 /// The Git directory of a repository, or `None` when the folder has no `.git`.
 /// Only a folder with its own `.git` is handed to git: `git -C` would otherwise
 /// find whatever repository encloses it.
+///
+/// In a linked worktree, `rev-parse --git-common-dir` returns the main
+/// repository's Git directory (where `info/exclude` lives), not the worktree's
+/// `.git` file. Git may print it relative to the repository, so it is joined.
 fn git_common_dir(repository: &Path) -> Result<Option<PathBuf>> {
     if !repository.join(".git").exists() {
         return Ok(None);
     }
-    git::common_dir(repository).map(Some)
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["rev-parse", "--git-common-dir"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|source| Error::io_message(format!("cannot run git: {source}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(Error::io_message(format!(
+            "git rev-parse --git-common-dir in {} failed: {stderr}",
+            repository.display()
+        )));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| {
+        Error::unknown_state("git returned a path or other output that is not UTF-8")
+    })?;
+    let path = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+    Ok(Some(if path.is_absolute() {
+        path
+    } else {
+        repository.join(path)
+    }))
 }
 
 /// The exclude state of a Git directory, without writing anything.

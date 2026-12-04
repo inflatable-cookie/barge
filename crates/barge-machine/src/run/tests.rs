@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunSource,
@@ -2788,4 +2788,142 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
             );
         }
     }
+}
+
+#[test]
+fn remote_run_rejects_worktree_owner_before_source_or_contact() {
+    use crate::{Machine, Registry};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let contacted = Arc::new(AtomicBool::new(false));
+    let contacted_srv = Arc::clone(&contacted);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok(_) => {
+                    contacted_srv.store(true, Ordering::Relaxed);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let account = tmp.path().join("account");
+    let barge = barge::Barge::open_with(
+        account.clone(),
+        barge::os::platform(),
+        Arc::new(barge::SystemClock::new()),
+    )
+    .unwrap();
+    Registry::open(&account)
+        .unwrap()
+        .add(
+            Machine::new_without_mac("pc", "127.0.0.1")
+                .unwrap()
+                .with_daemon_port(port)
+                .unwrap(),
+        )
+        .unwrap();
+    std::fs::write(
+        account.join("run-targets.json"),
+        r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,
+    )
+    .unwrap();
+
+    let bundle = tmp.path().join("supplied.bundle");
+    std::fs::write(&bundle, b"fixture bundle").unwrap();
+    let archive = tmp.path().join("supplied.tar.gz");
+    std::fs::write(&archive, b"fixture archive").unwrap();
+
+    let mut base_request = RunRequest {
+        platform: PlatformConstraint::Any,
+        needs: Default::default(),
+        image: None,
+        version: Default::default(),
+        prepare: None,
+        command_offline: false,
+        source: RunSource {
+            repo: REPO.to_owned(),
+            base: BASE.to_owned(),
+            tree: BASE.to_owned(),
+            bundle: Some(bundle.clone()),
+            archive: None,
+            patch: None,
+        },
+        command: vec!["test".to_owned()],
+        cwd: None,
+        env: Default::default(),
+        env_place_defaults: Default::default(),
+        budget: Duration::from_secs(10),
+        fallback: Fallback::RemoteOnly,
+        container_project: None,
+        owner: RunOwner::Checkout(tmp.path().to_owned()),
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+        secrets: Vec::new(),
+        submodules: None,
+    };
+    let Resolution::Remote { lease, .. } =
+        barge.run_resolve(&base_request, None, &mut |_| {}).unwrap()
+    else {
+        panic!("expected remote lease");
+    };
+
+    base_request.owner = RunOwner::Worktree("wt-legacy-1".to_owned());
+
+    let cases = [
+        ("bundle", Some(bundle), None),
+        ("archive", None, Some(archive)),
+        ("generated", None, None),
+    ];
+    for (label, bundle, archive) in cases {
+        let mut req = base_request.clone();
+        req.source.bundle = bundle;
+        req.source.archive = archive;
+
+        let err = run_remote(&lease, &req, &mut |_| {}).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{label}: {err}");
+        assert!(
+            err.message().contains("worktree pools have been removed"),
+            "{label}: {err}"
+        );
+
+        let client = Fake::default();
+        let sync_res = execute(
+            &client,
+            &lease,
+            &req,
+            initial_result(&lease, &req, None),
+            None,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                sync_res.outcome,
+                RunOutcome::Infrastructure {
+                    stage: RunStage::Syncing,
+                    ref reason,
+                } if reason.contains("worktree pools have been removed")
+            ),
+            "{label}: {sync_res:?}"
+        );
+        assert_eq!(client.have_calls.load(Ordering::Relaxed), 0, "{label}");
+        assert_eq!(client.upload_calls.load(Ordering::Relaxed), 0, "{label}");
+        assert!(client.started.lock().unwrap().is_none(), "{label}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    assert!(!contacted.load(Ordering::Relaxed));
 }

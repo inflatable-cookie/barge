@@ -104,8 +104,7 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 - **Hold.** An advisory `flock` on the root's lock file, exclusive or shared.
   A consumer that keeps the descriptor inheritable passes the hold to its child
   processes, so the root stays held until the whole process tree has exited.
-  Dropping the `Hold` records the release time. `barge worktree run` is the CLI
-  form of this for a process that is not Rust ([worktrees](worktrees.md#run)).
+  Dropping the `Hold` records the release time.
 - **Pin.** A durable record that protects a root from prune and eviction
   whether or not anything holds it. Oxide pins its selected output roots.
 - **Trash.** `<area>/.trash/`. Eviction renames a root here before deleting it.
@@ -201,9 +200,6 @@ area.evict(&root.id)?;                            // refuses if held or pinned
 barge.relocate_area(&AreaKey::parse("oxide/pool")?, "builds/oxide/pool")?;
                                                   // same volume only; refused while held
 
-let hold = barge.worktree_hold(lease_id, Mode::Shared)?;
-let child = hold.spawn(command)?;                 // child and descendants hold the checkout
-
 barge.space("Builds")?;                           // free, reserve, floor
 barge.prune("Builds", false)?;                    // LRU idle unpinned roots to the reserve
 barge.admit("Builds")?;                           // prune to the floor; refuse only below it
@@ -218,9 +214,6 @@ state without creating directories, lock files, markers or activity records.
 Missing state is empty. Mutating operations refuse before filesystem access;
 `prune(..., true)` remains available as a preview. A missing hold lock is
 reported as unheld.
-
-[`WorktreeHold`](worktrees.md#run) supports spawning from a service with
-`spawn` or `spawn_with`, and replacing the caller with `exec`.
 
 The [container module](containers.md) exposes `container_lease`,
 `container_return` and `container_status` for reservations and their endings.
@@ -426,7 +419,6 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
   `root pin|unpin|evict <namespace>/<area> <id>`;
 - `prune --volume v [--dry-run]`;
 - `scratch new | scratch sweep`;
-- `worktree lease | lease get | return | run | status | prune` ([worktrees](worktrees.md#on-disk-and-cli));
 - `container status | return <id>` ([containers](containers.md#cli));
 - `run resolve | remote | targets | log | status` ([runs](runs.md));
 - `status`;
@@ -556,8 +548,6 @@ Designed separately, not yet built:
 - **Tool adapters** for cache and kept placements ([resources](resources.md#adapters)).
   Link and workflow bindings, `init`, `move` and `doctor` are built; the
   `setting` adapters are not.
-- **Worktree pools:** areas of git worktrees, leased through durable records
-  and pins, with warm-path validation and pruning ([worktrees](worktrees.md)).
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
