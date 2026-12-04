@@ -204,6 +204,11 @@ fn run(
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
     // A bad declaration is the caller's error: refuse it before any contact.
+    if matches!(request.owner, RunOwner::Worktree(_)) {
+        return Err(Error::usage(
+            "worktree pools have been removed; pass a checkout path",
+        ));
+    }
     request
         .version
         .validate_phases(request.prepare.as_deref(), request.command_offline)
@@ -700,6 +705,9 @@ fn sync(
     })?;
     let id =
         auth::hex(&auth::random(16).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?);
+    if matches!(request.owner, RunOwner::Worktree(_)) {
+        return Err(Error::usage("worktree pools have been removed; pass a checkout path").into());
+    }
     let source = Source::prepare(&request.source, || checkout(&request.owner))?;
     let have_request = RunHaveRequest::new(&request.source.repo, source.commits.clone());
     let have = sync_request_with_wake_retry(
@@ -847,9 +855,9 @@ fn sync_request_with_wake_retry<T>(
 fn checkout(owner: &RunOwner) -> Result<PathBuf> {
     match owner {
         RunOwner::Checkout(path) => Ok(path.clone()),
-        RunOwner::Worktree(id) => Err(Error::usage(format!(
-            "worktree pools have been removed (worktree lease {id}); pass a checkout path"
-        ))),
+        RunOwner::Worktree(_) => Err(Error::usage(
+            "worktree pools have been removed; pass a checkout path",
+        )),
     }
 }
 
