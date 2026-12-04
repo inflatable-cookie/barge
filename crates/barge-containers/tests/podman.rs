@@ -13,7 +13,7 @@ const BUDGET: Duration = Duration::from_secs(20);
 fn bare_library_renders_and_runs_podman() {
     let podman = Podman::from_process();
     let image = std::env::var("BARGE_TEST_PODMAN_IMAGE")
-        .unwrap_or_else(|_| "localhost/barge-run:ubuntu24.04".to_string());
+        .unwrap_or_else(|_| "localhost/barge-run:base".to_string());
     let spec = ContainerSpec {
         image: image.clone(),
         argv: ["/bin/sh", "-c", "printf '%s' \"$BARGE_TEST_VALUE\""]

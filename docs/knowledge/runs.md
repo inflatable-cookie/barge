@@ -522,8 +522,10 @@ with Podman's `--network=none`. This option requires the run to use a Podman
 image. Both phases receive the [configured run
 environment](../install-barged.md#run-environment-runsenv) and Git URL
 rewrites. Callers own tool-specific setup, including cache variables and
-preflight commands. No package caches are baked into the reference run image;
-callers can set cache-path defaults directly in v2 `RunRequest.env` values,
+preflight commands. The minimal [base run image](../install-barged.md#customizing-the-run-image)
+contains no SDKs or package caches; operators layer tools into their own image
+or expose host-managed tools through `runs.mounts`. Callers can set cache-path
+defaults directly in v2 `RunRequest.env` values,
 which `barged` expands for both phases:
 
 - `CARGO_HOME=$BARGE_SHARED_CACHE_DIR/cargo` (and `CARGO_TARGET_DIR=$BARGE_CACHE_DIR/target`)
