@@ -56,25 +56,6 @@ usage: barge init [--json] [--project P] [--path DIR] [--check]
                                           file; --check reports it and writes nothing
 usage: barge prune [--json] --volume V [--dry-run]
   prune --volume V [--dry-run]            evict idle roots to meet policy
-usage: barge worktree <command>
-usage: barge worktree lease [--json] <options>
-  worktree lease --repo R --base SHA --branch B --request ID
-    [--base-name N] [--label L] [--wait SECONDS]
-                                          lease a checkout on a new branch
-usage: barge worktree lease get [--json] <options>
-  worktree lease get --request ID | --lease ID
-usage: barge worktree return [--json] <options>
-  worktree return --lease ID [--request ID] [--disposable]
-                                          reset the checkout and free its root
-usage: barge worktree run [--json] <options> -- CMD [ARGS...]
-  worktree run --lease ID [--exclusive] -- CMD [ARGS...]
-                                          run CMD in the checkout, holding it
-                                          Everything after -- belongs to CMD: a --json or --help there is passed to
-                                          the command untouched and never read by barge.
-usage: barge worktree status [--json] [--repo R]
-  worktree status [--repo R]              pools, roots and the leases on them
-usage: barge worktree prune [--json] [--repo R] [--dry-run]
-  worktree prune [--repo R] [--dry-run]   maintain each pool’s free checkout target
 usage: barge container <command>
 usage: barge container status [--json]
   container status                      leases and their endings
@@ -139,9 +120,7 @@ const VALUELESS_OPTIONS: &[&str] = &[
     "bytes",
     "check",
     "confirm-stopped",
-    "disposable",
     "dry-run",
-    "exclusive",
     "h",
     "help",
     "import-layout",
@@ -157,7 +136,7 @@ const VALUELESS_OPTIONS: &[&str] = &[
 
 /// The command words in an argument list: option names and their values
 /// skipped, so `--help` matches the command no matter where the options sit.
-/// Stops at `--`, whose words belong to the child process of `worktree run`.
+/// Stops at `--`, whose words are not parsed as barge arguments.
 fn command_words(path: &[String]) -> Vec<&str> {
     let mut words = Vec::new();
     let mut index = 0;
@@ -207,7 +186,6 @@ const VERBS: &[&str] = &[
     "doctor",
     "init",
     "prune",
-    "worktree",
     "container",
     "run",
     "scratch",
@@ -314,17 +292,6 @@ mod tests {
         let lines: Vec<&str> = usage.lines().collect();
         let cases: &[&[&str]] = &[
             &[],
-            &["worktree"],
-            &["worktree", "lease"],
-            &["worktree", "lease", "get"],
-            &["worktree", "lease", "--repo", "R"],
-            &["worktree", "lease", "get", "--request", "ID"],
-            &["worktree", "return", "--lease", "ID"],
-            &["worktree", "run", "--lease", "ID", "--", "echo"],
-            &["worktree", "status"],
-            &["worktree", "status", "--repo", "R"],
-            &["worktree", "prune", "--dry-run"],
-            &["worktree", "bogus"],
             &["container"],
             &["container", "status"],
             &["container", "return", "ID"],
@@ -359,7 +326,7 @@ mod tests {
             &["init", "--check"],
             &["prune", "--volume", "Builds"],
             &["help"],
-            &["help", "worktree"],
+            &["help", "container"],
             &["frobnicate"],
         ];
         for case in cases {
@@ -380,31 +347,6 @@ mod tests {
     #[test]
     fn each_command_prints_its_own_synopsis_header() {
         let cases: &[(&[&str], &str)] = &[
-            (&["worktree"], "usage: barge worktree <command>"),
-            (
-                &["worktree", "lease"],
-                "usage: barge worktree lease [--json] <options>",
-            ),
-            (
-                &["worktree", "lease", "get"],
-                "usage: barge worktree lease get [--json] <options>",
-            ),
-            (
-                &["worktree", "return"],
-                "usage: barge worktree return [--json] <options>",
-            ),
-            (
-                &["worktree", "run"],
-                "usage: barge worktree run [--json] <options> -- CMD [ARGS...]",
-            ),
-            (
-                &["worktree", "status"],
-                "usage: barge worktree status [--json] [--repo R]",
-            ),
-            (
-                &["worktree", "prune"],
-                "usage: barge worktree prune [--json] [--repo R] [--dry-run]",
-            ),
             (&["container"], "usage: barge container <command>"),
             (
                 &["container", "status"],
@@ -480,33 +422,38 @@ mod tests {
     fn headers_name_command_paths_and_nothing_else() {
         assert_eq!(header_path("usage: barge [--json] <command>"), None);
         assert_eq!(
-            header_path("usage: barge worktree lease [--json] <options>"),
-            Some("worktree lease")
+            header_path(
+                "usage: barge machine presence hold [--json] <name> [--for 3m] [--reason TEXT]"
+            ),
+            Some("machine presence hold")
         );
         assert_eq!(
-            header_path("usage: barge worktree <command>"),
-            Some("worktree")
+            header_path("usage: barge container <command>"),
+            Some("container")
         );
-        assert_eq!(header_path("  worktree lease --repo R --base SHA"), None);
+        assert_eq!(
+            header_path("  container status                      leases and their endings"),
+            None
+        );
     }
 
     #[test]
     fn help_skips_options_and_falls_back_to_the_deepest_command() {
-        let lease = help_for(&as_strings(&["worktree", "lease", "--repo", "R"])).unwrap();
-        assert!(lease.contains("worktree lease --repo"));
-        assert!(!lease.contains("worktree return"));
+        let resolve = help_for(&as_strings(&["run", "resolve", "--platform", "linux"])).unwrap();
+        assert!(resolve.contains("run resolve"));
+        assert!(!resolve.contains("run remote"));
 
-        let get = help_for(&as_strings(&["worktree", "lease", "get"])).unwrap();
-        assert!(get.contains("usage: barge worktree lease get"));
-        assert!(get.contains("worktree lease get"));
+        let hold = help_for(&as_strings(&["machine", "presence", "hold"])).unwrap();
+        assert!(hold.contains("usage: barge machine presence hold"));
+        assert!(hold.contains("machine presence hold"));
         assert!(
-            !get.contains("worktree lease --repo"),
-            "the get leaf excludes the creation line: {get}"
+            !hold.contains("machine presence release"),
+            "the hold leaf excludes release: {hold}"
         );
 
-        let status = help_for(&as_strings(&["worktree", "status", "--repo", "R"])).unwrap();
-        assert!(status.contains("worktree status [--repo R]"));
-        assert!(!status.contains("worktree lease"));
+        let status = help_for(&as_strings(&["container", "status", "--json"])).unwrap();
+        assert!(status.contains("container status"));
+        assert!(!status.contains("container return"));
 
         let extra = help_for(&as_strings(&["status", "anything"])).unwrap();
         assert!(extra.contains("usage: barge status"));

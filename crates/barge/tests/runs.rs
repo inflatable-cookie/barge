@@ -3237,10 +3237,19 @@ fn local_native_refuses_unsupported_fields_and_zero_budget() {
     let err = fixture.barge.run_local(&with_secrets).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
 
-    let mut with_project = base;
+    let mut with_project = base.clone();
     with_project.container_project = Some("proj".to_owned());
     let err = fixture.barge.run_local(&with_project).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+
+    let mut worktree_owner = base;
+    worktree_owner.owner = RunOwner::Worktree("deadbeef".to_owned());
+    let err = fixture.barge.run_local(&worktree_owner).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage, "{err}");
+    assert!(
+        err.message().contains("worktree pools have been removed"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -69,9 +69,7 @@ Tom's rulings of 2026-11-18 set the next steps:
   layout at a general level. Other tools subscribe to it rather than each
   carrying its own drive handling, and the drive is tidied through Barge rather
   than piecemeal. See [resources](resources.md).
-- **Worktrees are Barge's domain.** Warm, reusable worktree pools are built
-  into Barge, in the style of Treehouse. Oxide stays standalone because it is a
-  drop-in Cargo replacement that only lightly touches Barge's domain.
+- **Worktrees stay placed on Stash.** The `worktrees` resource class places external worktree directories (such as `worktrees/nucleus`) on Stash. Tom's 2026-11-18 ruling originally planned warm, reusable worktree pools in Barge; on 2026-12-04 Tom red-penned worktree pools (`barge-worktree-pools` dropped), removing pool/lease machinery from `crates/barge` because Oxide already pools `target/` slots and Kache handles compiler caching. Oxide stays standalone because it is a drop-in Cargo replacement that only lightly touches Barge's domain.
 - **Barge controls machines.** A daemon on the PC and a Barge UI
   replace MoonDeck Buddy and MoonDeck Remote. The UI is a menu-bar Tauri app
   built with Poodle and Longhorn, covering machines and storage. See

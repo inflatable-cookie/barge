@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunSource,

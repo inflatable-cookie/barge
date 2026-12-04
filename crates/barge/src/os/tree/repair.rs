@@ -11,15 +11,11 @@ use std::path::Path;
 use super::{c_name, open_at, open_directory, read_names, stat_at, unlink_at};
 
 #[derive(Clone, Copy)]
-pub(super) enum Recovery {
-    None,
-    Trash,
-}
+pub(super) struct Recovery;
 
 impl Recovery {
     fn allowed(self, source: &std::io::Error) -> bool {
-        matches!(self, Self::Trash)
-            && matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+        matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM))
     }
 
     pub(super) fn read_names(

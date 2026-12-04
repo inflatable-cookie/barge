@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{os, root, Barge, Error, ErrorKind, Result, VolumeState};
+use crate::{os, root, Barge, Error, Result, VolumeState};
 
-/// The worktree reservation or checkout directory that owns a reservation.
+/// The legacy worktree reservation or checkout directory that owns a reservation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerOwner {
@@ -37,12 +37,8 @@ impl ContainerOwner {
         location: Option<&CheckoutLocation>,
     ) -> Result<OwnerState> {
         match self {
-            Self::Worktree(id) => match barge.worktree_lease_by_id(id) {
-                Ok(lease) if lease.state.reserves_root() => Ok(OwnerState::Live),
-                Ok(_) => Ok(OwnerState::Ended),
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(OwnerState::Ended),
-                Err(error) => Err(error),
-            },
+            // Worktree pools have been removed; any legacy lease record has ended.
+            Self::Worktree(_) => Ok(OwnerState::Ended),
             Self::Checkout(path) => checkout_state(barge, path, location),
         }
     }

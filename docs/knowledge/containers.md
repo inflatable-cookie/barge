@@ -36,10 +36,11 @@ can be used for a detached stack. Barge keeps each reservation in
 `container-leases/<id>.json` (`barge.container-lease/1`), with the hold alongside
 it at `<id>.lock` when needed.
 
-`container_status` lists every reservation. An owner ends when its worktree
-lease is returned or gone, or its absolute checkout path disappears while its
-parent exists, any registered volume containing it is present, and its recorded
-filesystem device still matches. New leases record the resolved checkout and device;
+`container_status` lists every reservation. An owner ends when its absolute
+checkout path disappears while its parent exists, any registered volume
+containing it is present, and its recorded filesystem device still matches (any
+legacy worktree lease owner also reports ended). New leases record the resolved
+checkout and device;
 a missing parent, changed device, or absent or mismatched registered volume leaves
 liveness unknown. A device number can change after a replug or reboot, leaving a
 removed checkout's lease reserved until returned. Older records without a device

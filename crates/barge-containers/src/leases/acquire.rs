@@ -398,14 +398,10 @@ pub fn resolve_worker_slot_holders(barge: &Barge, profile: &str) -> Vec<WorkerSl
         .collect()
 }
 
-/// Human-readable description of a [`ContainerOwner`], resolving worktree lease
-/// IDs to their checkout path when available.
-pub fn describe_container_owner(barge: &Barge, owner: &ContainerOwner) -> String {
+/// Human-readable description of a [`ContainerOwner`].
+pub fn describe_container_owner(_barge: &Barge, owner: &ContainerOwner) -> String {
     match owner {
-        ContainerOwner::Worktree(worktree_id) => match barge.worktree_lease_by_id(worktree_id) {
-            Ok(lease) => lease.path,
-            Err(_) => format!("worktree:{worktree_id}"),
-        },
+        ContainerOwner::Worktree(worktree_id) => format!("worktree:{worktree_id}"),
         ContainerOwner::Checkout(path) => path.display().to_string(),
     }
 }
