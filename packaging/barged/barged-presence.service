@@ -18,12 +18,11 @@ Restart=on-failure
 RestartSec=5s
 
 NoNewPrivileges=yes
-PrivateTmp=yes
+# X11 needs the display socket and display-manager credentials in /tmp.
+PrivateTmp=no
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=-/run/barge-presence
-# Keep the local X11 socket visible inside the private /tmp.
-BindReadOnlyPaths=-/tmp/.X11-unix
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
