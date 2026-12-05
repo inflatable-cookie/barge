@@ -318,12 +318,31 @@ facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
    ```
 
-   If the compositor does not start `graphical-session.target`, start
-   `barged-presence.service` with `systemctl --user start barged-presence` after
-   that import. On a custom X11 session, import `DISPLAY` and, if set,
-   `XAUTHORITY` into the user manager before starting the helper. When
-   launching a compositor from a TTY login, also import `XDG_SESSION_ID` so the
-   helper can track that login's seat.
+   If the compositor or desktop (such as Sway or Xfce) does not start
+   `graphical-session.target`, chain the environment import and service start
+   in one command so `barged-presence` does not race ahead of the import (for
+   example in Sway: `exec sh -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_ID && systemctl --user start barged-presence'`).
+   On wlroots compositors whose locker (such as `swaylock`) does not update
+   logind's `LockedHint`, wrap the locker in `swayidle` so `loginctl lock-session`
+   reports `locked` to `barged presence`:
+
+   ```sh
+   exec swayidle -w lock 'sh -c "busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true; swaylock; busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b false"'
+   ```
+
+   On a custom X11 session or Xfce, import `DISPLAY` and, if set,
+   `XAUTHORITY` into the user manager before starting the helper. Because
+   `xfce4-screensaver` does not set logind's `LockedHint` (and its D-Bus
+   `GetActive` reports screensaver activation rather than authentication lock),
+   use a locker that updates `LockedHint`, such as `xss-lock` with a small
+   wrapper script:
+
+   ```sh
+   xss-lock -- sh -c 'busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true; i3lock -n; busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b false'
+   ```
+
+   When launching a compositor from a TTY login, also import `XDG_SESSION_ID`
+   so the helper can track that login's seat.
 
 3. Point `barged`'s config at the shared directory:
 
@@ -411,7 +430,12 @@ persists without an extra boot job):
      > ~/Library/LaunchAgents/com.barge.barged-presence.plist
    plutil -lint ~/Library/LaunchAgents/com.barge.barged-presence.plist
    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.barge.barged-presence.plist
+   launchctl kickstart -k "gui/$(id -u)/com.barge.barged-presence"
    ```
+
+   Running `kickstart` starts the agent immediately in the current GUI session
+   when macOS would otherwise defer a speculative nondemand spawn until next
+   login.
 
 3. Add `"presence": {"dir": "/Library/Application Support/barge/presence", "max_age_s": 600}`
    to `/var/lib/barge/.config/barged/config.json` and restart the managed

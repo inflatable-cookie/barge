@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -95,16 +95,22 @@ struct SendRunLoop(*mut c_void);
 // documented thread-safe `CFRunLoopStop` and `CFRelease` on teardown.
 unsafe impl Send for SendRunLoop {}
 
-#[derive(Default)]
-struct RunLoopSlot {
-    run_loop: Mutex<Option<SendRunLoop>>,
-    ready: Condvar,
+fn stop_run_loop(slot: &Mutex<Option<SendRunLoop>>) {
+    let guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(rl) = guard.as_ref().map(|s| s.0) {
+        // SAFETY: holding `slot` guarantees `run()` cannot take and
+        // `CFRelease` the run loop before `CFRunLoopStop` returns.
+        unsafe { CFRunLoopStop(rl) };
+    }
 }
 
 struct CallbackContext {
     tx: mpsc::Sender<PresenceEvent>,
     clock: Arc<MonotonicSystemClock>,
     power_port: Mutex<u32>,
+    session_query: fn() -> SessionState,
 }
 
 struct MacosPresenceSource;
@@ -253,7 +259,7 @@ extern "C" fn session_notification_cb(
     let ctx = unsafe { &*(observer.cast::<CallbackContext>()) };
     let _ = ctx
         .tx
-        .send(PresenceEvent::SessionChanged(query_macos_session()));
+        .send(PresenceEvent::SessionChanged((ctx.session_query)()));
 }
 
 extern "C" fn darwin_notification_cb(
@@ -319,12 +325,49 @@ extern "C" fn power_notification_cb(
     }
 }
 
+/// Run the macOS presence helper.
+///
+/// CoreFoundation delivers `CFNotificationCenterGetDistributedCenter()` and
+/// `CFNotificationCenterGetDarwinNotifyCenter()` notifications on the main
+/// thread's `CFRunLoop`, so the calling (main) thread pumps the run loop while
+/// `PresenceMonitor` processes events on a worker thread.
 pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
-    let clock = Arc::new(MonotonicSystemClock::default());
     let source = Arc::new(MacosPresenceSource);
+    run_with(
+        output,
+        stop_rx,
+        query_macos_session(),
+        query_macos_session,
+        source.clone(),
+        source,
+        run_macos_watcher,
+    )
+}
+
+fn run_with<W>(
+    output: &Path,
+    stop_rx: mpsc::Receiver<()>,
+    initial_session: SessionState,
+    session_query: fn() -> SessionState,
+    idle: Arc<dyn IdleSource>,
+    inhibitors: Arc<dyn InhibitorSource>,
+    watch: W,
+) -> Result<()>
+where
+    W: FnOnce(*mut c_void, Arc<CallbackContext>, &AtomicBool),
+{
+    let clock = Arc::new(MonotonicSystemClock::default());
     let (tx, rx) = mpsc::channel::<PresenceEvent>();
     let stopping = Arc::new(AtomicBool::new(false));
-    let slot = Arc::new(RunLoopSlot::default());
+
+    // SAFETY: `CFRunLoopGetCurrent` returns the current thread's run loop;
+    // retaining it keeps it valid until we release it after taking from `slot`.
+    let rl = unsafe {
+        let rl = CFRunLoopGetCurrent();
+        CFRetain(rl.cast::<c_void>());
+        rl
+    };
+    let slot = Arc::new(Mutex::new(Some(SendRunLoop(rl))));
 
     let stop_tx = tx.clone();
     let stop_flag = Arc::clone(&stopping);
@@ -334,190 +377,227 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
         .spawn(move || {
             let _ = stop_rx.recv();
             stop_flag.store(true, Ordering::SeqCst);
-            {
-                let guard = stop_slot
-                    .run_loop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(rl) = guard.as_ref().map(|s| s.0) {
-                    // SAFETY: holding `stop_slot.run_loop` guarantees `run()`
-                    // cannot take and `CFRelease` the run loop before
-                    // `CFRunLoopStop` returns.
-                    unsafe { CFRunLoopStop(rl) };
-                }
-            }
+            stop_run_loop(&stop_slot);
             let _ = stop_tx.send(PresenceEvent::Stop);
         })
         .map_err(|e| Error::new(format!("cannot start presence stop watcher: {e}")))?;
 
+    let monitor_output = output.to_path_buf();
+    let monitor_clock: Arc<dyn PresenceClock> = clock.clone();
+    let monitor_flag = Arc::clone(&stopping);
+    let monitor_slot = Arc::clone(&slot);
+    let monitor_thread = thread::Builder::new()
+        .name("barged-presence-monitor".to_string())
+        .spawn(move || {
+            let mut monitor =
+                PresenceMonitor::new(&monitor_output, Some(idle), inhibitors, monitor_clock)
+                    .with_refresh_interval(Some(MACOS_IDLE_CHECK_INTERVAL));
+            let outcome = monitor
+                .init(initial_session)
+                .and_then(|()| monitor.run_loop(&rx));
+            monitor_flag.store(true, Ordering::SeqCst);
+            stop_run_loop(&monitor_slot);
+            outcome
+        })
+        .map_err(|e| Error::new(format!("cannot start presence monitor thread: {e}")))?;
+
     let ctx = Arc::new(CallbackContext {
         tx,
-        clock: Arc::clone(&clock),
+        clock,
         power_port: Mutex::new(0),
+        session_query,
     });
-    let runloop_thread = spawn_macos_watcher(ctx, Arc::clone(&slot), Arc::clone(&stopping))?;
-
-    let clock_dyn: Arc<dyn PresenceClock> = clock;
-    let mut monitor = PresenceMonitor::new(output, Some(source.clone()), source, clock_dyn)
-        .with_refresh_interval(Some(MACOS_IDLE_CHECK_INTERVAL));
-    let outcome = monitor
-        .init(query_macos_session())
-        .and_then(|()| monitor.run_loop(&rx));
+    watch(rl, ctx, &stopping);
 
     stopping.store(true, Ordering::SeqCst);
-    let rl_to_release = {
-        let mut guard = slot
-            .run_loop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.take().map(|s| s.0)
-    };
+    let rl_to_release = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .map(|s| s.0);
     if let Some(rl) = rl_to_release {
-        // SAFETY: `rl` was retained for this cleanup path and `CFRunLoopStop`
-        // is thread-safe.
-        unsafe {
-            CFRunLoopStop(rl);
-            CFRelease(rl.cast::<c_void>());
-        }
+        // SAFETY: `rl` was retained above and is no longer reachable via `slot`.
+        unsafe { CFRelease(rl.cast::<c_void>()) };
     }
-    let _ = runloop_thread.join();
-    outcome
+    monitor_thread
+        .join()
+        .unwrap_or_else(|_| Err(Error::new("macOS presence monitor thread panicked")))
 }
 
-fn spawn_macos_watcher(
-    ctx: Arc<CallbackContext>,
-    slot: Arc<RunLoopSlot>,
-    stopping: Arc<AtomicBool>,
-) -> Result<thread::JoinHandle<()>> {
-    thread::Builder::new()
-        .name("barged-presence-macos".to_string())
-        .spawn(move || {
-            let raw_ctx = Arc::into_raw(Arc::clone(&ctx)).cast::<c_void>().cast_mut();
-            // SAFETY: CoreFoundation runloop, distributed/Darwin notification centers,
-            // and IOKit power registration are initialized and torn down on this thread;
-            // `raw_ctx` stays valid until all observers and power ports are deregistered.
-            unsafe {
-                let rl = CFRunLoopGetCurrent();
-                CFRetain(rl.cast::<c_void>());
-                {
-                    let mut guard = slot
-                        .run_loop
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some(SendRunLoop(rl));
-                    slot.ready.notify_all();
-                }
-
-                let dist = CFNotificationCenterGetDistributedCenter();
-                for name in [
-                    c"com.apple.screenIsLocked",
-                    c"com.apple.screenIsUnlocked",
-                    c"com.apple.screensaver.didstart",
-                    c"com.apple.screensaver.didstop",
-                    c"com.apple.sessionDidResignActive",
-                    c"com.apple.sessionDidBecomeActive",
-                ] {
-                    let cf_name = CFStringCreateWithCString(
-                        std::ptr::null(),
-                        name.as_ptr(),
-                        CF_STRING_ENCODING_UTF8,
-                    );
-                    if !cf_name.is_null() {
-                        CFNotificationCenterAddObserver(
-                            dist,
-                            raw_ctx,
-                            session_notification_cb,
-                            cf_name,
-                            std::ptr::null(),
-                            CF_NOTIFICATION_DELIVER_IMMEDIATELY,
-                        );
-                        CFRelease(cf_name);
-                    }
-                }
-
-                let darwin = CFNotificationCenterGetDarwinNotifyCenter();
-                for name in [
-                    c"com.apple.coregraphics.GUIConsoleSessionChanged",
-                    c"com.apple.coregraphics.GUISessionUserChanged",
-                ] {
-                    let cf_name = CFStringCreateWithCString(
-                        std::ptr::null(),
-                        name.as_ptr(),
-                        CF_STRING_ENCODING_UTF8,
-                    );
-                    if !cf_name.is_null() {
-                        CFNotificationCenterAddObserver(
-                            darwin,
-                            raw_ctx,
-                            session_notification_cb,
-                            cf_name,
-                            std::ptr::null(),
-                            0,
-                        );
-                        CFRelease(cf_name);
-                    }
-                }
-                let advisory_name = CFStringCreateWithCString(
-                    std::ptr::null(),
-                    c"com.apple.system.powermanagement.SystemLoadAdvisory".as_ptr(),
-                    CF_STRING_ENCODING_UTF8,
-                );
-                if !advisory_name.is_null() {
-                    CFNotificationCenterAddObserver(
-                        darwin,
-                        raw_ctx,
-                        darwin_notification_cb,
-                        advisory_name,
-                        std::ptr::null(),
-                        0,
-                    );
-                    CFRelease(advisory_name);
-                }
-
-                let mut notify_port: *mut c_void = std::ptr::null_mut();
-                let mut notifier: u32 = 0;
-                let root_port = IORegisterForSystemPower(
+fn run_macos_watcher(rl: *mut c_void, ctx: Arc<CallbackContext>, stopping: &AtomicBool) {
+    let raw_ctx = Arc::into_raw(Arc::clone(&ctx)).cast::<c_void>().cast_mut();
+    // SAFETY: CoreFoundation runloop, distributed/Darwin notification centers,
+    // and IOKit power registration are initialized and torn down on this thread;
+    // `raw_ctx` stays valid until all observers and power ports are deregistered.
+    unsafe {
+        let dist = CFNotificationCenterGetDistributedCenter();
+        for name in [
+            c"com.apple.screenIsLocked",
+            c"com.apple.screenIsUnlocked",
+            c"com.apple.screensaver.didstart",
+            c"com.apple.screensaver.didstop",
+            c"com.apple.sessionDidResignActive",
+            c"com.apple.sessionDidBecomeActive",
+        ] {
+            let cf_name =
+                CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), CF_STRING_ENCODING_UTF8);
+            if !cf_name.is_null() {
+                CFNotificationCenterAddObserver(
+                    dist,
                     raw_ctx,
-                    &raw mut notify_port,
-                    power_notification_cb,
-                    &raw mut notifier,
+                    session_notification_cb,
+                    cf_name,
+                    std::ptr::null(),
+                    CF_NOTIFICATION_DELIVER_IMMEDIATELY,
                 );
-                if root_port != 0 && !notify_port.is_null() {
-                    *ctx.power_port
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = root_port;
-                    let power_source = IONotificationPortGetRunLoopSource(notify_port);
-                    if !power_source.is_null() {
-                        CFRunLoopAddSource(rl, power_source, kCFRunLoopDefaultMode);
-                    }
-                }
-
-                while !stopping.load(Ordering::SeqCst) {
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
-                }
-
-                CFNotificationCenterRemoveEveryObserver(dist, raw_ctx);
-                CFNotificationCenterRemoveEveryObserver(darwin, raw_ctx);
-                if root_port != 0 {
-                    *ctx.power_port
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
-                    IODeregisterForSystemPower(&raw mut notifier);
-                    if !notify_port.is_null() {
-                        IONotificationPortDestroy(notify_port);
-                    }
-                    IOServiceClose(root_port);
-                }
-                drop(Arc::from_raw(raw_ctx.cast::<CallbackContext>()));
+                CFRelease(cf_name);
             }
-        })
-        .map_err(|e| Error::new(format!("cannot start macOS presence watcher: {e}")))
+        }
+
+        let darwin = CFNotificationCenterGetDarwinNotifyCenter();
+        for name in [
+            c"com.apple.coregraphics.GUIConsoleSessionChanged",
+            c"com.apple.coregraphics.GUISessionUserChanged",
+        ] {
+            let cf_name =
+                CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), CF_STRING_ENCODING_UTF8);
+            if !cf_name.is_null() {
+                CFNotificationCenterAddObserver(
+                    darwin,
+                    raw_ctx,
+                    session_notification_cb,
+                    cf_name,
+                    std::ptr::null(),
+                    0,
+                );
+                CFRelease(cf_name);
+            }
+        }
+        let advisory_name = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"com.apple.system.powermanagement.SystemLoadAdvisory".as_ptr(),
+            CF_STRING_ENCODING_UTF8,
+        );
+        if !advisory_name.is_null() {
+            CFNotificationCenterAddObserver(
+                darwin,
+                raw_ctx,
+                darwin_notification_cb,
+                advisory_name,
+                std::ptr::null(),
+                0,
+            );
+            CFRelease(advisory_name);
+        }
+
+        let mut notify_port: *mut c_void = std::ptr::null_mut();
+        let mut notifier: u32 = 0;
+        let root_port = IORegisterForSystemPower(
+            raw_ctx,
+            &raw mut notify_port,
+            power_notification_cb,
+            &raw mut notifier,
+        );
+        if root_port != 0 && !notify_port.is_null() {
+            *ctx.power_port
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = root_port;
+            let power_source = IONotificationPortGetRunLoopSource(notify_port);
+            if !power_source.is_null() {
+                CFRunLoopAddSource(rl, power_source, kCFRunLoopDefaultMode);
+            }
+        }
+
+        while !stopping.load(Ordering::SeqCst) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 0);
+        }
+
+        CFNotificationCenterRemoveEveryObserver(dist, raw_ctx);
+        CFNotificationCenterRemoveEveryObserver(darwin, raw_ctx);
+        if root_port != 0 {
+            *ctx.power_port
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+            IODeregisterForSystemPower(&raw mut notifier);
+            if !notify_port.is_null() {
+                IONotificationPortDestroy(notify_port);
+            }
+            IOServiceClose(root_port);
+        }
+        drop(Arc::from_raw(raw_ctx.cast::<CallbackContext>()));
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_macos_session, DictBool};
-    use crate::presence::SessionState;
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        classify_macos_session, kCFRunLoopDefaultMode, run_with, session_notification_cb,
+        CFNotificationCenterAddObserver, CFNotificationCenterRemoveEveryObserver, CFRelease,
+        CFRunLoopRunInMode, CFStringCreateWithCString, CallbackContext, DictBool,
+        CF_NOTIFICATION_DELIVER_IMMEDIATELY, CF_STRING_ENCODING_UTF8,
+    };
+    use crate::presence::{
+        read_presence_file, IdleSource, InhibitorSource, PresenceState, SessionState,
+    };
+    use crate::Result;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNotificationCenterGetLocalCenter() -> *const c_void;
+        fn CFNotificationCenterPostNotification(
+            center: *const c_void,
+            name: *const c_void,
+            object: *const c_void,
+            user_info: *const c_void,
+            deliver_immediately: u8,
+        );
+    }
+
+    struct StubSource {
+        monitor_tid: Mutex<Option<ThreadId>>,
+    }
+
+    impl StubSource {
+        fn new() -> Self {
+            Self {
+                monitor_tid: Mutex::new(None),
+            }
+        }
+    }
+
+    impl IdleSource for StubSource {
+        fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
+            *self
+                .monitor_tid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread::current().id());
+            Ok(())
+        }
+
+        fn idle_time_ms(&self) -> Option<u64> {
+            Some(0)
+        }
+
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl InhibitorSource for StubSource {
+        fn is_idle_inhibited(&self) -> bool {
+            false
+        }
+    }
+
+    fn always_locked() -> SessionState {
+        SessionState::Locked
+    }
 
     #[test]
     fn macos_session_classifies_console_ownership_locks_and_missing_evidence() {
@@ -552,6 +632,152 @@ mod tests {
         assert_eq!(
             classify_macos_session(DictBool::Value(true), DictBool::Malformed),
             SessionState::Unknown
+        );
+    }
+
+    #[test]
+    fn macos_run_pumps_runloop_on_calling_thread_delivers_notifications_and_stops_cleanly() {
+        let dir = barge::testing::TempDir::new("barge-macos-presence").expect("temp dir");
+        let output = dir.path().join("user.json");
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let caller_tid = thread::current().id();
+        let source = Arc::new(StubSource::new());
+        let observed_watcher_tid = Arc::new(Mutex::new(None));
+        let watcher_tid_slot = Arc::clone(&observed_watcher_tid);
+        let output_for_watch = output.clone();
+
+        let result = run_with(
+            &output,
+            stop_rx,
+            SessionState::ActiveGraphical,
+            always_locked,
+            source.clone(),
+            source.clone(),
+            move |_rl, ctx, stopping| {
+                *watcher_tid_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(thread::current().id());
+
+                let raw_ctx = Arc::into_raw(ctx).cast::<c_void>().cast_mut();
+                // SAFETY: `local` is a valid process-local CFNotificationCenter,
+                // `cf_name` is released after registration/posting, and `raw_ctx`
+                // stays valid until observers are removed below.
+                unsafe {
+                    let local = CFNotificationCenterGetLocalCenter();
+                    let cf_name = CFStringCreateWithCString(
+                        std::ptr::null(),
+                        c"com.barge.test.screenIsLocked".as_ptr(),
+                        CF_STRING_ENCODING_UTF8,
+                    );
+                    assert!(!cf_name.is_null());
+                    CFNotificationCenterAddObserver(
+                        local,
+                        raw_ctx,
+                        session_notification_cb,
+                        cf_name,
+                        std::ptr::null(),
+                        CF_NOTIFICATION_DELIVER_IMMEDIATELY,
+                    );
+
+                    // Wait for the monitor thread to write the initial active file.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while read_presence_file(&output_for_watch)
+                        .ok()
+                        .map(|doc| doc.state)
+                        != Some(PresenceState::Active)
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "initial active file not written: {:?} (stopping={})",
+                            read_presence_file(&output_for_watch),
+                            stopping.load(Ordering::SeqCst)
+                        );
+                        thread::yield_now();
+                    }
+
+                    // Deliver a real CoreFoundation notification through `session_notification_cb`.
+                    CFNotificationCenterPostNotification(
+                        local,
+                        cf_name,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    );
+                    CFRelease(cf_name);
+
+                    while read_presence_file(&output_for_watch)
+                        .ok()
+                        .map(|doc| doc.state)
+                        != Some(PresenceState::Locked)
+                    {
+                        assert!(Instant::now() < deadline, "locked transition not written");
+                        thread::yield_now();
+                    }
+
+                    // Signal stop and confirm `stop_run_loop` exits `CFRunLoopRunInMode`.
+                    stop_tx.send(()).expect("send stop");
+                    while !stopping.load(Ordering::SeqCst) {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 5.0, 0);
+                    }
+
+                    CFNotificationCenterRemoveEveryObserver(local, raw_ctx);
+                    drop(Arc::from_raw(raw_ctx.cast::<CallbackContext>()));
+                }
+            },
+        );
+
+        assert!(result.is_ok(), "expected clean stop, got {result:?}");
+        assert_eq!(
+            *observed_watcher_tid
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(caller_tid),
+            "CFRunLoop watcher must execute on the calling (main) thread"
+        );
+        let monitor_tid = *source
+            .monitor_tid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            monitor_tid.is_some() && monitor_tid != Some(caller_tid),
+            "PresenceMonitor must run on a separate worker thread"
+        );
+        assert!(!output.exists(), "clean stop must remove the presence file");
+    }
+
+    #[test]
+    fn macos_run_unblocks_calling_runloop_when_monitor_errors() {
+        // Passing a directory as the output path causes `PresenceMonitor::init`
+        // to fail on the worker thread; it must wake the calling thread's
+        // `CFRunLoop` via `stop_run_loop` and return the error promptly.
+        let dir = barge::testing::TempDir::new("barge-macos-presence-err").expect("temp dir");
+        let (_stop_tx, stop_rx) = mpsc::channel();
+        let source = Arc::new(StubSource::new());
+        let started = Instant::now();
+
+        let result = run_with(
+            dir.path(),
+            stop_rx,
+            SessionState::ActiveGraphical,
+            always_locked,
+            source.clone(),
+            source,
+            |_rl, _ctx, stopping| {
+                while !stopping.load(Ordering::SeqCst) {
+                    // SAFETY: pumping the current thread's run loop until stopped.
+                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 60.0, 0) };
+                }
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "expected error when output path is a directory"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "monitor error must stop the calling thread's CFRunLoop promptly"
         );
     }
 }
