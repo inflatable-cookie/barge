@@ -1,0 +1,717 @@
+//! Desktop user presence: event-driven session helper (`barged presence`)
+//! and presence-file reader for managed `barged`.
+//!
+//! In managed mode `barged` runs as a dedicated service account with no
+//! access to the desktop user's session bus. The desktop user runs
+//! `barged presence --output /run/barge-presence/<user>.json`, which watches
+//! compositor idle watches, idle inhibitors and logind session/sleep signals
+//! and writes a small `barge.presence/1` document only on state transitions and
+//! periodic liveness heartbeats.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+use barge::run::UserActivitySource;
+use serde::{Deserialize, Serialize};
+
+use crate::power::{
+    Clock, ResumeReading, ResumeTracker, SystemClock, UserActivity, USER_ACTIVE_IDLE_THRESHOLD_MS,
+};
+use crate::{Error, Result};
+
+mod watches;
+
+/// Schema identifier for presence files written by `barged presence`.
+pub const PRESENCE_SCHEMA: &str = "barge.presence/1";
+
+/// Liveness heartbeat interval: `barged presence` refreshes
+/// `refreshed_at_unix_ms` at this interval even when the state has not flipped.
+pub const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Source strings written into `barge.presence/1` documents.
+pub const SOURCE_IDLE_MONITOR: &str = "idle_monitor";
+pub const SOURCE_INHIBITOR: &str = "inhibitor";
+pub const SOURCE_RESUME_GRACE: &str = "resume_grace";
+pub const SOURCE_LOGIND: &str = "logind";
+
+/// Presence state published in a `barge.presence/1` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Active,
+    Idle,
+    Locked,
+}
+
+/// On-disk `barge.presence/1` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceDocument {
+    pub schema: String,
+    pub state: PresenceState,
+    pub since_unix_ms: u64,
+    pub refreshed_at_unix_ms: u64,
+    pub source: String,
+}
+
+/// Desktop session classification supplied by logind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// Active, unlocked graphical session (`x11` or `wayland`).
+    ActiveGraphical,
+    /// Graphical session with `LockedHint = true`.
+    Locked,
+    /// Inactive or non-graphical session.
+    Inactive,
+    /// Session properties could not be read.
+    Unknown,
+}
+
+/// Clock seam providing both Unix wall timestamps and monotonic instants.
+pub trait PresenceClock: Clock {
+    /// Monotonic duration used to apply the post-resume grace rule.
+    fn monotonic(&self) -> Option<Duration>;
+}
+
+/// Process-wide clock for `barged presence`.
+#[derive(Debug)]
+pub struct MonotonicSystemClock {
+    start: Instant,
+}
+
+impl Default for MonotonicSystemClock {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Clock for MonotonicSystemClock {
+    fn now_unix_ms(&self) -> u64 {
+        SystemClock.now_unix_ms()
+    }
+}
+
+impl PresenceClock for MonotonicSystemClock {
+    fn monotonic(&self) -> Option<Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.start;
+            crate::power::clock_time(libc::CLOCK_MONOTONIC)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some(self.start.elapsed())
+        }
+    }
+}
+
+/// Desktop-specific idle and inhibitor source behind one small trait so other
+/// desktops (KDE, wlroots, X11, macOS) can be added without changing the presence
+/// file format or core state machine.
+pub trait PresenceSource: Send + Sync {
+    /// Arm or verify the idle-threshold watch (for example Mutter's
+    /// `AddIdleWatch`). If this fails, the monitor falls back to logind or
+    /// session lock state even when `idle_time_ms` can still be queried.
+    fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()>;
+
+    /// Current input idle time in milliseconds, or `None` when the desktop idle
+    /// monitor is unavailable (falling back to logind per barge#176).
+    fn idle_time_ms(&self) -> Option<u64>;
+
+    /// Arm the one-shot watch for the next user-input activity event.
+    fn arm_user_active_watch(&self) -> Result<()>;
+
+    /// Whether an active idle inhibitor (desktop session manager, user
+    /// logind `idle` block inhibitor, or macOS display assertion) is held.
+    fn is_idle_inhibited(&self) -> bool;
+}
+
+/// Events delivered to [`PresenceMonitor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceEvent {
+    /// The compositor's 5-minute idle threshold watch fired.
+    IdleThresholdReached,
+    /// The compositor's one-shot user-active watch fired.
+    UserActive,
+    /// Availability of the desktop idle monitor changed.
+    IdleMonitorAvailable(bool),
+    /// An idle inhibitor was added or removed.
+    InhibitorChanged(bool),
+    /// logind or desktop session state (`LockedHint`, `Active`, screen lock) changed.
+    SessionChanged(SessionState),
+    /// System emitted a sleep/wake notification (`starting = false` on wake).
+    PrepareForSleep {
+        starting: bool,
+        monotonic: Option<Duration>,
+    },
+    /// Re-sample idle time and inhibitor state (used on platforms without an
+    /// unprivileged user-active push signal).
+    Refresh,
+    /// Stop the helper loop cleanly.
+    Stop,
+}
+
+/// Read all `<user>.json` files in `dir` and classify `user_active`.
+///
+/// Any fresh file with `state == "active"` yields `Some(true)` with
+/// `UserActivitySource::PresenceFile`. If at least one fresh file is present
+/// and none are active (and no `.json` file is corrupt/unreadable), returns
+/// `Some(false)` with `UserActivitySource::PresenceFile`. Missing directories,
+/// empty directories, and stale-only directories return `Unknown`.
+pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserActivity {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return UserActivity::unknown(),
+    };
+    let max_age_ms = max_age_s.saturating_mul(1000);
+    let mut saw_fresh_inactive = false;
+    let mut saw_unreadable = false;
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            saw_unreadable = true;
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            saw_unreadable = true;
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        match read_presence_file(&entry.path()) {
+            Ok(doc) => {
+                if now_unix_ms.saturating_sub(doc.refreshed_at_unix_ms) > max_age_ms {
+                    continue;
+                }
+                match doc.state {
+                    PresenceState::Active => {
+                        return UserActivity {
+                            user_active: Some(true),
+                            source: UserActivitySource::PresenceFile,
+                        };
+                    }
+                    PresenceState::Idle | PresenceState::Locked => {
+                        saw_fresh_inactive = true;
+                    }
+                }
+            }
+            Err(_) => {
+                saw_unreadable = true;
+            }
+        }
+    }
+
+    if saw_unreadable {
+        UserActivity::unknown()
+    } else if saw_fresh_inactive {
+        UserActivity {
+            user_active: Some(false),
+            source: UserActivitySource::PresenceFile,
+        }
+    } else {
+        UserActivity::unknown()
+    }
+}
+
+fn read_presence_file(path: &Path) -> Result<PresenceDocument> {
+    let bytes = fs::read(path)
+        .map_err(|e| Error::new(format!("cannot read presence file {}: {e}", path.display())))?;
+    let doc: PresenceDocument = serde_json::from_slice(&bytes).map_err(|e| {
+        Error::new(format!(
+            "cannot parse presence file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if doc.schema != PRESENCE_SCHEMA {
+        return Err(Error::new(format!(
+            "presence file {} has schema {}, not {PRESENCE_SCHEMA}",
+            path.display(),
+            doc.schema
+        )));
+    }
+    if doc.source.trim().is_empty() {
+        return Err(Error::new(format!(
+            "presence file {} has empty source",
+            path.display()
+        )));
+    }
+    Ok(doc)
+}
+
+/// Write `document` atomically via a hidden sibling temp file and rename.
+///
+/// The file mode is set to `0o644` so a `barged` service account in the shared
+/// `1770` directory's group can read `<user>.json` regardless of umask or
+/// file GID.
+pub fn write_presence_atomic(path: &Path, document: &PresenceDocument) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut bytes = serde_json::to_vec_pretty(document)
+        .map_err(|e| Error::new(format!("cannot encode presence document: {e}")))?;
+    bytes.push(b'\n');
+
+    let suffix = barge_machine::auth::hex(
+        &barge_machine::auth::random(8)
+            .map_err(|e| Error::new(format!("cannot generate temp presence name: {e}")))?,
+    );
+    let temp = parent.join(format!(".tmp-{suffix}"));
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&temp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|e| {
+        Error::new(format!(
+            "cannot write presence file {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Stateful event-driven presence monitor that writes `output` only on
+/// state transitions and liveness heartbeats.
+pub struct PresenceMonitor {
+    output: PathBuf,
+    source: Arc<dyn PresenceSource>,
+    clock: Arc<dyn PresenceClock>,
+    heartbeat_interval: Duration,
+    refresh_interval: Option<Duration>,
+    session: SessionState,
+    idle_monitor_available: bool,
+    input_active: Option<bool>,
+    inhibited: bool,
+    in_resume_grace: bool,
+    resume: ResumeTracker,
+    latest_source: Option<&'static str>,
+    published: Option<PresenceDocument>,
+}
+
+impl std::fmt::Debug for PresenceMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresenceMonitor")
+            .field("output", &self.output)
+            .field("session", &self.session)
+            .field("idle_monitor_available", &self.idle_monitor_available)
+            .field("input_active", &self.input_active)
+            .field("inhibited", &self.inhibited)
+            .field("in_resume_grace", &self.in_resume_grace)
+            .field("latest_source", &self.latest_source)
+            .field("published", &self.published)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PresenceMonitor {
+    /// Create a monitor writing to `output`.
+    pub fn new(
+        output: impl Into<PathBuf>,
+        source: Arc<dyn PresenceSource>,
+        clock: Arc<dyn PresenceClock>,
+    ) -> Self {
+        Self {
+            output: output.into(),
+            source,
+            clock,
+            heartbeat_interval: PRESENCE_HEARTBEAT_INTERVAL,
+            refresh_interval: None,
+            session: SessionState::Unknown,
+            idle_monitor_available: false,
+            input_active: None,
+            inhibited: false,
+            in_resume_grace: false,
+            resume: ResumeTracker::default(),
+            latest_source: None,
+            published: None,
+        }
+    }
+
+    /// Override the liveness heartbeat interval (tests use shorter durations
+    /// with a fake clock).
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// Cap the wait interval when the active desktop session is idle or
+    /// inhibited on platforms without a user-active push signal (macOS).
+    pub fn with_refresh_interval(mut self, interval: Option<Duration>) -> Self {
+        self.refresh_interval = interval;
+        self
+    }
+
+    /// Sample initial desktop and session state and write the initial presence
+    /// file when the state is known.
+    pub fn init(&mut self, initial_session: SessionState) -> Result<()> {
+        self.session = initial_session;
+        self.inhibited = self.source.is_idle_inhibited();
+        self.arm_and_refresh_idle();
+        self.sync_file()
+    }
+
+    /// Apply one event from a watch or test injector, writing only if
+    /// the presence state changed.
+    pub fn handle_event(&mut self, event: PresenceEvent) -> Result<()> {
+        match event {
+            PresenceEvent::IdleThresholdReached => {
+                self.idle_monitor_available = true;
+                // The watch fired at its threshold; read the counter so the
+                // post-resume sequence advances with the same reading.
+                let idle_ms = self
+                    .source
+                    .idle_time_ms()
+                    .unwrap_or_else(|| self.idle_threshold_ms());
+                self.apply_idle_reading(idle_ms);
+            }
+            PresenceEvent::UserActive => {
+                self.idle_monitor_available = true;
+                // The watch fires on a reset at this instant, so an unreadable
+                // counter reads as zero.
+                let idle_ms = self.source.idle_time_ms().unwrap_or(0);
+                self.apply_idle_reading(idle_ms);
+            }
+            PresenceEvent::IdleMonitorAvailable(available) => {
+                if available {
+                    self.arm_and_refresh_idle();
+                } else {
+                    self.idle_monitor_available = false;
+                    self.input_active = None;
+                    self.in_resume_grace = false;
+                }
+            }
+            PresenceEvent::InhibitorChanged(inhibited) => {
+                self.inhibited = inhibited;
+            }
+            PresenceEvent::SessionChanged(next_session) => {
+                let entered_active_graphical = self.session != SessionState::ActiveGraphical
+                    && next_session == SessionState::ActiveGraphical;
+                self.session = next_session;
+                if entered_active_graphical {
+                    self.inhibited = self.source.is_idle_inhibited();
+                    if self.idle_monitor_available {
+                        self.refresh_from_idle_query();
+                    }
+                }
+            }
+            PresenceEvent::PrepareForSleep {
+                starting,
+                monotonic,
+            } => {
+                self.resume.observe_prepare_for_sleep(starting, monotonic);
+                if !starting {
+                    if monotonic.is_none() {
+                        self.input_active = None;
+                        self.in_resume_grace = false;
+                    } else if self.idle_monitor_available {
+                        // No input can have followed the notice, so the resume is proven.
+                        self.enter_idle(true);
+                    }
+                }
+            }
+            PresenceEvent::Refresh => {
+                self.inhibited = self.source.is_idle_inhibited();
+                if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
+                    self.refresh_from_idle_query();
+                }
+            }
+            PresenceEvent::Stop => return Ok(()),
+        }
+        self.sync_file()
+    }
+
+    /// Refresh `refreshed_at_unix_ms` (and flush any in-memory source change)
+    /// when at least `heartbeat_interval` has elapsed since the last write.
+    pub fn tick_heartbeat(&mut self) -> Result<()> {
+        let Some(current) = self.published.as_mut() else {
+            return Ok(());
+        };
+        let now = self.clock.now_unix_ms();
+        let interval_ms = u64::try_from(self.heartbeat_interval.as_millis()).unwrap_or(u64::MAX);
+        if now.saturating_sub(current.refreshed_at_unix_ms) >= interval_ms {
+            current.refreshed_at_unix_ms = now;
+            if let Some(source) = self.latest_source {
+                current.source = source.to_string();
+            }
+            write_presence_atomic(&self.output, current)?;
+        }
+        Ok(())
+    }
+
+    /// Time remaining until the next liveness heartbeat.
+    pub fn next_heartbeat_wait(&self) -> Duration {
+        let Some(current) = self.published.as_ref() else {
+            return self.heartbeat_interval;
+        };
+        let elapsed_ms = self
+            .clock
+            .now_unix_ms()
+            .saturating_sub(current.refreshed_at_unix_ms);
+        self.heartbeat_interval
+            .saturating_sub(Duration::from_millis(elapsed_ms))
+    }
+
+    /// Remove the presence file on clean exit so `barged` immediately observes
+    /// unknown instead of waiting for `max_age_s`.
+    pub fn cleanup(&mut self) -> Result<()> {
+        self.published = None;
+        self.latest_source = None;
+        match fs::remove_file(&self.output) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::new(format!(
+                "cannot remove presence file {}: {e}",
+                self.output.display()
+            ))),
+        }
+    }
+
+    /// Block on `rx`, waking on events, the heartbeat deadline, or (when
+    /// configured on platforms without user-active push watches) the next
+    /// idle/refresh deadline.
+    pub fn run_loop(&mut self, rx: &mpsc::Receiver<PresenceEvent>) -> Result<()> {
+        loop {
+            let (wait, refresh_on_timeout) = self.next_wait();
+            match rx.recv_timeout(wait) {
+                Ok(PresenceEvent::Stop) => break,
+                Ok(event) => self.handle_event(event)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if refresh_on_timeout {
+                        self.handle_event(PresenceEvent::Refresh)?;
+                    }
+                    self.tick_heartbeat()?;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.cleanup()
+    }
+
+    /// Last written presence document, if any.
+    pub fn published(&self) -> Option<&PresenceDocument> {
+        self.published.as_ref()
+    }
+
+    fn next_wait(&self) -> (Duration, bool) {
+        let heartbeat = self.next_heartbeat_wait();
+        let Some(refresh_cap) = self.refresh_interval else {
+            return (heartbeat, false);
+        };
+        if self.session != SessionState::ActiveGraphical || !self.idle_monitor_available {
+            return (heartbeat, false);
+        }
+        let target = if self.input_active == Some(true) && !self.inhibited {
+            let remaining_ms = self
+                .source
+                .idle_time_ms()
+                .map_or(0, |idle| self.idle_threshold_ms().saturating_sub(idle));
+            Duration::from_millis(remaining_ms).max(Duration::from_secs(1))
+        } else {
+            refresh_cap
+        };
+        if target < heartbeat {
+            (target, true)
+        } else {
+            (heartbeat, true)
+        }
+    }
+
+    fn arm_and_refresh_idle(&mut self) {
+        if self
+            .source
+            .arm_idle_watch(self.idle_threshold_ms())
+            .is_err()
+        {
+            self.idle_monitor_available = false;
+            self.input_active = None;
+            self.in_resume_grace = false;
+            return;
+        }
+        self.refresh_from_idle_query();
+    }
+
+    fn refresh_from_idle_query(&mut self) {
+        let Some(idle_ms) = self.source.idle_time_ms() else {
+            self.idle_monitor_available = false;
+            self.input_active = None;
+            self.in_resume_grace = false;
+            return;
+        };
+        self.idle_monitor_available = true;
+        self.apply_idle_reading(idle_ms);
+    }
+
+    /// The idle threshold for the next idle transition: the post-resume bound
+    /// while a resume awaits its first idle transition, otherwise five minutes.
+    fn idle_threshold_ms(&self) -> u64 {
+        self.resume.idle_threshold_ms()
+    }
+
+    /// Advance the post-resume sequence with one reading of the idle counter
+    /// and apply what it says: proven resume is idle at once, a resume still
+    /// awaiting its first idle transition is active until that transition, and
+    /// otherwise the five-minute rule applies.
+    fn apply_idle_reading(&mut self, idle_ms: u64) {
+        let reading = match self.clock.monotonic() {
+            Some(now) => self.resume.reading(now, idle_ms),
+            None => ResumeReading::Unknown,
+        };
+        match reading {
+            ResumeReading::Unknown => {
+                self.input_active = None;
+                self.in_resume_grace = false;
+            }
+            ResumeReading::Proven => self.enter_idle(true),
+            ResumeReading::Idle => self.enter_idle(false),
+            ResumeReading::AwaitingIdle => self.enter_active(),
+            ResumeReading::Ordinary => {
+                if idle_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
+                    self.enter_idle(false);
+                } else {
+                    self.enter_active();
+                }
+            }
+        }
+    }
+
+    /// Record idle and watch for the next user input.
+    fn enter_idle(&mut self, resume_grace: bool) {
+        self.input_active = Some(false);
+        self.in_resume_grace = resume_grace;
+        if self.source.arm_user_active_watch().is_err() {
+            self.idle_monitor_available = false;
+            self.input_active = None;
+            self.in_resume_grace = false;
+        }
+    }
+
+    /// Record activity and hold the idle watch at the current threshold. Holding
+    /// an unchanged threshold is a no-op, so repeated reads register nothing new.
+    fn enter_active(&mut self) {
+        self.input_active = Some(true);
+        self.in_resume_grace = false;
+        if self
+            .source
+            .arm_idle_watch(self.idle_threshold_ms())
+            .is_err()
+        {
+            self.idle_monitor_available = false;
+            self.input_active = None;
+        }
+    }
+
+    fn desired_presence(&self) -> Option<(PresenceState, &'static str)> {
+        match self.session {
+            SessionState::Locked => Some((PresenceState::Locked, SOURCE_LOGIND)),
+            SessionState::Inactive => Some((PresenceState::Idle, SOURCE_LOGIND)),
+            SessionState::Unknown => None,
+            SessionState::ActiveGraphical => {
+                if self.inhibited {
+                    return Some((PresenceState::Active, SOURCE_INHIBITOR));
+                }
+                if !self.idle_monitor_available {
+                    return None;
+                }
+                match self.input_active {
+                    Some(true) => Some((PresenceState::Active, SOURCE_IDLE_MONITOR)),
+                    Some(false) => {
+                        let source = if self.in_resume_grace {
+                            SOURCE_RESUME_GRACE
+                        } else {
+                            SOURCE_IDLE_MONITOR
+                        };
+                        Some((PresenceState::Idle, source))
+                    }
+                    None => None,
+                }
+            }
+        }
+    }
+
+    fn sync_file(&mut self) -> Result<()> {
+        let Some((state, source)) = self.desired_presence() else {
+            self.latest_source = None;
+            if self.published.is_some() {
+                self.cleanup()?;
+            }
+            return Ok(());
+        };
+        self.latest_source = Some(source);
+        if self
+            .published
+            .as_ref()
+            .is_some_and(|doc| doc.state == state)
+        {
+            return Ok(());
+        }
+        let now = self.clock.now_unix_ms();
+        let doc = PresenceDocument {
+            schema: PRESENCE_SCHEMA.to_string(),
+            state,
+            since_unix_ms: now,
+            refreshed_at_unix_ms: now,
+            source: source.to_string(),
+        };
+        write_presence_atomic(&self.output, &doc)?;
+        self.published = Some(doc);
+        Ok(())
+    }
+}
+
+/// Run `barged presence --output <path>` on this platform until `stop_rx`
+/// triggers or the event source disconnects.
+#[cfg(target_os = "linux")]
+pub fn run_presence_helper(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
+    linux::run(output, stop_rx)
+}
+
+/// Run `barged presence --output <path>` in the desktop user's macOS GUI
+/// session until `stop_rx` triggers.
+#[cfg(target_os = "macos")]
+pub fn run_presence_helper(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
+    macos::run(output, stop_rx)
+}
+
+/// Other platforms are not supported.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn run_presence_helper(_output: &Path, _stop_rx: mpsc::Receiver<()>) -> Result<()> {
+    Err(Error::new(format!(
+        "barged presence helper requires Linux or macOS; {} is not supported",
+        std::env::consts::OS
+    )))
+}
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(test)]
+mod tests;
