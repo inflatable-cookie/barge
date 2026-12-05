@@ -215,6 +215,74 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
     }
 }
 
+/// Run the configured host-side stop command with a bounded wait.
+pub fn stop_configured(machine: &Machine) -> Result<()> {
+    let argv = machine
+        .stop_command()
+        .ok_or_else(|| Error::usage("stop command is not configured"))?;
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe in the child.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    let mut child = command.spawn().map_err(|error| {
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "cannot start stop command for {:?}: {error}",
+                machine.name()
+            ),
+        )
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("stop command for {:?} exited with {status}", machine.name()),
+                ))
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::new(ErrorKind::Io, "stop command timed out"));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("cannot read stop command status: {error}"),
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

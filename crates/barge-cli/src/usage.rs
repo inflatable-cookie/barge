@@ -83,10 +83,13 @@ usage: barge machine <command>
   machine add --name N --hostname H [--mac MAC] [--tailscale-name N]
     [--broadcast IPv4] [--port PORT] [--daemon-port PORT]
     [--wake-command '<json argv>'] [--wake-timeout SECONDS]
+    [--stop-command '<json argv>'] [--idle-stop-s SECONDS]
   machine set <name> [--hostname H] [--mac MAC] [--tailscale-name N]
     [--wake-command '<json argv>' | --no-wake-command]
     [--wake-timeout SECONDS | --no-wake-timeout]
-  machine list | remove <name> | wake <name>
+    [--stop-command '<json argv>' | --clear-stop-command]
+    [--idle-stop-s SECONDS | --clear-idle-stop]
+  machine list | remove <name> | wake <name> | stop <name>
   machine pair <name> [--client-name N] | unpair <name>
   machine clients <name> | revoke <name> <client-id>
   machine status <name>                   what barged on that machine reports
@@ -119,6 +122,8 @@ const VALUELESS_OPTIONS: &[&str] = &[
     "apply",
     "bytes",
     "check",
+    "clear-stop-command",
+    "clear-idle-stop",
     "confirm-stopped",
     "dry-run",
     "h",

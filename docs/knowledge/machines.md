@@ -83,6 +83,12 @@ barge machine set barge-display --wake-timeout 150
 The registry stores it as `wake_timeout_s: integer?`, and
 `machine status --json` includes it as `wake_timeout_s` (null when unset).
 
+## VM stop commands
+
+A machine may set `stop_command` to a JSON argv array and `idle_stop_s` to 60–86400 seconds. The interval is ignored without a stop command. Set these with `barge machine set NAME --stop-command '["tart","stop","NAME"]' --idle-stop-s 3600`; clear them with `--clear-stop-command` and `--clear-idle-stop`. `barge machine stop NAME` runs the command on demand. Commands run directly, with only PATH and HOME, and must finish within 30 seconds.
+
+The app uses best-effort host-side idle detection: it counts continuously observed idle time while a machine is reachable and awake, with no reported active runs, post-run keep-awake window, pending action, or manual presence override or hold. Busy or unreachable observations reset the timer. Immediately before stopping, the app polls again and abandons the stop if the machine is busy or unreachable. This is not atomic: a run can start after the check. Older daemons omit the active run count, so an active run may be undetectable even during the check; their other reported safeguards still apply. A failed stop is retried no more than once per minute. Automatic stopping only runs while the app is running.
+
 ## Editing a registered machine
 
 Use `barge machine set <name>` to change selected connection or wake fields

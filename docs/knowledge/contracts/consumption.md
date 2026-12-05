@@ -108,6 +108,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine/1` | `machine: machine` | machine add |
 | `barge.machine-list/1` | `machines: [machine]` | machine list |
 | `barge.machine-removed/1` | `removed: machine` | machine remove |
+| `barge.machine-stop/1` | `machine_name: string` | machine stop |
 | `barge.machine-wake/2` | `machine_name: string`, `method: string`, `destination: string?`, `bytes_sent: int?` | machine wake; destination and bytes are null for a configured command |
 | `barge.machine-paired/1` | `machine_name: string`, `client_id: string` | machine pair |
 | `barge.machine-unpaired/1` | `machine_name: string` | machine unpair |
@@ -332,10 +333,10 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `move-layout` | `class: string`, `before: placement`, `after: placement` |
 | `move-area` | `before: area-record`, `after: area-record` |
 | `area-record` | `schema: string`, `namespace: string`, `name: string`, `volume: string`, `folder?: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool` |
-| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int` |
+| `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int`, `stop_command?: [string]`, `idle_stop_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |

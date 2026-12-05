@@ -76,6 +76,8 @@ export interface MachineView {
   platform: string | null;
   display_only: boolean;
   presence_supported: boolean;
+  stop_command?: string[] | null;
+  idle_stop_s?: number | null;
   name: string;
   hostname: string;
   mac: string;

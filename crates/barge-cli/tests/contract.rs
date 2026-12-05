@@ -824,6 +824,14 @@ fn every_documented_success_document_matches_its_commands_output() {
     assert!(unpaired.status.success(), "{}", stderr(&unpaired));
     parse_document(&unpaired);
     parse_document(&fixture.json(&["machine", "wake", "pc"]));
+    parse_document(&fixture.json(&[
+        "machine",
+        "set",
+        "pc",
+        "--stop-command",
+        r#"["/usr/bin/true"]"#,
+    ]));
+    parse_document(&fixture.json(&["machine", "stop", "pc"]));
     parse_document(&fixture.json(&["machine", "status", "pc"]));
     parse_document(&fixture.json(&[
         "machine",

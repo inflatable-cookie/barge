@@ -72,7 +72,8 @@ compile_error!("barge-machine requires Unix");
 
 use std::net::Ipv4Addr;
 pub use wol::{
-    magic_packet, parse_mac, wake, wake_configured, DatagramSender, UdpSender, WakeResult,
+    magic_packet, parse_mac, stop_configured, wake, wake_configured, DatagramSender, UdpSender,
+    WakeResult,
 };
 
 /// The schema of `machines.json`.
@@ -532,6 +533,75 @@ mod tests {
             "a stored record is not operator input; the CLI must exit 3, not 2"
         );
         assert!(error.message().contains(NAME_RULE), "{error}");
+    }
+
+    #[test]
+    fn stop_settings_validate_and_round_trip() {
+        let machine = Machine::new_without_mac("vm", "vm.local")
+            .unwrap()
+            .with_stop_command(Some(vec!["tart".into(), "stop".into(), "vm".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let value = serde_json::to_string(&machine).unwrap();
+        let decoded: Machine = serde_json::from_str(&value).unwrap();
+        assert_eq!(machine, decoded);
+        for argv in [
+            vec![],
+            vec![String::new()],
+            vec!["ok".into(), "a\0b".into()],
+        ] {
+            assert!(machine.clone().with_stop_command(Some(argv)).is_err());
+        }
+        for seconds in [0, 59, 86_401] {
+            assert!(machine.clone().with_idle_stop_s(Some(seconds)).is_err());
+        }
+    }
+
+    #[test]
+    fn stop_settings_on_disk_are_validated() {
+        let (temp, registry) = registry();
+        for fields in [
+            r#""stop_command":[]"#,
+            r#""stop_command":["ok","a\u0000b"]"#,
+            r#""idle_stop_s":59"#,
+            r#""idle_stop_s":86401"#,
+        ] {
+            let bytes = document("pc", "00:11:22:33:44:ff").replace(
+                "\"daemon_port\":9777",
+                &format!("\"daemon_port\":9777,{fields}"),
+            );
+            write_document(&temp, &bytes);
+            assert_eq!(registry.list().unwrap_err().kind(), ErrorKind::UnknownState);
+        }
+        let machine = Machine::new_without_mac("vm", "localhost")
+            .unwrap()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let clean = TempDir::new("machine-stop-roundtrip").unwrap();
+        let clean_registry = Registry::open(clean.path()).unwrap();
+        clean_registry.add(machine.clone()).unwrap();
+        assert_eq!(clean_registry.get("vm").unwrap(), machine);
+    }
+
+    #[test]
+    fn stop_command_reports_success_and_errors() {
+        let machine = Machine::new_without_mac("vm", "vm.local").unwrap();
+        assert_eq!(
+            stop_configured(&machine).unwrap_err().kind(),
+            ErrorKind::Usage
+        );
+        let ok = machine
+            .clone()
+            .with_stop_command(Some(vec!["/usr/bin/true".into()]))
+            .unwrap();
+        stop_configured(&ok).unwrap();
+        let bad = machine
+            .with_stop_command(Some(vec!["/usr/bin/false".into()]))
+            .unwrap();
+        assert_eq!(stop_configured(&bad).unwrap_err().kind(), ErrorKind::Io);
     }
 
     #[test]

@@ -147,6 +147,9 @@ pub struct State {
     /// Operator labels, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Number of active runs, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runs: Option<u32>,
     /// Whether the daemon has a power backend, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_supported: Option<bool>,
@@ -186,6 +189,7 @@ impl State {
             run_image: None,
             mode: None,
             labels: Vec::new(),
+            active_runs: None,
             power_supported: None,
             sealing_public_key: None,
             keep_awake_until_unix_ms: None,
@@ -1244,6 +1248,24 @@ impl RunLogResponse {
 mod tests {
     use super::*;
     use barge::run::{OutputStatus, RunOutcome};
+
+    #[test]
+    fn active_run_count_is_additive() {
+        let old = r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"m1"}"#;
+        let mut state: State = serde_json::from_str(old).unwrap();
+        assert_eq!(state.active_runs, None);
+        assert!(serde_json::to_value(&state)
+            .unwrap()
+            .get("active_runs")
+            .is_none());
+        state.active_runs = Some(2);
+        assert_eq!(
+            serde_json::from_value::<State>(serde_json::to_value(state).unwrap())
+                .unwrap()
+                .active_runs,
+            Some(2)
+        );
+    }
 
     #[test]
     fn older_machine_load_defaults_to_automatic_presence() {

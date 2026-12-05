@@ -35,6 +35,8 @@ pub struct MachineView {
     pub platform: Option<String>,
     pub display_only: bool,
     pub presence_supported: bool,
+    pub stop_command: Option<Vec<String>>,
+    pub idle_stop_s: Option<u64>,
     pub hostname: String,
     pub mac: String,
     pub mode: &'static str,
@@ -158,6 +160,8 @@ struct Entry {
     action: Option<LastAction>,
     /// Set while a click is being sent: the state shows its wait at once.
     sending: bool,
+    idle_since_unix_ms: Option<u64>,
+    last_stop_attempt_ms: Option<u64>,
     /// The action that click replaced, put back if the send is refused.
     replaced: Option<LastAction>,
 }
@@ -175,6 +179,8 @@ impl Entry {
             last_poll_started_at: None,
             action: None,
             sending: false,
+            idle_since_unix_ms: None,
+            last_stop_attempt_ms: None,
             replaced: None,
         }
     }
@@ -188,10 +194,27 @@ impl Entry {
             seen_at_ms: self.seen_at,
             last_action: self.action,
         };
-        let status = machine.wake_timeout_s().map_or_else(
+        let mut status = machine.wake_timeout_s().map_or_else(
             || machine_state::status(&input),
             |seconds| machine_state::status_with_wake_timeout(&input, seconds * 1000),
         );
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.power_supported == Some(false))
+        {
+            status.offers.retain(|offer| {
+                !matches!(
+                    offer,
+                    machine_state::Offer::Sleep
+                        | machine_state::Offer::Restart
+                        | machine_state::Offer::Shutdown
+                )
+            });
+            if machine.stop_command().is_some() && status.phase == machine_state::Phase::Awake {
+                status.offers.push(machine_state::Offer::Shutdown);
+            }
+        }
         let local_deadline = |deadline: u64| {
             self.state.as_ref().map(|state| {
                 self.seen_at
@@ -202,6 +225,8 @@ impl Entry {
         let load = self.state.as_ref().and_then(|state| state.load.as_ref());
         MachineView {
             name: machine.name().to_owned(),
+            stop_command: machine.stop_command().map(<[String]>::to_vec),
+            idle_stop_s: machine.idle_stop_s(),
             kind: if machine.wake_command().is_some() {
                 "vm"
             } else {
@@ -283,6 +308,11 @@ impl Observations {
                 Some(index) => previous.swap_remove(index),
                 None => Entry::unseen(machine.clone(), lan),
             };
+            if entry.machine.stop_command() != machine.stop_command()
+                || entry.machine.idle_stop_s() != machine.idle_stop_s()
+            {
+                entry.idle_since_unix_ms = None;
+            }
             entry.machine = machine;
             entry.lan = lan;
             self.entries.push(entry);
@@ -310,6 +340,11 @@ impl Observations {
                 continue;
             }
             entry.last_poll_started_at = Some(poll.started_at_ms);
+            if entry.machine.stop_command() != poll.machine.stop_command()
+                || entry.machine.idle_stop_s() != poll.machine.idle_stop_s()
+            {
+                entry.idle_since_unix_ms = None;
+            }
             entry.machine = poll.machine;
             entry.lan = poll.lan;
             entry.path = poll.path;
@@ -343,8 +378,117 @@ impl Observations {
                 entry.sending = false;
                 entry.replaced = None;
             }
+            let view = entry.view(poll.started_at_ms);
+            let idle = entry.machine.stop_command().is_some()
+                && entry.machine.idle_stop_s().is_some()
+                && view.status.phase == machine_state::Phase::Awake
+                && !view.status.waiting
+                && !entry.sending
+                && entry.state.as_ref().is_some_and(|state| {
+                    state.pending.is_none() && state.active_runs.unwrap_or(0) == 0
+                })
+                && view
+                    .keep_awake_until_unix_ms
+                    .is_none_or(|deadline| deadline <= poll.started_at_ms)
+                && !(view.presence_override
+                    && view
+                        .presence_override_expires_at_unix_ms
+                        .is_none_or(|deadline| deadline > poll.started_at_ms))
+                && view
+                    .presence_hold_until_unix_ms
+                    .is_none_or(|deadline| deadline <= poll.started_at_ms);
+            if idle {
+                entry.idle_since_unix_ms.get_or_insert(poll.started_at_ms);
+            } else {
+                entry.idle_since_unix_ms = None;
+            }
             self.entries.push(entry);
         }
+    }
+
+    /// Apply a fresh pre-stop poll without replacing unrelated observations.
+    /// A concurrent action, registry edit or newer poll invalidates the claim.
+    fn confirm_idle_stop(&mut self, poll: Poll, claimed: &Machine) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.machine.name() == claimed.name())
+        else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        if entry.machine != *claimed
+            || poll.machine != *claimed
+            || entry.sending
+            || entry
+                .last_poll_started_at
+                .is_some_and(|seen| seen > poll.started_at_ms)
+            || entry
+                .action
+                .is_some_and(|action| action.sent_at_ms >= poll.started_at_ms)
+            || entry.idle_since_unix_ms.is_none()
+        {
+            entry.idle_since_unix_ms = None;
+            return false;
+        }
+        let mut single = Observations {
+            entries: vec![self.entries.remove(index)],
+        };
+        single.apply(vec![poll]);
+        let Some(entry) = single.entries.pop() else {
+            return false;
+        };
+        let ready = entry.idle_since_unix_ms.is_some_and(|since| {
+            entry.machine.idle_stop_s().is_some_and(|seconds| {
+                entry
+                    .seen_at
+                    .is_some_and(|seen| seen.saturating_sub(since) >= seconds * 1000)
+            })
+        });
+        self.entries.insert(index, entry);
+        ready
+    }
+
+    fn reset_idle_stop(&mut self, name: &str) {
+        if let Some(entry) = self.entry_mut(name) {
+            entry.idle_since_unix_ms = None;
+        }
+    }
+
+    /// Whether the last observation advertises no daemon power backend.
+    pub fn uses_host_stop(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.machine.name() == name)
+            .is_some_and(|entry| {
+                entry.machine.stop_command().is_some()
+                    && entry.reachable
+                    && entry
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.power_supported == Some(false))
+            })
+    }
+
+    /// Claim due stop attempts before releasing the lock for subprocesses.
+    pub fn take_idle_stops(&mut self, now: u64) -> Vec<Machine> {
+        let mut due = Vec::new();
+        for entry in &mut self.entries {
+            if let (Some(since), Some(seconds)) =
+                (entry.idle_since_unix_ms, entry.machine.idle_stop_s())
+            {
+                if entry.machine.stop_command().is_some()
+                    && now.saturating_sub(since) >= seconds * 1000
+                    && entry
+                        .last_stop_attempt_ms
+                        .is_none_or(|last| now.saturating_sub(last) >= 60_000)
+                {
+                    entry.last_stop_attempt_ms = Some(now);
+                    due.push(entry.machine.clone());
+                }
+            }
+        }
+        due
     }
 
     /// Record the action a click sends before the daemon answers, so the window
@@ -352,6 +496,7 @@ impl Observations {
     /// [`Self::sent`] keeps the daemon's own time; [`Self::refused`] puts it back.
     pub fn begin(&mut self, name: &str, action: LastAction) {
         if let Some(entry) = self.entry_mut(name) {
+            entry.idle_since_unix_ms = None;
             entry.replaced = entry.action;
             entry.sending = true;
             entry.action = Some(action);
@@ -428,6 +573,43 @@ fn enrich_targets(views: &mut [MachineView], targets: Option<&barge::run::RunTar
                 view.platform = Some(target.platform().to_owned());
                 view.display_only = target.display_only();
             }
+        }
+    }
+}
+
+/// Recheck the daemon immediately before an automatic host-side stop.
+/// This reduces, but cannot eliminate, the race with a newly starting run.
+pub fn recheck_idle_stop(observations: &Mutex<Observations>, claimed: &Machine) -> bool {
+    let started_at_ms = now_ms();
+    let poll = (|| {
+        let registry = Registry::discover().map_err(|error| error.to_string())?;
+        let machine = registry
+            .get(claimed.name())
+            .map_err(|error| error.to_string())?;
+        let lan = matches!(registry.key(machine.name()), Ok(Some(_)));
+        let reached = link(&registry, &machine)
+            .and_then(|routes| routes.run(DaemonClient::state_with_runs_and_power))
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(Poll {
+            machine,
+            lan,
+            path: Some(reached.path),
+            started_at_ms,
+            result: Ok(reached.value),
+        })
+    })();
+    let Ok(mut store) = observations.lock() else {
+        return false;
+    };
+    match poll {
+        Ok(poll) => store.confirm_idle_stop(poll, claimed),
+        Err(error) => {
+            eprintln!(
+                "barge: could not recheck idle machine {}: {error}",
+                claimed.name()
+            );
+            store.reset_idle_stop(claimed.name());
+            false
         }
     }
 }
@@ -539,7 +721,7 @@ pub fn refresh_registry_with(
                     let lan = matches!(&key, Ok(Some(_)));
                     let (result, path, machine_pending) = match key
                         .and_then(|_| link(registry, machine))
-                        .map(|routes| routes.run(DaemonClient::state_with_load_and_power))
+                        .map(|routes| routes.run(DaemonClient::state_with_runs_and_power))
                     {
                         Ok(Ok(reached)) => {
                             // Pairing requests are a LAN act, so they are read only over the LAN.
@@ -970,6 +1152,112 @@ mod tests {
     }
 
     #[test]
+    fn idle_stop_resets_for_busy_offline_and_keep_awake_and_has_cooldown() {
+        let machine = pc()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let poll_vm = |at, result| Poll {
+            machine: machine.clone(),
+            lan: true,
+            path: None,
+            started_at_ms: at,
+            result,
+        };
+        let mut observations = Observations::default();
+        observations.apply(vec![poll_vm(T0, Ok(awake(T0)))]);
+        assert!(observations.take_idle_stops(T0 + 59_999).is_empty());
+        assert_eq!(observations.take_idle_stops(T0 + 60_000).len(), 1);
+        assert!(observations.take_idle_stops(T0 + 70_000).is_empty());
+        assert_eq!(observations.take_idle_stops(T0 + 120_000).len(), 1);
+        let mut busy = awake(T0 + 121_000);
+        busy.active_runs = Some(1);
+        observations.apply(vec![poll_vm(T0 + 121_000, Ok(busy))]);
+        assert!(observations.take_idle_stops(T0 + 190_000).is_empty());
+        observations.apply(vec![poll_vm(
+            T0 + 191_000,
+            Ok(awake(T0 + 191_000).with_keep_awake_until(Some(T0 + 250_000))),
+        )]);
+        assert!(observations.take_idle_stops(T0 + 260_000).is_empty());
+        observations.apply(vec![poll_vm(T0 + 261_000, Ok(awake(T0 + 261_000)))]);
+        observations.apply(vec![poll_vm(T0 + 280_000, Err("offline".into()))]);
+        observations.apply(vec![poll_vm(T0 + 300_000, Ok(awake(T0 + 300_000)))]);
+        assert!(observations.take_idle_stops(T0 + 359_999).is_empty());
+        assert_eq!(observations.take_idle_stops(T0 + 360_000).len(), 1);
+    }
+
+    #[test]
+    fn fresh_idle_stop_check_rejects_busy_offline_presence_and_actions() {
+        let machine = pc()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let vm_poll = |at, result| Poll {
+            machine: machine.clone(),
+            lan: true,
+            path: None,
+            started_at_ms: at,
+            result,
+        };
+        let cases = [
+            {
+                let mut state = awake(T0 + 60_000);
+                state.active_runs = Some(1);
+                Ok(state)
+            },
+            Ok(awake(T0 + 60_000).with_keep_awake_until(Some(T0 + 70_000))),
+            {
+                let mut state = awake(T0 + 60_000);
+                state.pending = Some(Pending {
+                    action: PowerActionKind::Sleep,
+                    deadline_unix_ms: T0 + 70_000,
+                });
+                Ok(state)
+            },
+            {
+                let mut state = awake(T0 + 60_000);
+                state.load = Some(barge_machine::MachineLoad {
+                    presence_override: true,
+                    ..Default::default()
+                });
+                Ok(state)
+            },
+            {
+                let mut state = awake(T0 + 60_000);
+                state.load = Some(barge_machine::MachineLoad {
+                    presence_hold: Some(barge_machine::PresenceHold {
+                        until_unix_ms: T0 + 70_000,
+                        reason: "work".into(),
+                        client: "client".into(),
+                    }),
+                    ..Default::default()
+                });
+                Ok(state)
+            },
+            Err("offline".into()),
+        ];
+        for result in cases {
+            let mut observations = Observations::default();
+            observations.apply(vec![vm_poll(T0, Ok(awake(T0)))]);
+            assert_eq!(observations.take_idle_stops(T0 + 60_000).len(), 1);
+            assert!(!observations.confirm_idle_stop(vm_poll(T0 + 60_000, result), &machine));
+            assert_eq!(observations.entries[0].idle_since_unix_ms, None);
+        }
+        let mut observations = Observations::default();
+        observations.apply(vec![vm_poll(T0, Ok(awake(T0)))]);
+        assert_eq!(observations.take_idle_stops(T0 + 60_000).len(), 1);
+        assert!(
+            observations.confirm_idle_stop(vm_poll(T0 + 60_000, Ok(awake(T0 + 60_000))), &machine)
+        );
+        observations.begin("pc", LastAction::wake(T0 + 61_000));
+        assert!(
+            !observations.confirm_idle_stop(vm_poll(T0 + 60_500, Ok(awake(T0 + 60_500))), &machine)
+        );
+    }
+
+    #[test]
     fn sync_lists_registered_machines_without_touching_the_network() {
         let temp = barge::testing::TempDir::new("app-machine-sync").unwrap();
         let registry = Registry::open(temp.child("state")).unwrap();
@@ -1160,7 +1448,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut stream).unwrap();
                 let text = String::from_utf8_lossy(&request);
-                let body = if text.starts_with("GET /v1/state?load=1&power=1 ") {
+                let body = if text.starts_with("GET /v1/state?load=1&runs=1&power=1 ") {
                     r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","load":{"user_active":false,"user_active_source":"idle_monitor","presence_override":true,"presence_override_expires_at_unix_ms":1800042}}"#
                 } else {
                     r#"{"schema":"barge.pair-pending/1","requests":[{"request_id":"req-1","client_name":"Steam Deck","code":"340092","created_at_unix_ms":100,"expires_at_unix_ms":120100}]}"#

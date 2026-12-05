@@ -17,7 +17,7 @@ use crate::args::{expect_no_positionals, Options};
 use crate::human;
 use crate::output::document;
 
-const VERBS: &str = "discover, add, set, list, remove, wake, pair, unpair, clients, revoke, status, hold, release, presence, sleep, restart, shutdown or cancel";
+const VERBS: &str = "discover, add, set, list, remove, wake, stop, pair, unpair, clients, revoke, status, hold, release, presence, sleep, restart, shutdown or cancel";
 const PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(125);
 
@@ -98,6 +98,7 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
         "set" => set(rest, json, env),
         "list" => list(rest, json, env),
         "remove" => remove(rest, json, env),
+        "stop" => stop(rest, json, env),
         "wake" => wake(rest, json, env),
         "pair" => pair(rest, json, env),
         "unpair" => unpair(rest, json, env),
@@ -115,6 +116,23 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
             "unknown machine command {other:?}; use {VERBS}"
         ))),
     }
+}
+
+fn stop<S: DatagramSender, B: MdnsBrowser>(
+    rest: &[String],
+    json: bool,
+    env: &Env<'_, S, B>,
+) -> Result<()> {
+    let options = Options::parse(rest, &[], &[])?;
+    let name = options.single("machine stop", "name")?;
+    let machine = (env.discover)()?.get(&name).map_err(machine_error)?;
+    barge_machine::stop_configured(&machine).map_err(machine_error)?;
+    if json {
+        document("barge.machine-stop/1", vec![("machine_name", json!(name))])?;
+    } else {
+        println!("stopped machine {name}");
+    }
+    Ok(())
 }
 
 fn presence<S: DatagramSender, B: MdnsBrowser>(
@@ -324,6 +342,8 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             "timeout",
             "wake-command",
             "wake-timeout",
+            "stop-command",
+            "idle-stop-s",
         ],
         &[],
     )?;
@@ -369,6 +389,23 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             .map_err(|_| Error::usage("--wake-timeout must be between 10 and 600 seconds"))?;
         machine = machine
             .with_wake_timeout_s(Some(seconds))
+            .map_err(machine_error)?;
+    }
+
+    if let Some(value) = options.get("stop-command") {
+        let argv = serde_json::from_str(&value).map_err(|e| {
+            Error::usage(format!("--stop-command must be a JSON string array: {e}"))
+        })?;
+        machine = machine
+            .with_stop_command(Some(argv))
+            .map_err(machine_error)?;
+    }
+    if let Some(value) = options.get("idle-stop-s") {
+        let seconds = value
+            .parse()
+            .map_err(|_| Error::usage("--idle-stop-s must be 60-86400"))?;
+        machine = machine
+            .with_idle_stop_s(Some(seconds))
             .map_err(machine_error)?;
     }
 
@@ -528,8 +565,15 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             "tailscale-name",
             "wake-command",
             "wake-timeout",
+            "stop-command",
+            "idle-stop-s",
         ],
-        &["no-wake-command", "no-wake-timeout"],
+        &[
+            "no-wake-command",
+            "no-wake-timeout",
+            "clear-stop-command",
+            "clear-idle-stop",
+        ],
     )?;
     let name = options.single("machine set", "name")?;
     let has_field = [
@@ -538,11 +582,15 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
         "tailscale-name",
         "wake-command",
         "wake-timeout",
+        "stop-command",
+        "idle-stop-s",
     ]
     .iter()
     .any(|field| options.get(field).is_some())
         || options.flag("no-wake-command")
-        || options.flag("no-wake-timeout");
+        || options.flag("no-wake-timeout")
+        || options.flag("clear-stop-command")
+        || options.flag("clear-idle-stop");
     if !has_field {
         return Err(Error::usage(
             "machine set needs at least one field to change",
@@ -568,6 +616,29 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             })
         })
         .transpose()?;
+    if options.get("stop-command").is_some() && options.flag("clear-stop-command")
+        || options.get("idle-stop-s").is_some() && options.flag("clear-idle-stop")
+    {
+        return Err(Error::usage("cannot set and clear the same field"));
+    }
+    let stop_command = options
+        .get("stop-command")
+        .map(|value| {
+            serde_json::from_str::<Vec<String>>(&value).map_err(|e| {
+                Error::usage(format!("--stop-command must be a JSON string array: {e}"))
+            })
+        })
+        .transpose()?;
+    let idle_stop = options
+        .get("idle-stop-s")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| Error::usage("--idle-stop-s must be 60-86400"))
+        })
+        .transpose()?;
+    let clear_stop = options.flag("clear-stop-command");
+    let clear_idle = options.flag("clear-idle-stop");
     let hostname = options.get("hostname");
     let mac = options.get("mac");
     let tailscale_name = options.get("tailscale-name");
@@ -606,6 +677,16 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
                 edited = edited.with_wake_timeout_s(Some(seconds))?;
             } else if no_wake_timeout {
                 edited = edited.with_wake_timeout_s(None)?;
+            }
+            if let Some(argv) = stop_command {
+                edited = edited.with_stop_command(Some(argv))?;
+            } else if clear_stop {
+                edited = edited.with_stop_command(None)?;
+            }
+            if let Some(seconds) = idle_stop {
+                edited = edited.with_idle_stop_s(Some(seconds))?;
+            } else if clear_idle {
+                edited = edited.with_idle_stop_s(None)?;
             }
             if edited.mac().is_none() && edited.wake_command().is_none() {
                 return Err(barge_machine::Error::usage(
@@ -1298,6 +1379,39 @@ mod tests {
 
     fn arguments(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    #[test]
+    fn configured_stop_can_be_set_invoked_and_cleared() {
+        let temp = TempDir::new("cli-machine-stop").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+        let run =
+            |args: &[&str]| machine_with(&arguments(args), false, &registry, &sender, &browser);
+        run(&[
+            "add",
+            "--name",
+            "vm",
+            "--hostname",
+            "localhost",
+            "--wake-command",
+            r#"["true"]"#,
+            "--stop-command",
+            r#"["/usr/bin/true"]"#,
+            "--idle-stop-s",
+            "60",
+        ])
+        .unwrap();
+        assert_eq!(registry.get("vm").unwrap().idle_stop_s(), Some(60));
+        run(&["stop", "vm"]).unwrap();
+        run(&["set", "vm", "--clear-stop-command", "--clear-idle-stop"]).unwrap();
+        assert!(registry.get("vm").unwrap().stop_command().is_none());
+        assert_eq!(
+            run(&["stop", "vm"]).unwrap_err().kind(),
+            barge::ErrorKind::Usage
+        );
+        assert!(run(&["set", "vm", "--idle-stop-s", "59"]).is_err());
     }
 
     #[test]

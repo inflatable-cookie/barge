@@ -550,6 +550,8 @@ import type { PairingState } from './PairDialog.svelte';
       <DetailItem presentation="simple" label="Kind" value={details.kind === "machine" ? "Physical machine" : details.vm_provider ? `${details.vm_provider} VM` : "Virtual machine"} />
       {#if details.platform}<DetailItem presentation="simple" label="Platform" value={details.platform} />{/if}
       <DetailItem presentation="simple" label="Wake method" value={details.kind === "vm" ? "Command" : "Wake-on-LAN"} />
+      {#if details.stop_command}<DetailItem presentation="simple" label="Stop command" value={JSON.stringify(details.stop_command)} />{/if}
+      {#if details.idle_stop_s != null}<DetailItem presentation="simple" label="Stop after idle" value={`${details.idle_stop_s} seconds`} />{/if}
       <DetailItem presentation="simple" label="Connection" value={details.mode === "lan" ? "LAN" : "Tailscale"} />
       <DetailItem presentation="simple" label="Address" value={details.address} />
       <DetailItem presentation="simple" label="Port" value={String(details.daemon_port)} />

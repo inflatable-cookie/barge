@@ -139,6 +139,8 @@ A registered volume may use `root_dir = ""`, with class folders such as
 `builds/oxide/pool` and `builds/oxide/outputs`; Nucleus's former `queue/` is
 gone. The class layout is defined in [resources](resources.md#layout).
 
+`barge machine stop` runs a registered machine's configured host-side stop command. The app owns idle observation and automatic stop decisions; the machine library owns command execution and validation.
+
 ## Library surface
 
 Storage declarations, areas, pins, roots, holds, trash, space policy and scratch
@@ -433,7 +435,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
   ([resources](resources.md#reaching-tools-and-agents-without-coupling));
 - `move --plan | --apply [--retarget-unrecorded]`;
 - `doctor`;
-- `machine discover | add | set | list | remove | wake | pair | unpair | clients | revoke | status | presence hold|release|allow|auto | sleep | restart | shutdown | cancel`
+- `machine discover | add | set | list | remove | wake | stop | pair | unpair | clients | revoke | status | hold | release | presence hold|release|allow|auto | sleep | restart | shutdown | cancel`
   ([machines](machines.md)).
 
 `--json` prints one document with a top-level `schema` field
