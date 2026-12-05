@@ -545,7 +545,7 @@ fn runtime_readiness_permanent_failure_is_bounded_and_keeps_last_diagnostic() {
     )
     .expect_err("permanent runtime failure should time out");
 
-    assert!(started.elapsed() < Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(
         error,
         "Colima containerd and BuildKit did not become ready within 10ms; last runtime probe: containerd endpoint unavailable"

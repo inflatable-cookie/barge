@@ -249,13 +249,24 @@ mod tests {
             .unwrap()
     }
 
+    fn wait_for_file(path: &std::path::Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(path).unwrap()
+    }
+
     #[test]
     fn wake_command_starts_in_its_own_session() {
         let temp = tempfile::tempdir().unwrap();
         let script_path = temp.path().join("session");
         let output_path = temp.path().join("session.txt");
         // macOS calls the session-ID field `sess`; procps accepts it on Linux too.
-        script(&script_path, "/bin/ps -o pgid=,sess= -p \"$$\" > \"$1\"");
+        script(
+            &script_path,
+            "/bin/ps -o pgid=,sess= -p \"$$\" > \"$1.tmp\" && /bin/mv \"$1.tmp\" \"$1\"",
+        );
         let machine = configured_machine(vec![
             script_path.to_string_lossy().into_owned(),
             output_path.to_string_lossy().into_owned(),
@@ -266,7 +277,7 @@ mod tests {
             WakeResult::Command
         );
 
-        let child_output = std::fs::read_to_string(output_path).unwrap();
+        let child_output = wait_for_file(&output_path, Duration::from_secs(5));
         let child_pgid = process_group(&child_output);
         let current_pid = std::process::id().to_string();
         let current_output = std::process::Command::new("/bin/ps")
@@ -300,7 +311,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let script_path = temp.path().join("environment");
         let output_path = temp.path().join("environment.txt");
-        script(&script_path, "/usr/bin/env > \"$1\"");
+        script(
+            &script_path,
+            "/usr/bin/env > \"$1.tmp\" && /bin/mv \"$1.tmp\" \"$1\"",
+        );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -315,7 +329,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let environment = std::fs::read_to_string(output_path).unwrap();
+        let environment = wait_for_file(&output_path, Duration::from_secs(5));
         assert!(environment.lines().any(|line| line.starts_with("PATH=")));
         assert!(environment.lines().any(|line| line.starts_with("HOME=")));
         for variable in [
@@ -341,7 +355,7 @@ mod tests {
         let completed = temp.path().join("completed");
         script(
             &script_path,
-            "printf started > \"$1\"\nsleep 2\nprintf completed > \"$2\"",
+            "printf started > \"$1.tmp\" && /bin/mv \"$1.tmp\" \"$1\"\nsleep 2\nprintf completed > \"$2.tmp\" && /bin/mv \"$2.tmp\" \"$2\"",
         );
         let machine = configured_machine(vec![
             script_path.display().to_string(),
@@ -353,12 +367,11 @@ mod tests {
             wake_configured(&machine, &UnexpectedSender).unwrap(),
             WakeResult::Command
         );
-        assert_eq!(std::fs::read_to_string(&started).unwrap(), "started");
-        let deadline = Instant::now() + Duration::from_secs(4);
-        while !completed.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(std::fs::read_to_string(completed).unwrap(), "completed");
+        assert_eq!(wait_for_file(&started, Duration::from_secs(5)), "started");
+        assert_eq!(
+            wait_for_file(&completed, Duration::from_secs(6)),
+            "completed"
+        );
     }
 
     #[test]

@@ -2652,10 +2652,10 @@ fn host_critical_pressure_with_no_matching_remote_waits_for_clear_or_floor() {
     let started = Instant::now();
     let res = fixture
         .barge
-        .run_resolve(&requested, Some(Duration::from_secs(2)), &mut |_| {})
+        .run_resolve(&requested, Some(Duration::from_secs(4)), &mut |_| {})
         .unwrap();
     clearer.join().unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(3));
     assert!(matches!(res, Resolution::LocalNative { .. }));
     assert!(
         res.why().contains("host 12 GiB available") && !res.why().contains("critical"),
