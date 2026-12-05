@@ -564,7 +564,7 @@ fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
         let opted_in = client.state_with_runs().unwrap();
         assert_eq!(opted_in.max_services, Some(1));
         assert_eq!(opted_in.services.len(), 1);
-        assert_eq!(opted_in.active_runs, Some(0));
+        assert_eq!(opted_in.active_runs, Some(1));
 
         // A service cannot win a second service slot, but a batch for the
         // very same repo and slot can start while it is running.

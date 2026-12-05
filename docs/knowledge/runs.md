@@ -677,8 +677,12 @@ When the initiating client disconnects, further on-demand Git credentials are
 unavailable. The daemon's [run trust and execution limits](machines.md#remote-runs)
 also apply to services.
 
-A service occupies its own slot until cleanup completes. Its lease starts
-when the daemon accepts it, includes startup, and defaults to one hour
+A service occupies its own slot until cleanup completes. Each slot has one
+workspace on the run volume. Reusing a slot moves the old workspace to Barge
+trash and starts in a fresh directory. The workspaces are subject to the
+volume’s normal pruning policy.
+
+The lease starts when the daemon accepts the service, includes startup, and defaults to one hour
 subject to the [configured maximum](../install-barged.md#run-modes).
 Any trusted client can reset the lease from the time it renews. Expiry, stop,
 process exit or daemon shutdown ends the service. A restart cleans up any
@@ -701,7 +705,8 @@ one document per chunk. The daemon combines redacted stdout and stderr into a
 rolling log of up to 1 MiB in its retained-log area. Tail and follow start
 with up to 16 KiB. A follower that falls behind the rolling log resumes from
 the oldest available byte. Follow ends when the service stops. Completed logs
-use the ordinary run log retention window.
+use the ordinary run log retention window. The final log digest covers only
+the retained bytes.
 
 Use a paired signature or an allowlisted Tailscale identity for these endpoints.
 

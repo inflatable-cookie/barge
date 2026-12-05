@@ -336,7 +336,9 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `machine` | `id?: string`, `name: string`, `hostname: string`, `tailscale_name: string?`, `mac: string?`, `broadcast: string`, `port: int`, `daemon_port: int`, `last_path?: string`, `wake_command?: [string]`, `wake_timeout_s?: int`, `stop_command?: [string]`, `idle_stop_s?: int` |
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
-| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
+| `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `max_services?: int`, `services?: [service-status]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
+| `service-status` | `schema: string`, `id: string`, `phase: string`, `lease_until_unix_ms: int`, `ports: [service-binding]`, `lease_expired?: bool`, `outcome?: run-outcome` |
+| `service-binding` | `name: string`, `port: int`, `address?: string` |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |
@@ -356,6 +358,10 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `run-target-capabilities` | `cores: int`, `memory_gib: int`, `gpu: bool`, `vram_gib: int`, `display: bool` |
 | `skipped-remote-target` | `machine: string`, `note: string` |
 | `local-container-target` | `name: string`, `platforms: [string]` |
+
+`active_runs` counts active batch runs and services. The
+`active_runs`, `max_services` and `services` state fields are available with
+`?runs=1`. See [service runs](../runs.md#service-runs) for their lifecycle.
 
 `doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
 

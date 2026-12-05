@@ -1,27 +1,35 @@
 //! Lease and port lifecycle for a service using the ordinary run executor.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::collections::BTreeSet;
+use std::net::SocketAddrV4;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use barge::run::{RunMode, RunOutcome, RunStage};
+use barge::run::{RunMode, RunOutcome, RunPhase, RunStage};
+use barge::{Area, Barge, ErrorKind as BargeErrorKind, Root};
 use barge_machine::{
     base64, RunStreamEventKind, ServiceBinding, ServiceList, ServiceLog, ServicePhase, ServicePort,
     ServiceStart, ServiceStatus, SERVICE_LIST_SCHEMA, SERVICE_LOG_SCHEMA, SERVICE_STATUS_SCHEMA,
 };
 
-use super::exec::ContainerRun;
-use super::logs::{LogChunk, LogWriter};
+use super::logs::LogChunk;
 use super::registry::RunHandle;
-use super::{lock, validate_request_id, RunError, RunManager};
+use super::{
+    declare_area, ensure_adopted_root, lock, validate_request_id, RunError, RunManager, BUILDS_AREA,
+};
 use crate::config::DEFAULT_SERVICE_TTL_S;
 use crate::Clock;
+
+mod command;
+
+pub(super) use command::ServiceCommand;
 
 const LEASE_POLL: Duration = Duration::from_millis(100);
 const MAX_PORTS: usize = 32;
 
-pub(super) type SharedLog = Arc<Mutex<Option<LogWriter>>>;
+const SERVICE_BUILDS_AREA: &str = "service-builds";
 
 pub(super) struct Service {
     id: String,
@@ -29,7 +37,6 @@ pub(super) struct Service {
     ports: Vec<ServicePort>,
     lease: Mutex<Lease>,
     changed: Condvar,
-    pub(super) log: SharedLog,
 }
 
 struct Lease {
@@ -58,7 +65,6 @@ impl Service {
                 expired: false,
             }),
             changed: Condvar::new(),
-            log: Arc::default(),
         })
     }
 
@@ -161,121 +167,6 @@ impl Service {
             );
         }
     }
-
-    pub(super) fn container_ports(&self) -> Vec<u16> {
-        self.ports.iter().map(|port| port.port).collect()
-    }
-
-    pub(super) fn reserve_host_ports(
-        &self,
-        env: &mut BTreeMap<String, String>,
-    ) -> std::io::Result<HostPorts> {
-        let mut reservations = Vec::with_capacity(self.ports.len());
-        let mut addresses = Vec::with_capacity(self.ports.len());
-        for port in &self.ports {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr()?.port());
-            env.insert(
-                format!("BARGE_PORT_{}", port.name.to_ascii_uppercase()),
-                address.port().to_string(),
-            );
-            reservations.push(listener);
-            addresses.push(address);
-        }
-        if let [address] = addresses.as_slice() {
-            env.insert("PORT".to_owned(), address.port().to_string());
-        }
-        Ok(HostPorts {
-            reservations,
-            addresses,
-        })
-    }
-}
-
-pub(super) struct ContainerReadiness {
-    ports: Vec<u16>,
-    next_probe: Instant,
-}
-
-impl ContainerReadiness {
-    pub(super) fn new(ports: Vec<u16>) -> Self {
-        Self {
-            ports,
-            next_probe: Instant::now(),
-        }
-    }
-
-    pub(super) fn addresses(
-        &mut self,
-        spec: &ContainerRun<'_>,
-    ) -> Result<Option<Vec<SocketAddrV4>>, String> {
-        if Instant::now() < self.next_probe {
-            return Ok(None);
-        }
-        let engine = super::transient::engine(spec.host_env);
-        let result = if self.ports.is_empty() {
-            Ok(engine
-                .container_running(&spec.name)
-                .unwrap_or(false)
-                .then(Vec::new))
-        } else {
-            match engine.published_ports(&spec.name) {
-                Ok(table) => published_addresses(&table, &self.ports),
-                Err(_) => Ok(None),
-            }
-        };
-        self.next_probe = Instant::now() + Duration::from_millis(250);
-        result
-    }
-}
-
-/// A successful Podman lookup must describe every declared TCP port on IPv4
-/// loopback. An empty table can occur while the container is starting.
-pub(super) fn published_addresses(
-    table: &str,
-    ports: &[u16],
-) -> Result<Option<Vec<SocketAddrV4>>, String> {
-    let mut addresses = BTreeMap::new();
-    for line in table.lines().filter(|line| !line.trim().is_empty()) {
-        let Some((port, address)) = line.split_once(" -> ") else {
-            return Err("Podman returned an invalid published port entry".to_owned());
-        };
-        let port = port
-            .strip_suffix("/tcp")
-            .and_then(|port| port.parse::<u16>().ok());
-        let address = address
-            .trim()
-            .parse::<SocketAddrV4>()
-            .ok()
-            .filter(|addr| *addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0);
-        match (port, address) {
-            (Some(port), Some(address))
-                if ports.contains(&port) && !addresses.contains_key(&port) =>
-            {
-                addresses.insert(port, address);
-            }
-            _ => {
-                return Err("Podman returned an unexpected or non-loopback port mapping".to_owned())
-            }
-        }
-    }
-    Ok(ports
-        .iter()
-        .map(|port| addresses.get(port).copied())
-        .collect())
-}
-
-pub(super) struct HostPorts {
-    reservations: Vec<TcpListener>,
-    addresses: Vec<SocketAddrV4>,
-}
-
-impl HostPorts {
-    /// Transfer the selected ports to the workload immediately before spawn.
-    pub(super) fn release(self) -> Vec<SocketAddrV4> {
-        drop(self.reservations);
-        self.addresses
-    }
 }
 
 fn lease_deadline(now: Instant, ttl: Duration) -> Result<Instant, RunError> {
@@ -308,13 +199,94 @@ fn validate_ports(ports: &[ServicePort]) -> Result<(), RunError> {
         {
             return Err(RunError::BadRequest(format!("invalid service port name {name:?}: expected an ASCII letter followed by up to 31 letters, digits or underscores")));
         }
-        if !names.insert(name.to_ascii_uppercase()) || *port == 0 || !numbers.insert(*port) {
+        if !names.insert(name.to_ascii_uppercase()) {
             return Err(RunError::BadRequest(format!(
-                "service port {name:?} must have a unique name and a unique nonzero port"
+                "duplicate service port name {name:?}"
+            )));
+        }
+        if *port == 0 {
+            return Err(RunError::BadRequest(format!(
+                "service port {name:?} must be nonzero"
+            )));
+        }
+        if !numbers.insert(*port) {
+            return Err(RunError::BadRequest(format!(
+                "duplicate service port number {port}"
             )));
         }
     }
     Ok(())
+}
+
+impl RunHandle {
+    pub(super) fn with_lease_watch(&self, clock: &dyn Clock, run: impl FnOnce()) {
+        thread::scope(|scope| {
+            if let Some(service) = self.service() {
+                scope.spawn(|| service.watch_lease(self, clock));
+            }
+            run();
+        });
+    }
+
+    pub(super) fn execution_limit(&self, budget_ms: u64) -> Duration {
+        self.service()
+            .map_or(Duration::from_millis(budget_ms), |_| Duration::MAX)
+    }
+
+    pub(super) fn service_sync_cancelled(&self) -> bool {
+        self.service().is_some() && self.cancel_flag().load(Ordering::SeqCst)
+    }
+
+    pub(super) fn build_workspace(
+        &self,
+        barge: &Barge,
+        volume: &str,
+        repo_hash: &str,
+        batch_slot: u32,
+    ) -> Result<(Area, Root), RunError> {
+        if let Some(slot) = self.service_slot() {
+            let area = declare_area(barge, volume, SERVICE_BUILDS_AREA)?;
+            let root = service_workspace(&area, slot)?;
+            return Ok((area, root));
+        }
+        let area = declare_area(barge, volume, BUILDS_AREA)?;
+        let root = ensure_adopted_root(&area, &format!("slot-{repo_hash}-{batch_slot}"), "slot")?;
+        Ok((area, root))
+    }
+
+    pub(super) fn phase_service(&self, phase: RunPhase) -> Option<(&Service, &Self)> {
+        self.service()
+            .filter(|_| phase == RunPhase::Command)
+            .map(|service| (service, self))
+    }
+}
+
+fn service_workspace(area: &Area, slot: u32) -> Result<Root, RunError> {
+    let label = format!("service-slot-{slot}");
+    let roots = area
+        .list_without_bytes()
+        .map_err(|error| RunError::Internal(format!("cannot list service workspaces: {error}")))?;
+    for old in roots.roots.iter().filter(|root| root.label == label) {
+        match area.evict(&old.id) {
+            Ok(eviction) if !eviction.deleted => {
+                return Err(RunError::Internal(format!(
+                    "cannot delete service workspace {}: {:?}",
+                    old.id, eviction.kept_reason
+                )));
+            }
+            Ok(_) => {}
+            // Volume pruning may have evicted the root after the listing.
+            Err(error) if error.kind() == BargeErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(RunError::Internal(format!(
+                    "cannot evict service workspace {}: {error}",
+                    old.id
+                )))
+            }
+        }
+    }
+    area.create_root(&label)
+        .map_err(|error| RunError::Internal(format!("cannot create service workspace: {error}")))
 }
 
 impl RunManager {
@@ -338,9 +310,14 @@ impl RunManager {
                 "services require a version 2 run request".to_owned(),
             ));
         }
-        if run.command_offline || !run.outputs.is_empty() || run.outputs_max_bytes.is_some() {
+        if run.command_offline {
             return Err(RunError::BadRequest(
-                "services require networking and do not collect declared outputs".to_owned(),
+                "services require networking".to_owned(),
+            ));
+        }
+        if !run.outputs.is_empty() || run.outputs_max_bytes.is_some() {
+            return Err(RunError::BadRequest(
+                "services do not collect declared outputs".to_owned(),
             ));
         }
         if run.image.is_none() && self.image.is_none() && self.mode() != Some(RunMode::Workstation)
@@ -436,7 +413,7 @@ impl RunManager {
         match self.service_handle(id) {
             Ok(handle) => {
                 let service = handle.service().ok_or_else(|| unknown_service(id))?;
-                let writer = lock(&service.log);
+                let writer = lock(handle.log());
                 if let Some(writer) = writer.as_ref() {
                     let mut chunk = writer
                         .read_service_chunk(cursor)
@@ -475,8 +452,10 @@ fn unknown_service(id: &str) -> RunError {
 
 #[cfg(test)]
 mod tests {
+    use super::command::published_addresses;
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicU64;
 
     struct FakeClock {
         base: Instant,
@@ -494,6 +473,154 @@ mod tests {
     }
 
     #[test]
+    fn reused_service_slot_has_one_workspace_and_a_fresh_path() {
+        use barge::testing::TempDir;
+        use barge::{FakeOs, ManualClock, VolumeRegistration};
+
+        let temp = TempDir::new("service-workspaces").unwrap();
+        let mount = temp.child("volume");
+        std::fs::create_dir(&mount).unwrap();
+        let os = FakeOs::with_volume(&mount, "11111111-2222-3333-4444-555555555555", 10 << 30);
+        let barge = Barge::open_with(
+            temp.child("state"),
+            Arc::new(os),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        barge
+            .register_volume(VolumeRegistration::new("Builds", mount))
+            .unwrap();
+        let area = declare_area(&barge, "Builds", SERVICE_BUILDS_AREA).unwrap();
+        let slot0 = service_workspace(&area, 0).unwrap();
+        let slot1 = service_workspace(&area, 1).unwrap();
+        std::fs::write(slot0.path.join("prepare-output"), b"old").unwrap();
+
+        let next = service_workspace(&area, 0).unwrap();
+        assert_ne!(next.path, slot0.path);
+        assert!(!slot0.path.exists());
+        assert!(!next.path.join("prepare-output").exists());
+        assert!(slot1.path.exists());
+        assert_eq!(area.list_without_bytes().unwrap().roots.len(), 2);
+    }
+
+    #[test]
+    fn refuses_invalid_port_declarations() {
+        let port = |name: &str, port| ServicePort {
+            name: name.to_owned(),
+            port,
+        };
+        for (ports, reason) in [
+            (
+                vec![port("http", 4173), port("HTTP", 9000)],
+                "duplicate service port name",
+            ),
+            (
+                vec![port("http", 4173), port("other", 4173)],
+                "duplicate service port number",
+            ),
+            (vec![port("not-valid", 4173)], "invalid service port name"),
+            (vec![port("1http", 4173)], "invalid service port name"),
+            (vec![port("", 4173)], "invalid service port name"),
+            (vec![port("http", 0)], "must be nonzero"),
+            (
+                (1..=33)
+                    .map(|number| port(&format!("port{number}"), number))
+                    .collect(),
+                "at most 32 ports",
+            ),
+        ] {
+            assert_bad_request(validate_ports(&ports), reason);
+        }
+    }
+
+    fn assert_bad_request<T: std::fmt::Debug>(result: Result<T, RunError>, reason: &str) {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, RunError::BadRequest(message) if message.contains(reason)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_out_of_range_leases_and_unsupported_start_requests() {
+        use barge::run::{OutputSpec, RunOwner, RunVersion};
+        use barge_machine::RunStartRequest;
+
+        let config = crate::config::RunsConfig {
+            enabled: true,
+            volume: Some("Builds".to_owned()),
+            mode: Some(RunMode::Workstation),
+            max_service_ttl_s: 900,
+            ..Default::default()
+        };
+        let manager = |config| {
+            Arc::new(RunManager::new(
+                config,
+                "test".to_owned(),
+                Arc::new(crate::SystemClock),
+            ))
+        };
+        let runs = manager(&config);
+        let mut request = RunStartRequest::new(
+            "fixture",
+            "repo",
+            "deadbeef",
+            "tree",
+            vec!["fixture".to_owned()],
+            BTreeMap::new(),
+            0,
+            0,
+            RunOwner::Checkout("/unused".into()),
+        );
+        let start = |request| ServiceStart::new(request, None, Vec::new());
+        assert_bad_request(
+            runs.start_service(start(request.clone())),
+            "require a version 2 run request",
+        );
+        request.version = RunVersion::V2;
+        let disabled = manager(&crate::config::RunsConfig {
+            max_services: 0,
+            ..config.clone()
+        });
+        assert_eq!(
+            disabled.start_service(start(request.clone())).unwrap_err(),
+            RunError::Conflict {
+                code: "services_disabled",
+                message: "runs.max_services is zero".to_owned()
+            },
+        );
+
+        for ttl in [0, 901] {
+            assert_bad_request(
+                runs.start_service(ServiceStart::new(request.clone(), Some(ttl), Vec::new())),
+                "ttl_s must be 1..=900 seconds",
+            );
+        }
+        assert_eq!(runs.service_ttl(None).unwrap(), Duration::from_secs(900));
+
+        request.command_offline = true;
+        assert_bad_request(
+            runs.start_service(start(request.clone())),
+            "require networking",
+        );
+        request.command_offline = false;
+        request.outputs.push(OutputSpec {
+            path: "out".to_owned(),
+            max_bytes: 1,
+        });
+        assert_bad_request(
+            runs.start_service(start(request.clone())),
+            "do not collect declared outputs",
+        );
+        request.outputs.clear();
+        request.outputs_max_bytes = Some(1);
+        assert_bad_request(
+            runs.start_service(start(request)),
+            "do not collect declared outputs",
+        );
+    }
+
+    #[test]
     fn renew_resets_monotonic_deadline_and_refuses_expired_service() {
         let clock = FakeClock {
             base: Instant::now(),
@@ -501,7 +628,7 @@ mod tests {
         };
         let ttl = Duration::from_secs(1);
         let service = Service::new("svc".to_owned(), Vec::new(), &clock, ttl).unwrap();
-        let handle = RunHandle::new("digest".to_owned(), Some(service));
+        let handle = RunHandle::new("digest".to_owned(), Some((0, service)));
         let service = handle.service().unwrap();
         clock.elapsed_ms.store(900, Ordering::SeqCst);
         service.renew(&clock, ttl).unwrap();

@@ -8,9 +8,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge::run::{RunPhase, RunResult};
-use barge_machine::{auth, RelayedGitCredential, RunStreamEvent, RunStreamEventKind};
+use barge_machine::{
+    auth, base64, RelayedGitCredential, RunOutputStream, RunStreamEvent, RunStreamEventKind,
+};
 
 use crate::runs::archive::ArchiveBody;
+use crate::runs::logs::LogWriter;
 use crate::runs::service::Service;
 use crate::runs::RunError;
 
@@ -49,7 +52,8 @@ impl PendingGitCredential {
 /// Live state and bounded event buffer of one run.
 pub(crate) struct RunHandle {
     request_digest: String,
-    service: Option<Service>,
+    service: Option<(u32, Service)>,
+    log: Mutex<Option<LogWriter>>,
     state: Mutex<RunStreamState>,
     notify: Condvar,
     cancelled: Arc<AtomicBool>,
@@ -124,10 +128,11 @@ impl Drop for StreamGuard {
 }
 
 impl RunHandle {
-    pub(super) fn new(request_digest: String, service: Option<Service>) -> Self {
+    pub(super) fn new(request_digest: String, service: Option<(u32, Service)>) -> Self {
         Self {
             request_digest,
             service,
+            log: Mutex::default(),
             state: Mutex::new(RunStreamState {
                 events: VecDeque::new(),
                 event_offset: 0,
@@ -144,7 +149,30 @@ impl RunHandle {
     }
 
     pub(super) fn service(&self) -> Option<&Service> {
-        self.service.as_ref()
+        self.service.as_ref().map(|(_, service)| service)
+    }
+
+    pub(super) fn service_slot(&self) -> Option<u32> {
+        self.service.as_ref().map(|(slot, _)| *slot)
+    }
+
+    pub(super) fn log(&self) -> &Mutex<Option<LogWriter>> {
+        &self.log
+    }
+
+    pub(super) fn output(&self, timestamp: u64, stream: RunOutputStream, bytes: &[u8]) {
+        if let Some(writer) = lock(&self.log).as_mut() {
+            writer.append(bytes);
+        }
+        if self.service.is_none() {
+            self.push_event(
+                timestamp,
+                RunStreamEventKind::Output {
+                    stream,
+                    data_base64: base64::encode(bytes),
+                },
+            );
+        }
     }
 
     pub(crate) fn disconnect(&self) {
@@ -169,7 +197,7 @@ impl RunHandle {
             return false;
         }
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(service) = &self.service {
+        if let Some(service) = self.service() {
             service.stopping();
         }
         self.notify.notify_all();
@@ -362,7 +390,7 @@ impl RunHandle {
 
     pub(crate) fn finish(&self, timestamp_unix_ms: u64, result: RunResult) {
         self.abort_pending_credentials("run finished");
-        if let Some(service) = &self.service {
+        if let Some(service) = self.service() {
             service.finished();
         }
         let mut guard = lock(&self.state);
@@ -518,12 +546,20 @@ impl RunRegistry {
             });
         }
         let slot_key = (repo_hash.to_string(), slot);
-        if service.is_some() && Self::services(&state).count() >= self.max_services as usize {
-            return Err(RunError::Conflict {
-                code: "service_slots_busy",
-                message: format!("all {} service slots are in use", self.max_services),
-            });
-        }
+        let service = service
+            .map(|service| {
+                let taken: HashSet<u32> = Self::services(&state)
+                    .filter_map(|run| run.service_slot())
+                    .collect();
+                let slot = (0..self.max_services)
+                    .find(|slot| !taken.contains(slot))
+                    .ok_or_else(|| RunError::Conflict {
+                        code: "service_slots_busy",
+                        message: format!("all {} service slots are in use", self.max_services),
+                    })?;
+                Ok((slot, service))
+            })
+            .transpose()?;
         if service.is_none() && state.active_slots.contains(&slot_key) {
             return Err(RunError::Conflict {
                 code: "slot_busy",
@@ -569,12 +605,12 @@ impl RunRegistry {
         Self::services(&lock(&self.state)).cloned().collect()
     }
 
-    pub(crate) fn active_batch_count(&self) -> usize {
-        lock(&self.state)
-            .runs
-            .values()
-            .filter(|handle| handle.service().is_none() && !handle.is_finished())
-            .count()
+    /// Protect the orphan check and unlink from a concurrent registration.
+    pub(super) fn with_inactive_run(&self, id: &str, prune: impl FnOnce()) {
+        let state = lock(&self.state);
+        if state.runs.get(id).is_none_or(|run| run.is_finished()) {
+            prune();
+        }
     }
 
     /// Runs accepted and not yet published as finished.
@@ -709,7 +745,8 @@ mod tests {
         };
         let (batch, _) = register("batch", false).unwrap();
         let (service, _) = register("service", true).unwrap();
-        assert_eq!(registry.active_batch_count(), 1);
+        assert_eq!(registry.active_count(), 2);
+        assert_eq!(service.service_slot(), Some(0));
         assert_eq!(registry.live_services().len(), 1);
         assert!(matches!(
             register("second-batch", false),
@@ -727,7 +764,8 @@ mod tests {
             })
         ));
         service.finish(2, dummy_result());
-        register("second-service", true).unwrap();
+        let (next, _) = register("second-service", true).unwrap();
+        assert_eq!(next.service_slot(), Some(0));
         assert!(!batch.is_finished());
         assert_eq!(registry.active_count(), 2);
     }

@@ -3,11 +3,11 @@
 mod output;
 mod service;
 mod source;
+mod upload;
+mod wake;
 
 pub use service::start_service;
 pub use source::source_from_checkout;
-mod upload;
-mod wake;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

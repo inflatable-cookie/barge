@@ -12,6 +12,7 @@ mod outputs;
 mod places;
 pub(crate) mod registry;
 mod service;
+mod start;
 mod submodules;
 pub(crate) mod transient;
 mod upload;
@@ -35,11 +36,11 @@ use barge::run::{
 };
 use barge::{Absent, Area, AreaSpec, Barge, ErrorKind as BargeErrorKind, Hold, Mode};
 use barge_machine::{
-    auth, base64, default_relay_hosts, git_relay_seal_purpose, unseal_json, validate_host, KeyPair,
+    auth, base64, default_relay_hosts, git_relay_seal_purpose, unseal_json, KeyPair,
     RelayedGitCredential, ResolvedSecret, RunCancelResponse, RunFinishResponse,
     RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
-    RunLogResponse, RunOutputStream, RunStartRequest, RunStartResponse, RunStreamEventKind,
-    RunUploadRequest, RunUploadResponse, SealContext, SecretPresentation, SEAL_PURPOSE_RUN_SECRETS,
+    RunLogResponse, RunOutputStream, RunStartRequest, RunStreamEventKind, RunUploadRequest,
+    RunUploadResponse, SealContext, SecretPresentation,
 };
 use sha2::{Digest, Sha256};
 
@@ -55,7 +56,6 @@ use crate::runs::git_credentials::{AuditLogger, PhaseSecrets, RelayHook, SecretR
 use crate::runs::logs::{LogStore, LogWriter};
 use crate::runs::places::{expand_place_vars, RunPlaces, PLACE_VARS};
 use crate::runs::registry::{RunHandle, RunRegistry, SlotGuard, StagedUpload, StreamAttach};
-use crate::runs::service::Service;
 use crate::{Clock, PowerController};
 
 const ARCHIVE_LOG_NOTICE: &str = "barge: source sent as a tree archive (shallow checkout); the work tree has no .git, so build scripts that call git will fail\n";
@@ -163,7 +163,6 @@ struct SyncInput<'a> {
     staged_upload: &'a StagedUpload,
     source_mode: RunSourceMode,
     handle: &'a Arc<RunHandle>,
-    log_writer: &'a Arc<Mutex<Option<LogWriter>>>,
 }
 
 impl StageFailure {
@@ -625,209 +624,6 @@ impl RunManager {
             .map_err(|e| RunError::BadRequest(format!("cannot ingest Git source: {e}")))
     }
 
-    /// Handle `POST /v1/runs/start`. Validates inputs, enforces slot
-    /// exclusivity, and spawns the background executor thread.
-    pub fn start(
-        self: &Arc<Self>,
-        request: RunStartRequest,
-    ) -> std::result::Result<RunStartResponse, RunError> {
-        let response = RunStartResponse::new(request.request_id.clone());
-        self.start_work(request, None)?;
-        Ok(response)
-    }
-
-    pub(crate) fn active_batch_runs(&self) -> usize {
-        self.registry.active_batch_count()
-    }
-
-    fn start_work(
-        self: &Arc<Self>,
-        mut request: RunStartRequest,
-        service: Option<(Service, String)>,
-    ) -> std::result::Result<Arc<RunHandle>, RunError> {
-        let volume = self.require_enabled()?.to_string();
-        let image = match &request.image {
-            Some(name) => {
-                barge::run::validate_image_profile(name).map_err(|error| RunError::Conflict {
-                    code: "refused",
-                    message: error.to_string(),
-                })?;
-                Some(self.images.get(name).ok_or_else(|| RunError::Conflict {
-                    code: "refused",
-                    message: format!(
-                        "run image profile {name:?} is not configured on this machine"
-                    ),
-                })?)
-            }
-            None => self.image.as_ref(),
-        };
-        if !request
-            .required_labels
-            .iter()
-            .all(|label| self.labels.contains(label))
-        {
-            return Err(RunError::Conflict {
-                code: "labels_mismatch",
-                message: "required run labels are missing on this machine".to_string(),
-            });
-        }
-        validate_request_id(&request.request_id)?;
-        validate_repo(&request.repo)?;
-        git::validate_commit_sha(&request.base).map_err(|e| RunError::BadRequest(e.to_string()))?;
-        if request.expected_tree.trim().is_empty() {
-            return Err(RunError::BadRequest(
-                "expected_tree must not be empty".to_string(),
-            ));
-        }
-        if request.command.is_empty() || request.command[0].trim().is_empty() {
-            return Err(RunError::BadRequest(
-                "command argv must not be empty".to_string(),
-            ));
-        }
-        if service.is_none() && request.budget_ms == 0 {
-            return Err(RunError::BadRequest(
-                "budget_ms must be greater than zero".to_string(),
-            ));
-        }
-        request
-            .version
-            .validate_phases(request.prepare.as_deref(), request.command_offline)
-            .map_err(|error| RunError::BadRequest(error.to_string()))?;
-        request.cwd = barge::run::validate_cwd(request.cwd.as_deref())
-            .map_err(|error| RunError::BadRequest(error.to_string()))?;
-        request
-            .version
-            .validate_submodules(request.submodules)
-            .map_err(|error| RunError::BadRequest(error.to_string()))?;
-        if request.version.is_legacy()
-            && (request.sealed_secrets.is_some()
-                || !request.git_relay_phases.is_empty()
-                || !request.git_relay_hosts.is_empty())
-        {
-            return Err(RunError::BadRequest(
-                "sealed_secrets, git_relay_phases and git_relay_hosts require run version 2"
-                    .to_string(),
-            ));
-        }
-        for host in &request.git_relay_hosts {
-            validate_host(host).map_err(|error| RunError::BadRequest(error.to_string()))?;
-        }
-        if request.command_offline && image.is_none() {
-            return Err(RunError::BadRequest(
-                "command_offline requires a configured runs.image".to_string(),
-            ));
-        }
-        exec::validate_caller_env(&request.env, request.version)
-            .map_err(|e| RunError::BadRequest(e.to_string()))?;
-        self.validate_outputs(&request)?;
-
-        let request_digest = service
-            .as_ref()
-            .map_or_else(|| request.request_digest(), |(_, digest)| digest.clone());
-        let secrets = if let Some(sealed) = request.sealed_secrets.take() {
-            let key = self.sealing_key.as_deref().ok_or_else(|| {
-                RunError::Internal("daemon sealing key is not configured".to_string())
-            })?;
-            let context = SealContext {
-                purpose: SEAL_PURPOSE_RUN_SECRETS,
-                run_id: &request.request_id,
-                machine_id: &self.machine_id,
-                request_digest: &request_digest,
-            };
-            let decoded: Vec<ResolvedSecret> = unseal_json(key, &context, &sealed)
-                .map_err(|_| RunError::BadRequest("cannot unseal run secrets".to_string()))?;
-            for secret in &decoded {
-                if secret.phases.is_empty() {
-                    return Err(RunError::BadRequest(format!(
-                        "sealed secret {:?} has no allowed phases",
-                        secret.name
-                    )));
-                }
-                secret.present.validate().map_err(|error| {
-                    RunError::BadRequest(format!("sealed secret {:?}: {error}", secret.name))
-                })?;
-            }
-            if !self.registry.claim_sealed_payload(sealed.digest()) {
-                return Err(RunError::Conflict {
-                    code: "replayed_secret",
-                    message: "sealed secret payload has already been used".to_string(),
-                });
-            }
-            decoded
-        } else {
-            Vec::new()
-        };
-        if !request.git_relay_phases.is_empty() && self.sealing_key.is_none() {
-            return Err(RunError::Internal(
-                "daemon sealing key is not configured for git_relay".to_string(),
-            ));
-        }
-
-        let now = self.clock.now_unix_ms();
-        // Refuse a reused request_id whose on-disk log metadata already exists.
-        if let Ok(barge) = self.open_barge() {
-            if let Ok(logs_area) = declare_area(&barge, &volume, LOGS_AREA) {
-                if let Ok(root) = logs_area.resolve(LOGS_ROOT_ID) {
-                    if LogStore::new(root.path, self.log_retention_s)
-                        .exists(&request.request_id, now)
-                    {
-                        return Err(RunError::Conflict {
-                            code: "duplicate_run",
-                            message: format!(
-                                "run {:?} already has a retained log",
-                                request.request_id
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        let repo_hash = git::repo_hash(&request.repo);
-        let (handle, staged_upload) = self.registry.register_run(
-            &request.request_id,
-            request_digest,
-            &request.repo,
-            &repo_hash,
-            request.slot,
-            now,
-            service.map(|(service, _)| service),
-        )?;
-
-        let slot_guard = handle
-            .service()
-            .is_none()
-            .then(|| SlotGuard::new(Arc::clone(&self.registry), repo_hash.clone(), request.slot));
-        let manager = Arc::clone(self);
-        let image = image.cloned();
-        let id = request.request_id.clone();
-        let worker_handle = Arc::clone(&handle);
-        if let Err(error) = thread::Builder::new().spawn(move || {
-            thread::scope(|scope| {
-                if let Some(service) = worker_handle.service() {
-                    scope.spawn(|| service.watch_lease(&worker_handle, manager.clock.as_ref()));
-                }
-                manager.execute_run(
-                    &volume,
-                    request,
-                    image,
-                    secrets,
-                    repo_hash,
-                    staged_upload,
-                    Arc::clone(&worker_handle),
-                    slot_guard,
-                );
-            });
-        }) {
-            self.registry.discard_run(&id);
-            return Err(RunError::Internal(format!(
-                "cannot spawn run worker: {error}"
-            )));
-        }
-
-        Ok(handle)
-    }
-
     /// Handle `POST /v1/runs/<id>/git-credential`.
     pub fn answer_git_credential(
         &self,
@@ -941,13 +737,17 @@ impl RunManager {
         }
     }
 
+    fn log_store(&self, dir: PathBuf) -> LogStore {
+        LogStore::new(dir, self.log_retention_s, Arc::downgrade(&self.registry))
+    }
+
     /// The store holding retained logs and outputs for this account's volume.
     fn retained_logs(&self, request_id: &str) -> std::result::Result<LogStore, RunError> {
         let volume = self.require_enabled()?;
         let barge = self.open_barge()?;
         let logs_area = declare_area(&barge, volume, LOGS_AREA)?;
         match logs_area.resolve(LOGS_ROOT_ID) {
-            Ok(root) => Ok(LogStore::new(root.path, self.log_retention_s)),
+            Ok(root) => Ok(self.log_store(root.path)),
             Err(error) if error.kind() == BargeErrorKind::NotFound => Err(RunError::NotFound(
                 format!("no log retained for run {request_id:?}"),
             )),
@@ -1022,9 +822,6 @@ impl RunManager {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
         };
-        let log_writer = handle
-            .service()
-            .map_or_else(Arc::default, |service| Arc::clone(&service.log));
 
         let pipeline = catch_unwind(AssertUnwindSafe(|| {
             let prepared = self.prepare_sync_stage(SyncInput {
@@ -1035,25 +832,20 @@ impl RunManager {
                 staged_upload: &staged_upload,
                 source_mode,
                 handle: &handle,
-                log_writer: &log_writer,
             })?;
-            self.execute_prepared_run(&request, secrets, prepared, &handle, &log_writer)
+            self.execute_prepared_run(&request, secrets, prepared, &handle)
         }));
 
         let output = match pipeline {
             Ok(Ok(out)) => out,
-            Ok(Err(_))
-                if handle.service().is_some() && handle.cancel_flag().load(Ordering::SeqCst) =>
-            {
-                PipelineOutput {
-                    outcome: RunOutcome::Cancelled,
-                    failed_stage: None,
-                    tree: String::new(),
-                    toolchain: None,
-                    area: None,
-                    outputs: missing_outputs(&request.outputs),
-                }
-            }
+            Ok(Err(_)) if handle.service_sync_cancelled() => PipelineOutput {
+                outcome: RunOutcome::Cancelled,
+                failed_stage: None,
+                tree: String::new(),
+                toolchain: None,
+                area: None,
+                outputs: missing_outputs(&request.outputs),
+            },
             Ok(Err(failure)) => PipelineOutput {
                 outcome: RunOutcome::Infrastructure {
                     stage: failure.stage,
@@ -1080,7 +872,7 @@ impl RunManager {
 
         let finished_ms = self.clock.now_unix_ms();
         let outputs = output.outputs;
-        let log = match lock(&log_writer).take() {
+        let log = match lock(handle.log()).take() {
             Some(writer) => writer.finish(finished_ms, outputs.clone()),
             None => LogRef {
                 digest: format!("sha256:{}", auth::hex(&Sha256::digest([]))),
@@ -1133,7 +925,6 @@ impl RunManager {
             staged_upload,
             source_mode,
             handle,
-            log_writer,
         } = sync;
         let barge = self
             .open_barge()
@@ -1151,7 +942,7 @@ impl RunManager {
                     .ok_or_else(|| {
                         RunError::Internal("logs area is exclusively held".to_owned())
                     })?;
-                LogStore::new(root.path, self.log_retention_s)
+                self.log_store(root.path)
                     .create_writer(
                         &request.request_id,
                         self.clock.now_unix_ms(),
@@ -1161,7 +952,7 @@ impl RunManager {
                     .map_err(|e| RunError::Internal(e.to_string()))
             })
             .map_err(StageFailure::sync_from_run_error)?;
-        *lock(log_writer) = Some(writer);
+        *lock(handle.log()) = Some(writer);
 
         handle.push_event(
             self.clock.now_unix_ms(),
@@ -1170,28 +961,15 @@ impl RunManager {
             },
         );
         if source_mode == RunSourceMode::Archive {
-            if let Some(writer) = lock(log_writer).as_mut() {
-                writer.append(ARCHIVE_LOG_NOTICE.as_bytes());
-            }
-            if handle.service().is_none() {
-                handle.push_event(
-                    self.clock.now_unix_ms(),
-                    RunStreamEventKind::Output {
-                        stream: RunOutputStream::Stderr,
-                        data_base64: base64::encode(ARCHIVE_LOG_NOTICE.as_bytes()),
-                    },
-                );
-            }
+            handle.output(
+                self.now_unix_ms(),
+                RunOutputStream::Stderr,
+                ARCHIVE_LOG_NOTICE.as_bytes(),
+            );
         }
 
-        let builds_area =
-            declare_area(&barge, volume, BUILDS_AREA).map_err(StageFailure::sync_from_run_error)?;
-        let build_root_id = if handle.service().is_some() {
-            format!("service-{}", git::repo_hash(&request.request_id))
-        } else {
-            format!("slot-{repo_hash}-{}", request.slot)
-        };
-        let build_root = ensure_adopted_root(&builds_area, &build_root_id, "slot")
+        let (builds_area, build_root) = handle
+            .build_workspace(&barge, volume, repo_hash, request.slot)
             .map_err(StageFailure::sync_from_run_error)?;
 
         let build_hold = builds_area
@@ -1393,12 +1171,9 @@ impl RunManager {
         secrets: Vec<ResolvedSecret>,
         mut prepared: PreparedRun<'_>,
         handle: &Arc<RunHandle>,
-        log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> std::result::Result<PipelineOutput, StageFailure> {
         if let Some(places) = prepared.places.take() {
-            return Ok(
-                self.execute_generic_run(request, secrets, prepared, places, handle, log_writer)
-            );
+            return Ok(self.execute_generic_run(request, secrets, prepared, places, handle));
         }
         let PreparedRun {
             image,
@@ -1522,12 +1297,12 @@ impl RunManager {
             command_container.as_ref(),
             None,
             None,
-            self.stream_output(handle, log_writer),
+            self.stream_output(handle),
         );
 
         // Collected before the build hold is released, so no other run can
         // reuse the checkout meanwhile.
-        let outputs = collect_outputs(log_writer, &checkout_dir, request);
+        let outputs = collect_outputs(handle.log(), &checkout_dir, request);
         drop(build_hold);
         let area = area_use(&builds_area, &build_root_id);
         Ok(PipelineOutput {
@@ -1640,14 +1415,11 @@ impl RunManager {
         mut prepared: PreparedRun<'_>,
         places: RunPlaces,
         handle: &Arc<RunHandle>,
-        log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> PipelineOutput {
-        let total_budget = if handle.service().is_some() {
-            Duration::MAX
-        } else {
-            Duration::from_millis(request.budget_ms)
-        };
-        let budget = RunBudget::start(self.clock.as_ref(), total_budget);
+        let budget = RunBudget::start(
+            self.clock.as_ref(),
+            handle.execution_limit(request.budget_ms),
+        );
         let redactor = SecretRedactor::from_secrets(&secrets);
         let (materialized, prepared_stage_emitted, mut submodule_failure) = match self
             .prepare_submodules(request, &secrets, &prepared, &redactor, budget, handle)
@@ -1655,7 +1427,7 @@ impl RunManager {
             Ok((done, emitted)) => (done, emitted, None),
             Err(outcome) => {
                 if let RunOutcome::Infrastructure { ref reason, .. } = outcome {
-                    self.stream_output(handle, log_writer)(
+                    self.stream_output(handle)(
                         RunOutputStream::Stderr,
                         format!("barge: {reason}\n").into_bytes(),
                     );
@@ -1671,7 +1443,7 @@ impl RunManager {
                 Ok(dir) => prepared.work_dir = dir,
                 Err(error) => {
                     let reason = redactor.redact_str(&error.to_string());
-                    self.stream_output(handle, log_writer)(
+                    self.stream_output(handle)(
                         RunOutputStream::Stderr,
                         format!("barge: {reason}\n").into_bytes(),
                     );
@@ -1691,7 +1463,7 @@ impl RunManager {
                          base_env: &BTreeMap<String, String>,
                          offline: bool,
                          emit_stage: bool| {
-            let service = handle.service().filter(|_| phase == RunPhase::Command);
+            let service = handle.phase_service(phase);
             if emit_stage && service.is_none() {
                 handle.push_event(
                     self.clock.now_unix_ms(),
@@ -1808,8 +1580,8 @@ impl RunManager {
                 handle.cancel_flag(),
                 container.as_ref(),
                 Some(redactor.clone()),
-                service.map(|service| (service, handle.as_ref())),
-                self.stream_output(handle, log_writer),
+                service,
+                self.stream_output(handle),
             );
             // Explicitly drop phase secrets before leaving this phase so files
             // and credential sockets are removed before the next phase starts.
@@ -1852,12 +1624,12 @@ impl RunManager {
         let outputs = if failed_stage.is_some() {
             missing_outputs(&request.outputs)
         } else {
-            collect_outputs(log_writer, &prepared.checkout_dir, request)
+            collect_outputs(handle.log(), &prepared.checkout_dir, request)
         };
         drop(materialized);
         if let Err(error) = places.scratch.close() {
             let reason = format!("cannot remove run scratch: {error}");
-            self.stream_output(handle, log_writer)(
+            self.stream_output(handle)(
                 RunOutputStream::Stderr,
                 format!("barge: {reason}\n").into_bytes(),
             );
@@ -1882,12 +1654,10 @@ impl RunManager {
     fn stream_output(
         &self,
         handle: &Arc<RunHandle>,
-        log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> impl Fn(RunOutputStream, Vec<u8>) + Send + Sync + 'static {
         let clock = Arc::clone(&self.clock);
         let handle = Arc::clone(handle);
-        let log_writer = Arc::clone(log_writer);
-        move |stream, bytes| append_stream_output(&log_writer, &handle, &clock, stream, &bytes)
+        move |stream, bytes| handle.output(clock.now_unix_ms(), stream, &bytes)
     }
 }
 
@@ -1920,31 +1690,10 @@ fn map_submodule_failure(failure: SubmoduleFailure, redactor: &SecretRedactor) -
     }
 }
 
-fn append_stream_output(
-    log_writer: &Arc<Mutex<Option<LogWriter>>>,
-    handle: &Arc<RunHandle>,
-    clock: &Arc<dyn Clock>,
-    stream: RunOutputStream,
-    bytes: &[u8],
-) {
-    if let Some(writer) = lock(log_writer).as_mut() {
-        writer.append(bytes);
-    }
-    if handle.service().is_none() {
-        handle.push_event(
-            clock.now_unix_ms(),
-            RunStreamEventKind::Output {
-                stream,
-                data_base64: base64::encode(bytes),
-            },
-        );
-    }
-}
-
 /// Collects the request's declared outputs from the finished checkout. Without
 /// a retained record, nothing can be kept, so they are reported missing.
 fn collect_outputs(
-    log_writer: &Arc<Mutex<Option<LogWriter>>>,
+    log_writer: &Mutex<Option<LogWriter>>,
     checkout: &Path,
     request: &RunStartRequest,
 ) -> Vec<OutputRecord> {

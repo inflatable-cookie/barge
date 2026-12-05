@@ -147,7 +147,7 @@ pub struct State {
     /// Operator labels, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    /// Number of active runs, requested with `?runs=1`.
+    /// Number of active batch runs and services, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_runs: Option<u32>,
     /// Whether the daemon has a power backend, requested with `?runs=1`.

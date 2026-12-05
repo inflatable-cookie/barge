@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind as IoErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::time::UNIX_EPOCH;
 
 use barge::run::{LogRef, OutputRecord, OutputStatus};
@@ -13,6 +14,7 @@ use barge_machine::{auth, base64, RunLogResponse};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::registry::RunRegistry;
 use crate::{Error, Result};
 
 const META_SUFFIX: &str = ".meta.json";
@@ -49,13 +51,15 @@ pub(crate) struct RetainedOutput {
 pub(crate) struct LogStore {
     dir: PathBuf,
     retention_ms: u64,
+    registry: Weak<RunRegistry>,
 }
 
 impl LogStore {
-    pub(crate) fn new(dir: PathBuf, retention_s: u64) -> Self {
+    pub(crate) fn new(dir: PathBuf, retention_s: u64, registry: Weak<RunRegistry>) -> Self {
         Self {
             dir,
             retention_ms: retention_s.saturating_mul(1000),
+            registry,
         }
     }
 
@@ -101,8 +105,6 @@ impl LogStore {
             .map_err(|error| {
                 Error::new(format!("cannot create log {}: {error}", path.display()))
             })?;
-        file.try_lock()
-            .map_err(|error| Error::new(format!("cannot hold log {}: {error}", path.display())))?;
         Ok(LogWriter {
             store: self.clone(),
             _hold: hold,
@@ -241,7 +243,8 @@ impl LogStore {
     /// Remove logs older than `retention_ms` relative to `now_unix_ms`,
     /// including orphan `.log` files that have no `.meta.json`.
     pub(crate) fn prune_expired(&self, now_unix_ms: u64) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let (Some(registry), Ok(entries)) = (self.registry.upgrade(), fs::read_dir(&self.dir))
+        else {
             return;
         };
         let mut orphans = Vec::new();
@@ -266,21 +269,27 @@ impl LogStore {
                 }
             } else if let Some(request_id) = name.strip_suffix(LOG_SUFFIX) {
                 if !self.meta_path(request_id).exists() {
-                    orphans.push(path);
+                    orphans.push((request_id.to_owned(), path));
                 }
             } else if let Some(stem) = name.strip_suffix(OUTPUT_SUFFIX) {
                 // `<request id>.<index>.output`; a request ID has no dots.
-                let owner = stem.split_once('.').map(|(request_id, _)| request_id);
-                if owner.is_some_and(|request_id| !self.meta_path(request_id).exists()) {
-                    orphans.push(path);
+                if let Some((owner, _)) = stem.split_once('.') {
+                    if !self.meta_path(owner).exists() {
+                        orphans.push((owner.to_owned(), path));
+                    }
                 }
             }
         }
-        for path in orphans {
-            if let Some(mtime_ms) = file_mtime_unix_ms(&path) {
-                if now_unix_ms.saturating_sub(mtime_ms) >= self.retention_ms {
-                    let _ = fs::remove_file(&path);
-                }
+        for (id, path) in orphans {
+            if file_mtime_unix_ms(&path)
+                .is_some_and(|mtime| now_unix_ms.saturating_sub(mtime) >= self.retention_ms)
+            {
+                registry.with_inactive_run(&id, || {
+                    // An active writer may have published metadata since the scan.
+                    if !self.meta_path(&id).exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                });
             }
         }
     }
@@ -452,6 +461,59 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use barge::testing::TempDir;
+
+    #[test]
+    fn pruning_preserves_an_old_live_log_until_its_handle_is_gone() {
+        use std::fs::FileTimes;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::service::Service;
+        use crate::SystemClock;
+
+        let temp = TempDir::new("live-service-log").unwrap();
+        let retention = 7 * 24 * 3600;
+        let registry = Arc::new(RunRegistry::new(retention, 1));
+        let service = Service::new(
+            "quiet".to_owned(),
+            Vec::new(),
+            &SystemClock,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let (handle, _) = registry
+            .register_run(
+                "quiet",
+                "digest".to_owned(),
+                "repo",
+                "hash",
+                0,
+                0,
+                Some(service),
+            )
+            .unwrap();
+        let store = LogStore::new(
+            temp.path().to_path_buf(),
+            retention,
+            Arc::downgrade(&registry),
+        );
+        for id in ["quiet", "orphan"] {
+            let file = File::create(store.log_path(id)).unwrap();
+            file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+                .unwrap();
+        }
+        let now = (retention + 2) * 1000;
+        handle.cancel();
+        store.prune_expired(now);
+        assert!(
+            store.log_path("quiet").exists(),
+            "a stopping service can still write output"
+        );
+        assert!(!store.log_path("orphan").exists());
+        registry.discard_run("quiet");
+        store.prune_expired(now);
+        assert!(!store.log_path("quiet").exists());
+    }
 
     #[test]
     fn service_log_wraps_and_resumes_lagging_follower_at_oldest_retained_byte() {
