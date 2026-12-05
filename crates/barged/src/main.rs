@@ -290,7 +290,7 @@ fn install_presence_signal_pipe(stop_tx: mpsc::Sender<()>) -> Result<PresenceSig
         return Err(Error::new("cannot install SIGTERM/SIGINT handler"));
     }
 
-    let reader = std::thread::Builder::new()
+    let reader = match std::thread::Builder::new()
         .name("barged-presence-signal".to_string())
         .spawn(move || {
             let mut buf = [0_u8; 16];
@@ -298,8 +298,18 @@ fn install_presence_signal_pipe(stop_tx: mpsc::Sender<()>) -> Result<PresenceSig
             let _ =
                 unsafe { libc::read(read_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
             let _ = stop_tx.send(());
-        })
-        .map_err(|e| Error::new(format!("cannot start signal watcher: {e}")))?;
+        }) {
+        Ok(reader) => reader,
+        Err(e) => {
+            PRESENCE_STOP_FD.store(-1, Ordering::SeqCst);
+            // SAFETY: `read_fd` and `write_fd` are open pipe descriptors being cleaned up on failure.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err(Error::new(format!("cannot start signal watcher: {e}")));
+        }
+    };
 
     Ok(PresenceSignalPipe {
         read_fd,

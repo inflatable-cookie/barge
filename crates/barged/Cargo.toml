@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Barge's machine daemon: state and power control for one tailnet machine"
+description = "Barge's machine daemon: state, presence, power control, and remote runs"
 
 [[bin]]
 name = "barged"

@@ -223,17 +223,21 @@ fn ensure_machine_id(path: &Path) -> Result<String> {
 fn ensure_sealing_key(path: &Path) -> Result<KeyPair> {
     match fs::read_to_string(path) {
         Ok(existing) => {
+            let existing = Zeroizing::new(existing);
             let trimmed = Zeroizing::new(existing.trim().to_owned());
-            let decoded = auth::decode(&trimmed, 32).ok_or_else(|| {
+            let decoded = Zeroizing::new(auth::decode(&trimmed, 32).ok_or_else(|| {
                 Error::new(format!(
                     "corrupt sealing key in {}: expected 64 lowercase hex characters",
                     path.display()
                 ))
-            })?;
-            let raw: [u8; 32] = decoded
-                .try_into()
-                .map_err(|_| Error::new("sealing key length mismatch"))?;
-            Ok(KeyPair::from_secret_bytes(raw))
+            })?);
+            let raw: Zeroizing<[u8; 32]> = Zeroizing::new(
+                decoded
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::new("sealing key length mismatch"))?,
+            );
+            Ok(KeyPair::from_secret_bytes(*raw))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let keypair = KeyPair::generate()

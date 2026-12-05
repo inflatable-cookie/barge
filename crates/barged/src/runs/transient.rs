@@ -223,8 +223,10 @@ pub(crate) fn reconcile_leftovers(
 /// Fail when any barge run unit is still active.
 fn ensure_no_run_units_active(host: &HostEnv) -> std::result::Result<(), String> {
     for unit in run_units(host)? {
-        if unit_active(host, &unit).map_err(|error| error.to_string())? {
-            return Err(format!("leftover run unit {unit} is still active"));
+        match unit_active(host, &unit) {
+            Ok(true) => return Err(format!("leftover run unit {unit} is still active")),
+            Ok(false) | Err(UnitActiveError::Missing { .. }) => {}
+            Err(error) => return Err(error.to_string()),
         }
     }
     Ok(())

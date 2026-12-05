@@ -92,6 +92,7 @@ impl LogStore {
             request_id: request_id.to_string(),
             file,
             hasher: Sha256::new(),
+            write_failed: false,
         })
     }
 
@@ -265,12 +266,19 @@ pub(crate) struct LogWriter {
     request_id: String,
     file: File,
     hasher: Sha256,
+    write_failed: bool,
 }
 
 impl LogWriter {
     pub(crate) fn append(&mut self, bytes: &[u8]) {
-        self.hasher.update(bytes);
-        let _ = self.file.write_all(bytes);
+        if self.write_failed {
+            return;
+        }
+        if self.file.write_all(bytes).is_ok() {
+            self.hasher.update(bytes);
+        } else {
+            self.write_failed = true;
+        }
     }
 
     /// The store the run's log and outputs are kept in.
@@ -284,19 +292,28 @@ impl LogWriter {
 
     /// Write the run's metadata, which makes its log and `outputs` retained.
     pub(crate) fn finish(mut self, finished_unix_ms: u64, outputs: Vec<OutputRecord>) -> LogRef {
-        let _ = self.file.flush();
+        if self.file.flush().is_err() {
+            self.write_failed = true;
+        }
         let digest = format!("sha256:{}", auth::hex(&self.hasher.finalize()));
         let location = LogStore::location_for(&self.request_id);
-        let meta = LogMeta {
-            request_id: self.request_id.clone(),
-            digest: digest.clone(),
-            location: location.clone(),
-            created_unix_ms: finished_unix_ms,
-            outputs,
-        };
-        if let Ok(encoded) = serde_json::to_vec(&meta) {
-            let meta_path = self.store.meta_path(&self.request_id);
-            let _ = write_atomic(&meta_path, &encoded);
+        if !self.write_failed {
+            let meta = LogMeta {
+                request_id: self.request_id.clone(),
+                digest: digest.clone(),
+                location: location.clone(),
+                created_unix_ms: finished_unix_ms,
+                outputs,
+            };
+            if let Ok(encoded) = serde_json::to_vec(&meta) {
+                let meta_path = self.store.meta_path(&self.request_id);
+                if let Err(error) = write_atomic(&meta_path, &encoded) {
+                    eprintln!(
+                        "barged: cannot write log metadata {}: {error}",
+                        meta_path.display()
+                    );
+                }
+            }
         }
         self.store.prune_expired(finished_unix_ms);
         LogRef { digest, location }
@@ -311,6 +328,14 @@ fn file_mtime_unix_ms(path: &Path) -> Option<u64> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }

@@ -1598,8 +1598,9 @@ mod macos {
         let clock_dyn: Arc<dyn PresenceClock> = clock;
         let mut monitor = PresenceMonitor::new(output, source, clock_dyn)
             .with_refresh_interval(Some(MACOS_IDLE_CHECK_INTERVAL));
-        monitor.init(query_macos_session())?;
-        let outcome = monitor.run_loop(&rx);
+        let outcome = monitor
+            .init(query_macos_session())
+            .and_then(|()| monitor.run_loop(&rx));
 
         stopping.store(true, Ordering::SeqCst);
         let rl_to_release = {

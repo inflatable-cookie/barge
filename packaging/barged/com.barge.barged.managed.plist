@@ -27,6 +27,9 @@
   <key>KeepAlive</key>
   <true/>
 
+  <key>StandardOutPath</key>
+  <string>/var/lib/barge/barged.log</string>
+
   <key>StandardErrorPath</key>
   <string>/var/lib/barge/barged.log</string>
 </dict>
