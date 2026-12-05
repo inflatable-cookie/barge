@@ -8,7 +8,7 @@
 #   systemctl --user enable --now barged-presence
 [Unit]
 Description=Barge desktop presence publisher (barged presence)
-After=graphical-session.target
+After=graphical-session-pre.target
 PartOf=graphical-session.target
 
 [Service]
@@ -18,11 +18,11 @@ Restart=on-failure
 RestartSec=5s
 
 NoNewPrivileges=yes
-PrivateTmp=yes
+# X11 needs the display socket and display-manager credentials in /tmp.
+PrivateTmp=no
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=-/run/barge-presence
-PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

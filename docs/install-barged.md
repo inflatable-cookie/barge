@@ -310,6 +310,21 @@ facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
    systemctl --user enable --now barged-presence
    ```
 
+   GNOME and KDE import the display environment into the systemd user manager.
+   For wlroots compositors that leave this to their startup config, add this
+   line before starting the helper:
+
+   ```sh
+   dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+   ```
+
+   If the compositor does not start `graphical-session.target`, start
+   `barged-presence.service` with `systemctl --user start barged-presence` after
+   that import. On a custom X11 session, import `DISPLAY` and, if set,
+   `XAUTHORITY` into the user manager before starting the helper. When
+   launching a compositor from a TTY login, also import `XDG_SESSION_ID` so the
+   helper can track that login's seat.
+
 3. Point `barged`'s config at the shared directory:
 
    ```json

@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use barge::testing::TempDir;
-use barged::presence::{SOURCE_IDLE_MONITOR, SOURCE_LOGIND};
+use barged::presence::{SOURCE_IDLE_MONITOR, SOURCE_INHIBITOR, SOURCE_LOGIND};
 use barged::{PresenceDocument, PresenceState};
 use zbus::names::OwnedUniqueName;
 use zbus::wire::{OwnedObjectPath, Variant};
@@ -31,6 +31,8 @@ const LOGIND_PATH: &str = "/org/freedesktop/login1";
 const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
 const MUTTER_PATH: &str = "/org/gnome/Mutter/IdleMonitor/Core";
 const MUTTER_IFACE: &str = "org.gnome.Mutter.IdleMonitor";
+const POWERDEVIL: &str = "org.kde.Solid.PowerManagement.PolicyAgent";
+const POWERDEVIL_PATH: &str = "/org/kde/Solid/PowerManagement/PolicyAgent";
 
 struct PrivateBus {
     child: Child,
@@ -161,6 +163,16 @@ impl FakeSessionManager {
     }
 }
 
+struct FakePowerDevil(Arc<AtomicBool>);
+
+#[zbus::interface(name = "org.kde.Solid.PowerManagement.PolicyAgent")]
+impl FakePowerDevil {
+    fn has_inhibition(&self, flags: u32) -> bool {
+        assert_eq!(flags, 4, "PowerDevil screen-idle policy");
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 struct FakeLogindManager {
     uid: u32,
 }
@@ -184,6 +196,7 @@ impl FakeLogindManager {
 
 struct FakeLogindSession {
     locked: Arc<AtomicBool>,
+    idle: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Session")]
@@ -202,6 +215,22 @@ impl FakeLogindSession {
     fn locked_hint(&self) -> bool {
         self.locked.load(Ordering::SeqCst)
     }
+    #[zbus(property)]
+    fn idle_hint(&self) -> bool {
+        self.idle.load(Ordering::SeqCst)
+    }
+}
+
+fn emit_logind_bool(conn: &zbus::Connection, name: &str, value: bool) {
+    let changed = HashMap::from([(name, Variant::from(value))]);
+    futures_lite::future::block_on(conn.emit_signal(
+        None::<&str>,
+        SESSION_PATH,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(LOGIND_SESSION, changed, Vec::<&str>::new()),
+    ))
+    .unwrap();
 }
 
 fn wait_for_doc(
@@ -225,7 +254,7 @@ fn wait_for_doc(
 }
 
 #[test]
-fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
+fn presence_follows_addressed_watches_inhibitors_and_logind_fallback() {
     let dir = TempDir::new("barged-presence-bus").unwrap();
     let Some((_session_bus, session_addr)) = start_private_bus(&dir, "session") else {
         eprintln!("skipped: dbus-daemon is not installed");
@@ -238,6 +267,14 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
 
     std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &session_addr);
     std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &system_addr);
+    for name in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_ID",
+        "XDG_CURRENT_DESKTOP",
+    ] {
+        std::env::remove_var(name);
+    }
 
     // SAFETY: geteuid has no preconditions.
     let own_uid = unsafe { libc::geteuid() };
@@ -245,55 +282,66 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
     let mutter_state = Arc::new(FakeMutterState::default());
     mutter_state.idle_ms.store(1_000, Ordering::SeqCst);
 
-    let (session_srv, system_srv, locked) = futures_lite::future::block_on(async {
-        let session_srv = zbus::Connection::session().await.unwrap();
-        session_srv
-            .request_name("org.gnome.Mutter.IdleMonitor")
-            .await
-            .unwrap();
-        session_srv
-            .object_server()
-            .at(
-                MUTTER_PATH,
-                FakeMutter {
-                    state: Arc::clone(&mutter_state),
-                },
-            )
-            .await
-            .unwrap();
-        session_srv
-            .request_name("org.gnome.SessionManager")
-            .await
-            .unwrap();
-        session_srv
-            .object_server()
-            .at("/org/gnome/SessionManager", FakeSessionManager)
-            .await
-            .unwrap();
+    let (session_srv, system_srv, locked, idle_hint, kde_inhibited) =
+        futures_lite::future::block_on(async {
+            let session_srv = zbus::Connection::session().await.unwrap();
+            session_srv
+                .request_name("org.gnome.Mutter.IdleMonitor")
+                .await
+                .unwrap();
+            session_srv
+                .object_server()
+                .at(
+                    MUTTER_PATH,
+                    FakeMutter {
+                        state: Arc::clone(&mutter_state),
+                    },
+                )
+                .await
+                .unwrap();
+            session_srv
+                .request_name("org.gnome.SessionManager")
+                .await
+                .unwrap();
+            session_srv
+                .object_server()
+                .at("/org/gnome/SessionManager", FakeSessionManager)
+                .await
+                .unwrap();
 
-        let locked = Arc::new(AtomicBool::new(false));
-        let system_srv = zbus::Connection::system().await.unwrap();
-        system_srv
-            .request_name("org.freedesktop.login1")
-            .await
-            .unwrap();
-        system_srv
-            .object_server()
-            .at(LOGIND_PATH, FakeLogindManager { uid: own_uid })
-            .await
-            .unwrap();
-        system_srv
-            .object_server()
-            .at(
-                SESSION_PATH,
-                FakeLogindSession {
-                    locked: Arc::clone(&locked),
-                },
-            )
-            .await
-            .unwrap();
-        (session_srv, system_srv, locked)
-    });
+            let kde_inhibited = Arc::new(AtomicBool::new(false));
+            session_srv.request_name(POWERDEVIL).await.unwrap();
+            session_srv
+                .object_server()
+                .at(POWERDEVIL_PATH, FakePowerDevil(kde_inhibited.clone()))
+                .await
+                .unwrap();
+
+            let locked = Arc::new(AtomicBool::new(false));
+            let idle_hint = Arc::new(AtomicBool::new(true));
+            let system_srv = zbus::Connection::system().await.unwrap();
+            system_srv
+                .request_name("org.freedesktop.login1")
+                .await
+                .unwrap();
+            system_srv
+                .object_server()
+                .at(LOGIND_PATH, FakeLogindManager { uid: own_uid })
+                .await
+                .unwrap();
+            system_srv
+                .object_server()
+                .at(
+                    SESSION_PATH,
+                    FakeLogindSession {
+                        locked: Arc::clone(&locked),
+                        idle: Arc::clone(&idle_hint),
+                    },
+                )
+                .await
+                .unwrap();
+            (session_srv, system_srv, locked, idle_hint, kde_inhibited)
+        });
 
     // Part 1: addressed WatchFired signals arrive on the same connection that
     // registered AddIdleWatch and AddUserActiveWatch.
@@ -331,6 +379,27 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
         "idle transition from addressed WatchFired",
     );
 
+    kde_inhibited.store(true, Ordering::SeqCst);
+    futures_lite::future::block_on(session_srv.emit_signal(
+        None::<&str>,
+        POWERDEVIL_PATH,
+        POWERDEVIL,
+        "InhibitionsChanged",
+        &(),
+    ))
+    .unwrap();
+    wait_for_doc(
+        &out,
+        |d| d.state == PresenceState::Active && d.source == SOURCE_INHIBITOR,
+        "PowerDevil keeps the idle session active",
+    );
+    futures_lite::future::block_on(session_srv.release_name(POWERDEVIL)).unwrap();
+    wait_for_doc(
+        &out,
+        |d| d.state == PresenceState::Idle && d.source == SOURCE_IDLE_MONITOR,
+        "PowerDevil disappearing clears its inhibition",
+    );
+
     // Wait briefly for arm_user_active_watch() to complete.
     let active_deadline = Instant::now() + Duration::from_secs(3);
     let (active_dest, active_id) = loop {
@@ -365,6 +434,30 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
         "active transition from addressed WatchFired",
     );
 
+    // Losing Mutter at runtime invalidates its last reading. Logind supplies
+    // both the first fallback reading and later changes to the hint.
+    futures_lite::future::block_on(session_srv.release_name(MUTTER_IFACE)).unwrap();
+    wait_for_doc(
+        &out,
+        |d| d.state == PresenceState::Idle && d.source == SOURCE_LOGIND,
+        "Mutter runtime fallback",
+    );
+    idle_hint.store(false, Ordering::SeqCst);
+    emit_logind_bool(&system_srv, "IdleHint", false);
+    wait_for_doc(
+        &out,
+        |d| d.state == PresenceState::Active && d.source == SOURCE_LOGIND,
+        "logind hint reset",
+    );
+
+    mutter_state.idle_ms.store(300_000, Ordering::SeqCst);
+    futures_lite::future::block_on(session_srv.request_name(MUTTER_IFACE)).unwrap();
+    wait_for_doc(
+        &out,
+        |d| d.state == PresenceState::Idle && d.source == SOURCE_IDLE_MONITOR,
+        "Mutter returns",
+    );
+
     stop_tx.send(()).unwrap();
     handle.join().unwrap().unwrap();
     assert!(!out.exists(), "clean shutdown removes presence file");
@@ -377,26 +470,14 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
     let out2_thread = out2.clone();
     let handle2 = thread::spawn(move || barged::run_presence_helper(&out2_thread, stop_rx2));
 
-    // Give init + event loop a brief moment and confirm no active file is written.
-    thread::sleep(Duration::from_millis(150));
-    assert!(
-        !out2.exists(),
-        "unlocked session with failing AddIdleWatch must stay unknown (no file)"
+    wait_for_doc(
+        &out2,
+        |d| d.state == PresenceState::Active && d.source == SOURCE_LOGIND,
+        "startup fallback when AddIdleWatch fails",
     );
 
-    // Locking the session still produces Locked (logind) via fallback.
     locked.store(true, Ordering::SeqCst);
-    let mut changed: HashMap<&str, Variant<'_>> = HashMap::new();
-    changed.insert("LockedHint", Variant::from(true));
-    let invalidated: Vec<&str> = Vec::new();
-    futures_lite::future::block_on(system_srv.emit_signal(
-        None::<&str>,
-        SESSION_PATH,
-        "org.freedesktop.DBus.Properties",
-        "PropertiesChanged",
-        &(LOGIND_SESSION, changed, invalidated),
-    ))
-    .unwrap();
+    emit_logind_bool(&system_srv, "LockedHint", true);
 
     let locked_doc = wait_for_doc(
         &out2,

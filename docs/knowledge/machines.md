@@ -451,17 +451,54 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
     `"idle_monitor"`, `"inhibitor"`, `"resume_grace"`, `"logind"`, or another
     desktop's source name).
 
-- **Helper behaviour (`barged presence`):** writes only on state changes and
-  5-minute heartbeats. On Linux it is purely event-driven with no polling,
-  subscribing to `org.gnome.Mutter.IdleMonitor` (`AddIdleWatch` at 5 minutes and
-  `AddUserActiveWatch` on the same D-Bus connection), `org.gnome.SessionManager`
-  (`IsInhibited(8)` plus `InhibitorAdded`/`InhibitorRemoved`), and logind
-  (`LockedHint`/`Active`, `PrepareForSleep` with the post-resume sequence under
-  [protocol and trust](#protocol-and-trust) (2-second proof, 60-second first idle
-  bound), and user `idle` block inhibitors); active idle inhibitors force
-  `state: "active"` with `source: "inhibitor"`, and when compositor idle
-  watches fail or are unavailable it falls back to logind and removes its file
-  when state is unknown. As an explicit platform exception (since public macOS
+- **Helper behaviour (`barged presence`):** writes on state changes and
+  5-minute heartbeats. It removes the file when state is unknown. Linux waits
+  for events and logs the selected idle source and available inhibitors on
+  startup.
+
+- **Linux idle sources** are tried in order using session environment and
+  protocol probes. Mutter's `IdleMonitor` uses `AddIdleWatch` and
+  `AddUserActiveWatch` on the same D-Bus connection. Wayland binds
+  `ext_idle_notifier_v1` and a seat. Native X11 sessions use positive and
+  negative XSync alarms on `IDLETIME`. The fallback is logind's `IdleHint`
+  property for the active graphical session. A lost display source's reading
+  is discarded before trying the next eligible source. Xwayland's counter
+  covers its own server. A Wayland session falls back directly to logind when
+  its compositor idle source fails. Gamescope 3.17.0 lacks the
+  `ext_idle_notifier_v1` global in its Wayland server setup. Steam Game Mode
+  uses logind when the global is absent and Wayland idle notifications when
+  the compositor advertises it. Logind reflects only what the session
+  reports and may keep an unattended session active.
+  [Gamescope 3.17.0 server setup](https://github.com/ValveSoftware/gamescope/blob/e6674a98118ca7b098b98a3874b8f195ae1bf750/src/wlserver.cpp#L2264)
+  [Wayland Explorer registry capture](https://github.com/vially/wayland-explorer/blob/7dee5a7638f450d8a95a1984fa1853365a33bfc6/src/data/compositors/gamescope.json)
+
+  The packaged Linux user unit shares the host's read-only `/tmp` to reach
+  local X11 sockets and display-manager authorization files. Its presence
+  directory is writable.
+
+- **Linux session and inhibition:** logind supplies `LockedHint`, `Active`
+  and `PrepareForSleep`. Mutter and XSync use the counter-based
+  [post-resume sequence](#protocol-and-trust). A new Wayland notification
+  starts active and can take five minutes to report an already idle seat.
+  On wake the helper uses a 60-second first idle threshold, then restores
+  five minutes on the next `resumed` event.
+  Wayland's `get_idle_notification` respects surface idle inhibitors, which
+  report active with `source: "idle_monitor"`.
+  [ext-idle-notify protocol](https://wayland.app/protocols/ext-idle-notify-v1)
+
+  In an unlocked active session, any available D-Bus idle inhibitor reports
+  active with `source: "inhibitor"`. The helper combines logind user `idle`
+  block inhibitors, GNOME SessionManager `IsInhibited(8)`, and KDE
+  PowerDevil `HasInhibition(4)` for the `ChangeScreenSettings` policy,
+  updated on `InhibitionsChanged`. KDE routes ScreenSaver requests through
+  PowerDevil.
+  The standard `org.freedesktop.ScreenSaver` API exposes no query for inhibit
+  state. The helper uses these desktop APIs for queryable state.
+  [PowerDevil policy enum](https://github.com/KDE/powerdevil/blob/v6.3.6/daemon/powerdevilpolicyagent.h#L62-L66)
+  [KDE ScreenSaver forwarding](https://github.com/KDE/kscreenlocker/blob/master/interface.cpp)
+  [Idle Inhibit D-Bus specification](https://specifications.freedesktop.org/idle-inhibit/latest/)
+
+- **macOS helper:** as an explicit platform exception (since public macOS
   APIs offer no unprivileged, zero-TCC push equivalent to `AddUserActiveWatch`
   or `InhibitorAdded`/`InhibitorRemoved` and no private SPIs or Input
   Monitoring prompts are used), on macOS it combines event-driven listeners
