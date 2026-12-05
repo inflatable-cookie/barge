@@ -13,6 +13,7 @@ use barge_machine::{
     base64, RunStreamEventKind, ServiceBinding, ServiceList, ServiceLog, ServicePhase, ServicePort,
     ServiceStart, ServiceStatus, SERVICE_LIST_SCHEMA, SERVICE_LOG_SCHEMA, SERVICE_STATUS_SCHEMA,
 };
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::logs::LogChunk;
 use super::registry::RunHandle;
@@ -37,14 +38,25 @@ pub(super) struct Service {
     ports: Vec<ServicePort>,
     lease: Mutex<Lease>,
     changed: Condvar,
+    tunnel_slots: Arc<Semaphore>,
+    max_tunnels: usize,
 }
 
 struct Lease {
     deadline: Instant,
     until_unix_ms: u64,
+    ttl: Duration,
     phase: ServicePhase,
     addresses: Vec<SocketAddrV4>,
     expired: bool,
+    // Dropping the sender wakes all tunnels, including those still connecting.
+    tunnel_lifetime: Option<watch::Sender<()>>,
+}
+
+pub(crate) struct ServiceTunnel {
+    pub(crate) address: SocketAddrV4,
+    pub(crate) stopped: watch::Receiver<()>,
+    pub(crate) _slot: OwnedSemaphorePermit,
 }
 
 impl Service {
@@ -53,6 +65,7 @@ impl Service {
         ports: Vec<ServicePort>,
         now: &dyn Clock,
         ttl: Duration,
+        max_tunnels: u16,
     ) -> Result<Self, RunError> {
         Ok(Self {
             id,
@@ -60,16 +73,21 @@ impl Service {
             lease: Mutex::new(Lease {
                 deadline: lease_deadline(now.now_monotonic(), ttl)?,
                 until_unix_ms: lease_timestamp(now, ttl),
+                ttl,
                 phase: ServicePhase::Starting,
                 addresses: Vec::new(),
                 expired: false,
+                tunnel_lifetime: Some(watch::Sender::new(())),
             }),
             changed: Condvar::new(),
+            tunnel_slots: Arc::new(Semaphore::new(usize::from(max_tunnels))),
+            max_tunnels: usize::from(max_tunnels),
         })
     }
 
-    pub(super) fn status(&self, outcome: Option<RunOutcome>) -> ServiceStatus {
+    pub(super) fn status(&self, outcome: Option<RunOutcome>, now: Instant) -> ServiceStatus {
         let lease = lock(&self.lease);
+        let remaining_ms = lease.deadline.saturating_duration_since(now).as_millis();
         ServiceStatus {
             schema: SERVICE_STATUS_SCHEMA.to_owned(),
             id: self.id.clone(),
@@ -79,6 +97,8 @@ impl Service {
                 lease.phase
             },
             lease_until_unix_ms: lease.until_unix_ms,
+            lease_ttl_s: Some(lease.ttl.as_secs()),
+            lease_remaining_ms: Some(u64::try_from(remaining_ms).unwrap_or(u64::MAX)),
             ports: self
                 .ports
                 .iter()
@@ -88,6 +108,7 @@ impl Service {
                     address: lease.addresses.get(index).copied(),
                 })
                 .collect(),
+            active_tunnels: Some(self.max_tunnels - self.tunnel_slots.available_permits()),
             lease_expired: lease.expired,
             outcome,
         }
@@ -106,6 +127,7 @@ impl Service {
         }
         lease.deadline = lease_deadline(instant, ttl)?;
         lease.until_unix_ms = lease_timestamp(now, ttl);
+        lease.ttl = ttl;
         self.changed.notify_all();
         Ok(())
     }
@@ -115,11 +137,18 @@ impl Service {
         if matches!(lease.phase, ServicePhase::Starting | ServicePhase::Running) {
             lease.phase = ServicePhase::Stopping;
         }
+        lease.tunnel_lifetime.take();
         self.changed.notify_all();
     }
 
+    fn close_tunnels(&self) {
+        lock(&self.lease).tunnel_lifetime.take();
+    }
+
     pub(super) fn finished(&self) {
-        lock(&self.lease).phase = ServicePhase::Finished;
+        let mut lease = lock(&self.lease);
+        lease.phase = ServicePhase::Finished;
+        lease.tunnel_lifetime.take();
         self.changed.notify_all();
     }
 
@@ -132,6 +161,7 @@ impl Service {
             if remaining.is_zero() {
                 lease.expired = true;
                 lease.phase = ServicePhase::Stopping;
+                lease.tunnel_lifetime.take();
                 drop(lease);
                 handle.cancel();
                 return;
@@ -166,6 +196,45 @@ impl Service {
                 },
             );
         }
+    }
+
+    fn tunnel(&self, port: &str, clock: &dyn Clock) -> Result<ServiceTunnel, RunError> {
+        let lease = lock(&self.lease);
+        let stopped = lease
+            .tunnel_lifetime
+            .as_ref()
+            .filter(|_| {
+                lease.phase == ServicePhase::Running && clock.now_monotonic() < lease.deadline
+            })
+            .ok_or_else(|| RunError::Conflict {
+                code: "service_not_live",
+                message: format!("service {:?} is not running", self.id),
+            })?
+            .subscribe();
+        let index = self
+            .ports
+            .iter()
+            .position(|declared| declared.name == port)
+            .ok_or_else(|| {
+                RunError::NotFound(format!("service {:?} has no port {port:?}", self.id))
+            })?;
+        let address = lease
+            .addresses
+            .get(index)
+            .copied()
+            .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+            .ok_or_else(|| RunError::Internal("service port has no loopback address".to_owned()))?;
+        let slot = Arc::clone(&self.tunnel_slots)
+            .try_acquire_owned()
+            .map_err(|_| RunError::Conflict {
+                code: "service_tunnel_limit",
+                message: format!("service {:?} tunnel limit is {}", self.id, self.max_tunnels),
+            })?;
+        Ok(ServiceTunnel {
+            address,
+            stopped,
+            _slot: slot,
+        })
     }
 }
 
@@ -329,9 +398,15 @@ impl RunManager {
         }
         validate_ports(&ports)?;
         let ttl = self.service_ttl(ttl_s)?;
-        let service = Service::new(run.request_id.clone(), ports, self.clock.as_ref(), ttl)?;
+        let service = Service::new(
+            run.request_id.clone(),
+            ports,
+            self.clock.as_ref(),
+            ttl,
+            self.max_service_tunnels,
+        )?;
         let handle = self.start_work(run, Some((service, digest)))?;
-        service_status(&handle)
+        self.status_of(&handle)
     }
 
     fn service_ttl(&self, seconds: Option<u64>) -> Result<Duration, RunError> {
@@ -353,7 +428,7 @@ impl RunManager {
             .registry
             .live_services()
             .iter()
-            .filter_map(|handle| service_status(handle).ok())
+            .filter_map(|handle| self.status_of(handle).ok())
             .collect();
         services.retain(|status| status.phase != ServicePhase::Finished);
         services.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -375,7 +450,23 @@ impl RunManager {
 
     pub(crate) fn service_status(&self, id: &str) -> Result<ServiceStatus, RunError> {
         let handle = self.service_handle(id)?;
-        service_status(&handle)
+        self.status_of(&handle)
+    }
+
+    fn status_of(&self, handle: &RunHandle) -> Result<ServiceStatus, RunError> {
+        let service = handle
+            .service()
+            .ok_or_else(|| RunError::Internal("registered service has no lease".to_owned()))?;
+        Ok(service.status(
+            handle.result().map(|result| result.outcome),
+            self.clock.now_monotonic(),
+        ))
+    }
+
+    pub(crate) fn service_tunnel(&self, id: &str, port: &str) -> Result<ServiceTunnel, RunError> {
+        let handle = self.service_handle(id)?;
+        let service = handle.service().ok_or_else(|| unknown_service(id))?;
+        service.tunnel(port, self.clock.as_ref())
     }
 
     pub(crate) fn renew_service(
@@ -386,13 +477,13 @@ impl RunManager {
         let handle = self.service_handle(id)?;
         let service = handle.service().ok_or_else(|| unknown_service(id))?;
         service.renew(self.clock.as_ref(), self.service_ttl(ttl_s)?)?;
-        service_status(&handle)
+        self.status_of(&handle)
     }
 
     pub(crate) fn stop_service(&self, id: &str) -> Result<ServiceStatus, RunError> {
         let handle = self.service_handle(id)?;
         handle.cancel();
-        service_status(&handle)
+        self.status_of(&handle)
     }
 
     pub(crate) fn service_log_tail(&self, id: &str) -> Result<ServiceLog, RunError> {
@@ -421,7 +512,7 @@ impl RunManager {
                     chunk.finished = false;
                     return Ok(chunk);
                 }
-                if !handle.is_finished() && service.status(None).phase != ServicePhase::Finished {
+                if !handle.is_finished() && lock(&service.lease).phase != ServicePhase::Finished {
                     return Ok(LogChunk {
                         next: cursor.unwrap_or(0),
                         bytes: Vec::new(),
@@ -437,13 +528,6 @@ impl RunManager {
             .map_err(|error| RunError::Internal(error.to_string()))?
             .ok_or_else(|| RunError::NotFound(format!("no log retained for service {id:?}")))
     }
-}
-
-fn service_status(handle: &RunHandle) -> Result<ServiceStatus, RunError> {
-    let service = handle
-        .service()
-        .ok_or_else(|| RunError::Internal("registered service has no lease".to_owned()))?;
-    Ok(service.status(handle.result().map(|result| result.outcome)))
 }
 
 fn unknown_service(id: &str) -> RunError {
@@ -627,14 +711,22 @@ mod tests {
             elapsed_ms: AtomicU64::new(0),
         };
         let ttl = Duration::from_secs(1);
-        let service = Service::new("svc".to_owned(), Vec::new(), &clock, ttl).unwrap();
+        let service = Service::new("svc".to_owned(), Vec::new(), &clock, ttl, 0).unwrap();
         let handle = RunHandle::new("digest".to_owned(), Some((0, service)));
         let service = handle.service().unwrap();
         clock.elapsed_ms.store(900, Ordering::SeqCst);
         service.renew(&clock, ttl).unwrap();
-        assert_eq!(service.status(None).lease_until_unix_ms, 101_900);
+        assert_eq!(
+            service
+                .status(None, clock.now_monotonic())
+                .lease_until_unix_ms,
+            101_900
+        );
         clock.elapsed_ms.store(1_899, Ordering::SeqCst);
-        assert_eq!(service.status(None).phase, ServicePhase::Starting);
+        assert_eq!(
+            service.status(None, clock.now_monotonic()).phase,
+            ServicePhase::Starting
+        );
         clock.elapsed_ms.store(1_900, Ordering::SeqCst);
         assert!(matches!(
             service.renew(&clock, ttl),
@@ -645,8 +737,9 @@ mod tests {
         ));
         service.watch_lease(&handle, &clock);
         assert!(handle.cancel_flag().load(Ordering::SeqCst));
-        assert_eq!(service.status(None).phase, ServicePhase::Stopping);
-        assert!(service.status(None).lease_expired);
+        let status = service.status(None, clock.now_monotonic());
+        assert_eq!(status.phase, ServicePhase::Stopping);
+        assert!(status.lease_expired);
     }
 
     #[test]

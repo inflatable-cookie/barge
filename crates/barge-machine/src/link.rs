@@ -9,6 +9,9 @@
 
 use std::time::Duration;
 
+use tokio::io::BufReader;
+use tokio::net::TcpStream;
+
 use crate::daemon::{confirm_power, Confirmation, DaemonClient};
 use crate::{
     ClientCredentials, Error, Machine, Path, PowerActionKind, PowerResult, Registry, Result,
@@ -94,26 +97,36 @@ impl MachineLink {
     /// Run `operation` on the first route that connects. An answer from the
     /// daemon, even a refusal, ends the search.
     pub fn run<T>(&self, operation: impl Fn(&DaemonClient) -> Result<T>) -> Result<Reached<T>> {
-        let mut unsent = Vec::new();
+        let mut failures = RouteFailures::default();
         for (path, client) in &self.routes {
             match operation(client) {
                 Ok(value) => return Ok(Reached { value, path: *path }),
-                Err(error) if error.not_sent() => unsent.push(error.message().to_owned()),
-                Err(error) => {
-                    return Err(if unsent.is_empty() {
-                        error
-                    } else {
-                        unsent.push(error.message().to_owned());
-                        error.with_message(unsent.join("; "))
-                    });
-                }
+                Err(error) => failures.record(error)?,
             }
         }
-        Err(Error::unsent(if unsent.is_empty() {
-            "no route to the machine".to_owned()
-        } else {
-            unsent.join("; ")
-        }))
+        Err(failures.unreachable())
+    }
+
+    /// Open a service tunnel over LAN first, falling back only if the request
+    /// could not have reached that route.
+    pub async fn service_connect(
+        &self,
+        id: &str,
+        port: &str,
+    ) -> Result<Reached<BufReader<TcpStream>>> {
+        let mut failures = RouteFailures::default();
+        let lan = self.routes.iter().filter(|(path, _)| *path == Path::Lan);
+        let tailnet = self
+            .routes
+            .iter()
+            .filter(|(path, _)| *path == Path::Tailscale);
+        for (path, client) in lan.chain(tailnet) {
+            match client.service_connect(id, port).await {
+                Ok(value) => return Ok(Reached { value, path: *path }),
+                Err(error) => failures.record(error)?,
+            }
+        }
+        Err(failures.unreachable())
     }
 
     /// Confirm, then request the countdown. The confirmation is asked once,
@@ -127,6 +140,31 @@ impl MachineLink {
     ) -> Result<Reached<PowerResult>> {
         confirm_power(machine, action, delay_s, confirmation)?;
         self.run(|client| client.power(action, delay_s))
+    }
+}
+
+#[derive(Default)]
+struct RouteFailures(Vec<String>);
+
+impl RouteFailures {
+    fn record(&mut self, error: Error) -> Result<()> {
+        if error.not_sent() {
+            self.0.push(error.message().to_owned());
+            return Ok(());
+        }
+        if self.0.is_empty() {
+            return Err(error);
+        }
+        self.0.push(error.message().to_owned());
+        Err(error.with_message(self.0.join("; ")))
+    }
+
+    fn unreachable(self) -> Error {
+        Error::unsent(if self.0.is_empty() {
+            "no route to the machine".to_owned()
+        } else {
+            self.0.join("; ")
+        })
     }
 }
 
@@ -240,6 +278,61 @@ mod tests {
         let reached = link.run(|client| client.state()).unwrap();
         assert_eq!(reached.path, Path::Tailscale);
         assert_eq!(reached.value.machine_id, "m1");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_prefers_lan_and_only_falls_back_before_connecting() {
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tailnet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = MachineLink::new(
+            vec![
+                route(Path::Lan, lan.local_addr().unwrap().port()),
+                route(Path::Tailscale, tailnet.local_addr().unwrap().port()),
+            ],
+            Some(Path::Tailscale),
+        );
+        let failed = thread::spawn(move || {
+            let (mut stream, _) = lan.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert!(request.starts_with("GET /v1/services/svc/ports/http/connect HTTP/1.1\r\n"));
+            // The LAN connection and request were made. Lose only the reply.
+        });
+        let error = link.service_connect("svc", "http").await.unwrap_err();
+        failed.join().unwrap();
+        assert!(!error.not_sent());
+        tailnet.set_nonblocking(true).unwrap();
+        assert_eq!(
+            tailnet.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        tailnet.set_nonblocking(false).unwrap();
+        let ready = thread::spawn(move || {
+            let (mut stream, _) = tailnet.accept().unwrap();
+            assert!(read_request(&mut stream).contains("Upgrade: barge-tunnel/1\r\n"));
+            // The peer's initial bytes can arrive in the response's own read.
+            stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: barge-tunnel/1\r\n\r\nhello").unwrap();
+        });
+        let mut reached = link.service_connect("svc", "http").await.unwrap();
+        assert_eq!(reached.path, Path::Tailscale);
+        let mut data = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reached.value, &mut data)
+            .await
+            .unwrap();
+        ready.join().unwrap();
+        assert_eq!(data, b"hello");
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = String::new();
+        let mut reader = std::io::BufReader::new(stream);
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(
+                std::io::BufRead::read_line(&mut reader, &mut request).unwrap(),
+                0
+            );
+        }
+        request
     }
 
     #[test]

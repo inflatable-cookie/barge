@@ -739,7 +739,14 @@ mod tests {
         let clock = crate::SystemClock;
         let register = |id: &str, is_service: bool| {
             let service = is_service.then(|| {
-                Service::new(id.to_owned(), Vec::new(), &clock, Duration::from_secs(60)).unwrap()
+                Service::new(
+                    id.to_owned(),
+                    Vec::new(),
+                    &clock,
+                    Duration::from_secs(60),
+                    0,
+                )
+                .unwrap()
             });
             registry.register_run(id, "digest".to_owned(), "repo", "hash", 0, 1, service)
         };

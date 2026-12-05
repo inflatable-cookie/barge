@@ -13,6 +13,7 @@ mod run;
 pub mod seal;
 pub mod secrets;
 mod service;
+mod service_forward;
 mod state;
 mod wol;
 pub use barge::run::UserActivitySource;
@@ -67,8 +68,9 @@ pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Regi
 pub use service::{
     ServiceBinding, ServiceList, ServiceLog, ServicePhase, ServicePort, ServiceRenew, ServiceStart,
     ServiceStatus, SERVICE_LIST_SCHEMA, SERVICE_LOG_SCHEMA, SERVICE_RENEW_SCHEMA,
-    SERVICE_START_SCHEMA, SERVICE_STATUS_SCHEMA,
+    SERVICE_START_SCHEMA, SERVICE_STATUS_SCHEMA, SERVICE_TUNNEL_PROTOCOL,
 };
+pub use service_forward::{ForwardedPort, ServiceForward};
 
 pub use run::{
     fetch_log, fetch_output, run_preview, run_remote, run_remote_with_cancel, run_resolve,

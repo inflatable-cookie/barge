@@ -663,6 +663,7 @@ started it. The start command takes the machine name.
 barge service start bazzite --port http=4173 --ttl 1h -- python3 -m http.server 4173
 barge service list bazzite
 barge service status bazzite SERVICE_ID
+barge service forward bazzite SERVICE_ID
 barge service renew bazzite SERVICE_ID --ttl 30m
 barge service logs bazzite SERVICE_ID --follow
 barge service stop bazzite SERVICE_ID
@@ -700,6 +701,26 @@ container port numbers must be unique. The start command returns after the
 process launches and its addresses are available. Applications may still be
 initializing when the addresses appear.
 
+### Forward a service port
+
+`barge service forward bazzite SERVICE_ID --port http` prints a local URL and
+stays in the foreground. Omit `--port` for a service with one port. The client
+binds an ephemeral port on `127.0.0.1` by default. Use
+`--local 127.0.0.1:8080` for a fixed port.
+
+`barge service start bazzite --port http=4173 --forward -- python3 -m http.server 4173`
+starts the service and opens a local listener for every declared port. Each
+local connection opens one authenticated tunnel. It carries raw TCP, including
+HTTP and WebSocket traffic. See [transport and trust](machines.md#protocol-and-trust).
+
+The forward exits with a reason on Ctrl-C or when the service stops. Ctrl-C
+closes the local listeners and their connections. The service keeps its lease.
+Add `--renew` to either forwarding command to renew the current lease halfway
+through each term while forwarding. The daemon closes every tunnel when the
+service stops. Status includes the active tunnel count.
+
+### Status, logs and endpoints
+
 With `--json`, every command prints a versioned document. Log follow emits
 one document per chunk. The daemon combines redacted stdout and stderr into a
 rolling log of up to 1 MiB in its retained-log area. Tail and follow start
@@ -719,6 +740,12 @@ Use a paired signature or an allowlisted Tailscale identity for these endpoints.
 | `POST /v1/services/<id>/stop` | Request teardown and return status. |
 | `GET /v1/services/<id>/logs` | Read the base64-encoded tail. |
 | `GET /v1/services/<id>/logs/follow` | Replay the tail and stream new bytes. |
+| `GET /v1/services/<id>/ports/<name>/connect` | Upgrade HTTP/1.1 with `Connection: Upgrade` and `Upgrade: barge-tunnel/1`. A successful `101` carries one TCP connection with half-close in both directions. |
+
+Connect has an empty request body. It returns a JSON refusal before upgrading
+if runs are disabled (403), the service or port is unknown (404), the service
+isn't live or its tunnel limit is reached (409), or the recorded loopback port
+can't be reached (502).
 
 Clients that supply Git credentials attach the ordinary run event stream
 during startup. Poll service status for allocated addresses. Service status

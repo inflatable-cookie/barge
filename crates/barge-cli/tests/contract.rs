@@ -207,6 +207,53 @@ fn check_run_output_document() {
     assert_eq!(fs::read(&dest).unwrap(), PAYLOAD);
 }
 
+fn check_service_forward_document() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    register_machine(&fixture, listener.local_addr().unwrap().port());
+    let daemon = thread::spawn(move || {
+        for phase in ["running", "finished"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = support::read_http_request(&mut stream).unwrap();
+            assert!(request.starts_with(b"GET /v1/services/svc HTTP/1.1\r\n"));
+            let body = json!({
+                "schema": "barge.service-status/1",
+                "id": "svc",
+                "phase": phase,
+                "lease_until_unix_ms": 60000,
+                "active_tunnels": 0,
+                "ports": [{"name": "http", "port": 4173, "address": "127.0.0.1:30000"}],
+            });
+            let body = body.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let refused = fixture.json(&["service", "forward", "pc", "svc", "--local", "0.0.0.0:0"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    let output = fixture.json(&["service", "forward", "pc", "svc"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("svc: service is Finished"));
+    let receipt = parse_document(&output);
+    assert_eq!(receipt["schema"], "barge.service-forward/1");
+    assert_eq!(receipt["data"]["service"], "svc");
+    let bindings = receipt["data"]["forwards"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["port"], "http");
+    let address: std::net::SocketAddrV4 = bindings[0]["local_address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(*address.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(address.port(), 0);
+    daemon.join().unwrap();
+}
+
 /// One route of [`serve_run_daemon`]: an exact request target, the body it
 /// answers with, and any extra response headers.
 type Route = (String, Vec<u8>, Vec<(String, String)>);
@@ -938,6 +985,7 @@ fn every_documented_success_document_matches_its_commands_output() {
     run_platform_flag_resolves_a_display_target();
     check_run_targets_document();
     check_run_output_document();
+    check_service_forward_document();
 
     // The other direction: a documented schema no command produced would let a
     // stale row pass unnoticed.

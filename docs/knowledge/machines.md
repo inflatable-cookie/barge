@@ -251,6 +251,11 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   can see that a power action happened, but cannot forge or replay it. Keep
   clocks synchronized. Bind a specific LAN address; wildcard binding requires
   `allow_wildcard` and produces a warning.
+- [Service tunnels](runs.md#forward-a-service-port) try LAN first, then
+  tailnet if the LAN connection could not be made. They inherit that route's
+  transport. Tailscale encrypts tailnet traffic. LAN HTTP authenticates the
+  upgrade and carries the tunneled bytes without encryption. Use the tailnet
+  across untrusted networks.
 - Endpoints: `GET /v1/state` (`barge.machine-state/2`, reporting `machine_id`,
   the bound interface's `mac` and `broadcast` when known), `GET /v1/state?load=1`
   to additionally request the optional `load` block cached for five seconds

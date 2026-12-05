@@ -12,6 +12,7 @@ mod outputs;
 mod places;
 pub(crate) mod registry;
 mod service;
+pub(crate) use service::ServiceTunnel;
 mod start;
 mod submodules;
 pub(crate) mod transient;
@@ -204,6 +205,7 @@ pub struct RunManager {
     log_retention_s: u64,
     max_services: u32,
     max_service_ttl_s: u64,
+    max_service_tunnels: u16,
     outputs_max_bytes: u64,
     max_seed_bytes: u64,
     max_submodule_bytes: u64,
@@ -257,6 +259,7 @@ impl RunManager {
             log_retention_s: config.log_retention_s,
             max_services: config.max_services,
             max_service_ttl_s: config.max_service_ttl_s,
+            max_service_tunnels: config.max_service_tunnels,
             outputs_max_bytes: config.outputs_max_bytes,
             max_seed_bytes: config.max_seed_bytes,
             max_submodule_bytes: config.max_submodule_bytes,

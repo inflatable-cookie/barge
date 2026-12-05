@@ -25,7 +25,7 @@ use serde_json::Value;
 /// (`BARGE_TEST_VOLUME_UUID`), so no test depends on the host's own volume.
 pub const TEST_UUID: &str = "11111111-2222-3333-4444-555555555555";
 
-fn read_http_request(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_http_request(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut request = Vec::new();
     let mut byte = [0_u8; 1];
     while !request.ends_with(b"\r\n\r\n") {
