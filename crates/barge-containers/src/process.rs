@@ -563,7 +563,10 @@ impl Running {
         if let Some(mut feeder) = self.stdin_feeder.take() {
             let _ = feeder.wait();
         }
-        self.status = self.child.wait().ok();
+        let reaped = self.child.wait().ok();
+        if self.status.is_none() {
+            self.status = reaped;
+        }
         self.group_closed = true;
     }
 

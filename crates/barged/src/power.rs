@@ -553,19 +553,28 @@ impl PowerController {
     }
 }
 
+#[cfg(target_os = "linux")]
+const MAX_NOTICE_LOG: usize = 1024;
+
+#[cfg(target_os = "linux")]
+struct NoticeLog {
+    offset: usize,
+    entries: Vec<Notice>,
+}
+
 /// logind's notices and the daemon's barrier, in one ordered log per process. The
 /// subscription that fills it is made once and replaced only when its stream
 /// ends.
 #[cfg(target_os = "linux")]
 struct Notices {
-    log: Mutex<Vec<Notice>>,
+    log: Mutex<NoticeLog>,
     /// Signalled when a notice or a barrier is recorded, or the stream ends.
     changed: Condvar,
     /// Set when the stream ends. Notices from a lost subscription cannot be
     /// trusted, so transitions following it fail.
     lost: AtomicBool,
     /// Keeps the bus connection the stream and the calls use open.
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
     /// The serial of the next barrier.
     barriers: AtomicU64,
 }
@@ -585,14 +594,20 @@ const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
 
 #[cfg(target_os = "linux")]
 impl Notices {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Notice>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, NoticeLog> {
         self.log
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn record(&self, notice: Notice) {
-        self.lock().push(notice);
+        let mut log = self.lock();
+        log.entries.push(notice);
+        if log.entries.len() > MAX_NOTICE_LOG {
+            let drop_count = MAX_NOTICE_LOG / 2;
+            log.entries.drain(..drop_count);
+            log.offset = log.offset.saturating_add(drop_count);
+        }
         self.changed.notify_all();
     }
 
@@ -647,22 +662,19 @@ impl Notices {
     /// them is what the transition starts from.
     fn boundary_after_barrier(&self) -> Result<usize> {
         let serial = self.barriers.fetch_add(1, Ordering::SeqCst);
-        self.connection
-            .emit_signal::<&str, _, _, _, _>(
-                None,
-                BARRIER_PATH,
-                BARRIER_INTERFACE,
-                BARRIER_MEMBER,
-                &serial,
-            )
-            .map_err(|error| {
-                Error::new(format!("cannot mark the power call on the bus: {error}"))
-            })?;
+        futures_lite::future::block_on(self.connection.emit_signal::<&str, _, _, _, _>(
+            None,
+            BARRIER_PATH,
+            BARRIER_INTERFACE,
+            BARRIER_MEMBER,
+            &serial,
+        ))
+        .map_err(|error| Error::new(format!("cannot mark the power call on the bus: {error}")))?;
         let deadline = Instant::now() + BARRIER_TIMEOUT;
         let mut log = self.lock();
         loop {
-            if let Some(base) = boundary(&log, serial) {
-                return Ok(base);
+            if let Some(base) = boundary(&log.entries, serial) {
+                return Ok(log.offset.saturating_add(base));
             }
             if self.lost.load(Ordering::SeqCst) {
                 return Err(Error::new("the logind notice stream has ended"));
@@ -683,7 +695,8 @@ impl Notices {
 
     /// The notices for `action` from `base` on, in arrival order.
     fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
-        notices_since(&self.lock(), base, action)
+        let log = self.lock();
+        notices_since(&log.entries, base.saturating_sub(log.offset), action)
     }
 }
 
@@ -732,22 +745,33 @@ fn notices() -> Result<Arc<Notices>> {
 
 #[cfg(target_os = "linux")]
 fn subscribe() -> Result<Arc<Notices>> {
-    let connection = zbus::blocking::Connection::system()
-        .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&connection)
-        .map_err(|error| Error::new(format!("cannot reach the bus's match rules: {error}")))?;
-    let rules = [
-        logind_rule("PrepareForSleep")?,
-        logind_rule("PrepareForShutdown")?,
-        barrier_rule()?,
-    ];
-    for rule in rules {
-        dbus.add_match_rule(rule)
-            .map_err(|error| Error::new(format!("cannot follow logind's notices: {error}")))?;
-    }
-    let messages = zbus::blocking::MessageIterator::from(&connection);
+    use futures_lite::StreamExt;
+
+    let connection = futures_lite::future::block_on(async {
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+        let dbus = zbus::fdo::DBusProxy::new(&connection)
+            .await
+            .map_err(|error| Error::new(format!("cannot reach the bus's match rules: {error}")))?;
+        let rules = [
+            logind_rule("PrepareForSleep")?,
+            logind_rule("PrepareForShutdown")?,
+            barrier_rule()?,
+        ];
+        for rule in rules {
+            dbus.add_match_rule(rule)
+                .await
+                .map_err(|error| Error::new(format!("cannot follow logind's notices: {error}")))?;
+        }
+        Ok::<_, Error>(connection)
+    })?;
+    let mut messages = zbus::MessageStream::from(&connection);
     let notices = Arc::new(Notices {
-        log: Mutex::new(Vec::new()),
+        log: Mutex::new(NoticeLog {
+            offset: 0,
+            entries: Vec::new(),
+        }),
         changed: Condvar::new(),
         lost: AtomicBool::new(false),
         connection,
@@ -757,12 +781,14 @@ fn subscribe() -> Result<Arc<Notices>> {
     std::thread::Builder::new()
         .name("barged-logind".to_string())
         .spawn(move || {
-            for message in messages {
-                match message {
-                    Ok(message) => watcher.observe(&message),
-                    Err(_) => break,
+            futures_lite::future::block_on(async {
+                while let Some(message) = messages.next().await {
+                    match message {
+                        Ok(message) => watcher.observe(&message),
+                        Err(_) => break,
+                    }
                 }
-            }
+            });
             mark_resume_unavailable();
             watcher.lost.store(true, Ordering::SeqCst);
             watcher.changed.notify_all();
@@ -777,9 +803,9 @@ fn logind_rule(member: &str) -> Result<zbus::MatchRule<'static>> {
     zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.login1")
-        .and_then(|builder| builder.interface(LOGIND_MANAGER))
-        .and_then(|builder| builder.member(member.to_string()))
-        .map(|builder| builder.build())
+        .interface(LOGIND_MANAGER)
+        .member(member.to_string())
+        .build()
         .map_err(|error| Error::new(format!("cannot match logind's {member}: {error}")))
 }
 
@@ -788,8 +814,8 @@ fn barrier_rule() -> Result<zbus::MatchRule<'static>> {
     zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface(BARRIER_INTERFACE)
-        .and_then(|builder| builder.member(BARRIER_MEMBER))
-        .map(|builder| builder.build())
+        .member(BARRIER_MEMBER)
+        .build()
         .map_err(|error| Error::new(format!("cannot match the barrier: {error}")))
 }
 
@@ -828,12 +854,19 @@ impl PowerTransition for LogindTransition {
 pub struct Logind;
 
 #[cfg(target_os = "linux")]
-impl Default for Logind {
-    fn default() -> Self {
-        // Start following sleep notices with the backend, before the first load
-        // request can arrive after the machine resumes.
+impl Logind {
+    /// Create the logind backend and subscribe to sleep notices immediately so
+    /// a resume before the first load or power request is never missed.
+    pub fn new() -> Self {
         let _ = notices();
         Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for Logind {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -852,23 +885,21 @@ impl PowerBackend for Logind {
         let base = notices.boundary_after_barrier()?;
         let method = logind_method(action)
             .ok_or_else(|| Error::new("cannot perform an unknown power action"))?;
-        notices
-            .connection
-            .call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some(LOGIND_MANAGER),
-                method,
-                // `interactive = false`: the polkit rule grants exactly these
-                // three actions to the daemon's user, so no prompt is possible.
-                &(false,),
-            )
-            .map_err(|error| {
-                Error::new(format!(
-                    "logind refused {method} for {}: {error}",
-                    action.as_str()
-                ))
-            })?;
+        futures_lite::future::block_on(notices.connection.call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some(LOGIND_MANAGER),
+            method,
+            // `interactive = false`: the polkit rule grants exactly these
+            // three actions to the daemon's user, so no prompt is possible.
+            &(false,),
+        ))
+        .map_err(|error| {
+            Error::new(format!(
+                "logind refused {method} for {}: {error}",
+                action.as_str()
+            ))
+        })?;
         Ok(Box::new(LogindTransition {
             action,
             base,
@@ -877,24 +908,30 @@ impl PowerBackend for Logind {
     }
 
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
-        let connection = zbus::blocking::Connection::system()
-            .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
-        let reply = connection
-            .call_method(
-                Some("org.freedesktop.login1"),
-                "/org/freedesktop/login1",
-                Some("org.freedesktop.login1.Manager"),
-                "Inhibit",
-                &("sleep:idle", "barged", why, "block"),
-            )
-            .map_err(|error| Error::new(format!("logind refused an idle-sleep lock: {error}")))?;
-        // The reply carries the lock as a file descriptor. Keeping it open keeps
-        // the lock; closing it is how logind learns the run is over.
-        let lock: zbus::zvariant::OwnedFd = reply
-            .body()
-            .deserialize()
-            .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
-        Ok(IdleInhibitor::new(lock))
+        futures_lite::future::block_on(async {
+            let connection = zbus::Connection::system()
+                .await
+                .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+            let reply = connection
+                .call_method(
+                    Some("org.freedesktop.login1"),
+                    "/org/freedesktop/login1",
+                    Some("org.freedesktop.login1.Manager"),
+                    "Inhibit",
+                    &("sleep:idle", "barged", why, "block"),
+                )
+                .await
+                .map_err(|error| {
+                    Error::new(format!("logind refused an idle-sleep lock: {error}"))
+                })?;
+            // The reply carries the lock as a file descriptor. Keeping it open keeps
+            // the lock; closing it is how logind learns the run is over.
+            let lock: zbus::wire::OwnedFd = reply
+                .body()
+                .deserialize()
+                .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
+            Ok(IdleInhibitor::new(lock))
+        })
     }
 
     fn user_active(&self) -> Option<bool> {
@@ -908,57 +945,70 @@ impl PowerBackend for Logind {
 
 #[cfg(target_os = "linux")]
 fn sample_logind_user_activity() -> UserActivity {
-    let Ok(connection) = zbus::blocking::Connection::system() else {
-        return UserActivity::unknown();
-    };
-    let Ok(reply) = connection.call_method(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1",
-        Some(LOGIND_MANAGER),
-        "ListSessions",
-        &(),
-    ) else {
-        return UserActivity::unknown();
-    };
-    // (id, uid, user, seat, object path) for each logind session.
-    type SessionRow = (String, u32, String, String, zbus::zvariant::OwnedObjectPath);
-    let Ok(sessions): std::result::Result<Vec<SessionRow>, _> = reply.body().deserialize() else {
-        return UserActivity::unknown();
-    };
-    // SAFETY: geteuid has no preconditions and returns this process's effective UID.
-    let own_uid = unsafe { libc::geteuid() };
-    let mut observed = Vec::new();
-    for (_id, uid, _user, seat, path) in sessions {
-        if seat.is_empty() {
-            continue;
+    let observed = futures_lite::future::block_on(async {
+        let Ok(connection) = zbus::Connection::system().await else {
+            return None;
+        };
+        let Ok(reply) = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some(LOGIND_MANAGER),
+                "ListSessions",
+                &(),
+            )
+            .await
+        else {
+            return None;
+        };
+        // (id, uid, user, seat, object path) for each logind session.
+        type SessionRow = (String, u32, String, String, zbus::wire::OwnedObjectPath);
+        let Ok(sessions): std::result::Result<Vec<SessionRow>, _> = reply.body().deserialize()
+        else {
+            return None;
+        };
+        // SAFETY: geteuid has no preconditions and returns this process's effective UID.
+        let own_uid = unsafe { libc::geteuid() };
+        let mut observed = Vec::new();
+        for (_id, uid, _user, seat, path) in sessions {
+            if seat.is_empty() {
+                continue;
+            }
+            let Ok(props_reply) = connection
+                .call_method(
+                    Some("org.freedesktop.login1"),
+                    path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "GetAll",
+                    &(LOGIND_SESSION,),
+                )
+                .await
+            else {
+                observed.push(None);
+                continue;
+            };
+            let Ok(props): std::result::Result<
+                std::collections::HashMap<String, zbus::wire::OwnedVariant>,
+                _,
+            > = props_reply.body().deserialize() else {
+                observed.push(None);
+                continue;
+            };
+            observed.push(Some(ObservedSession {
+                session_type: props
+                    .get("Type")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .map(str::to_owned),
+                active: props.get("Active").and_then(|v| bool::try_from(v).ok()),
+                locked_hint: props.get("LockedHint").and_then(|v| bool::try_from(v).ok()),
+                own_user: uid == own_uid,
+            }));
         }
-        let Ok(props_reply) = connection.call_method(
-            Some("org.freedesktop.login1"),
-            path.as_str(),
-            Some("org.freedesktop.DBus.Properties"),
-            "GetAll",
-            &(LOGIND_SESSION,),
-        ) else {
-            observed.push(None);
-            continue;
-        };
-        let Ok(props): std::result::Result<
-            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-            _,
-        > = props_reply.body().deserialize() else {
-            observed.push(None);
-            continue;
-        };
-        observed.push(Some(ObservedSession {
-            session_type: props
-                .get("Type")
-                .and_then(|v| <&str>::try_from(v).ok())
-                .map(str::to_owned),
-            active: props.get("Active").and_then(|v| bool::try_from(v).ok()),
-            locked_hint: props.get("LockedHint").and_then(|v| bool::try_from(v).ok()),
-            own_user: uid == own_uid,
-        }));
-    }
+        Some(observed)
+    });
+    let Some(observed) = observed else {
+        return UserActivity::unknown();
+    };
     evaluate_user_activity(&observed, || {
         let idle = mutter_idle_time_ms();
         (
@@ -976,17 +1026,20 @@ const LOGIND_SESSION: &str = "org.freedesktop.login1.Session";
 /// unavailable (for example on non-GNOME desktops).
 #[cfg(target_os = "linux")]
 fn mutter_idle_time_ms() -> Option<u64> {
-    let session = zbus::blocking::Connection::session().ok()?;
-    let reply = session
-        .call_method(
-            Some("org.gnome.Mutter.IdleMonitor"),
-            "/org/gnome/Mutter/IdleMonitor/Core",
-            Some("org.gnome.Mutter.IdleMonitor"),
-            "GetIdletime",
-            &(),
-        )
-        .ok()?;
-    reply.body().deserialize::<u64>().ok()
+    futures_lite::future::block_on(async {
+        let session = zbus::Connection::session().await.ok()?;
+        let reply = session
+            .call_method(
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "GetIdletime",
+                &(),
+            )
+            .await
+            .ok()?;
+        reply.body().deserialize::<u64>().ok()
+    })
 }
 
 /// Input idle threshold for GNOME Mutter's `IdleMonitor` (5 minutes, in ms).

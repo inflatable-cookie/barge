@@ -295,6 +295,7 @@ impl Colima {
 
     /// The Lima home the profiles' VMs live under: the configured one, else an
     /// inherited non-empty `LIMA_HOME`, else `<colima_home>/_lima`.
+    #[cfg(target_os = "macos")]
     pub(super) fn lima_home_dir(&self) -> PathBuf {
         self.lima_home
             .clone()

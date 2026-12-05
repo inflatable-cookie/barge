@@ -227,7 +227,10 @@ impl TailnetSide {
                 self.reported_failure = false;
                 self.next_check = Some(now + self.timing.recheck);
             }
-            Err(error) => self.retry(now, error.to_string()),
+            Err(error) => {
+                self.identity = None;
+                self.retry(now, error.to_string());
+            }
         }
     }
 
@@ -236,6 +239,7 @@ impl TailnetSide {
     fn bind(&mut self, addr: SocketAddr) -> std::io::Result<()> {
         let previous = self.bound.take();
         self.listener = None;
+        self.requested = None;
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let actual = listener.local_addr()?;

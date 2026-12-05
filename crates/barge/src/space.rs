@@ -432,25 +432,23 @@ fn evict(
             report.evicted.push(evicted.clone());
             Ok(Some(evicted))
         }
-        Err(error) => {
-            let size = size.unwrap_or_else(|| area.recorded_or_measure_bytes(info, false));
-            let kept = KeptRoot::new(
-                area,
-                info,
-                KeepReason::Refused,
-                size,
-                Some(error.message().to_string()),
-            );
-            match error.kind() {
-                // A policy refusal keeps the root and the run carries on.
-                ErrorKind::Refused | ErrorKind::NotFound => {
-                    report.kept.push(kept);
-                    Ok(None)
-                }
-                // A broken filesystem is never reported as a refusal.
-                _ => Err(error),
+        Err(error) => match error.kind() {
+            // A policy refusal keeps the root and the run carries on.
+            ErrorKind::Refused | ErrorKind::NotFound => {
+                let size = size.unwrap_or_else(|| area.recorded_or_measure_bytes(info, false));
+                let kept = KeptRoot::new(
+                    area,
+                    info,
+                    KeepReason::Refused,
+                    size,
+                    Some(error.message().to_string()),
+                );
+                report.kept.push(kept);
+                Ok(None)
             }
-        }
+            // A broken filesystem is never reported as a refusal.
+            _ => Err(error),
+        },
     }
 }
 

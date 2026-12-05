@@ -75,14 +75,17 @@ impl StateLock {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: flock operates on the descriptor owned by this guard, and
-            // the lock is released when that descriptor is closed.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
-                return Err(io_error(
-                    "cannot acquire account state lock",
-                    &path,
-                    &io::Error::last_os_error(),
-                ));
+            loop {
+                // SAFETY: flock operates on the descriptor owned by this guard,
+                // and the lock is released when that descriptor is closed.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io_error("cannot acquire account state lock", &path, &error));
             }
         }
         Ok(Self { _file: file })

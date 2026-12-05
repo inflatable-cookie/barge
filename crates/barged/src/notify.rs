@@ -49,75 +49,94 @@ impl PairingNotifier for DesktopNotifier {
 
 #[cfg(target_os = "linux")]
 fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCallback) {
+    use futures_lite::future::FutureExt;
+    use futures_lite::StreamExt;
     use std::collections::HashMap;
-    use zbus::zvariant::Value;
+    use zbus::wire::Variant;
 
-    let Ok(connection) = zbus::blocking::Connection::session() else {
-        return;
-    };
-    let Ok(proxy) = zbus::blocking::Proxy::new(
-        &connection,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    ) else {
-        return;
-    };
-    let mut signals = proxy.receive_signal("ActionInvoked").ok();
-    let summary = format!("{} wants to pair", notice.client_name);
-    let body = format!("Verification code: {}", notice.code);
-    let actions = vec!["approve", "Approve", "deny", "Deny"];
-    let hints: HashMap<&str, Value<'_>> = HashMap::new();
-    let Ok(reply) = connection.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "barged",
-            0_u32,
-            "",
-            summary.as_str(),
-            body.as_str(),
-            actions,
-            hints,
-            120_000_i32,
-        ),
-    ) else {
-        // Gaming Mode or headless session without a notification service: quiet no-op.
-        return;
-    };
-    let Ok(notification_id) = reply.body().deserialize::<u32>() else {
-        return;
-    };
-    let Some(ref mut iter) = signals else {
-        return;
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
-    for signal in iter {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        let Ok((id, action_key)): std::result::Result<(u32, String), _> =
-            signal.body().deserialize()
-        else {
-            continue;
+    futures_lite::future::block_on(async {
+        let Ok(connection) = zbus::Connection::session().await else {
+            return;
         };
-        if id != notification_id {
-            continue;
-        }
-        match action_key.as_str() {
-            "approve" => {
-                on_action(&notice.request_id, PairAction::Approve);
+        let Ok(proxy) = zbus::Proxy::new(
+            &connection,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await
+        else {
+            return;
+        };
+        let mut signals = proxy.receive_signal("ActionInvoked").await.ok();
+        let summary = format!("{} wants to pair", notice.client_name);
+        let body = format!("Verification code: {}", notice.code);
+        let actions = vec!["approve", "Approve", "deny", "Deny"];
+        let hints: HashMap<&str, Variant<'_>> = HashMap::new();
+        let Ok(reply) = connection
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "barged",
+                    0_u32,
+                    "",
+                    summary.as_str(),
+                    body.as_str(),
+                    actions,
+                    hints,
+                    120_000_i32,
+                ),
+            )
+            .await
+        else {
+            // Gaming Mode or headless session without a notification service: quiet no-op.
+            return;
+        };
+        let Ok(notification_id) = reply.body().deserialize::<u32>() else {
+            return;
+        };
+        let Some(ref mut stream) = signals else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            "deny" => {
-                on_action(&notice.request_id, PairAction::Deny);
+            let next = async { stream.next().await }
+                .race(async {
+                    async_io::Timer::after(remaining).await;
+                    None
+                })
+                .await;
+            let Some(signal) = next else {
                 break;
+            };
+            let Ok((id, action_key)): std::result::Result<(u32, String), _> =
+                signal.body().deserialize()
+            else {
+                continue;
+            };
+            if id != notification_id {
+                continue;
             }
-            _ => {}
+            match action_key.as_str() {
+                "approve" => {
+                    on_action(&notice.request_id, PairAction::Approve);
+                    break;
+                }
+                "deny" => {
+                    on_action(&notice.request_id, PairAction::Deny);
+                    break;
+                }
+                _ => {}
+            }
         }
-    }
+    });
 }
 
 /// Non-Linux no-op notifier.

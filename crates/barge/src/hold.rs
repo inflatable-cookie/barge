@@ -137,14 +137,9 @@ impl Drop for Hold {
             size: recorded,
             unix_ms: now,
         };
-        let skipped =
-            record_size_if_unchanged(directory, &measurement, |current| current == marker);
-        if let Some(reason) = skipped {
-            eprintln!(
-                "barge: not recording the size of {}: {reason}",
-                self.root_path.display()
-            );
-        }
+        // Recording size on release is advisory; never pollute consumer stderr
+        // from Drop if another holder or lock prevents updating it.
+        let _ = record_size_if_unchanged(directory, &measurement, |current| current == marker);
     }
 }
 

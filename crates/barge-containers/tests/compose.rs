@@ -697,7 +697,11 @@ esac
 while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
 entry='WORKLOAD=fixture-guest-secret'
 frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
-/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+python3 -c 'import os,sys; n=int(sys.argv[2]); out=open(sys.argv[1],"wb"); rem=n
+while rem>0:
+ b=os.read(0,min(65536,rem))
+ if not b: break
+ out.write(b); rem-=len(b)' "$root/input" "$frame_size"
 /usr/bin/grep -aqF "$entry" "$root/input" || exit 92
 printf 'executed\n'
 if "$interactive"; then
@@ -830,7 +834,11 @@ fn colima_exec_stops_streaming_regular_file_input_at_the_deadline() {
 while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
 entry='WORKLOAD=fixture-guest-secret'
 frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
-/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+python3 -c 'import os,sys; n=int(sys.argv[2]); out=open(sys.argv[1],"wb"); rem=n
+while rem>0:
+ b=os.read(0,min(65536,rem))
+ if not b: break
+ out.write(b); rem-=len(b)' "$root/input" "$frame_size"
 /usr/bin/grep -aqF "$entry" "$root/input" || exit 90
 printf 'ready\n'
 exec /bin/sleep 30
@@ -882,7 +890,11 @@ fn colima_exec_reports_a_failed_stdin_reader_on_a_late_wait() {
 while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done
 entry='WORKLOAD=fixture-guest-secret'
 frame_size=$(($2 + $3 + 8 + ${#entry} + 1))
-/bin/dd bs=1 count="$frame_size" of="$root/input" 2>/dev/null
+python3 -c 'import os,sys; n=int(sys.argv[2]); out=open(sys.argv[1],"wb"); rem=n
+while rem>0:
+ b=os.read(0,min(65536,rem))
+ if not b: break
+ out.write(b); rem-=len(b)' "$root/input" "$frame_size"
 /usr/bin/grep -aqF "$entry" "$root/input" || exit 90
 if IFS= read -r unexpected; then exit 91; fi
 printf 'accepted EOF\n'

@@ -73,7 +73,11 @@ impl Colima {
         profile: &str,
         repo_root: &Path,
     ) -> Vec<String> {
-        if self.host_os() != "macos" {
+        if self.host_os() != "macos"
+            || self
+                .require_managed(profile, "release VirtioFS references")
+                .is_err()
+        {
             return Vec::new();
         }
         let _ = self.drop_virtiofs_dentry_caches(profile, CACHE_DROP_TIMEOUT);

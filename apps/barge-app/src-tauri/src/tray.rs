@@ -2,7 +2,7 @@
 //! applies the plan and runs polls and actions off the event loop.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::{
@@ -32,6 +32,7 @@ struct Shared {
 }
 
 type SharedState = Arc<Mutex<Shared>>;
+type PollWake = Arc<(Mutex<bool>, Condvar)>;
 
 /// The menu as last built. It is rebuilt only when its items change; a
 /// countdown or a count of issues only updates the labels in place.
@@ -59,13 +60,15 @@ pub fn error_text(parts: &[&str]) -> String {
 
 pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Result<()> {
     let shared: SharedState = SharedState::default();
+    let poll_wake: PollWake = Arc::new((Mutex::new(false), Condvar::new()));
     let click_shared = shared.clone();
+    let click_wake = poll_wake.clone();
     let tray = tauri::tray::TrayIconBuilder::new()
         .icon_templated(icon)
         .tooltip("Barge")
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| {
-            handle(app, event.id().as_ref(), &click_shared);
+            handle(app, event.id().as_ref(), &click_shared, &click_wake);
         })
         .build(app)?;
 
@@ -103,7 +106,19 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
             } else {
                 Duration::from_secs(refresh_interval(&poll_app))
             };
-            std::thread::sleep(interval);
+            let (lock, cvar) = &*poll_wake;
+            if let Ok(mut woken) = lock.lock() {
+                if !*woken {
+                    if let Ok((guard, _)) = cvar.wait_timeout(woken, interval) {
+                        woken = guard;
+                    } else {
+                        continue;
+                    }
+                }
+                *woken = false;
+            } else {
+                std::thread::sleep(interval);
+            }
         }
     });
 
@@ -214,7 +229,7 @@ fn render(
     Ok(())
 }
 
-fn handle(app: &AppHandle, id: &str, shared: &SharedState) {
+fn handle(app: &AppHandle, id: &str, shared: &SharedState, poll_wake: &PollWake) {
     match id {
         "quit" => app.exit(0),
         "open" => show_view(app, None),
@@ -223,7 +238,7 @@ fn handle(app: &AppHandle, id: &str, shared: &SharedState) {
         _ if id.starts_with("storage:") => show_view(app, Some("storage")),
         _ => {
             if let Some((action, name)) = id.split_once(':') {
-                run_action(app, action, name, shared);
+                run_action(app, action, name, shared, poll_wake);
             }
         }
     }
@@ -232,15 +247,32 @@ fn handle(app: &AppHandle, id: &str, shared: &SharedState) {
 fn show_view(app: &AppHandle, view: Option<&'static str>) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = window::show(&app, view);
+        if let Err(error) = window::show(&app, view) {
+            eprintln!("Barge could not open its window: {error}");
+        }
     });
 }
 
-fn run_action(app: &AppHandle, action: &str, name: &str, shared: &SharedState) {
+fn wake_poll(poll_wake: &PollWake) {
+    let (lock, cvar) = &**poll_wake;
+    if let Ok(mut woken) = lock.lock() {
+        *woken = true;
+        cvar.notify_one();
+    }
+}
+
+fn run_action(
+    app: &AppHandle,
+    action: &str,
+    name: &str,
+    shared: &SharedState,
+    poll_wake: &PollWake,
+) {
     let app = app.clone();
     let action = action.to_owned();
     let name = name.to_owned();
     let shared = shared.clone();
+    let poll_wake = poll_wake.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let label = match action.as_str() {
             "restart" => Some("Restart"),
@@ -261,7 +293,9 @@ fn run_action(app: &AppHandle, action: &str, name: &str, shared: &SharedState) {
                     store.begin(&name, clicked);
                 }
             }
-            machines::action(observations, &name, &action)
+            let outcome = machines::action(observations, &name, &action);
+            wake_poll(&poll_wake);
+            outcome
         };
         if let Ok(mut state) = shared.lock() {
             state.action_error = result

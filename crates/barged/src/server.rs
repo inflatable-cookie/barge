@@ -407,7 +407,10 @@ impl AuthContext {
             return Err(refused());
         }
         let replay_key = format!("{}:{}", lan.client.id, lan.nonce);
-        let mut nonces = self.nonces.lock().map_err(|_| refused())?;
+        let mut nonces = self
+            .nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         nonces.retain(|_, expiry| *expiry >= lan.now);
         if nonces.contains_key(&replay_key) || nonces.len() >= 10000 {
             return Err(refused());
@@ -848,11 +851,10 @@ impl Daemon {
                     if is_upload {
                         handle_runs_upload(&runs, &request.body)
                     } else {
-                        handle_runs_have(
-                            &runs,
-                            &request.body,
-                            request.url == "/v1/runs/have?source=1",
-                        )
+                        let source = request.url.split_once('?').is_some_and(|(_, query)| {
+                            query.split(['&', '#']).any(|item| item == "source=1")
+                        });
+                        handle_runs_have(&runs, &request.body, source)
                     }
                 })
             };
@@ -1310,9 +1312,9 @@ impl Daemon {
                 ),
             ));
         }
-        self.runs.release_linger_for_power_action();
         match self.controller.request(document.action, document.delay_s) {
             Ok(pending) => {
+                self.runs.release_linger_for_power_action();
                 eprintln!(
                     "barged: {} accepted from {} ({}), fires at {}",
                     pending.action.as_str(),
@@ -2092,6 +2094,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }

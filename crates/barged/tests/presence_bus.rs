@@ -24,7 +24,7 @@ use barge::testing::TempDir;
 use barged::presence::{SOURCE_IDLE_MONITOR, SOURCE_LOGIND};
 use barged::{PresenceDocument, PresenceState};
 use zbus::names::OwnedUniqueName;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::wire::{OwnedObjectPath, Variant};
 
 const SESSION_PATH: &str = "/org/freedesktop/login1/session/_31";
 const LOGIND_PATH: &str = "/org/freedesktop/login1";
@@ -245,43 +245,55 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
     let mutter_state = Arc::new(FakeMutterState::default());
     mutter_state.idle_ms.store(1_000, Ordering::SeqCst);
 
-    let session_srv = zbus::blocking::Connection::session().unwrap();
-    session_srv
-        .request_name("org.gnome.Mutter.IdleMonitor")
-        .unwrap();
-    session_srv
-        .object_server()
-        .at(
-            MUTTER_PATH,
-            FakeMutter {
-                state: Arc::clone(&mutter_state),
-            },
-        )
-        .unwrap();
-    session_srv
-        .request_name("org.gnome.SessionManager")
-        .unwrap();
-    session_srv
-        .object_server()
-        .at("/org/gnome/SessionManager", FakeSessionManager)
-        .unwrap();
+    let (session_srv, system_srv, locked) = futures_lite::future::block_on(async {
+        let session_srv = zbus::Connection::session().await.unwrap();
+        session_srv
+            .request_name("org.gnome.Mutter.IdleMonitor")
+            .await
+            .unwrap();
+        session_srv
+            .object_server()
+            .at(
+                MUTTER_PATH,
+                FakeMutter {
+                    state: Arc::clone(&mutter_state),
+                },
+            )
+            .await
+            .unwrap();
+        session_srv
+            .request_name("org.gnome.SessionManager")
+            .await
+            .unwrap();
+        session_srv
+            .object_server()
+            .at("/org/gnome/SessionManager", FakeSessionManager)
+            .await
+            .unwrap();
 
-    let locked = Arc::new(AtomicBool::new(false));
-    let system_srv = zbus::blocking::Connection::system().unwrap();
-    system_srv.request_name("org.freedesktop.login1").unwrap();
-    system_srv
-        .object_server()
-        .at(LOGIND_PATH, FakeLogindManager { uid: own_uid })
-        .unwrap();
-    system_srv
-        .object_server()
-        .at(
-            SESSION_PATH,
-            FakeLogindSession {
-                locked: Arc::clone(&locked),
-            },
-        )
-        .unwrap();
+        let locked = Arc::new(AtomicBool::new(false));
+        let system_srv = zbus::Connection::system().await.unwrap();
+        system_srv
+            .request_name("org.freedesktop.login1")
+            .await
+            .unwrap();
+        system_srv
+            .object_server()
+            .at(LOGIND_PATH, FakeLogindManager { uid: own_uid })
+            .await
+            .unwrap();
+        system_srv
+            .object_server()
+            .at(
+                SESSION_PATH,
+                FakeLogindSession {
+                    locked: Arc::clone(&locked),
+                },
+            )
+            .await
+            .unwrap();
+        (session_srv, system_srv, locked)
+    });
 
     // Part 1: addressed WatchFired signals arrive on the same connection that
     // registered AddIdleWatch and AddUserActiveWatch.
@@ -304,15 +316,14 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
         .clone()
         .expect("AddIdleWatch was registered");
     mutter_state.idle_ms.store(300_000, Ordering::SeqCst);
-    session_srv
-        .emit_signal(
-            Some(idle_dest.as_str()),
-            MUTTER_PATH,
-            MUTTER_IFACE,
-            "WatchFired",
-            &idle_id,
-        )
-        .unwrap();
+    futures_lite::future::block_on(session_srv.emit_signal(
+        Some(idle_dest.as_str()),
+        MUTTER_PATH,
+        MUTTER_IFACE,
+        "WatchFired",
+        &idle_id,
+    ))
+    .unwrap();
 
     wait_for_doc(
         &out,
@@ -339,15 +350,14 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
     );
 
     mutter_state.idle_ms.store(50, Ordering::SeqCst);
-    session_srv
-        .emit_signal(
-            Some(active_dest.as_str()),
-            MUTTER_PATH,
-            MUTTER_IFACE,
-            "WatchFired",
-            &active_id,
-        )
-        .unwrap();
+    futures_lite::future::block_on(session_srv.emit_signal(
+        Some(active_dest.as_str()),
+        MUTTER_PATH,
+        MUTTER_IFACE,
+        "WatchFired",
+        &active_id,
+    ))
+    .unwrap();
 
     wait_for_doc(
         &out,
@@ -376,18 +386,17 @@ fn addressed_mutter_watches_and_watch_failure_fallback_work_on_real_dbus() {
 
     // Locking the session still produces Locked (logind) via fallback.
     locked.store(true, Ordering::SeqCst);
-    let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
-    changed.insert("LockedHint", Value::from(true));
+    let mut changed: HashMap<&str, Variant<'_>> = HashMap::new();
+    changed.insert("LockedHint", Variant::from(true));
     let invalidated: Vec<&str> = Vec::new();
-    system_srv
-        .emit_signal(
-            None::<&str>,
-            SESSION_PATH,
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            &(LOGIND_SESSION, changed, invalidated),
-        )
-        .unwrap();
+    futures_lite::future::block_on(system_srv.emit_signal(
+        None::<&str>,
+        SESSION_PATH,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        &(LOGIND_SESSION, changed, invalidated),
+    ))
+    .unwrap();
 
     let locked_doc = wait_for_doc(
         &out2,

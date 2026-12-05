@@ -196,6 +196,11 @@ mod macos {
     impl PairNotifier for MacOsPairNotifier {
         fn notify(&self, prompt: &PendingPairPrompt) {
             if let Ok(mut map) = self.requests.lock() {
+                if map.len() >= 64 {
+                    if let Some(evict) = map.keys().next().cloned() {
+                        map.remove(&evict);
+                    }
+                }
                 map.insert(prompt.request_id.clone(), prompt.machine_name.clone());
             }
             if let Some(center) = self.ensure_center() {

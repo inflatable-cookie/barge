@@ -1241,7 +1241,9 @@ impl Barge {
         let work_dir = resolve_cwd(&checkout, cwd.as_deref())?;
 
         let started_ms = self.core.clock.now_unix_ms();
-        let deadline = std::time::Instant::now() + request.budget;
+        let deadline = std::time::Instant::now()
+            .checked_add(request.budget)
+            .ok_or_else(|| crate::Error::usage("run budget overflows local clock"))?;
         let mut failed_stage = None;
         let outcome = if let Some(prepare) = request.prepare.as_deref() {
             let prep = self.spawn_local_phase(request, &work_dir, prepare, deadline)?;
@@ -1310,16 +1312,9 @@ impl Barge {
             .envs(&request.env)
             .process_group(0);
 
-        let mut child = match &request.owner {
-            RunOwner::Worktree(_) => {
-                return Err(crate::Error::usage(
-                    "worktree pools have been removed; pass a checkout path",
-                ));
-            }
-            RunOwner::Checkout(_) => cmd
-                .spawn()
-                .map_err(|error| crate::Error::io("cannot spawn", Path::new(program), &error))?,
-        };
+        let mut child = cmd
+            .spawn()
+            .map_err(|error| crate::Error::io("cannot spawn", Path::new(program), &error))?;
         loop {
             if let Some(status) = child
                 .try_wait()

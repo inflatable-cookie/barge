@@ -32,7 +32,10 @@ pub struct ActivePairSession {
     machine_id: Option<String>,
     existing_name: Option<String>,
     key: [u8; 32],
+    created_at: std::time::Instant,
 }
+
+const PAIR_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct PairSessionState(pub Arc<Mutex<HashMap<String, ActivePairSession>>>);
@@ -96,10 +99,12 @@ pub async fn machines_discover(
 /// The machines as they stand now: state is recomputed at the current time, so
 /// a countdown or a timeout moves without waiting for the next poll.
 pub fn snapshot(observations: &Mutex<Observations>) -> Result<Vec<MachineView>, String> {
-    observations
+    let mut views = observations
         .lock()
         .map(|observations| observations.snapshot(now_ms()))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    machines::enrich_from_account(&mut views);
+    Ok(views)
 }
 
 #[derive(Deserialize)]
@@ -156,9 +161,10 @@ pub async fn machines_pair_cancel(
 ) -> Result<(), String> {
     let sessions = Arc::clone(&sessions.0);
     super::blocking(move || {
-        if let Ok(mut guard) = sessions.lock() {
-            guard.remove(&request_id);
-        }
+        sessions
+            .lock()
+            .map_err(|error| error.to_string())?
+            .remove(&request_id);
         Ok(())
     })
     .await
@@ -289,11 +295,12 @@ pub fn pair_start_in(
         machine_id: input.machine_id.filter(|value| !value.trim().is_empty()),
         existing_name: input.existing_name.filter(|value| !value.trim().is_empty()),
         key: *derived.key(),
+        created_at: std::time::Instant::now(),
     };
-    sessions
-        .lock()
-        .map_err(|error| error.to_string())?
-        .insert(started.request_id.clone(), session);
+    let mut guard = sessions.lock().map_err(|error| error.to_string())?;
+    guard.retain(|_, existing| existing.created_at.elapsed() < PAIR_SESSION_TTL);
+    guard.insert(started.request_id.clone(), session);
+    drop(guard);
     Ok(PairStartView {
         request_id: started.request_id,
         code: derived.code().to_string(),
@@ -308,12 +315,14 @@ pub fn pair_poll_in(
     observations: &Mutex<Observations>,
     request_id: &str,
 ) -> Result<PairPollView, String> {
-    let session = sessions
-        .lock()
-        .map_err(|error| error.to_string())?
-        .get(request_id)
-        .cloned()
-        .ok_or_else(|| "Pairing session is no longer active".to_string())?;
+    let session = {
+        let mut guard = sessions.lock().map_err(|error| error.to_string())?;
+        guard.retain(|_, existing| existing.created_at.elapsed() < PAIR_SESSION_TTL);
+        guard
+            .get(request_id)
+            .cloned()
+            .ok_or_else(|| "Pairing session is no longer active".to_string())?
+    };
     let display_name = session
         .existing_name
         .as_deref()
@@ -345,11 +354,11 @@ pub fn pair_poll_in(
             })
         }
         PairStatus::Approved => {
-            remove_session(sessions, request_id);
             let client_id = status
                 .client_id
                 .ok_or_else(|| "Daemon approved pairing without a client ID".to_string())?;
             let saved_name = complete_pairing(registry, &session, &base, &client_id)?;
+            remove_session(sessions, request_id);
             machines::ensure_registry(registry, observations)?;
             Ok(PairPollView {
                 status: "approved",
@@ -463,10 +472,20 @@ fn unique_machine_name(raw: &str, registered: &[Machine]) -> String {
 }
 
 fn base_url(address: &str, port: u16) -> String {
-    if address.contains(':') && !address.starts_with('[') {
-        format!("http://[{address}]:{port}")
+    let trimmed = address
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| address.trim().strip_prefix("https://"))
+        .unwrap_or(address.trim())
+        .trim_end_matches('/');
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{host}]:{port}")
     } else {
-        format!("http://{address}:{port}")
+        format!("http://{trimmed}:{port}")
     }
 }
 
@@ -486,10 +505,11 @@ pub fn decide_pair_in(
     } else {
         daemon.deny_pair(request_id).map(|_| ())
     };
+    result.map_err(|error| error.to_string())?;
     if let Ok(mut store) = pending.lock() {
         store.remove(request_id);
     }
-    result.map_err(|error| error.to_string())
+    Ok(())
 }
 
 pub fn clients_in(registry: &Registry, name: &str) -> Result<Vec<PairedClientView>, String> {
@@ -533,7 +553,12 @@ pub fn revoke_client_in(
             || (creds.client_id.is_none() && revoked.client_id == "legacy")
     });
     if revoked_self {
-        let _ = registry.unpair(machine.name());
+        if let Err(error) = registry.unpair(machine.name()) {
+            eprintln!(
+                "Barge could not remove local credentials for {}: {error}",
+                machine.name()
+            );
+        }
         machines::ensure_registry(registry, observations)?;
     }
     Ok(())
@@ -719,11 +744,15 @@ pub async fn machines_begin(
         let Some(operation) = Operation::parse(&operation) else {
             return Err("Unknown machine action".into());
         };
-        let mut store = observations.lock().map_err(|error| error.to_string())?;
-        if let Some(clicked) = operation.clicked(now_ms()) {
-            store.begin(&name, clicked);
-        }
-        Ok(store.snapshot(now_ms()))
+        let mut views = {
+            let mut store = observations.lock().map_err(|error| error.to_string())?;
+            if let Some(clicked) = operation.clicked(now_ms()) {
+                store.begin(&name, clicked);
+            }
+            store.snapshot(now_ms())
+        };
+        machines::enrich_from_account(&mut views);
+        Ok(views)
     })
     .await
 }
@@ -808,7 +837,18 @@ mod tests {
             .add(Machine::new("pc", "192.0.2.1", "00:11:22:33:44:55").unwrap())
             .unwrap();
 
-        let previous = std::env::var_os("BARGE_STATE_DIR");
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("BARGE_STATE_DIR", value),
+                    None => std::env::remove_var("BARGE_STATE_DIR"),
+                }
+            }
+        }
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard(std::env::var_os("BARGE_STATE_DIR"));
         std::env::set_var("BARGE_STATE_DIR", &state_dir);
         let views = {
             let app = tauri::test::mock_app();
@@ -816,10 +856,7 @@ mod tests {
             let state = app.state::<MachineState>();
             tauri::async_runtime::block_on(machines_list(state))
         };
-        match previous {
-            Some(value) => std::env::set_var("BARGE_STATE_DIR", value),
-            None => std::env::remove_var("BARGE_STATE_DIR"),
-        }
+        drop(_guard);
 
         let views = views.unwrap();
         assert_eq!(views.len(), 1);

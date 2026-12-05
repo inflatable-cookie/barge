@@ -465,12 +465,18 @@ struct HttpRequest<'a> {
     host_header: Option<&'a str>,
 }
 
+fn deadline_after(timeout: Duration) -> Option<Instant> {
+    Instant::now().checked_add(timeout)
+}
+
 fn probe_tcp<'a>(
     hosts: impl IntoIterator<Item = &'a str>,
     port: u16,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let deadline = Instant::now() + timeout;
+    let Some(deadline) = deadline_after(timeout) else {
+        return ProbeOutcome::NotReady(ProbeFailure::TimedOut);
+    };
     match connect(hosts, port, deadline) {
         Ok(_) => ProbeOutcome::Ready,
         Err(failure) => ProbeOutcome::NotReady(failure),
@@ -483,7 +489,9 @@ fn probe_http<'a>(
     request: HttpRequest<'_>,
     timeout: Duration,
 ) -> ProbeOutcome {
-    let deadline = Instant::now() + timeout;
+    let Some(deadline) = deadline_after(timeout) else {
+        return ProbeOutcome::NotReady(ProbeFailure::TimedOut);
+    };
     let (mut stream, connected) = match connect(hosts, port, deadline) {
         Ok(connection) => connection,
         Err(failure) => return ProbeOutcome::NotReady(failure),

@@ -4,13 +4,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::cli_support::{
+    require_success, validate_argv, validate_image, validate_label, validate_name,
+};
 use crate::{ContainerFilter, ContainerSpec, Engine, Error, Invocation, Network};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
@@ -92,13 +94,7 @@ impl Podman {
     /// line-oriented env file. Consumers with a separate workload launcher
     /// can use that launcher to carry entries the file cannot represent.
     pub fn env_file_supports(key: &str, value: &str) -> bool {
-        !key.is_empty()
-            && !key.starts_with([' ', '\t', '#'])
-            && !key.contains(['=', '\0', '\n'])
-            && !value.contains(['\0', '\n'])
-            && !value.ends_with('\r')
-            // Podman's line scanner has a 64 KiB token limit, including delimiters.
-            && key.len().saturating_add(value.len()) < 65_534
+        crate::cli_support::env_file_supports(key, value)
     }
 
     /// Check host access without starting a container.
@@ -220,10 +216,33 @@ impl Podman {
         timeout: Duration,
         input: Option<File>,
     ) -> Result<Invocation, Error> {
-        validate_image(spec.image.as_str())?;
+        crate::cli_support::validate_image(spec.image.as_str())?;
         if let Some(name) = spec.name.as_deref() {
-            validate_name(name)?;
+            crate::cli_support::validate_name(name)?;
         }
+        crate::cli_support::validate_argv(&spec.argv)?;
+        if let Some(user) = spec.user.as_deref() {
+            if user.is_empty() || user.contains('\0') {
+                return Err(Error::InvalidSpec("invalid container user"));
+            }
+        }
+        if let Some(workdir) = spec.workdir.as_deref() {
+            if workdir.as_os_str().is_empty() || workdir.as_os_str().as_bytes().contains(&0) {
+                return Err(Error::InvalidSpec("invalid container workdir"));
+            }
+        }
+        for (key, value) in &spec.labels {
+            crate::cli_support::validate_label(key, value)?;
+        }
+        let rendered_mounts: Vec<OsString> = spec
+            .mounts
+            .iter()
+            .map(|mount| {
+                crate::mount_spec::MountSpec::try_from(mount)
+                    .map(|parsed| parsed.render_volume_flag())
+                    .map_err(|_| Error::InvalidSpec("invalid container mount specification"))
+            })
+            .collect::<Result<_, _>>()?;
 
         let operation = "podman run";
         let description = match (&self.systemd, &spec.name) {
@@ -277,14 +296,8 @@ impl Podman {
         if let Some(processes) = spec.limits.processes {
             command.arg(format!("--pids-limit={processes}"));
         }
-        for mount in &spec.mounts {
-            let mut value = mount.source.as_os_str().to_owned();
-            value.push(":");
-            value.push(&mount.target);
-            if mount.read_only {
-                value.push(":ro");
-            }
-            command.arg("--volume").arg(value);
+        for mount in rendered_mounts {
+            command.arg("--volume").arg(mount);
         }
         // The client deadline also covers engine startup. Conmon limits the
         // container separately if the client is killed before it can stop it.
@@ -297,7 +310,7 @@ impl Podman {
             input
         } else if !spec.env.0.is_empty() {
             command.args(["--env-file", "/dev/stdin"]);
-            Some(env_file(spec)?)
+            Some(crate::cli_support::stage_env_file(&spec.env)?)
         } else {
             None
         };
@@ -324,31 +337,6 @@ fn systemd_argument(argument: &OsStr) -> Cow<'_, OsStr> {
     Cow::Owned(OsString::from_vec(escaped))
 }
 
-fn env_file(spec: &ContainerSpec) -> Result<File, Error> {
-    if !spec
-        .env
-        .0
-        .iter()
-        .all(|(key, value)| Podman::env_file_supports(key, value))
-    {
-        return Err(Error::InvalidSpec(
-            "environment cannot be represented in a Podman env file",
-        ));
-    }
-    let io = |source| Error::Io {
-        operation: "stage container environment",
-        source,
-    };
-    // An unnamed 0600 file works across the systemd sandbox boundary when
-    // passed as a descriptor and cannot be left behind after a crash.
-    let mut file = tempfile::tempfile().map_err(io)?;
-    for (key, value) in &spec.env.0 {
-        writeln!(file, "{key}={value}").map_err(io)?;
-    }
-    file.rewind().map_err(io)?;
-    Ok(file)
-}
-
 impl Engine for Podman {
     fn run(&self, spec: &ContainerSpec, timeout: Duration) -> Result<Invocation, Error> {
         self.prepare_run(spec, timeout, None)
@@ -359,6 +347,7 @@ impl Engine for Podman {
         if argv.is_empty() {
             return Err(Error::InvalidSpec("exec needs a command"));
         }
+        validate_argv(argv)?;
         let operation = "podman exec";
         let mut command = Command::new("podman");
         command.args(["exec", name]).args(argv);
@@ -405,7 +394,10 @@ impl Engine for Podman {
                 // A dot is legal in a name and is special in Podman's regexp.
                 format!("name=^{}$", name.replace('.', "\\."))
             }
-            ContainerFilter::Label { key, value } => format!("label={key}={value}"),
+            ContainerFilter::Label { key, value } => {
+                validate_label(key, value)?;
+                format!("label={key}={value}")
+            }
         };
         Ok(self
             .control_stdout(
@@ -452,36 +444,6 @@ impl Engine for Podman {
         .find(|line| !line.is_empty())
         .map(str::to_owned)
         .ok_or(Error::InvalidOutput("Podman did not report an image ID"))
-    }
-}
-
-fn validate_image(image: &str) -> Result<(), Error> {
-    if image.is_empty() || image.starts_with('-') {
-        Err(Error::InvalidSpec("a local image reference is required"))
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_name(name: &str) -> Result<(), Error> {
-    if !name
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-    {
-        return Err(Error::InvalidSpec("invalid container name"));
-    }
-    Ok(())
-}
-
-fn require_success(operation: &'static str, status: ExitStatus) -> Result<(), Error> {
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::failed(operation, status))
     }
 }
 

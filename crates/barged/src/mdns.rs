@@ -34,8 +34,8 @@ pub struct AvahiAdvertiser;
 
 #[cfg(target_os = "linux")]
 struct AvahiRegistration {
-    connection: zbus::blocking::Connection,
-    group_path: zbus::zvariant::OwnedObjectPath,
+    connection: zbus::Connection,
+    group_path: zbus::wire::OwnedObjectPath,
 }
 
 #[cfg(target_os = "linux")]
@@ -44,13 +44,13 @@ impl MdnsRegistration for AvahiRegistration {}
 #[cfg(target_os = "linux")]
 impl Drop for AvahiRegistration {
     fn drop(&mut self) {
-        let _ = self.connection.call_method(
+        let _ = futures_lite::future::block_on(self.connection.call_method(
             Some("org.freedesktop.Avahi"),
             &self.group_path,
             Some("org.freedesktop.Avahi.EntryGroup"),
             "Free",
             &(),
-        );
+        ));
     }
 }
 
@@ -63,70 +63,76 @@ impl MdnsAdvertiser for AvahiAdvertiser {
         const AVAHI_PROTO_INET6: i32 = 1;
         const AVAHI_PROTO_UNSPEC: i32 = -1;
 
-        let connection = zbus::blocking::Connection::system()
-            .map_err(|e| Error::new(format!("cannot reach system D-Bus for Avahi: {e}")))?;
-        let reply = connection
-            .call_method(
-                Some("org.freedesktop.Avahi"),
-                "/",
-                Some("org.freedesktop.Avahi.Server"),
-                "EntryGroupNew",
-                &(),
-            )
-            .map_err(|e| Error::new(format!("Avahi EntryGroupNew failed: {e}")))?;
-        let group_path: zbus::zvariant::OwnedObjectPath = reply
-            .body()
-            .deserialize()
-            .map_err(|e| Error::new(format!("invalid Avahi EntryGroup path: {e}")))?;
+        futures_lite::future::block_on(async {
+            let connection = zbus::Connection::system()
+                .await
+                .map_err(|e| Error::new(format!("cannot reach system D-Bus for Avahi: {e}")))?;
+            let reply = connection
+                .call_method(
+                    Some("org.freedesktop.Avahi"),
+                    "/",
+                    Some("org.freedesktop.Avahi.Server"),
+                    "EntryGroupNew",
+                    &(),
+                )
+                .await
+                .map_err(|e| Error::new(format!("Avahi EntryGroupNew failed: {e}")))?;
+            let group_path: zbus::wire::OwnedObjectPath = reply
+                .body()
+                .deserialize()
+                .map_err(|e| Error::new(format!("invalid Avahi EntryGroup path: {e}")))?;
 
-        let interface = service.interface_index.unwrap_or(AVAHI_IF_UNSPEC);
-        let protocol = if service.address.is_unspecified() {
-            AVAHI_PROTO_UNSPEC
-        } else if service.address.is_ipv4() {
-            AVAHI_PROTO_INET
-        } else {
-            AVAHI_PROTO_INET6
-        };
-        let txt: Vec<Vec<u8>> = service
-            .txt
-            .iter()
-            .map(|(k, v)| format!("{k}={v}").into_bytes())
-            .collect();
+            let interface = service.interface_index.unwrap_or(AVAHI_IF_UNSPEC);
+            let protocol = if service.address.is_unspecified() {
+                AVAHI_PROTO_UNSPEC
+            } else if service.address.is_ipv4() {
+                AVAHI_PROTO_INET
+            } else {
+                AVAHI_PROTO_INET6
+            };
+            let txt: Vec<Vec<u8>> = service
+                .txt
+                .iter()
+                .map(|(k, v)| format!("{k}={v}").into_bytes())
+                .collect();
 
-        connection
-            .call_method(
-                Some("org.freedesktop.Avahi"),
-                &group_path,
-                Some("org.freedesktop.Avahi.EntryGroup"),
-                "AddService",
-                &(
-                    interface,
-                    protocol,
-                    0_u32,
-                    service.instance_name.as_str(),
-                    service.service_type.as_str(),
-                    "",
-                    "",
-                    service.port,
-                    txt,
-                ),
-            )
-            .map_err(|e| Error::new(format!("Avahi AddService failed: {e}")))?;
+            connection
+                .call_method(
+                    Some("org.freedesktop.Avahi"),
+                    &group_path,
+                    Some("org.freedesktop.Avahi.EntryGroup"),
+                    "AddService",
+                    &(
+                        interface,
+                        protocol,
+                        0_u32,
+                        service.instance_name.as_str(),
+                        service.service_type.as_str(),
+                        "",
+                        "",
+                        service.port,
+                        txt,
+                    ),
+                )
+                .await
+                .map_err(|e| Error::new(format!("Avahi AddService failed: {e}")))?;
 
-        connection
-            .call_method(
-                Some("org.freedesktop.Avahi"),
-                &group_path,
-                Some("org.freedesktop.Avahi.EntryGroup"),
-                "Commit",
-                &(),
-            )
-            .map_err(|e| Error::new(format!("Avahi Commit failed: {e}")))?;
+            connection
+                .call_method(
+                    Some("org.freedesktop.Avahi"),
+                    &group_path,
+                    Some("org.freedesktop.Avahi.EntryGroup"),
+                    "Commit",
+                    &(),
+                )
+                .await
+                .map_err(|e| Error::new(format!("Avahi Commit failed: {e}")))?;
 
-        Ok(Box::new(AvahiRegistration {
-            connection,
-            group_path,
-        }))
+            Ok(Box::new(AvahiRegistration {
+                connection,
+                group_path,
+            }) as Box<dyn MdnsRegistration>)
+        })
     }
 }
 

@@ -1,5 +1,9 @@
-export type Presence = "present" | "absent" | "mismatch";
-export interface VolumeSummary { name: string; presence: Presence; free_bytes: number | null }
+type Presence = "present" | "absent" | "mismatch";
+export interface VolumeSummary {
+  name: string;
+  presence: Presence;
+  free_bytes: number | null;
+}
 export type Theme = "system" | "light" | "dark";
 export interface Preferences {
   launch_at_login: boolean;
@@ -8,38 +12,41 @@ export interface Preferences {
   show_window_at_launch: boolean;
 }
 export interface AppApi {
-  volumes(): Promise<VolumeSummary[]>;
+  volumes(): Promise<Array<VolumeSummary>>;
   doctorStatus(): Promise<DoctorStatus>;
   preferences(): Promise<Preferences>;
   /** Resolves with what was stored: launch at login comes back from the OS. */
   savePreferences(preferences: Preferences): Promise<Preferences>;
   openWindow(): Promise<void>;
   quit(): Promise<void>;
-  machines(): Promise<MachineView[]>;
+  machines(): Promise<Array<MachineView>>;
   /** Polls every daemon and returns the machines as they now stand. */
-  refreshMachines(): Promise<MachineView[]>;
-  discoverMachines(): Promise<DiscoveredMachineView[]>;
+  refreshMachines(): Promise<Array<MachineView>>;
+  discoverMachines(): Promise<Array<DiscoveredMachineView>>;
   startPair(input: PairStartInput): Promise<PairStartView>;
   pollPair(requestId: string): Promise<PairPollView>;
   cancelPair(requestId: string): Promise<void>;
-  pendingPairs(): Promise<PendingPairPrompt[]>;
+  pendingPairs(): Promise<Array<PendingPairPrompt>>;
   approvePair(machineName: string, requestId: string): Promise<void>;
   denyPair(machineName: string, requestId: string): Promise<void>;
-  machineClients(name: string): Promise<PairedClientView[]>;
+  machineClients(name: string): Promise<Array<PairedClientView>>;
   revokeClient(name: string, clientId: string): Promise<void>;
   removeMachine(name: string): Promise<void>;
   /** Records the click in the shared state at once and returns the machines as they now stand. */
-  beginMachineAction(name: string, operation: string): Promise<MachineView[]>;
+  beginMachineAction(name: string, operation: string): Promise<Array<MachineView>>;
   machineAction(name: string, operation: string): Promise<void>;
   presenceAllow(name: string): Promise<void>;
   presenceAuto(name: string): Promise<void>;
   moonlight(): Promise<void>;
 }
 
-export interface DoctorStatus { observation: { findings: number; observed_at_unix_ms: number } | null; error: string | null }
-export type PowerAction = "sleep" | "restart" | "shutdown";
+export interface DoctorStatus {
+  observation: { findings: number; observed_at_unix_ms: number } | null;
+  error: string | null;
+}
+type PowerAction = "sleep" | "restart" | "shutdown" | "unknown";
 /** The states `machine_state.rs` returns; the window words them, the menu words them the same way. */
-export type Phase =
+type Phase =
   | "offline"
   | "checking"
   | "waking"
@@ -59,7 +66,7 @@ export interface MachineStatus {
   deadline_unix_ms: number | null;
   /** When Barge last saw the machine; set only while it is unreachable. */
   last_seen_unix_ms: number | null;
-  offers: Offer[];
+  offers: Array<Offer>;
   /** Whether Barge polls this machine fast until the state settles. */
   waiting: boolean;
 }

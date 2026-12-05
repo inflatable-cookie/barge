@@ -33,7 +33,7 @@ pub fn recorded_lease(record_dir: &Path, profile: &str, project: &str) -> Option
                 return None;
             }
         },
-        None => record_file::read_strict(&path, usize::MAX).ok()??,
+        None => record_file::read_strict(&path, record_file::MAX_LEASE_RECORD_BYTES).ok()??,
     };
     let text = std::str::from_utf8(&bytes).ok()?;
     let id = text.trim();

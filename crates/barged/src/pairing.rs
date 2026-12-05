@@ -16,11 +16,12 @@ pub const PAIR_TTL_MS: u64 = 120_000;
 const RETAIN_DECIDED_MS: u64 = 300_000;
 const MAX_PENDING: usize = 16;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum Decision {
     Pending {
-        key: [u8; 32],
+        key: zeroize::Zeroizing<[u8; 32]>,
     },
+    Approving,
     Approved {
         client_id: String,
         decided_at_ms: u64,
@@ -31,6 +32,31 @@ enum Decision {
     Expired {
         expired_at_ms: u64,
     },
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending { .. } => f.write_str("Pending { key: [REDACTED] }"),
+            Self::Approving => f.write_str("Approving"),
+            Self::Approved {
+                client_id,
+                decided_at_ms,
+            } => f
+                .debug_struct("Approved")
+                .field("client_id", client_id)
+                .field("decided_at_ms", decided_at_ms)
+                .finish(),
+            Self::Denied { decided_at_ms } => f
+                .debug_struct("Denied")
+                .field("decided_at_ms", decided_at_ms)
+                .finish(),
+            Self::Expired { expired_at_ms } => f
+                .debug_struct("Expired")
+                .field("expired_at_ms", expired_at_ms)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +139,7 @@ impl PairingStore {
             created_at_ms: now_ms,
             expires_at_ms,
             decision: Decision::Pending {
-                key: *derived.key(),
+                key: zeroize::Zeroizing::new(*derived.key()),
             },
         };
         entries.insert(request_id.clone(), entry);
@@ -133,7 +159,7 @@ impl PairingStore {
         let entry = entries.get_mut(request_id)?;
         advance_expiry(entry, now_ms);
         let (status, client_id) = match &entry.decision {
-            Decision::Pending { .. } => (PairStatus::Pending, None),
+            Decision::Pending { .. } | Decision::Approving => (PairStatus::Pending, None),
             Decision::Approved { client_id, .. } => (PairStatus::Approved, Some(client_id.clone())),
             Decision::Denied { .. } => (PairStatus::Denied, None),
             Decision::Expired { .. } => (PairStatus::Expired, None),
@@ -183,8 +209,12 @@ impl PairingStore {
                 .ok_or(PairDecisionError::NotFound)?;
             advance_expiry(entry, now_ms);
             match &entry.decision {
-                Decision::Pending { key } => (entry.client_name.clone(), *key),
-                Decision::Approved { .. } => {
+                Decision::Pending { key } => {
+                    let key = key.clone();
+                    entry.decision = Decision::Approving;
+                    (entry.client_name.clone(), key)
+                }
+                Decision::Approving | Decision::Approved { .. } => {
                     return Err(PairDecisionError::AlreadyDecided(PairStatus::Approved))
                 }
                 Decision::Denied { .. } => {
@@ -194,9 +224,21 @@ impl PairingStore {
             }
         };
 
-        let record = state
-            .add_client(&client_name, &key, now_ms)
-            .map_err(|e| PairDecisionError::Internal(e.message().to_string()))?;
+        let record = match state.add_client(&client_name, &key, now_ms) {
+            Ok(record) => record,
+            Err(e) => {
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = entries.get_mut(request_id) {
+                    if matches!(entry.decision, Decision::Approving) {
+                        entry.decision = Decision::Pending { key };
+                    }
+                }
+                return Err(PairDecisionError::Internal(e.message().to_string()));
+            }
+        };
 
         let mut entries = self
             .entries
@@ -232,7 +274,7 @@ impl PairingStore {
                 };
                 Ok(())
             }
-            Decision::Approved { .. } => {
+            Decision::Approving | Decision::Approved { .. } => {
                 Err(PairDecisionError::AlreadyDecided(PairStatus::Approved))
             }
             Decision::Denied { .. } => Err(PairDecisionError::AlreadyDecided(PairStatus::Denied)),
@@ -254,7 +296,7 @@ fn prune(entries: &mut HashMap<String, Entry>, now_ms: u64) {
         advance_expiry(entry, now_ms);
     }
     entries.retain(|_, entry| match entry.decision {
-        Decision::Pending { .. } => true,
+        Decision::Pending { .. } | Decision::Approving => true,
         Decision::Approved { decided_at_ms, .. } | Decision::Denied { decided_at_ms } => {
             now_ms.saturating_sub(decided_at_ms) < RETAIN_DECIDED_MS
         }

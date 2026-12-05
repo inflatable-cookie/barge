@@ -106,12 +106,15 @@ pub(crate) fn environment_entry_for_existing(path: &Path) -> io::Result<Option<E
     Ok(path.file_name().and_then(environment_entry))
 }
 
+/// Maximum size read for lease records or colliding environment JSON records.
+pub(crate) const MAX_LEASE_RECORD_BYTES: usize = 256 * 1024;
+
 /// Read a sidecar override first, then a legacy flat-path value.
 pub(crate) fn read_lease_record(
     path: &Path,
     entry: &EnvironmentEntry,
 ) -> io::Result<LeaseRecordState> {
-    let legacy = read_strict(path, usize::MAX)?;
+    let legacy = read_strict(path, MAX_LEASE_RECORD_BYTES)?;
     let environment_data = match legacy.as_deref() {
         Some(bytes) => is_environment_json_alias(path, entry, bytes)?,
         None => false,
@@ -134,7 +137,7 @@ pub(crate) fn has_environment_json_record(
     path: &Path,
     entry: &EnvironmentEntry,
 ) -> io::Result<bool> {
-    let Some(bytes) = read_strict(path, usize::MAX)? else {
+    let Some(bytes) = read_strict(path, MAX_LEASE_RECORD_BYTES)? else {
         return Ok(false);
     };
     is_environment_json_alias(path, entry, &bytes)
@@ -208,7 +211,9 @@ pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> 
     let entry = EnvironmentEntry::Record(project.to_owned());
     let sidecar_dir_path = record_dir.join(LEASE_SIDECAR_DIR);
     if let Some(directory) = Directory::open_optional(&sidecar_dir_path)? {
-        if let Some(bytes) = directory.read(OsStr::new(&entry.file_name()), usize::MAX)? {
+        if let Some(bytes) =
+            directory.read(OsStr::new(&entry.file_name()), MAX_LEASE_RECORD_BYTES)?
+        {
             if !is_lease_id_record(&bytes) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -230,7 +235,10 @@ pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> 
             }
         }
     }
-    match read(&record_dir.join(format!("{project}.json")), usize::MAX)? {
+    match read(
+        &record_dir.join(format!("{project}.json")),
+        MAX_LEASE_RECORD_BYTES,
+    )? {
         Some(bytes) if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() => Ok(false),
         Some(bytes) => Ok(is_lease_id_record(&bytes)),
         None => Ok(false),
@@ -239,7 +247,7 @@ pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> 
 
 fn read_lease_override(path: &Path) -> io::Result<LeaseRecordState> {
     let sidecar_path = lease_sidecar_path(path)?;
-    if let Some(bytes) = read_strict(&sidecar_path, usize::MAX)? {
+    if let Some(bytes) = read_strict(&sidecar_path, MAX_LEASE_RECORD_BYTES)? {
         if !is_lease_id_record(&bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

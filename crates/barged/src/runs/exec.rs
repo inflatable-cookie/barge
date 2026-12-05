@@ -346,9 +346,7 @@ pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBu
             ))
         })?;
         let helper_path = dir.join("exec-helper");
-        if fs::metadata(&helper_path)
-            .is_ok_and(|meta| meta.len() == STATIC_EXEC_HELPER.len() as u64)
-        {
+        if fs::read(&helper_path).is_ok_and(|bytes| bytes == STATIC_EXEC_HELPER) {
             return Ok(helper_path);
         }
         let tmp_path = dir.join(format!("exec-helper.{}.tmp", container.name));

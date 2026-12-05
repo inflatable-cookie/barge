@@ -132,6 +132,9 @@ impl Barge {
         // locks are declared after the area lock, so they release before it.
         let mut root_locks = Vec::new();
         for info in area.list_without_bytes()?.roots {
+            if !info.on_volume {
+                continue;
+            }
             let directory = parent(&info.path)?;
             let lock_path = hold::hold_lock_path(&directory, &info.id);
             let Some(lock) = hold::lock_root_try(&lock_path, Mode::Exclusive)? else {

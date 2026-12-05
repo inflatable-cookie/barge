@@ -100,7 +100,6 @@ pub struct RunImage {
 
 /// An operator-provided host path exposed in version 2 containers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RunMount {
     /// Absolute host and container path.
     pub path: std::path::PathBuf,

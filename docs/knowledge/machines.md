@@ -1,9 +1,9 @@
 # Machines
 
-Status: design outline approved by Tom, 2026-11-18. Build steps 1, 2, LAN authentication, the daemon/CLI step of discovery and pairing, and `barged` serving the LAN and the tailnet together ([networks](#networks-and-listeners)) are complete; the Mac app's routes and the Decky plugin UI remain to be deployed or built.
+Status: design outline approved by Tom, 2026-11-18. Build steps 1, 2, LAN authentication, discovery and pairing, `barged` serving the LAN and the tailnet together ([networks](#networks-and-listeners)), and the Mac menu-bar app's machine routes are complete; the Decky plugin `0.5.0` presence-hold release awaits live verification on the Steam Deck.
 
-Barge manages the machines it distributes resources across. The first is the
-A Linux PC: wake it, see its state, and sleep, restart or shut it down. This
+Barge manages the machines it distributes resources across. The first is a
+Linux PC: wake it, see its state, and sleep, restart or shut it down. This
 replaces MoonDeck Buddy, which is no longer maintained, and Tom's MoonDeck
 Remote menu-bar app ([vision](vision.md#direction)).
 
@@ -153,11 +153,11 @@ Unknown fields in a machine record or at the registry's top level are ignored
 and preserved when this client rewrites the file. Registry fields must be safe
 for older clients to ignore.
 
-`crates/barge-machine` keeps its own copy of that publication step and the
-lock instead of depending on `crates/barge`: the storage library's dependency
-tree stays what Oxide accepts, and a machine client (the CLI today, the UI
-later) does not pull in the storage mechanics. The copies are changed
-together; `crates/barge/src/state.rs` is the reference.
+`crates/barge-machine` depends on `crates/barge` for shared run and storage
+types while keeping its own lightweight atomic publication and lock helper in
+`crates/barge-machine/src/state.rs` (matching `crates/barge/src/state.rs`). The
+storage library (`crates/barge`) stays independent of `barge-machine` so its
+dependency tree remains lean for consumers such as Oxide.
 
 A record read from disk is validated on every read. An unreadable document, an
 unknown schema, a duplicate name, a non-canonical MAC address or any other

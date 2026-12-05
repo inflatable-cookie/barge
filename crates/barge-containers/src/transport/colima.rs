@@ -160,13 +160,28 @@ trap 'rm -f -- "$relay"' EXIT
 trap 'exit 125' HUP INT TERM
 x86=$1 arm=$2
 shift 2
+fullblock=0
+if dd iflag=fullblock bs=1 count=0 </dev/null >/dev/null 2>&1; then
+    fullblock=1
+fi
+copy_exact() {
+    n=$1 out=$2
+    if [ "$fullblock" = 1 ]; then
+        blocks=$((n / 4096))
+        rem=$((n % 4096))
+        { [ "$blocks" -eq 0 ] || dd iflag=fullblock bs=4096 count="$blocks" 2>/dev/null; } >"$out" &&
+        { [ "$rem" -eq 0 ] || dd bs=1 count="$rem" 2>/dev/null; } >>"$out"
+    else
+        dd bs=1 count="$n" of="$out" 2>/dev/null
+    fi
+}
 case $arch in
     x86_64)
-        dd bs=1 count="$x86" of="$relay" 2>/dev/null &&
-        dd bs=1 count="$arm" of=/dev/null 2>/dev/null || exit 125 ;;
+        copy_exact "$x86" "$relay" &&
+        copy_exact "$arm" /dev/null || exit 125 ;;
     aarch64|arm64)
-        dd bs=1 count="$x86" of=/dev/null 2>/dev/null &&
-        dd bs=1 count="$arm" of="$relay" 2>/dev/null || exit 125 ;;
+        copy_exact "$x86" /dev/null &&
+        copy_exact "$arm" "$relay" || exit 125 ;;
     *) exit 125 ;;
 esac
 chmod 700 "$relay" || exit 125

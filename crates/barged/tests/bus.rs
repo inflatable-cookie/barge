@@ -34,24 +34,27 @@ const SHUTDOWN_FAILS: &[(bool, u64)] = &[(true, 50), (false, 100)];
 /// thread, so the reply always comes before the first notice.
 #[derive(Clone)]
 struct FakeManager {
-    conn: zbus::blocking::Connection,
+    conn: zbus::Connection,
 }
 
 impl FakeManager {
     fn notices(&self, member: &'static str, steps: &'static [(bool, u64)]) {
         let conn = self.conn.clone();
         thread::spawn(move || {
-            for &(starting, delay_ms) in steps {
-                thread::sleep(Duration::from_millis(delay_ms));
-                conn.emit_signal::<&str, _, _, _, _>(
-                    None,
-                    LOGIND_PATH,
-                    LOGIND_MANAGER,
-                    member,
-                    &starting,
-                )
-                .expect("the fake emits a notice");
-            }
+            futures_lite::future::block_on(async move {
+                for &(starting, delay_ms) in steps {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    conn.emit_signal::<&str, _, _, _, _>(
+                        None,
+                        LOGIND_PATH,
+                        LOGIND_MANAGER,
+                        member,
+                        &starting,
+                    )
+                    .await
+                    .expect("the fake emits a notice");
+                }
+            });
         });
     }
 }
@@ -191,17 +194,18 @@ fn logind_notices_and_the_barrier_work_on_a_real_bus() {
     std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &address);
 
     // The fake logind owns the well-known name on the private bus.
-    let logind_conn = zbus::blocking::Connection::system().expect("the fake connects");
-    logind_conn
-        .request_name("org.freedesktop.login1")
-        .expect("the fake takes logind's name");
-    let manager = FakeManager {
-        conn: logind_conn.clone(),
-    };
-    logind_conn
-        .object_server()
-        .at(LOGIND_PATH, manager)
-        .expect("the fake serves the manager");
+    let logind_conn = futures_lite::future::block_on(async {
+        let conn = zbus::Connection::system().await.expect("the fake connects");
+        conn.request_name("org.freedesktop.login1")
+            .await
+            .expect("the fake takes logind's name");
+        let manager = FakeManager { conn: conn.clone() };
+        conn.object_server()
+            .at(LOGIND_PATH, manager)
+            .await
+            .expect("the fake serves the manager");
+        conn
+    });
 
     let stop = AtomicBool::new(false);
     let backend = Logind;
@@ -216,24 +220,22 @@ fn logind_notices_and_the_barrier_work_on_a_real_bus() {
     // 2. An earlier sleep that already finished, delivered before the next call.
     //    Its notices must not settle the next sleep. The next sleep's resume comes
     //    300 ms after its start, so the transition may not end before that.
-    logind_conn
-        .emit_signal::<&str, _, _, _, _>(
-            None,
-            LOGIND_PATH,
-            LOGIND_MANAGER,
-            "PrepareForSleep",
-            &true,
-        )
-        .expect("the earlier start is sent");
-    logind_conn
-        .emit_signal::<&str, _, _, _, _>(
-            None,
-            LOGIND_PATH,
-            LOGIND_MANAGER,
-            "PrepareForSleep",
-            &false,
-        )
-        .expect("the earlier end is sent");
+    futures_lite::future::block_on(logind_conn.emit_signal::<&str, _, _, _, _>(
+        None,
+        LOGIND_PATH,
+        LOGIND_MANAGER,
+        "PrepareForSleep",
+        &true,
+    ))
+    .expect("the earlier start is sent");
+    futures_lite::future::block_on(logind_conn.emit_signal::<&str, _, _, _, _>(
+        None,
+        LOGIND_PATH,
+        LOGIND_MANAGER,
+        "PrepareForSleep",
+        &false,
+    ))
+    .expect("the earlier end is sent");
     thread::sleep(Duration::from_millis(100));
 
     let started = Instant::now();

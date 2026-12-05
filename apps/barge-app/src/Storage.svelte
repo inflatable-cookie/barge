@@ -6,7 +6,7 @@
 
   let { api }: { api: AppApi } = $props();
 
-  let volumes = $state<VolumeSummary[]>([]);
+  let volumes = $state<Array<VolumeSummary>>([]);
   let doctor = $state<DoctorStatus | null>(null);
   let storageError = $state("");
   let observedAt = $state<number | null>(null);
@@ -18,31 +18,45 @@
   }
 
   function space(volume: VolumeSummary) {
-    if (volume.presence === "absent") return "Absent";
-    if (volume.presence === "mismatch") return "Different volume at mount";
+    if (volume.presence === "absent") {return "Absent";}
+    if (volume.presence === "mismatch") {return "Different volume at mount";}
     return `${((volume.free_bytes ?? 0) / 1024 ** 3).toFixed(1)} GiB free`;
   }
+
+  let reading = $state(false);
+  let readEpoch = 0;
 
   /**
    * Reads storage on open, and when the operator asks for a refresh. It is
    * never polled (app.md, Architecture): a poll only ever covers machine state.
    */
   async function readStorage() {
+    const epoch = (readEpoch += 1);
+    reading = true;
     try {
-      volumes = await api.volumes();
+      const nextVolumes = await api.volumes();
+      if (epoch !== readEpoch) {return;}
+      volumes = nextVolumes;
       try {
-        doctor = await api.doctorStatus();
-      } catch (reason) {
-        doctor = { observation: doctor?.observation ?? null, error: describe(reason) };
+        const nextDoctor = await api.doctorStatus();
+        if (epoch !== readEpoch) {return;}
+        doctor = nextDoctor;
+      } catch (error) {
+        if (epoch !== readEpoch) {return;}
+        doctor = { observation: doctor?.observation ?? null, error: describe(error) };
       }
       observedAt = Date.now();
       storageError = "";
-    } catch (reason) {
+    } catch (error) {
+      if (epoch !== readEpoch) {return;}
       // Keep the last observation and say when it was, rather than implying the
       // volumes are current.
-      storageError = `Could not read storage: ${describe(reason)}`;
+      storageError = `Could not read storage: ${describe(error)}`;
     } finally {
-      loading = false;
+      if (epoch === readEpoch) {
+        loading = false;
+        reading = false;
+      }
     }
   }
 
@@ -61,7 +75,9 @@
 
 <div class="heading">
   <h1>Storage</h1>
-  <Button variant="ghost" onClick={() => void readStorage()}>Refresh</Button>
+  <Button variant="ghost" disabled={reading} onClick={() => void readStorage()}>
+    {reading ? "Refreshing…" : "Refresh"}
+  </Button>
 </div>
 {#if loading}
   <p>Checking storage…</p>
@@ -74,7 +90,7 @@
       <EmptyState title="No volumes registered" message="Register a volume with Barge to see it here." />
     {:else}
       <ul class="volumes">
-        {#each volumes as volume}
+        {#each volumes as volume (volume.name)}
           <li><strong>{volume.name}</strong><span>{space(volume)}</span></li>
         {/each}
       </ul>

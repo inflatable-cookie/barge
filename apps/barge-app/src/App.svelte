@@ -17,7 +17,7 @@
     theme: "system",
     show_window_at_launch: true,
   };
-  const views = ["machines", "storage", "activity", "settings"];
+  const views = new Set(["machines", "storage", "activity", "settings"]);
   const groups = [
     {
       id: "main",
@@ -60,10 +60,10 @@
       preferences = stored;
       saved = stored;
       settingsError = "";
-    } catch (reason) {
+    } catch (error) {
       // The store kept the old value, so the UI does too.
       preferences = { ...saved };
-      settingsError = `Could not save settings: ${describe(reason)}`;
+      settingsError = `Could not save settings: ${describe(error)}`;
     } finally {
       saving = false;
       applyTheme();
@@ -72,17 +72,21 @@
 
   onMount(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const changed = () => applyTheme();
-    media.addEventListener("change", changed);
+    media.addEventListener("change", applyTheme);
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     if ("__TAURI_INTERNALS__" in window) {
       void listen<string>("show-view", (event) => {
-        if (views.includes(event.payload)) {
+        if (views.has(event.payload)) {
           view = event.payload;
           visit += 1;
         }
       }).then((dispose) => {
-        unlisten = dispose;
+        if (disposed) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
       });
     }
     void api
@@ -92,11 +96,13 @@
         saved = value;
         applyTheme();
       })
-      .catch((reason) => {
-        settingsError = `Could not load settings: ${describe(reason)}`;
+      .catch((error) => {
+        applyTheme();
+        settingsError = `Could not load settings: ${describe(error)}`;
       });
     return () => {
-      media.removeEventListener("change", changed);
+      disposed = true;
+      media.removeEventListener("change", applyTheme);
       unlisten?.();
     };
   });

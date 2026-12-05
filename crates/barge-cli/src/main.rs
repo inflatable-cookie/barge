@@ -101,10 +101,6 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
             }
             ExitCode::SUCCESS
         }
-        "--help" | "-h" => {
-            println!("{}", usage_text());
-            ExitCode::SUCCESS
-        }
         "doctor" => doctor::doctor(rest, json)?,
         "init" => init::init(rest, json)?,
         "status" => {

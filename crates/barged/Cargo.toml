@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Barge's machine daemon: state and power control for one tailnet machine"
+description = "Barge's machine daemon: state, presence, power control, and remote runs"
 
 [[bin]]
 name = "barged"
@@ -27,6 +27,8 @@ zeroize.workspace = true
 
 # logind over D-Bus, Linux only (see the workspace manifest).
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io.workspace = true
+futures-lite.workspace = true
 zbus.workspace = true
 
 # Tests use the storage library's `testing::TempDir`, so a fixture removes itself
