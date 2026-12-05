@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use barge::run::UserActivitySource;
 use barge_machine::{Pending, PowerActionKind, MAX_POWER_DELAY_S};
 
+use crate::runs::RunWait;
 use crate::{Error, Result};
 
 /// A user-activity reading and the evidence used to classify it.
@@ -281,9 +282,25 @@ impl fmt::Debug for IdleInhibitor {
     }
 }
 
-/// The deadline's source of truth.
+/// Time source for daemon timestamps and run budgets.
 pub trait Clock: Send + Sync + 'static {
     fn now_unix_ms(&self) -> u64;
+
+    /// Monotonic time for elapsed run budgets, independent of wall time.
+    fn now_monotonic(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// Whether to keep the transport's real-time watchdog as a budget backstop.
+    /// A manual run clock owns expiry itself.
+    fn uses_realtime_run_watchdog(&self) -> bool {
+        true
+    }
+
+    /// Back off before polling a run dependency again.
+    fn wait_for_run(&self, _wait: RunWait, delay: Duration) {
+        std::thread::sleep(delay);
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

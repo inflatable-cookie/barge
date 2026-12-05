@@ -34,6 +34,7 @@ use barge_machine::{
 };
 use barged::config::DEFAULT_RUN_MAX_SEED_BYTES;
 use barged::runs::git_credentials::AuditLogger;
+use barged::runs::RunWait;
 use barged::{
     Clock, Config, Daemon, Error, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode,
     PowerBackend, PowerController, PowerTransition, RunManager, RunsConfig, TransitionEnd,
@@ -104,21 +105,59 @@ impl Drop for HeldLock {
 }
 
 #[derive(Debug)]
-struct AtomicClock(AtomicU64);
+struct AtomicClock {
+    unix_ms: AtomicU64,
+    base: Instant,
+    run_ms: AtomicU64,
+    wait: Mutex<Option<(RunWait, mpsc::Sender<thread::ThreadId>)>>,
+}
 
 impl AtomicClock {
     fn new(now_ms: u64) -> Self {
-        Self(AtomicU64::new(now_ms))
+        Self {
+            unix_ms: AtomicU64::new(now_ms),
+            base: Instant::now(),
+            run_ms: AtomicU64::new(0),
+            wait: Mutex::new(None),
+        }
     }
 
     fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+        self.unix_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn advance_run_ms(&self, delta_ms: u64) {
+        self.run_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    /// Observe a budgeted wait after the daemon has reached the real dependency.
+    fn watch_wait(&self, wait: RunWait) -> mpsc::Receiver<thread::ThreadId> {
+        let (send, recv) = mpsc::channel();
+        *self.wait.lock().unwrap() = Some((wait, send));
+        recv
     }
 }
 
 impl Clock for AtomicClock {
     fn now_unix_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.unix_ms.load(Ordering::SeqCst)
+    }
+
+    fn now_monotonic(&self) -> Instant {
+        self.base + Duration::from_millis(self.run_ms.load(Ordering::SeqCst))
+    }
+
+    fn uses_realtime_run_watchdog(&self) -> bool {
+        false
+    }
+
+    fn wait_for_run(&self, wait: RunWait, delay: Duration) {
+        if let Some((watch, send)) = self.wait.lock().unwrap().as_ref() {
+            if *watch == wait {
+                let _ = send.send(thread::current().id());
+            }
+        }
+        thread::sleep(delay);
     }
 }
 
@@ -324,9 +363,6 @@ impl TestServer {
     /// A GET whose body is raw bytes, with its headers in lower case.
     fn get_raw(&self, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
         let mut stream = TcpStream::connect(self.addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(25)))
-            .unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
         let mut response = Vec::new();
@@ -363,66 +399,51 @@ impl TestServer {
         path: &str,
         attached: impl FnOnce(),
     ) -> (u16, Vec<RunStreamEvent>) {
-        let mut stream = TcpStream::connect(self.addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(25)))
-            .unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).unwrap();
-        stream.flush().unwrap();
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line).unwrap();
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u16>()
-            .unwrap();
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            if header == "\r\n" || header.is_empty() {
-                break;
-            }
+        let (status, mut reader) = open_run_stream(self.addr, path);
+        if status != 200 {
+            return (status, Vec::new());
         }
         attached();
-        let mut events = Vec::new();
-        loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).unwrap() == 0 {
-                break;
-            }
-            let size = usize::from_str_radix(size_line.trim(), 16).unwrap();
-            if size == 0 {
-                break;
-            }
-            let mut chunk = vec![0_u8; size];
-            reader.read_exact(&mut chunk).unwrap();
-            let mut crlf = [0_u8; 2];
-            reader.read_exact(&mut crlf).unwrap();
-            let line = std::str::from_utf8(&chunk).unwrap().trim();
-            if !line.is_empty() {
-                events.push(serde_json::from_str::<RunStreamEvent>(line).unwrap());
-            }
-        }
+        // On the wire, keepalives reuse the Syncing stage. Keep its first
+        // occurrence and ignore later ones when asserting run stages and output.
+        let mut saw_syncing = false;
+        let events = std::iter::from_fn(|| read_stream_event(&mut reader))
+            .filter(|event| {
+                if matches!(
+                    event.event,
+                    RunStreamEventKind::Stage {
+                        stage: RunStage::Syncing
+                    }
+                ) {
+                    return !std::mem::replace(&mut saw_syncing, true);
+                }
+                true
+            })
+            .collect();
         (status, events)
     }
 
     fn wait_for_result(&self, request_id: &str) -> RunResult {
-        let deadline = Instant::now() + Duration::from_secs(30);
         let path = format!("/v1/runs/{request_id}/result");
-        while Instant::now() < deadline {
-            let (status, body) = self.request("GET", &path, None);
-            if status == 200 {
-                let parsed: RunFinishResponse = serde_json::from_str(&body).unwrap();
-                return parsed.result;
-            }
+        let (status, body) = self.request("GET", &path, None);
+        let body = if status == 200 {
+            body
+        } else {
             assert_eq!(status, 409, "unexpected status {status}: {body}");
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("timed out waiting for run {request_id}");
+            wait_for_stream_event(self.addr, request_id, |kind| {
+                matches!(kind, RunStreamEventKind::Finished { .. })
+            });
+            let (status, body) = self.request("GET", &path, None);
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let parsed: RunFinishResponse = serde_json::from_str(&body).unwrap();
+        parsed.result
+    }
+
+    fn expire_run(&self, request_id: &str, budget_ms: u64) -> RunResult {
+        self.clock.advance_run_ms(budget_ms);
+        self.wait_for_result(request_id)
     }
 }
 
@@ -521,9 +542,7 @@ fn a_run_is_refused_until_a_power_transition_completes() {
     );
     let controller = server.controller.clone();
     let firing = thread::spawn(move || controller.fire_due());
-    entered_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the power transition begins");
+    entered_rx.recv().expect("the power transition begins");
 
     // The action has been accepted and has not ended. A run admitted now could
     // be suspended under it, so it is refused.
@@ -541,6 +560,7 @@ fn a_run_is_refused_until_a_power_transition_completes() {
         Some(PowerActionKind::Sleep),
         "the countdown fired once"
     );
+    let waiting = server.clock.watch_wait(RunWait::Child);
     assert_eq!(
         server
             .post_json(
@@ -550,13 +570,17 @@ fn a_run_is_refused_until_a_power_transition_completes() {
             .0,
         202
     );
+    waiting.recv().unwrap();
     assert_eq!(
-        server.wait_for_result("firing-run").outcome,
+        server.expire_run("firing-run", 150).outcome,
         RunOutcome::BudgetExpired
     );
 }
 
-/// A run that sleeps until cancelled or until its budget expires.
+/// A child that stays alive until the daemon stops it.
+const WAIT_FOR_STOP: &str = "while :; do /bin/sleep 1; done";
+
+/// A run that waits until cancelled or until its budget expires.
 fn sleep_run(
     request_id: &str,
     repo: &str,
@@ -569,23 +593,12 @@ fn sleep_run(
         repo,
         fixture.head.clone(),
         fixture.tree.clone(),
-        vec!["/bin/sleep".to_string(), "30".to_string()],
+        shell_argv(WAIT_FOR_STOP),
         BTreeMap::new(),
         budget_ms,
         slot,
         owner(),
     )
-}
-
-fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if condition() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!("timed out waiting for {what}");
 }
 
 #[test]
@@ -632,7 +645,23 @@ fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
             .0,
         202
     );
-    wait_until("two sleep locks", || held.load(Ordering::SeqCst) == 2);
+    let _awake_a = wait_for_stream_event(server.addr, "awake-a", |kind| {
+        matches!(
+            kind,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Running
+            }
+        )
+    });
+    let _awake_b = wait_for_stream_event(server.addr, "awake-b", |kind| {
+        matches!(
+            kind,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Running
+            }
+        )
+    });
+    assert_eq!(held.load(Ordering::SeqCst), 2);
 
     // While runs are active, an explicit power action is refused, not counted down.
     let (status, body) =
@@ -651,6 +680,10 @@ fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
     );
     assert_eq!(held.load(Ordering::SeqCst), 1);
 
+    // Only awake-b is still running. Identify its polling thread so we can
+    // wait for awake-c to reach its own child before expiring its budget.
+    let waiting = server.clock.watch_wait(RunWait::Child);
+    let awake_b_thread = waiting.recv().unwrap();
     // A run that expires on its budget releases its lock too.
     assert_eq!(
         server
@@ -661,8 +694,9 @@ fn the_machine_is_held_awake_exactly_while_a_run_is_active() {
             .0,
         202
     );
+    while waiting.recv().unwrap() == awake_b_thread {}
     assert_eq!(
-        server.wait_for_result("awake-c").outcome,
+        server.expire_run("awake-c", 150).outcome,
         RunOutcome::BudgetExpired
     );
     assert_eq!(held.load(Ordering::SeqCst), 1);
@@ -785,6 +819,7 @@ fn a_pending_power_action_refuses_a_run_until_it_is_cancelled() {
             .0,
         200
     );
+    let waiting = server.clock.watch_wait(RunWait::Child);
     assert_eq!(
         server
             .post_json(
@@ -794,8 +829,9 @@ fn a_pending_power_action_refuses_a_run_until_it_is_cancelled() {
             .0,
         202
     );
+    waiting.recv().unwrap();
     assert_eq!(
-        server.wait_for_result("countdown-run").outcome,
+        server.expire_run("countdown-run", 150).outcome,
         RunOutcome::BudgetExpired
     );
 }
@@ -808,9 +844,6 @@ fn request_at(
     headers: &[(&str, &str)],
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n")
             .into_bytes();
@@ -1296,6 +1329,7 @@ fn budget_expiry_cancel_disconnect_and_signal_death() {
     );
 
     // 1. Budget expiry
+    let waiting = server.clock.watch_wait(RunWait::Child);
     assert_eq!(
         server
             .post_json(
@@ -1305,7 +1339,7 @@ fn budget_expiry_cancel_disconnect_and_signal_death() {
                     repo,
                     fixture.head.clone(),
                     fixture.tree.clone(),
-                    vec!["/bin/sleep".to_string(), "30".to_string()],
+                    shell_argv(WAIT_FOR_STOP),
                     BTreeMap::new(),
                     150,
                     0,
@@ -1315,8 +1349,9 @@ fn budget_expiry_cancel_disconnect_and_signal_death() {
             .0,
         202
     );
+    waiting.recv().unwrap();
     assert_eq!(
-        server.wait_for_result("run-budget").outcome,
+        server.expire_run("run-budget", 150).outcome,
         RunOutcome::BudgetExpired
     );
 
@@ -1330,7 +1365,7 @@ fn budget_expiry_cancel_disconnect_and_signal_death() {
                     repo,
                     fixture.head.clone(),
                     fixture.tree.clone(),
-                    vec!["/bin/sleep".to_string(), "30".to_string()],
+                    shell_argv(WAIT_FOR_STOP),
                     BTreeMap::new(),
                     30_000,
                     0,
@@ -1361,7 +1396,7 @@ fn budget_expiry_cancel_disconnect_and_signal_death() {
                     repo,
                     fixture.head.clone(),
                     fixture.tree.clone(),
-                    vec!["/bin/sleep".to_string(), "30".to_string()],
+                    shell_argv(WAIT_FOR_STOP),
                     BTreeMap::new(),
                     30_000,
                     0,
@@ -1471,7 +1506,7 @@ fn refuses_env_override_and_concurrent_same_slot() {
                     repo,
                     fixture.head.clone(),
                     fixture.tree.clone(),
-                    vec!["/bin/sleep".to_string(), "30".to_string()],
+                    shell_argv(WAIT_FOR_STOP),
                     BTreeMap::new(),
                     30_000,
                     0,
@@ -1649,7 +1684,7 @@ fn missing_rustup_reports_toolchain_infrastructure() {
 }
 
 #[test]
-fn background_descendant_holding_stdout_expires_within_budget() {
+fn background_descendant_holding_stdout_expires_on_budget() {
     let server = TestServer::start(true, 604_800, None);
     let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
     let repo = "https://example.invalid/bg-descendant.git";
@@ -1669,7 +1704,7 @@ fn background_descendant_holding_stdout_expires_within_budget() {
         200
     );
 
-    let started = Instant::now();
+    let waiting = server.clock.watch_wait(RunWait::Output);
     assert_eq!(
         server
             .post_json(
@@ -1682,7 +1717,7 @@ fn background_descendant_holding_stdout_expires_within_budget() {
                     vec![
                         "/bin/sh".to_string(),
                         "-c".to_string(),
-                        "sleep 30 & echo hi".to_string(),
+                        format!("({WAIT_FOR_STOP}) & echo hi"),
                     ],
                     BTreeMap::new(),
                     250,
@@ -1694,13 +1729,10 @@ fn background_descendant_holding_stdout_expires_within_budget() {
         202
     );
 
-    let result = server.wait_for_result("run-bg-stdout");
-    let elapsed = started.elapsed();
+    // The leader has exited and its descendant is still holding stdout open.
+    waiting.recv().unwrap();
+    let result = server.expire_run("run-bg-stdout", 250);
     assert_eq!(result.outcome, RunOutcome::BudgetExpired);
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "background descendant held run open past budget ({elapsed:?})"
-    );
 }
 
 #[test]
@@ -1709,7 +1741,7 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
 
     let bin_temp = TempDir::new("barged-fake-rustc").unwrap();
     let fake_rustc = bin_temp.child("rustc");
-    fs::write(&fake_rustc, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    fs::write(&fake_rustc, format!("#!/bin/sh\n{WAIT_FOR_STOP}\n")).unwrap();
     fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
 
     let host_env = HostEnv {
@@ -1741,7 +1773,7 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
     );
 
     // 1. Stalled toolchain probe expires on budget as Infrastructure at Toolchain.
-    let started = Instant::now();
+    let waiting = server.clock.watch_wait(RunWait::Child);
     assert_eq!(
         server
             .post_json(
@@ -1761,8 +1793,8 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
             .0,
         202
     );
-    let result = server.wait_for_result("run-tc-budget");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    waiting.recv().unwrap();
+    let result = server.expire_run("run-tc-budget", 200);
     match result.outcome {
         RunOutcome::Infrastructure { stage, reason } => {
             assert_eq!(stage, RunStage::Toolchain);
@@ -1771,7 +1803,8 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
         other => panic!("expected Toolchain Infrastructure on budget expiry, got {other:?}"),
     }
 
-    // 2. Stalled toolchain probe can be cancelled immediately.
+    // 2. Cancel while the real toolchain probe is running.
+    let waiting = server.clock.watch_wait(RunWait::Child);
     assert_eq!(
         server
             .post_json(
@@ -1791,6 +1824,7 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
             .0,
         202
     );
+    waiting.recv().unwrap();
     let (status, _) = server.post_json(
         "/v1/runs/run-tc-cancel/cancel",
         &RunCancelRequest::default(),
@@ -1806,26 +1840,32 @@ fn stalled_toolchain_probe_respects_budget_and_cancel() {
 fn stalled_upload_mid_body_does_not_block_state_endpoint() {
     let server = TestServer::start(true, 604_800, None);
 
-    // Open a POST /v1/runs/upload with a large Content-Length and stall mid-body.
-    let mut stalled = TcpStream::connect(server.addr).unwrap();
-    stalled
-        .write_all(
-            b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n{\"partial\":",
-        )
-        .unwrap();
-    stalled.flush().unwrap();
-
-    // Give the accept loop a moment to hand the upload off, then verify /v1/state
-    // responds immediately rather than waiting for the 60s upload body deadline.
-    let started = Instant::now();
-    let (status, body) = server.request("GET", "/v1/state", None);
-    let elapsed = started.elapsed();
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "/v1/state was blocked by stalled upload ({elapsed:?})"
+    let fixture = GitFixture::new(&[("a.txt", "upload body")]);
+    let upload = RunUploadRequest::new(
+        "stalled-upload",
+        "https://example.invalid/stalled-upload.git",
+        Some(base64::encode(&fixture.bundle)),
+        None,
     );
-    drop(stalled);
+    let body = serde_json::to_vec(&upload).unwrap();
+
+    let mut stalled = TcpStream::connect(server.addr).unwrap();
+    write!(
+        stalled,
+        "POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    stalled.write_all(&body[..1]).unwrap();
+
+    // The state response must arrive while the upload is still waiting on its
+    // body. Completing the upload successfully rules out timeout or rejection.
+    let (status, state) = server.request("GET", "/v1/state", None);
+    assert_eq!(status, 200, "{state}");
+    stalled.write_all(&body[1..]).unwrap();
+    let mut response = String::new();
+    stalled.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
 }
 
 #[test]
@@ -1987,7 +2027,6 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
         .take(8)
     {
         let mut conn = TcpStream::connect(lan_addr).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         // Send headers claiming a large body, without sending the body.
         write!(
             conn,
@@ -2060,31 +2099,12 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
         held.push(s);
     }
 
-    // Wait briefly until all 4 are accepted into off-loop threads by polling a 5th.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut saw_503 = false;
-    while Instant::now() < deadline {
-        let mut extra = TcpStream::connect(server.addr).unwrap();
-        extra
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        extra
-            .write_all(
-                b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            )
-            .unwrap();
-        extra.flush().unwrap();
-        let mut resp = String::new();
-        extra.read_to_string(&mut resp).unwrap();
-        if resp.starts_with("HTTP/1.1 503 ") {
-            saw_503 = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        saw_503,
-        "expected 503 service_unavailable above concurrent upload cap"
+    // The accept loop admits these headers in connection order. The next
+    // connection must be rejected while all four request bodies are pending.
+    let (status, body) = server.request("POST", "/v1/runs/upload", Some(b"{}"));
+    assert_eq!(
+        status, 503,
+        "expected rejection above concurrent upload cap: {body}"
     );
 
     let (status, body) = server.request("GET", "/v1/state", None);
@@ -2447,14 +2467,12 @@ fn v2_prepare_failure_cancel_and_budget_end_the_run_before_command() {
 
     fs::remove_file(&ready).unwrap();
     request.request_id = "prepare-cancelled".into();
-    request.prepare = Some(shell_argv(
-        r#"printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; exec /bin/sleep 30"#,
-    ));
+    request.prepare = Some(shell_argv(&format!(
+        r#"printf '%s\n' "$BARGE_SCRATCH_DIR" > "$READY"; echo prepare-ready; {WAIT_FOR_STOP}"#,
+    )));
     let (status, body) = server.post_json("/v1/runs/start", &request);
     assert_eq!(status, 202, "{body}");
-    wait_until("prepare to enter scratch", || {
-        fs::read_to_string(&ready).is_ok_and(|path| path.ends_with('\n'))
-    });
+    let _prepare_stream = wait_for_stream_output(server.addr, "prepare-cancelled", "prepare-ready");
     let scratch = PathBuf::from(fs::read_to_string(ready).unwrap().trim_end());
     assert!(scratch.is_dir());
     let (status, body) = server.post_json(
@@ -2470,7 +2488,11 @@ fn v2_prepare_failure_cancel_and_budget_end_the_run_before_command() {
 
     request.request_id = "prepare-timeout".into();
     request.budget_ms = 150;
-    let result = run_and_wait(&server, &request);
+    let waiting = server.clock.watch_wait(RunWait::Child);
+    let (status, body) = server.post_json("/v1/runs/start", &request);
+    assert_eq!(status, 202, "{body}");
+    waiting.recv().unwrap();
+    let result = server.expire_run(&request.request_id, request.budget_ms);
     assert_eq!(result.outcome, RunOutcome::BudgetExpired);
     assert_eq!(result.failed_stage, Some(RunStage::Preparing));
     assert!(!command_started.exists());
@@ -2527,13 +2549,41 @@ fn quiet_run_stream_sends_keepalive() {
     let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
     let repo = "https://example.invalid/keepalive.git";
     upload_bundle(&server, "quiet", repo, &fixture);
-    let mut request = shell_run("quiet", repo, &fixture, "sleep 17", &[], vec![], None);
+    let release = server._temp.child("quiet-release");
+    let mut request = shell_run(
+        "quiet",
+        repo,
+        &fixture,
+        r#"while [ ! -f "$RELEASE" ]; do sleep 0.05; done"#,
+        &[],
+        vec![],
+        None,
+    );
+    request
+        .env
+        .insert("RELEASE".into(), release.to_str().unwrap().into());
     request.budget_ms = 30_000;
     let (status, body) = server.post_json("/v1/runs/start", &request);
     assert_eq!(status, 202, "{body}");
     let start: RunStartResponse = serde_json::from_str(&body).unwrap();
-    let (status, events) = server.stream_events(&start.stream_path);
+    let (status, mut reader) = open_run_stream(server.addr, &start.stream_path);
     assert_eq!(status, 200);
+    let mut events = Vec::new();
+    let mut syncing_events = 0;
+    while let Some(event) = read_stream_event(&mut reader) {
+        if matches!(
+            event.event,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Syncing
+            }
+        ) {
+            syncing_events += 1;
+            if syncing_events == 2 {
+                fs::write(&release, []).unwrap();
+            }
+        }
+        events.push(event);
+    }
     assert!(
         events
             .iter()
@@ -3588,41 +3638,71 @@ esac
 exit 0
 "#;
 
-/// Attach to `/v1/runs/<request_id>/stream` and block until `matches` returns
-/// true. Returns the open stream reader so the caller controls when the
-/// connection closes (closing a live stream requests cancellation on `barged`).
-fn wait_for_stream_event<F>(
-    addr: SocketAddr,
-    request_id: &str,
-    mut matches: F,
-) -> BufReader<TcpStream>
-where
-    F: FnMut(&RunStreamEventKind) -> bool,
-{
+fn open_run_stream(addr: SocketAddr, path: &str) -> (u16, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
     write!(
         stream,
-        "GET /v1/runs/{request_id}/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    while reader.read_line(&mut line).unwrap() > 0 {
-        if let Ok(ev) = serde_json::from_str::<RunStreamEvent>(line.trim()) {
-            if matches(&ev.event) {
-                return reader;
-            }
-            if let RunStreamEventKind::Finished { result } = ev.event {
-                panic!(
-                    "run {request_id:?} finished before expected stream event: {:?}",
-                    result.outcome
-                );
+    reader.read_line(&mut line).unwrap();
+    let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    if status == 200 {
+        loop {
+            line.clear();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "incomplete stream headers"
+            );
+            if line == "\r\n" {
+                break;
             }
         }
-        line.clear();
+    }
+    (status, reader)
+}
+
+fn read_stream_event(reader: &mut BufReader<TcpStream>) -> Option<RunStreamEvent> {
+    let mut size = String::new();
+    assert_ne!(
+        reader.read_line(&mut size).unwrap(),
+        0,
+        "incomplete run stream"
+    );
+    let size = usize::from_str_radix(size.trim(), 16).unwrap();
+    if size == 0 {
+        return None;
+    }
+    let mut chunk = vec![0; size];
+    reader.read_exact(&mut chunk).unwrap();
+    let mut crlf = [0; 2];
+    reader.read_exact(&mut crlf).unwrap();
+    assert_eq!(&crlf, b"\r\n");
+    Some(serde_json::from_slice(&chunk).unwrap())
+}
+
+/// Keep the stream open after the expected event so dropping it does not
+/// cancel the live run while the test is still exercising it.
+fn wait_for_stream_event(
+    addr: SocketAddr,
+    request_id: &str,
+    mut matches: impl FnMut(&RunStreamEventKind) -> bool,
+) -> BufReader<TcpStream> {
+    let (status, mut reader) = open_run_stream(addr, &format!("/v1/runs/{request_id}/stream"));
+    assert_eq!(status, 200, "cannot attach to run {request_id:?}");
+    while let Some(event) = read_stream_event(&mut reader) {
+        if matches(&event.event) {
+            return reader;
+        }
+        if let RunStreamEventKind::Finished { result } = event.event {
+            panic!(
+                "run {request_id:?} finished before expected stream event: {:?}",
+                result.outcome
+            );
+        }
     }
     panic!("stream for run {request_id:?} closed before expected event");
 }
@@ -4254,6 +4334,11 @@ fn concurrent_colliding_request_ids_use_distinct_containers_and_cancel_independe
     let bin_dir = env_dir.child("bin");
     let home_dir = env_dir.child("home");
     let foo_started = env_dir.child("foo-tc-started");
+    assert!(Command::new("mkfifo")
+        .arg(&foo_started)
+        .status()
+        .unwrap()
+        .success());
     let release_other = env_dir.child("release-other");
     let stop_log = env_dir.child("stop.log");
     fs::create_dir_all(&bin_dir).unwrap();
@@ -4291,9 +4376,8 @@ case "$1" in
       esac
     done
     if [ "$cname" = "barge-run-tc-foo" ]; then
-      touch "{foo_started}"
-      sleep 60
-      exit 0
+      echo started > "{foo_started}"
+      {WAIT_FOR_STOP}
     fi
     if [ "$cname" = "barge-run-cmd-foo-toolchain" ]; then
       echo "ready-cmd-other"
@@ -4399,14 +4483,7 @@ exit 1
             }
         )
     });
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !foo_started.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        foo_started.exists(),
-        "foo toolchain container did not start"
-    );
+    assert_eq!(fs::read_to_string(&foo_started).unwrap(), "started\n");
     let _other_stream = wait_for_stream_output(server.addr, "foo-toolchain", "ready-cmd-other");
 
     // Cancel `foo`; `foo-toolchain` must stay unaffected and complete cleanly.
@@ -4453,7 +4530,7 @@ case "$1" in
     ;;
   run)
     echo "ready-shutdown"
-    sleep 60
+    {WAIT_FOR_STOP}
     ;;
   stop)
     printf '%s\n' "$*" >> "{stop_log}"
@@ -6367,7 +6444,7 @@ fn v2_submodules_shared_mirror_contention_respects_budget_and_cancel() {
         build_sub_fixture(tmp.path(), "other", &[("o.txt", "o1\n")], &[]);
     let other_url = format!("file://{}", other_bare.display());
 
-    // Primary shared submodule starting with only `c1`.
+    // Alpha needs the old commit. Beta and Gamma need its successor.
     let (shared_work, shared_bare, c1) =
         build_sub_fixture(tmp.path(), "shared", &[("ver.txt", "c1\n")], &[]);
     let shared_url = format!("file://{}", shared_bare.display());
@@ -6386,46 +6463,6 @@ fn v2_submodules_shared_mirror_contention_respects_budget_and_cancel() {
     );
     assert_eq!(up_alpha, 200);
 
-    let started_marker = tmp.child("alpha.started");
-    let release_marker = tmp.child("alpha.release");
-
-    let mut alpha_req = RunStartRequest::new(
-        "run-alpha-contention",
-        alpha_repo,
-        &alpha_head,
-        &alpha_tree,
-        shell_argv(&format!(
-            r#"
-touch "{started}"
-while [ ! -f "{release}" ]; do
-    sleep 0.05
-done
-test "$(cat sub/ver.txt)" = "c1"
-"#,
-            started = started_marker.display(),
-            release = release_marker.display(),
-        )),
-        BTreeMap::new(),
-        30_000,
-        0,
-        RunOwner::Worktree("wt-alpha".into()),
-    );
-    alpha_req.version = RunVersion::V2;
-    alpha_req.submodules = Some(SubmoduleMode::Checkout);
-    let (alpha_start_status, alpha_start_body) = server.post_json("/v1/runs/start", &alpha_req);
-    assert_eq!(alpha_start_status, 202, "{alpha_start_body}");
-
-    // Deterministically wait until Alpha holds `Mode::Shared` on `shared_url` and is executing.
-    let marker_deadline = Instant::now() + Duration::from_secs(15);
-    while !started_marker.exists() {
-        assert!(
-            Instant::now() < marker_deadline,
-            "timed out waiting for Alpha started marker"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    // Add `c2` to `shared_url` now so Beta/Gamma cannot reuse `c1` and must try an exclusive fetch.
     fs::write(shared_work.join("ver.txt"), "c2\n").unwrap();
     git(&shared_work, &["add", "."]);
     git(&shared_work, &["commit", "-m", "c2", "--quiet"]);
@@ -6458,71 +6495,6 @@ test "$(cat sub/ver.txt)" = "c1"
     );
     assert_eq!(up_beta, 200);
 
-    // Run Beta on slot 1 with a short budget: it must expire promptly instead of blocking
-    // behind Alpha's Mode::Shared mirror hold.
-    let mut beta_req = RunStartRequest::new(
-        "run-beta-contention",
-        beta_repo,
-        &beta_head,
-        &beta_tree,
-        shell_argv("true"),
-        BTreeMap::new(),
-        2_000,
-        1,
-        RunOwner::Worktree("wt-beta".into()),
-    );
-    beta_req.version = RunVersion::V2;
-    beta_req.submodules = Some(SubmoduleMode::Checkout);
-    let beta_started = Instant::now();
-    let beta_result = run_and_wait(&server, &beta_req);
-    assert_eq!(
-        beta_result.outcome,
-        RunOutcome::BudgetExpired,
-        "{beta_result:?}"
-    );
-    assert!(
-        beta_started.elapsed() < Duration::from_secs(10),
-        "Beta blocked past its 2s budget: {:?}",
-        beta_started.elapsed()
-    );
-    assert!(!release_marker.exists());
-
-    // Run Gamma on slot 2 with a long budget: cancelling while waiting on the mirror must win
-    // immediately rather than hanging in blocking flock.
-    let mut gamma_req = RunStartRequest::new(
-        "run-gamma-contention",
-        beta_repo,
-        &beta_head,
-        &beta_tree,
-        shell_argv("true"),
-        BTreeMap::new(),
-        30_000,
-        2,
-        RunOwner::Worktree("wt-gamma".into()),
-    );
-    gamma_req.version = RunVersion::V2;
-    gamma_req.submodules = Some(SubmoduleMode::Checkout);
-    let (gamma_start_status, gamma_start_body) = server.post_json("/v1/runs/start", &gamma_req);
-    assert_eq!(gamma_start_status, 202, "{gamma_start_body}");
-    thread::sleep(Duration::from_millis(200));
-    let gamma_started = Instant::now();
-    let (cancel_status, cancel_body) =
-        server.request("POST", "/v1/runs/run-gamma-contention/cancel", None);
-    assert_eq!(cancel_status, 200, "{cancel_body}");
-    let gamma_result = server.wait_for_result("run-gamma-contention");
-    assert_eq!(
-        gamma_result.outcome,
-        RunOutcome::Cancelled,
-        "{gamma_result:?}"
-    );
-    assert!(
-        gamma_started.elapsed() < Duration::from_secs(10),
-        "Gamma took too long to cancel while waiting on mirror: {:?}",
-        gamma_started.elapsed()
-    );
-
-    // While Alpha still holds `shared_url`, push `o2` to `other_url` and run Delta needing
-    // Mode::Exclusive(`other_url`), proving Beta and Gamma did not leak `Shared(other_url)`.
     fs::write(other_work.join("o.txt"), "o2\n").unwrap();
     git(&other_work, &["add", "."]);
     git(&other_work, &["commit", "-m", "o2", "--quiet"]);
@@ -6550,6 +6522,94 @@ test "$(cat sub/ver.txt)" = "c1"
         ),
     );
     assert_eq!(up_delta, 200);
+    let release_marker = tmp.child("alpha.release");
+
+    let mut alpha_req = RunStartRequest::new(
+        "run-alpha-contention",
+        alpha_repo,
+        &alpha_head,
+        &alpha_tree,
+        shell_argv(&format!(
+            r#"
+echo alpha-ready
+while [ ! -f "{release}" ]; do
+    sleep 0.05
+done
+test "$(cat sub/ver.txt)" = "c1"
+"#,
+            release = release_marker.display(),
+        )),
+        BTreeMap::new(),
+        30_000,
+        0,
+        RunOwner::Worktree("wt-alpha".into()),
+    );
+    alpha_req.version = RunVersion::V2;
+    alpha_req.submodules = Some(SubmoduleMode::Checkout);
+    let (alpha_start_status, alpha_start_body) = server.post_json("/v1/runs/start", &alpha_req);
+    assert_eq!(alpha_start_status, 202, "{alpha_start_body}");
+
+    // Alpha's command starts only after it has checked out c1 under a shared hold.
+    let _alpha_stream = wait_for_stream_output(server.addr, "run-alpha-contention", "alpha-ready");
+
+    // Expire Beta only once the real mirror hold has blocked its fetch.
+    let mut beta_req = RunStartRequest::new(
+        "run-beta-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        2_000,
+        1,
+        RunOwner::Worktree("wt-beta".into()),
+    );
+    beta_req.version = RunVersion::V2;
+    beta_req.submodules = Some(SubmoduleMode::Checkout);
+    let waiting = server.clock.watch_wait(RunWait::Mirror);
+    let (status, body) = server.post_json("/v1/runs/start", &beta_req);
+    assert_eq!(status, 202, "{body}");
+    waiting.recv().unwrap();
+    let beta_result = server.expire_run(&beta_req.request_id, beta_req.budget_ms);
+    assert_eq!(
+        beta_result.outcome,
+        RunOutcome::BudgetExpired,
+        "{beta_result:?}"
+    );
+    assert!(!release_marker.exists());
+
+    // Run Gamma on slot 2 with a long budget: cancelling while waiting on the mirror must win
+    // immediately rather than hanging in blocking flock.
+    let mut gamma_req = RunStartRequest::new(
+        "run-gamma-contention",
+        beta_repo,
+        &beta_head,
+        &beta_tree,
+        shell_argv("true"),
+        BTreeMap::new(),
+        30_000,
+        2,
+        RunOwner::Worktree("wt-gamma".into()),
+    );
+    gamma_req.version = RunVersion::V2;
+    gamma_req.submodules = Some(SubmoduleMode::Checkout);
+    let waiting = server.clock.watch_wait(RunWait::Mirror);
+    let (gamma_start_status, gamma_start_body) = server.post_json("/v1/runs/start", &gamma_req);
+    assert_eq!(gamma_start_status, 202, "{gamma_start_body}");
+    waiting.recv().unwrap();
+    let (cancel_status, cancel_body) =
+        server.request("POST", "/v1/runs/run-gamma-contention/cancel", None);
+    assert_eq!(cancel_status, 200, "{cancel_body}");
+    let gamma_result = server.wait_for_result("run-gamma-contention");
+    assert_eq!(
+        gamma_result.outcome,
+        RunOutcome::Cancelled,
+        "{gamma_result:?}"
+    );
+    assert!(!release_marker.exists());
+
+    // Delta needs an exclusive hold on the other mirror. Its success while
+    // Alpha is still running proves Beta and Gamma released their earlier holds.
     let mut delta_req = RunStartRequest::new(
         "run-delta-contention",
         delta_repo,

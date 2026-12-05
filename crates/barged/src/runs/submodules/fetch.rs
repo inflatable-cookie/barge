@@ -10,12 +10,13 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::runs::exec::HostEnv;
 use crate::runs::git::{self, git_command, run_git};
 use crate::runs::git_credentials::SecretRedactor;
 use crate::runs::submodules::{MaterializeState, SubmoduleFailure};
+use crate::runs::RunBudget;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
@@ -57,8 +58,7 @@ pub(super) fn fetch_into_mirror(
         git_env: state.cfg.git_env,
         objects_dir: &objects_dir,
         before_bytes,
-        started: state.cfg.started,
-        total_budget: state.cfg.total_budget,
+        budget: state.cfg.budget,
         cancelled: state.cfg.cancelled,
         sub_path,
         safe_url,
@@ -152,8 +152,7 @@ struct FetchContext<'a> {
     git_env: &'a BTreeMap<String, String>,
     objects_dir: &'a Path,
     before_bytes: u64,
-    started: Instant,
-    total_budget: Duration,
+    budget: RunBudget<'a>,
     cancelled: &'a Arc<AtomicBool>,
     sub_path: &'a str,
     safe_url: &'a str,
@@ -220,7 +219,7 @@ fn run_bounded_fetch(
             cleanup_temp_objects(ctx.objects_dir);
             return Err(FetchOutcome::Submodule(SubmoduleFailure::Cancelled));
         }
-        if ctx.started.elapsed() >= ctx.total_budget {
+        if ctx.budget.remaining().is_zero() {
             kill_group(pgid, &mut child);
             let _ = stderr_thread.join();
             cleanup_temp_objects(ctx.objects_dir);

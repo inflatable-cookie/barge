@@ -28,7 +28,8 @@ use barge_machine::{RunImage, RunOutputStream};
 use crate::runs::git_credentials::SecretRedactor;
 use crate::runs::places::{RunPlaces, PLACE_VARS};
 use crate::runs::transient;
-use crate::{Error, Result};
+use crate::runs::{RunBudget, RunWait};
+use crate::{Error, Result, SystemClock};
 
 /// Internal subcommand used inside Podman containers (`/.barge-exec __exec-wait`)
 /// so `barged` captures the child's exact `waitpid` exit-vs-signal status
@@ -1003,12 +1004,12 @@ pub(crate) fn append_git_config(
 /// Verify the Rust toolchain when the repository declares `rust-toolchain.toml`
 /// (or `rust-toolchain`) or the command invokes a Rust tool, bounded by
 /// `budget` and `cancelled`.
-pub(crate) fn check_toolchain(
+pub(super) fn check_toolchain(
     checkout_dir: &Path,
     work_dir: &Path,
     command: &[String],
     env: &BTreeMap<String, String>,
-    budget: Duration,
+    budget: RunBudget<'_>,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
 ) -> std::result::Result<Option<String>, ToolchainFailure> {
@@ -1116,7 +1117,7 @@ where
         checkout_dir,
         argv,
         env,
-        budget,
+        RunBudget::start(&SystemClock, budget),
         cancelled,
         container,
         None,
@@ -1128,12 +1129,12 @@ where
 /// `checkout_dir`) and redacting any registered secret values across pipe read
 /// boundaries from stdout, stderr and infrastructure failure messages.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_command_with_redaction<F>(
+pub(super) fn run_command_with_redaction<F>(
     checkout_dir: &Path,
     work_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
-    budget: Duration,
+    budget: RunBudget<'_>,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
     redactor: Option<SecretRedactor>,
@@ -1170,7 +1171,7 @@ fn run_command_inner<F>(
     work_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
-    budget: Duration,
+    budget: RunBudget<'_>,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
     redactor: Option<SecretRedactor>,
@@ -1186,6 +1187,15 @@ where
         };
     };
 
+    // Invocation also enforces a wall-clock deadline. With a manual clock, the
+    // run's budget checks own expiry and the invocation must stay live until then.
+    let transport_timeout = |grace| {
+        if budget.clock.uses_realtime_run_watchdog() {
+            budget.limit.saturating_add(grace)
+        } else {
+            Duration::MAX
+        }
+    };
     let (mut status_channel, invocation, spawn_label) = match container {
         Some(spec) => {
             let dir = container_status_dir(spec.build_root);
@@ -1240,7 +1250,7 @@ where
             .and_then(|(container, helper_env)| {
                 let engine = transient::engine(spec.host_env);
                 // Barged stops and verifies the container before killing its client.
-                let timeout = budget.saturating_add(REAP_TIMEOUT);
+                let timeout = transport_timeout(REAP_TIMEOUT);
                 if helper_env.is_empty() {
                     engine.run(&container, timeout)
                 } else {
@@ -1268,7 +1278,7 @@ where
             cmd.args(args).current_dir(work_dir).env_clear().envs(env);
             (
                 None,
-                Invocation::new(cmd, "run command", budget.saturating_add(TERM_GRACE)),
+                Invocation::new(cmd, "run command", transport_timeout(TERM_GRACE)),
                 program.as_str(),
             )
         }
@@ -1310,12 +1320,13 @@ where
         )
     });
 
-    let started = Instant::now();
+    // The subprocess budget starts after spawn and pipe setup.
+    let budget = RunBudget::start(budget.clock, budget.limit);
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
             break end_run(container, &mut child, RunOutcome::Cancelled);
         }
-        if started.elapsed() >= budget {
+        if budget.remaining().is_zero() {
             break end_run(container, &mut child, RunOutcome::BudgetExpired);
         }
         match child.try_wait() {
@@ -1343,7 +1354,7 @@ where
                     reason: format!("process ended with unknown status {status}"),
                 };
             }
-            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Ok(None) => budget.clock.wait_for_run(RunWait::Child, POLL_INTERVAL),
             Err(error) => {
                 break end_run(
                     container,
@@ -1370,11 +1381,11 @@ where
                 outcome = end_run(container, &mut child, RunOutcome::Cancelled);
                 break;
             }
-            if started.elapsed() >= budget {
+            if budget.remaining().is_zero() {
                 outcome = end_run(container, &mut child, RunOutcome::BudgetExpired);
                 break;
             }
-            thread::sleep(POLL_INTERVAL);
+            budget.clock.wait_for_run(RunWait::Output, POLL_INTERVAL);
         }
     }
 
