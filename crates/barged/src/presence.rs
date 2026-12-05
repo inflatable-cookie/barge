@@ -1572,15 +1572,17 @@ mod macos {
             .spawn(move || {
                 let _ = stop_rx.recv();
                 stop_flag.store(true, Ordering::SeqCst);
-                let rl = stop_slot
-                    .run_loop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|s| s.0);
-                if let Some(rl) = rl {
-                    // SAFETY: `rl` was retained in `RunLoopSlot` and stays valid until teardown.
-                    unsafe { CFRunLoopStop(rl) };
+                {
+                    let guard = stop_slot
+                        .run_loop
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(rl) = guard.as_ref().map(|s| s.0) {
+                        // SAFETY: holding `stop_slot.run_loop` guarantees `run()`
+                        // cannot take and `CFRelease` the run loop before
+                        // `CFRunLoopStop` returns.
+                        unsafe { CFRunLoopStop(rl) };
+                    }
                 }
                 let _ = stop_tx.send(PresenceEvent::Stop);
             })

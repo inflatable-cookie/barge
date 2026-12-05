@@ -465,10 +465,15 @@ fn unique_machine_name(raw: &str, registered: &[Machine]) -> String {
 }
 
 fn base_url(address: &str, port: u16) -> String {
-    if address.contains(':') && !address.starts_with('[') {
-        format!("http://[{address}]:{port}")
+    let trimmed = address
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| address.trim().strip_prefix("https://"))
+        .unwrap_or(address.trim());
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{trimmed}]:{port}")
     } else {
-        format!("http://{address}:{port}")
+        format!("http://{trimmed}:{port}")
     }
 }
 
@@ -488,10 +493,11 @@ pub fn decide_pair_in(
     } else {
         daemon.deny_pair(request_id).map(|_| ())
     };
+    result.map_err(|error| error.to_string())?;
     if let Ok(mut store) = pending.lock() {
         store.remove(request_id);
     }
-    result.map_err(|error| error.to_string())
+    Ok(())
 }
 
 pub fn clients_in(registry: &Registry, name: &str) -> Result<Vec<PairedClientView>, String> {

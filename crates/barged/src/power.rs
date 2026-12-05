@@ -854,12 +854,19 @@ impl PowerTransition for LogindTransition {
 pub struct Logind;
 
 #[cfg(target_os = "linux")]
-impl Default for Logind {
-    fn default() -> Self {
-        // Start following sleep notices with the backend, before the first load
-        // request can arrive after the machine resumes.
+impl Logind {
+    /// Create the logind backend and subscribe to sleep notices immediately so
+    /// a resume before the first load or power request is never missed.
+    pub fn new() -> Self {
         let _ = notices();
         Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for Logind {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

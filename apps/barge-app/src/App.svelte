@@ -97,6 +97,7 @@
         applyTheme();
       })
       .catch((error) => {
+        applyTheme();
         settingsError = `Could not load settings: ${describe(error)}`;
       });
     return () => {

@@ -592,7 +592,7 @@ fn open_state(config: &Config) -> Result<DaemonState> {
 
 #[cfg(target_os = "linux")]
 fn platform_power() -> barged::Logind {
-    barged::Logind
+    barged::Logind::new()
 }
 
 #[cfg(not(target_os = "linux"))]

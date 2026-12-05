@@ -134,12 +134,13 @@ import type { PairingState } from './PairDialog.svelte';
   function schedule() {
     clearTimeout(timer);
     if (!mounted) {return;}
-    const delay = machines.some((machine) => machine.status.waiting)
-      ? FAST_POLL_MS
-      : refreshInterval * 1000;
+    const waiting = machines.some((machine) => machine.status.waiting);
+    const delay = waiting ? FAST_POLL_MS : refreshInterval * 1000;
     timer = setTimeout(() => {
       void refresh();
-      void discover();
+      if (!waiting) {
+        void discover();
+      }
     }, delay);
   }
 

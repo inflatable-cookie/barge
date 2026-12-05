@@ -74,7 +74,7 @@
       <EmptyState title="No volumes registered" message="Register a volume with Barge to see it here." />
     {:else}
       <ul class="volumes">
-        {#each volumes as volume}
+        {#each volumes as volume (volume.name)}
           <li><strong>{volume.name}</strong><span>{space(volume)}</span></li>
         {/each}
       </ul>
