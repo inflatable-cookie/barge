@@ -477,7 +477,9 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   directory is writable.
 
 - **Linux session and inhibition:** logind supplies `LockedHint`, `Active`
-  and `PrepareForSleep`. Mutter and XSync use the counter-based
+  and `PrepareForSleep`; on Xfce, the helper also watches
+  `org.xfce.ScreenSaver` (`GetActive` and `ActiveChanged`) because
+  `xfce4-screensaver` does not set logind's `LockedHint`. Mutter and XSync use the counter-based
   [post-resume sequence](#protocol-and-trust). A new Wayland notification
   starts active and can take five minutes to report an already idle seat.
   On wake the helper uses a 60-second first idle threshold, then restores
@@ -522,8 +524,8 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
 - **Verified desktop matrix (2026-12-05, Tart VMs):**
   - **GNOME (Wayland):** `Mutter IdleMonitor` + `logind` and `GNOME SessionManager`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, SDL2 `zwp_idle_inhibit` (`source: "inhibitor"`), lock/unlock, and failover to `logind IdleHint` when `gnome-shell` stops.
   - **KDE Plasma (Wayland):** `Wayland ext-idle-notify-v1` + `logind` and `KDE PowerDevil`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, `org.freedesktop.ScreenSaver.Inhibit` via PowerDevil (`source: "inhibitor"`, after PowerDevil's ~5-second enforcement debounce), SDL2 `zwp_idle_inhibit`, lock/unlock, PowerDevil restart clearing stale inhibitions, and failover to `logind IdleHint` when `kwin_wayland` exits.
-  - **Sway (wlroots Wayland):** `Wayland ext-idle-notify-v1` + `logind`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, SDL2 `zwp_idle_inhibit` (`source: "idle_monitor"`), and failover to `logind IdleHint` when `sway` exits. Caveat: `swaylock` / `loginctl lock-session` does not set logind `LockedHint` unless the locker is configured to call `SetLockedHint`.
-  - **Xfce (X11/Xorg):** `X11 XSync IDLETIME` + `logind`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, and failover to `logind IdleHint` when `Xorg` exits. Caveats: Xfce does not activate `graphical-session.target` by default (import `DISPLAY`/`XAUTHORITY` and start the unit from session autostart), `xfce4-screensaver` owns `org.xfce.ScreenSaver` rather than `org.freedesktop.ScreenSaver` and is not queried for inhibit state, and `loginctl lock-session` does not set logind `LockedHint`.
+  - **Sway (wlroots Wayland):** `Wayland ext-idle-notify-v1` + `logind`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, SDL2 `zwp_idle_inhibit` (`source: "idle_monitor"`), lock/unlock via `swayidle` + `swaylock` calling logind `SetLockedHint` (`locked` / `logind`, unlock → `active` / `idle_monitor`), and failover to `logind IdleHint` when `sway` exits.
+  - **Xfce (X11/Xorg):** `X11 XSync IDLETIME` + `logind` + `org.xfce.ScreenSaver`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, lock/unlock via both `loginctl lock-session` and `xfce4-screensaver-command --lock` (`locked` / `logind`, unlock → `active` / `idle_monitor`), and failover to `logind IdleHint` when `Xorg` exits. Caveats: Xfce does not activate `graphical-session.target` by default (import `DISPLAY`/`XAUTHORITY` and start the unit from session autostart), and `xfce4-screensaver` owns `org.xfce.ScreenSaver` rather than `org.freedesktop.ScreenSaver` and is not queried for inhibit state.
   - **Managed macOS (Tahoe 26.6.2):** verified CoreGraphics idle past 5 minutes, VNC HID input, `caffeinate -d` and IOKit `PreventUserIdleDisplaySleep` display assertions (`source: "inhibitor"`), screen lock/unlock, fast user switch off-console (`idle`, `source: "logind"`), and managed `barged` reporting `user_active` with `user_active_via: "presence_file"`.
   - **Suspend/resume in VMs:** Tart Linux guests lack RTC wake alarms (`rtcwake` returns `EINVAL`) and Tart macOS guests reject `pmset sleepnow` (`0xe00002e2`); resume grace remains covered by unit tests and live `bazzite` wake.
 - **`barged` reader:** when `presence` is set, `barged` ignores its own

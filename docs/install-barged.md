@@ -322,6 +322,14 @@ facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
    `graphical-session.target`, chain the environment import and service start
    in one command so `barged-presence` does not race ahead of the import (for
    example in Sway: `exec sh -c 'dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_ID && systemctl --user start barged-presence'`).
+   On wlroots compositors whose locker (such as `swaylock`) does not update
+   logind's `LockedHint`, wrap the locker in `swayidle` so `loginctl lock-session`
+   reports `locked` to `barged presence`:
+
+   ```sh
+   exec swayidle -w lock 'sh -c "busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true; swaylock; busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b false"'
+   ```
+
    On a custom X11 session or Xfce, import `DISPLAY` and, if set,
    `XAUTHORITY` into the user manager before starting the helper. When
    launching a compositor from a TTY login, also import `XDG_SESSION_ID` so the
