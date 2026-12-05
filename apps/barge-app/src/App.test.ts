@@ -4,17 +4,25 @@ import App from "./App.svelte";
 import { awakeUntilLabel, observedAge } from "./machineModel";
 import type { AppApi, MachineStatus, MachineView, Preferences, VolumeSummary } from "./types";
 
-const preferences: Preferences = { launch_at_login: false, refresh_interval: 10, theme: "system", show_window_at_launch: true };
+const preferences: Preferences = {
+  launch_at_login: false,
+  refresh_interval: 10,
+  theme: "system",
+  show_window_at_launch: true,
+};
 
 beforeEach(() => {
-  Object.defineProperty(window, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }) });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+  });
 });
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(volumes: VolumeSummary[] = []): AppApi {
+function fixture(volumes: Array<VolumeSummary> = []): AppApi {
   const api: AppApi = {
     volumes: vi.fn().mockResolvedValue(volumes),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
@@ -76,7 +84,9 @@ describe("window navigation", () => {
   });
 
   it("shows a registered but absent volume without calling it empty", async () => {
-    render(App, { props: { api: fixture([{ name: "Builds", presence: "absent", free_bytes: null }]) } });
+    render(App, {
+      props: { api: fixture([{ name: "Builds", presence: "absent", free_bytes: null }]) },
+    });
     await fireEvent.click(screen.getByRole("button", { name: "Storage" }));
     expect(await screen.findByText("Builds")).toBeInTheDocument();
     expect(screen.getByText("Absent")).toBeInTheDocument();
@@ -84,7 +94,9 @@ describe("window navigation", () => {
   });
 
   it("shows populated storage", async () => {
-    render(App, { props: { api: fixture([{ name: "Builds", presence: "present", free_bytes: 1024 ** 3 }]) } });
+    render(App, {
+      props: { api: fixture([{ name: "Builds", presence: "present", free_bytes: 1024 ** 3 }]) },
+    });
     await fireEvent.click(screen.getByRole("button", { name: "Storage" }));
     expect(await screen.findByText("1.0 GiB free")).toBeInTheDocument();
   });
@@ -132,14 +144,19 @@ describe("settings", () => {
 
   it("saves a changed setting and adopts what the store reports", async () => {
     const api = fixture();
-    vi.mocked(api.savePreferences).mockImplementation(async (next: Preferences) => ({ ...next, launch_at_login: false }));
+    vi.mocked(api.savePreferences).mockImplementation(async (next: Preferences) => ({
+      ...next,
+      launch_at_login: false,
+    }));
     render(App, { props: { api } });
     await settingsView();
     const login = await screen.findByRole("switch", { name: "Launch at login" });
     await fireEvent.click(login);
     await waitFor(() => expect(api.savePreferences).toHaveBeenCalled());
     // The OS refused the registration, so the switch shows what it really holds.
-    await waitFor(() => expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked());
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked(),
+    );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -152,7 +169,9 @@ describe("settings", () => {
     await fireEvent.click(login);
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not save settings");
-    await waitFor(() => expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked());
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked(),
+    );
     expect(api.savePreferences).toHaveBeenCalledOnce();
   });
 
@@ -163,15 +182,22 @@ describe("settings", () => {
     const theme = await screen.findByRole("combobox", { name: "Theme" });
     await fireEvent.change(theme, { target: { value: "dark" } });
     await waitFor(() => expect(api.savePreferences).toHaveBeenCalledOnce());
-    expect(vi.mocked(api.savePreferences).mock.calls[0][0].theme).toBe("dark");
+    expect(vi.mocked(api.savePreferences).mock.calls[0]?.[0].theme).toBe("dark");
   });
 });
-
 
 describe("doctor in Storage", () => {
   it("keeps volumes and shows doctor failure and age in Storage, then shows recovery", async () => {
     const api = fixture([{ name: "Builds", presence: "present", free_bytes: 1024 ** 3 }]);
-    vi.mocked(api.doctorStatus).mockResolvedValueOnce({ observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000 }, error: "layout unreadable" }).mockResolvedValue({ observation: { findings: 2, observed_at_unix_ms: Date.now() }, error: null });
+    vi.mocked(api.doctorStatus)
+      .mockResolvedValueOnce({
+        observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000 },
+        error: "layout unreadable",
+      })
+      .mockResolvedValue({
+        observation: { findings: 2, observed_at_unix_ms: Date.now() },
+        error: null,
+      });
     render(App, { props: { api, initialView: "storage" } });
     expect(await screen.findByText("layout unreadable")).toBeInTheDocument();
     expect(screen.getByText("1.0 GiB free")).toBeInTheDocument();
@@ -184,52 +210,126 @@ describe("doctor in Storage", () => {
   });
 });
 
-describe("Machines", () => {
-  const now = () => Date.now();
-  function status(fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): MachineStatus {
-    return { action: null, deadline_unix_ms: null, last_seen_unix_ms: null, offers: [], waiting: false, ...fields };
-  }
-  /** What the awake card's menu offers, in order. */
-  const AWAKE = ["Restart", "Shut down", "Open Moonlight", "Details"];
-  function machine(fields: Partial<MachineView> & { status: MachineStatus }): MachineView {
-    return {
-      kind: "machine", vm_provider: null, platform: null, display_only: false, presence_supported: true,
-      name: "linux-pc", hostname: "linux-pc.local", mac: "00:11:22:33:44:55", mode: "lan", paired: true, address: "linux-pc.local",
-      daemon_port: 9777, reachable: true, error: null, seen_at_unix_ms: now(), keep_awake_until_unix_ms: null,
-      presence_override: false, presence_override_expires_at_unix_ms: null, presence_hold_until_unix_ms: null,
-      ...fields,
-    };
-  }
-  const offline = () => machine({
-    reachable: false, error: "Connection timed out",
+const now = () => Date.now();
+function status(fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): MachineStatus {
+  return {
+    action: null,
+    deadline_unix_ms: null,
+    last_seen_unix_ms: null,
+    offers: [],
+    waiting: false,
+    ...fields,
+  };
+}
+async function card(name = "linux-pc") {
+  return screen.findByLabelText(`${name} machine`);
+}
+/** A command that stays in flight until the test finishes it. */
+function deferred<T = void>() {
+  let finish!: (value: T) => void;
+  let fail!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  });
+  return { promise, finish, fail };
+}
+
+function machine(fields: Partial<MachineView> & { status: MachineStatus }): MachineView {
+  return {
+    kind: "machine",
+    vm_provider: null,
+    platform: null,
+    display_only: false,
+    presence_supported: true,
+    name: "linux-pc",
+    hostname: "linux-pc.local",
+    mac: "00:11:22:33:44:55",
+    mode: "lan",
+    paired: true,
+    address: "linux-pc.local",
+    daemon_port: 9777,
+    reachable: true,
+    error: null,
+    seen_at_unix_ms: now(),
+    keep_awake_until_unix_ms: null,
+    presence_override: false,
+    presence_override_expires_at_unix_ms: null,
+    presence_hold_until_unix_ms: null,
+    ...fields,
+  };
+}
+
+const offline = () =>
+  machine({
+    reachable: false,
+    error: "Connection timed out",
     status: status({ phase: "offline", offers: ["wake"], last_seen_unix_ms: now() - 720_000 }),
   });
-  const checking = () => machine({
-    reachable: false, error: null, seen_at_unix_ms: null,
+const checking = () =>
+  machine({
+    reachable: false,
+    error: null,
+    seen_at_unix_ms: null,
     status: status({ phase: "checking", offers: ["wake"] }),
   });
-  const waking = () => machine({
-    reachable: false, error: "Connection timed out",
+const waking = () =>
+  machine({
+    reachable: false,
+    error: "Connection timed out",
     status: status({ phase: "waking", waiting: true, last_seen_unix_ms: now() - 720_000 }),
   });
-  const awake = () => machine({ status: status({ phase: "awake", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
-  const awakeUntilMachine = (deadline: number) => ({ ...awake(), keep_awake_until_unix_ms: deadline });
-  const overrideMachine = (deadline: number) => ({
-    ...awake(), presence_override: true, presence_override_expires_at_unix_ms: deadline,
+const awake = () =>
+  machine({
+    status: status({ phase: "awake", offers: ["sleep", "restart", "shutdown", "moonlight"] }),
   });
-  const stillOn = () => machine({ status: status({ phase: "still_on", offers: ["sleep", "restart", "shutdown", "moonlight"] }) });
-  const pendingSleep = (reachable = true) => machine({
+const awakeUntilMachine = (deadline: number) => ({
+  ...awake(),
+  keep_awake_until_unix_ms: deadline,
+});
+const overrideMachine = (deadline: number) => ({
+  ...awake(),
+  presence_override: true,
+  presence_override_expires_at_unix_ms: deadline,
+});
+const stillOn = () =>
+  machine({
+    status: status({ phase: "still_on", offers: ["sleep", "restart", "shutdown", "moonlight"] }),
+  });
+const pendingSleep = (reachable = true) =>
+  machine({
     reachable,
     error: reachable ? null : "Connection timed out",
-    status: status({ phase: "pending", action: "sleep", deadline_unix_ms: now() + 12_000, offers: ["cancel"], waiting: true }),
+    status: status({
+      phase: "pending",
+      action: "sleep",
+      deadline_unix_ms: now() + 12_000,
+      offers: ["cancel"],
+      waiting: true,
+    }),
   });
-  const goingDown = (action: "sleep" | "shutdown") => machine({ status: status({ phase: "going_down", action, waiting: true }) });
-  const restarting = () => machine({ status: status({ phase: "restarting", action: "restart", waiting: true }) });
-  const didNotWake = () => machine({ reachable: false, status: status({ phase: "did_not_wake", offers: ["wake"] }) });
+const goingDown = (action: "sleep" | "shutdown") =>
+  machine({ status: status({ phase: "going_down", action, waiting: true }) });
+const restarting = () =>
+  machine({ status: status({ phase: "restarting", action: "restart", waiting: true }) });
+const didNotWake = () =>
+  machine({ reachable: false, status: status({ phase: "did_not_wake", offers: ["wake"] }) });
+
+describe("Machines", () => {
+  /** What the awake card's menu offers, in order. */
+  const AWAKE = ["Restart", "Shut down", "Open Moonlight", "Details"];
 
   it("separates virtual machines and shows their identity and applicable controls", async () => {
     const api = fixture();
-    const vm = machine({ name: "display", kind: "vm", vm_provider: "Tart", platform: "darwin-arm64", display_only: true, presence_supported: false, status: status({ phase: "awake" }) });
+    const vm = machine({
+      name: "display",
+      kind: "vm",
+      vm_provider: "Tart",
+      platform: "darwin-arm64",
+      display_only: true,
+      presence_supported: false,
+      status: status({ phase: "awake" }),
+    });
     vi.mocked(api.machines).mockResolvedValue([vm, awake()]);
     render(App, { props: { api } });
     const vmCard = await screen.findByLabelText("display machine");
@@ -237,10 +337,15 @@ describe("Machines", () => {
     expect(screen.getByRole("heading", { name: "Machines", level: 2 })).toBeInTheDocument();
     expect(within(vmCard).getByText("Tart VM")).toBeInTheDocument();
     expect(within(vmCard).getByText("Display only")).toBeInTheDocument();
-    expect(within(vmCard).queryByRole("switch", { name: "Allow runs while active" })).not.toBeInTheDocument();
-    expect(within(await card()).getByRole("switch", { name: "Allow runs while active" })).toBeInTheDocument();
+    expect(
+      within(vmCard).queryByRole("switch", { name: "Allow runs while active" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(await card()).getByRole("switch", { name: "Allow runs while active" }),
+    ).toBeInTheDocument();
     const [trigger] = within(vmCard).getAllByRole("button", { name: "Actions for display" });
-    await fireEvent.click(trigger);
+    expect(trigger).toBeDefined();
+    await fireEvent.click(trigger!);
     await fireEvent.click(await screen.findByRole("menuitem", { name: "Details" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Tart VM")).toBeInTheDocument();
@@ -250,10 +355,6 @@ describe("Machines", () => {
 
   const MENU_BUTTON = "Actions for linux-pc";
 
-  async function card(name = "linux-pc") {
-    return screen.findByLabelText(`${name} machine`);
-  }
-
   /**
    * The card's actions menu, opened from the `...` button at its top right.
    * Poodle's Menu wraps its trigger, so the wrapper and the icon button inside
@@ -261,7 +362,8 @@ describe("Machines", () => {
    */
   async function openActions(region: HTMLElement) {
     const [trigger] = within(region).getAllByRole("button", { name: MENU_BUTTON });
-    await fireEvent.click(trigger);
+    expect(trigger).toBeDefined();
+    await fireEvent.click(trigger!);
     return screen.findByRole("menu", { name: "linux-pc actions" });
   }
 
@@ -269,14 +371,6 @@ describe("Machines", () => {
     const menu = await openActions(region);
     await fireEvent.click(within(menu).getByRole("menuitem", { name: "Details" }));
     return screen.findByRole("dialog");
-  }
-
-  /** A command that stays in flight until the test finishes it. */
-  function deferred<T = void>() {
-    let finish!: (value: T) => void;
-    let fail!: (reason: unknown) => void;
-    const promise = new Promise<T>((resolve, reject) => { finish = resolve; fail = reject; });
-    return { promise, finish, fail };
   }
 
   it("allows runs and returns to automatic presence from the same switch", async () => {
@@ -317,7 +411,9 @@ describe("Machines", () => {
     expect(control).toHaveAccessibleDescription("Updating presence…");
 
     command.fail(new Error("a client presence hold is active"));
-    await screen.findByText("Could not allow runs while active on linux-pc: a client presence hold is active");
+    await screen.findByText(
+      "Could not allow runs while active on linux-pc: a client presence hold is active",
+    );
     await waitFor(() => expect(control).toBeEnabled());
     expect(control).not.toBeChecked();
   });
@@ -325,12 +421,12 @@ describe("Machines", () => {
   it("shows the remaining time and turns off at expiry between polls", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = fixture();
-    vi.mocked(api.machines).mockResolvedValue([overrideMachine(now() + 5_000)]);
+    vi.mocked(api.machines).mockResolvedValue([overrideMachine(now() + 5000)]);
     render(App, { props: { api } });
     const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
     expect(control).toBeChecked();
     expect(control).toHaveAccessibleDescription("5 s left");
-    await vi.advanceTimersByTimeAsync(6_000);
+    await vi.advanceTimersByTimeAsync(6000);
     expect(control).not.toBeChecked();
     expect(control).not.toHaveAccessibleDescription();
     expect(api.presenceAuto).not.toHaveBeenCalled();
@@ -338,7 +434,9 @@ describe("Machines", () => {
 
   it("disables the switch for a live client presence hold", async () => {
     const api = fixture();
-    vi.mocked(api.machines).mockResolvedValue([{ ...awake(), presence_hold_until_unix_ms: now() + 30_000 }]);
+    vi.mocked(api.machines).mockResolvedValue([
+      { ...awake(), presence_hold_until_unix_ms: now() + 30_000 },
+    ]);
     render(App, { props: { api } });
     const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
     expect(control).toBeDisabled();
@@ -364,17 +462,24 @@ describe("Machines", () => {
     ["restarting", restarting(), "Restarting…", "Restarting…", ["Details"]],
     ["didn't wake", didNotWake(), "Didn't wake", "Wake", ["Details"]],
     ["still on", stillOn(), "Still on", "Sleep", AWAKE],
-  ])("a card in %s shows its state once and offers only that state's actions", async (_, value, label, power, items) => {
-    const api = fixture();
-    vi.mocked(api.machines).mockResolvedValue([value]);
-    render(App, { props: { api } });
-    const region = await card();
-    expect(within(region).getByText(label)).toBeInTheDocument();
-    // One what-I-can-do-now control in the avatar position, one menu beside it.
-    expect(within(region).getByRole("button", { name: power })).toBeInTheDocument();
-    const menu = await openActions(region);
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual(items);
-  });
+  ])(
+    "a card in %s shows its state once and offers only that state's actions",
+    async (_, value, label, power, items) => {
+      const api = fixture();
+      vi.mocked(api.machines).mockResolvedValue([value]);
+      render(App, { props: { api } });
+      const region = await card();
+      expect(within(region).getByText(label)).toBeInTheDocument();
+      // One what-I-can-do-now control in the avatar position, one menu beside it.
+      expect(within(region).getByRole("button", { name: power })).toBeInTheDocument();
+      const menu = await openActions(region);
+      expect(
+        within(menu)
+          .getAllByRole("menuitem")
+          .map((item) => item.textContent?.trim()),
+      ).toEqual(items);
+    },
+  );
 
   it("shows the post-run awake deadline while the machine is awake", async () => {
     const api = fixture();
@@ -453,23 +558,28 @@ describe("Machines", () => {
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([pendingSleep(false)]);
     render(App, { props: { api } });
-    expect(await screen.findByText(/A cancel can't be confirmed until it answers again/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/A cancel can't be confirmed until it answers again/),
+    ).toBeInTheDocument();
   });
 
   it.each([
     ["seconds", 27_000, "Offline for 27 s"],
     ["minutes", 5 * 60_000, "Offline for 5 min"],
     ["hours", 2 * 3_600_000, "Offline for 2 h"],
-  ])("folds the last observation into the offline label (%s), with no last-seen line", async (_, age, label) => {
-    const api = fixture();
-    const value = offline();
-    value.status.last_seen_unix_ms = Date.now() - age;
-    vi.mocked(api.machines).mockResolvedValue([value]);
-    render(App, { props: { api } });
-    const region = await card();
-    expect(within(region).getByText(label)).toBeInTheDocument();
-    expect(within(region).queryByText(/Last seen/)).not.toBeInTheDocument();
-  });
+  ])(
+    "folds the last observation into the offline label (%s), with no last-seen line",
+    async (_, age, label) => {
+      const api = fixture();
+      const value = offline();
+      value.status.last_seen_unix_ms = Date.now() - age;
+      vi.mocked(api.machines).mockResolvedValue([value]);
+      render(App, { props: { api } });
+      const region = await card();
+      expect(within(region).getByText(label)).toBeInTheDocument();
+      expect(within(region).queryByText(/Last seen/)).not.toBeInTheDocument();
+    },
+  );
 
   it("reads a fresh or future observation as plain Offline", async () => {
     const api = fixture();
@@ -539,7 +649,9 @@ describe("Machines", () => {
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([awake()]);
     render(App, { props: { api } });
-    await fireEvent.click(within(await openDetails(await card())).getByRole("button", { name: "Remove…" }));
+    await fireEvent.click(
+      within(await openDetails(await card())).getByRole("button", { name: "Remove…" }),
+    );
     expect(await screen.findByText("Remove linux-pc?")).toBeInTheDocument();
     expect(api.removeMachine).not.toHaveBeenCalled();
   });
@@ -549,7 +661,10 @@ describe("Machines", () => {
     const api = fixture();
     // Each poll stamps its own receipt time, a little ahead of the window's clock.
     vi.mocked(api.machines).mockImplementation(async () => [
-      machine({ seen_at_unix_ms: Date.now() + 3_000, status: status({ phase: "waking", waiting: true }) }),
+      machine({
+        seen_at_unix_ms: Date.now() + 3000,
+        status: status({ phase: "waking", waiting: true }),
+      }),
     ]);
     render(App, { props: { api } });
     const dialog = await openDetails(await card());
@@ -566,9 +681,7 @@ describe("Machines", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([waking()]);
-    vi.mocked(api.refreshMachines)
-      .mockResolvedValueOnce([waking()])
-      .mockResolvedValue([awake()]);
+    vi.mocked(api.refreshMachines).mockResolvedValueOnce([waking()]).mockResolvedValue([awake()]);
     render(App, { props: { api } });
     await vi.waitFor(() => expect(screen.getByText("Waking…")).toBeInTheDocument());
     await vi.advanceTimersByTimeAsync(2000);
@@ -583,7 +696,7 @@ describe("Machines", () => {
   it("shows the registered machines from the snapshot before the refresh lands", async () => {
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([checking()]);
-    const refresh = deferred<MachineView[]>();
+    const refresh = deferred<Array<MachineView>>();
     vi.mocked(api.refreshMachines).mockReturnValue(refresh.promise);
     render(App, { props: { api } });
     // The card shows from the local snapshot while the poll is still in flight.
@@ -597,7 +710,7 @@ describe("Machines", () => {
 
   it("never shows the empty state while the first snapshot is loading", async () => {
     const api = fixture();
-    const snapshot = deferred<MachineView[]>();
+    const snapshot = deferred<Array<MachineView>>();
     vi.mocked(api.machines).mockReturnValue(snapshot.promise);
     render(App, { props: { api } });
     await waitFor(() => expect(api.machines).toHaveBeenCalled());
@@ -632,7 +745,9 @@ describe("Machines", () => {
     render(App, { props: { api } });
     await vi.waitFor(() => expect(screen.getByText(/registry unreadable/)).toBeInTheDocument());
     await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(screen.queryByText(/registry unreadable/)).not.toBeInTheDocument());
+    await vi.waitFor(() =>
+      expect(screen.queryByText(/registry unreadable/)).not.toBeInTheDocument(),
+    );
     await fireEvent.click(within(await card()).getByRole("button", { name: "Cancel" }));
     await vi.waitFor(() => expect(screen.getByText(/cancel timeout/)).toBeInTheDocument());
     await vi.advanceTimersByTimeAsync(10_000);
@@ -758,7 +873,7 @@ describe("Machines", () => {
         name: "gaming-pc",
         machine_id: null,
         existing_name: null,
-      })
+      }),
     );
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("654321");
   });
@@ -772,7 +887,7 @@ describe("Machines", () => {
         request_id: "req-deck",
         client_name: "Steam Deck",
         code: "340092",
-        created_at_unix_ms: Date.now() - 5_000,
+        created_at_unix_ms: Date.now() - 5000,
         expires_at_unix_ms: Date.now() + 115_000,
       },
       {
@@ -780,7 +895,7 @@ describe("Machines", () => {
         request_id: "req-ipad",
         client_name: "iPad",
         code: "112233",
-        created_at_unix_ms: Date.now() - 2_000,
+        created_at_unix_ms: Date.now() - 2000,
         expires_at_unix_ms: Date.now() + 118_000,
       },
     ]);
@@ -791,14 +906,19 @@ describe("Machines", () => {
     expect(within(prompts).getByText("340092")).toBeInTheDocument();
 
     const [firstApprove] = within(prompts).getAllByRole("button", { name: "Approve" });
-    await fireEvent.click(firstApprove);
+    expect(firstApprove).toBeDefined();
+    await fireEvent.click(firstApprove!);
     await waitFor(() => expect(api.approvePair).toHaveBeenCalledWith("linux-pc", "req-deck"));
-    await waitFor(() => expect(screen.queryByText("Steam Deck wants to pair with linux-pc")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByText("Steam Deck wants to pair with linux-pc")).not.toBeInTheDocument(),
+    );
 
     const denyBtn = within(prompts).getByRole("button", { name: "Deny" });
     await fireEvent.click(denyBtn);
     await waitFor(() => expect(api.denyPair).toHaveBeenCalledWith("linux-pc", "req-ipad"));
-    await waitFor(() => expect(screen.queryByLabelText("Pairing requests")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Pairing requests")).not.toBeInTheDocument(),
+    );
   });
 
   it("lists paired clients in the machine details dialog and confirms before revoking", async () => {
@@ -806,11 +926,26 @@ describe("Machines", () => {
     vi.mocked(api.machines).mockResolvedValue([awake()]);
     vi.mocked(api.machineClients)
       .mockResolvedValueOnce([
-        { id: "cid-mac", name: "MacBook Pro", paired_at_unix_ms: Date.now() - 60_000, this_client: true },
-        { id: "cid-deck", name: "Steam Deck", paired_at_unix_ms: Date.now() - 120_000, this_client: false },
+        {
+          id: "cid-mac",
+          name: "MacBook Pro",
+          paired_at_unix_ms: Date.now() - 60_000,
+          this_client: true,
+        },
+        {
+          id: "cid-deck",
+          name: "Steam Deck",
+          paired_at_unix_ms: Date.now() - 120_000,
+          this_client: false,
+        },
       ])
       .mockResolvedValueOnce([
-        { id: "cid-mac", name: "MacBook Pro", paired_at_unix_ms: Date.now() - 60_000, this_client: true },
+        {
+          id: "cid-mac",
+          name: "MacBook Pro",
+          paired_at_unix_ms: Date.now() - 60_000,
+          this_client: true,
+        },
       ]);
 
     render(App, { props: { api } });
@@ -821,24 +956,27 @@ describe("Machines", () => {
     expect(within(clientsSection).getByText("Steam Deck")).toBeInTheDocument();
 
     const revokeButtons = within(clientsSection).getAllByRole("button", { name: "Revoke…" });
-    await fireEvent.click(revokeButtons[1]);
+    expect(revokeButtons[1]).toBeDefined();
+    await fireEvent.click(revokeButtons[1]!);
 
     expect(await screen.findByText("Revoke Steam Deck?")).toBeInTheDocument();
     expect(api.revokeClient).not.toHaveBeenCalled();
 
     await fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(api.revokeClient).toHaveBeenCalledWith("linux-pc", "cid-deck"));
-    await waitFor(() => expect(within(clientsSection).queryByText("Steam Deck")).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(within(clientsSection).queryByText("Steam Deck")).not.toBeInTheDocument(),
+    );
   });
 });
 
 describe("observedAge", () => {
   const now = 1_800_000_000_000;
   it.each([
-    [now + 5_000, "now"],
+    [now + 5000, "now"],
     [now + 3_600_000, "now"],
     [now, "now"],
-    [now - 4_999, "now"],
+    [now - 4999, "now"],
     [now - 12_000, "12 s ago"],
     [now - 720_000, "12 min ago"],
     [now - 3 * 3_600_000, "3 h ago"],

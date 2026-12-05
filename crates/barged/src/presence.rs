@@ -1125,13 +1125,11 @@ mod linux {
                             }
                             (DBUS_PROPS_IFACE, "PropertiesChanged") => {
                                 if let Ok((changed_iface, changed, invalidated)) =
-                                    message
-                                        .body()
-                                        .deserialize::<(
-                                            String,
-                                            HashMap<String, OwnedVariant>,
-                                            Vec<String>,
-                                        )>()
+                                    message.body().deserialize::<(
+                                        String,
+                                        HashMap<String, OwnedVariant>,
+                                        Vec<String>,
+                                    )>()
                                 {
                                     if changed_iface == LOGIND_SESSION_IFACE
                                         && (changed.contains_key("LockedHint")

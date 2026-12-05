@@ -95,12 +95,14 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 # RUST-UNSAFE-001's named mechanical check: every unsafe block states the
-# invariant it relies on in a SAFETY comment. Only the `os` macOS seam has any.
+# invariant it relies on in a SAFETY comment.
 undocumented_unsafe_blocks = { level = "deny", priority = -1 }
-# Panicking is never how a library or a binary reports a refusal.
+# Panicking or leaving debug macros is never how shipped crates report refusals.
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
 
 # Shared workspace profile: our own units keep the toolchain's dev debug
 # recipe, while dependency units carry no debug info, so a test build stays

@@ -18,7 +18,7 @@
     value: String(seconds),
     label: seconds === 60 ? "1 minute" : `${seconds} seconds`,
   }));
-  const themes: { value: Theme; label: string }[] = [
+  const themes: Array<{ value: Theme; label: string }> = [
     { value: "system", label: "System" },
     { value: "light", label: "Light" },
     { value: "dark", label: "Dark" },

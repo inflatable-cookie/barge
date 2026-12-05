@@ -49,9 +49,9 @@ impl PairingNotifier for DesktopNotifier {
 
 #[cfg(target_os = "linux")]
 fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCallback) {
-    use std::collections::HashMap;
     use futures_lite::future::FutureExt;
     use futures_lite::StreamExt;
+    use std::collections::HashMap;
     use zbus::wire::Variant;
 
     futures_lite::future::block_on(async {

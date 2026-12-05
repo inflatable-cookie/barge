@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Card, IconButton, Menu, Pill, StatusIndicator, Switch, type MenuItem } from "@inflatable-cookie/poodle-svelte";
+  import { Card, IconButton, Menu, Pill, StatusIndicator, Switch } from '@inflatable-cookie/poodle-svelte';
+import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
   import { offerIcons } from "./icons";
   import { awakeUntilLabel, countdownSeconds, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
   import type { MachineView, Offer } from "./types";
@@ -21,7 +22,7 @@
   let ring = $derived(busy || status.waiting || status.phase === "pending");
   /** Everything the state offers beside the power button, then Details. */
   let actions = $derived(secondaryOffers(status));
-  let menu = $derived<MenuItem[]>([
+  let menu = $derived<Array<MenuItem>>([
     ...actions.map((offer) => ({ value: offer, label: offerLabel(offer), disabled: busy })),
     ...(actions.length > 0 ? [{ value: "separator", label: "", kind: "separator" as const }] : []),
     { value: "details", label: "Details" },
@@ -33,13 +34,13 @@
   let switchChecked = $state(false);
   $effect(() => {
     // The switch responds to the click immediately, then follows the daemon's observation.
-    if (!presencePending) switchChecked = presenceAllowed;
+    if (!presencePending) {switchChecked = presenceAllowed;}
   });
   let holdActive = $derived((machine.presence_hold_until_unix_ms ?? 0) > now);
   let presenceNote = $derived.by(() => {
-    if (presencePending) return "Updating presence…";
-    if (holdActive) return "A client presence hold is active.";
-    if (!presenceAllowed || presenceExpiry === null) return null;
+    if (presencePending) {return "Updating presence…";}
+    if (holdActive) {return "A client presence hold is active.";}
+    if (!presenceAllowed || presenceExpiry === null) {return null;}
     const seconds = countdownSeconds(presenceExpiry, now);
     return seconds < 60 ? `${seconds} s left` : `${Math.ceil(seconds / 60)} min left`;
   });

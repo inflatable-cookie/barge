@@ -28,10 +28,13 @@ import "./style.css";
 const params = new URLSearchParams(location.search);
 const view = params.get("view") ?? "machines";
 const scenario = params.get("scenario") ?? "storage";
-const theme = (params.get("theme") ?? "system") as Theme;
-if (params.get("chrome") !== "native") document.documentElement.dataset.chrome = "overlay";
+const rawTheme = params.get("theme");
+const theme: Theme = rawTheme === "light" || rawTheme === "dark" ? rawTheme : "system";
+if (params.get("chrome") !== "native") {
+  document.documentElement.dataset.chrome = "overlay";
+}
 
-const volumes: VolumeSummary[] = [
+const volumes: Array<VolumeSummary> = [
   { name: "Builds", presence: "present", free_bytes: 214 * 1024 ** 3 },
   { name: "Archive", presence: "absent", free_bytes: null },
   { name: "Media", presence: "mismatch", free_bytes: null },
@@ -55,7 +58,11 @@ const status = (fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): 
 });
 const linuxPc = (fields: Partial<MachineView> & Pick<MachineView, "status">): MachineView => ({
   name: "linux-pc",
-  kind: "machine", vm_provider: null, platform: null, display_only: false, presence_supported: true,
+  kind: "machine",
+  vm_provider: null,
+  platform: null,
+  display_only: false,
+  presence_supported: true,
   hostname: "linux-pc.local",
   mac: "00:11:22:33:44:55",
   mode: "lan",
@@ -90,62 +97,104 @@ const approvalPrompt: PendingPairPrompt = {
   expires_at_unix_ms: now + 108_000,
 };
 
-const clientsFixture: PairedClientView[] = [
-  { id: "cid-mac", name: "MacBook Pro", paired_at_unix_ms: now - 3 * 86_400_000, this_client: true },
-  { id: "cid-deck", name: "Steam Deck", paired_at_unix_ms: now - 2 * 3_600_000, this_client: false },
+const clientsFixture: Array<PairedClientView> = [
+  {
+    id: "cid-mac",
+    name: "MacBook Pro",
+    paired_at_unix_ms: now - 3 * 86_400_000,
+    this_client: true,
+  },
+  {
+    id: "cid-deck",
+    name: "Steam Deck",
+    paired_at_unix_ms: now - 2 * 3_600_000,
+    this_client: false,
+  },
 ];
 
 /** The machine each Machines scenario shows. */
-const machineFor: Record<string, MachineView[]> = {
-  offline: [linuxPc({
-    reachable: false,
-    error: "Connection timed out",
-    seen_at_unix_ms: now - 12 * 60_000,
-    status: status({ phase: "offline", offers: ["wake"], last_seen_unix_ms: now - 12 * 60_000 }),
-  })],
-  waking: [linuxPc({
-    reachable: false,
-    error: "Connection timed out",
-    seen_at_unix_ms: now - 12 * 60_000,
-    status: status({ phase: "waking", waiting: true, last_seen_unix_ms: now - 12 * 60_000 }),
-  })],
-  awake: [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })],
-  pending: [linuxPc({
-    status: status({ phase: "pending", action: "sleep", deadline_unix_ms: now + 12_000, offers: ["cancel"], waiting: true }),
-  })],
-  approval: [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })],
-  found: [],
-  pairing: [],
-};
+const machineFor = new Map<string, Array<MachineView>>([
+  [
+    "offline",
+    [
+      linuxPc({
+        reachable: false,
+        error: "Connection timed out",
+        seen_at_unix_ms: now - 12 * 60_000,
+        status: status({
+          phase: "offline",
+          offers: ["wake"],
+          last_seen_unix_ms: now - 12 * 60_000,
+        }),
+      }),
+    ],
+  ],
+  [
+    "waking",
+    [
+      linuxPc({
+        reachable: false,
+        error: "Connection timed out",
+        seen_at_unix_ms: now - 12 * 60_000,
+        status: status({ phase: "waking", waiting: true, last_seen_unix_ms: now - 12 * 60_000 }),
+      }),
+    ],
+  ],
+  ["awake", [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })]],
+  [
+    "pending",
+    [
+      linuxPc({
+        status: status({
+          phase: "pending",
+          action: "sleep",
+          deadline_unix_ms: now + 12_000,
+          offers: ["cancel"],
+          waiting: true,
+        }),
+      }),
+    ],
+  ],
+  ["approval", [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })]],
+  ["found", []],
+  ["pairing", []],
+]);
 
-const discoveredFor: Record<string, DiscoveredMachineView[]> = {
-  found: [foundLinuxPc],
-  pairing: [foundLinuxPc],
-};
+const discoveredFor = new Map<string, Array<DiscoveredMachineView>>([
+  ["found", [foundLinuxPc]],
+  ["pairing", [foundLinuxPc]],
+]);
 
-const pendingFor: Record<string, PendingPairPrompt[]> = {
-  approval: [approvalPrompt],
-};
+const pendingFor = new Map<string, Array<PendingPairPrompt>>([["approval", [approvalPrompt]]]);
 
 let reads = 0;
 const api: AppApi = {
   volumes: async () => {
     reads += 1;
-    if (scenario === "stale" && reads > 1) throw new Error("the volume is not mounted");
-    if (scenario === "failed") throw new Error("the account state is unreadable");
+    if (scenario === "stale" && reads > 1) {
+      throw new Error("the volume is not mounted");
+    }
+    if (scenario === "failed") {
+      throw new Error("the account state is unreadable");
+    }
     return scenario === "empty" ? [] : volumes;
   },
-  doctorStatus: async () => ({ observation: { findings: 0, observed_at_unix_ms: Date.now() - 12000 }, error: null }),
+  doctorStatus: async () => ({
+    observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000 },
+    error: null,
+  }),
   preferences: async () => preferences,
   savePreferences: async (next: Preferences) => {
-    if (scenario === "save-failed") throw new Error("the config store is read-only");
+    if (scenario === "save-failed") {
+      throw new Error("the config store is read-only");
+    }
     return next;
   },
   openWindow: async () => {},
   quit: async () => {},
-  machines: async () => machineFor[scenario] ?? [],
-  refreshMachines: async () => machineFor[scenario] ?? [],
-  discoverMachines: async () => discoveredFor[scenario] ?? [],
+  machines: async () => machineFor.get(scenario) ?? [],
+  refreshMachines: async () => machineFor.get(scenario) ?? [],
+  discoverMachines: async () => discoveredFor.get(scenario) ?? [],
   startPair: async (input) => ({
     request_id: "req-fixture-1",
     code: "340092",
@@ -154,13 +203,13 @@ const api: AppApi = {
   }),
   pollPair: async () => ({ status: "pending", machine_name: "Linux PC" }),
   cancelPair: async () => {},
-  pendingPairs: async () => pendingFor[scenario] ?? [],
+  pendingPairs: async () => pendingFor.get(scenario) ?? [],
   approvePair: async () => {},
   denyPair: async () => {},
   machineClients: async () => clientsFixture,
   revokeClient: async () => {},
   removeMachine: async () => {},
-  beginMachineAction: async () => machineFor[scenario] ?? [],
+  beginMachineAction: async () => machineFor.get(scenario) ?? [],
   machineAction: async () => {},
   presenceAllow: async () => {},
   presenceAuto: async () => {},
@@ -168,15 +217,25 @@ const api: AppApi = {
 };
 
 const target = document.getElementById("app");
-if (target) mount(App, { target, props: { api, initialView: view } });
+if (target) {
+  mount(App, { target, props: { api, initialView: view } });
+}
 
 // Reach the states a screenshot needs to show.
 if (scenario === "stale") {
-  setTimeout(() => [...document.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Refresh")?.click(), 150);
+  setTimeout(
+    () =>
+      [...document.querySelectorAll("button")]
+        .find((node) => node.textContent?.trim() === "Refresh")
+        ?.click(),
+    150,
+  );
 }
 if (scenario === "save-failed") {
   setTimeout(() => {
-    document.querySelector<HTMLInputElement>('input[role="switch"][aria-label="Launch at login"]')?.click();
+    document
+      .querySelector<HTMLInputElement>('input[role="switch"][aria-label="Launch at login"]')
+      ?.click();
   }, 150);
 }
 if (scenario === "pairing") {
@@ -198,5 +257,8 @@ if (params.has("details")) {
   }, 150);
 }
 if (params.has("menu")) {
-  setTimeout(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click(), 150);
+  setTimeout(
+    () => document.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click(),
+    150,
+  );
 }

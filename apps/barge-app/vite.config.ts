@@ -6,5 +6,9 @@ export default defineConfig({
   resolve: { conditions: ["browser"] },
   clearScreen: false,
   server: { port: 1420, strictPort: true },
-  test: { environment: "happy-dom", setupFiles: ["./src/test-setup.ts"], server: { deps: { inline: [/@inflatable-cookie\/poodle/] } } },
+  test: {
+    environment: "happy-dom",
+    setupFiles: ["./src/test-setup.ts"],
+    server: { deps: { inline: [/@inflatable-cookie\/poodle/] } },
+  },
 });

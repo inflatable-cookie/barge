@@ -39,6 +39,15 @@ visibility = "public"
 # declare.
 run = "oxide clippy --workspace --all-targets --all-features --locked -- -D warnings"
 
+[tasks."rust:audit"]
+description = "Checks Rust dependency advisories and unused dependencies."
+group = "rust"
+visibility = "public"
+run = [
+  "cargo deny check advisories",
+  "cargo machete",
+]
+
 [tasks."rust:test"]
 description = "Runs the unit and integration suites through Oxide."
 group = "rust"
@@ -76,6 +85,24 @@ description = "Typechecks the Svelte renderer with bun."
 group = "app"
 visibility = "public"
 run = "cd apps/barge-app && bun run check"
+
+[tasks."app:lint"]
+description = "Lints the Svelte renderer TypeScript sources with oxlint."
+group = "app"
+visibility = "public"
+run = "cd apps/barge-app && bun run lint"
+
+[tasks."app:format"]
+description = "Checks Svelte renderer formatting with oxfmt."
+group = "app"
+visibility = "public"
+run = "cd apps/barge-app && bun run format:check"
+
+[tasks."app:knip"]
+description = "Checks for unused files, exports, and dependencies in the Svelte renderer."
+group = "app"
+visibility = "public"
+run = "cd apps/barge-app && bun run knip"
 
 [tasks."app:test"]
 description = "Runs renderer tests with bun."

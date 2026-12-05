@@ -6,7 +6,7 @@
 
   let { api }: { api: AppApi } = $props();
 
-  let volumes = $state<VolumeSummary[]>([]);
+  let volumes = $state<Array<VolumeSummary>>([]);
   let doctor = $state<DoctorStatus | null>(null);
   let storageError = $state("");
   let observedAt = $state<number | null>(null);
@@ -18,8 +18,8 @@
   }
 
   function space(volume: VolumeSummary) {
-    if (volume.presence === "absent") return "Absent";
-    if (volume.presence === "mismatch") return "Different volume at mount";
+    if (volume.presence === "absent") {return "Absent";}
+    if (volume.presence === "mismatch") {return "Different volume at mount";}
     return `${((volume.free_bytes ?? 0) / 1024 ** 3).toFixed(1)} GiB free`;
   }
 
@@ -32,15 +32,15 @@
       volumes = await api.volumes();
       try {
         doctor = await api.doctorStatus();
-      } catch (reason) {
-        doctor = { observation: doctor?.observation ?? null, error: describe(reason) };
+      } catch (error) {
+        doctor = { observation: doctor?.observation ?? null, error: describe(error) };
       }
       observedAt = Date.now();
       storageError = "";
-    } catch (reason) {
+    } catch (error) {
       // Keep the last observation and say when it was, rather than implying the
       // volumes are current.
-      storageError = `Could not read storage: ${describe(reason)}`;
+      storageError = `Could not read storage: ${describe(error)}`;
     } finally {
       loading = false;
     }

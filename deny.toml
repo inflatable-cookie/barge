@@ -1,0 +1,10 @@
+# cargo-deny configuration for Barge (rs-toolchain).
+# Run via `effigy rust:audit` or `cargo deny check advisories`.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []

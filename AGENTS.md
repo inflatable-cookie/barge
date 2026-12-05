@@ -54,9 +54,13 @@ Rust runs through `oxide` (see the block below).
 - `effigy rust:test` — the unit and integration suites through `oxide test`.
 - `effigy rust:lint` — clippy with the workspace lints in `Cargo.toml`.
 - `effigy rust:format` — `oxide fmt --all -- --check`; `rust:format:apply` applies it.
+- `effigy rust:audit` — `cargo deny check advisories` and `cargo machete`.
 - `effigy docs:check` — Northstar's link check, the changelog check, and
   `git diff --check HEAD`. Check its exit code.
-- `effigy app:check` — typecheck the Svelte renderer with bun.
+- `effigy app:check` — typecheck the Svelte renderer with bun (`svelte-check --fail-on-warnings`).
+- `effigy app:lint` — lint the Svelte renderer with `oxlint`.
+- `effigy app:format` — check Svelte renderer formatting with `oxfmt`.
+- `effigy app:knip` — check unused files, exports, and dependencies with `knip`.
 - `effigy app:test` — renderer tests with bun.
 - `effigy app:dev` — the one command that runs the app locally: it installs the
   renderer's dependencies from the committed `bun.lock`

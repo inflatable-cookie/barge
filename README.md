@@ -12,10 +12,13 @@ them.
 - **`crates/barge`**: the storage library. Every mechanic lives here.
 - **`crates/barge-cli`**: the `barge` command, a thin layer over the library
   with `--json` output for other tools.
-- **`crates/barge-machine`** and **`crates/barged`**: control of other machines.
-  `barged` is a small daemon that reports a Linux PC's power state and can
-  sleep, restart or shut it down; `barge machine` drives it over LAN or
-  Tailscale.
+- **`crates/barge-containers`**: standalone container engine library (Podman,
+  Docker, nerdctl, Colima lifecycle, compose, readiness probes, leases,
+  transport, and environment records).
+- **`crates/barge-machine`** and **`crates/barged`**: control of other machines
+  and remote runs. `barged` runs on Linux and macOS machines to report state,
+  manage power (logind on Linux), and execute remote runs; `barge machine` and
+  `barge run` drive it over LAN or Tailscale.
 - **`apps/barge-app`**: a menu-bar app for machines and storage, built with
   Tauri and Svelte.
 
@@ -24,8 +27,8 @@ Start with the [documentation index](docs/README.md). The
 
 ## Status
 
-Barge is pre-1.0 and macOS-first. Storage runs on APFS volumes; `barged` targets
-Linux. The platform limits are in
+Barge is pre-1.0 and macOS-first, with Linux storage and macOS/Linux `barged`
+support. Platform details and limits are in
 [architecture](docs/knowledge/architecture.md#platforms).
 
 ## Using the CLI
@@ -66,5 +69,5 @@ Contributors run the checks through `oxide` and `effigy`, as described in
 ## Documentation
 
 - [Documentation index](docs/README.md)
-- [Install `barged` on a Linux PC](docs/install-barged.md)
+- [Install `barged` on a Linux or macOS machine](docs/install-barged.md)
 - [Licence](LICENSE): MIT

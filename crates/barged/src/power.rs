@@ -983,8 +983,7 @@ fn sample_logind_user_activity() -> UserActivity {
             let Ok(props): std::result::Result<
                 std::collections::HashMap<String, zbus::wire::OwnedVariant>,
                 _,
-            > = props_reply.body().deserialize()
-            else {
+            > = props_reply.body().deserialize() else {
                 observed.push(None);
                 continue;
             };

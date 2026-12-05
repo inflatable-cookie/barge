@@ -200,22 +200,20 @@ Quit
 
 ### Storage
 
-- **Volumes:** identity, present, absent or mismatched, free space against
-  reserve and floor.
-- **Layout:** each class, its volume and folder, and whether the two layout
-  copies agree.
-- **Bindings:** each binding with its doctor state (ok, drifted with observed
-  and expected values, missing, unavailable).
-- **Survey:** top-level items classified as class folders, area paths,
-  Barge's own, system, or unknown. Sizes are walked only on request.
-- **Moves:** build a `barge move` plan from a survey item or a class, review
-  it (rename, bindings, layout change, consumers to stop, manual steps), and
-  apply it.
-  - Applying needs an explicit confirmation naming the move, plus the
-    `--confirm-stopped` acknowledgement when bound consumers exist.
-  - The plan the operator reviewed is exactly the plan applied, as in the CLI.
-- **Prune:** dry-run results only in the first release. Applying a prune
-  stays a CLI action until there's a reason to add it.
+- **Storage (built: Volumes + Doctor summary; planned: Layout, Bindings, Survey, Moves, Prune):**
+  - **Volumes (built):** identity, present, absent or mismatched, free space
+    against reserve and floor, plus a Doctor status summary.
+  - **Layout (planned):** each class, its volume and folder, and whether the two
+    layout copies agree.
+  - **Bindings (planned):** each binding with its doctor state (ok, drifted with
+    observed and expected values, missing, unavailable).
+  - **Survey (planned):** top-level items classified as class folders, area
+    paths, Barge's own, system, or unknown. Sizes are walked only on request.
+  - **Moves (planned):** build a `barge move` plan from a survey item or a
+    class, review it (rename, bindings, layout change, consumers to stop, manual
+    steps), and apply it.
+  - **Prune (planned):** dry-run results only in the first release. Applying a
+    prune stays a CLI action until there's a reason to add it.
 
 ### Activity
 
@@ -225,8 +223,8 @@ appear, which the view says plainly.
 
 ### Settings
 
-Launch at login, show window at launch, the refresh interval, notifications on
-or off per kind, and the theme (Poodle's system, light or dark).
+Launch at login, show window at launch, the refresh interval, and the theme
+(Poodle's system, light or dark). Per-kind notification toggles are planned.
 
 ### Out of the first release
 
@@ -291,15 +289,18 @@ Tauri Rust host (apps/barge-app/src-tauri)
 - **Longhorn crates** (the "minimal" shape plus services):
   - `longhorn-core`, `longhorn-config`, `longhorn-settings`,
     `longhorn-settings-config` and `longhorn-tauri-settings` for app preferences;
-  - `longhorn-notifications` and `longhorn-tauri-notifications` for results:
-    a countdown fired, a move finished, doctor found drift;
-  - `longhorn-operation` and `longhorn-tauri-operation` for a running move
-    apply;
-  - `longhorn-credential-keyring` if keys move to the Keychain (see
+  - `longhorn-notifications` / `longhorn-tauri-notifications` (planned; pairing
+    notifications currently use `objc2-user-notifications` and `osascript`
+    directly on macOS);
+  - `longhorn-operation` / `longhorn-tauri-operation` (planned, for a running
+    move apply);
+  - `longhorn-credential-keyring` (planned, if keys move to the Keychain; see
     [Keys](#keys)).
 
-  Rust crates are pinned by `rev` to an exact commit; TypeScript packages are pinned in
-  `apps/barge-app/bun.lock`, which bun installs and the Effigy selectors use.
+  Longhorn Rust crates are pinned by tag (`v0.7.0`) in the workspace
+  `Cargo.toml` (with exact commits locked in `Cargo.lock`); TypeScript packages
+  are pinned in `apps/barge-app/bun.lock`, which bun installs and the Effigy
+  selectors use.
   The scaffold's renderer talks to its own typed commands, so it does not import
   Longhorn's TypeScript packages yet; they return when the Longhorn settings
   surface or agent control is rendered.

@@ -4,7 +4,8 @@
   import { listen } from "@tauri-apps/api/event";
   import MachineCard from "./MachineCard.svelte";
   import FoundMachineCard from "./FoundMachineCard.svelte";
-  import PairDialog, { type PairingState } from "./PairDialog.svelte";
+  import PairDialog from './PairDialog.svelte';
+import type { PairingState } from './PairDialog.svelte';
   import ObservedAge from "./ObservedAge.svelte";
   import {
     AlertDialog,
@@ -34,11 +35,11 @@
   const PAIR_POLL_MS = 500;
 
   let { api, refreshInterval }: { api: AppApi; refreshInterval: number } = $props();
-  let machines = $state<MachineView[]>([]);
-  let discovered = $state<DiscoveredMachineView[]>([]);
+  let machines = $state<Array<MachineView>>([]);
+  let discovered = $state<Array<DiscoveredMachineView>>([]);
   let physicalMachines = $derived(machines.filter((machine) => machine.kind === "machine"));
   let virtualMachines = $derived(machines.filter((machine) => machine.kind === "vm"));
-  let pendingPairs = $state<PendingPairPrompt[]>([]);
+  let pendingPairs = $state<Array<PendingPairPrompt>>([]);
   /** False until the first registry snapshot returns: never the empty state. */
   let loaded = $state(false);
   let discovering = $state(false);
@@ -59,7 +60,7 @@
   /** The machine whose details dialog is open, by name, so a poll refreshes it. */
   let detailsFor = $state<string | null>(null);
   let details = $derived(machines.find((machine) => machine.name === detailsFor) ?? null);
-  let clients = $state<PairedClientView[]>([]);
+  let clients = $state<Array<PairedClientView>>([]);
   let clientsLoading = $state(false);
   let clientsError = $state("");
 
@@ -87,8 +88,8 @@
         machines = next;
         now = Date.now();
       }
-    } catch (reason) {
-      pollError = `Could not read machines: ${describe(reason)}`;
+    } catch (error_) {
+      pollError = `Could not read machines: ${describe(error_)}`;
     } finally {
       loaded = true;
     }
@@ -107,23 +108,23 @@
       void api
         .pendingPairs()
         .then((nextPending) => {
-          if (mounted) pendingPairs = nextPending;
+          if (mounted) {pendingPairs = nextPending;}
         })
         .catch(() => {});
-    } catch (reason) {
-      pollError = `Could not read machines: ${describe(reason)}`;
+    } catch (error_) {
+      pollError = `Could not read machines: ${describe(error_)}`;
     }
     schedule();
   }
 
   /** Browse `_barged._tcp` on the LAN for unregistered machines and moved addresses. */
   async function discover() {
-    if (discovering) return;
+    if (discovering) {return;}
     discovering = true;
     try {
       discovered = await api.discoverMachines();
-    } catch (reason) {
-      error = `Discovery failed: ${describe(reason)}`;
+    } catch (error_) {
+      error = `Discovery failed: ${describe(error_)}`;
     } finally {
       discovering = false;
     }
@@ -132,7 +133,7 @@
   /** Waiting machines poll fast; everything else waits the refresh interval. */
   function schedule() {
     clearTimeout(timer);
-    if (!mounted) return;
+    if (!mounted) {return;}
     const delay = machines.some((machine) => machine.status.waiting)
       ? FAST_POLL_MS
       : refreshInterval * 1000;
@@ -154,11 +155,11 @@
       schedule();
       await api.machineAction(machine, offer);
       error = "";
-    } catch (reason) {
+    } catch (error_) {
       error =
         offer === "cancel"
-          ? `Cancel could not be confirmed: ${describe(reason)}`
-          : `${offerLabel(offer)} failed: ${describe(reason)}`;
+          ? `Cancel could not be confirmed: ${describe(error_)}`
+          : `${offerLabel(offer)} failed: ${describe(error_)}`;
     } finally {
       working = "";
       await refresh();
@@ -167,7 +168,7 @@
 
   function act(machine: MachineView, offer: Offer) {
     if (offer === "moonlight") {
-      void api.moonlight().catch((reason) => (error = `Could not open Moonlight: ${describe(reason)}`));
+      void api.moonlight().catch((error_) => (error = `Could not open Moonlight: ${describe(error_)}`));
     } else if (needsConfirmation(offer)) {
       confirm = { kind: "power", name: machine.name, offer };
     } else {
@@ -176,15 +177,15 @@
   }
 
   async function changePresence(name: string, allow: boolean) {
-    if (updatingPresence.has(name)) return;
+    if (updatingPresence.has(name)) {return;}
     updatingPresence.add(name);
     error = "";
     try {
-      if (allow) await api.presenceAllow(name);
-      else await api.presenceAuto(name);
-    } catch (reason) {
+      if (allow) {await api.presenceAllow(name);}
+      else {await api.presenceAuto(name);}
+    } catch (error_) {
       const action = allow ? "allow runs while active" : "restore automatic presence";
-      error = `Could not ${action} on ${name}: ${describe(reason)}`;
+      error = `Could not ${action} on ${name}: ${describe(error_)}`;
     } finally {
       // Discard window snapshots that started before this change settled.
       machineEpoch += 1;
@@ -196,14 +197,14 @@
   async function confirmed() {
     const asked = confirm;
     confirm = null;
-    if (!asked) return;
+    if (!asked) {return;}
     if (asked.kind === "remove") {
       working = asked.name;
       try {
         await api.removeMachine(asked.name);
         error = "";
-      } catch (reason) {
-        error = `Could not remove machine: ${describe(reason)}`;
+      } catch (error_) {
+        error = `Could not remove machine: ${describe(error_)}`;
       } finally {
         working = "";
         await refresh();
@@ -220,8 +221,8 @@
         } else if (detailsFor === asked.machine) {
           await loadClients(asked.machine);
         }
-      } catch (reason) {
-        clientsError = `Could not revoke client: ${describe(reason)}`;
+      } catch (error_) {
+        clientsError = `Could not revoke client: ${describe(error_)}`;
       } finally {
         working = "";
       }
@@ -238,9 +239,9 @@
       if (detailsFor === machineName) {
         clients = list;
       }
-    } catch (reason) {
+    } catch (error_) {
       if (detailsFor === machineName) {
-        clientsError = `Could not load paired clients: ${describe(reason)}`;
+        clientsError = `Could not load paired clients: ${describe(error_)}`;
       }
     } finally {
       if (detailsFor === machineName) {
@@ -292,8 +293,8 @@
         retry: () => void startPairing(input),
       };
       schedulePairPoll(started.request_id);
-    } catch (reason) {
-      error = `Could not start pairing with ${label}: ${describe(reason)}`;
+    } catch (error_) {
+      error = `Could not start pairing with ${label}: ${describe(error_)}`;
     } finally {
       working = "";
     }
@@ -301,15 +302,15 @@
 
   function schedulePairPoll(requestId: string) {
     clearTimeout(pairTimer);
-    if (!mounted || pairing?.requestId !== requestId) return;
+    if (!mounted || pairing?.requestId !== requestId) {return;}
     pairTimer = setTimeout(() => void pollPair(requestId), PAIR_POLL_MS);
   }
 
   async function pollPair(requestId: string) {
-    if (!mounted || pairing?.requestId !== requestId) return;
+    if (!mounted || pairing?.requestId !== requestId) {return;}
     try {
       const result = await api.pollPair(requestId);
-      if (!mounted || pairing?.requestId !== requestId) return;
+      if (!mounted || pairing?.requestId !== requestId) {return;}
       if (result.status === "pending") {
         schedulePairPoll(requestId);
         return;
@@ -327,12 +328,14 @@
           await loadClients(result.machine_name);
         }
       }
-    } catch (reason) {
-      if (!mounted || pairing?.requestId !== requestId) return;
+    } catch (error_) {
+      if (!mounted || pairing?.requestId !== requestId) {
+        return;
+      }
       pairing = {
         ...pairing,
         status: "error",
-        error: describe(reason),
+        error: describe(error_),
       };
     }
   }
@@ -374,7 +377,7 @@
       return;
     }
     const parsedPort = Number(portInput.trim() || "9777");
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65_535) {
       addressError = "Port must be between 1 and 65535.";
       return;
     }
@@ -400,8 +403,8 @@
       }
       pendingPairs = pendingPairs.filter((item) => item.request_id !== prompt.request_id);
       error = "";
-    } catch (reason) {
-      error = `Could not ${approve ? "approve" : "deny"} pairing: ${describe(reason)}`;
+    } catch (error_) {
+      error = `Could not ${approve ? "approve" : "deny"} pairing: ${describe(error_)}`;
     } finally {
       actingPair = "";
     }
@@ -410,7 +413,7 @@
   onMount(() => {
     let unlisten: (() => void) | undefined;
     if ("__TAURI_INTERNALS__" in window) {
-      void listen<PendingPairPrompt[]>("pending-pairs-changed", (event) => {
+      void listen<Array<PendingPairPrompt>>("pending-pairs-changed", (event) => {
         pendingPairs = event.payload;
       }).then((dispose) => {
         if (!mounted) {
