@@ -90,6 +90,21 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
         let notifier = poll_app.state::<NotifierState>().0.clone();
         loop {
             let result = crate::machines::refresh_all(&observations, &pending, notifier.as_ref());
+            if result.is_ok() {
+                let due = observations
+                    .lock()
+                    .map(|mut store| store.take_idle_stops(now_ms()))
+                    .unwrap_or_default();
+                for machine in due {
+                    match barge_machine::stop_configured(&machine) {
+                        Ok(()) => eprintln!("barge: stopped idle machine {}", machine.name()),
+                        Err(error) => eprintln!(
+                            "barge: could not stop idle machine {}: {error}",
+                            machine.name()
+                        ),
+                    }
+                }
+            }
             if let Ok(prompts) = pending.lock().map(|store| store.snapshot()) {
                 let _ = poll_app.emit("pending-pairs-changed", &prompts);
             }

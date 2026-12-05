@@ -1162,6 +1162,7 @@ impl Daemon {
             state.run_mounts = self.runs.mounts().to_vec();
             state.mode = self.runs.mode();
             state.labels = self.runs.labels().to_vec();
+            state.active_runs = Some(u32::try_from(self.runs.active_runs()).unwrap_or(u32::MAX));
             state.power_supported = Some(self.controller.supported());
             state.sealing_public_key = Some(self.state.sealing_public_key_hex());
             if self.runs.is_enabled() {

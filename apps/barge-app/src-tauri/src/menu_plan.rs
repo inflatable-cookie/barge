@@ -169,6 +169,8 @@ mod tests {
             platform: None,
             display_only: false,
             presence_supported: true,
+            stop_command: None,
+            idle_stop_s: None,
             hostname: "linux-pc.local".into(),
             mac: "00:11:22:33:44:55".into(),
             mode: "lan",

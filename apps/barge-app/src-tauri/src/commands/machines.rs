@@ -641,6 +641,18 @@ fn send(observations: &Mutex<Observations>, name: &str, operation: &str) -> Resu
                 .cancelled(name);
             Ok(())
         }
+        Operation::Power(PowerActionKind::Shutdown)
+            if observations
+                .lock()
+                .is_ok_and(|store| store.uses_host_stop(name)) =>
+        {
+            barge_machine::stop_configured(&machine).map_err(|error| error.to_string())?;
+            record(
+                observations,
+                &machine,
+                LastAction::power(PowerActionKind::Shutdown, now_ms(), 0),
+            )
+        }
         Operation::Power(kind) => power(observations, &registry, &machine, kind),
     }
 }

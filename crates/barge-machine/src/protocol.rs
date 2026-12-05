@@ -147,6 +147,9 @@ pub struct State {
     /// Operator labels, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Number of active runs, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_runs: Option<u32>,
     /// Whether the daemon has a power backend, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_supported: Option<bool>,
@@ -186,6 +189,7 @@ impl State {
             run_image: None,
             mode: None,
             labels: Vec::new(),
+            active_runs: None,
             power_supported: None,
             sealing_public_key: None,
             keep_awake_until_unix_ms: None,

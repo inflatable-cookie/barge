@@ -126,6 +126,8 @@ Quit
 
 ### Machines
 
+The Details dialog shows a configured host stop command and idle interval. When a daemon reports that it has no power backend, a configured stop command supplies the Shut down action. The tray poller also stops machines after their configured continuously idle interval, subject to the safeguards in [machines](machines.md#vm-stop-commands).
+
 - **Cards:** one profile-style card per registered machine, with its state
   from [machines](machines.md#states): Offline, Waking…, Awake, Sleeping in
   12 s, Going to sleep…, Shutting down…, Restarting…, Didn't wake, Still on, or

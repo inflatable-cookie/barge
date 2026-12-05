@@ -362,3 +362,5 @@ A container owner carries `checkout` (an absolute path) or, in legacy records,
 `worktree` (a legacy lease ID). Lease class is `worker` or `interactive`.
 An ending has reason `owner_ended` or `hold_released`. See the [container
 lifecycle](../containers.md#lifecycle).
+
+Machine records may include optional `stop_command` and `idle_stop_s`; state responses requested with `runs=1` may include `active_runs`. Consumers must tolerate their absence and unknown additive fields.

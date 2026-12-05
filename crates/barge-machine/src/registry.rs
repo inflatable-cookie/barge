@@ -36,6 +36,12 @@ pub struct Machine {
     /// Optional operator command used instead of Wake-on-LAN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_command: Option<Vec<String>>,
+    /// Optional host-side stop command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_command: Option<Vec<String>>,
+    /// Continuous idle time before stopping, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_stop_s: Option<u64>,
     /// Optional timeout, in seconds, for waiting for this machine after wake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_timeout_s: Option<u64>,
@@ -99,6 +105,8 @@ impl Machine {
             daemon_port: DEFAULT_DAEMON_PORT,
             last_path: None,
             wake_command: None,
+            stop_command: None,
+            idle_stop_s: None,
             wake_timeout_s: None,
             extra: BTreeMap::new(),
         })
@@ -138,6 +146,8 @@ impl Machine {
             daemon_port,
             last_path: None,
             wake_command: None,
+            stop_command: None,
+            idle_stop_s: None,
             wake_timeout_s: None,
             extra: BTreeMap::new(),
         })
@@ -181,6 +191,34 @@ impl Machine {
     /// The operator-configured argv used instead of Wake-on-LAN, when set.
     pub fn wake_command(&self) -> Option<&[String]> {
         self.wake_command.as_deref()
+    }
+
+    /// The host-side stop argv, if configured.
+    pub fn stop_command(&self) -> Option<&[String]> {
+        self.stop_command.as_deref()
+    }
+
+    /// Continuous idle interval, in seconds, if configured.
+    pub fn idle_stop_s(&self) -> Option<u64> {
+        self.idle_stop_s
+    }
+
+    /// Configure the host-side stop argv.
+    pub fn with_stop_command(mut self, value: Option<Vec<String>>) -> Result<Self> {
+        validate_stop_command(value.as_deref())?;
+        self.stop_command = value;
+        Ok(self)
+    }
+
+    /// Configure an idle interval between 60 and 86400 seconds.
+    pub fn with_idle_stop_s(mut self, value: Option<u64>) -> Result<Self> {
+        if value.is_some_and(|s| !(60..=86_400).contains(&s)) {
+            return Err(Error::usage(
+                "idle stop must be between 60 and 86400 seconds",
+            ));
+        }
+        self.idle_stop_s = value;
+        Ok(self)
     }
 
     /// The configured wait for this machine to answer after wake, in seconds.
@@ -699,6 +737,15 @@ fn fault(machine: &Machine) -> Option<&'static str> {
     if validate_wake_command(machine.wake_command.as_deref()).is_err() {
         return Some("wake command must contain a non-empty program as its first argument");
     }
+    if validate_stop_command(machine.stop_command.as_deref()).is_err() {
+        return Some("invalid stop command");
+    }
+    if machine
+        .idle_stop_s
+        .is_some_and(|s| !(60..=86_400).contains(&s))
+    {
+        return Some("idle stop must be between 60 and 86400 seconds");
+    }
     if machine
         .wake_timeout_s
         .is_some_and(|seconds| !(10..=600).contains(&seconds))
@@ -713,6 +760,17 @@ fn fault(machine: &Machine) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn validate_stop_command(command: Option<&[String]>) -> Result<()> {
+    if command.is_some_and(|argv| {
+        argv.is_empty() || argv[0].is_empty() || argv.iter().any(|arg| arg.contains('\0'))
+    }) {
+        return Err(Error::usage(
+            "stop command must contain a non-empty program and no NULs",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_wake_command(command: Option<&[String]>) -> Result<()> {
