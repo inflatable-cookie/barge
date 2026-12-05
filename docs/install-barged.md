@@ -331,9 +331,18 @@ facts (`active`, `idle` or `locked`) to a shared directory readable by `barge`.
    ```
 
    On a custom X11 session or Xfce, import `DISPLAY` and, if set,
-   `XAUTHORITY` into the user manager before starting the helper. When
-   launching a compositor from a TTY login, also import `XDG_SESSION_ID` so the
-   helper can track that login's seat.
+   `XAUTHORITY` into the user manager before starting the helper. Because
+   `xfce4-screensaver` does not set logind's `LockedHint` (and its D-Bus
+   `GetActive` reports screensaver activation rather than authentication lock),
+   use a locker that updates `LockedHint`, such as `xss-lock` with a small
+   wrapper script:
+
+   ```sh
+   xss-lock -- sh -c 'busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b true; i3lock -n; busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto org.freedesktop.login1.Session SetLockedHint b false'
+   ```
+
+   When launching a compositor from a TTY login, also import `XDG_SESSION_ID`
+   so the helper can track that login's seat.
 
 3. Point `barged`'s config at the shared directory:
 

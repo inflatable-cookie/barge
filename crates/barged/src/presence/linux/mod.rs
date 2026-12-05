@@ -33,8 +33,6 @@ use wayland::WaylandEvents;
 use x11::X11Events;
 
 const BUS_CALL_TIMEOUT: Duration = Duration::from_secs(2);
-const XFCE_SCREENSAVER: &str = "org.xfce.ScreenSaver";
-const XFCE_SCREENSAVER_PATH: &str = "/";
 
 enum Idle {
     Mutter(Arc<MutterIdle>),
@@ -127,19 +125,12 @@ impl Session {
             self.session_id.as_deref(),
             self.env.wayland_display || self.env.x_display,
         );
-        let screensaver_locked = self
-            .inhibitors
-            .session
-            .as_ref()
-            .filter(|_| self.desktop.is_some())
-            .is_some_and(xfce_screensaver_locked);
-        let state = effective_session_state(snapshot.state, screensaver_locked);
         if monitor.session != SessionState::ActiveGraphical
-            && state == SessionState::ActiveGraphical
+            && snapshot.state == SessionState::ActiveGraphical
         {
             self.inhibitors.refresh(self.desktop.is_some());
         }
-        monitor.update_logind(state, snapshot.idle_hint)
+        monitor.update_logind(snapshot.state, snapshot.idle_hint)
     }
 
     fn refresh_inhibitors(&self, monitor: &mut PresenceMonitor) -> Result<()> {
@@ -185,7 +176,6 @@ impl Session {
                 (gnome::SESSION_MANAGER, "InhibitorAdded" | "InhibitorRemoved")
                 | (inhibitors::POWERDEVIL, "InhibitionsChanged"),
             ) => self.refresh_inhibitors(monitor)?,
-            Some((XFCE_SCREENSAVER, "ActiveChanged")) => self.refresh_session(monitor)?,
             _ => {
                 if let Some((name, owner)) = bus::owner_changed(message) {
                     match name.as_str() {
@@ -193,7 +183,6 @@ impl Session {
                         gnome::SESSION_MANAGER | inhibitors::POWERDEVIL => {
                             self.refresh_inhibitors(monitor)?
                         }
-                        XFCE_SCREENSAVER => self.refresh_session(monitor)?,
                         _ => {}
                     }
                 }
@@ -281,7 +270,6 @@ impl Session {
                     if self.idle.kind() == IdleKind::Mutter {
                         self.lose_idle(monitor, "session D-Bus disconnected")?;
                     }
-                    self.refresh_session(monitor)?;
                     self.refresh_inhibitors(monitor)?;
                 }
                 Wake::Idle(Ok(event)) => monitor.handle_event(event)?,
@@ -338,33 +326,8 @@ fn subscribe_desktop(conn: &Connection) -> Result<MessageStream> {
                 "InhibitionsChanged",
             ),
             bus::owner(inhibitors::POWERDEVIL),
-            bus::signal(XFCE_SCREENSAVER, XFCE_SCREENSAVER, "ActiveChanged"),
-            bus::owner(XFCE_SCREENSAVER),
         ],
     )
-}
-
-fn xfce_screensaver_locked(conn: &Connection) -> bool {
-    let Some(owner) = bus::name_owner(conn, XFCE_SCREENSAVER) else {
-        return false;
-    };
-    let Ok(reply) = block_on(conn.call_method(
-        Some(owner.as_str()),
-        XFCE_SCREENSAVER_PATH,
-        Some(XFCE_SCREENSAVER),
-        "GetActive",
-        &(),
-    )) else {
-        return false;
-    };
-    reply.body().deserialize().unwrap_or(false)
-}
-
-fn effective_session_state(logind_state: SessionState, screensaver_locked: bool) -> SessionState {
-    match logind_state {
-        SessionState::ActiveGraphical if screensaver_locked => SessionState::Locked,
-        other => other,
-    }
 }
 
 fn stop_signal(stop_rx: mpsc::Receiver<()>) -> Result<Async<UnixStream>> {
@@ -449,37 +412,4 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     })();
     let cleanup = monitor.cleanup();
     result.and(cleanup)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{effective_session_state, SessionState};
-
-    #[test]
-    fn xfce_screensaver_lock_overrides_only_active_graphical_sessions() {
-        assert_eq!(
-            effective_session_state(SessionState::ActiveGraphical, false),
-            SessionState::ActiveGraphical
-        );
-        assert_eq!(
-            effective_session_state(SessionState::ActiveGraphical, true),
-            SessionState::Locked
-        );
-        assert_eq!(
-            effective_session_state(SessionState::Locked, false),
-            SessionState::Locked
-        );
-        assert_eq!(
-            effective_session_state(SessionState::Locked, true),
-            SessionState::Locked
-        );
-        assert_eq!(
-            effective_session_state(SessionState::Inactive, true),
-            SessionState::Inactive
-        );
-        assert_eq!(
-            effective_session_state(SessionState::Unknown, true),
-            SessionState::Unknown
-        );
-    }
 }

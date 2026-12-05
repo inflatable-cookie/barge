@@ -1126,3 +1126,47 @@ fn read_presence_dir_handles_active_idle_stale_missing_and_multi_user() {
         }
     );
 }
+
+#[test]
+fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_restores_it() {
+    let temp = barge::testing::TempDir::new("presence-lock-vs-inhibitor").unwrap();
+    let output = temp.path().join("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000));
+    let source = Arc::new(FakeSource::new(Some(
+        USER_ACTIVE_IDLE_THRESHOLD_MS + 10_000,
+    )));
+    source.inhibited.store(true, Ordering::SeqCst);
+    let mut monitor = PresenceMonitor::new(&output, Some(source.clone()), source.clone(), clock);
+
+    // An unlocked active graphical session (even when past the idle threshold,
+    // e.g. with an unlocked screensaver active) stays active under an inhibitor.
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    let doc = read_doc(&output);
+    assert_eq!(doc.state, PresenceState::Active);
+    assert_eq!(doc.source, SOURCE_INHIBITOR);
+
+    // An actual session lock overrides the active inhibitor.
+    monitor
+        .handle_event(PresenceEvent::SessionChanged(SessionState::Locked))
+        .unwrap();
+    let doc = read_doc(&output);
+    assert_eq!(doc.state, PresenceState::Locked);
+    assert_eq!(doc.source, SOURCE_LOGIND);
+
+    // Unlocking while the inhibitor is still held restores active/inhibitor.
+    monitor
+        .handle_event(PresenceEvent::SessionChanged(SessionState::ActiveGraphical))
+        .unwrap();
+    let doc = read_doc(&output);
+    assert_eq!(doc.state, PresenceState::Active);
+    assert_eq!(doc.source, SOURCE_INHIBITOR);
+
+    // Dropping the inhibitor while idle transitions to idle/idle_monitor.
+    source.inhibited.store(false, Ordering::SeqCst);
+    monitor
+        .handle_event(PresenceEvent::InhibitorChanged(false))
+        .unwrap();
+    let doc = read_doc(&output);
+    assert_eq!(doc.state, PresenceState::Idle);
+    assert_eq!(doc.source, SOURCE_IDLE_MONITOR);
+}
