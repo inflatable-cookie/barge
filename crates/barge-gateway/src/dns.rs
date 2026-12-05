@@ -1,4 +1,3 @@
-use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -7,14 +6,21 @@ use hickory_proto::rr::{rdata::A, DNSClass, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use tokio::net::UdpSocket;
 
+use crate::host::retry_after_receive_error;
 use crate::registration::Shared;
 
 const DNS_UDP_LIMIT: usize = 512;
 
-pub(crate) async fn serve(socket: &UdpSocket, tlds: &[String], state: &Shared) -> io::Result<()> {
+pub(crate) async fn serve(socket: &UdpSocket, tlds: &[String], state: &Shared) {
     let mut buffer = [0; DNS_UDP_LIMIT + 1];
     loop {
-        let (length, peer) = socket.recv_from(&mut buffer).await?;
+        let (length, peer) = match socket.recv_from(&mut buffer).await {
+            Ok(packet) => packet,
+            Err(error) => {
+                retry_after_receive_error("DNS", &error).await;
+                continue;
+            }
+        };
         state.counters.dns_queries.fetch_add(1, Relaxed);
         if length > DNS_UDP_LIMIT {
             continue;

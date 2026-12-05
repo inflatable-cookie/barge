@@ -213,7 +213,11 @@ impl Registry {
     }
 
     async fn execute(&mut self, request: Request) -> Result<Reply, Error> {
-        self.expire().await?;
+        // Readers already filter expired leases. A failed store write must
+        // leave status available while the periodic expiry task retries.
+        if !matches!(request, Request::List | Request::Status) {
+            self.expire().await?;
+        }
         match request {
             Request::Register { route } => self.register(*route).await.map(Reply::Route),
             Request::Unregister { name, owner } => {

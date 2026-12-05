@@ -16,17 +16,21 @@ owner-only.
 
 Call `elect(config).await`. The lock winner binds the listeners and returns
 `Election::Host`. Run `host.serve(shutdown).await` on a Tokio runtime, with a
-future that resolves when the embedding process wants to stop. A contender
+future that resolves when the embedding process wants to stop. Listeners retry
+receive failures independently while the host keeps the lock. A contender
 that loses waits for the winner and returns `Election::Client`. A tool that
 only needs to talk to an existing host can use `Client::connect(paths.control)`.
 A version handshake precedes all operations. The Unix socket is mode
 `0600`, and both ends verify the peer's UID. A protocol mismatch reports both
-versions.
+versions. Use a short control socket path so it fits the platform's Unix socket
+address limit. A client whose connection has been idle for 60 seconds reconnects
+before its next request.
 
 `Client` exposes `register`, `unregister`, `renew`, `list` and `status`.
 Status gives the host label, PID, versions, bound endpoints and counters.
-`Config::status_prefix` can expose read-only `health`, `status`, `stats` and
-`routes` below a URL prefix to loopback HTTP clients.
+List and status reflect lease expiry even while the host retries an expiry
+write. `Config::status_prefix` can expose read-only `health`, `status`, `stats`
+and `routes` below a URL prefix to loopback HTTP clients.
 
 ## Routes and ownership
 

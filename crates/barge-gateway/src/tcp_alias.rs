@@ -9,7 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::host::Scope;
+use crate::host::{receive_with_retry, Scope};
 use crate::registration::Shared;
 use crate::{Error, Route};
 
@@ -134,13 +134,7 @@ impl Aliases {
 
 async fn accept(listener: TcpListener, key: Key, shared: Arc<Shared>, scope: Scope) {
     loop {
-        let inbound = match listener.accept().await {
-            Ok((inbound, _)) => inbound,
-            Err(error) => {
-                tracing::warn!(address = %key.address(), %error, "TCP alias accept failed");
-                return;
-            }
-        };
+        let (inbound, _) = receive_with_retry("TCP alias", || listener.accept()).await;
         if let Some(target) = shared.tcp_target(&key) {
             scope.spawn(async move {
                 if let Err(error) = forward(inbound, &target).await {

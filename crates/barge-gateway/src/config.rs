@@ -1,5 +1,6 @@
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::net::SocketAddr as UnixSocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -148,6 +149,12 @@ impl Config {
                 ));
             }
         }
+        UnixSocketAddr::from_pathname(&self.paths.control).map_err(|error| {
+            invalid(format!(
+                "invalid gateway control socket path {}: {error}",
+                self.paths.control.display()
+            ))
+        })?;
         if self.paths.lock == self.paths.control {
             return Err(invalid("lock and control socket need distinct paths"));
         }

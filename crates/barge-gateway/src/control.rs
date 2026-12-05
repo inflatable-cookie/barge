@@ -95,6 +95,8 @@ pub(crate) struct Message {
 }
 
 /// Connected control-plane client. A client sends one operation at a time.
+/// The host closes idle connections after 60 seconds. Reconnect before retrying
+/// an operation whose connection has closed.
 #[derive(Debug)]
 pub struct Client {
     stream: Option<UnixStream>,
@@ -227,17 +229,16 @@ pub(crate) async fn serve_peer(
     if hello.version != PROTOCOL_VERSION {
         return Ok(());
     }
-    while let Some(request) = receive(&mut stream, MAX_REQUEST).await? {
+    while let Some(request) = deadline(receive(&mut stream, MAX_REQUEST)).await?? {
         let (reply, response) = oneshot::channel();
-        requests
-            .send(Message { request, reply })
-            .await
-            .map_err(|_| disconnected())?;
-        deadline(send(
-            &mut stream,
-            &response.await.map_err(|_| disconnected())?,
-            MAX_FRAME,
-        ))
+        deadline(async {
+            requests
+                .send(Message { request, reply })
+                .await
+                .map_err(|_| disconnected())?;
+            let response = response.await.map_err(|_| disconnected())?;
+            send(&mut stream, &response, MAX_FRAME).await
+        })
         .await??;
     }
     Ok(())
@@ -292,4 +293,33 @@ async fn receive<T: DeserializeOwned>(
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|error| Error::Protocol(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_control_frame_expires_after_handshake() {
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let (requests, _incoming) = mpsc::channel(1);
+        let peer_io = async {
+            let hello = Hello {
+                version: PROTOCOL_VERSION,
+            };
+            send(&mut peer, &hello, HELLO_SIZE).await.unwrap();
+            assert_eq!(
+                receive::<Hello>(&mut peer, HELLO_SIZE)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .version,
+                PROTOCOL_VERSION
+            );
+            peer.write_u8(0).await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(serve_peer(server, requests), peer_io);
+        assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+    }
 }

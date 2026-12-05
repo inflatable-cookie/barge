@@ -347,3 +347,70 @@ async fn a_failed_route_write_keeps_the_previous_publication() {
         .unwrap()
         .contains("committed.test"));
 }
+
+#[tokio::test]
+async fn oversized_control_path_is_reported_before_creating_state() {
+    let fixture = Fixture::new();
+    let root = fixture.root().join("x".repeat(120));
+    let config = barge_gateway::Config::private(&root);
+    let control = config.paths.control.display().to_string();
+    assert!(matches!(elect(config).await, Err(Error::Invalid(message))
+        if message.contains(&control) && message.contains("control socket path")));
+    assert!(!root.exists());
+}
+
+#[tokio::test]
+async fn read_only_control_remains_available_when_expiry_cannot_persist() {
+    let fixture = Fixture::new();
+    let clock = FakeClock(Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1000))));
+    let host = fixture
+        .start(fixture.config().with_clock(clock.clone()))
+        .await;
+    let mut client = host.client().await;
+    let owner = Owner::new("tool", "service");
+    let target = stopped_socket().local_addr().unwrap().to_string();
+    let mut route = Route::new("leased.test", target, owner.clone());
+    route.lease = Some(Duration::from_secs(1));
+    client.register(route).await.unwrap();
+
+    let store = fixture.root().join("routes.json");
+    fs::rename(&store, fixture.root().join("saved-routes.json")).unwrap();
+    fs::create_dir(&store).unwrap();
+    clock.advance(1);
+    assert!(matches!(
+        client
+            .renew("leased.test", &owner, Duration::from_secs(1))
+            .await,
+        Err(Error::Remote(_))
+    ));
+    assert!(client.list().await.unwrap().is_empty());
+    assert_eq!(client.status().await.unwrap().stats.routes, 0);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn an_inconclusive_target_probe_preserves_the_owner_claim() {
+    let fixture = Fixture::new();
+    let host = fixture.start(fixture.config()).await;
+    let mut client = host.client().await;
+    // The malformed numeric literal fails address resolution locally.
+    let original = client
+        .register(Route::new(
+            "protected.test",
+            "[::invalid]:1234",
+            Owner::new("tool", "original"),
+        ))
+        .await
+        .unwrap();
+    let listening = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let takeover = client
+        .register(Route::new(
+            "protected.test",
+            listening.local_addr().unwrap().to_string(),
+            Owner::new("tool", "foreign"),
+        ))
+        .await;
+    assert!(matches!(takeover, Err(Error::Conflict { .. })));
+    assert_eq!(client.list().await.unwrap(), vec![original]);
+    host.stop().await;
+}

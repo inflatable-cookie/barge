@@ -1,7 +1,6 @@
 # Barge's workspace: the storage library, the thin CLI over it, the container
-# engine, the DNS and HTTPS gateway, the machine registry and the machine daemon (docs/knowledge/architecture.md, "Library
-# surface"; docs/knowledge/machines.md, "Repository layout"), beside the app's
-# Tauri backend (docs/knowledge/app.md).
+# engine, the DNS and HTTPS gateway, the machine registry and daemon, and the
+# app's Tauri backend. See docs/knowledge/architecture.md for the crate layout.
 [workspace]
 members = ["crates/barge", "crates/barge-cli", "crates/barge-containers", "crates/barge-gateway", "crates/barge-machine", "crates/barged", "apps/barge-app/src-tauri"]
 resolver = "2"

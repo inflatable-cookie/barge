@@ -26,10 +26,12 @@ pub(crate) struct Fixture(TempDir);
 
 impl Fixture {
     pub(crate) fn new() -> Self {
+        // Oxide's scratch path can exceed the Unix socket address limit.
         Self(
             tempfile::Builder::new()
+                .prefix("barge-gw-")
                 .permissions(Permissions::from_mode(0o700))
-                .tempdir()
+                .tempdir_in("/tmp")
                 .unwrap(),
         )
     }

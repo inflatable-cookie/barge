@@ -25,6 +25,7 @@ use crate::{Client, Config, Endpoints, Error};
 
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const ELECTION_RETRY: Duration = Duration::from_millis(25);
+const RECEIVE_RETRY: Duration = Duration::from_millis(100);
 
 /// Result of contending for the configured gateway lock.
 #[derive(Debug)]
@@ -154,30 +155,29 @@ impl Host {
         self.shared.endpoints()
     }
 
-    /// Serve until the shutdown future resolves or a listener fails.
+    /// Serve until the shutdown future resolves. Runtime listener errors are
+    /// logged and retried while the host retains its lock.
     /// Waits for in-flight host work to stop before releasing the lock.
     pub async fn serve(mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
-        let result = self.run(shutdown).await;
+        self.run(shutdown).await;
         self.scope.cancel.cancel();
         self.scope.tasks.close();
         self.scope.tasks.wait().await;
-        result
+        Ok(())
     }
 
-    async fn run(&mut self, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+    async fn run(&mut self, shutdown: impl Future<Output = ()>) {
         let (requests, incoming) = mpsc::channel(32);
         let stop = CancellationToken::new();
         let registry = self.registry.run(incoming, &stop);
         let listeners = async {
-            let result = tokio::select! {
-                _ = shutdown => Ok(()),
-                result = self.listeners.run(&self.local_tlds, &self.shared, &self.scope, requests) => result,
-            };
+            tokio::select! {
+                _ = shutdown => {},
+                () = self.listeners.run(&self.local_tlds, &self.shared, &self.scope, requests) => {},
+            }
             stop.cancel();
-            result
         };
-        let (result, ()) = tokio::join!(listeners, registry);
-        result
+        tokio::join!(listeners, registry);
     }
 }
 
@@ -196,36 +196,68 @@ impl Listeners {
         shared: &Arc<Shared>,
         scope: &Scope,
         requests: mpsc::Sender<control::Message>,
-    ) -> Result<(), Error> {
+    ) {
+        tokio::join!(
+            dns::serve(&self.dns, tlds, shared),
+            serve_proxy(&self.http, "HTTP", shared, scope, None),
+            serve_proxy(&self.https, "HTTPS", shared, scope, Some(&self.tls)),
+            self.serve_control(scope, requests),
+        );
+    }
+
+    async fn serve_control(&self, scope: &Scope, requests: mpsc::Sender<control::Message>) {
         let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
-        let dns = dns::serve(&self.dns, tlds, shared);
-        tokio::pin!(dns);
         loop {
-            tokio::select! {
-                result = &mut dns => return result.map_err(Error::from),
-                connection = self.http.accept() => {
-                    let (stream, peer) = connection?;
-                    scope.spawn(proxy::serve(stream, peer, shared.clone(), scope.clone(), None));
-                }
-                connection = self.https.accept() => {
-                    let (stream, peer) = connection?;
-                    scope.spawn(proxy::serve(stream, peer, shared.clone(), scope.clone(), Some(self.tls.clone())));
-                }
-                connection = self.control.accept() => {
-                    let (stream, _) = connection?;
-                    if let Ok(slot) = control_slots.clone().try_acquire_owned() {
-                        let sender = requests.clone();
-                        scope.spawn(async move {
-                            let _slot = slot;
-                            if let Err(error) = control::serve_peer(stream, sender).await {
-                                tracing::debug!(%error, "gateway control peer disconnected");
-                            }
-                        });
+            let (stream, _) = receive_with_retry("control", || self.control.accept()).await;
+            if let Ok(slot) = control_slots.clone().try_acquire_owned() {
+                let sender = requests.clone();
+                scope.spawn(async move {
+                    let _slot = slot;
+                    if let Err(error) = control::serve_peer(stream, sender).await {
+                        tracing::debug!(%error, "gateway control peer disconnected");
                     }
-                }
+                });
             }
         }
     }
+}
+
+async fn serve_proxy(
+    listener: &TcpListener,
+    service: &str,
+    shared: &Arc<Shared>,
+    scope: &Scope,
+    tls: Option<&TlsAcceptor>,
+) {
+    loop {
+        let (stream, peer) = receive_with_retry(service, || listener.accept()).await;
+        scope.spawn(proxy::serve(
+            stream,
+            peer,
+            shared.clone(),
+            scope.clone(),
+            tls.cloned(),
+        ));
+    }
+}
+
+/// Each listener keeps its own retry delay so a busy or failing sibling
+/// cannot restart its delay or block it from receiving traffic.
+pub(crate) async fn receive_with_retry<T, F>(service: &str, mut receive: impl FnMut() -> F) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
+    loop {
+        match receive().await {
+            Ok(value) => return value,
+            Err(error) => retry_after_receive_error(service, &error).await,
+        }
+    }
+}
+
+pub(crate) async fn retry_after_receive_error(service: &str, error: &io::Error) {
+    tracing::warn!(service, %error, "gateway listener receive failed");
+    sleep(RECEIVE_RETRY).await;
 }
 
 async fn bind_tcp(service: &'static str, address: SocketAddr) -> Result<TcpListener, Error> {
@@ -271,5 +303,28 @@ where
 {
     fn execute(&self, future: F) {
         self.spawn(future);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_retries_after_accept_errors() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        let accepted = receive_with_retry("test", || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(io::Error::from_raw_os_error(libc::ECONNABORTED)),
+                2 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                _ => Ok("connected"),
+            })
+        })
+        .await;
+        assert_eq!(accepted, "connected");
+        assert_eq!(attempts, 3);
+        assert_eq!(start.elapsed(), RECEIVE_RETRY * 2);
     }
 }
