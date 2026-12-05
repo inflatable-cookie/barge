@@ -1,18 +1,83 @@
-//! Authenticated service routes and the live retained-log response.
+//! Authenticated service routes, retained logs and raw TCP upgrades.
 
 use std::io::Write;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::thread;
+use std::time::Duration;
 
-use barge_machine::{ServiceRenew, ServiceStart, SERVICE_RENEW_SCHEMA, SERVICE_START_SCHEMA};
+use barge_machine::{
+    auth, ServiceRenew, ServiceStart, SERVICE_RENEW_SCHEMA, SERVICE_START_SCHEMA,
+    SERVICE_TUNNEL_PROTOCOL,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::net::TcpStream as AsyncStream;
+use tokio::time::timeout;
 
 use super::{
-    encode, method_not_allowed, peer_disconnected, run_refusal, schema_mismatch, valid_segment,
-    Daemon, Handled, RouteOutcome, STREAM_POLL, STREAM_WRITE_TIMEOUT,
+    encode, failure, json_response, method_not_allowed, peer_disconnected, run_refusal,
+    schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
+    STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
-use crate::runs::{LogChunk, RunError, RunManager};
+use crate::runs::{LogChunk, RunError, RunManager, ServiceTunnel};
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(super) fn connect_path(path: &str) -> Option<(&str, &str)> {
+    let (id, tail) = path.strip_prefix("/v1/services/")?.split_once('/')?;
+    let port = tail.strip_prefix("ports/")?.strip_suffix("/connect")?;
+    (valid_segment(id) && valid_segment(port)).then_some((id, port))
+}
 
 impl Daemon {
+    pub(super) fn prepare_service_tunnel(
+        &self,
+        head: &RequestHead,
+        peer: SocketAddr,
+        surface: Surface,
+        id: &str,
+        port: &str,
+    ) -> Result<ServiceTunnel, Refusal> {
+        if head.content_length != 0 {
+            return Err((400, failure("bad_request", "a service upgrade has no body")));
+        }
+        self.auth_context().authorize_caller_digest(
+            &head.method,
+            &head.url,
+            &head.headers,
+            &auth::hex(&Sha256::digest([])),
+            Some(peer),
+            surface,
+        )?;
+        if !self.runs.is_enabled() {
+            return Err(run_refusal(RunError::Disabled));
+        }
+        if head.method != "GET" {
+            return Err(method_not_allowed(head.url.clone(), &head.method));
+        }
+        let has_token = |name: &str, token: &str| {
+            head.headers.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case(name)
+                    && value
+                        .split(',')
+                        .any(|value| value.trim().eq_ignore_ascii_case(token))
+            })
+        };
+        if head.version != Some(1)
+            || !has_token("Connection", "Upgrade")
+            || !has_token("Upgrade", SERVICE_TUNNEL_PROTOCOL)
+        {
+            return Err((
+                400,
+                failure(
+                    "bad_upgrade",
+                    format!("expected HTTP/1.1 Upgrade: {SERVICE_TUNNEL_PROTOCOL}"),
+                ),
+            ));
+        }
+        self.runs.service_tunnel(id, port).map_err(run_refusal)
+    }
+
     pub(super) fn dispatch_services(
         &self,
         method: &str,
@@ -81,6 +146,52 @@ impl Daemon {
         }
         .map_err(run_refusal)?;
         Ok(Handled::Json(200, encode(&status)?))
+    }
+}
+
+pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: ServiceTunnel) {
+    let Ok(mut client) = socket
+        .set_nonblocking(true)
+        .and_then(|()| AsyncStream::from_std(socket))
+    else {
+        return;
+    };
+    let ServiceTunnel {
+        address,
+        mut stopped,
+        _slot,
+    } = tunnel;
+    let dial = timeout(DIAL_TIMEOUT, AsyncStream::connect(address));
+    let backend = tokio::select! {
+        biased;
+        _ = stopped.changed() => Err((409, failure("service_not_live", "service stopped"))),
+        result = dial => match result {
+            Ok(Ok(backend)) => Ok(backend),
+            Ok(Err(error)) => Err((502, failure("service_port_unreachable", format!("cannot connect to service port: {error}")))),
+            Err(_) => Err((502, failure("service_port_unreachable", "connecting to the service port timed out"))),
+        }
+    };
+    let mut backend = match backend {
+        Ok(backend) => backend,
+        Err((status, body)) => {
+            let response = json_response(status, &body);
+            let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
+            return;
+        }
+    };
+    let relay = async {
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n\r\n"
+        );
+        timeout(STREAM_WRITE_TIMEOUT, client.write_all(upgrade.as_bytes())).await??;
+        // A peer may pipeline binary bytes in the same read as its request.
+        backend.write_all(&head.buffered[head.header_end..]).await?;
+        copy_bidirectional(&mut client, &mut backend).await
+    };
+    tokio::select! {
+        biased;
+        _ = stopped.changed() => {}
+        _ = relay => {}
     }
 }
 

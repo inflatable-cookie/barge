@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 use ureq::Timeout;
 
+mod tunnel;
+
 use crate::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, Error, ErrorKind, Machine,
     PairApproved, PairDecision, PairDenied, PairRequest, PairResponse, PairStatusResponse,

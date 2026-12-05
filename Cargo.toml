@@ -44,9 +44,10 @@ ureq = { version = "3.5.2", default-features = false }
 tempfile = "3.27"
 flate2 = "1"
 
-# The daemon parses its small HTTP/1.1 request headers with this library; the
-# server itself stays blocking, one thread, with no async runtime.
+# The daemon and tunnel client parse HTTP/1.1 upgrade headers with httparse.
 httparse = "1.10.1"
+# Async TCP streams for service tunnels. Ordinary daemon requests stay blocking.
+tokio = "1.54.1"
 
 # Machine request authentication, secret sealing, and the menu-bar app's Tauri runtime.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }

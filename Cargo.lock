@@ -258,6 +258,7 @@ dependencies = [
  "barge-machine",
  "libc",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -306,11 +307,13 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "httparse",
  "libc",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "ureq",
  "x25519-dalek",
  "zeroize",
@@ -332,6 +335,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "wayland-client",
  "wayland-protocols",
  "x11rb",

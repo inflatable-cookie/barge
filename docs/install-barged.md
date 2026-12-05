@@ -192,7 +192,9 @@ for example `"labels": ["xcode", "fast"]`.
 Set `runs.max_services` to the concurrent service capacity (default 2,
 0 disables services). Set `runs.max_service_ttl_s` to the maximum lease in
 seconds (default 86400). The ordinary lease is one hour or the configured
-maximum, whichever is shorter. See [service runs](knowledge/runs.md#service-runs)
+maximum, whichever is shorter. Set `runs.max_service_tunnels` for the
+concurrent TCP connections per service (default 64, 0 disables tunnelling).
+See [service runs](knowledge/runs.md#service-runs)
 for the CLI, port binding and lease lifecycle.
 
 #### Managed Linux

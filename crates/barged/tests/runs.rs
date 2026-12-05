@@ -43,6 +43,9 @@ use barged::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+#[path = "runs/tunnels.rs"]
+mod tunnels;
+
 #[derive(Debug)]
 struct FixedPeer(Option<PeerNode>);
 
@@ -251,10 +254,20 @@ impl TestServer {
     }
 
     fn start_with_run_config(
+        runs_cfg: RunsConfig,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        audit_log: Option<AuditLogger>,
+    ) -> Self {
+        Self::start_with_auth(runs_cfg, host_env, power, audit_log, None)
+    }
+
+    fn start_with_auth(
         mut runs_cfg: RunsConfig,
         host_env: Option<HostEnv>,
         power: Arc<dyn PowerBackend>,
         audit_log: Option<AuditLogger>,
+        lan_key: Option<&[u8]>,
     ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
@@ -278,20 +291,31 @@ impl TestServer {
             .unwrap();
 
         runs_cfg.barge_state_dir = Some(barge_state);
-        let config_json = serde_json::json!({
+        let mut config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
             "allowed_nodes": ["mac.tailnet.ts.net"],
             "state_dir": state_dir,
             "runs": runs_cfg,
         });
+        if let Some(key) = lan_key {
+            let path = temp.child("lan.key");
+            auth::write_key(&path, &auth::hex(key)).unwrap();
+            config_json["mode"] = serde_json::json!("lan");
+            config_json["key_file"] = serde_json::json!(path);
+        }
         let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
         let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
         let controller = PowerController::new(power, clock.clone());
+        let auth_clock: Arc<dyn Clock> = if lan_key.is_some() {
+            Arc::new(barged::SystemClock)
+        } else {
+            clock.clone()
+        };
         let daemon = Daemon::new(
             &config,
             controller.clone(),
             Arc::new(FixedPeer(Some(PeerNode::new("n1", "mac.tailnet.ts.net")))),
-            clock.clone(),
+            auth_clock,
         )
         .unwrap();
         let machine_id = daemon.state_store().machine_id().to_string();
@@ -601,6 +625,23 @@ fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
             client.service_status("service-test").unwrap().phase,
             ServicePhase::Running
         );
+        // The same upgrade is available to an allowlisted tailnet caller,
+        // without a paired LAN signature.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut tunnel = runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut tunnel = client
+                .service_connect("service-test", "http")
+                .await
+                .unwrap();
+            let mut ready = [0; 5];
+            tunnel.read_exact(&mut ready).await.unwrap();
+            assert_eq!(&ready, b"ready");
+            tunnel
+        });
         server.clock.advance_ms(1_900);
         server.clock.advance_run_ms(1_900);
         assert_eq!(
@@ -608,6 +649,16 @@ fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
             RunOutcome::Cancelled
         );
         follow.read_to_end(&mut Vec::new()).unwrap();
+        runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
         let ended = client.service_status("service-test").unwrap();
         assert_eq!(ended.phase, ServicePhase::Finished);
         assert!(ended.lease_expired);
@@ -649,7 +700,9 @@ fn service_listener_fixture() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
     println!("listening {} {port} {named}", std::process::id());
     for connection in listener.incoming() {
-        connection.unwrap().write_all(b"ready").unwrap();
+        let mut connection = connection.unwrap();
+        connection.write_all(b"ready").unwrap();
+        std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
     }
 }
 
@@ -664,6 +717,7 @@ fn service_routes_are_disabled_with_runs() {
         ("POST", "/v1/services/id/stop"),
         ("GET", "/v1/services/id/logs"),
         ("GET", "/v1/services/id/logs/follow"),
+        ("GET", "/v1/services/id/ports/http/connect"),
     ] {
         let (status, body) = server.request(method, path, None);
         assert_eq!(status, 403, "{path}: {body}");

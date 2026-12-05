@@ -153,8 +153,11 @@ impl<'a> ServiceCommand<'a> {
         outcome: &RunOutcome,
         grace: Duration,
     ) {
-        if self.service.is_some()
-            && container.is_none()
+        let Some((service, _)) = self.service else {
+            return;
+        };
+        service.close_tunnels();
+        if container.is_none()
             && matches!(
                 outcome,
                 RunOutcome::Exited { .. } | RunOutcome::Signalled { .. }

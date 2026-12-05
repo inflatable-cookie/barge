@@ -20,6 +20,8 @@ pub const SERVICE_LIST_SCHEMA: &str = "barge.service-list/1";
 pub const SERVICE_RENEW_SCHEMA: &str = "barge.service-renew/1";
 /// Schema for the service log tail.
 pub const SERVICE_LOG_SCHEMA: &str = "barge.service-log/1";
+/// HTTP/1.1 upgrade token for the raw TCP service tunnel.
+pub const SERVICE_TUNNEL_PROTOCOL: &str = "barge-tunnel/1";
 
 /// A named TCP port requested by the caller.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -105,8 +107,17 @@ pub struct ServiceStatus {
     pub phase: ServicePhase,
     /// Lease deadline expressed as Unix milliseconds.
     pub lease_until_unix_ms: u64,
+    /// Duration of the current lease, if reported by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ttl_s: Option<u64>,
+    /// Time left on the daemon's monotonic clock when it reported status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_remaining_ms: Option<u64>,
     /// The service’s port declarations or their assigned bindings.
     pub ports: Vec<ServiceBinding>,
+    /// Tunnels currently using a connection slot, if reported by the daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tunnels: Option<usize>,
     /// Whether lease expiry initiated the stop.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lease_expired: bool,
@@ -159,7 +170,8 @@ impl DaemonClient {
 
     /// Fetch the current or retained terminal service status.
     pub fn service_status(&self, id: &str) -> Result<ServiceStatus> {
-        self.service_get(&path(id, "")?, SERVICE_STATUS_SCHEMA)
+        let status = self.service_get(&path(id, "")?, SERVICE_STATUS_SCHEMA)?;
+        checked_status(id, status)
     }
 
     /// Reset the lease of a live service.
@@ -168,7 +180,8 @@ impl DaemonClient {
             schema: SERVICE_RENEW_SCHEMA.to_owned(),
             ttl_s,
         };
-        self.service_post(&path(id, "/renew")?, &request, SERVICE_STATUS_SCHEMA)
+        let status = self.service_post(&path(id, "/renew")?, &request, SERVICE_STATUS_SCHEMA)?;
+        checked_status(id, status)
     }
 
     /// Request service cancellation.
@@ -185,6 +198,17 @@ impl DaemonClient {
     /// the caller drops the reader.
     pub fn service_follow_logs(&self, id: &str) -> Result<impl Read + use<>> {
         self.service_log_stream(&path(id, "/logs/follow")?)
+    }
+}
+
+fn checked_status(id: &str, status: ServiceStatus) -> Result<ServiceStatus> {
+    if status.id == id {
+        Ok(status)
+    } else {
+        Err(crate::Error::after_response(
+            crate::ErrorKind::UnknownState,
+            "daemon returned status for a different service",
+        ))
     }
 }
 

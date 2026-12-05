@@ -127,6 +127,12 @@ below read `_name`, `_key` and `_state`.
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
 | `barge.run-targets/1` | `targets: run-targets-view?` | run targets; null when the file is absent |
 | `barge.run-output/1` | `path: string`, `dest: string`, `bytes: int`, `sha256: string` | run output |
+| `barge.service-forward/1` | `service: string`, `forwards: [forwarded-port]` | service forward, service start --forward |
+
+Service forwarding writes its document to stdout once all listeners bind.
+The document describes the listeners for the lifetime of the process. A
+connection failure affects that TCP connection. A terminal error is reported
+on stderr and ends the forward with a nonzero exit.
 
 Survey items use `bytes: null` by default. The CLI measures non-system items
 only when `barge survey <volume> --bytes` is requested; that walks every
@@ -337,8 +343,9 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `discovered-machine` | `id: string`, `name: string`, `mode: string`, `protocol_version: string`, `address: string`, `port: int`, `registered_as: string?` |
 | `paired-client` | `id: string`, `name: string`, `paired_at_unix_ms: int` |
 | `machine-state` | `schema: string`, `power: string`, `observed_at_unix_ms: int`, `pending?: pending`, `machine_id: string`, `mac?: string`, `broadcast?: string`, `tailscale_name?: string`, `tailscale_ip?: string`, `load?: machine-load`, `run_image?: {reference: string, id?: string}`, `mode?: string`, `labels?: [string]`, `power_supported?: bool`, `active_runs?: int`, `sealing_public_key?: string`, `run_capabilities?: [string]`, `run_images?: [string]`, `max_services?: int`, `services?: [service-status]`, `keep_awake_until_unix_ms?: int` (opt-in with `?power=1`) |
-| `service-status` | `schema: string`, `id: string`, `phase: string`, `lease_until_unix_ms: int`, `ports: [service-binding]`, `lease_expired?: bool`, `outcome?: run-outcome` |
+| `service-status` | `schema: string`, `id: string`, `phase: string`, `lease_until_unix_ms: int`, `lease_ttl_s?: int`, `lease_remaining_ms?: int`, `ports: [service-binding]`, `active_tunnels?: int`, `lease_expired?: bool`, `outcome?: run-outcome` |
 | `service-binding` | `name: string`, `port: int`, `address?: string` |
+| `forwarded-port` | `port: string` (declared name), `local_address: string` (`127.0.0.1:PORT`) |
 | `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |
@@ -362,6 +369,10 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 `active_runs` counts active batch runs and services. The
 `active_runs`, `max_services` and `services` state fields are available with
 `?runs=1`. See [service runs](../runs.md#service-runs) for their lifecycle.
+`active_tunnels` counts connections holding a slot, including handshakes.
+`lease_ttl_s` is the current lease's granted duration and
+`lease_remaining_ms` is its remaining time on the daemon's monotonic clock.
+Older daemons can omit these fields.
 
 `doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
 

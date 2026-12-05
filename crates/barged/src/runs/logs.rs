@@ -479,6 +479,7 @@ mod tests {
             Vec::new(),
             &SystemClock,
             Duration::from_secs(3600),
+            0,
         )
         .unwrap();
         let (handle, _) = registry
