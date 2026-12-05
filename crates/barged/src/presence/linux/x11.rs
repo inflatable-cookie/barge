@@ -97,6 +97,9 @@ impl Alarms {
     ) -> Result<Option<PresenceEvent>> {
         let is_idle = self.idle.is_some_and(|(id, _)| id == event.alarm);
         let is_active = active_alarm == event.alarm;
+        // A zero delta makes a fired comparison alarm Inactive. Transition
+        // alarms stay Active and can fire repeatedly at the same threshold.
+        // https://xorg.freedesktop.org/archive/X11R7.7/doc/xextproto/sync.html
         if (is_idle || is_active) && event.state != ALARMSTATE::ACTIVE {
             return Err(Error::new("X11 XSync IDLETIME alarm became unavailable"));
         }
@@ -240,8 +243,17 @@ mod tests {
                 .unwrap(),
             None
         );
+        assert_eq!(
+            watches
+                .fired(active, notify(1, ALARMSTATE::ACTIVE))
+                .unwrap(),
+            Some(PresenceEvent::IdleThresholdReached)
+        );
         assert!(watches
-            .fired(active, notify(1, ALARMSTATE::DESTROYED))
+            .fired(active, notify(1, ALARMSTATE::INACTIVE))
+            .is_err());
+        assert!(watches
+            .fired(active, notify(active, ALARMSTATE::DESTROYED))
             .is_err());
     }
 }

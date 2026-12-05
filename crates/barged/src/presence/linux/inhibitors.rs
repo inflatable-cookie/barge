@@ -11,7 +11,8 @@ use super::{bus, gnome, logind};
 
 pub(super) const POWERDEVIL: &str = "org.kde.Solid.PowerManagement.PolicyAgent";
 const POWERDEVIL_PATH: &str = "/org/kde/Solid/PowerManagement/PolicyAgent";
-// KDE's ScreenSaver adaptor sends ChangeScreenSettings to PowerDevil.
+// KDE's ScreenSaver adaptor sends PowerDevil's RequiredPolicy::ChangeScreenSettings.
+// https://github.com/KDE/powerdevil/blob/v6.3.6/daemon/powerdevilpolicyagent.h#L62-L66
 const CHANGE_SCREEN_SETTINGS: u32 = 4;
 
 fn kde_idle_inhibited(conn: &Connection, owner: &OwnedUniqueName) -> Option<bool> {

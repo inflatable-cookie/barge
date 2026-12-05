@@ -104,8 +104,20 @@ mod tests {
             ),
             ("XFCE", "", false, true, false, false, true, X11),
             ("XFCE", "tty", false, true, false, false, true, X11),
-            ("gamescope", "", true, true, false, false, true, Logind),
+            // Gamescope 3.17.0 does not register ext_idle_notifier_v1.
+            // Xwayland's DISPLAY is insufficient even without a Wayland socket.
+            (
+                "gamescope",
+                "wayland",
+                true,
+                true,
+                false,
+                false,
+                true,
+                Logind,
+            ),
             ("gamescope", "", false, true, true, false, true, Logind),
+            // A build that advertises the global can use Wayland notifications.
             (
                 "gamescope",
                 "wayland",
