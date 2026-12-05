@@ -1,0 +1,295 @@
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+
+use crate::private_state::{check_dir, check_peer, check_socket, parent};
+use crate::{Error, Owner, Route, RouteEntry, Status};
+
+/// Version of the local control protocol. Both sides require an exact match.
+pub const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_REQUEST: usize = 64 * 1024;
+const HELLO_SIZE: usize = 1024;
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Hello {
+    version: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum Request {
+    Register {
+        route: Box<Route>,
+    },
+    Unregister {
+        name: String,
+        owner: Owner,
+    },
+    Renew {
+        name: String,
+        owner: Owner,
+        lease: Duration,
+    },
+    List,
+    Status,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub(crate) enum Reply {
+    Route(RouteEntry),
+    Removed(bool),
+    Routes(Vec<RouteEntry>),
+    Status(Status),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Rejection {
+    Invalid { message: String },
+    Conflict { name: String, reason: String },
+    NotFound { name: String },
+    Certificate { name: String, reason: String },
+    Failed { message: String },
+}
+
+impl From<Error> for Rejection {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Invalid(message) => Self::Invalid { message },
+            Error::Conflict { name, reason } => Self::Conflict { name, reason },
+            Error::NotFound(name) => Self::NotFound { name },
+            Error::Certificate { name, reason } => Self::Certificate { name, reason },
+            other => Self::Failed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
+
+impl From<Rejection> for Error {
+    fn from(error: Rejection) -> Self {
+        match error {
+            Rejection::Invalid { message } => Self::Invalid(message),
+            Rejection::Conflict { name, reason } => Self::Conflict { name, reason },
+            Rejection::NotFound { name } => Self::NotFound(name),
+            Rejection::Certificate { name, reason } => Self::Certificate { name, reason },
+            Rejection::Failed { message } => Self::Remote(message),
+        }
+    }
+}
+
+type Response = Result<Reply, Rejection>;
+
+pub(crate) struct Message {
+    pub(crate) request: Request,
+    pub(crate) reply: oneshot::Sender<Response>,
+}
+
+/// Connected control-plane client. A client sends one operation at a time.
+#[derive(Debug)]
+pub struct Client {
+    stream: Option<UnixStream>,
+}
+
+impl Client {
+    /// Connect to the host at `socket` and verify its UID and protocol version.
+    pub async fn connect(socket: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::connect_version(socket.as_ref(), PROTOCOL_VERSION).await
+    }
+
+    async fn connect_version(socket: &Path, version: u32) -> Result<Self, Error> {
+        check_dir(parent(socket)?)?;
+        check_socket(socket)?;
+        let mut stream = deadline(UnixStream::connect(socket)).await??;
+        check_peer(&stream)?;
+        let hello: Hello = deadline(async {
+            send(&mut stream, &Hello { version }, HELLO_SIZE).await?;
+            receive(&mut stream, HELLO_SIZE)
+                .await?
+                .ok_or_else(disconnected)
+        })
+        .await??;
+        if hello.version != version {
+            return Err(Error::Incompatible {
+                client: version,
+                host: hello.version,
+            });
+        }
+        Ok(Self {
+            stream: Some(stream),
+        })
+    }
+
+    /// Claim a name or replace a registration. Returns the published route.
+    pub async fn register(&mut self, route: Route) -> Result<RouteEntry, Error> {
+        match self
+            .call(Request::Register {
+                route: Box::new(route),
+            })
+            .await?
+        {
+            Reply::Route(entry) => Ok(entry),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Remove the caller's route. Returns false if the name is already absent.
+    pub async fn unregister(&mut self, name: &str, owner: &Owner) -> Result<bool, Error> {
+        match self
+            .call(Request::Unregister {
+                name: name.to_owned(),
+                owner: owner.clone(),
+            })
+            .await?
+        {
+            Reply::Removed(removed) => Ok(removed),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Set a new lease deadline on an active route owned by the caller.
+    pub async fn renew(
+        &mut self,
+        name: &str,
+        owner: &Owner,
+        lease: Duration,
+    ) -> Result<RouteEntry, Error> {
+        match self
+            .call(Request::Renew {
+                name: name.to_owned(),
+                owner: owner.clone(),
+                lease,
+            })
+            .await?
+        {
+            Reply::Route(entry) => Ok(entry),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// List current routes in name order.
+    pub async fn list(&mut self) -> Result<Vec<RouteEntry>, Error> {
+        match self.call(Request::List).await? {
+            Reply::Routes(routes) => Ok(routes),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// Read the host's identity, endpoints and statistics.
+    pub async fn status(&mut self) -> Result<Status, Error> {
+        match self.call(Request::Status).await? {
+            Reply::Status(status) => Ok(status),
+            _ => Err(unexpected()),
+        }
+    }
+
+    async fn call(&mut self, request: Request) -> Result<Reply, Error> {
+        // If this operation is cancelled with a partial frame in flight, the
+        // stream is dropped. A later call cannot mistake its reply for another.
+        let mut stream = self.stream.take().ok_or_else(disconnected)?;
+        let response: Response = deadline(async {
+            send(&mut stream, &request, MAX_REQUEST).await?;
+            receive(&mut stream, MAX_FRAME)
+                .await?
+                .ok_or_else(disconnected)
+        })
+        .await??;
+        self.stream = Some(stream);
+        response.map_err(Error::from)
+    }
+}
+
+pub(crate) async fn serve_peer(
+    mut stream: UnixStream,
+    requests: mpsc::Sender<Message>,
+) -> Result<(), Error> {
+    check_peer(&stream)?;
+    let Some(hello) = deadline(receive::<Hello>(&mut stream, HELLO_SIZE)).await?? else {
+        return Ok(());
+    };
+    deadline(send(
+        &mut stream,
+        &Hello {
+            version: PROTOCOL_VERSION,
+        },
+        HELLO_SIZE,
+    ))
+    .await??;
+    if hello.version != PROTOCOL_VERSION {
+        return Ok(());
+    }
+    while let Some(request) = receive(&mut stream, MAX_REQUEST).await? {
+        let (reply, response) = oneshot::channel();
+        requests
+            .send(Message { request, reply })
+            .await
+            .map_err(|_| disconnected())?;
+        deadline(send(
+            &mut stream,
+            &response.await.map_err(|_| disconnected())?,
+            MAX_FRAME,
+        ))
+        .await??;
+    }
+    Ok(())
+}
+
+fn unexpected() -> Error {
+    Error::Protocol("unexpected reply type".to_owned())
+}
+
+fn disconnected() -> Error {
+    Error::Protocol("control connection is closed; reconnect to the gateway".to_owned())
+}
+
+async fn deadline<T>(future: impl std::future::Future<Output = T>) -> Result<T, Error> {
+    timeout(EXCHANGE_TIMEOUT, future).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "gateway control exchange timed out",
+        )
+        .into()
+    })
+}
+
+async fn send<T: Serialize>(stream: &mut UnixStream, value: &T, limit: usize) -> Result<(), Error> {
+    let bytes = serde_json::to_vec(value).map_err(|error| Error::Protocol(error.to_string()))?;
+    if bytes.len() > limit {
+        return Err(Error::Protocol(
+            "control frame exceeds the size limit".to_owned(),
+        ));
+    }
+    let len = u32::try_from(bytes.len()).map_err(|error| Error::Protocol(error.to_string()))?;
+    stream.write_u32(len).await?;
+    stream.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn receive<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    limit: usize,
+) -> Result<Option<T>, Error> {
+    let mut size = [0u8; 4];
+    if stream.read(&mut size[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut size[1..]).await?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size == 0 || size > limit {
+        return Err(Error::Protocol("invalid control frame length".to_owned()));
+    }
+    let mut bytes = vec![0; size];
+    stream.read_exact(&mut bytes).await?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| Error::Protocol(error.to_string()))
+}

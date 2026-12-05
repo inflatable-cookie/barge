@@ -1,0 +1,208 @@
+use std::env;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use crate::error::invalid;
+use crate::routes::normalize_name;
+use crate::{CertificateIssuer, Error, Mkcert};
+
+/// Time source for route leases and certificate retention.
+pub trait Clock: std::fmt::Debug + Send + Sync + 'static {
+    /// Current wall time. Absolute lease deadlines survive host restarts.
+    fn now(&self) -> SystemTime;
+}
+
+#[derive(Debug)]
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// Filesystem locations shared by hosts and clients.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Paths {
+    /// Persistent, owner-only directory for routes, certificates and endpoints.
+    pub state: PathBuf,
+    /// Stable lock file. All contenders must use the same path.
+    pub lock: PathBuf,
+    /// Owner-only Unix control socket.
+    pub control: PathBuf,
+}
+
+impl Paths {
+    /// Use one owner-only directory for runtime and persistent data.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        let state = root.into();
+        Self {
+            lock: state.join("host.lock"),
+            control: state.join("control.sock"),
+            state,
+        }
+    }
+
+    /// Machine-wide lock and socket under `/tmp/barge-gateway`, with persistent
+    /// state in the designated host user's `~/.barge/gateway`.
+    pub fn production() -> Result<Self, Error> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| invalid("HOME must name an absolute directory for gateway state"))?;
+        let mut paths = Self::new("/tmp/barge-gateway");
+        paths.state = home.join(".barge/gateway");
+        Ok(paths)
+    }
+
+    /// Location of the atomically published [crate::Endpoints] JSON snapshot.
+    pub fn snapshot(&self) -> PathBuf {
+        self.state.join("endpoints.json")
+    }
+}
+
+/// Runtime configuration for a gateway host.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Config {
+    /// Paths shared between contenders.
+    pub paths: Paths,
+    /// UDP DNS listener address.
+    pub dns_bind: SocketAddr,
+    /// Plain HTTP listener address.
+    pub http_bind: SocketAddr,
+    /// HTTPS listener address.
+    pub https_bind: SocketAddr,
+    /// Local TLDs (for example `test`). Registered names also resolve.
+    pub local_tlds: Vec<String>,
+    /// Optional proxy status namespace, such as `/_gateway`.
+    pub status_prefix: Option<String>,
+    /// Minimum age before an orphaned cached certificate can be removed.
+    pub orphan_cert_age: Duration,
+    /// Label identifying this host to control clients.
+    pub identity: String,
+    pub(crate) private: bool,
+    pub(crate) issuer: Option<Arc<dyn CertificateIssuer>>,
+    pub(crate) clock: Arc<dyn Clock>,
+}
+
+impl Config {
+    /// Configure conventional production addresses with a caller-supplied location.
+    /// The caller must arrange permission to bind HTTP and HTTPS ports.
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            dns_bind: (Ipv4Addr::LOCALHOST, 15353).into(),
+            http_bind: (Ipv4Addr::LOCALHOST, 80).into(),
+            https_bind: (Ipv4Addr::LOCALHOST, 443).into(),
+            local_tlds: vec!["test".to_owned()],
+            status_prefix: None,
+            orphan_cert_age: Duration::from_secs(30 * 24 * 3600),
+            identity: "barge-gateway".to_owned(),
+            private: false,
+            issuer: Some(Arc::new(Mkcert::default())),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Configure an isolated host under a caller-owned temporary state root.
+    /// All listeners, including TCP aliases, must use ephemeral loopback binds.
+    /// Supply an isolated issuer with [Self::with_issuer] for TLS registration.
+    pub fn private(root: impl Into<PathBuf>) -> Self {
+        let mut config = Self::new(Paths::new(root));
+        let address = (Ipv4Addr::LOCALHOST, 0).into();
+        config.dns_bind = address;
+        config.http_bind = address;
+        config.https_bind = address;
+        config.private = true;
+        config.issuer = None;
+        config
+    }
+
+    /// Use a caller-provided CA or certificate command.
+    #[must_use]
+    pub fn with_issuer(mut self, issuer: impl CertificateIssuer) -> Self {
+        self.issuer = Some(Arc::new(issuer));
+        self
+    }
+
+    /// Replace the clock used by the host.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Clock) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub(crate) fn validate(&mut self) -> Result<(), Error> {
+        for path in [&self.paths.state, &self.paths.lock, &self.paths.control] {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir)
+            {
+                return Err(invalid(
+                    "gateway paths must be absolute and cannot contain '..'",
+                ));
+            }
+        }
+        if self.paths.lock == self.paths.control {
+            return Err(invalid("lock and control socket need distinct paths"));
+        }
+        for reserved in ["routes.json", "certs", "endpoints.json"] {
+            let slot = self.paths.state.join(reserved);
+            for runtime in [&self.paths.lock, &self.paths.control] {
+                if runtime.starts_with(&slot) || slot.starts_with(runtime) {
+                    return Err(invalid("gateway runtime paths overlap a state entry"));
+                }
+            }
+        }
+        if self.private {
+            if self.paths.lock != self.paths.state.join("host.lock")
+                || self.paths.control != self.paths.state.join("control.sock")
+            {
+                return Err(invalid(
+                    "private lock and socket must stay in the private state root",
+                ));
+            }
+            if [self.dns_bind, self.http_bind, self.https_bind]
+                .iter()
+                .any(|addr| !addr.ip().is_loopback() || addr.port() != 0)
+            {
+                return Err(invalid(
+                    "private gateway listeners need ephemeral loopback addresses",
+                ));
+            }
+        }
+        for tld in &mut self.local_tlds {
+            *tld = normalize_name(tld)?;
+            if tld.contains('.') {
+                return Err(invalid(format!(
+                    "local TLD {tld} contains more than one label"
+                )));
+            }
+        }
+        if let Some(prefix) = &self.status_prefix {
+            let normalized = prefix.trim_end_matches('/');
+            if !normalized.starts_with('/')
+                || !normalized.split('/').skip(1).all(|segment| {
+                    !segment.is_empty()
+                        && segment != "."
+                        && segment != ".."
+                        && segment
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                })
+            {
+                return Err(invalid("status prefix must be a non-root URL path"));
+            }
+            self.status_prefix = Some(normalized.to_owned());
+        }
+        if self.identity.trim().is_empty() {
+            return Err(invalid("gateway host identity cannot be empty"));
+        }
+        Ok(())
+    }
+}
