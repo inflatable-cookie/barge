@@ -203,20 +203,15 @@ fn install_native_relay_fixture(home: &Path) {
         "{}",
         String::from_utf8_lossy(&native.stderr)
     );
-    let dd = home.join("bin/dd");
-    fs::remove_file(&dd).unwrap();
-    // Consume the real ELF prefix with dd. Substitute the same relay source
-    // built for this host only when the bootstrap selects a staged executable.
+    let chmod = home.join("bin/chmod");
+    fs::remove_file(&chmod).unwrap();
+    // After dd consumes both ELF images, replace the selected executable with
+    // the same relay source built for this host. This works for both dd paths.
     executable(
-        &dd,
+        &chmod,
         r#"#!/bin/sh
-/bin/dd "$@" || exit
-for arg do
-    case $arg in
-        of=/dev/null) ;;
-        of=*) exec /bin/cp "$COLIMA_HOME/relay-native" "${arg#of=}" ;;
-    esac
-done
+/bin/cp "$COLIMA_HOME/relay-native" "$2" || exit
+exec /bin/chmod "$@"
 "#,
     );
 }
