@@ -887,6 +887,27 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc;
 
+    // The paused fork inherits every open lock. Give it a test process of its
+    // own so it cannot keep locks from concurrent fixtures alive.
+    const CHILD: &str = "BARGE_TEST_HOLD_FORK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "area::tests::a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated hold fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
     let root = area.create_root("slot").unwrap();

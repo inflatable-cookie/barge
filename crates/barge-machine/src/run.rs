@@ -391,7 +391,7 @@ fn execute(
     lease: &MachineLease,
     request: &RunRequest,
     result: RunResult,
-    wake_window: Option<WakeWindow>,
+    wake_window: Option<WakeWindow<'_>>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> Result<RunResult> {
@@ -420,7 +420,7 @@ fn execute_with_secrets(
     lease: &MachineLease,
     request: &RunRequest,
     mut result: RunResult,
-    wake_window: Option<WakeWindow>,
+    wake_window: Option<WakeWindow<'_>>,
     identity: &RemoteIdentity,
     resolved_secrets: Vec<ResolvedSecret>,
     git_relay_config: Option<&GitRelayPolicy>,
@@ -609,7 +609,7 @@ fn wake_timeout(machine: &Machine) -> Duration {
 #[derive(Debug)]
 struct Connection<T> {
     client: T,
-    wake_window: Option<WakeWindow>,
+    wake_window: Option<WakeWindow<'static>>,
 }
 
 struct SyncError {
@@ -694,7 +694,7 @@ fn sync(
     lease: &MachineLease,
     request: &RunRequest,
     result: &mut RunResult,
-    wake_window: Option<WakeWindow>,
+    wake_window: Option<WakeWindow<'_>>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<Option<RunStartRequest>, SyncError> {
@@ -786,7 +786,7 @@ fn sync(
 fn sync_request_with_wake_retry<T>(
     client: &impl Transport,
     machine: &str,
-    wake_window: Option<WakeWindow>,
+    wake_window: Option<WakeWindow<'_>>,
     waking_ms: &mut Option<u64>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,

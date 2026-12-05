@@ -2,11 +2,17 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// The current time in Unix milliseconds.
+/// Time for persisted timestamps and elapsed budgets.
 pub trait Clock: fmt::Debug + Send + Sync {
+    /// The current time in Unix milliseconds.
     fn now_unix_ms(&self) -> u64;
+
+    /// Monotonic time for the local run budget.
+    fn now_monotonic(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The real clock.

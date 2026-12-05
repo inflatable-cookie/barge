@@ -66,11 +66,30 @@ pub(super) struct ProfileLock {
     file: File,
 }
 
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    pub(super) static SHARED_LOCK_CONTENDED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl ProfileLock {
     /// Block until a shared lock on `profile` is acquired.
     pub(super) fn acquire_shared(lock_dir: &Path, profile: &str) -> Result<Self, ColimaError> {
+        const OP: &str = "acquire Colima profile shared lock";
         let file = open_lock_file(lock_dir, profile)?;
-        flock_retry(&file, libc::LOCK_SH, "acquire Colima profile shared lock")?;
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(contended) = SHARED_LOCK_CONTENDED.take() {
+            match flock_retry(&file, libc::LOCK_SH | libc::LOCK_NB, OP) {
+                Ok(()) => return Ok(Self { file }),
+                Err(ColimaError::Engine(Error::Io { source, .. }))
+                    if source.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    let _ = contended.send(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        flock_retry(&file, libc::LOCK_SH, OP)?;
         Ok(Self { file })
     }
 

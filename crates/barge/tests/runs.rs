@@ -3255,6 +3255,34 @@ fn local_native_refuses_unsupported_fields_and_zero_budget() {
 #[test]
 fn local_native_budget_expiry_kills_descendants() {
     use std::process::Command;
+    use std::sync::{Arc, OnceLock};
+
+    use barge::{Barge, Clock};
+
+    #[derive(Debug)]
+    struct DescendantClock {
+        origin: Instant,
+        budget: Duration,
+        pid_file: PathBuf,
+        expired_at: OnceLock<Instant>,
+    }
+
+    impl Clock for DescendantClock {
+        fn now_unix_ms(&self) -> u64 {
+            0
+        }
+
+        fn now_monotonic(&self) -> Instant {
+            // The workload publishes the PID by rename. Keep its startup and
+            // fixture I/O outside the timed window.
+            if self.pid_file.is_file() {
+                self.expired_at.get_or_init(Instant::now);
+                self.origin + self.budget
+            } else {
+                self.origin
+            }
+        }
+    }
 
     let fixture = Fixture::new();
     let checkout = fixture.temp.folder("checkout").unwrap();
@@ -3273,10 +3301,21 @@ fn local_native_budget_expiry_kills_descendants() {
         pid_file.display().to_string(),
     ];
 
-    let started = Instant::now();
-    let result = fixture.barge.run_local(&req).unwrap();
-    let elapsed = started.elapsed();
+    let clock = Arc::new(DescendantClock {
+        origin: Instant::now(),
+        budget: req.budget,
+        pid_file: pid_file.clone(),
+        expired_at: OnceLock::new(),
+    });
+    let barge =
+        Barge::open_with(fixture.barge.state_dir(), fixture.os.clone(), clock.clone()).unwrap();
+    let result = barge.run_local(&req).unwrap();
     assert_eq!(result.outcome, RunOutcome::BudgetExpired);
+    let elapsed = clock
+        .expired_at
+        .get()
+        .expect("the descendant published its PID before expiry")
+        .elapsed();
     assert!(
         elapsed < Duration::from_secs(3),
         "run_local waited past budget expiry: {elapsed:?}"

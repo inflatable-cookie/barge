@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use barge::run::{
     Fallback, OutputRecord, OutputSpec, OutputStatus, PlatformConstraint, Resolution, RunSource,
@@ -13,6 +14,7 @@ use barge::run::{
 
 use super::output::fetch_verified_output;
 use super::source::{Payload, Upload};
+use super::wake::WakeClock;
 use super::*;
 use crate::daemon::RunFile;
 
@@ -70,8 +72,28 @@ fn fixture() -> (tempfile::TempDir, MachineLease, RunRequest) {
     (tmp, lease, request)
 }
 
+#[derive(Debug)]
+struct ManualWakeClock(Mutex<Instant>);
+
+impl Default for ManualWakeClock {
+    fn default() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+}
+
+impl WakeClock for ManualWakeClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep(&self, delay: Duration) {
+        *self.0.lock().unwrap() += delay;
+    }
+}
+
 #[derive(Default)]
 struct Fake {
+    clock: ManualWakeClock,
     reject_have: bool,
     missing_base: bool,
     have_connection_failures: usize,
@@ -142,7 +164,7 @@ impl Transport for Fake {
     fn probe(&self) -> Result<PowerState> {
         self.probe_calls.fetch_add(1, Ordering::Relaxed);
         if !self.probe_delay.is_zero() {
-            std::thread::sleep(self.probe_delay);
+            self.clock.sleep(self.probe_delay);
         }
         let response = self
             .probe_responses
@@ -158,7 +180,7 @@ impl Transport for Fake {
 
     fn have(&self, request: &RunHaveRequest) -> Result<RunHaveResponse> {
         if !self.have_delay.is_zero() {
-            std::thread::sleep(self.have_delay);
+            self.clock.sleep(self.have_delay);
         }
         let attempt = self.have_calls.fetch_add(1, Ordering::Relaxed);
         if attempt < self.have_connection_failures {
@@ -319,9 +341,10 @@ fn execute_fake_with_wake(
     fake: &Fake,
     events: &mut dyn FnMut(RunEvent),
     cancel: Option<&AtomicBool>,
-    wake_window: Option<WakeWindow>,
+    wake_timeout: Option<Duration>,
 ) -> Result<RunResult> {
     let (_tmp, lease, request) = fixture();
+    let wake_window = wake_timeout.map(|timeout| WakeWindow::with_clock(timeout, &fake.clock));
     execute(
         fake,
         &lease,
@@ -927,13 +950,13 @@ fn a_woken_machine_retries_a_no_response_sync_failure_until_have_succeeds() {
         have_connection_failures: 1,
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
     let mut events = Vec::new();
     let result = execute_fake_with_wake(
         &fake,
         &mut |event| events.push(event),
         None,
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -958,13 +981,13 @@ fn a_sync_failure_after_the_deadline_reports_the_waking_readiness() {
         have_delay: Duration::from_millis(20),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_millis(5));
+    let wake_timeout = Duration::from_millis(5);
     let mut events = Vec::new();
     let result = execute_fake_with_wake(
         &fake,
         &mut |event| events.push(event),
         None,
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -993,13 +1016,13 @@ fn a_sync_retry_does_not_accept_an_awake_probe_after_the_deadline() {
         probe_delay: Duration::from_millis(1_100),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(1));
+    let wake_timeout = Duration::from_secs(1);
     let mut events = Vec::new();
     let result = execute_fake_with_wake(
         &fake,
         &mut |event| events.push(event),
         None,
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -1032,9 +1055,9 @@ fn a_retry_waits_through_asleep_probes_until_the_machine_wakes() {
         ])),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
 
-    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_timeout)).unwrap();
 
     assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
     assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
@@ -1051,9 +1074,9 @@ fn a_retry_waits_through_unsent_probe_failures_until_the_machine_answers() {
         ])),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
 
-    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_timeout)).unwrap();
 
     assert_eq!(result.outcome, RunOutcome::Exited { code: 42 });
     assert_eq!(fake.have_calls.load(Ordering::Relaxed), 2);
@@ -1067,9 +1090,9 @@ fn a_retry_probe_refusal_fails_at_waking_without_retrying_sync() {
         probe_responses: Mutex::new(VecDeque::from([Err(Error::refused("probe was refused"))])),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
 
-    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_timeout)).unwrap();
 
     assert!(matches!(
         result.outcome,
@@ -1092,13 +1115,13 @@ fn cancellation_during_a_retry_wait_stops_before_the_next_sync_request() {
         cancel_after_probe: Some(Arc::clone(&cancelled)),
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
 
     let result = execute_fake_with_wake(
         &fake,
         &mut |_| {},
         Some(cancelled.as_ref()),
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -1115,14 +1138,14 @@ fn a_woken_machine_retries_a_no_response_upload_failure_with_the_same_request_id
         upload_connection_failures: 1,
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
     let mut events = Vec::new();
 
     let result = execute_fake_with_wake(
         &fake,
         &mut |event| events.push(event),
         None,
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -1155,13 +1178,13 @@ fn a_woken_machine_retries_a_no_response_archive_upload_failure() {
         upload_connection_failures: 1,
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
+    let wake_timeout = Duration::from_secs(5);
     let result = execute(
         &fake,
         &lease,
         &request,
         initial_result(&lease, &request, None),
-        Some(wake_window),
+        Some(WakeWindow::with_clock(wake_timeout, &fake.clock)),
         &mut |_| {},
         None,
     )
@@ -1183,13 +1206,13 @@ fn a_woken_machine_returns_unreachable_when_sync_never_recovers_in_the_window() 
         have_connection_failures: usize::MAX,
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(1));
+    let wake_timeout = Duration::from_secs(1);
     let mut events = Vec::new();
     let result = execute_fake_with_wake(
         &fake,
         &mut |event| events.push(event),
         None,
-        Some(wake_window),
+        Some(wake_timeout),
     )
     .unwrap();
 
@@ -1220,8 +1243,8 @@ fn a_sync_error_after_a_response_is_not_retried() {
         have_response_failures: 1,
         ..Fake::default()
     };
-    let wake_window = WakeWindow::start(Duration::from_secs(5));
-    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_window)).unwrap();
+    let wake_timeout = Duration::from_secs(5);
+    let result = execute_fake_with_wake(&fake, &mut |_| {}, None, Some(wake_timeout)).unwrap();
 
     assert!(matches!(
         result.outcome,

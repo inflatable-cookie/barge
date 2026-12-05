@@ -879,20 +879,22 @@ mod tests {
     fn a_kept_entry_is_reported_once_and_a_large_trash_is_cleared() {
         let (_temp, area) = fixture("trash-batches");
         let trash = trashed(&area, "doomed").parent().unwrap().to_path_buf();
+        // Lay out the crash residue directly. Repeating root creation and
+        // eviction's rename would spend this test on durable fixture writes.
+        let write_entry = |marker: crate::root::RootMarker| {
+            let path = trash.join(format!("slot-{}", marker.id));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(MARKER_NAME), serde_json::to_vec(&marker).unwrap()).unwrap();
+            path
+        };
         // A folder in the trash whose marker names another area stays, however
         // many passes the rest of the trash takes.
-        let foreign = trash.join("slot-0123456789abcdef");
-        fs::create_dir(&foreign).unwrap();
-        crate::root::write_marker(
-            &foreign,
-            &crate::root::RootMarker {
-                area: "other/area".to_string(),
-                ..marker("0123456789abcdef")
-            },
-        )
-        .unwrap();
+        let foreign = write_entry(crate::root::RootMarker {
+            area: "other/area".to_string(),
+            ..marker("0123456789abcdef")
+        });
         for index in 0..CLAIM_BATCH + 2 {
-            trashed(&area, &format!("slot-{index}"));
+            write_entry(marker(&format!("{index:016x}")));
         }
 
         let report = area.sweep_trash().unwrap();

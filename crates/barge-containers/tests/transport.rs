@@ -188,6 +188,7 @@ fn fake_colima(home: &Path) -> std::path::PathBuf {
     reason = "macOS cannot execute the Linux fixture ELF"
 )]
 fn install_native_relay_fixture(home: &Path) {
+    let relay = home.join("relay-native");
     let native = Command::new("/usr/bin/cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
         .arg(concat!(
@@ -195,7 +196,7 @@ fn install_native_relay_fixture(home: &Path) {
             "/src/transport/env_relay.c"
         ))
         .arg("-o")
-        .arg(home.join("relay-native"))
+        .arg(&relay)
         .output()
         .unwrap();
     assert!(
@@ -203,15 +204,42 @@ fn install_native_relay_fixture(home: &Path) {
         "{}",
         String::from_utf8_lossy(&native.stderr)
     );
+    fs::set_permissions(&relay, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // The fake guest can consume an exact tail in one full-block read. The
+    // production shell still chooses its normal portable byte-copy branch.
+    let full_block = Command::new("/bin/dd")
+        .args(["iflag=fullblock", "bs=1", "count=0"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if full_block {
+        let dd = home.join("bin/dd");
+        fs::remove_file(&dd).unwrap();
+        executable(
+            &dd,
+            r#"#!/bin/sh
+if [ "$1" = bs=1 ] && [ "${2#count=}" -gt 0 ]; then
+    bytes=${2#count=}
+    shift 2
+    set -- iflag=fullblock "bs=$bytes" count=1 "$@"
+fi
+exec /bin/dd "$@"
+"#,
+        );
+    }
+
     let chmod = home.join("bin/chmod");
     fs::remove_file(&chmod).unwrap();
-    // After dd consumes both ELF images, replace the selected executable with
-    // the same relay source built for this host. This works for both dd paths.
+    // Only the real Linux guest needs to install a relay from bytes. The fake
+    // guest links the prepared host executable once the frame is consumed.
     executable(
         &chmod,
         r#"#!/bin/sh
-/bin/cp "$COLIMA_HOME/relay-native" "$2" || exit
-exec /bin/chmod "$@"
+[ "$1" = 700 ] || exit 76
+exec /bin/ln -f "$COLIMA_HOME/relay-native" "$2"
 "#,
     );
 }

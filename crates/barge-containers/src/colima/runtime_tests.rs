@@ -129,9 +129,7 @@ case "$1" in
   stop)
     if [ -f "$root/pause-on-stop" ]; then
       : > "$root/stop-entered"
-      n=0
-      while [ ! -f "$root/release-stop" ] && [ "$n" -lt 250 ]; do
-        n=$((n + 1))
+      while [ ! -f "$root/release-stop" ]; do
         sleep 0.02
       done
     fi
@@ -1625,22 +1623,17 @@ fn interactive_migration_serializes_concurrent_bringup_until_restart_completes()
     let colima = fixture.colima();
     let root = fixture.root.clone();
 
-    let (tx_entered, rx_entered) = std::sync::mpsc::channel();
-    let (tx_done, rx_done) = std::sync::mpsc::channel();
     let colima_worker = colima.clone();
-
     let migrator = std::thread::spawn(move || {
-        let report =
-            colima_worker.ensure_profile_running("dev", None, ColimaAdviceMode::Interactive);
-        let _ = tx_done.send(report);
+        colima_worker.ensure_profile_running("dev", None, ColimaAdviceMode::Interactive)
     });
 
     // Wait until the migrator holds the exclusive lock inside `colima stop`.
-    let deadline = Instant::now() + Duration::from_secs(5);
     while !root.join("stop-entered").is_file() {
         assert!(
-            Instant::now() < deadline,
-            "migrator never reached colima stop"
+            !migrator.is_finished(),
+            "migrator finished before colima stop: {:?}",
+            fixture.calls()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1649,19 +1642,26 @@ fn interactive_migration_serializes_concurrent_bringup_until_restart_completes()
     // on the shared profile lock until migration finishes `colima start`, rather
     // than proceeding while `colima stop` is stopping the VM.
     let colima_bringup = colima.clone();
+    let (tx_contended, rx_contended) = std::sync::mpsc::channel();
     let bringup = std::thread::spawn(move || {
-        let _ = tx_entered.send(());
+        super::lock::SHARED_LOCK_CONTENDED.set(Some(tx_contended));
         colima_bringup.ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
     });
 
-    rx_entered.recv().expect("bring-up thread started");
-    std::thread::sleep(Duration::from_millis(100));
+    let contention = rx_contended.recv();
+    let migration_paused = !migrator.is_finished();
+    let calls_while_paused = fixture.calls();
+
+    // Release `colima stop` so migration completes `prepare` + `colima start`.
+    fixture.state("release-stop");
+    let migration = migrator.join().expect("migrator thread");
+    let bringup = bringup.join().expect("bring-up thread");
+
+    contention.expect("bring-up contends for the profile lock");
     assert!(
-        rx_done.try_recv().is_err(),
+        migration_paused,
         "migrator should still be paused inside stop"
     );
-    // Verify the concurrent bring-up has NOT issued `status` or `info` yet while stop is paused.
-    let calls_while_paused = fixture.calls();
     assert_eq!(
         calls_while_paused,
         [
@@ -1672,19 +1672,11 @@ fn interactive_migration_serializes_concurrent_bringup_until_restart_completes()
         "concurrent bring-up must wait behind exclusive migration lock: {calls_while_paused:#?}"
     );
 
-    // Release `colima stop` so migration completes `prepare` + `colima start`.
-    fixture.state("release-stop");
-    let (mig_report, _mig_guard) = rx_done
-        .recv_timeout(Duration::from_secs(5))
-        .expect("migrator finishes")
-        .expect("migrator succeeds");
+    let (mig_report, _mig_guard) = migration.expect("migrator succeeds");
     assert!(mig_report.started);
-    migrator.join().expect("migrator thread");
 
-    let (bringup_report, _bringup_guard) = bringup
-        .join()
-        .expect("bring-up thread")
-        .expect("concurrent bring-up succeeds after migration");
+    let (bringup_report, _bringup_guard) =
+        bringup.expect("concurrent bring-up succeeds after migration");
     assert!(
         !bringup_report.started,
         "concurrent bring-up should reuse the freshly migrated VM"
@@ -1717,7 +1709,8 @@ fn second_process_holding_legacy_lock_blocks_barge_until_released() {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         assert_eq!(rc, 0, "child acquired exclusive flock");
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "LOCKED").expect("signal parent");
+        // Serial libtest prints the test name without a trailing newline.
+        writeln!(stdout, "\nLOCKED").expect("signal parent");
         stdout.flush().expect("flush signal");
         drop(stdout);
         // Hold the lock until the parent closes stdin.
@@ -1743,6 +1736,7 @@ fn second_process_holding_legacy_lock_blocks_barge_until_released() {
             "--exact",
             "colima::runtime_tests::second_process_holding_legacy_lock_blocks_barge_until_released",
             "--nocapture",
+            "--test-threads=1",
         ])
         .env(CHILD_LOCK_PATH, &legacy_lock_path)
         .stdin(Stdio::piped())
@@ -1764,35 +1758,36 @@ fn second_process_holding_legacy_lock_blocks_barge_until_released() {
     }
 
     // Barge must block on the legacy lock while the second process holds it.
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx_contended, rx_contended) = std::sync::mpsc::channel();
     let colima_waiter = colima.clone();
     let waiter = std::thread::spawn(move || {
-        let result = colima_waiter.ensure_profile_running("dev", None, ColimaAdviceMode::Automated);
-        let _ = tx.send(result);
+        super::lock::SHARED_LOCK_CONTENDED.set(Some(tx_contended));
+        colima_waiter.ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
     });
 
-    assert!(
-        rx.recv_timeout(Duration::from_millis(150)).is_err(),
-        "Barge must wait while the second process holds the legacy lock"
-    );
-    assert!(
-        fixture.calls().is_empty(),
-        "Barge must not invoke colima before acquiring the legacy lock: {:#?}",
-        fixture.calls()
-    );
+    let contention = rx_contended.recv();
+    let waiting = !waiter.is_finished();
+    let calls_while_locked = fixture.calls();
 
     // Release the second process's lock by closing its stdin.
     drop(child.stdin.take());
     let status = child.wait().expect("wait for child");
+    let result = waiter.join().expect("waiter thread");
+
+    contention.expect("bring-up contends for the legacy lock");
+    assert!(
+        waiting,
+        "Barge must wait while the second process holds the legacy lock"
+    );
+    assert!(
+        calls_while_locked.is_empty(),
+        "Barge must not invoke colima before acquiring the legacy lock: {calls_while_locked:#?}"
+    );
     assert!(status.success(), "lock-holder child exited cleanly");
 
-    let (report, guard) = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Barge unblocked once legacy lock released")
-        .expect("ensure succeeds after lock release");
+    let (report, guard) = result.expect("ensure succeeds after lock release");
     assert!(!report.started);
     assert!(guard.is_locked());
-    waiter.join().expect("waiter thread");
 }
 
 #[cfg(target_os = "macos")]

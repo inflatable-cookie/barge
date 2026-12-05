@@ -1135,6 +1135,9 @@ fn short_budget_full_runs_first_full_sweep_before_timing_out() {
 
 #[test]
 fn ended_only_sweep_reclaims_lease_ending_during_final_later_wait_slice() {
+    use std::cell::Cell;
+    use std::time::Instant;
+
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
     let checkout = fixture._temp.path().join("wt-final-slice");
@@ -1169,8 +1172,34 @@ fn ended_only_sweep_reclaims_lease_ending_during_final_later_wait_slice() {
     let second_req = worker_request("dev", "proj-second", &checkout, false);
     let opts = LeaseAcquireOptions::new(Duration::from_millis(1200), Duration::from_millis(400));
 
-    let acquired = acquire_container_lease(Some(&fixture.barge), &runtime, &second_req, &opts)
-        .expect("final later wait slice reclaims newly ended lease before timing out");
+    let now = Cell::new(Instant::now());
+    let mut waits = Vec::new();
+    let acquired = super::acquire::acquire_with(
+        Some(&fixture.barge),
+        &runtime,
+        &second_req,
+        &opts,
+        &mut |_| {},
+        || now.get(),
+        |barge, attempt| {
+            waits.push(attempt.wait);
+            let mut probe = attempt.clone();
+            probe.wait = None;
+            let outcome = barge.container_lease(&probe)?;
+            now.set(now.get() + attempt.wait.unwrap_or_default());
+            Ok(outcome)
+        },
+    )
+    .expect("final later wait slice reclaims newly ended lease before timing out");
+    assert_eq!(
+        waits,
+        [
+            Some(opts.wait_slice),
+            Some(opts.wait_slice),
+            Some(opts.wait_slice),
+            None
+        ]
+    );
     assert!(matches!(
         acquired,
         LeaseAcquireOutcome::Leased(ref lease) if lease.project() == "proj-second"

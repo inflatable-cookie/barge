@@ -39,6 +39,42 @@ const PAIR_PATH: &str = "/v1/pair";
 const PAIR_PENDING_PATH: &str = "/v1/pair/pending";
 const CLIENTS_PATH: &str = "/v1/clients";
 
+#[cfg(feature = "testing")]
+thread_local! {
+    static COMPLETION_PEER: std::cell::Cell<Option<std::net::SocketAddr>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Let a loopback fixture complete ordinary HTTP requests within the test
+/// runner's budget, independently of the short production transport deadline.
+/// Applies only to the given loopback listener on the calling thread.
+#[cfg(feature = "testing")]
+pub fn with_loopback_completion<T>(peer: std::net::SocketAddr, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::net::SocketAddr>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMPLETION_PEER.set(self.0);
+        }
+    }
+
+    let _restore = Restore(COMPLETION_PEER.replace(peer.ip().is_loopback().then_some(peer)));
+    test()
+}
+
+fn short_request_timeout(_base: &str) -> Option<Duration> {
+    #[cfg(feature = "testing")]
+    if COMPLETION_PEER.get().is_some_and(|peer| {
+        _base
+            .strip_prefix("http://")
+            .and_then(|addr| addr.parse().ok())
+            == Some(peer)
+    }) {
+        return None;
+    }
+    Some(TIMEOUT)
+}
+
 struct AuthHeaders<'a> {
     client_id: Option<&'a str>,
     timestamp: String,
@@ -359,16 +395,16 @@ impl DaemonClient {
         schema: &str,
     ) -> Result<T> {
         let timeout = if verb == "upload" {
-            UPLOAD_TIMEOUT
+            Some(UPLOAD_TIMEOUT)
         } else {
-            TIMEOUT
+            short_request_timeout(&self.base)
         };
         let path = format!("{RUNS_PATH}/{verb}");
         let request = self
             .agent
             .post(&self.url(&path))
             .config()
-            .timeout_global(Some(timeout))
+            .timeout_global(timeout)
             .proxy(None)
             .max_redirects(0)
             .build();
@@ -385,7 +421,7 @@ impl DaemonClient {
             .agent
             .post(&self.url(&path))
             .config()
-            .timeout_global(Some(TIMEOUT))
+            .timeout_global(short_request_timeout(&self.base))
             .proxy(None)
             .max_redirects(0)
             .build();
@@ -511,7 +547,7 @@ impl DaemonClient {
             .get(&self.url(path))
             .config()
             .timeout_global(Some(timeout))
-            .timeout_recv_response(Some(TIMEOUT))
+            .timeout_recv_response(short_request_timeout(&self.base))
             .timeout_per_read(idle_timeout)
             .proxy(None)
             .max_redirects(0)
@@ -569,7 +605,7 @@ impl DaemonClient {
     }
 
     fn get(&self, path: &str, sign: bool) -> Result<(u16, String)> {
-        let mut request = self.agent.get(&self.url(path));
+        let mut request = self.ordinary_request(self.agent.get(&self.url(path)));
         if sign {
             request = self.apply_auth(request, "GET", path, b"")?;
         }
@@ -583,7 +619,16 @@ impl DaemonClient {
     }
 
     fn post(&self, path: &str, document: &impl Serialize, sign: bool) -> Result<(u16, String)> {
-        self.send_post(self.agent.post(&self.url(path)), path, document, sign)
+        let request = self.ordinary_request(self.agent.post(&self.url(path)));
+        self.send_post(request, path, document, sign)
+    }
+
+    fn ordinary_request<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        #[cfg(feature = "testing")]
+        if short_request_timeout(&self.base).is_none() {
+            return request.config().timeout_global(None).build();
+        }
+        request
     }
 
     fn send_post(
@@ -630,7 +675,8 @@ impl DaemonClient {
     }
 
     fn delete(&self, path: &str) -> Result<(u16, String)> {
-        let request = self.apply_auth(self.agent.delete(&self.url(path)), "DELETE", path, b"")?;
+        let request = self.ordinary_request(self.agent.delete(&self.url(path)));
+        let request = self.apply_auth(request, "DELETE", path, b"")?;
         let mut response = request.call().map_err(|error| self.unreachable(error))?;
         let status = response.status().as_u16();
         let body = response
@@ -878,6 +924,19 @@ mod tests {
     use std::thread;
 
     use crate::{POWER_REQUEST_SCHEMA, STATE_SCHEMA};
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn loopback_completion_applies_only_to_the_scoped_listener() {
+        let base = "http://127.0.0.1:1234";
+        let other = "http://127.0.0.1:5678";
+        assert_eq!(short_request_timeout(base), Some(TIMEOUT));
+        with_loopback_completion("127.0.0.1:1234".parse().unwrap(), || {
+            assert_eq!(short_request_timeout(base), None);
+            assert_eq!(short_request_timeout(other), Some(TIMEOUT));
+        });
+        assert_eq!(short_request_timeout(base), Some(TIMEOUT));
+    }
 
     #[test]
     fn start_receipt_advertises_keepalive_only_when_header_is_present() {

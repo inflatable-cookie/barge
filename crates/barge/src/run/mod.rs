@@ -1241,7 +1241,10 @@ impl Barge {
         let work_dir = resolve_cwd(&checkout, cwd.as_deref())?;
 
         let started_ms = self.core.clock.now_unix_ms();
-        let deadline = std::time::Instant::now()
+        let deadline = self
+            .core
+            .clock
+            .now_monotonic()
             .checked_add(request.budget)
             .ok_or_else(|| crate::Error::usage("run budget overflows local clock"))?;
         let mut failed_stage = None;
@@ -1298,12 +1301,11 @@ impl Barge {
     ) -> Result<RunOutcome> {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
-        use std::time::{Duration, Instant};
 
         let Some((program, args)) = argv.split_first() else {
             return Err(crate::Error::usage("command argv must not be empty"));
         };
-        if Instant::now() >= deadline {
+        if self.core.clock.now_monotonic() >= deadline {
             return Ok(RunOutcome::BudgetExpired);
         }
         let mut cmd = Command::new(program);
@@ -1322,7 +1324,7 @@ impl Barge {
             {
                 return Ok(exit_status_to_outcome(status));
             }
-            let now = Instant::now();
+            let now = self.core.clock.now_monotonic();
             if now >= deadline {
                 crate::os::kill_process_group(&mut child);
                 return Ok(RunOutcome::BudgetExpired);
