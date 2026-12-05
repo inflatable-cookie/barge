@@ -4,6 +4,7 @@ Barge is a small Rust workspace with one job per crate: `crates/barge` is the
 storage library, `crates/barge-cli` the thin `barge` binary over it,
 `crates/barge-machine` the machine registry, Wake-on-LAN and `barged` client,
 `crates/barge-containers` the container engine library,
+`crates/barge-gateway` the local DNS and HTTPS gateway library,
 `crates/barged` the machine daemon ([machines](machines.md)), and
 `apps/barge-app` the menu-bar app ([app](app.md)). Oxide links the storage
 library and works with nothing else installed. Other tools use the
@@ -155,6 +156,9 @@ entries separately, so doctor does not treat them as unknown.
 The [`run` module](runs.md) resolves platform requests, reserves remote
 machine capacity, exposes the validated `Barge::run_targets` view and defines
 the shared execution record.
+
+The standalone [container](#container-crate) and [gateway](#gateway-crate)
+crates have their own library surfaces.
 
 The names below are indicative; the implementation may adjust them where the
 code reads better, as long as the behaviour holds.
@@ -354,6 +358,12 @@ and serialize transitions, including when switching from an existing state
 store. The file store and Compose adapter work without a daemon, CLI or Barge
 account.
 
+## Gateway crate
+
+`crates/barge-gateway` provides shared host election, a control client and
+the DNS, HTTP, HTTPS and TCP listeners. It is independent of the storage crate.
+See [gateway](gateway.md) for the API, route ownership and private mode.
+
 ## Space policy
 
 - A volume's **reserve** triggers pruning, it doesn't stop work. Below it,
@@ -529,13 +539,10 @@ readiness and liveness policy remain above Barge's transport. Its
 `RemoteExecAdapter` keeps identity binding,
 `/proc` identity recheck, sentinel recovery and kernel signalling.
 
-**The DNS and HTTPS gateway** (Tom, 2026-12-05) belongs to Barge as the
-`barge-gateway` library: DNS for local names, the HTTP and WebSocket proxy,
-TLS, resolver setup, privileged port binding and the route table. One process
-per machine hosts it: Barge when installed, otherwise Effigy linking the same
-library. Any other caller registers routes with the running host. Effigy keeps
-its route policy and naming above the library. Until the crate exists, the
-gateway still runs from Effigy's own code.
+**The [DNS and HTTPS gateway](gateway.md)** (Tom, 2026-12-05) belongs to
+Barge. One process per machine will host it: Barge when installed, otherwise
+Effigy linking the same library. Other callers register routes with the
+running host. Effigy keeps its route policy and naming above the library.
 
 `barge_containers::transport` connects a Barge reservation to process execution,
 file staging and output collection on local hosts, Colima VMs and Colima
@@ -560,9 +567,9 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
-- **Gateway and service runs:** the `barge-gateway` crate, long-running
-  `barged` service runs with an authenticated tunnel, and Effigy's move onto
-  the library. Ownership is [above](#boundary-with-effigy).
+- **Gateway and service runs:** Barge hosting and privileged listener integration,
+  long-running `barged` service runs with an authenticated tunnel, and Effigy's
+  move onto the [gateway library](gateway.md).
 - **Shared container adoption:** Effigy integrates the completed
   [container mechanics](#container-crate) and removes its duplicate
   implementations. The ownership boundary is [above](#boundary-with-effigy).

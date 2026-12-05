@@ -7,6 +7,7 @@ Barge moves heavy, rebuildable developer data (build output, caches, scratch) of
 - [Resources and bindings](knowledge/resources.md)
 - [Machines](knowledge/machines.md)
 - [Container leases](knowledge/containers.md)
+- [Local gateway](knowledge/gateway.md)
 - [Platform runs](knowledge/runs.md)
 - [Barge app](knowledge/app.md)
 - [Consumption contract](knowledge/contracts/consumption.md)
