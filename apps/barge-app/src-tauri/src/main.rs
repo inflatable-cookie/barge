@@ -53,18 +53,27 @@ fn run() -> tauri::Result<()> {
             let pending_arc = Arc::clone(&pending_state.0);
             let app_handle = app.handle().clone();
             let notifier = notifications::MacOsPairNotifier::new(Arc::new(
-                move |machine_name, request_id, approve| {
-                    if let Ok(registry) = barge_machine::Registry::discover() {
-                        let _ = commands::machines::decide_pair_in(
+                move |machine_name, request_id, approve| match barge_machine::Registry::discover() {
+                    Ok(registry) => {
+                        if let Err(error) = commands::machines::decide_pair_in(
                             &registry,
                             &pending_arc,
                             machine_name,
                             request_id,
                             approve,
-                        );
-                        if let Ok(prompts) = pending_arc.lock().map(|store| store.snapshot()) {
-                            let _ = app_handle.emit("pending-pairs-changed", &prompts);
+                        ) {
+                            eprintln!("Barge could not decide pairing for {machine_name}: {error}");
                         }
+                        if let Ok(prompts) = pending_arc.lock().map(|store| store.snapshot()) {
+                            if let Err(error) = app_handle.emit("pending-pairs-changed", &prompts) {
+                                eprintln!("Barge could not emit pairing update: {error}");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Barge could not open machine registry for pairing action: {error}"
+                        );
                     }
                 },
             ));

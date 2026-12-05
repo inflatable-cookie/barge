@@ -45,8 +45,8 @@ import type { PairingState } from './PairDialog.svelte';
   let discovering = $state(false);
   let pollError = $state("");
   let error = $state("");
-  let working = $state("");
-  let actingPair = $state("");
+  const working = new SvelteSet<string>();
+  const actingPair = new SvelteSet<string>();
   const updatingPresence = new SvelteSet<string>();
 
   let addByAddressOpen = $state(false);
@@ -71,7 +71,7 @@ import type { PairingState } from './PairDialog.svelte';
 
   let confirm = $state<PendingConfirm | null>(null);
   let now = $state(Date.now());
-  let busy = $derived(working !== "");
+  let busy = $derived(working.size > 0);
   const describe = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -145,7 +145,7 @@ import type { PairingState } from './PairDialog.svelte';
   }
 
   async function perform(machine: string, offer: Offer) {
-    working = machine;
+    working.add(machine);
     machineEpoch += 1;
     try {
       // The shared state records the click here, so the card and the menu show
@@ -162,7 +162,7 @@ import type { PairingState } from './PairDialog.svelte';
           ? `Cancel could not be confirmed: ${describe(error_)}`
           : `${offerLabel(offer)} failed: ${describe(error_)}`;
     } finally {
-      working = "";
+      working.delete(machine);
       await refresh();
     }
   }
@@ -200,18 +200,20 @@ import type { PairingState } from './PairDialog.svelte';
     confirm = null;
     if (!asked) {return;}
     if (asked.kind === "remove") {
-      working = asked.name;
+      working.add(asked.name);
+      machineEpoch += 1;
       try {
         await api.removeMachine(asked.name);
         error = "";
       } catch (error_) {
         error = `Could not remove machine: ${describe(error_)}`;
       } finally {
-        working = "";
+        working.delete(asked.name);
         await refresh();
       }
     } else if (asked.kind === "revoke") {
-      working = asked.machine;
+      working.add(asked.machine);
+      machineEpoch += 1;
       try {
         await api.revokeClient(asked.machine, asked.client.id);
         error = "";
@@ -225,7 +227,7 @@ import type { PairingState } from './PairDialog.svelte';
       } catch (error_) {
         clientsError = `Could not revoke client: ${describe(error_)}`;
       } finally {
-        working = "";
+        working.delete(asked.machine);
       }
     } else {
       await perform(asked.name, asked.offer);
@@ -281,7 +283,7 @@ import type { PairingState } from './PairDialog.svelte';
 
   async function startPairing(input: PairStartInput) {
     const label = input.existing_name ?? input.name ?? input.address;
-    working = label;
+    working.add(label);
     error = "";
     try {
       const started = await api.startPair(input);
@@ -297,7 +299,7 @@ import type { PairingState } from './PairDialog.svelte';
     } catch (error_) {
       error = `Could not start pairing with ${label}: ${describe(error_)}`;
     } finally {
-      working = "";
+      working.delete(label);
     }
   }
 
@@ -395,7 +397,7 @@ import type { PairingState } from './PairDialog.svelte';
   }
 
   async function decidePair(prompt: PendingPairPrompt, approve: boolean) {
-    actingPair = prompt.request_id;
+    actingPair.add(prompt.request_id);
     try {
       if (approve) {
         await api.approvePair(prompt.machine_name, prompt.request_id);
@@ -407,7 +409,7 @@ import type { PairingState } from './PairDialog.svelte';
     } catch (error_) {
       error = `Could not ${approve ? "approve" : "deny"} pairing: ${describe(error_)}`;
     } finally {
-      actingPair = "";
+      actingPair.delete(prompt.request_id);
     }
   }
 
@@ -439,6 +441,9 @@ import type { PairingState } from './PairDialog.svelte';
       clearTimeout(pairTimer);
       clearInterval(clock);
       unlisten?.();
+      if (pairing?.status === "pending") {
+        void api.cancelPair(pairing.requestId).catch(() => {});
+      }
     };
   });
 </script>
@@ -471,7 +476,7 @@ import type { PairingState } from './PairDialog.svelte';
           <Button
             variant="secondary"
             size="sm"
-            disabled={actingPair === prompt.request_id}
+            disabled={actingPair.has(prompt.request_id)}
             onClick={() => void decidePair(prompt, false)}
           >
             Deny
@@ -479,7 +484,7 @@ import type { PairingState } from './PairDialog.svelte';
           <Button
             variant="primary"
             size="sm"
-            disabled={actingPair === prompt.request_id}
+            disabled={actingPair.has(prompt.request_id)}
             onClick={() => void decidePair(prompt, true)}
           >
             Approve
@@ -506,7 +511,7 @@ import type { PairingState } from './PairDialog.svelte';
           <MachineCard
             {machine}
             {now}
-            busy={working === machine.name}
+            busy={working.has(machine.name)}
             presencePending={updatingPresence.has(machine.name)}
             onPresenceChange={(allow) => void changePresence(machine.name, allow)}
             onOffer={(offer) => act(machine, offer)}

@@ -154,6 +154,7 @@ struct Entry {
     error: Option<String>,
     state: Option<State>,
     seen_at: Option<u64>,
+    last_poll_started_at: Option<u64>,
     action: Option<LastAction>,
     /// Set while a click is being sent: the state shows its wait at once.
     sending: bool,
@@ -171,6 +172,7 @@ impl Entry {
             error: None,
             state: None,
             seen_at: None,
+            last_poll_started_at: None,
             action: None,
             sending: false,
             replaced: None,
@@ -300,10 +302,14 @@ impl Observations {
                 None => Entry::unseen(poll.machine.clone(), poll.lan),
             };
             // A periodic poll can still be in flight when an action forces a refresh.
-            if entry.seen_at.is_some_and(|seen| seen > poll.started_at_ms) {
+            if entry
+                .last_poll_started_at
+                .is_some_and(|seen| seen > poll.started_at_ms)
+            {
                 self.entries.push(entry);
                 continue;
             }
+            entry.last_poll_started_at = Some(poll.started_at_ms);
             entry.machine = poll.machine;
             entry.lan = poll.lan;
             entry.path = poll.path;
@@ -334,6 +340,8 @@ impl Observations {
                 )
             }) {
                 entry.action = None;
+                entry.sending = false;
+                entry.replaced = None;
             }
             self.entries.push(entry);
         }
