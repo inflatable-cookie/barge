@@ -85,6 +85,44 @@ struct StageFailure {
     area: Option<AreaUse>,
 }
 
+/// What a run is waiting for between budget checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunWait {
+    Child,
+    Output,
+    Mirror,
+}
+
+/// A budget measured from the start of a run or subprocess on the same clock.
+#[derive(Clone, Copy)]
+struct RunBudget<'a> {
+    clock: &'a dyn Clock,
+    started: Instant,
+    limit: Duration,
+}
+
+impl<'a> RunBudget<'a> {
+    fn start(clock: &'a dyn Clock, limit: Duration) -> Self {
+        Self {
+            clock,
+            started: clock.now_monotonic(),
+            limit,
+        }
+    }
+
+    fn with_limit(self, limit: Duration) -> Self {
+        Self { limit, ..self }
+    }
+
+    fn remaining(self) -> Duration {
+        self.limit.saturating_sub(
+            self.clock
+                .now_monotonic()
+                .saturating_duration_since(self.started),
+        )
+    }
+}
+
 struct PipelineOutput {
     outcome: RunOutcome,
     failed_stage: Option<RunStage>,
@@ -1365,13 +1403,13 @@ impl RunManager {
             },
         );
         let total_budget = Duration::from_millis(request.budget_ms);
-        let budget_started = Instant::now();
+        let budget = RunBudget::start(self.clock.as_ref(), total_budget);
         let toolchain = match exec::check_toolchain(
             &checkout_dir,
             &work_dir,
             &request.command,
             &run_env,
-            total_budget,
+            budget,
             handle.cancel_flag(),
             toolchain_container.as_ref(),
         ) {
@@ -1397,7 +1435,7 @@ impl RunManager {
             }
         };
 
-        let remaining_budget = total_budget.saturating_sub(budget_started.elapsed());
+        let remaining_budget = budget.remaining();
         handle.push_event(
             self.clock.now_unix_ms(),
             RunStreamEventKind::Stage {
@@ -1409,7 +1447,7 @@ impl RunManager {
             &work_dir,
             &request.command,
             &run_env,
-            remaining_budget,
+            budget.with_limit(remaining_budget),
             handle.cancel_flag(),
             command_container.as_ref(),
             None,
@@ -1453,7 +1491,7 @@ impl RunManager {
         secrets: &[ResolvedSecret],
         prepared: &PreparedRun<'_>,
         redactor: &SecretRedactor,
-        started: Instant,
+        budget: RunBudget<'_>,
         handle: &Arc<RunHandle>,
     ) -> std::result::Result<(MaterializedSubmodules, bool), RunOutcome> {
         if request.submodules != Some(SubmoduleMode::Checkout) {
@@ -1466,7 +1504,6 @@ impl RunManager {
                 stage: RunStage::Preparing,
             },
         );
-        let total_budget = Duration::from_millis(request.budget_ms);
         let prepare_hosts = self.resolve_rewrite_hosts(request, RunPhase::Prepare);
         let relay_hook = request
             .git_relay_phases
@@ -1515,8 +1552,7 @@ impl RunManager {
             git_env: &sub_env,
             rewrite_hosts: &prepare_hosts,
             max_submodule_bytes: self.max_submodule_bytes,
-            started,
-            total_budget,
+            budget,
             cancelled: handle.cancel_flag(),
             redactor,
         });
@@ -1536,10 +1572,10 @@ impl RunManager {
         log_writer: &Arc<Mutex<Option<LogWriter>>>,
     ) -> PipelineOutput {
         let total_budget = Duration::from_millis(request.budget_ms);
-        let started = Instant::now();
+        let budget = RunBudget::start(self.clock.as_ref(), total_budget);
         let redactor = SecretRedactor::from_secrets(&secrets);
         let (materialized, prepared_stage_emitted, mut submodule_failure) = match self
-            .prepare_submodules(request, &secrets, &prepared, &redactor, started, handle)
+            .prepare_submodules(request, &secrets, &prepared, &redactor, budget, handle)
         {
             Ok((done, emitted)) => (done, emitted, None),
             Err(outcome) => {
@@ -1586,7 +1622,7 @@ impl RunManager {
                     RunStreamEventKind::Stage { stage },
                 );
             }
-            let remaining = total_budget.saturating_sub(started.elapsed());
+            let remaining = budget.remaining();
             if handle.cancel_flag().load(Ordering::SeqCst) {
                 return RunOutcome::Cancelled;
             }
@@ -1692,7 +1728,7 @@ impl RunManager {
                 &prepared.work_dir,
                 argv,
                 &phase_env,
-                remaining,
+                budget.with_limit(remaining),
                 handle.cancel_flag(),
                 container.as_ref(),
                 Some(redactor.clone()),

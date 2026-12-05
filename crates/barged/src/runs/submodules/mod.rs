@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use barge::{Area, Barge, ErrorKind, Hold, Mode};
 
@@ -21,7 +21,7 @@ use crate::runs::exec::HostEnv;
 use crate::runs::git::{self, mirror_dir};
 use crate::runs::git_credentials::SecretRedactor;
 use crate::runs::registry::RunRegistry;
-use crate::runs::{declare_area, ensure_adopted_root, MIRRORS_AREA};
+use crate::runs::{declare_area, ensure_adopted_root, RunBudget, RunWait, MIRRORS_AREA};
 
 use checkout::checkout_submodule;
 use fetch::fetch_into_mirror;
@@ -65,8 +65,7 @@ pub(super) struct MaterializeConfig<'a> {
     pub(super) git_env: &'a BTreeMap<String, String>,
     pub(super) rewrite_hosts: &'a [String],
     pub(super) max_submodule_bytes: u64,
-    pub(super) started: Instant,
-    pub(super) total_budget: Duration,
+    pub(super) budget: RunBudget<'a>,
     pub(super) cancelled: &'a Arc<AtomicBool>,
     pub(super) redactor: &'a SecretRedactor,
 }
@@ -111,7 +110,7 @@ fn check_budget(state: &MaterializeState<'_>) -> std::result::Result<(), Submodu
     {
         return Err(SubmoduleFailure::Cancelled);
     }
-    if state.cfg.started.elapsed() >= state.cfg.total_budget {
+    if state.cfg.budget.remaining().is_zero() {
         return Err(SubmoduleFailure::BudgetExpired);
     }
     Ok(())
@@ -119,14 +118,15 @@ fn check_budget(state: &MaterializeState<'_>) -> std::result::Result<(), Submodu
 
 fn sleep_for_hold_retry(state: &MaterializeState<'_>) -> std::result::Result<(), SubmoduleFailure> {
     check_budget(state)?;
-    let remaining = state
-        .cfg
-        .total_budget
-        .saturating_sub(state.cfg.started.elapsed());
+    let remaining = state.cfg.budget.remaining();
     if remaining.is_zero() {
         return Err(SubmoduleFailure::BudgetExpired);
     }
-    std::thread::sleep(remaining.min(MIRROR_HOLD_POLL_STEP));
+    state
+        .cfg
+        .budget
+        .clock
+        .wait_for_run(RunWait::Mirror, remaining.min(MIRROR_HOLD_POLL_STEP));
     check_budget(state)
 }
 
@@ -305,7 +305,7 @@ fn materialize_one(
 
 /// Ensure the bare mirror for `root_id` holds `oid` and that `state.held_mirrors`
 /// holds one `Mode::Shared` lock on it without blocking past `cancelled` /
-/// `total_budget` or deadlocking across concurrent runs.
+/// the budget or deadlocking across concurrent runs.
 fn ensure_mirror_has_commit(
     state: &mut MaterializeState<'_>,
     root_id: &str,
