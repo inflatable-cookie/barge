@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use barge::run::RunSource;
+use barge::run::{RunOwner, RunSource};
 use flate2::{read::GzEncoder, Compression};
 
 use crate::source_upload::{MAX_BUNDLE_BYTES, MAX_LEGACY_SOURCE_BYTES};
@@ -19,6 +19,28 @@ use crate::{Error, ErrorKind, Result};
 const PROBE_COMMITS: &str = "--max-count=128";
 // barged accepts a 64 MiB JSON body. Leave room for its envelope and base64.
 pub(super) const MAX_SOURCE_BYTES: usize = MAX_LEGACY_SOURCE_BYTES as usize;
+
+/// Describe the committed Git tree at HEAD of a checkout. The ordinary
+/// source transfer builder decides how to send the tree to the daemon.
+pub fn source_from_checkout(path: &Path) -> Result<(RunOwner, RunSource)> {
+    let checkout = PathBuf::from(git_text(
+        git_in(path).args(["rev-parse", "--show-toplevel"]),
+    )?);
+    let repo = git_text(git_in(&checkout).args(["config", "--get", "remote.origin.url"]))?;
+    let sha = git_text(git_in(&checkout).args(["rev-parse", "HEAD", "HEAD^{tree}"]))?;
+    let (base, tree) = sha
+        .split_once('\n')
+        .ok_or_else(|| Error::usage("cannot resolve HEAD and its tree"))?;
+    let source = RunSource {
+        repo,
+        base: base.to_owned(),
+        tree: tree.to_owned(),
+        archive: None,
+        bundle: None,
+        patch: None,
+    };
+    Ok((RunOwner::Checkout(checkout), source))
+}
 
 enum SourceKind {
     SuppliedBundle(PathBuf),

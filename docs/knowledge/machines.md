@@ -623,7 +623,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   the host's Git config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot), the shared v2 cache (`barged/shared-cache`), the v1
-  container Cargo home (`barged/cargo-home/shared`) and
+  container Cargo home (`barged/cargo-home/shared`),
+  [service workspaces](runs.md#service-runs) (`barged/service-builds`) and
   retained logs (`barged/logs`) live only in Barge areas on the configured
   registered volume (`runs.volume`), so they count against the volume's budget
   and never fall back to the internal drive.

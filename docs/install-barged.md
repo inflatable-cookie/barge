@@ -189,6 +189,12 @@ inside `runs` for the owner's account. The top-level `mode` controls network
 authentication. Set top-level `labels` to the strings callers can require,
 for example `"labels": ["xcode", "fast"]`.
 
+Set `runs.max_services` to the concurrent service capacity (default 2,
+0 disables services). Set `runs.max_service_ttl_s` to the maximum lease in
+seconds (default 86400). The ordinary lease is one hour or the configured
+maximum, whichever is shorter. See [service runs](knowledge/runs.md#service-runs)
+for the CLI, port binding and lease lifecycle.
+
 #### Managed Linux
 
 Use a dedicated volume mount and a fresh Barge root. On Bazzite use

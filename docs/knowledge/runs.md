@@ -654,6 +654,79 @@ managed service account needs the inhibitor actions in
 [the polkit rule](../install-barged.md#5-grant-exactly-the-three-power-actions)
 ([machines](machines.md#remote-runs)).
 
+## Service runs
+
+Use a service for a development process that should outlive the command that
+started it. The start command takes the machine name.
+
+```sh
+barge service start bazzite --port http=4173 --ttl 1h -- python3 -m http.server 4173
+barge service list bazzite
+barge service status bazzite SERVICE_ID
+barge service renew bazzite SERVICE_ID --ttl 30m
+barge service logs bazzite SERVICE_ID --follow
+barge service stop bazzite SERVICE_ID
+```
+
+Start syncs the current Git checkout's committed `HEAD` by default.
+`--request FILE` reads a [version 2 run request](#request-versions) for custom
+source, prepare, environment, submodules or secrets. CLI argv replaces the
+request's command. `--cwd` and `--image` override the corresponding request
+fields. Service execution uses the same places and credential relay.
+When the initiating client disconnects, further on-demand Git credentials are
+unavailable. The daemon's [run trust and execution limits](machines.md#remote-runs)
+also apply to services.
+
+A service occupies its own slot until cleanup completes. Each slot has one
+workspace on the run volume. Reusing a slot moves the old workspace to Barge
+trash and starts in a fresh directory. The workspaces are subject to the
+volume’s normal pruning policy.
+
+The lease starts when the daemon accepts the service, includes startup, and defaults to one hour
+subject to the [configured maximum](../install-barged.md#run-modes).
+Any trusted client can reset the lease from the time it renews. Expiry, stop,
+process exit or daemon shutdown ends the service. A restart cleans up any
+remaining service units and containers. On Linux, services take the same
+idle-sleep inhibitor as batch runs, regardless of user activity. The linger
+begins when the last batch run or service ends.
+
+In managed mode, each declared TCP port is published from the isolated
+container network to an ephemeral port on the daemon host's `127.0.0.1`.
+In workstation mode, Barge selects loopback ports and sets
+`BARGE_PORT_<UPPERCASE_NAME>` for each, plus `PORT` for one declared port.
+The host command must bind that port on `127.0.0.1`. A port name starts with an
+ASCII letter and may contain letters, digits and underscores. Names and
+container port numbers must be unique. The start command returns after the
+process launches and its addresses are available. Applications may still be
+initializing when the addresses appear.
+
+With `--json`, every command prints a versioned document. Log follow emits
+one document per chunk. The daemon combines redacted stdout and stderr into a
+rolling log of up to 1 MiB in its retained-log area. Tail and follow start
+with up to 16 KiB. A follower that falls behind the rolling log resumes from
+the oldest available byte. Follow ends when the service stops. Completed logs
+use the ordinary run log retention window. The final log digest covers only
+the retained bytes.
+
+Use a paired signature or an allowlisted Tailscale identity for these endpoints.
+
+| Method and path | Result |
+|---|---|
+| `POST /v1/services/start` | Accept a `barge.service-start/1` document with a v2 `run`, optional `ttl_s` and optional `ports`. Returns HTTP 202 and status. |
+| `GET /v1/services` | List live services and their capacity. |
+| `GET /v1/services/<id>` | Read status, including assigned ports and the outcome after cleanup. |
+| `POST /v1/services/<id>/renew` | Reset the lease with a `barge.service-renew/1` document and optional `ttl_s`. |
+| `POST /v1/services/<id>/stop` | Request teardown and return status. |
+| `GET /v1/services/<id>/logs` | Read the base64-encoded tail. |
+| `GET /v1/services/<id>/logs/follow` | Replay the tail and stream new bytes. |
+
+Clients that supply Git credentials attach the ordinary run event stream
+during startup. Poll service status for allocated addresses. Service status
+and capacity are additive in `GET /v1/state?runs=1` as `services` and
+`max_services`. Services stay listed through teardown.
+Terminal status is in memory and follows the run retention window while the
+daemon remains up. Retained log tails remain available across daemon restarts.
+
 ## Declared outputs
 
 A remote request can declare files to keep from its work tree. Each entry is

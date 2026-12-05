@@ -359,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn linger_starts_after_the_last_of_overlapping_work() {
+        let (awake, clock, held, _) = awake(600, 1_000);
+        let batch = awake.begin_run("batch");
+        let service = awake.begin_run("service");
+        assert_eq!(held.load(Ordering::SeqCst), 2);
+        drop(batch);
+        clock.advance(600_000);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(awake.keep_awake_until_unix_ms(), None);
+        drop(service);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(awake.keep_awake_until_unix_ms(), Some(1_201_000));
+    }
+
+    #[test]
     fn last_run_lock_is_held_until_linger_expires() {
         let (awake, clock, held, _) = awake(600, 1_000);
         drop(awake.begin_run("one"));

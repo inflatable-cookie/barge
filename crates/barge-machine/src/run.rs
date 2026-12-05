@@ -1,11 +1,15 @@
 //! Initiator-side orchestration for a leased machine.
 
 mod output;
+mod service;
 mod source;
 mod upload;
 mod wake;
 
-use std::path::PathBuf;
+pub use service::start_service;
+pub use source::source_from_checkout;
+
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -228,18 +232,8 @@ fn run(
         .map_err(|error| Error::usage(error.to_string()))?;
     let cwd =
         validate_cwd(request.cwd.as_deref()).map_err(|error| Error::usage(error.to_string()))?;
-    let resolved_secrets = if request.secrets.is_empty() {
-        Vec::new()
-    } else {
-        let config = SecretsConfig::read(lease.state_dir())?;
-        config.resolve_for_machine(
-            lease.machine(),
-            &request.secrets,
-            &SystemSecretResolver::default(),
-        )?
-    };
-    let git_relay_config = read_git_relay_policy(lease.state_dir(), lease.machine())
-        .map_err(|error| Error::new(ErrorKind::UnknownState, error.to_string()))?;
+    let (resolved_secrets, git_relay_config) =
+        resolve_remote_credentials(lease.state_dir(), lease.machine(), request)?;
 
     let mut result = initial_result(lease, request, cwd);
     if is_cancelled(cancelled) {
@@ -257,28 +251,8 @@ fn run(
         || {
             link.run(|client| {
                 client.state_with_runs().and_then(|state| {
-                    let sealing_public_key = state
-                        .sealing_public_key
-                        .as_deref()
-                        .map(parse_public_key)
-                        .transpose()?;
-                    let supports_cwd = state.run_capabilities.iter().any(|cap| cap == "cwd");
-                    let submodules_supported =
-                        state.run_capabilities.iter().any(|cap| cap == "submodules");
-                    let env_places_supported =
-                        state.run_capabilities.iter().any(|cap| cap == "env_places");
-                    let images_supported = state.run_capabilities.iter().any(|cap| cap == "images");
-                    let identity = RemoteIdentity {
-                        machine_id: state.machine_id,
-                        mode: state.mode,
-                        sealing_public_key,
-                        supports_cwd,
-                        submodules_supported,
-                        env_places_supported,
-                        images_supported,
-                        run_images: state.run_images,
-                    };
-                    Ok((state.power, (client.clone(), identity)))
+                    let power = state.power;
+                    Ok((power, (client.clone(), RemoteIdentity::from_state(state)?)))
                 })
             })
             .map(|reached| reached.value)
@@ -315,6 +289,23 @@ fn run(
         }
         result
     })
+}
+
+fn resolve_remote_credentials(
+    state_dir: &Path,
+    machine: &str,
+    request: &RunRequest,
+) -> Result<(Vec<ResolvedSecret>, Option<GitRelayPolicy>)> {
+    let resolved_secrets = if request.secrets.is_empty() {
+        Vec::new()
+    } else {
+        let config = SecretsConfig::read(state_dir)?;
+        config.resolve_for_machine(machine, &request.secrets, &SystemSecretResolver::default())?
+    };
+    let git_relay_config = read_git_relay_policy(state_dir, machine)
+        .map_err(|error| Error::new(ErrorKind::UnknownState, error.to_string()))?;
+
+    Ok((resolved_secrets, git_relay_config))
 }
 
 fn initial_result(lease: &MachineLease, request: &RunRequest, cwd: Option<String>) -> RunResult {
@@ -356,6 +347,30 @@ struct RemoteIdentity {
     env_places_supported: bool,
     images_supported: bool,
     run_images: Vec<String>,
+}
+
+impl RemoteIdentity {
+    fn from_state(state: crate::State) -> Result<Self> {
+        let sealing_public_key = state
+            .sealing_public_key
+            .as_deref()
+            .map(parse_public_key)
+            .transpose()?;
+        let supports_cwd = state.run_capabilities.iter().any(|cap| cap == "cwd");
+        let submodules_supported = state.run_capabilities.iter().any(|cap| cap == "submodules");
+        let env_places_supported = state.run_capabilities.iter().any(|cap| cap == "env_places");
+        let images_supported = state.run_capabilities.iter().any(|cap| cap == "images");
+        Ok(Self {
+            machine_id: state.machine_id,
+            mode: state.mode,
+            sealing_public_key,
+            supports_cwd,
+            submodules_supported,
+            env_places_supported,
+            images_supported,
+            run_images: state.run_images,
+        })
+    }
 }
 
 fn validate_env_place_defaults(request: &RunRequest) -> Result<()> {
@@ -433,21 +448,110 @@ fn execute_with_secrets(
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
 
-    if result.cwd.is_some() && !identity.supports_cwd {
-        return Ok(before_start(
-            result,
-            RunStage::Syncing,
-            Error::refused("remote daemon does not support cwd"),
-            cancelled,
+    let mut progress = SourceProgress {
+        waking_ms: result.waking_ms,
+        ..SourceProgress::default()
+    };
+    let prepared = prepare_start(
+        client,
+        SyncTarget {
+            machine: lease.machine(),
+            slot: Some(lease.slot()),
+        },
+        request,
+        &mut progress,
+        wake_window,
+        identity,
+        resolved_secrets,
+        git_relay_config,
+        events,
+        cancelled,
+    );
+    result.waking_ms = progress.waking_ms;
+    result.patch_digest = progress.patch_digest;
+    result.source_mode = progress.source_mode;
+    let PreparedStart {
+        mut start,
+        relay_policy,
+        secrets,
+    } = match prepared {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
+        Err(error) => return Ok(before_start(result, error.stage, error.error, cancelled)),
+    };
+
+    let request_digest = start.request_digest();
+    if let Err(error) = seal_start(&mut start, &request_digest, identity, secrets) {
+        return Ok(before_start(result, RunStage::Syncing, error, cancelled));
+    }
+
+    let mut active = ActiveRun::new(client, &start.request_id);
+    let keepalive = match client.start(&start) {
+        Ok(keepalive) => keepalive,
+        Err(error)
+            if error.not_sent()
+                || matches!(error.kind(), ErrorKind::Refused | ErrorKind::NotFound) =>
+        {
+            active.armed = false;
+            return Ok(before_start(result, RunStage::Syncing, error, cancelled));
+        }
+        // A lost receipt may still mean acceptance. Attach to the original ID.
+        Err(_) => false,
+    };
+
+    let relay = relay_policy.as_ref().and_then(|policy| {
+        relay_context(
+            &start.request_id,
+            &request_digest,
+            identity,
+            policy,
+            filler,
+            audit,
+        )
+    });
+
+    let timeout = Duration::from_millis(start.budget_ms).saturating_add(Duration::from_secs(120));
+    let remote = active.finish(timeout, keepalive, relay.as_ref(), events, cancelled);
+    active.armed = false;
+    let mut remote = remote?;
+    let path = format!("{LOG_PATH}{}", start.request_id);
+    if remote.log.location != path {
+        return Err(Error::new(
+            ErrorKind::UnknownState,
+            "daemon returned an unexpected run log location",
         ));
     }
+    remote.waking_ms = result.waking_ms;
+    if remote.source_mode.is_none() {
+        remote.source_mode = result.source_mode;
+    }
+    Ok(remote)
+}
+
+struct PreparedStart {
+    start: RunStartRequest,
+    relay_policy: Option<EffectiveGitRelay>,
+    secrets: Vec<ResolvedSecret>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_start(
+    client: &impl Transport,
+    target: SyncTarget<'_>,
+    request: &RunRequest,
+    progress: &mut SourceProgress,
+    wake_window: Option<WakeWindow<'_>>,
+    identity: &RemoteIdentity,
+    resolved_secrets: Vec<ResolvedSecret>,
+    git_relay_config: Option<&GitRelayPolicy>,
+    events: &mut dyn FnMut(RunEvent),
+    cancelled: Option<&AtomicBool>,
+) -> std::result::Result<Option<PreparedStart>, SyncError> {
+    if request.cwd.is_some() && !identity.supports_cwd {
+        return Err(Error::refused("remote daemon does not support cwd").into());
+    }
     if request.submodules.is_some() && !identity.submodules_supported {
-        return Ok(before_start(
-            result,
-            RunStage::Syncing,
-            Error::refused("remote daemon does not advertise submodule support"),
-            cancelled,
-        ));
+        return Err(Error::refused("remote daemon does not advertise submodule support").into());
     }
     if let Some(image) = &request.image {
         let refusal = if !identity.images_supported {
@@ -462,21 +566,13 @@ fn execute_with_secrets(
             None
         };
         if let Some(reason) = refusal {
-            return Ok(before_start(
-                result,
-                RunStage::Syncing,
-                Error::refused(reason),
-                cancelled,
-            ));
+            return Err(Error::refused(reason).into());
         }
     }
     if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
-        return Ok(before_start(
-            result,
-            RunStage::Syncing,
-            Error::refused("remote daemon does not advertise a sealing key for secrets"),
-            cancelled,
-        ));
+        return Err(
+            Error::refused("remote daemon does not advertise a sealing key for secrets").into(),
+        );
     }
     let effective_relay =
         EffectiveGitRelay::resolve(git_relay_config, identity.mode, &request.source.repo);
@@ -484,27 +580,23 @@ fn execute_with_secrets(
         && effective_relay.is_enabled()
         && identity.sealing_public_key.is_none()
     {
-        return Ok(before_start(
-            result,
-            RunStage::Syncing,
-            Error::refused("remote daemon does not advertise a sealing key for git_relay"),
-            cancelled,
-        ));
+        return Err(
+            Error::refused("remote daemon does not advertise a sealing key for git_relay").into(),
+        );
     }
 
     events(RunEvent::Stage(RunStage::Syncing));
-    let mut start = match sync(
+    let Some(mut start) = sync(
         client,
-        lease,
+        target,
         request,
-        &mut result,
+        progress,
         wake_window,
         events,
         cancelled,
-    ) {
-        Ok(Some(start)) => start,
-        Ok(None) => return Ok(early_result(result, RunOutcome::Cancelled)),
-        Err(error) => return Ok(before_start(result, error.stage, error.error, cancelled)),
+    )?
+    else {
+        return Ok(None);
     };
 
     if request.version == barge::run::RunVersion::V2 && identity.env_places_supported {
@@ -525,72 +617,48 @@ fn execute_with_secrets(
             start.git_relay_hosts = effective_relay.hosts.clone();
         }
     }
-    let request_digest = start.request_digest();
-    if !resolved_secrets.is_empty() {
-        if let Some(sealing_key) = identity.sealing_public_key {
-            let context = SealContext {
-                purpose: SEAL_PURPOSE_RUN_SECRETS,
-                run_id: &start.request_id,
-                machine_id: &identity.machine_id,
-                request_digest: &request_digest,
-            };
-            match seal_json(&sealing_key, &context, &resolved_secrets) {
-                Ok(sealed) => start.sealed_secrets = Some(sealed),
-                Err(error) => {
-                    return Ok(before_start(result, RunStage::Syncing, error, cancelled));
-                }
-            }
-        }
-    }
-    // Drop plaintext secrets immediately after sealing so they do not linger in memory.
-    drop(resolved_secrets);
+    Ok(Some(PreparedStart {
+        start,
+        relay_policy: relay_active.then_some(effective_relay),
+        secrets: resolved_secrets,
+    }))
+}
 
-    let mut active = ActiveRun::new(client, &start.request_id);
-    let keepalive = match client.start(&start) {
-        Ok(keepalive) => keepalive,
-        Err(error)
-            if error.not_sent()
-                || matches!(error.kind(), ErrorKind::Refused | ErrorKind::NotFound) =>
-        {
-            active.armed = false;
-            return Ok(before_start(result, RunStage::Syncing, error, cancelled));
-        }
-        // A lost receipt may still mean acceptance. Attach to the original ID.
-        Err(_) => false,
-    };
-
-    let relay = if relay_active {
-        identity
-            .sealing_public_key
-            .map(|sealing_public_key| RelayContext {
-                run_id: &start.request_id,
-                machine_id: &identity.machine_id,
-                request_digest: &request_digest,
-                sealing_public_key,
-                policy: &effective_relay,
-                filler,
-                audit,
-            })
-    } else {
-        None
-    };
-
-    let timeout = Duration::from_millis(start.budget_ms).saturating_add(Duration::from_secs(120));
-    let remote = active.finish(timeout, keepalive, relay.as_ref(), events, cancelled);
-    active.armed = false;
-    let mut remote = remote?;
-    let path = format!("{LOG_PATH}{}", start.request_id);
-    if remote.log.location != path {
-        return Err(Error::new(
-            ErrorKind::UnknownState,
-            "daemon returned an unexpected run log location",
-        ));
+fn seal_start(
+    start: &mut RunStartRequest,
+    digest: &str,
+    identity: &RemoteIdentity,
+    secrets: Vec<ResolvedSecret>,
+) -> Result<()> {
+    if let Some(sealing_key) = identity.sealing_public_key.filter(|_| !secrets.is_empty()) {
+        let context = SealContext {
+            purpose: SEAL_PURPOSE_RUN_SECRETS,
+            run_id: &start.request_id,
+            machine_id: &identity.machine_id,
+            request_digest: digest,
+        };
+        start.sealed_secrets = Some(seal_json(&sealing_key, &context, &secrets)?);
     }
-    remote.waking_ms = result.waking_ms;
-    if remote.source_mode.is_none() {
-        remote.source_mode = result.source_mode;
-    }
-    Ok(remote)
+    Ok(())
+}
+
+fn relay_context<'a>(
+    id: &'a str,
+    digest: &'a str,
+    identity: &'a RemoteIdentity,
+    policy: &'a EffectiveGitRelay,
+    filler: &'a dyn GitCredentialFiller,
+    audit: &'a dyn Fn(&str),
+) -> Option<RelayContext<'a>> {
+    Some(RelayContext {
+        run_id: id,
+        machine_id: &identity.machine_id,
+        request_digest: digest,
+        sealing_public_key: identity.sealing_public_key?,
+        policy,
+        filler,
+        audit,
+    })
 }
 
 fn machine_link(registry: &Registry, id: &str) -> Result<(Machine, MachineLink)> {
@@ -689,20 +757,36 @@ fn connect<T>(
         .map_err(|error| prestart_outcome(RunStage::Waking, error, cancelled))
 }
 
+#[derive(Default)]
+struct SourceProgress {
+    waking_ms: Option<u64>,
+    source_mode: Option<RunSourceMode>,
+    patch_digest: Option<String>,
+}
+
+struct SyncTarget<'a> {
+    machine: &'a str,
+    slot: Option<u32>,
+}
+
 fn sync(
     client: &impl Transport,
-    lease: &MachineLease,
+    target: SyncTarget<'_>,
     request: &RunRequest,
-    result: &mut RunResult,
+    progress: &mut SourceProgress,
     wake_window: Option<WakeWindow<'_>>,
     events: &mut dyn FnMut(RunEvent),
     cancelled: Option<&AtomicBool>,
 ) -> std::result::Result<Option<RunStartRequest>, SyncError> {
     let cwd =
         validate_cwd(request.cwd.as_deref()).map_err(|error| Error::usage(error.to_string()))?;
-    let budget_ms = millis(request.budget).filter(|ms| *ms > 0).ok_or_else(|| {
-        Error::usage("run budget must fit in Unix milliseconds and be at least 1 ms")
-    })?;
+    let budget_ms = if target.slot.is_some() {
+        millis(request.budget).filter(|ms| *ms > 0).ok_or_else(|| {
+            Error::usage("run budget must fit in Unix milliseconds and be at least 1 ms")
+        })?
+    } else {
+        0
+    };
     let id =
         auth::hex(&auth::random(16).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?);
     if matches!(request.owner, RunOwner::Worktree(_)) {
@@ -712,9 +796,9 @@ fn sync(
     let have_request = RunHaveRequest::new(&request.source.repo, source.commits.clone());
     let have = sync_request_with_wake_retry(
         client,
-        lease.machine(),
+        target.machine,
         wake_window,
-        &mut result.waking_ms,
+        &mut progress.waking_ms,
         events,
         cancelled,
         || client.have(&have_request),
@@ -734,13 +818,13 @@ fn sync(
     let mode = transfer
         .as_ref()
         .map_or(RunSourceMode::Bundle, |transfer| transfer.mode);
-    result.source_mode = Some(mode);
+    progress.source_mode = Some(mode);
     if let Some(transfer) = transfer {
         let receipt = sync_request_with_wake_retry(
             client,
-            lease.machine(),
+            target.machine,
             wake_window,
-            &mut result.waking_ms,
+            &mut progress.waking_ms,
             events,
             cancelled,
             || transfer.send(client),
@@ -752,7 +836,7 @@ fn sync(
             )
             .into());
         }
-        result.patch_digest = receipt.patch_digest;
+        progress.patch_digest = receipt.patch_digest;
         events(transfer.event);
     }
     Ok((!is_cancelled(cancelled)).then(|| {
@@ -764,7 +848,7 @@ fn sync(
             request.command.clone(),
             request.env.clone(),
             budget_ms,
-            lease.slot(),
+            target.slot.unwrap_or_default(),
             request.owner.clone(),
         );
         start.version = request.version;

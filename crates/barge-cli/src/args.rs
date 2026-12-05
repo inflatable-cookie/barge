@@ -75,6 +75,7 @@ pub(crate) struct Options {
     pub(crate) values: HashMap<String, String>,
     pub(crate) flags: Vec<String>,
     pub(crate) positionals: Vec<String>,
+    pub(crate) repeated: Vec<String>,
 }
 
 impl Options {
@@ -82,6 +83,15 @@ impl Options {
         arguments: &[String],
         value_flags: &[&str],
         flag_flags: &[&str],
+    ) -> Result<Self> {
+        Self::parse_repeated(arguments, value_flags, flag_flags, None)
+    }
+
+    pub(crate) fn parse_repeated(
+        arguments: &[String],
+        value_flags: &[&str],
+        flag_flags: &[&str],
+        repeat: Option<&str>,
     ) -> Result<Self> {
         let mut options = Self::default();
         let mut index = 0;
@@ -109,7 +119,7 @@ impl Options {
                 options.flags.push(name.to_string());
                 continue;
             }
-            if value_flags.contains(&name) {
+            if value_flags.contains(&name) || repeat == Some(name) {
                 let value = match inline {
                     Some(value) => value,
                     None => {
@@ -121,6 +131,10 @@ impl Options {
                         value
                     }
                 };
+                if repeat == Some(name) {
+                    options.repeated.push(value);
+                    continue;
+                }
                 if options.values.insert(name.to_string(), value).is_some() {
                     return Err(Error::usage(format!("--{name} was given twice")));
                 }

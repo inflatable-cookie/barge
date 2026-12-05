@@ -5,6 +5,8 @@
 //! pending power action, so a thread pool would add concurrency (and races)
 //! without adding anything.
 
+mod services;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -34,7 +36,7 @@ use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
 use crate::pairing::{PairDecisionError, PairStartError, PairingStore};
 use crate::runs::registry::StreamAttach;
-use crate::runs::{RetainedOutput, RunError, RunManager};
+use crate::runs::{LogChunk, RetainedOutput, RunError, RunManager};
 use crate::state::{DaemonState, LEGACY_CLIENT_ID};
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
 use crate::{
@@ -440,6 +442,7 @@ type Answer = std::result::Result<(u16, String), Refusal>;
 enum Handled {
     Json(u16, String),
     Stream(String, StreamAttach),
+    ServiceLogs(String, LogChunk),
     /// A retained output's bytes, sent as they are read.
     File(RetainedOutput),
 }
@@ -780,7 +783,7 @@ impl Daemon {
         }
 
         let max_body = if head.method == "POST"
-            && (path == "/v1/runs/start"
+            && (matches!(path, "/v1/runs/start" | "/v1/services/start")
                 || (path.starts_with("/v1/runs/") && path.ends_with("/git-credential")))
         {
             MAX_RUN_CONTROL_BODY
@@ -796,6 +799,10 @@ impl Daemon {
                 std::thread::spawn(move || {
                     stream_run_response(stream, runs, request_id, attach);
                 });
+            }
+            Ok(Handled::ServiceLogs(id, first)) => {
+                let runs = Arc::clone(&self.runs);
+                std::thread::spawn(move || services::stream_logs(stream, &runs, &id, first));
             }
             Ok(Handled::File(output)) => {
                 // A large output would stall the accept loop, so it streams on
@@ -867,7 +874,9 @@ impl Daemon {
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
         match self.dispatch(request, peer, surface)? {
             Handled::Json(status, body) => Ok((status, body)),
-            Handled::Stream(_, _) | Handled::File(_) => Ok((200, String::new())),
+            Handled::Stream(_, _) | Handled::ServiceLogs(_, _) | Handled::File(_) => {
+                Ok((200, String::new()))
+            }
         }
     }
 
@@ -967,7 +976,10 @@ impl Daemon {
             }
         }
 
-        if let Some(outcome) = self.dispatch_runs(method, &path, body) {
+        if let Some(outcome) = self
+            .dispatch_services(method, &path, body)
+            .or_else(|| self.dispatch_runs(method, &path, body))
+        {
             return outcome;
         }
 
@@ -1173,6 +1185,9 @@ impl Daemon {
                     "images".to_string(),
                 ];
                 state.run_images = self.runs.image_profiles().cloned().collect();
+                let services = self.runs.list_services().map_err(run_refusal)?;
+                state.max_services = Some(services.max_services);
+                state.services = services.services;
             }
         }
         if include_power {
@@ -1479,6 +1494,12 @@ impl Daemon {
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
         }
+        self.require_no_power_countdown()?;
+        let response = self.runs.start(document).map_err(run_refusal)?;
+        Ok((202, encode(&response)?))
+    }
+
+    fn require_no_power_countdown(&self) -> std::result::Result<(), Refusal> {
         // A countdown still running would sleep the machine under the run. That
         // includes one whose power call is in flight: it stays pending until the
         // call returns.
@@ -1495,8 +1516,7 @@ impl Daemon {
                 ),
             ));
         }
-        let response = self.runs.start(document).map_err(run_refusal)?;
-        Ok((202, encode(&response)?))
+        Ok(())
     }
 
     fn runs_cancel(&self, request_id: &str, body: &str) -> Answer {
@@ -1707,7 +1727,7 @@ fn stream_run_response(
     let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     if stream.write_all(header.as_bytes()).is_err() {
         if let StreamAttach::Live(guard) = attach {
-            guard.handle().cancel();
+            guard.handle().disconnect();
         }
         return;
     }
@@ -1750,19 +1770,19 @@ fn stream_run_response(
             let mut seq = 0u64;
             let mut last_sent = Instant::now();
             loop {
-                let (events, finished) = handle.read_events_from(cursor, STREAM_POLL);
+                let (events, next, finished) = handle.read_events_from(cursor, STREAM_POLL);
                 for mut event in events {
                     seq += 1;
                     event.seq = seq;
                     if !write_stream_event(&mut stream, &event) {
                         if !handle.is_finished() {
-                            handle.cancel();
+                            handle.disconnect();
                         }
                         return;
                     }
-                    cursor += 1;
                     last_sent = Instant::now();
                 }
+                cursor = next;
                 if finished {
                     let _ = stream.write_all(b"0\r\n\r\n");
                     let _ = stream.flush();
@@ -1778,13 +1798,13 @@ fn stream_run_response(
                         },
                     );
                     if !write_stream_event(&mut stream, &keepalive) {
-                        handle.cancel();
+                        handle.disconnect();
                         return;
                     }
                     last_sent = Instant::now();
                 }
                 if peer_disconnected(&stream) {
-                    handle.cancel();
+                    handle.disconnect();
                     return;
                 }
             }

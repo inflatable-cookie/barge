@@ -388,6 +388,26 @@ impl DaemonClient {
         self.decode(status, &body, CLIENT_REVOKED_SCHEMA)
     }
 
+    pub(crate) fn service_get<T: DeserializeOwned>(&self, path: &str, schema: &str) -> Result<T> {
+        let (status, body) = self.get(path, true)?;
+        self.decode(status, &body, schema)
+    }
+
+    pub(crate) fn service_post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        document: &impl Serialize,
+        schema: &str,
+    ) -> Result<T> {
+        let (status, body) = self.post(path, document, true)?;
+        self.decode(status, &body, schema)
+    }
+
+    pub(crate) fn service_log_stream(&self, path: &str) -> Result<impl Read + use<>> {
+        let response = self.run_response(path, None, None)?;
+        Ok(response.into_body().into_reader())
+    }
+
     pub(crate) fn run_post<T: DeserializeOwned>(
         &self,
         verb: &str,
@@ -473,7 +493,7 @@ impl DaemonClient {
         schema: &str,
         timeout: Duration,
     ) -> Result<T> {
-        let mut response = self.run_response(path, timeout, None)?;
+        let mut response = self.run_response(path, Some(timeout), None)?;
         // A retained log can exceed ureq's default 10 MiB convenience limit.
         let status = response.status().as_u16();
         let body = response
@@ -492,7 +512,7 @@ impl DaemonClient {
         idle_timeout: Option<Duration>,
         on_event: &mut dyn FnMut(crate::RunStreamEvent) -> Result<bool>,
     ) -> Result<()> {
-        let response = self.run_response(path, timeout, idle_timeout)?;
+        let response = self.run_response(path, Some(timeout), idle_timeout)?;
         let status = response.status().as_u16();
         let mut reader = BufReader::new(response.into_body().into_reader());
         let mut line = String::new();
@@ -520,7 +540,7 @@ impl DaemonClient {
     /// Fetch a retained output as raw bytes. The body is read by the caller, so
     /// a large file is never held in memory here.
     pub(crate) fn run_get_file(&self, path: &str) -> Result<RunFile> {
-        let response = self.run_response(path, OUTPUT_TIMEOUT, None)?;
+        let response = self.run_response(path, Some(OUTPUT_TIMEOUT), None)?;
         let length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
         let sha256 = header_text(&response, RUN_OUTPUT_SHA256_HEADER);
         let (Some(length), Some(sha256)) = (length, sha256) else {
@@ -539,14 +559,14 @@ impl DaemonClient {
     fn run_response(
         &self,
         path: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
         idle_timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let request = self
             .agent
             .get(&self.url(path))
             .config()
-            .timeout_global(Some(timeout))
+            .timeout_global(timeout)
             .timeout_recv_response(short_request_timeout(&self.base))
             .timeout_per_read(idle_timeout)
             .proxy(None)
