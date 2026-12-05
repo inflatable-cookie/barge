@@ -1,6 +1,6 @@
 # Machines
 
-Status: design outline approved by Tom, 2026-11-18. Build steps 1, 2, LAN authentication, discovery and pairing, `barged` serving the LAN and the tailnet together ([networks](#networks-and-listeners)), and the Mac menu-bar app's machine routes are complete; the Decky plugin `0.5.0` presence-hold release awaits live verification on the Steam Deck.
+Status: design outline approved by Tom, 2026-11-18. Build steps 1, 2, LAN authentication, discovery and pairing, `barged` serving the LAN and the tailnet together ([networks](#networks-and-listeners)), and the Mac menu-bar app's machine routes are complete; the Decky plugin `0.5.0` presence hold was verified live on the Steam Deck on 2026-12-05 (Remote Play from bazzite; `streaming_client` detected only during the stream; hold shown as `presence_hold {client: "Steam Deck", reason: "streaming"}`; released on the plugin's next tick after the stream ended).
 
 Barge manages the machines it distributes resources across. The first is a
 Linux PC: wake it, see its state, and sleep, restart or shut it down. This
@@ -501,7 +501,10 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
 - **macOS helper:** as an explicit platform exception (since public macOS
   APIs offer no unprivileged, zero-TCC push equivalent to `AddUserActiveWatch`
   or `InhibitorAdded`/`InhibitorRemoved` and no private SPIs or Input
-  Monitoring prompts are used), on macOS it combines event-driven listeners
+  Monitoring prompts are used), on macOS it pumps `CFRunLoop` on the main
+  thread (required for CoreFoundation to deliver Distributed and Darwin
+  notifications) while running `PresenceMonitor` on a worker thread. It
+  combines event-driven listeners
   for distributed session/lock notifications (`com.apple.screenIsLocked`/
   `screenIsUnlocked`, screensaver, and session switch notifications),
   Darwin console-ownership notifications (`GUIConsoleSessionChanged`/
@@ -516,6 +519,13 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   15-second interval when returning from idle or when a display assertion
   drops; the presence file itself is still written only on state transitions
   and the 5-minute heartbeat.
+- **Verified desktop matrix (2026-12-05, Tart VMs):**
+  - **GNOME (Wayland):** `Mutter IdleMonitor` + `logind` and `GNOME SessionManager`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, SDL2 `zwp_idle_inhibit` (`source: "inhibitor"`), lock/unlock, and failover to `logind IdleHint` when `gnome-shell` stops.
+  - **KDE Plasma (Wayland):** `Wayland ext-idle-notify-v1` + `logind` and `KDE PowerDevil`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, `org.freedesktop.ScreenSaver.Inhibit` via PowerDevil (`source: "inhibitor"`, after PowerDevil's ~5-second enforcement debounce), SDL2 `zwp_idle_inhibit`, lock/unlock, PowerDevil restart clearing stale inhibitions, and failover to `logind IdleHint` when `kwin_wayland` exits.
+  - **Sway (wlroots Wayland):** `Wayland ext-idle-notify-v1` + `logind`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, SDL2 `zwp_idle_inhibit` (`source: "idle_monitor"`), and failover to `logind IdleHint` when `sway` exits. Caveat: `swaylock` / `loginctl lock-session` does not set logind `LockedHint` unless the locker is configured to call `SetLockedHint`.
+  - **Xfce (X11/Xorg):** `X11 XSync IDLETIME` + `logind`; verified input, 5-minute idle, `systemd-inhibit --what=idle`, and failover to `logind IdleHint` when `Xorg` exits. Caveats: Xfce does not activate `graphical-session.target` by default (import `DISPLAY`/`XAUTHORITY` and start the unit from session autostart), `xfce4-screensaver` owns `org.xfce.ScreenSaver` rather than `org.freedesktop.ScreenSaver` and is not queried for inhibit state, and `loginctl lock-session` does not set logind `LockedHint`.
+  - **Managed macOS (Tahoe 26.6.2):** verified CoreGraphics idle past 5 minutes, VNC HID input, `caffeinate -d` and IOKit `PreventUserIdleDisplaySleep` display assertions (`source: "inhibitor"`), screen lock/unlock, fast user switch off-console (`idle`, `source: "logind"`), and managed `barged` reporting `user_active` with `user_active_via: "presence_file"`.
+  - **Suspend/resume in VMs:** Tart Linux guests lack RTC wake alarms (`rtcwake` returns `EINVAL`) and Tart macOS guests reject `pmset sleepnow` (`0xe00002e2`); resume grace remains covered by unit tests and live `bazzite` wake.
 - **`barged` reader:** when `presence` is set, `barged` ignores its own
   session bus and reads all non-dot `*.json` files in `presence.dir`. Files
   with `now - refreshed_at_unix_ms <= max_age_s * 1000` are fresh; any fresh
