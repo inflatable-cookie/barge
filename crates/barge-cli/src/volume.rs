@@ -72,10 +72,8 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             let volume = barge.register_volume(registration)?;
             let state = volume.state()?;
             if options.flag("import-layout") {
-                if let Err(error) = barge.import_volume_layout(&name) {
-                    eprintln!("barge: volume {name} registered, but layout import failed: {error}");
-                }
-            } else if barge.has_unimported_volume_layout(&name)? {
+                barge.import_volume_layout(&name)?;
+            } else if !json && barge.has_unimported_volume_layout(&name)? {
                 eprintln!("barge: volume {name} has a layout record; register with --import-layout to import it");
             }
             if json {

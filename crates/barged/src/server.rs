@@ -1310,9 +1310,9 @@ impl Daemon {
                 ),
             ));
         }
-        self.runs.release_linger_for_power_action();
         match self.controller.request(document.action, document.delay_s) {
             Ok(pending) => {
+                self.runs.release_linger_for_power_action();
                 eprintln!(
                     "barged: {} accepted from {} ({}), fires at {}",
                     pending.action.as_str(),

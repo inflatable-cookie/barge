@@ -607,6 +607,8 @@ struct MoveLocks {
 /// rollback can undo every step in reverse.
 #[derive(Default)]
 struct MoveChanges<'a> {
+    created_directory: bool,
+    renamed: bool,
     bindings: Vec<&'a MoveBinding>,
     links: Vec<&'a UnrecordedLink>,
 }
@@ -796,9 +798,11 @@ impl Barge {
                 .mode(0o700)
                 .create(directory)
                 .map_err(|e| Error::io("cannot create class folder", directory, &e))?;
+            changes.created_directory = true;
         }
         crate::os::rename_no_replace(&plan.source, &plan.destination)
             .map_err(|e| Error::io("cannot rename", &plan.source, &e))?;
+        changes.renamed = true;
         for binding in &plan.bindings {
             fail_injected_binding()?;
             let Observed::Link {
@@ -857,6 +861,17 @@ impl Barge {
         error: &Error,
     ) -> Result<String> {
         let mut failures = Vec::new();
+        if !changes.renamed {
+            if changes.created_directory {
+                if let Some(directory) = &plan.create_directory {
+                    let _ = fs::remove_dir(directory);
+                }
+            }
+            return Ok(format!(
+                "data was not moved and remains at {}",
+                plan.source.display()
+            ));
+        }
         if let Err(e) = crate::os::rename_no_replace(&plan.destination, &plan.source) {
             // The source name was occupied or the filesystem refused recovery.
             // The data therefore stays at the destination, and every link is

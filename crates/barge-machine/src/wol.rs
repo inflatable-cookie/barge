@@ -193,10 +193,6 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
             )
         })? {
             Some(status) => {
-                eprintln!(
-                    "barge: wake command for {:?} exited with {status}",
-                    machine.name()
-                );
                 if !status.success() {
                     return Err(Error::new(
                         ErrorKind::Io,
@@ -206,7 +202,14 @@ pub fn wake_configured(machine: &Machine, sender: &impl DatagramSender) -> Resul
                 }
                 return Ok(WakeResult::Command);
             }
-            None if Instant::now() >= deadline => return Ok(WakeResult::Command),
+            None if Instant::now() >= deadline => {
+                let _ = std::thread::Builder::new()
+                    .name("barge-wake-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return Ok(WakeResult::Command);
+            }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     }

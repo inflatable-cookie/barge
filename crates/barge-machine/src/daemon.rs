@@ -70,6 +70,8 @@ fn build_agent(connect_timeout: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .timeout_connect(connect_timeout)
+        .proxy(None)
+        .max_redirects(0)
         // Status codes are the protocol's, not the transport's: the daemon's
         // error document explains a refusal.
         .http_status_as_error(false)

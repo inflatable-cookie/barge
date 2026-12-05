@@ -413,10 +413,17 @@ fn delete_claimed(claim: Claimed, report: &mut SweepReport) -> Result<()> {
     let Claimed { tree, path } = claim;
     let claimed_path = tree.path().to_path_buf();
     match tree.remove() {
-        Ok(removed) => {
+        Ok(removed) if removed.removed => {
             report.deleted.push(SweptRoot {
                 path,
                 bytes: removed.bytes,
+            });
+            Ok(())
+        }
+        Ok(removed) => {
+            report.kept.push(SkippedRoot {
+                path: claimed_path,
+                reason: stayed_reason(&removed),
             });
             Ok(())
         }

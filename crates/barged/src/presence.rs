@@ -49,7 +49,6 @@ pub enum PresenceState {
 
 /// On-disk `barge.presence/1` document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PresenceDocument {
     pub schema: String,
     pub state: PresenceState,
@@ -1057,6 +1056,7 @@ mod linux {
                                 message.body().deserialize::<(String, String, String)>()
                             {
                                 if name == MUTTER_IDLE_BUS {
+                                    source.lock_watches().clear();
                                     let _ = tx.send(PresenceEvent::IdleMonitorAvailable(
                                         !new_owner.is_empty(),
                                     ));

@@ -383,12 +383,7 @@ impl Observations {
     }
 
     pub fn snapshot(&self, now: u64) -> Vec<MachineView> {
-        let mut views: Vec<_> = self.entries.iter().map(|entry| entry.view(now)).collect();
-        let targets = barge::Barge::open_read_only()
-            .ok()
-            .and_then(|barge| barge.run_targets().ok().flatten());
-        enrich_targets(&mut views, targets.as_ref());
-        views
+        self.entries.iter().map(|entry| entry.view(now)).collect()
     }
 
     /// Whether any machine is waiting on an action, so it should be polled fast.
@@ -403,6 +398,15 @@ impl Observations {
             .iter_mut()
             .find(|entry| entry.machine.name() == name)
     }
+}
+
+/// Best-effort enrichment of window machine views from the account's
+/// `run-targets.json` (called outside the `Observations` lock).
+pub fn enrich_from_account(views: &mut [MachineView]) {
+    let targets = barge::Barge::open_read_only()
+        .ok()
+        .and_then(|barge| barge.run_targets().ok().flatten());
+    enrich_targets(views, targets.as_ref());
 }
 
 fn enrich_targets(views: &mut [MachineView], targets: Option<&barge::run::RunTargetsView>) {

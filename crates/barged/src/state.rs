@@ -336,12 +336,19 @@ impl StateLock {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: `file` owns a valid descriptor for this process lock.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
+            loop {
+                // SAFETY: `file` owns a valid descriptor for this process lock.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err(Error::new(format!(
                     "cannot lock {}: {}",
                     path.display(),
-                    io::Error::last_os_error()
+                    error
                 )));
             }
         }

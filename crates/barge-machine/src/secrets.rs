@@ -546,6 +546,15 @@ impl GitCredentialFiller for SystemGitCredentialFiller {
         host: &str,
         path: Option<&str>,
     ) -> Result<Option<RelayedGitCredential>> {
+        let has_control = |s: &str| s.contains(['\n', '\r', '\0']);
+        if protocol.is_empty()
+            || host.is_empty()
+            || has_control(protocol)
+            || has_control(host)
+            || path.is_some_and(has_control)
+        {
+            return Ok(None);
+        }
         let mut stdin = format!("protocol={protocol}\nhost={host}\n");
         if let Some(path) = path.filter(|p| !p.is_empty()) {
             stdin.push_str(&format!("path={path}\n"));
@@ -584,6 +593,22 @@ pub fn parse_git_credential_fill(bytes: &[u8]) -> Option<RelayedGitCredential> {
     Some(RelayedGitCredential { username, password })
 }
 
+fn kill_child_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            if pid > 0 {
+                // SAFETY: `child` was spawned with `process_group(0)` and has
+                // not yet been reaped, so `-pid` targets only its process group.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 fn run_bounded_command(
     program: &str,
     args: &[String],
@@ -600,6 +625,11 @@ fn run_bounded_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|error| format!("cannot run {program:?}: {error}"))?;
@@ -627,7 +657,7 @@ fn run_bounded_command(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_child_group(&mut child);
                     let _ = child.wait();
                     let _ = reader.join();
                     return Err(format!(
@@ -638,7 +668,7 @@ fn run_bounded_command(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(error) => {
-                let _ = child.kill();
+                kill_child_group(&mut child);
                 let _ = child.wait();
                 let _ = reader.join();
                 return Err(format!("cannot wait for {program:?}: {error}"));

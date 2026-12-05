@@ -74,6 +74,7 @@
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const changed = () => applyTheme();
     media.addEventListener("change", changed);
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     if ("__TAURI_INTERNALS__" in window) {
       void listen<string>("show-view", (event) => {
@@ -82,7 +83,11 @@
           visit += 1;
         }
       }).then((dispose) => {
-        unlisten = dispose;
+        if (disposed) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
       });
     }
     void api
@@ -96,6 +101,7 @@
         settingsError = `Could not load settings: ${describe(reason)}`;
       });
     return () => {
+      disposed = true;
       media.removeEventListener("change", changed);
       unlisten?.();
     };

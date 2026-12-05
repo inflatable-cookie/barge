@@ -37,7 +37,7 @@ export interface AppApi {
 }
 
 export interface DoctorStatus { observation: { findings: number; observed_at_unix_ms: number } | null; error: string | null }
-export type PowerAction = "sleep" | "restart" | "shutdown";
+export type PowerAction = "sleep" | "restart" | "shutdown" | "unknown";
 /** The states `machine_state.rs` returns; the window words them, the menu words them the same way. */
 export type Phase =
   | "offline"

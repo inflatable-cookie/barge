@@ -34,9 +34,21 @@ export function stateLabel(status: MachineStatus, now: number): string {
     case "did_not_wake": return "Didn't wake";
     case "still_on": return "Still on";
     case "restarting": return "Restarting…";
-    case "going_down": return status.action === "shutdown" ? "Shutting down…" : "Going to sleep…";
+    case "going_down":
+      return status.action === "shutdown"
+        ? "Shutting down…"
+        : status.action === "unknown"
+          ? "Power action in progress…"
+          : "Going to sleep…";
     case "pending": {
-      const verb = status.action === "restart" ? "Restarting" : status.action === "shutdown" ? "Shutting down" : "Sleeping";
+      const verb =
+        status.action === "restart"
+          ? "Restarting"
+          : status.action === "shutdown"
+            ? "Shutting down"
+            : status.action === "unknown"
+              ? "Power action"
+              : "Sleeping";
       const seconds = status.deadline_unix_ms === null ? 0 : countdownSeconds(status.deadline_unix_ms, now);
       return `${verb} in ${seconds} s`;
     }

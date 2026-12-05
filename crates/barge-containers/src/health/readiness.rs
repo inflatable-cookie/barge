@@ -213,16 +213,20 @@ fn remaining_budget(budget: ReadinessBudget, started: Instant) -> Option<Duratio
 
 /// Sleep for `duration`, returning `true` early if `cancel` fires.
 fn pause(duration: Duration, cancel: &dyn Fn() -> bool) -> bool {
-    let until = Instant::now() + duration;
+    let until = Instant::now().checked_add(duration);
     loop {
         if cancel() {
             return true;
         }
-        let Some(left) = until
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-        else {
-            return false;
+        let left = match until {
+            Some(until) => match until
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+            {
+                Some(left) => left,
+                None => return false,
+            },
+            None => CANCEL_CHECK,
         };
         thread::sleep(left.min(CANCEL_CHECK));
     }

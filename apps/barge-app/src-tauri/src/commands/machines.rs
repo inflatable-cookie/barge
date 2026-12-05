@@ -96,10 +96,12 @@ pub async fn machines_discover(
 /// The machines as they stand now: state is recomputed at the current time, so
 /// a countdown or a timeout moves without waiting for the next poll.
 pub fn snapshot(observations: &Mutex<Observations>) -> Result<Vec<MachineView>, String> {
-    observations
+    let mut views = observations
         .lock()
         .map(|observations| observations.snapshot(now_ms()))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    machines::enrich_from_account(&mut views);
+    Ok(views)
 }
 
 #[derive(Deserialize)]
@@ -345,11 +347,11 @@ pub fn pair_poll_in(
             })
         }
         PairStatus::Approved => {
-            remove_session(sessions, request_id);
             let client_id = status
                 .client_id
                 .ok_or_else(|| "Daemon approved pairing without a client ID".to_string())?;
             let saved_name = complete_pairing(registry, &session, &base, &client_id)?;
+            remove_session(sessions, request_id);
             machines::ensure_registry(registry, observations)?;
             Ok(PairPollView {
                 status: "approved",
@@ -719,11 +721,15 @@ pub async fn machines_begin(
         let Some(operation) = Operation::parse(&operation) else {
             return Err("Unknown machine action".into());
         };
-        let mut store = observations.lock().map_err(|error| error.to_string())?;
-        if let Some(clicked) = operation.clicked(now_ms()) {
-            store.begin(&name, clicked);
-        }
-        Ok(store.snapshot(now_ms()))
+        let mut views = {
+            let mut store = observations.lock().map_err(|error| error.to_string())?;
+            if let Some(clicked) = operation.clicked(now_ms()) {
+                store.begin(&name, clicked);
+            }
+            store.snapshot(now_ms())
+        };
+        machines::enrich_from_account(&mut views);
+        Ok(views)
     })
     .await
 }

@@ -44,6 +44,12 @@ impl Colima {
         profile: &str,
         repo_root: &Path,
     ) -> Vec<String> {
+        if self
+            .require_managed(profile, "inspect VirtioFS handles")
+            .is_err()
+        {
+            return Vec::new();
+        }
         let Some(disk) = self.profile_disk(profile) else {
             return Vec::new();
         };

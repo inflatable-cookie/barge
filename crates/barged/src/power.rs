@@ -553,12 +553,21 @@ impl PowerController {
     }
 }
 
+#[cfg(target_os = "linux")]
+const MAX_NOTICE_LOG: usize = 1024;
+
+#[cfg(target_os = "linux")]
+struct NoticeLog {
+    offset: usize,
+    entries: Vec<Notice>,
+}
+
 /// logind's notices and the daemon's barrier, in one ordered log per process. The
 /// subscription that fills it is made once and replaced only when its stream
 /// ends.
 #[cfg(target_os = "linux")]
 struct Notices {
-    log: Mutex<Vec<Notice>>,
+    log: Mutex<NoticeLog>,
     /// Signalled when a notice or a barrier is recorded, or the stream ends.
     changed: Condvar,
     /// Set when the stream ends. Notices from a lost subscription cannot be
@@ -585,14 +594,20 @@ const LOGIND_MANAGER: &str = "org.freedesktop.login1.Manager";
 
 #[cfg(target_os = "linux")]
 impl Notices {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Notice>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, NoticeLog> {
         self.log
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn record(&self, notice: Notice) {
-        self.lock().push(notice);
+        let mut log = self.lock();
+        log.entries.push(notice);
+        if log.entries.len() > MAX_NOTICE_LOG {
+            let drop_count = MAX_NOTICE_LOG / 2;
+            log.entries.drain(..drop_count);
+            log.offset = log.offset.saturating_add(drop_count);
+        }
         self.changed.notify_all();
     }
 
@@ -661,8 +676,8 @@ impl Notices {
         let deadline = Instant::now() + BARRIER_TIMEOUT;
         let mut log = self.lock();
         loop {
-            if let Some(base) = boundary(&log, serial) {
-                return Ok(base);
+            if let Some(base) = boundary(&log.entries, serial) {
+                return Ok(log.offset.saturating_add(base));
             }
             if self.lost.load(Ordering::SeqCst) {
                 return Err(Error::new("the logind notice stream has ended"));
@@ -683,7 +698,8 @@ impl Notices {
 
     /// The notices for `action` from `base` on, in arrival order.
     fn since(&self, action: PowerActionKind, base: usize) -> Vec<bool> {
-        notices_since(&self.lock(), base, action)
+        let log = self.lock();
+        notices_since(&log.entries, base.saturating_sub(log.offset), action)
     }
 }
 
@@ -747,7 +763,10 @@ fn subscribe() -> Result<Arc<Notices>> {
     }
     let messages = zbus::blocking::MessageIterator::from(&connection);
     let notices = Arc::new(Notices {
-        log: Mutex::new(Vec::new()),
+        log: Mutex::new(NoticeLog {
+            offset: 0,
+            entries: Vec::new(),
+        }),
         changed: Condvar::new(),
         lost: AtomicBool::new(false),
         connection,

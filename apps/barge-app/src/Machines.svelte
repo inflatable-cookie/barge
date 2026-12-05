@@ -413,7 +413,11 @@
       void listen<PendingPairPrompt[]>("pending-pairs-changed", (event) => {
         pendingPairs = event.payload;
       }).then((dispose) => {
-        unlisten = dispose;
+        if (!mounted) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
       });
     }
     // The snapshot is local and fast, so the registered machines show before

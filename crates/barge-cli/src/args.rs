@@ -88,6 +88,12 @@ impl Options {
         while index < arguments.len() {
             let argument = &arguments[index];
             index += 1;
+            if argument == "--" {
+                options
+                    .positionals
+                    .extend(arguments[index..].iter().cloned());
+                break;
+            }
             let Some(rest) = argument.strip_prefix("--") else {
                 options.positionals.push(argument.clone());
                 continue;
