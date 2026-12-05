@@ -110,24 +110,25 @@ impl PresenceClock for MonotonicSystemClock {
     }
 }
 
-/// Desktop-specific idle and inhibitor source behind one small trait so other
-/// desktops (KDE, wlroots, X11, macOS) can be added without changing the presence
-/// file format or core state machine.
-pub trait PresenceSource: Send + Sync {
-    /// Arm or verify the idle-threshold watch (for example Mutter's
-    /// `AddIdleWatch`). If this fails, the monitor falls back to logind or
-    /// session lock state even when `idle_time_ms` can still be queried.
+/// Desktop idle thresholds and optional input counter.
+pub trait IdleSource: Send + Sync {
+    /// Arm or verify the idle-threshold watch.
     fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()>;
 
-    /// Current input idle time in milliseconds, or `None` when the desktop idle
-    /// monitor is unavailable (falling back to logind per barge#176).
+    /// Current input idle time in milliseconds, when the counter is readable.
     fn idle_time_ms(&self) -> Option<u64>;
 
-    /// Arm the one-shot watch for the next user-input activity event.
-    fn arm_user_active_watch(&self) -> Result<()>;
+    /// Whether the source supplies threshold transitions without a counter.
+    fn threshold_events_only(&self) -> bool {
+        false
+    }
 
-    /// Whether an active idle inhibitor (desktop session manager, user
-    /// logind `idle` block inhibitor, or macOS display assertion) is held.
+    /// Arm the watch for the next user-activity event.
+    fn arm_user_active_watch(&self) -> Result<()>;
+}
+
+/// Idle inhibitors reported by the desktop or system.
+pub trait InhibitorSource: Send + Sync {
     fn is_idle_inhibited(&self) -> bool;
 }
 
@@ -296,11 +297,24 @@ pub fn write_presence_atomic(path: &Path, document: &PresenceDocument) -> Result
     })
 }
 
+fn remove_presence_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::new(format!(
+            "cannot remove presence file {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
 /// Stateful event-driven presence monitor that writes `output` only on
 /// state transitions and liveness heartbeats.
 pub struct PresenceMonitor {
     output: PathBuf,
-    source: Arc<dyn PresenceSource>,
+    idle: Option<Arc<dyn IdleSource>>,
+    inhibitors: Arc<dyn InhibitorSource>,
+    logind_idle_hint: Option<bool>,
     clock: Arc<dyn PresenceClock>,
     heartbeat_interval: Duration,
     refresh_interval: Option<Duration>,
@@ -333,12 +347,15 @@ impl PresenceMonitor {
     /// Create a monitor writing to `output`.
     pub fn new(
         output: impl Into<PathBuf>,
-        source: Arc<dyn PresenceSource>,
+        idle: Option<Arc<dyn IdleSource>>,
+        inhibitors: Arc<dyn InhibitorSource>,
         clock: Arc<dyn PresenceClock>,
     ) -> Self {
         Self {
             output: output.into(),
-            source,
+            idle,
+            inhibitors,
+            logind_idle_hint: None,
             clock,
             heartbeat_interval: PRESENCE_HEARTBEAT_INTERVAL,
             refresh_interval: None,
@@ -371,7 +388,7 @@ impl PresenceMonitor {
     /// file when the state is known.
     pub fn init(&mut self, initial_session: SessionState) -> Result<()> {
         self.session = initial_session;
-        self.inhibited = self.source.is_idle_inhibited();
+        self.inhibited = self.inhibitors.is_idle_inhibited();
         self.arm_and_refresh_idle();
         self.sync_file()
     }
@@ -380,30 +397,15 @@ impl PresenceMonitor {
     /// the presence state changed.
     pub fn handle_event(&mut self, event: PresenceEvent) -> Result<()> {
         match event {
-            PresenceEvent::IdleThresholdReached => {
-                self.idle_monitor_available = true;
-                // The watch fired at its threshold; read the counter so the
-                // post-resume sequence advances with the same reading.
-                let idle_ms = self
-                    .source
-                    .idle_time_ms()
-                    .unwrap_or_else(|| self.idle_threshold_ms());
-                self.apply_idle_reading(idle_ms);
-            }
-            PresenceEvent::UserActive => {
-                self.idle_monitor_available = true;
-                // The watch fires on a reset at this instant, so an unreadable
-                // counter reads as zero.
-                let idle_ms = self.source.idle_time_ms().unwrap_or(0);
-                self.apply_idle_reading(idle_ms);
+            PresenceEvent::IdleThresholdReached | PresenceEvent::UserActive => {
+                let idled = event == PresenceEvent::IdleThresholdReached;
+                self.apply_idle_event(idled);
             }
             PresenceEvent::IdleMonitorAvailable(available) => {
                 if available {
                     self.arm_and_refresh_idle();
                 } else {
-                    self.idle_monitor_available = false;
-                    self.input_active = None;
-                    self.in_resume_grace = false;
+                    self.invalidate_idle();
                 }
             }
             PresenceEvent::InhibitorChanged(inhibited) => {
@@ -414,7 +416,7 @@ impl PresenceMonitor {
                     && next_session == SessionState::ActiveGraphical;
                 self.session = next_session;
                 if entered_active_graphical {
-                    self.inhibited = self.source.is_idle_inhibited();
+                    self.inhibited = self.inhibitors.is_idle_inhibited();
                     if self.idle_monitor_available {
                         self.refresh_from_idle_query();
                     }
@@ -429,6 +431,11 @@ impl PresenceMonitor {
                     if monotonic.is_none() {
                         self.input_active = None;
                         self.in_resume_grace = false;
+                    } else if self.threshold_events_only() {
+                        // A new notification starts non-idle and observes the
+                        // shorter first threshold. Only a counter can prove
+                        // the wake itself had no input.
+                        self.enter_active();
                     } else if self.idle_monitor_available {
                         // No input can have followed the notice, so the resume is proven.
                         self.enter_idle(true);
@@ -436,7 +443,7 @@ impl PresenceMonitor {
                 }
             }
             PresenceEvent::Refresh => {
-                self.inhibited = self.source.is_idle_inhibited();
+                self.inhibited = self.inhibitors.is_idle_inhibited();
                 if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
                     self.refresh_from_idle_query();
                 }
@@ -482,14 +489,7 @@ impl PresenceMonitor {
     pub fn cleanup(&mut self) -> Result<()> {
         self.published = None;
         self.latest_source = None;
-        match fs::remove_file(&self.output) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::new(format!(
-                "cannot remove presence file {}: {e}",
-                self.output.display()
-            ))),
-        }
+        remove_presence_file(&self.output)
     }
 
     /// Block on `rx`, waking on events, the heartbeat deadline, or (when
@@ -528,8 +528,9 @@ impl PresenceMonitor {
         }
         let target = if self.input_active == Some(true) && !self.inhibited {
             let remaining_ms = self
-                .source
-                .idle_time_ms()
+                .idle
+                .as_ref()
+                .and_then(|idle| idle.idle_time_ms())
                 .map_or(0, |idle| self.idle_threshold_ms().saturating_sub(idle));
             Duration::from_millis(remaining_ms).max(Duration::from_secs(1))
         } else {
@@ -542,29 +543,75 @@ impl PresenceMonitor {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn replace_idle_source(&mut self, idle: Option<Arc<dyn IdleSource>>) -> Result<()> {
+        self.idle = idle;
+        self.invalidate_idle();
+        self.arm_and_refresh_idle();
+        self.sync_file()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn update_logind(&mut self, session: SessionState, idle_hint: Option<bool>) -> Result<()> {
+        self.logind_idle_hint = idle_hint;
+        self.handle_event(PresenceEvent::SessionChanged(session))
+    }
+
+    fn invalidate_idle(&mut self) {
+        self.idle_monitor_available = false;
+        self.input_active = None;
+        self.in_resume_grace = false;
+    }
+
+    fn threshold_events_only(&self) -> bool {
+        self.idle
+            .as_ref()
+            .is_some_and(|idle| idle.threshold_events_only())
+    }
+
     fn arm_and_refresh_idle(&mut self) {
-        if self
-            .source
-            .arm_idle_watch(self.idle_threshold_ms())
-            .is_err()
-        {
-            self.idle_monitor_available = false;
-            self.input_active = None;
-            self.in_resume_grace = false;
+        let Some(idle) = self.idle.as_ref() else {
             return;
+        };
+        if idle.arm_idle_watch(self.idle_threshold_ms()).is_err() {
+            self.invalidate_idle();
+        } else if idle.threshold_events_only() {
+            self.idle_monitor_available = true;
+            // A newly created notification starts in the non-idle state.
+            self.input_active = Some(true);
+        } else {
+            self.refresh_from_idle_query();
         }
-        self.refresh_from_idle_query();
     }
 
     fn refresh_from_idle_query(&mut self) {
-        let Some(idle_ms) = self.source.idle_time_ms() else {
-            self.idle_monitor_available = false;
-            self.input_active = None;
-            self.in_resume_grace = false;
+        if self.threshold_events_only() {
+            return;
+        }
+        let Some(idle_ms) = self.idle.as_ref().and_then(|idle| idle.idle_time_ms()) else {
+            self.invalidate_idle();
             return;
         };
         self.idle_monitor_available = true;
         self.apply_idle_reading(idle_ms);
+    }
+
+    fn apply_idle_event(&mut self, idled: bool) {
+        let Some(idle) = self.idle.as_ref() else {
+            return;
+        };
+        if idle.threshold_events_only() {
+            self.resume.threshold_transition(idled);
+            if idled {
+                self.enter_idle(false);
+            } else {
+                self.enter_active();
+            }
+        } else if let Some(idle_ms) = idle.idle_time_ms() {
+            self.apply_idle_reading(idle_ms);
+        } else {
+            self.invalidate_idle();
+        }
     }
 
     /// The idle threshold for the next idle transition: the post-resume bound
@@ -604,10 +651,12 @@ impl PresenceMonitor {
     fn enter_idle(&mut self, resume_grace: bool) {
         self.input_active = Some(false);
         self.in_resume_grace = resume_grace;
-        if self.source.arm_user_active_watch().is_err() {
-            self.idle_monitor_available = false;
-            self.input_active = None;
-            self.in_resume_grace = false;
+        if self
+            .idle
+            .as_ref()
+            .is_some_and(|idle| idle.arm_user_active_watch().is_err())
+        {
+            self.invalidate_idle();
         }
     }
 
@@ -617,12 +666,11 @@ impl PresenceMonitor {
         self.input_active = Some(true);
         self.in_resume_grace = false;
         if self
-            .source
-            .arm_idle_watch(self.idle_threshold_ms())
-            .is_err()
+            .idle
+            .as_ref()
+            .is_some_and(|idle| idle.arm_idle_watch(self.idle_threshold_ms()).is_err())
         {
-            self.idle_monitor_available = false;
-            self.input_active = None;
+            self.invalidate_idle();
         }
     }
 
@@ -634,6 +682,16 @@ impl PresenceMonitor {
             SessionState::ActiveGraphical => {
                 if self.inhibited {
                     return Some((PresenceState::Active, SOURCE_INHIBITOR));
+                }
+                if self.idle.is_none() {
+                    return self.logind_idle_hint.map(|idle| {
+                        let state = if idle {
+                            PresenceState::Idle
+                        } else {
+                            PresenceState::Active
+                        };
+                        (state, SOURCE_LOGIND)
+                    });
                 }
                 if !self.idle_monitor_available {
                     return None;

@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    MonotonicSystemClock, PresenceClock, PresenceEvent, PresenceMonitor, PresenceSource,
-    SessionState,
+    IdleSource, InhibitorSource, MonotonicSystemClock, PresenceClock, PresenceEvent,
+    PresenceMonitor, SessionState,
 };
 use crate::{Error, Result};
 
@@ -109,7 +109,7 @@ struct CallbackContext {
 
 struct MacosPresenceSource;
 
-impl PresenceSource for MacosPresenceSource {
+impl IdleSource for MacosPresenceSource {
     fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
         self.idle_time_ms()
             .map(|_| ())
@@ -130,7 +130,9 @@ impl PresenceSource for MacosPresenceSource {
     fn arm_user_active_watch(&self) -> Result<()> {
         Ok(())
     }
+}
 
+impl InhibitorSource for MacosPresenceSource {
     fn is_idle_inhibited(&self) -> bool {
         let mut status_dict: *const c_void = std::ptr::null();
         // SAFETY: `status_dict` is a valid out-pointer; when `IO_RETURN_SUCCESS`,
@@ -356,7 +358,7 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     let runloop_thread = spawn_macos_watcher(ctx, Arc::clone(&slot), Arc::clone(&stopping))?;
 
     let clock_dyn: Arc<dyn PresenceClock> = clock;
-    let mut monitor = PresenceMonitor::new(output, source, clock_dyn)
+    let mut monitor = PresenceMonitor::new(output, Some(source.clone()), source, clock_dyn)
         .with_refresh_interval(Some(MACOS_IDLE_CHECK_INTERVAL));
     let outcome = monitor
         .init(query_macos_session())

@@ -52,13 +52,6 @@ impl WatchRegistry {
         Ok(())
     }
 
-    /// Discard tracked watch IDs without removing them on the bus (used when
-    /// the compositor restarts and all previous watch IDs are invalid).
-    pub(crate) fn clear(&mut self) {
-        self.idle = None;
-        self.user_active = None;
-    }
-
     /// Translate a fired watch into its event. A user-active watch is spent once
     /// it fires. An idle watch stays registered: Mutter fires it again on the
     /// next idle period. An id the registry does not hold is ignored.
@@ -253,25 +246,5 @@ mod tests {
         *bus.refuse_adds.lock().unwrap() = false;
         registry.arm_idle(&bus, 300_000).unwrap();
         assert_eq!(bus.calls(), ["add_idle 300000 -> 1"]);
-    }
-
-    #[test]
-    fn clear_drops_stale_watch_ids_so_rearming_registers_fresh_watches() {
-        let bus = FakeBus::default();
-        let mut registry = WatchRegistry::default();
-        registry.arm_idle(&bus, 300_000).unwrap();
-        registry.arm_user_active(&bus).unwrap();
-        registry.clear();
-        registry.arm_idle(&bus, 300_000).unwrap();
-        registry.arm_user_active(&bus).unwrap();
-        assert_eq!(
-            bus.calls(),
-            [
-                "add_idle 300000 -> 1",
-                "add_active -> 2",
-                "add_idle 300000 -> 3",
-                "add_active -> 4",
-            ]
-        );
     }
 }

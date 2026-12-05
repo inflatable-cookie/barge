@@ -1093,6 +1093,8 @@ enum PostResume {
     /// The first idle transition was reported. Idle holds until input after
     /// `last_input`, a time since resume read from the counter.
     IdleUntilInput { last_input: Duration, proven: bool },
+    /// A threshold event reported idle without an input timestamp.
+    ThresholdIdle,
     /// Input followed the transition: the five-minute rule applies again.
     Settled,
 }
@@ -1157,6 +1159,20 @@ impl ResumeTracker {
         }
     }
 
+    /// Advance the idle sequence for a source that supplies transitions
+    /// without a counter or an input timestamp.
+    pub(crate) fn threshold_transition(&mut self, idled: bool) {
+        if let ResumeEvidence::Resumed { stage, .. } = &mut self.evidence {
+            match (*stage, idled) {
+                (PostResume::AwaitingFirstIdle, true) => *stage = PostResume::ThresholdIdle,
+                (PostResume::IdleUntilInput { .. } | PostResume::ThresholdIdle, false) => {
+                    *stage = PostResume::Settled;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Read the idle counter at `monotonic` and advance the post-resume sequence.
     pub(crate) fn reading(&mut self, monotonic: Duration, idle_ms: u64) -> ResumeReading {
         let (at, stage) = match &mut self.evidence {
@@ -1171,6 +1187,11 @@ impl ResumeTracker {
         let tolerance = Duration::from_millis(RESUME_INPUT_TOLERANCE_MS);
         match *stage {
             PostResume::Settled => return ResumeReading::Ordinary,
+            PostResume::ThresholdIdle => {
+                // A counter source has replaced the event-only source.
+                *stage = PostResume::Settled;
+                return ResumeReading::Ordinary;
+            }
             PostResume::IdleUntilInput {
                 last_input: reported,
                 proven,

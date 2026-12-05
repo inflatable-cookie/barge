@@ -29,6 +29,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io.workspace = true
 futures-lite.workspace = true
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+x11rb = { version = "0.13.2", features = ["sync"] }
 zbus.workspace = true
 
 # Tests use the storage library's `testing::TempDir`, so a fixture removes itself

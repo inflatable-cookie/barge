@@ -60,7 +60,7 @@ impl FakeSource {
     }
 }
 
-impl PresenceSource for FakeSource {
+impl IdleSource for FakeSource {
     fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
         if self.fail_idle_watch.load(Ordering::SeqCst) {
             Err(Error::new("idle watch unavailable"))
@@ -78,7 +78,9 @@ impl PresenceSource for FakeSource {
         self.armed_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
 
+impl InhibitorSource for FakeSource {
     fn is_idle_inhibited(&self) -> bool {
         self.inhibited.load(Ordering::SeqCst)
     }
@@ -96,13 +98,86 @@ fn inode(path: &Path) -> u64 {
 }
 
 #[test]
+fn threshold_events_work_without_a_counter_and_observe_the_first_idle_bound() {
+    struct ThresholdWatch(Mutex<Vec<u64>>);
+
+    impl IdleSource for ThresholdWatch {
+        fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(threshold_ms);
+            Ok(())
+        }
+
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("barged-presence-events-only").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let idle = Arc::new(ThresholdWatch(Mutex::default()));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(idle.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+    clock.advance(300_000);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    let doc = read_doc(&out);
+    assert_eq!(doc.state, PresenceState::Idle);
+    assert_eq!(doc.source, SOURCE_IDLE_MONITOR);
+
+    monitor
+        .handle_event(PresenceEvent::PrepareForSleep {
+            starting: false,
+            monotonic: clock.monotonic(),
+        })
+        .unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
+    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000]);
+
+    clock.advance(60_000);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
+    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000, 300_000]);
+
+    monitor
+        .handle_event(PresenceEvent::IdleMonitorAvailable(false))
+        .unwrap();
+    assert!(!out.exists());
+}
+
+#[test]
 fn helper_writes_atomically_only_on_transitions_plus_heartbeats() {
     let temp = barge::testing::TempDir::new("barged-presence-transitions").unwrap();
     let out = temp.child("tom.json");
     let clock = Arc::new(FakeClock::new(1_000_000, 10_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
 
     let first = read_doc(&out);
@@ -207,7 +282,12 @@ fn proven_resume_reset_reports_idle_at_once() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Active);
 
@@ -242,7 +322,12 @@ fn ambiguous_reset_reads_active_then_idle_after_60_seconds_without_input() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(10_000));
@@ -297,7 +382,12 @@ fn input_during_the_window_stays_active() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(10_000));
@@ -341,7 +431,12 @@ fn sampled_read_after_wake_and_input_reports_active() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(10_000));
@@ -365,7 +460,12 @@ fn sleep_while_idle_then_resume_without_input_stays_idle() {
     // Idle for 20 minutes before suspend.
     let source = Arc::new(FakeSource::new(Some(1_200_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Idle);
     let idle_inode = inode(&out);
@@ -394,7 +494,12 @@ fn sleep_while_active_then_resume_without_input_becomes_idle_at_once() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Active);
 
@@ -422,7 +527,12 @@ fn wake_then_input_after_thirty_seconds(by_watch_events: bool) {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(10_000));
@@ -489,7 +599,12 @@ fn early_proven_read_then_delayed_wake_reset(reset_at_s: u64, by_watch_events: b
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(1_010_000));
@@ -577,7 +692,12 @@ fn real_input_long_after_proven_idle_uses_the_five_minute_threshold() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(1_010_000));
@@ -627,7 +747,12 @@ fn an_early_wake_reset_does_not_hide_later_input() {
     let clock = Arc::new(FakeClock::new(2_000_000, 50_000));
     let source = Arc::new(FakeSource::new(Some(1_200_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     clock.advance(10_000);
     source.set_idle_ms(Some(1_210_000));
@@ -660,7 +785,12 @@ fn active_idle_inhibitor_with_long_input_idle_gives_active_inhibitor() {
     let source = Arc::new(FakeSource::new(Some(20 * 60 * 1000)));
     source.inhibited.store(true, Ordering::SeqCst);
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
 
     let doc = read_doc(&out);
@@ -685,7 +815,12 @@ fn unavailable_idle_monitor_falls_back_to_logind_and_clears_unknown() {
     let clock = Arc::new(FakeClock::new(4_000_000, 200_000));
     let source = Arc::new(FakeSource::new(None));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     // Locked session is known from logind even without Mutter.
     monitor.init(SessionState::Locked).unwrap();
     let doc = read_doc(&out);
@@ -720,7 +855,12 @@ fn failed_idle_watch_registration_falls_back_to_logind_even_when_idle_query_succ
     let source = Arc::new(FakeSource::new(Some(1_000)));
     source.fail_idle_watch.store(true, Ordering::SeqCst);
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     assert!(!out.exists());
 
@@ -754,8 +894,13 @@ fn refresh_event_and_interval_detect_idle_and_inhibitor_without_extra_writes() {
     let clock = Arc::new(FakeClock::new(5_000_000, 300_000));
     let source = Arc::new(FakeSource::new(Some(10_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone())
-        .with_refresh_interval(Some(Duration::from_secs(15)));
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    )
+    .with_refresh_interval(Some(Duration::from_secs(15)));
     monitor.init(SessionState::ActiveGraphical).unwrap();
     let first_inode = inode(&out);
 
@@ -828,7 +973,12 @@ fn unchanged_state_does_not_rewrite_on_source_change_until_heartbeat() {
     let clock = Arc::new(FakeClock::new(6_000_000, 400_000));
     let source = Arc::new(FakeSource::new(Some(1_000)));
 
-    let mut monitor = PresenceMonitor::new(out.clone(), source.clone(), clock.clone());
+    let mut monitor = PresenceMonitor::new(
+        out.clone(),
+        Some(source.clone()),
+        source.clone(),
+        clock.clone(),
+    );
     monitor.init(SessionState::ActiveGraphical).unwrap();
     let initial_inode = inode(&out);
     assert_eq!(read_doc(&out).source, SOURCE_IDLE_MONITOR);
