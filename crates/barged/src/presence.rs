@@ -715,9 +715,10 @@ mod linux {
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
 
-    use zbus::blocking::{Connection, MessageIterator};
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-    use zbus::MatchRule;
+    use futures_lite::future::block_on;
+    use futures_lite::StreamExt;
+    use zbus::wire::{OwnedObjectPath, OwnedVariant};
+    use zbus::{Connection, MatchRule, MessageStream};
 
     use super::watches::{WatchBus, WatchRegistry};
     use super::{
@@ -752,16 +753,14 @@ mod linux {
 
     impl WatchBus for MutterWatches<'_> {
         fn add_idle_watch(&self, threshold_ms: u64) -> Result<u32> {
-            let reply = self
-                .0
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddIdleWatch",
-                    &(threshold_ms,),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
+            let reply = block_on(self.0.call_method(
+                Some(MUTTER_IDLE_BUS),
+                MUTTER_IDLE_PATH,
+                Some(MUTTER_IDLE_IFACE),
+                "AddIdleWatch",
+                &(threshold_ms,),
+            ))
+            .map_err(|e| Error::new(format!("Mutter AddIdleWatch failed: {e}")))?;
             reply
                 .body()
                 .deserialize()
@@ -769,16 +768,14 @@ mod linux {
         }
 
         fn add_user_active_watch(&self) -> Result<u32> {
-            let reply = self
-                .0
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "AddUserActiveWatch",
-                    &(),
-                )
-                .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
+            let reply = block_on(self.0.call_method(
+                Some(MUTTER_IDLE_BUS),
+                MUTTER_IDLE_PATH,
+                Some(MUTTER_IDLE_IFACE),
+                "AddUserActiveWatch",
+                &(),
+            ))
+            .map_err(|e| Error::new(format!("Mutter AddUserActiveWatch failed: {e}")))?;
             reply
                 .body()
                 .deserialize()
@@ -787,25 +784,25 @@ mod linux {
 
         fn remove_watch(&self, id: u32) {
             // Best effort: Mutter may already have dropped a watch that fired.
-            let _ = self.0.call_method(
+            let _ = block_on(self.0.call_method(
                 Some(MUTTER_IDLE_BUS),
                 MUTTER_IDLE_PATH,
                 Some(MUTTER_IDLE_IFACE),
                 "RemoveWatch",
                 &(id,),
-            );
+            ));
         }
     }
 
     impl LinuxPresenceSource {
         fn gnome_idle_inhibited(&self) -> bool {
-            let Ok(reply) = self.session_conn.call_method(
+            let Ok(reply) = block_on(self.session_conn.call_method(
                 Some(SESSION_MANAGER_BUS),
                 SESSION_MANAGER_PATH,
                 Some(SESSION_MANAGER_IFACE),
                 "IsInhibited",
                 &(SESSION_MANAGER_INHIBIT_IDLE,),
-            ) else {
+            )) else {
                 return false;
             };
             reply.body().deserialize::<bool>().unwrap_or(false)
@@ -813,13 +810,13 @@ mod linux {
 
         fn logind_idle_inhibited(&self) -> bool {
             type InhibitorRow = (String, String, String, String, u32, u32);
-            let Ok(reply) = self.system_conn.call_method(
+            let Ok(reply) = block_on(self.system_conn.call_method(
                 Some(LOGIND_BUS),
                 LOGIND_PATH,
                 Some(LOGIND_MANAGER_IFACE),
                 "ListInhibitors",
                 &(),
-            ) else {
+            )) else {
                 return false;
             };
             let Ok(list) = reply.body().deserialize::<Vec<InhibitorRow>>() else {
@@ -851,16 +848,14 @@ mod linux {
         }
 
         fn idle_time_ms(&self) -> Option<u64> {
-            let reply = self
-                .session_conn
-                .call_method(
-                    Some(MUTTER_IDLE_BUS),
-                    MUTTER_IDLE_PATH,
-                    Some(MUTTER_IDLE_IFACE),
-                    "GetIdletime",
-                    &(),
-                )
-                .ok()?;
+            let reply = block_on(self.session_conn.call_method(
+                Some(MUTTER_IDLE_BUS),
+                MUTTER_IDLE_PATH,
+                Some(MUTTER_IDLE_IFACE),
+                "GetIdletime",
+                &(),
+            ))
+            .ok()?;
             reply.body().deserialize::<u64>().ok()
         }
 
@@ -880,9 +875,9 @@ mod linux {
         // Register Mutter watches and listen for addressed WatchFired signals
         // on the same session D-Bus connection so Mutter's unicast signal
         // reaches our watcher.
-        let session_conn = Connection::session()
+        let session_conn = block_on(Connection::session())
             .map_err(|e| Error::new(format!("cannot reach the session D-Bus: {e}")))?;
-        let system_conn = Connection::system()
+        let system_conn = block_on(Connection::system())
             .map_err(|e| Error::new(format!("cannot reach the system D-Bus: {e}")))?;
 
         add_session_rules(&session_conn)?;
@@ -934,87 +929,95 @@ mod linux {
     }
 
     fn add_session_rules(conn: &Connection) -> Result<()> {
-        let dbus = zbus::blocking::fdo::DBusProxy::new(conn)
-            .map_err(|e| Error::new(format!("cannot reach session bus match rules: {e}")))?;
-        let rules = [
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(MUTTER_IDLE_BUS)
-                .and_then(|b| b.interface(MUTTER_IDLE_IFACE))
-                .and_then(|b| b.member("WatchFired"))
-                .and_then(|b| b.path(MUTTER_IDLE_PATH))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build Mutter watch rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(SESSION_MANAGER_BUS)
-                .and_then(|b| b.interface(SESSION_MANAGER_IFACE))
-                .and_then(|b| b.member("InhibitorAdded"))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build InhibitorAdded rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(SESSION_MANAGER_BUS)
-                .and_then(|b| b.interface(SESSION_MANAGER_IFACE))
-                .and_then(|b| b.member("InhibitorRemoved"))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build InhibitorRemoved rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender("org.freedesktop.DBus")
-                .and_then(|b| b.interface("org.freedesktop.DBus"))
-                .and_then(|b| b.member("NameOwnerChanged"))
-                .and_then(|b| b.add_arg(MUTTER_IDLE_BUS))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build NameOwnerChanged rule: {e}")))?,
-        ];
-        for rule in rules {
-            dbus.add_match_rule(rule)
-                .map_err(|e| Error::new(format!("cannot add session D-Bus match rule: {e}")))?;
-        }
-        Ok(())
+        block_on(async {
+            let dbus = zbus::fdo::DBusProxy::new(conn)
+                .await
+                .map_err(|e| Error::new(format!("cannot reach session bus match rules: {e}")))?;
+            let rules = [
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(MUTTER_IDLE_BUS)
+                    .interface(MUTTER_IDLE_IFACE)
+                    .member("WatchFired")
+                    .path(MUTTER_IDLE_PATH)
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build Mutter watch rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(SESSION_MANAGER_BUS)
+                    .interface(SESSION_MANAGER_IFACE)
+                    .member("InhibitorAdded")
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build InhibitorAdded rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(SESSION_MANAGER_BUS)
+                    .interface(SESSION_MANAGER_IFACE)
+                    .member("InhibitorRemoved")
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build InhibitorRemoved rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender("org.freedesktop.DBus")
+                    .interface("org.freedesktop.DBus")
+                    .member("NameOwnerChanged")
+                    .add_arg(MUTTER_IDLE_BUS)
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build NameOwnerChanged rule: {e}")))?,
+            ];
+            for rule in rules {
+                dbus.add_match_rule(rule)
+                    .await
+                    .map_err(|e| Error::new(format!("cannot add session D-Bus match rule: {e}")))?;
+            }
+            Ok(())
+        })
     }
 
     fn add_system_rules(conn: &Connection) -> Result<()> {
-        let dbus = zbus::blocking::fdo::DBusProxy::new(conn)
-            .map_err(|e| Error::new(format!("cannot reach system bus match rules: {e}")))?;
-        let rules = [
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(LOGIND_BUS)
-                .and_then(|b| b.interface(LOGIND_MANAGER_IFACE))
-                .and_then(|b| b.member("PrepareForSleep"))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build PrepareForSleep rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(LOGIND_BUS)
-                .and_then(|b| b.interface(LOGIND_MANAGER_IFACE))
-                .and_then(|b| b.member("SessionNew"))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build SessionNew rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(LOGIND_BUS)
-                .and_then(|b| b.interface(LOGIND_MANAGER_IFACE))
-                .and_then(|b| b.member("SessionRemoved"))
-                .map(|b| b.build())
-                .map_err(|e| Error::new(format!("cannot build SessionRemoved rule: {e}")))?,
-            MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(LOGIND_BUS)
-                .and_then(|b| b.interface(DBUS_PROPS_IFACE))
-                .and_then(|b| b.member("PropertiesChanged"))
-                .map(|b| b.build())
-                .map_err(|e| {
-                    Error::new(format!("cannot build logind PropertiesChanged rule: {e}"))
-                })?,
-        ];
-        for rule in rules {
-            dbus.add_match_rule(rule)
-                .map_err(|e| Error::new(format!("cannot add system D-Bus match rule: {e}")))?;
-        }
-        Ok(())
+        block_on(async {
+            let dbus = zbus::fdo::DBusProxy::new(conn)
+                .await
+                .map_err(|e| Error::new(format!("cannot reach system bus match rules: {e}")))?;
+            let rules = [
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(LOGIND_BUS)
+                    .interface(LOGIND_MANAGER_IFACE)
+                    .member("PrepareForSleep")
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build PrepareForSleep rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(LOGIND_BUS)
+                    .interface(LOGIND_MANAGER_IFACE)
+                    .member("SessionNew")
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build SessionNew rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(LOGIND_BUS)
+                    .interface(LOGIND_MANAGER_IFACE)
+                    .member("SessionRemoved")
+                    .build()
+                    .map_err(|e| Error::new(format!("cannot build SessionRemoved rule: {e}")))?,
+                MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(LOGIND_BUS)
+                    .interface(DBUS_PROPS_IFACE)
+                    .member("PropertiesChanged")
+                    .build()
+                    .map_err(|e| {
+                        Error::new(format!("cannot build logind PropertiesChanged rule: {e}"))
+                    })?,
+            ];
+            for rule in rules {
+                dbus.add_match_rule(rule)
+                    .await
+                    .map_err(|e| Error::new(format!("cannot add system D-Bus match rule: {e}")))?;
+            }
+            Ok(())
+        })
     }
 
     fn spawn_session_watcher(
@@ -1023,52 +1026,56 @@ mod linux {
         tx: mpsc::Sender<PresenceEvent>,
         stopping: Arc<AtomicBool>,
     ) -> Result<()> {
-        let messages = MessageIterator::from(&conn);
+        let mut messages = MessageStream::from(&conn);
         thread::Builder::new()
             .name("barged-presence-session".to_string())
             .spawn(move || {
-                for message in messages {
-                    if stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(message) = message else {
-                        break;
-                    };
-                    let header = message.header();
-                    let (Some(iface), Some(member)) = (header.interface(), header.member()) else {
-                        continue;
-                    };
-                    match (iface.as_str(), member.as_str()) {
-                        (MUTTER_IDLE_IFACE, "WatchFired") => {
-                            if let Ok(id) = message.body().deserialize::<u32>() {
-                                let event = source.lock_watches().fired(id);
-                                if let Some(event) = event {
-                                    let _ = tx.send(event);
+                block_on(async move {
+                    while let Some(message) = messages.next().await {
+                        if stopping.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok(message) = message else {
+                            break;
+                        };
+                        let header = message.header();
+                        let (Some(iface), Some(member)) = (header.interface(), header.member())
+                        else {
+                            continue;
+                        };
+                        match (iface.as_str(), member.as_str()) {
+                            (MUTTER_IDLE_IFACE, "WatchFired") => {
+                                if let Ok(id) = message.body().deserialize::<u32>() {
+                                    let event = source.lock_watches().fired(id);
+                                    if let Some(event) = event {
+                                        let _ = tx.send(event);
+                                    }
                                 }
                             }
-                        }
-                        (SESSION_MANAGER_IFACE, "InhibitorAdded" | "InhibitorRemoved") => {
-                            let _ = tx
-                                .send(PresenceEvent::InhibitorChanged(source.is_idle_inhibited()));
-                        }
-                        ("org.freedesktop.DBus", "NameOwnerChanged") => {
-                            if let Ok((name, _old, new_owner)) =
-                                message.body().deserialize::<(String, String, String)>()
-                            {
-                                if name == MUTTER_IDLE_BUS {
-                                    source.lock_watches().clear();
-                                    let _ = tx.send(PresenceEvent::IdleMonitorAvailable(
-                                        !new_owner.is_empty(),
-                                    ));
+                            (SESSION_MANAGER_IFACE, "InhibitorAdded" | "InhibitorRemoved") => {
+                                let _ = tx.send(PresenceEvent::InhibitorChanged(
+                                    source.is_idle_inhibited(),
+                                ));
+                            }
+                            ("org.freedesktop.DBus", "NameOwnerChanged") => {
+                                if let Ok((name, _old, new_owner)) =
+                                    message.body().deserialize::<(String, String, String)>()
+                                {
+                                    if name == MUTTER_IDLE_BUS {
+                                        source.lock_watches().clear();
+                                        let _ = tx.send(PresenceEvent::IdleMonitorAvailable(
+                                            !new_owner.is_empty(),
+                                        ));
+                                    }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                if !stopping.load(Ordering::SeqCst) {
-                    let _ = tx.send(PresenceEvent::IdleMonitorAvailable(false));
-                }
+                    if !stopping.load(Ordering::SeqCst) {
+                        let _ = tx.send(PresenceEvent::IdleMonitorAvailable(false));
+                    }
+                });
             })
             .map_err(|e| Error::new(format!("cannot start session presence watcher: {e}")))?;
         Ok(())
@@ -1082,70 +1089,77 @@ mod linux {
         stopping: Arc<AtomicBool>,
     ) -> Result<()> {
         let query_conn = conn.clone();
-        let messages = MessageIterator::from(&conn);
+        let mut messages = MessageStream::from(&conn);
         thread::Builder::new()
             .name("barged-presence-logind".to_string())
             .spawn(move || {
-                for message in messages {
-                    if stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(message) = message else {
-                        break;
-                    };
-                    let header = message.header();
-                    let (Some(iface), Some(member)) = (header.interface(), header.member()) else {
-                        continue;
-                    };
-                    match (iface.as_str(), member.as_str()) {
-                        (LOGIND_MANAGER_IFACE, "PrepareForSleep") => {
-                            if let Ok(starting) = message.body().deserialize::<bool>() {
-                                let monotonic = (!starting)
-                                    .then(|| clock_time(libc::CLOCK_MONOTONIC))
-                                    .flatten();
-                                let _ = tx.send(PresenceEvent::PrepareForSleep {
-                                    starting,
-                                    monotonic,
-                                });
-                            }
+                block_on(async move {
+                    while let Some(message) = messages.next().await {
+                        if stopping.load(Ordering::SeqCst) {
+                            break;
                         }
-                        (LOGIND_MANAGER_IFACE, "SessionNew" | "SessionRemoved") => {
-                            let _ = tx.send(PresenceEvent::SessionChanged(query_logind_session(
-                                &query_conn,
-                                own_uid,
-                            )));
-                        }
-                        (DBUS_PROPS_IFACE, "PropertiesChanged") => {
-                            if let Ok((changed_iface, changed, invalidated)) = message
-                                .body()
-                                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                            {
-                                if changed_iface == LOGIND_SESSION_IFACE
-                                    && (changed.contains_key("LockedHint")
-                                        || changed.contains_key("Active")
-                                        || invalidated
-                                            .iter()
-                                            .any(|k| k == "LockedHint" || k == "Active"))
-                                {
-                                    let _ = tx.send(PresenceEvent::SessionChanged(
-                                        query_logind_session(&query_conn, own_uid),
-                                    ));
-                                } else if changed_iface == LOGIND_MANAGER_IFACE
-                                    && (changed.contains_key("BlockInhibited")
-                                        || invalidated.iter().any(|k| k == "BlockInhibited"))
-                                {
-                                    let _ = tx.send(PresenceEvent::InhibitorChanged(
-                                        source.is_idle_inhibited(),
-                                    ));
+                        let Ok(message) = message else {
+                            break;
+                        };
+                        let header = message.header();
+                        let (Some(iface), Some(member)) = (header.interface(), header.member())
+                        else {
+                            continue;
+                        };
+                        match (iface.as_str(), member.as_str()) {
+                            (LOGIND_MANAGER_IFACE, "PrepareForSleep") => {
+                                if let Ok(starting) = message.body().deserialize::<bool>() {
+                                    let monotonic = (!starting)
+                                        .then(|| clock_time(libc::CLOCK_MONOTONIC))
+                                        .flatten();
+                                    let _ = tx.send(PresenceEvent::PrepareForSleep {
+                                        starting,
+                                        monotonic,
+                                    });
                                 }
                             }
+                            (LOGIND_MANAGER_IFACE, "SessionNew" | "SessionRemoved") => {
+                                let _ = tx.send(PresenceEvent::SessionChanged(
+                                    query_logind_session(&query_conn, own_uid),
+                                ));
+                            }
+                            (DBUS_PROPS_IFACE, "PropertiesChanged") => {
+                                if let Ok((changed_iface, changed, invalidated)) =
+                                    message
+                                        .body()
+                                        .deserialize::<(
+                                            String,
+                                            HashMap<String, OwnedVariant>,
+                                            Vec<String>,
+                                        )>()
+                                {
+                                    if changed_iface == LOGIND_SESSION_IFACE
+                                        && (changed.contains_key("LockedHint")
+                                            || changed.contains_key("Active")
+                                            || invalidated
+                                                .iter()
+                                                .any(|k| k == "LockedHint" || k == "Active"))
+                                    {
+                                        let _ = tx.send(PresenceEvent::SessionChanged(
+                                            query_logind_session(&query_conn, own_uid),
+                                        ));
+                                    } else if changed_iface == LOGIND_MANAGER_IFACE
+                                        && (changed.contains_key("BlockInhibited")
+                                            || invalidated.iter().any(|k| k == "BlockInhibited"))
+                                    {
+                                        let _ = tx.send(PresenceEvent::InhibitorChanged(
+                                            source.is_idle_inhibited(),
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                if !stopping.load(Ordering::SeqCst) {
-                    let _ = tx.send(PresenceEvent::SessionChanged(SessionState::Unknown));
-                }
+                    if !stopping.load(Ordering::SeqCst) {
+                        let _ = tx.send(PresenceEvent::SessionChanged(SessionState::Unknown));
+                    }
+                });
             })
             .map_err(|e| Error::new(format!("cannot start logind presence watcher: {e}")))?;
         Ok(())
@@ -1153,66 +1167,74 @@ mod linux {
 
     fn query_logind_session(connection: &Connection, own_uid: u32) -> SessionState {
         type SessionRow = (String, u32, String, String, OwnedObjectPath);
-        let Ok(reply) = connection.call_method(
-            Some(LOGIND_BUS),
-            LOGIND_PATH,
-            Some(LOGIND_MANAGER_IFACE),
-            "ListSessions",
-            &(),
-        ) else {
-            return SessionState::Unknown;
-        };
-        let Ok(sessions) = reply.body().deserialize::<Vec<SessionRow>>() else {
-            return SessionState::Unknown;
-        };
-
-        let mut saw_locked = false;
-        let mut saw_unknown = false;
-        for (_id, uid, _user, seat, path) in sessions {
-            if seat.is_empty() || uid != own_uid {
-                continue;
-            }
-            let Ok(props_reply) = connection.call_method(
-                Some(LOGIND_BUS),
-                path.as_str(),
-                Some(DBUS_PROPS_IFACE),
-                "GetAll",
-                &(LOGIND_SESSION_IFACE,),
-            ) else {
-                saw_unknown = true;
-                continue;
-            };
-            let Ok(props): std::result::Result<HashMap<String, OwnedValue>, _> =
-                props_reply.body().deserialize()
+        block_on(async {
+            let Ok(reply) = connection
+                .call_method(
+                    Some(LOGIND_BUS),
+                    LOGIND_PATH,
+                    Some(LOGIND_MANAGER_IFACE),
+                    "ListSessions",
+                    &(),
+                )
+                .await
             else {
-                saw_unknown = true;
-                continue;
+                return SessionState::Unknown;
             };
-            let session_type = props.get("Type").and_then(|v| <&str>::try_from(v).ok());
-            let active = props.get("Active").and_then(|v| bool::try_from(v).ok());
-            let locked_hint = props.get("LockedHint").and_then(|v| bool::try_from(v).ok());
-            let Some(kind) = session_type else {
-                saw_unknown = true;
-                continue;
+            let Ok(sessions) = reply.body().deserialize::<Vec<SessionRow>>() else {
+                return SessionState::Unknown;
             };
-            if !matches!(kind, "x11" | "wayland") {
-                continue;
-            }
-            match (active, locked_hint) {
-                (Some(true), Some(false)) => return SessionState::ActiveGraphical,
-                (_, Some(true)) => saw_locked = true,
-                (Some(false), _) => {}
-                _ => saw_unknown = true,
-            }
-        }
 
-        if saw_locked {
-            SessionState::Locked
-        } else if saw_unknown {
-            SessionState::Unknown
-        } else {
-            SessionState::Inactive
-        }
+            let mut saw_locked = false;
+            let mut saw_unknown = false;
+            for (_id, uid, _user, seat, path) in sessions {
+                if seat.is_empty() || uid != own_uid {
+                    continue;
+                }
+                let Ok(props_reply) = connection
+                    .call_method(
+                        Some(LOGIND_BUS),
+                        path.as_str(),
+                        Some(DBUS_PROPS_IFACE),
+                        "GetAll",
+                        &(LOGIND_SESSION_IFACE,),
+                    )
+                    .await
+                else {
+                    saw_unknown = true;
+                    continue;
+                };
+                let Ok(props): std::result::Result<HashMap<String, OwnedVariant>, _> =
+                    props_reply.body().deserialize()
+                else {
+                    saw_unknown = true;
+                    continue;
+                };
+                let session_type = props.get("Type").and_then(|v| <&str>::try_from(v).ok());
+                let active = props.get("Active").and_then(|v| bool::try_from(v).ok());
+                let locked_hint = props.get("LockedHint").and_then(|v| bool::try_from(v).ok());
+                let Some(kind) = session_type else {
+                    saw_unknown = true;
+                    continue;
+                };
+                if !matches!(kind, "x11" | "wayland") {
+                    continue;
+                }
+                match (active, locked_hint) {
+                    (Some(true), Some(false)) => return SessionState::ActiveGraphical,
+                    (_, Some(true)) => saw_locked = true,
+                    (Some(false), _) => {}
+                    _ => saw_unknown = true,
+                }
+            }
+
+            if saw_locked {
+                SessionState::Locked
+            } else if saw_unknown {
+                SessionState::Unknown
+            } else {
+                SessionState::Inactive
+            }
+        })
     }
 }
 

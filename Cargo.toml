@@ -72,7 +72,9 @@ longhorn-storage-layout = { git = "https://github.com/inflatable-cookie/longhorn
 
 # logind over D-Bus, Linux only. The macOS workspace checks never build it, so
 # the daemon still compiles (and reports state) on the Mac.
-zbus = "5.19.0"
+zbus = "6.5.0"
+async-io = "2"
+futures-lite = "2"
 
 # The Dock icon refresh on macOS (menu-bar app only): the exact objc2
 # generations Tauri pulls in, so the app sets the same application

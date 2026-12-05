@@ -27,6 +27,8 @@ zeroize.workspace = true
 
 # logind over D-Bus, Linux only (see the workspace manifest).
 [target.'cfg(target_os = "linux")'.dependencies]
+async-io.workspace = true
+futures-lite.workspace = true
 zbus.workspace = true
 
 # Tests use the storage library's `testing::TempDir`, so a fixture removes itself
