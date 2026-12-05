@@ -59,6 +59,12 @@ impl Paths {
         Ok(paths)
     }
 
+    pub(crate) fn transition_lock(&self) -> PathBuf {
+        let mut path = self.lock.as_os_str().to_owned();
+        path.push(".transition");
+        path.into()
+    }
+
     /// Location of the atomically published [crate::Endpoints] JSON snapshot.
     pub fn snapshot(&self) -> PathBuf {
         self.state.join("endpoints.json")
@@ -83,8 +89,13 @@ pub struct Config {
     pub status_prefix: Option<String>,
     /// Minimum age before an orphaned cached certificate can be removed.
     pub orphan_cert_age: Duration,
+    /// Exit after the route table stays empty for this long. Off by default.
+    pub idle_grace: Option<Duration>,
     /// Label identifying this host to control clients.
     pub identity: String,
+    /// Obtain conventional macOS HTTP(S) descriptors from the root broker.
+    #[cfg(target_os = "macos")]
+    pub use_bind_broker: bool,
     pub(crate) private: bool,
     pub(crate) issuer: Option<Arc<dyn CertificateIssuer>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -96,13 +107,16 @@ impl Config {
     pub fn new(paths: Paths) -> Self {
         Self {
             paths,
-            dns_bind: (Ipv4Addr::LOCALHOST, 15353).into(),
+            dns_bind: (Ipv4Addr::LOCALHOST, crate::setup::DNS_PORT).into(),
             http_bind: (Ipv4Addr::LOCALHOST, 80).into(),
             https_bind: (Ipv4Addr::LOCALHOST, 443).into(),
             local_tlds: vec!["test".to_owned()],
             status_prefix: None,
             orphan_cert_age: Duration::from_secs(30 * 24 * 3600),
+            idle_grace: None,
             identity: "barge-gateway".to_owned(),
+            #[cfg(target_os = "macos")]
+            use_bind_broker: false,
             private: false,
             issuer: Some(Arc::new(Mkcert::default())),
             clock: Arc::new(SystemClock),
@@ -121,6 +135,14 @@ impl Config {
         config.private = true;
         config.issuer = None;
         config
+    }
+
+    /// Use the conventional fallback ports where low-port binding is unavailable.
+    #[must_use]
+    pub fn with_high_ports(mut self) -> Self {
+        self.http_bind.set_port(crate::setup::FALLBACK_HTTP_PORT);
+        self.https_bind.set_port(crate::setup::FALLBACK_HTTPS_PORT);
+        self
     }
 
     /// Use a caller-provided CA or certificate command.
@@ -155,16 +177,28 @@ impl Config {
                 self.paths.control.display()
             ))
         })?;
-        if self.paths.lock == self.paths.control {
+        if self.paths.lock == self.paths.control
+            || self.paths.transition_lock() == self.paths.control
+        {
             return Err(invalid("lock and control socket need distinct paths"));
         }
         for reserved in ["routes.json", "certs", "endpoints.json"] {
             let slot = self.paths.state.join(reserved);
-            for runtime in [&self.paths.lock, &self.paths.control] {
+            for runtime in [
+                &self.paths.lock,
+                &self.paths.control,
+                &self.paths.transition_lock(),
+            ] {
                 if runtime.starts_with(&slot) || slot.starts_with(runtime) {
                     return Err(invalid("gateway runtime paths overlap a state entry"));
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if self.private && self.use_bind_broker {
+            return Err(invalid(
+                "private mode cannot contact the system bind broker",
+            ));
         }
         if self.private {
             if self.paths.lock != self.paths.state.join("host.lock")

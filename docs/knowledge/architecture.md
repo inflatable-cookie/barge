@@ -567,9 +567,8 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
-- **Gateway and service runs:** Barge hosting and privileged listener integration,
-  long-running `barged` service runs with an authenticated tunnel, and Effigy's
-  move onto the [gateway library](gateway.md).
+- **Gateway and service runs:** long-running `barged` service runs with an authenticated
+  tunnel and Effigy's move onto the [gateway library](gateway.md).
 - **Shared container adoption:** Effigy integrates the completed
   [container mechanics](#container-crate) and removes its duplicate
   implementations. The ownership boundary is [above](#boundary-with-effigy).

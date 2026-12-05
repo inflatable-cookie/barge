@@ -596,3 +596,74 @@ async fn a_failed_certificate_issue_keeps_the_existing_route() {
         .is_none());
     host.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_hosts_transfer_listeners_while_dns_and_https_requests_continue() {
+    use barge_gateway::{elect_replacing, Election};
+    use common::Running;
+    use tokio::sync::oneshot;
+
+    let fixture = Fixture::new();
+    let issuer = TestCa::new();
+    let connector = issuer.connector();
+    let mut config = fixture.config().with_issuer(issuer.clone());
+    config.identity = "old".to_owned();
+    let old = fixture.start(config).await;
+    let endpoints = old.endpoints.clone();
+    let name = "upgrade.test";
+    let upstream = Upstream::http("upgrade").await;
+    let mut route = Route::new(
+        name,
+        upstream.address.to_string(),
+        Owner::new("tool", "upgrade"),
+    );
+    route.tls = true;
+    old.client().await.register(route).await.unwrap();
+    let (cert, _) = tls_get(&connector, endpoints.https, name).await;
+
+    let (started, probing) = oneshot::channel();
+    let (finished, mut done) = oneshot::channel();
+    let probe = tokio::spawn({
+        let endpoints = endpoints.clone();
+        async move {
+            let mut started = Some(started);
+            let mut iterations = 0;
+            loop {
+                let dns = dns_query(endpoints.dns, "upgrade.test.", RecordType::A).await;
+                assert_eq!(dns.answers.len(), 1);
+                let (served_cert, body) = tls_get(&connector, endpoints.https, name).await;
+                assert_eq!(served_cert, cert);
+                assert_eq!(body, "upgrade https upgrade.test /");
+                let response = http_client()
+                    .request(request(endpoints.http, name, "/", Bytes::new()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+                iterations += 1;
+                if let Some(started) = started.take() {
+                    started.send(()).unwrap();
+                }
+                if done.try_recv().is_ok() {
+                    return iterations;
+                }
+            }
+        }
+    });
+    within(probing).await.unwrap();
+
+    let mut config = fixture.config().with_issuer(issuer);
+    config.identity = "new".to_owned();
+    let Election::Host(new) = within(elect_replacing(config)).await.unwrap() else {
+        unreachable!("an explicit handoff elects the successor")
+    };
+    let new = Running::start(*new);
+    let status = new.client().await.status().await.unwrap();
+    assert_eq!(status.identity, "new");
+    assert_eq!(status.endpoints, endpoints);
+    assert_eq!(status.stats.routes, 1);
+
+    finished.send(()).unwrap();
+    assert!(within(probe).await.unwrap() >= 2);
+    old.join().await;
+    new.stop().await;
+}

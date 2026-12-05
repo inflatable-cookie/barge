@@ -28,6 +28,7 @@ serde_json = "1.0.151"
 # library a consumer links carries no test helpers.
 barge = { path = "crates/barge" }
 barge-containers = { path = "crates/barge-containers" }
+barge-gateway = { path = "crates/barge-gateway" }
 barge-machine = { path = "crates/barge-machine" }
 
 # The one platform dependency. Every use of it sits behind the `os` layer

@@ -79,6 +79,30 @@ impl Mkcert {
         self.ca_root = Some(root.into());
         self
     }
+    /// Install or untrust this CA via mkcert as the host user.
+    /// The caller chooses when to request trust-store changes.
+    pub fn set_trust(&self, install: bool) -> io::Result<()> {
+        let mut command = self.command();
+        let arg = if install { "-install" } else { "-uninstall" };
+        let output = command.arg(arg).output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "mkcert {arg} exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        if let Some(root) = &self.ca_root {
+            command.env("CAROOT", root);
+        }
+        command
+    }
 }
 
 impl CertificateIssuer for Mkcert {
@@ -95,10 +119,7 @@ fn issue_with_mkcert(mkcert: &Mkcert, name: &str) -> io::Result<Certificate> {
         .tempdir()?;
     let chain = directory.path().join("chain.pem");
     let key = directory.path().join("key.pem");
-    let mut command = Command::new(&mkcert.program);
-    if let Some(root) = &mkcert.ca_root {
-        command.env("CAROOT", root);
-    }
+    let mut command = mkcert.command();
     let output = command
         .arg("-cert-file")
         .arg(&chain)

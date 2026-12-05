@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+use std::net::SocketAddrV6;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use tokio::net::{lookup_host, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, interval_at, timeout, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -126,11 +127,18 @@ impl Shared {
     }
 }
 
+/// Hold the registry between mutations during a listener transfer.
+pub(crate) struct Pause {
+    pub(crate) ready: oneshot::Sender<()>,
+    pub(crate) resume: oneshot::Receiver<()>,
+}
+
 /// Only the elected host loop can mutate the durable state.
 #[derive(Debug)]
 pub(crate) struct Registry {
     shared: Arc<Shared>,
     scope: Scope,
+    proxy_scope: Scope,
     aliases: Aliases,
     certs: Cache,
     store: PathBuf,
@@ -143,10 +151,12 @@ impl Registry {
         config: &Config,
         shared: Arc<Shared>,
         scope: Scope,
+        proxy_scope: Scope,
     ) -> Result<Self, Error> {
         let mut registry = Self {
             shared,
             scope,
+            proxy_scope,
             aliases: Aliases::default(),
             certs: Cache::open(config.paths.state.join("certs"), config.issuer.clone())?,
             store: config.paths.state.join("routes.json"),
@@ -184,19 +194,45 @@ impl Registry {
     pub(crate) async fn run(
         &mut self,
         mut incoming: mpsc::Receiver<Message>,
+        mut pauses: mpsc::Receiver<Pause>,
         stop: &CancellationToken,
+        idle_grace: Option<Duration>,
     ) {
         let mut expiry = interval(Duration::from_secs(1));
         expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut prune = interval_at(Instant::now() + PRUNE_INTERVAL, PRUNE_INTERVAL);
         prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        let mut empty_since = None;
         loop {
             if stop.is_cancelled() {
                 return;
             }
+            let idle_deadline = idle_grace.and_then(|grace| {
+                let now = millis(self.shared.clock.now());
+                if self.shared.table().values().any(|route| route.live(now)) {
+                    empty_since = None;
+                    None
+                } else {
+                    empty_since
+                        .get_or_insert_with(Instant::now)
+                        .checked_add(grace)
+                }
+            });
             tokio::select! {
+                _ = idle_until(idle_deadline) => {
+                    stop.cancel();
+                    return;
+                }
                 _ = stop.cancelled() => return,
+                Some(pause) = pauses.recv() => {
+                    if pause.ready.send(()).is_ok() {
+                        tokio::select! {
+                            _ = stop.cancelled() => return,
+                            _ = pause.resume => {}
+                        }
+                    }
+                }
                 message = incoming.recv() => {
                     let Some(message) = message else { return };
                     let result = self.execute(message.request).await.map_err(Rejection::from);
@@ -215,7 +251,7 @@ impl Registry {
     async fn execute(&mut self, request: Request) -> Result<Reply, Error> {
         // Readers already filter expired leases. A failed store write must
         // leave status available while the periodic expiry task retries.
-        if !matches!(request, Request::List | Request::Status) {
+        if !matches!(request, Request::List | Request::Status | Request::Ping) {
             self.expire().await?;
         }
         match request {
@@ -228,6 +264,7 @@ impl Registry {
             }
             Request::List => Ok(Reply::Routes(self.shared.list())),
             Request::Status => Ok(Reply::Status(self.shared.status())),
+            Request::Ping => Ok(Reply::Pong),
         }
     }
 
@@ -298,7 +335,7 @@ impl Registry {
             None
         };
         Ok(ActiveRoute {
-            upstreams: Upstreams::new(self.scope.clone()),
+            upstreams: Upstreams::new(self.proxy_scope.clone()),
             certificate,
             entry: RouteEntry {
                 route,
@@ -394,6 +431,11 @@ fn checkout_deleted(path: &Path) -> bool {
 }
 
 async fn probe(target: &str) -> Result<(), String> {
+    // A bracketed host claims to be a numeric IPv6 address. Keep a
+    // malformed literal out of DNS and give the competing owner a reason.
+    if target.starts_with('[') && target.parse::<SocketAddrV6>().is_err() {
+        return Err(format!("cannot resolve {target}: invalid IPv6 address"));
+    }
     let mut addresses = lookup_host(target)
         .await
         .map_err(|error| format!("cannot resolve {target}: {error}"))?;
@@ -493,4 +535,11 @@ fn save(path: &Path, table: &Table) -> Result<io::Result<()>, Error> {
         return Err(invalid("route store exceeds its size limit"));
     }
     atomic_write(path, &bytes)
+}
+
+async fn idle_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }

@@ -54,7 +54,7 @@ impl Fixture {
 
 pub(crate) struct Running {
     stop: Option<oneshot::Sender<()>>,
-    host: JoinHandle<Result<(), barge_gateway::Error>>,
+    host: JoinHandle<()>,
     pub(crate) endpoints: Endpoints,
 }
 
@@ -78,9 +78,13 @@ impl Running {
             .unwrap()
     }
 
+    pub(crate) async fn join(mut self) {
+        within(&mut self.host).await.unwrap();
+    }
+
     pub(crate) async fn stop(mut self) {
         self.stop.take().unwrap().send(()).unwrap();
-        within(&mut self.host).await.unwrap().unwrap();
+        within(&mut self.host).await.unwrap();
     }
 }
 

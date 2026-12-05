@@ -10,7 +10,8 @@ targets to register.
 Set the same [`Paths`](../../crates/barge-gateway/src/config.rs) in both tools.
 `Paths::production()` uses `/tmp/barge-gateway` for the machine's lock and
 control socket and `~/.barge/gateway` for durable state. Both tools run under
-the designated host user's UID. An installation can supply different paths
+the designated host user's UID. The Barge CLI places durable gateway state
+under the [Barge account state directory](architecture.md#layout-on-a-volume). An installation can supply different paths
 as long as all contenders use the same ones and the directories are
 owner-only.
 
@@ -23,14 +24,51 @@ only needs to talk to an existing host can use `Client::connect(paths.control)`.
 A version handshake precedes all operations. The Unix socket is mode
 `0600`, and both ends verify the peer's UID. A protocol mismatch reports both
 versions. Use a short control socket path so it fits the platform's Unix socket
-address limit. A client whose connection has been idle for 60 seconds reconnects
-before its next request.
+address limit. The server closes idle control connections after 60 seconds.
+The client checks an idle connection before sending the next operation and
+reconnects once if the peer has closed it.
 
 `Client` exposes `register`, `unregister`, `renew`, `list` and `status`.
 Status gives the host label, PID, versions, bound endpoints and counters.
 List and status reflect lease expiry even while the host retries an expiry
 write. `Config::status_prefix` can expose read-only `health`, `status`, `stats`
 and `routes` below a URL prefix to loopback HTTP clients.
+
+## Privileged setup and hosting
+
+The [install guide](../install-gateway.md) covers the Barge host. Installation
+is explicit and checks for an existing Effigy job, conflicting listeners and
+foreign configuration before changing the machine. Barge keeps its own
+mkcert CA in account state and configures trust as the host user.
+
+The library can plan, verify and remove macOS per-TLD resolver files and the
+Linux systemd-resolved drop-in. Both direct local TLD queries to the gateway's
+loopback DNS listener. The plan lists the files and resolver service commands,
+and the caller supplies elevation. Removal checks the expected file contents.
+
+On macOS, the root launchd job `dev.barge.gateway.bind-broker` accepts its
+designated user's requests on a root-owned Unix socket. It binds loopback HTTP
+and HTTPS, sends the descriptors using a versioned protocol, and closes its
+copies after acknowledgement. The user host runs DNS, TLS and the proxy.
+The library owns the broker identifiers and job definition for both hosts.
+On Linux, Barge's user unit invokes a root-owned copy with only the
+`CAP_NET_BIND_SERVICE` file capability. The explicit fallback uses ports
+18080 and 18443 without the capability.
+
+## Replacement and idle shutdown
+
+`elect_replacing` coordinates with normal election using a transition lock.
+The running host checks the successor's protocol and state directory, pauses
+route mutations and sends the bound DNS, HTTP and HTTPS sockets. It releases
+the primary lock after the successor validates the descriptors and acknowledges
+them. The successor uses the same sockets and reloads the route table. Accepted
+HTTP and HTTPS connections can drain in the old process for up to 30 seconds.
+Optional TCP aliases are rebound from the route table. A declined or timed-out
+transfer before acknowledgement leaves the original host in service.
+
+An embedding tool can set `Config::idle_grace` to exit after the live route
+table stays empty for that duration. Barge's installed host keeps serving an
+empty table.
 
 ## Routes and ownership
 
@@ -69,7 +107,7 @@ loopback addresses required by its operating system.
 A TLS registration reuses a valid cached key and certificate for its
 name or issues a replacement through `CertificateIssuer`. The production
 configuration uses mkcert for issuance. The host user configures
-trust separately. The host prunes aged orphan certificates on startup
+trust through mkcert. The host prunes aged orphan certificates on startup
 and during maintenance. Any name still in the route table keeps its
 cached certificate, even with TLS disabled.
 
@@ -86,6 +124,4 @@ without sleeping.
 
 Consumers link the crate by exact Git revision, as with
 [`barge-containers`](architecture.md#container-crate). This library was
-adapted from Effigy's MIT-licensed gateway at `0f823b57a`. Barge's
-installation and privileged listener integration are separate from the
-library's host and client API.
+adapted from Effigy's MIT-licensed gateway at `0f823b57a`.
