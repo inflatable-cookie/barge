@@ -680,21 +680,21 @@ mod tests {
                         CF_NOTIFICATION_DELIVER_IMMEDIATELY,
                     );
 
-                    // Wait for the monitor thread to write the initial active file.
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while read_presence_file(&output_for_watch)
-                        .ok()
-                        .map(|doc| doc.state)
-                        != Some(PresenceState::Active)
-                    {
+                    // Each atomic publication is the readiness signal for the
+                    // next action. Give the monitor time to finish its disk I/O
+                    // without making filesystem latency a test assertion.
+                    let wait_for_state = |expected| loop {
+                        let observed = read_presence_file(&output_for_watch);
+                        if observed.as_ref().is_ok_and(|doc| doc.state == expected) {
+                            break;
+                        }
                         assert!(
-                            Instant::now() < deadline,
-                            "initial active file not written: {:?} (stopping={})",
-                            read_presence_file(&output_for_watch),
-                            stopping.load(Ordering::SeqCst)
+                            !stopping.load(Ordering::SeqCst),
+                            "monitor stopped before publishing {expected:?}: {observed:?}"
                         );
-                        thread::yield_now();
-                    }
+                        thread::sleep(Duration::from_millis(10));
+                    };
+                    wait_for_state(PresenceState::Active);
 
                     // Deliver a real CoreFoundation notification through `session_notification_cb`.
                     CFNotificationCenterPostNotification(
@@ -706,14 +706,7 @@ mod tests {
                     );
                     CFRelease(cf_name);
 
-                    while read_presence_file(&output_for_watch)
-                        .ok()
-                        .map(|doc| doc.state)
-                        != Some(PresenceState::Locked)
-                    {
-                        assert!(Instant::now() < deadline, "locked transition not written");
-                        thread::yield_now();
-                    }
+                    wait_for_state(PresenceState::Locked);
 
                     // Signal stop and confirm `stop_run_loop` exits `CFRunLoopRunInMode`.
                     stop_tx.send(()).expect("send stop");

@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use barge::run::{
 };
 use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
+use barge_machine::daemon::with_loopback_completion;
 use barge_machine::{
     base64, git_relay_seal_purpose, parse_public_key, run_remote, seal_json, DaemonClient, Machine,
     PowerActionKind, Registry, RelayedGitCredential, ResolvedSecret, RunEvent,
@@ -59,17 +60,19 @@ impl PowerBackend for NoPower {
 }
 
 #[derive(Debug)]
-struct AtomicClock(AtomicU64);
+struct FixtureClock(Instant);
 
-impl AtomicClock {
-    fn new(now: u64) -> Self {
-        Self(AtomicU64::new(now))
-    }
-}
-
-impl Clock for AtomicClock {
+impl Clock for FixtureClock {
     fn now_unix_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        1_700_000_000_000
+    }
+
+    fn now_monotonic(&self) -> Instant {
+        self.0
+    }
+
+    fn uses_realtime_run_watchdog(&self) -> bool {
+        false
     }
 }
 
@@ -127,7 +130,7 @@ impl SecretTestServer {
             "runs": runs_cfg,
         });
         let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
-        let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
+        let clock = Arc::new(FixtureClock(Instant::now()));
         let controller = PowerController::new(Arc::new(NoPower), clock.clone());
         let daemon = Daemon::new(
             &config,
@@ -505,17 +508,20 @@ echo "command_phase_clean"
         panic!("expected remote resolution");
     };
     let mut streamed = Vec::<u8>::new();
-    let result = run_remote(&lease, &request, &mut |event| {
-        if let RunEvent::Output { data, .. } = event {
-            streamed.extend_from_slice(&data);
-        }
+    let result = with_loopback_completion(server.addr, || {
+        run_remote(&lease, &request, &mut |event| {
+            if let RunEvent::Output { data, .. } = event {
+                streamed.extend_from_slice(&data);
+            }
+        })
     })
     .unwrap();
     assert_eq!(result.outcome, RunOutcome::Exited { code: 0 }, "{result:?}");
 
     // Verify streamed output, retained log, RunResult JSON, and audit log contain ZERO sentinel values!
     let streamed_text = String::from_utf8_lossy(&streamed);
-    let retained_bytes = registry.fetch_log(&result.log).unwrap();
+    let retained_bytes =
+        with_loopback_completion(server.addr, || registry.fetch_log(&result.log)).unwrap();
     let retained_text = String::from_utf8_lossy(&retained_bytes);
     let result_json = serde_json::to_string(&result).unwrap();
     let audit_joined = server.audit_lines.lock().unwrap().join("\n");
@@ -973,7 +979,7 @@ exit 0
         "runs": runs_cfg,
     });
     let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
-    let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
+    let clock = Arc::new(FixtureClock(Instant::now()));
     let controller = PowerController::new(Arc::new(NoPower), clock.clone());
     let daemon = Daemon::new(
         &config,

@@ -229,6 +229,26 @@ pub fn acquire_container_lease_with_notice(
     options: &LeaseAcquireOptions,
     on_wait: &mut dyn FnMut(&LeaseWaitNotice),
 ) -> Result<LeaseAcquireOutcome, LeaseError> {
+    acquire_with(
+        barge,
+        runtime,
+        request,
+        options,
+        on_wait,
+        Instant::now,
+        Barge::container_lease,
+    )
+}
+
+pub(super) fn acquire_with(
+    barge: Option<&Barge>,
+    runtime: &dyn LeaseRuntime,
+    request: &ContainerLeaseRequest,
+    options: &LeaseAcquireOptions,
+    on_wait: &mut dyn FnMut(&LeaseWaitNotice),
+    now: impl Fn() -> Instant,
+    mut reserve: impl FnMut(&Barge, &ContainerLeaseRequest) -> barge::Result<ContainerLeaseOutcome>,
+) -> Result<LeaseAcquireOutcome, LeaseError> {
     let Some(barge) = barge else {
         return Ok(LeaseAcquireOutcome::NotManaged);
     };
@@ -256,13 +276,15 @@ pub fn acquire_container_lease_with_notice(
         &mut last_sweep_notes,
     );
 
-    let started = Instant::now();
+    let started = now();
     loop {
-        let remaining = options.wait_budget.saturating_sub(started.elapsed());
+        let remaining = options
+            .wait_budget
+            .saturating_sub(now().saturating_duration_since(started));
         let mut attempt = request.clone();
         attempt.wait = (!remaining.is_zero()).then(|| options.wait_slice.min(remaining));
 
-        match barge.container_lease(&attempt)? {
+        match reserve(barge, &attempt)? {
             ContainerLeaseOutcome::Leased(lease) => {
                 return Ok(LeaseAcquireOutcome::Leased(lease));
             }
@@ -274,7 +296,8 @@ pub fn acquire_container_lease_with_notice(
                 max,
                 active,
             } => {
-                let budget_exhausted = started.elapsed() >= options.wait_budget;
+                let budget_exhausted =
+                    now().saturating_duration_since(started) >= options.wait_budget;
                 if !budget_exhausted && !announced_wait {
                     announced_wait = true;
                     let notice = LeaseWaitNotice {
@@ -309,7 +332,7 @@ pub fn acquire_container_lease_with_notice(
                 if reclaimed {
                     let mut retry = request.clone();
                     retry.wait = None;
-                    match barge.container_lease(&retry)? {
+                    match reserve(barge, &retry)? {
                         ContainerLeaseOutcome::Leased(lease) => {
                             return Ok(LeaseAcquireOutcome::Leased(lease));
                         }

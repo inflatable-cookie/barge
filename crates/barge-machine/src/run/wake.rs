@@ -1,5 +1,6 @@
 //! Wake-window timing and daemon readiness polling for remote runs.
 
+use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -13,32 +14,58 @@ enum AwakePolicy {
     RequireAnswerInWindow,
 }
 
+pub(super) trait WakeClock: fmt::Debug + Sync {
+    fn now(&self) -> Instant;
+    fn sleep(&self, delay: Duration);
+}
+
+#[derive(Debug)]
+struct SystemWakeClock;
+
+impl WakeClock for SystemWakeClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub(super) struct WakeWindow {
+pub(super) struct WakeWindow<'a> {
+    clock: &'a dyn WakeClock,
     started: Instant,
     timeout: Duration,
 }
 
-impl WakeWindow {
+impl WakeWindow<'static> {
     pub(super) fn start(timeout: Duration) -> Self {
+        Self::with_clock(timeout, &SystemWakeClock)
+    }
+}
+
+impl<'a> WakeWindow<'a> {
+    pub(super) fn with_clock(timeout: Duration, clock: &'a dyn WakeClock) -> Self {
         Self {
-            started: Instant::now(),
+            clock,
+            started: clock.now(),
             timeout,
         }
     }
 
     pub(super) fn remaining(self) -> Duration {
-        self.timeout.saturating_sub(self.started.elapsed())
+        self.timeout.saturating_sub(self.elapsed())
     }
 
     pub(super) fn elapsed(self) -> Duration {
-        self.started.elapsed()
+        self.clock.now().saturating_duration_since(self.started)
     }
 }
 
 pub(super) struct WakeWait<'a> {
     machine: &'a str,
-    window: WakeWindow,
+    window: WakeWindow<'a>,
     waking_ms: &'a mut Option<u64>,
     cancelled: Option<&'a AtomicBool>,
     readiness: &'a str,
@@ -49,7 +76,7 @@ pub(super) struct WakeWait<'a> {
 impl<'a> WakeWait<'a> {
     pub(super) fn after_wake(
         machine: &'a str,
-        window: WakeWindow,
+        window: WakeWindow<'a>,
         waking_ms: &'a mut Option<u64>,
         cancelled: Option<&'a AtomicBool>,
     ) -> Self {
@@ -66,7 +93,7 @@ impl<'a> WakeWait<'a> {
 
     pub(super) fn for_sync_retry(
         machine: &'a str,
-        window: WakeWindow,
+        window: WakeWindow<'a>,
         waking_ms: &'a mut Option<u64>,
         cancelled: Option<&'a AtomicBool>,
         last_error: String,
@@ -132,18 +159,18 @@ pub(super) fn wait_until_awake<T>(
                 wait.last_error.as_deref(),
             ));
         }
-        std::thread::sleep(remaining.min(WAKE_POLL));
+        wait.window.clock.sleep(remaining.min(WAKE_POLL));
     }
 }
 
-pub(super) fn record_waking_time(window: WakeWindow, waking_ms: &mut Option<u64>) {
+pub(super) fn record_waking_time(window: WakeWindow<'_>, waking_ms: &mut Option<u64>) {
     *waking_ms = millis(window.elapsed());
 }
 
-pub(super) fn sleep_wake_poll(window: WakeWindow) {
+pub(super) fn sleep_wake_poll(window: WakeWindow<'_>) {
     let remaining = window.remaining();
     if !remaining.is_zero() {
-        std::thread::sleep(remaining.min(WAKE_POLL));
+        window.clock.sleep(remaining.min(WAKE_POLL));
     }
 }
 

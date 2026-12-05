@@ -418,27 +418,30 @@ mod tests {
     #[test]
     fn wake_command_keeps_running_after_the_startup_window() {
         let temp = tempfile::tempdir().unwrap();
-        let script_path = temp.path().join("long-running");
-        let started = temp.path().join("started");
-        let completed = temp.path().join("completed");
-        script(
-            &script_path,
-            "printf started > \"$1.tmp\" && /bin/mv \"$1.tmp\" \"$1\"\nsleep 2\nprintf completed > \"$2.tmp\" && /bin/mv \"$2.tmp\" \"$2\"",
-        );
+        let messages = temp.path().join("messages");
+        assert!(Command::new("mkfifo")
+            .arg(&messages)
+            .status()
+            .unwrap()
+            .success());
         let machine = configured_machine(vec![
-            script_path.display().to_string(),
-            started.display().to_string(),
-            completed.display().to_string(),
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'started\ncompleted\n' > \"$1\"".to_owned(),
+            "_".to_owned(),
+            messages.display().to_string(),
         ]);
 
+        // The command waits for a FIFO reader, which opens only after wake
+        // returns. Its completion proves wake left the running child alive.
         assert_eq!(
             wake_configured(&machine, &UnexpectedSender).unwrap(),
             WakeResult::Command
         );
-        assert_eq!(wait_for_file(&started, Duration::from_secs(5)), "started");
+        let received = std::fs::read_to_string(&messages).unwrap();
         assert_eq!(
-            wait_for_file(&completed, Duration::from_secs(6)),
-            "completed"
+            received.lines().collect::<Vec<_>>(),
+            ["started", "completed"]
         );
     }
 

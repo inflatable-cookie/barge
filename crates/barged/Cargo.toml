@@ -38,6 +38,7 @@ zbus.workspace = true
 # even when a test panics. Test-only, so the daemon's own tree is unchanged.
 [dev-dependencies]
 barge = { workspace = true, features = ["testing"] }
+barge-machine = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

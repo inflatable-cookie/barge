@@ -39,7 +39,7 @@ impl Fixture {
 
     fn engine(&self, name: &str, body: &str) -> io::Result<PathBuf> {
         let script = format!(
-            "#!/bin/sh\nroot=$(/usr/bin/dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$root/calls\"\n{body}\n"
+            "#!/bin/sh\nroot=${{0%/*}}\nprintf '%s\\n' \"$*\" >> \"$root/calls\"\n{body}\n"
         );
         self.write(name, script)?;
         let path = self.path(name);
@@ -1058,10 +1058,11 @@ fn managed_stop_checks_state_after_success_failure_and_deadline() {
         ("hung", StopOutcome::Fallback),
     ] {
         let fixture = Fixture::new().unwrap();
-        fixture.write("mode", mode).unwrap();
-        fixture.write("id", ID).unwrap();
-        let program = fixture.engine("nerdctl", r#"
-id=$(/bin/cat "$root/id")
+        // Supply scenario inputs when building the engine. The graceful
+        // stop's short budget should cover the stop, not extra fixture reads.
+        let body = format!(
+            "id='{ID}'\nmode='{mode}'\n{}",
+            r#"
 case "$*" in
   'ps --all --no-trunc --filter label=com.docker.compose.project=demo --format {{.ID}}') printf '%s\n' "$id" ;;
   "container inspect $id")
@@ -1070,7 +1071,7 @@ case "$*" in
     printf '[{"Id":"%s","Name":"demo-api-1","State":{"Status":"%s","Running":%s},"Config":{"Labels":{"com.docker.compose.project":"demo","org.example.owner":"test"}}}]\n' "$id" "$state" "$running"
     ;;
   *' stop --timeout=1')
-    case "$(/bin/cat "$root/mode")" in
+    case "$mode" in
       graceful) : > "$root/stopped" ;;
       warned) printf 'could not stop container\n' >&2 ;;
       failed) exit 7 ;;
@@ -1081,7 +1082,9 @@ case "$*" in
   "stop --time 0 $id") : > "$root/stopped" ;;
   *) exit 91 ;;
 esac
-"#).unwrap();
+"#
+        );
+        let program = fixture.engine("nerdctl", &body).unwrap();
         let mut spec = ComposeSpec::new(
             Nerdctl::direct().with_program(program),
             "demo",

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use barge_machine::daemon::with_loopback_completion;
 use barge_machine::{
     auth, parse_public_key, DaemonClient, KeyPair, PairRole, PairStatus, Pending, PowerActionKind,
     PowerState, State, CANCEL_RESULT_SCHEMA, DAEMON_ERROR_SCHEMA, POWER_RESULT_SCHEMA,
@@ -58,17 +59,28 @@ impl RecordingBackend {
 }
 
 #[derive(Debug, Default)]
-struct FakeClock(Mutex<u64>);
+struct FakeClock(Mutex<Option<u64>>);
 
 impl FakeClock {
     fn at(&self, millis: u64) {
-        *self.0.lock().unwrap() = millis;
+        *self.0.lock().unwrap() = Some(millis);
     }
     fn advance(&self, millis: u64) {
-        *self.0.lock().unwrap() += millis;
+        *self
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("freeze the clock first") += millis;
+    }
+    fn follow_system_time(&self) {
+        *self.0.lock().unwrap() = None;
     }
     fn now(&self) -> u64 {
-        *self.0.lock().unwrap()
+        self.0
+            .lock()
+            .unwrap()
+            .unwrap_or_else(|| barged::SystemClock.now_unix_ms())
     }
 }
 
@@ -647,7 +659,12 @@ fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
     )
     .unwrap();
     let mut harness = Harness::lan(temp, config, false);
-    harness.clock.at(barged::SystemClock.now_unix_ms());
+    with_loopback_completion(harness.address, || check_lan_pairing(&mut harness));
+}
+
+fn check_lan_pairing(harness: &mut Harness) {
+    // Match the real time the client signs throughout the exchange.
+    harness.clock.follow_system_time();
 
     // mDNS seam advertised `_barged._tcp` with id, name, mode and protocol version.
     // Wait briefly until serve starts if needed by checking state first (which proves serve loop is running).
@@ -814,6 +831,7 @@ fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
     assert!(harness.client.approve_pair(&started3.request_id).is_err());
 
     // 4. Pair fourth client and let it expire after 2 minutes (120,000 ms).
+    harness.clock.at(harness.clock.now());
     let keys4 = KeyPair::generate().unwrap();
     let started4 = harness
         .client
@@ -829,8 +847,7 @@ fn lan_pairing_approve_deny_expiry_per_client_auth_and_revoke() {
         PairStatus::Expired
     );
     assert!(harness.client.approve_pair(&started4.request_id).is_err());
-    // Re-sync the daemon clock with SystemTime before signed requests below.
-    harness.clock.at(barged::SystemClock.now_unix_ms());
+    harness.clock.follow_system_time();
 
     // 5. List clients and revoke client1; client2 still works, client1 is rejected.
     let list = client1.clients().unwrap();
@@ -1015,7 +1032,7 @@ fn the_tailnet_listener_refuses_pairing_and_serves_a_paired_client_with_no_allow
     );
     let tailnet_address = harness.wait_for_tailnet();
     // Signed requests carry the real time, so the fake clock follows it.
-    harness.clock.at(barged::SystemClock.now_unix_ms());
+    harness.clock.follow_system_time();
 
     // Pairing is a LAN act: the tailnet listener refuses it outright.
     let (status, body) = raw_at(
