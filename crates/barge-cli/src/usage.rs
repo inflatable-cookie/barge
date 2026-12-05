@@ -61,6 +61,20 @@ usage: barge container status [--json]
   container status                      leases and their endings
 usage: barge container return [--json] <id>
   container return <id>                 release a lease after stopping its stack
+usage: barge service <command>
+usage: barge service start [--json] <machine> [--port NAME=PORT]... [--ttl DUR] [--request FILE] [--image PROFILE] [--cwd PATH] -- ARGV...
+  service start                         start a leased service on a named machine
+usage: barge service list [--json] <machine>
+  service list                          show live services
+usage: barge service status [--json] <machine> <id>
+  service status                        show a service's lifecycle, lease and ports
+usage: barge service renew [--json] <machine> <id> [--ttl DUR]
+  service renew                         reset a service's lease
+usage: barge service stop [--json] <machine> <id>
+  service stop                          stop a service and wait for cleanup
+usage: barge service logs [--json] <machine> <id> [--follow]
+  service logs                          read a service's log tail or follow live output
+
 usage: barge run <command>
 usage: barge run resolve [--json] [--platform PLATFORM] [--cwd PATH]
   run resolve                           preview placement for a JSON request on stdin
@@ -126,6 +140,7 @@ const VALUELESS_OPTIONS: &[&str] = &[
     "clear-idle-stop",
     "confirm-stopped",
     "dry-run",
+    "follow",
     "h",
     "help",
     "import-layout",
@@ -193,6 +208,7 @@ const VERBS: &[&str] = &[
     "prune",
     "container",
     "run",
+    "service",
     "scratch",
     "machine",
 ];

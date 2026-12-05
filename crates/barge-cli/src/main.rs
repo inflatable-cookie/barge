@@ -27,6 +27,7 @@ mod prune;
 mod root;
 mod run;
 mod scratch;
+mod service;
 mod status;
 mod survey;
 mod usage;
@@ -158,6 +159,10 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
         }
         "container" => {
             container::container(rest, json)?;
+            ExitCode::SUCCESS
+        }
+        "service" => {
+            service::run(rest, json)?;
             ExitCode::SUCCESS
         }
         "run" => {

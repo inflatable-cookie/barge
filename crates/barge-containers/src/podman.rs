@@ -136,11 +136,13 @@ impl Podman {
                 .arg(format!(
                     "--property=TimeoutStopSec={}s",
                     STOP_TIMEOUT.as_secs()
-                ))
-                .arg(format!(
+                ));
+            if timeout != Duration::MAX {
+                command.arg(format!(
                     "--property=RuntimeMaxSec={}ms",
                     unit_timeout.as_millis()
                 ));
+            }
             for key in self.host_env.keys() {
                 let mut flag = OsString::from("--setenv=");
                 flag.push(key);
@@ -207,7 +209,51 @@ impl Podman {
                 "container input and an env file both need stdin",
             ));
         }
-        self.prepare_run(spec, timeout, Some(input))
+        self.prepare_run(spec, timeout, Some(input), None)
+    }
+
+    /// Prepare a service on an isolated bridge with loopback-only, ephemeral
+    /// TCP port publications. The caller owns its lifetime and cleanup.
+    pub fn run_service(
+        &self,
+        spec: &ContainerSpec,
+        ports: &[u16],
+        input: Option<File>,
+    ) -> Result<Invocation, Error> {
+        if spec.network != Network::Default || ports.contains(&0) {
+            return Err(Error::InvalidSpec(
+                "service ports require an isolated network and nonzero TCP ports",
+            ));
+        }
+        if input.is_some() && !spec.env.0.is_empty() {
+            return Err(Error::InvalidSpec(
+                "container input and an env file both need stdin",
+            ));
+        }
+        self.prepare_run(spec, Duration::MAX, input, Some(ports))
+    }
+
+    /// Read Podman's published port table for a named container.
+    pub fn published_ports(&self, name: &str) -> Result<String, Error> {
+        validate_name(name)?;
+        self.control_stdout("podman port", ["port", name], Duration::from_secs(2))
+    }
+
+    /// Whether Podman reports that the named container is running.
+    pub fn container_running(&self, name: &str) -> Result<bool, Error> {
+        validate_name(name)?;
+        let running = self.control_stdout(
+            "podman container inspect",
+            [
+                "container",
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                name,
+            ],
+            Duration::from_secs(2),
+        )?;
+        Ok(running.trim() == "true")
     }
 
     fn prepare_run(
@@ -215,6 +261,7 @@ impl Podman {
         spec: &ContainerSpec,
         timeout: Duration,
         input: Option<File>,
+        loopback_ports: Option<&[u16]>,
     ) -> Result<Invocation, Error> {
         crate::cli_support::validate_image(spec.image.as_str())?;
         if let Some(name) = spec.name.as_deref() {
@@ -269,6 +316,12 @@ impl Podman {
                 command.arg("--network=none");
             }
         }
+        if let Some(ports) = loopback_ports {
+            command.arg("--network=bridge");
+            for port in ports {
+                command.arg(format!("--publish=127.0.0.1::{port}/tcp"));
+            }
+        }
         if spec.disable_selinux_labels {
             command.arg("--security-opt=label=disable");
         }
@@ -301,10 +354,11 @@ impl Podman {
         }
         // The client deadline also covers engine startup. Conmon limits the
         // container separately if the client is killed before it can stop it.
-        let seconds = timeout.as_secs().saturating_add(1).min(i32::MAX as u64);
-        command
-            .arg("--pull=never")
-            .arg(format!("--timeout={seconds}"));
+        command.arg("--pull=never");
+        if timeout != Duration::MAX {
+            let seconds = timeout.as_secs().saturating_add(1).min(i32::MAX as u64);
+            command.arg(format!("--timeout={seconds}"));
+        }
         let input = if input.is_some() {
             command.arg("--interactive");
             input
@@ -339,7 +393,7 @@ fn systemd_argument(argument: &OsStr) -> Cow<'_, OsStr> {
 
 impl Engine for Podman {
     fn run(&self, spec: &ContainerSpec, timeout: Duration) -> Result<Invocation, Error> {
-        self.prepare_run(spec, timeout, None)
+        self.prepare_run(spec, timeout, None, None)
     }
 
     fn exec(&self, name: &str, argv: &[OsString], timeout: Duration) -> Result<Invocation, Error> {
@@ -450,6 +504,35 @@ impl Engine for Podman {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_uses_ephemeral_loopback_ports_and_has_no_wall_clock_limit() {
+        let engine = Podman::from_process().with_systemd(Systemd {
+            unit_prefix: "barge-run-".into(),
+            run_description: "barge run ".into(),
+        });
+        let spec = ContainerSpec {
+            image: "local/test".into(),
+            name: Some("barge-run-cmd-service".into()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        let invocation = engine.run_service(&spec, &[4173, 9000], None).unwrap();
+        let args: Vec<_> = invocation
+            .arguments()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        for flag in [
+            "--network=bridge",
+            "--publish=127.0.0.1::4173/tcp",
+            "--publish=127.0.0.1::9000/tcp",
+        ] {
+            assert!(args.iter().any(|arg| arg == flag));
+        }
+        assert!(args
+            .iter()
+            .all(|arg| !arg.starts_with("--timeout=") && !arg.contains("RuntimeMaxSec")));
+    }
 
     #[test]
     fn systemd_units_are_distinct_bounded_and_carry_only_environment_names() {

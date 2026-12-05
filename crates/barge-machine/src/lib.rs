@@ -12,6 +12,7 @@ mod registry;
 mod run;
 pub mod seal;
 pub mod secrets;
+mod service;
 mod state;
 mod wol;
 pub use barge::run::UserActivitySource;
@@ -63,9 +64,16 @@ pub mod source_upload {
     pub const MAX_LEGACY_SOURCE_BYTES: u64 = 47 << 20;
 }
 pub use registry::{sanitize_machine_name, ClientCredentials, Machine, Path, Registry};
+pub use service::{
+    ServiceBinding, ServiceList, ServiceLog, ServicePhase, ServicePort, ServiceRenew, ServiceStart,
+    ServiceStatus, SERVICE_LIST_SCHEMA, SERVICE_LOG_SCHEMA, SERVICE_RENEW_SCHEMA,
+    SERVICE_START_SCHEMA, SERVICE_STATUS_SCHEMA,
+};
+
 pub use run::{
     fetch_log, fetch_output, run_preview, run_remote, run_remote_with_cancel, run_resolve,
-    run_resolve_with_capacity, DaemonStateProbe, FetchedOutput, OutputSelector, RunEvent,
+    run_resolve_with_capacity, source_from_checkout, start_service, DaemonStateProbe,
+    FetchedOutput, OutputSelector, RunEvent,
 };
 #[cfg(not(unix))]
 compile_error!("barge-machine requires Unix");

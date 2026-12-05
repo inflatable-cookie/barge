@@ -167,6 +167,12 @@ pub struct State {
     /// Run capabilities advertised by `barged`, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_capabilities: Vec<String>,
+    /// Service capacity and live services, present only with runs=1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_services: Option<u32>,
+    /// Live services, omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<crate::ServiceStatus>,
     /// Operator-allowlisted image profile names, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_images: Vec<String>,
@@ -195,6 +201,8 @@ impl State {
             keep_awake_until_unix_ms: None,
             run_mounts: Vec::new(),
             run_capabilities: Vec::new(),
+            max_services: None,
+            services: Vec::new(),
             run_images: Vec::new(),
         }
     }

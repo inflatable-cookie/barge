@@ -1046,6 +1046,7 @@ pub(super) fn check_toolchain(
         cancelled,
         container,
         None,
+        None,
         move |stream, bytes| match stream {
             RunOutputStream::Stdout => {
                 out_capture
@@ -1121,6 +1122,7 @@ where
         cancelled,
         container,
         None,
+        None,
         on_output,
     )
 }
@@ -1138,6 +1140,7 @@ pub(super) fn run_command_with_redaction<F>(
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
     redactor: Option<SecretRedactor>,
+    service: Option<(&super::service::Service, &super::registry::RunHandle)>,
     on_output: F,
 ) -> RunOutcome
 where
@@ -1152,6 +1155,7 @@ where
         cancelled,
         container,
         redactor.clone(),
+        service,
         on_output,
     );
     match (outcome, redactor) {
@@ -1175,6 +1179,7 @@ fn run_command_inner<F>(
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
     redactor: Option<SecretRedactor>,
+    service: Option<(&super::service::Service, &super::registry::RunHandle)>,
     on_output: F,
 ) -> RunOutcome
 where
@@ -1196,6 +1201,8 @@ where
             Duration::MAX
         }
     };
+    let container_ports = service.map(|(service, _)| service.container_ports());
+    let mut host_ports = None;
     let (mut status_channel, invocation, spawn_label) = match container {
         Some(spec) => {
             let dir = container_status_dir(spec.build_root);
@@ -1247,8 +1254,20 @@ where
                 argv,
                 env,
             )
-            .and_then(|(container, helper_env)| {
+            .and_then(|(mut container, helper_env)| {
                 let engine = transient::engine(spec.host_env);
+                if let Some(ports) = &container_ports {
+                    container.network = Network::Default;
+                    let input = (!helper_env.is_empty())
+                        .then(|| stage_helper_env(&helper_env))
+                        .transpose()
+                        .map_err(|error| {
+                            Error::new(format!("cannot stage helper environment: {error}"))
+                        })?;
+                    return engine
+                        .run_service(&container, ports, input)
+                        .map_err(|error| Error::new(error.to_string()));
+                }
                 // Barged stops and verifies the container before killing its client.
                 let timeout = transport_timeout(REAP_TIMEOUT);
                 if helper_env.is_empty() {
@@ -1276,6 +1295,19 @@ where
         None => {
             let mut cmd = Command::new(program);
             cmd.args(args).current_dir(work_dir).env_clear().envs(env);
+            if let Some((service, _)) = service {
+                let mut port_env = BTreeMap::new();
+                host_ports = match service.reserve_host_ports(&mut port_env) {
+                    Ok(ports) => Some(ports),
+                    Err(error) => {
+                        return RunOutcome::Infrastructure {
+                            stage: RunStage::Running,
+                            reason: format!("cannot allocate loopback service ports: {error}"),
+                        }
+                    }
+                };
+                cmd.envs(port_env);
+            }
             (
                 None,
                 Invocation::new(cmd, "run command", transport_timeout(TERM_GRACE)),
@@ -1284,6 +1316,13 @@ where
         }
     };
 
+    if service.is_some() && cancelled.load(Ordering::SeqCst) {
+        if let Some((_, path)) = &status_channel {
+            let _ = fs::remove_file(path);
+        }
+        return RunOutcome::Cancelled;
+    }
+    let host_addresses = host_ports.map(super::service::HostPorts::release);
     let mut child = match invocation.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1322,6 +1361,17 @@ where
 
     // The subprocess budget starts after spawn and pipe setup.
     let budget = RunBudget::start(budget.clock, budget.limit);
+    if let (Some((service, handle)), Some(addresses)) = (service, host_addresses) {
+        service.publish_ready(handle, budget.clock, addresses);
+    }
+    let mut readiness = container_ports
+        .filter(|_| container.is_some())
+        .map(super::service::ContainerReadiness::new);
+    let poll = if service.is_some() {
+        Duration::from_millis(100)
+    } else {
+        POLL_INTERVAL
+    };
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
             break end_run(container, &mut child, RunOutcome::Cancelled);
@@ -1354,7 +1404,30 @@ where
                     reason: format!("process ended with unknown status {status}"),
                 };
             }
-            Ok(None) => budget.clock.wait_for_run(RunWait::Child, POLL_INTERVAL),
+            Ok(None) => {
+                if let (Some(probe), Some(spec), Some((service, handle))) =
+                    (&mut readiness, container, service)
+                {
+                    match probe.addresses(spec) {
+                        Ok(Some(addresses)) => {
+                            service.publish_ready(handle, budget.clock, addresses);
+                            readiness = None;
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            break end_run(
+                                container,
+                                &mut child,
+                                RunOutcome::Infrastructure {
+                                    stage: RunStage::Running,
+                                    reason,
+                                },
+                            )
+                        }
+                    }
+                }
+                budget.clock.wait_for_run(RunWait::Child, poll);
+            }
             Err(error) => {
                 break end_run(
                     container,
@@ -1372,6 +1445,17 @@ where
     // budget and cancellation. A background descendant in the process group
     // that inherited stdout/stderr keeps the pipes open until it exits or the
     // group is killed.
+    if service.is_some()
+        && container.is_none()
+        && matches!(
+            outcome,
+            RunOutcome::Exited { .. } | RunOutcome::Signalled { .. }
+        )
+    {
+        // A service ends when its leader exits, even if a descendant still has
+        // the pipes open. Drain output after terminating that process group.
+        child.terminate_group(TERM_GRACE);
+    }
     if matches!(
         outcome,
         RunOutcome::Exited { .. } | RunOutcome::Signalled { .. }

@@ -11,6 +11,7 @@ use barge::run::{RunPhase, RunResult};
 use barge_machine::{auth, RelayedGitCredential, RunStreamEvent, RunStreamEventKind};
 
 use crate::runs::archive::ArchiveBody;
+use crate::runs::service::Service;
 use crate::runs::RunError;
 
 /// Staged patches for uploads that are never started expire after 10 minutes
@@ -18,6 +19,7 @@ use crate::runs::RunError;
 const MAX_STAGED_PATCH_TTL_MS: u64 = 10 * 60 * 1000;
 /// Maximum number of sealed payload digests retained for replay protection.
 const MAX_USED_SEALED_PAYLOADS: usize = 16_384;
+const MAX_SERVICE_EVENTS: usize = 128;
 
 /// Pending on-demand Git credential relay request waiting for the initiator's answer.
 struct PendingGitCredential {
@@ -47,6 +49,7 @@ impl PendingGitCredential {
 /// Live state and bounded event buffer of one run.
 pub(crate) struct RunHandle {
     request_digest: String,
+    service: Option<Service>,
     state: Mutex<RunStreamState>,
     notify: Condvar,
     cancelled: Arc<AtomicBool>,
@@ -56,7 +59,8 @@ pub(crate) struct RunHandle {
 struct RunStreamState {
     /// Live events while the run is active or has attached streams. Cleared
     /// once finished and all active streams have drained so memory stays bounded.
-    events: Vec<RunStreamEvent>,
+    events: VecDeque<RunStreamEvent>,
+    event_offset: usize,
     events_dropped: bool,
     active_streams: usize,
     ever_streamed: bool,
@@ -120,11 +124,13 @@ impl Drop for StreamGuard {
 }
 
 impl RunHandle {
-    pub(crate) fn new(request_digest: String) -> Self {
+    pub(super) fn new(request_digest: String, service: Option<Service>) -> Self {
         Self {
             request_digest,
+            service,
             state: Mutex::new(RunStreamState {
-                events: Vec::new(),
+                events: VecDeque::new(),
+                event_offset: 0,
                 events_dropped: false,
                 active_streams: 0,
                 ever_streamed: false,
@@ -134,6 +140,16 @@ impl RunHandle {
             notify: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
             pending_credentials: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(super) fn service(&self) -> Option<&Service> {
+        self.service.as_ref()
+    }
+
+    pub(crate) fn disconnect(&self) {
+        if self.service.is_none() {
+            self.cancel();
         }
     }
 
@@ -153,6 +169,10 @@ impl RunHandle {
             return false;
         }
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(service) = &self.service {
+            service.stopping();
+        }
+        self.notify.notify_all();
         self.abort_pending_credentials("run cancelled");
         true
     }
@@ -218,9 +238,8 @@ impl RunHandle {
                 lock(&self.pending_credentials).remove(&credential_id);
                 return Err("initiator stream is not connected".to_owned());
             }
-            let seq = (state.events.len() as u64) + 1;
-            state.events.push(RunStreamEvent::new(
-                seq,
+            self.record_event(
+                &mut state,
                 now_unix_ms,
                 RunStreamEventKind::GitCredentialRequest {
                     credential_id: credential_id.clone(),
@@ -229,7 +248,7 @@ impl RunHandle {
                     host,
                     path,
                 },
-            ));
+            );
             self.notify.notify_all();
         }
 
@@ -298,41 +317,54 @@ impl RunHandle {
         })
     }
 
-    /// Wait up to `timeout` for events starting at `cursor`.
-    /// Returns `(new_events, finished)`.
+    /// Return events after the cursor, the next cursor, and whether the stream ended.
     pub(crate) fn read_events_from(
         &self,
         cursor: usize,
         timeout: Duration,
-    ) -> (Vec<RunStreamEvent>, bool) {
+    ) -> (Vec<RunStreamEvent>, usize, bool) {
         let mut guard = lock(&self.state);
-        if cursor >= guard.events.len() && guard.result.is_none() {
-            let (next_guard, _) = self
+        if cursor >= guard.event_offset + guard.events.len() && guard.result.is_none() {
+            (guard, _) = self
                 .notify
                 .wait_timeout(guard, timeout)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        let slice = if cursor < guard.events.len() {
-            guard.events[cursor..].to_vec()
-        } else {
-            Vec::new()
-        };
-        let finished = guard.result.is_some() && cursor + slice.len() >= guard.events.len();
-        (slice, finished)
+        let events = guard
+            .events
+            .iter()
+            .skip(cursor.saturating_sub(guard.event_offset))
+            .cloned()
+            .collect();
+        (
+            events,
+            guard.event_offset + guard.events.len(),
+            guard.result.is_some(),
+        )
+    }
+
+    fn record_event(&self, state: &mut RunStreamState, timestamp: u64, kind: RunStreamEventKind) {
+        if self.service.is_some() && state.events.len() == MAX_SERVICE_EVENTS {
+            state.events.pop_front();
+            state.event_offset += 1;
+        }
+        let seq = (state.event_offset + state.events.len()) as u64 + 1;
+        state
+            .events
+            .push_back(RunStreamEvent::new(seq, timestamp, kind));
     }
 
     pub(crate) fn push_event(&self, timestamp_unix_ms: u64, kind: RunStreamEventKind) {
         let mut guard = lock(&self.state);
-        let seq = (guard.events.len() as u64) + 1;
-        guard
-            .events
-            .push(RunStreamEvent::new(seq, timestamp_unix_ms, kind));
+        self.record_event(&mut guard, timestamp_unix_ms, kind);
         self.notify.notify_all();
     }
 
     pub(crate) fn finish(&self, timestamp_unix_ms: u64, result: RunResult) {
         self.abort_pending_credentials("run finished");
+        if let Some(service) = &self.service {
+            service.finished();
+        }
         let mut guard = lock(&self.state);
         guard.result = Some(result.clone());
         guard.finished_unix_ms = Some(timestamp_unix_ms);
@@ -341,14 +373,13 @@ impl RunHandle {
             guard.events.shrink_to_fit();
             guard.events_dropped = true;
         } else {
-            let seq = (guard.events.len() as u64) + 1;
-            guard.events.push(RunStreamEvent::new(
-                seq,
+            self.record_event(
+                &mut guard,
                 timestamp_unix_ms,
                 RunStreamEventKind::Finished {
                     result: Box::new(result),
                 },
-            ));
+            );
         }
         self.notify.notify_all();
     }
@@ -386,10 +417,11 @@ pub(crate) struct RunRegistry {
     mirror_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     retention_ms: u64,
     patch_ttl_ms: u64,
+    max_services: u32,
 }
 
 impl RunRegistry {
-    pub(crate) fn new(retention_s: u64) -> Self {
+    pub(crate) fn new(retention_s: u64, max_services: u32) -> Self {
         let retention_ms = retention_s.saturating_mul(1000);
         let patch_ttl_ms = retention_ms.min(MAX_STAGED_PATCH_TTL_MS);
         Self {
@@ -397,6 +429,7 @@ impl RunRegistry {
             mirror_locks: Mutex::new(HashMap::new()),
             retention_ms,
             patch_ttl_ms,
+            max_services,
         }
     }
 
@@ -464,7 +497,8 @@ impl RunRegistry {
     ///
     /// Refuses with `BadRequest` (keeping staged payloads intact) if a staged
     /// payload for `request_id` belongs to a different repository.
-    pub(crate) fn register_run(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn register_run(
         &self,
         request_id: &str,
         request_digest: String,
@@ -472,6 +506,7 @@ impl RunRegistry {
         repo_hash: &str,
         slot: u32,
         now_unix_ms: u64,
+        service: Option<Service>,
     ) -> std::result::Result<(Arc<RunHandle>, StagedUpload), RunError> {
         let mut state = lock(&self.state);
         self.evict_locked(&mut state, now_unix_ms);
@@ -483,7 +518,13 @@ impl RunRegistry {
             });
         }
         let slot_key = (repo_hash.to_string(), slot);
-        if state.active_slots.contains(&slot_key) {
+        if service.is_some() && Self::services(&state).count() >= self.max_services as usize {
+            return Err(RunError::Conflict {
+                code: "service_slots_busy",
+                message: format!("all {} service slots are in use", self.max_services),
+            });
+        }
+        if service.is_none() && state.active_slots.contains(&slot_key) {
             return Err(RunError::Conflict {
                 code: "slot_busy",
                 message: format!("repo {repo:?} slot {slot} already has an active run"),
@@ -507,12 +548,33 @@ impl RunRegistry {
             patch: state.staged_patches.remove(request_id),
             archive: state.staged_archives.remove(request_id),
         };
-        let handle = Arc::new(RunHandle::new(request_digest));
-        state.active_slots.insert(slot_key);
+        if service.is_none() {
+            state.active_slots.insert(slot_key);
+        }
+        let handle = Arc::new(RunHandle::new(request_digest, service));
         state
             .runs
             .insert(request_id.to_string(), Arc::clone(&handle));
         Ok((handle, staged))
+    }
+
+    fn services(state: &State) -> impl Iterator<Item = &Arc<RunHandle>> {
+        state
+            .runs
+            .values()
+            .filter(|handle| handle.service().is_some() && !handle.is_finished())
+    }
+
+    pub(super) fn live_services(&self) -> Vec<Arc<RunHandle>> {
+        Self::services(&lock(&self.state)).cloned().collect()
+    }
+
+    pub(crate) fn active_batch_count(&self) -> usize {
+        lock(&self.state)
+            .runs
+            .values()
+            .filter(|handle| handle.service().is_none() && !handle.is_finished())
+            .count()
     }
 
     /// Runs accepted and not yet published as finished.
@@ -530,7 +592,11 @@ impl RunRegistry {
         handles.into_iter().filter(|handle| handle.cancel()).count()
     }
 
-    pub(crate) fn release_slot(&self, repo_hash: &str, slot: u32) {
+    pub(super) fn discard_run(&self, id: &str) {
+        lock(&self.state).runs.remove(id);
+    }
+
+    fn release_slot(&self, repo_hash: &str, slot: u32) {
         let mut state = lock(&self.state);
         state.active_slots.remove(&(repo_hash.to_string(), slot));
     }
@@ -632,8 +698,43 @@ mod tests {
     }
 
     #[test]
+    fn service_slots_stay_reserved_through_teardown_and_do_not_consume_batch_slots() {
+        let registry = RunRegistry::new(60, 1);
+        let clock = crate::SystemClock;
+        let register = |id: &str, is_service: bool| {
+            let service = is_service.then(|| {
+                Service::new(id.to_owned(), Vec::new(), &clock, Duration::from_secs(60)).unwrap()
+            });
+            registry.register_run(id, "digest".to_owned(), "repo", "hash", 0, 1, service)
+        };
+        let (batch, _) = register("batch", false).unwrap();
+        let (service, _) = register("service", true).unwrap();
+        assert_eq!(registry.active_batch_count(), 1);
+        assert_eq!(registry.live_services().len(), 1);
+        assert!(matches!(
+            register("second-batch", false),
+            Err(RunError::Conflict {
+                code: "slot_busy",
+                ..
+            })
+        ));
+        service.cancel();
+        assert!(matches!(
+            register("second-service", true),
+            Err(RunError::Conflict {
+                code: "service_slots_busy",
+                ..
+            })
+        ));
+        service.finish(2, dummy_result());
+        register("second-service", true).unwrap();
+        assert!(!batch.is_finished());
+        assert_eq!(registry.active_count(), 2);
+    }
+
+    #[test]
     fn finishing_releases_event_buffer_immediately_or_after_last_stream_drops() {
-        let handle = Arc::new(RunHandle::new("sha256:test".to_owned()));
+        let handle = Arc::new(RunHandle::new("sha256:test".to_owned(), None));
         handle.push_event(
             1,
             RunStreamEventKind::Stage {
