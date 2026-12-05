@@ -527,8 +527,15 @@ workspace and isolation policy, typed workspace/library/mount and compose
 specs, data seeding and the secrets vault. Its custody layer, permissions,
 readiness and liveness policy remain above Barge's transport. Its
 `RemoteExecAdapter` keeps identity binding,
-`/proc` identity recheck, sentinel recovery and kernel signalling; the DNS
-gateway stays in Effigy for now.
+`/proc` identity recheck, sentinel recovery and kernel signalling.
+
+**The DNS and HTTPS gateway** (Tom, 2026-12-05) belongs to Barge as the
+`barge-gateway` library: DNS for local names, the HTTP and WebSocket proxy,
+TLS, resolver setup, privileged port binding and the route table. One process
+per machine hosts it: Barge when installed, otherwise Effigy linking the same
+library. Any other caller registers routes with the running host. Effigy keeps
+its route policy and naming above the library. Until the crate exists, the
+gateway still runs from Effigy's own code.
 
 `barge_containers::transport` connects a Barge reservation to process execution,
 file staging and output collection on local hosts, Colima VMs and Colima
@@ -553,6 +560,9 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
+- **Gateway and service runs:** the `barge-gateway` crate, long-running
+  `barged` service runs with an authenticated tunnel, and Effigy's move onto
+  the library. Ownership is [above](#boundary-with-effigy).
 - **Shared container adoption:** Effigy integrates the completed
   [container mechanics](#container-crate) and removes its duplicate
   implementations. The ownership boundary is [above](#boundary-with-effigy).

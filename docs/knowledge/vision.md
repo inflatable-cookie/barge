@@ -31,8 +31,8 @@ each reinvent drive handling link Barge's library or call its CLI instead.
 
 - **Oxide**, by linking the library. An operator who installs only Oxide gets
   drive placement, fallback and pruning with nothing else installed.
-- **Effigy**, by linking Barge's container library while keeping its own CLI;
-  other tools can use Barge's CLI and JSON output.
+- **Effigy**, by linking Barge's container and gateway libraries while keeping
+  its own CLI; other tools can use Barge's CLI and JSON output.
 - **A developer directly**, for status, pruning and scratch.
 
 ## Success
@@ -84,6 +84,14 @@ Tom approved the shared container direction on 2026-12-02: Barge provisions
 and leases VMs and containers for Effigy, with the mechanics in a separate
 workspace crate. `barged` is its first consumer; the storage core and Oxide
 remain independent. See [architecture](architecture.md#boundary-with-effigy).
+
+- **Barge owns the machine-wide DNS and HTTPS gateway** (Tom, 2026-12-05).
+  The gateway is a `barge-gateway` library crate. When Barge is installed, it
+  hosts the gateway and other tools register routes with it. When it isn't,
+  Effigy links the same library and hosts the gateway itself, so Effigy keeps
+  no gateway of its own. Long-running service runs on remote machines, reached
+  through an authenticated `barged` tunnel, register their names with it. The
+  two pieces are built as parallel tracks.
 
 ## Authority
 
