@@ -435,7 +435,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
   ([resources](resources.md#reaching-tools-and-agents-without-coupling));
 - `move --plan | --apply [--retarget-unrecorded]`;
 - `doctor`;
-- `machine discover | add | set | list | remove | wake | pair | unpair | clients | revoke | status | presence hold|release|allow|auto | sleep | restart | shutdown | cancel`
+- `machine discover | add | set | list | remove | wake | stop | pair | unpair | clients | revoke | status | hold | release | presence hold|release|allow|auto | sleep | restart | shutdown | cancel`
   ([machines](machines.md)).
 
 `--json` prints one document with a top-level `schema` field

@@ -2340,6 +2340,7 @@ mod tests {
             "mode",
             "labels",
             "power_supported",
+            "active_runs",
             "run_mounts",
             "run_capabilities",
         ] {
@@ -2364,6 +2365,7 @@ mod tests {
             }]
         );
         assert_eq!(detailed.power_supported, Some(cfg!(target_os = "linux")));
+        assert_eq!(detailed.active_runs, Some(0));
     }
 
     #[test]

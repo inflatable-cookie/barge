@@ -559,6 +559,34 @@ mod tests {
     }
 
     #[test]
+    fn stop_settings_on_disk_are_validated() {
+        let (temp, registry) = registry();
+        for fields in [
+            r#""stop_command":[]"#,
+            r#""stop_command":["ok","a\u0000b"]"#,
+            r#""idle_stop_s":59"#,
+            r#""idle_stop_s":86401"#,
+        ] {
+            let bytes = document("pc", "00:11:22:33:44:ff").replace(
+                "\"daemon_port\":9777",
+                &format!("\"daemon_port\":9777,{fields}"),
+            );
+            write_document(&temp, &bytes);
+            assert_eq!(registry.list().unwrap_err().kind(), ErrorKind::UnknownState);
+        }
+        let machine = Machine::new_without_mac("vm", "localhost")
+            .unwrap()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let clean = TempDir::new("machine-stop-roundtrip").unwrap();
+        let clean_registry = Registry::open(clean.path()).unwrap();
+        clean_registry.add(machine.clone()).unwrap();
+        assert_eq!(clean_registry.get("vm").unwrap(), machine);
+    }
+
+    #[test]
     fn stop_command_reports_success_and_errors() {
         let machine = Machine::new_without_mac("vm", "vm.local").unwrap();
         assert_eq!(

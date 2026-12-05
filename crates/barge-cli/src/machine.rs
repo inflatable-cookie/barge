@@ -1382,6 +1382,39 @@ mod tests {
     }
 
     #[test]
+    fn configured_stop_can_be_set_invoked_and_cleared() {
+        let temp = TempDir::new("cli-machine-stop").unwrap();
+        let registry = Registry::open(temp.path()).unwrap();
+        let sender = FakeSender::default();
+        let browser = FakeBrowser(Vec::new());
+        let run =
+            |args: &[&str]| machine_with(&arguments(args), false, &registry, &sender, &browser);
+        run(&[
+            "add",
+            "--name",
+            "vm",
+            "--hostname",
+            "localhost",
+            "--wake-command",
+            r#"["true"]"#,
+            "--stop-command",
+            r#"["/usr/bin/true"]"#,
+            "--idle-stop-s",
+            "60",
+        ])
+        .unwrap();
+        assert_eq!(registry.get("vm").unwrap().idle_stop_s(), Some(60));
+        run(&["stop", "vm"]).unwrap();
+        run(&["set", "vm", "--clear-stop-command", "--clear-idle-stop"]).unwrap();
+        assert!(registry.get("vm").unwrap().stop_command().is_none());
+        assert_eq!(
+            run(&["stop", "vm"]).unwrap_err().kind(),
+            barge::ErrorKind::Usage
+        );
+        assert!(run(&["set", "vm", "--idle-stop-s", "59"]).is_err());
+    }
+
+    #[test]
     fn machine_set_updates_fields_and_preserves_pairing_credentials() {
         let temp = TempDir::new("cli-machine-set").unwrap();
         let registry = Registry::open(temp.path()).unwrap();

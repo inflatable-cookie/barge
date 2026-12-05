@@ -406,6 +406,55 @@ impl Observations {
         }
     }
 
+    /// Apply a fresh pre-stop poll without replacing unrelated observations.
+    /// A concurrent action, registry edit or newer poll invalidates the claim.
+    fn confirm_idle_stop(&mut self, poll: Poll, claimed: &Machine) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.machine.name() == claimed.name())
+        else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        if entry.machine != *claimed
+            || poll.machine != *claimed
+            || entry.sending
+            || entry
+                .last_poll_started_at
+                .is_some_and(|seen| seen > poll.started_at_ms)
+            || entry
+                .action
+                .is_some_and(|action| action.sent_at_ms >= poll.started_at_ms)
+            || entry.idle_since_unix_ms.is_none()
+        {
+            entry.idle_since_unix_ms = None;
+            return false;
+        }
+        let mut single = Observations {
+            entries: vec![self.entries.remove(index)],
+        };
+        single.apply(vec![poll]);
+        let Some(entry) = single.entries.pop() else {
+            return false;
+        };
+        let ready = entry.idle_since_unix_ms.is_some_and(|since| {
+            entry.machine.idle_stop_s().is_some_and(|seconds| {
+                entry
+                    .seen_at
+                    .is_some_and(|seen| seen.saturating_sub(since) >= seconds * 1000)
+            })
+        });
+        self.entries.insert(index, entry);
+        ready
+    }
+
+    fn reset_idle_stop(&mut self, name: &str) {
+        if let Some(entry) = self.entry_mut(name) {
+            entry.idle_since_unix_ms = None;
+        }
+    }
+
     /// Whether the last observation advertises no daemon power backend.
     pub fn uses_host_stop(&self, name: &str) -> bool {
         self.entries
@@ -524,6 +573,43 @@ fn enrich_targets(views: &mut [MachineView], targets: Option<&barge::run::RunTar
                 view.platform = Some(target.platform().to_owned());
                 view.display_only = target.display_only();
             }
+        }
+    }
+}
+
+/// Recheck the daemon immediately before an automatic host-side stop.
+/// This reduces, but cannot eliminate, the race with a newly starting run.
+pub fn recheck_idle_stop(observations: &Mutex<Observations>, claimed: &Machine) -> bool {
+    let started_at_ms = now_ms();
+    let poll = (|| {
+        let registry = Registry::discover().map_err(|error| error.to_string())?;
+        let machine = registry
+            .get(claimed.name())
+            .map_err(|error| error.to_string())?;
+        let lan = matches!(registry.key(machine.name()), Ok(Some(_)));
+        let reached = link(&registry, &machine)
+            .and_then(|routes| routes.run(DaemonClient::state_with_runs_and_power))
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(Poll {
+            machine,
+            lan,
+            path: Some(reached.path),
+            started_at_ms,
+            result: Ok(reached.value),
+        })
+    })();
+    let Ok(mut store) = observations.lock() else {
+        return false;
+    };
+    match poll {
+        Ok(poll) => store.confirm_idle_stop(poll, claimed),
+        Err(error) => {
+            eprintln!(
+                "barge: could not recheck idle machine {}: {error}",
+                claimed.name()
+            );
+            store.reset_idle_stop(claimed.name());
+            false
         }
     }
 }
@@ -1099,6 +1185,76 @@ mod tests {
         observations.apply(vec![poll_vm(T0 + 300_000, Ok(awake(T0 + 300_000)))]);
         assert!(observations.take_idle_stops(T0 + 359_999).is_empty());
         assert_eq!(observations.take_idle_stops(T0 + 360_000).len(), 1);
+    }
+
+    #[test]
+    fn fresh_idle_stop_check_rejects_busy_offline_presence_and_actions() {
+        let machine = pc()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap();
+        let vm_poll = |at, result| Poll {
+            machine: machine.clone(),
+            lan: true,
+            path: None,
+            started_at_ms: at,
+            result,
+        };
+        let cases = [
+            {
+                let mut state = awake(T0 + 60_000);
+                state.active_runs = Some(1);
+                Ok(state)
+            },
+            Ok(awake(T0 + 60_000).with_keep_awake_until(Some(T0 + 70_000))),
+            {
+                let mut state = awake(T0 + 60_000);
+                state.pending = Some(Pending {
+                    action: PowerActionKind::Sleep,
+                    deadline_unix_ms: T0 + 70_000,
+                });
+                Ok(state)
+            },
+            {
+                let mut state = awake(T0 + 60_000);
+                state.load = Some(barge_machine::MachineLoad {
+                    presence_override: true,
+                    ..Default::default()
+                });
+                Ok(state)
+            },
+            {
+                let mut state = awake(T0 + 60_000);
+                state.load = Some(barge_machine::MachineLoad {
+                    presence_hold: Some(barge_machine::PresenceHold {
+                        until_unix_ms: T0 + 70_000,
+                        reason: "work".into(),
+                        client: "client".into(),
+                    }),
+                    ..Default::default()
+                });
+                Ok(state)
+            },
+            Err("offline".into()),
+        ];
+        for result in cases {
+            let mut observations = Observations::default();
+            observations.apply(vec![vm_poll(T0, Ok(awake(T0)))]);
+            assert_eq!(observations.take_idle_stops(T0 + 60_000).len(), 1);
+            assert!(!observations.confirm_idle_stop(vm_poll(T0 + 60_000, result), &machine));
+            assert_eq!(observations.entries[0].idle_since_unix_ms, None);
+        }
+        let mut observations = Observations::default();
+        observations.apply(vec![vm_poll(T0, Ok(awake(T0)))]);
+        assert_eq!(observations.take_idle_stops(T0 + 60_000).len(), 1);
+        assert!(
+            observations.confirm_idle_stop(vm_poll(T0 + 60_000, Ok(awake(T0 + 60_000))), &machine)
+        );
+        observations.begin("pc", LastAction::wake(T0 + 61_000));
+        assert!(
+            !observations.confirm_idle_stop(vm_poll(T0 + 60_500, Ok(awake(T0 + 60_500))), &machine)
+        );
     }
 
     #[test]

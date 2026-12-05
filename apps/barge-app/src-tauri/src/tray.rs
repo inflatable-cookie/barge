@@ -96,6 +96,9 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
                     .map(|mut store| store.take_idle_stops(now_ms()))
                     .unwrap_or_default();
                 for machine in due {
+                    if !crate::machines::recheck_idle_stop(&observations, &machine) {
+                        continue;
+                    }
                     match barge_machine::stop_configured(&machine) {
                         Ok(()) => eprintln!("barge: stopped idle machine {}", machine.name()),
                         Err(error) => eprintln!(

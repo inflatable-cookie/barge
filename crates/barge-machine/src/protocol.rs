@@ -1250,6 +1250,24 @@ mod tests {
     use barge::run::{OutputStatus, RunOutcome};
 
     #[test]
+    fn active_run_count_is_additive() {
+        let old = r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"m1"}"#;
+        let mut state: State = serde_json::from_str(old).unwrap();
+        assert_eq!(state.active_runs, None);
+        assert!(serde_json::to_value(&state)
+            .unwrap()
+            .get("active_runs")
+            .is_none());
+        state.active_runs = Some(2);
+        assert_eq!(
+            serde_json::from_value::<State>(serde_json::to_value(state).unwrap())
+                .unwrap()
+                .active_runs,
+            Some(2)
+        );
+    }
+
+    #[test]
     fn older_machine_load_defaults_to_automatic_presence() {
         let load: MachineLoad =
             serde_json::from_str(r#"{"user_active":true,"user_active_source":"idle_monitor"}"#)
