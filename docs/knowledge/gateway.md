@@ -1,19 +1,21 @@
 # Local gateway
 
 The `barge-gateway` library serves local DNS names and forwards HTTP, HTTPS
-and raw TCP traffic for development services. Barge and Effigy share one
-runtime directory and one route store. Each tool decides which names and
+and raw TCP traffic for development services. Barge and Effigy share a
+per-user runtime directory and route store. Each tool decides which names and
 targets to register.
 
 ## Hosts and clients
 
 Set the same [`Paths`](../../crates/barge-gateway/src/config.rs) in both tools.
-`Paths::production()` uses `/tmp/barge-gateway` for the machine's lock and
-control socket and `~/.barge/gateway` for durable state. Both tools run under
-the designated host user's UID. The Barge CLI places durable gateway state
-under the [Barge account state directory](architecture.md#layout-on-a-volume). An installation can supply different paths
-as long as all contenders use the same ones and the directories are
-owner-only.
+The lock and control socket live under `$XDG_RUNTIME_DIR/barge-gateway` on
+Linux. When `XDG_RUNTIME_DIR` is unset, the runtime base is `/run/user/<uid>`.
+On macOS they live under `/tmp/barge-gateway-<uid>`. The Barge CLI places
+durable gateway state under the
+[Barge account state directory](architecture.md#layout-on-a-volume).
+Other hosts can supply that same state path through `Paths`. Use owner-only
+directories and keep the complete control socket path within the platform's
+Unix socket limit.
 
 Call `elect(config).await`. The lock winner binds the listeners and returns
 `Election::Host`. Run `host.serve(shutdown).await` on a Tokio runtime, with a
@@ -23,15 +25,15 @@ that loses waits for the winner and returns `Election::Client`. A tool that
 only needs to talk to an existing host can use `Client::connect(paths.control)`.
 A version handshake precedes all operations. The Unix socket is mode
 `0600`, and both ends verify the peer's UID. A protocol mismatch reports both
-versions. Use a short control socket path so it fits the platform's Unix socket
-address limit. The server closes idle control connections after 60 seconds.
+versions. The server closes idle control connections after 60 seconds.
 The client checks an idle connection before sending the next operation and
 reconnects once if the peer has closed it.
 
 `Client` exposes `register`, `unregister`, `renew`, `list` and `status`.
 Status gives the host label, PID, versions, bound endpoints and counters.
 List and status reflect lease expiry even while the host retries an expiry
-write. `Config::status_prefix` can expose read-only `health`, `status`, `stats`
+write. Hosts can opt into `Client::stop`. The stop request names the host
+identity, so `barge gateway stop` and `down` leave an Effigy host running. `Config::status_prefix` can expose read-only `health`, `status`, `stats`
 and `routes` below a URL prefix to loopback HTTP clients.
 
 ## Privileged setup and hosting
@@ -41,15 +43,18 @@ is explicit and checks for an existing Effigy job, conflicting listeners and
 foreign configuration before changing the machine. Barge keeps its own
 mkcert CA in account state and configures trust as the host user.
 
-The library can plan, verify and remove macOS per-TLD resolver files and the
-Linux systemd-resolved drop-in. Both direct local TLD queries to the gateway's
-loopback DNS listener. The plan lists the files and resolver service commands,
-and the caller supplies elevation. Removal checks the expected file contents.
+The library can plan, verify and remove macOS per-suffix resolver files and
+the Linux systemd-resolved drop-in. Both accept names such as `test` and
+`dev.example.com`. The plan lists the files and resolver service commands,
+and the caller supplies elevation. Removal requires matching contents with
+the Barge ownership marker.
 
 On macOS, the root launchd job `dev.barge.gateway.bind-broker` accepts its
 designated user's requests on a root-owned Unix socket. It binds loopback HTTP
 and HTTPS, sends the descriptors using a versioned protocol, and closes its
-copies after acknowledgement. The user host runs DNS, TLS and the proxy.
+copies after acknowledgement. It also exposes add and remove operations for
+IPv4 loopback aliases on `lo0`. These accept addresses in `127/8` and protect
+the primary `127.0.0.1` address. The user host runs DNS, TLS and the proxy.
 The library owns the broker identifiers and job definition for both hosts.
 On Linux, Barge's user unit invokes a root-owned copy with only the
 `CAP_NET_BIND_SERVICE` file capability. The explicit fallback uses ports
@@ -72,15 +77,18 @@ empty table.
 
 ## Routes and ownership
 
-Construct a `Route` with a DNS name, an HTTP upstream as `host:port` and an
-`Owner` made of a tool and a token. Names are case-insensitive. An owner
-can record a local checkout path in addition to its token. Set `tls` for
-HTTPS, `tcp` for a raw TCP alias, or `lease` for an expiring claim.
+Construct a `Route` with a DNS name, an `Owner` and at least one target.
+`Route::new` sets the HTTP upstream. `Route::tcp_only` sets a TCP alias
+with no HTTP upstream. A route can serve both. TLS requires an HTTP
+upstream, and HTTP requests for TCP-only names receive a 404. Names are
+case-insensitive. An owner can record a local checkout path as well as its
+tool and token. A lease makes the claim expire.
 
 An owner can replace, renew or withdraw its route. On registration, a
 different owner can take over when the recorded checkout is missing and
 its parent still exists, or when connection attempts to every address of
-the recorded target or targets are refused. A live target, DNS failure
+the recorded targets are refused. A TCP-only claim probes only the TCP target.
+A live target, DNS failure
 or inconclusive probe protects the current claim. The host checks liveness
 only when owners compete. Target downtime alone leaves a route in place.
 
@@ -91,7 +99,7 @@ table as versioned JSON using a same-directory rename and file and
 directory sync. An alias bind or certificate issuance failure leaves
 the previous route in service.
 
-DNS answers A queries under the configured local TLDs and for registered
+DNS answers A queries under the configured local suffixes and for registered
 names. A name with an alias resolves to the alias IPv4 address. Other
 managed names resolve to `127.0.0.1`. The default DNS bind is
 `127.0.0.1:15353`. A TLS route redirects plain HTTP to the bound HTTPS
@@ -99,8 +107,9 @@ port. The proxy selects certificates by SNI, forwards HTTP/1.1 with a
 connection pool per route, and passes WebSocket upgrades through to the
 upstream. A TCP alias takes an IPv4 loopback address, a port, and a
 destination as `host:port`. With port zero the host picks a port and
-reports it as `RouteEntry::tcp_addr`. The caller supplies any additional
-loopback addresses required by its operating system.
+reports it as `RouteEntry::tcp_addr`. Aliases on different ports can share an
+IP. The caller supplies additional loopback addresses through the macOS
+broker where needed.
 
 ## Certificates and private mode
 

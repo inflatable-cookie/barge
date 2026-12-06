@@ -34,7 +34,7 @@ type Table = BTreeMap<String, ActiveRoute>;
 pub(crate) struct ActiveRoute {
     pub(crate) entry: RouteEntry,
     pub(crate) certificate: Option<Arc<CertifiedKey>>,
-    pub(crate) upstreams: Upstreams,
+    pub(crate) upstreams: Option<Upstreams>,
 }
 
 impl ActiveRoute {
@@ -144,6 +144,7 @@ pub(crate) struct Registry {
     store: PathBuf,
     orphan_cert_age: Duration,
     private: bool,
+    control_shutdown: bool,
 }
 
 impl Registry {
@@ -162,6 +163,7 @@ impl Registry {
             store: config.paths.state.join("routes.json"),
             orphan_cert_age: config.orphan_cert_age,
             private: config.private,
+            control_shutdown: config.control_shutdown,
         };
         let mut table = BTreeMap::new();
         let current = registry.shared.clock.now();
@@ -251,7 +253,10 @@ impl Registry {
     async fn execute(&mut self, request: Request) -> Result<Reply, Error> {
         // Readers already filter expired leases. A failed store write must
         // leave status available while the periodic expiry task retries.
-        if !matches!(request, Request::List | Request::Status | Request::Ping) {
+        if !matches!(
+            request,
+            Request::List | Request::Status | Request::Stop { .. } | Request::Ping
+        ) {
             self.expire().await?;
         }
         match request {
@@ -264,6 +269,21 @@ impl Registry {
             }
             Request::List => Ok(Reply::Routes(self.shared.list())),
             Request::Status => Ok(Reply::Status(self.shared.status())),
+            Request::Stop { identity } => {
+                if identity != self.shared.identity {
+                    return Err(Error::Remote(format!(
+                        "gateway is hosted by {}",
+                        self.shared.identity
+                    )));
+                }
+                if !self.control_shutdown {
+                    return Err(Error::Remote(format!(
+                        "{} does not accept shutdown over the control socket",
+                        self.shared.identity
+                    )));
+                }
+                Ok(Reply::Stopping)
+            }
             Request::Ping => Ok(Reply::Pong),
         }
     }
@@ -335,7 +355,10 @@ impl Registry {
             None
         };
         Ok(ActiveRoute {
-            upstreams: Upstreams::new(self.proxy_scope.clone()),
+            upstreams: route
+                .upstream
+                .as_ref()
+                .map(|_| Upstreams::new(self.proxy_scope.clone())),
             certificate,
             entry: RouteEntry {
                 route,
@@ -409,7 +432,9 @@ async fn check_takeover(route: &Route, owner: &Owner) -> Result<(), Error> {
     }
 
     let observation = timeout(PROBE_TIMEOUT, async {
-        probe(&route.upstream).await?;
+        if let Some(upstream) = &route.upstream {
+            probe(upstream).await?;
+        }
         if let Some(alias) = &route.tcp {
             probe(&alias.target).await?;
         }

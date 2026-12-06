@@ -511,10 +511,17 @@ async fn dns_and_tcp_alias_follow_route_changes() {
     let second = Upstream::tcp(b'b').await;
     let name = "service.lan.invalid.";
     let mut config = fixture.config();
-    config.local_tlds = vec!["test".to_owned(), "devbox".to_owned()];
+    config.local_tlds = ["test", "devbox", "DEV.service.invalid."]
+        .map(str::to_owned)
+        .to_vec();
     let host = fixture.start(config).await;
     let addr = host.endpoints.dns;
-    for name in ["no-route.test.", "other.devbox."] {
+    for name in [
+        "no-route.test.",
+        "other.devbox.",
+        "dev.service.invalid.",
+        "app.dev.service.invalid.",
+    ] {
         let response = dns_query(addr, name, RecordType::A).await;
         assert_eq!(response.metadata.response_code, ResponseCode::NoError);
         assert_eq!(response.answers[0].data, RData::A(A(LOOPBACK)));
@@ -526,18 +533,49 @@ async fn dns_and_tcp_alias_follow_route_changes() {
             .response_code,
         ResponseCode::Refused
     );
+    let similar = dns_query(addr, "baddev.service.invalid.", RecordType::A).await;
+    assert_eq!(similar.metadata.response_code, ResponseCode::Refused);
+
     let mut client = host.client().await;
     let owner = Owner::new("tool", "project");
     let route = |target: SocketAddr| {
-        let mut route = Route::new(name, target.to_string(), owner.clone());
-        route.tcp = Some(TcpAlias {
-            bind: SocketAddrV4::new(LOOPBACK, 0),
-            target: target.to_string(),
-        });
-        route
+        Route::tcp_only(
+            name,
+            TcpAlias {
+                bind: SocketAddrV4::new(LOOPBACK, 0),
+                target: target.to_string(),
+            },
+            owner.clone(),
+        )
     };
     let entry = client.register(route(first.address)).await.unwrap();
     let alias = entry.tcp_addr.unwrap();
+    assert!(entry.route.upstream.is_none());
+    let response =
+        within(http_client().request(request(host.endpoints.http, name, "/", Bytes::new())))
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let mut shared = route(second.address);
+    shared.name = "other-alias.test".to_owned();
+    let other_alias = client.register(shared).await.unwrap().tcp_addr.unwrap();
+    assert_eq!(other_alias.ip(), alias.ip());
+    assert_ne!(other_alias.port(), alias.port());
+    assert!(client.unregister("other-alias.test", &owner).await.unwrap());
+
+    let mut tls_without_http = route(first.address);
+    tls_without_http.tls = true;
+    assert!(matches!(
+        client.register(tls_without_http).await,
+        Err(Error::Invalid(message)) if message.contains("TLS routes need an HTTP upstream")
+    ));
+    let mut missing_targets = route(first.address);
+    missing_targets.tcp = None;
+    assert!(matches!(
+        client.register(missing_targets).await,
+        Err(Error::Invalid(message)) if message.contains("needs an HTTP upstream or a TCP alias")
+    ));
     let response = dns_query(addr, name, RecordType::A).await;
     assert_eq!(response.answers[0].data, RData::A(A(*alias.ip())));
     assert_eq!(response.answers[0].ttl, 1);

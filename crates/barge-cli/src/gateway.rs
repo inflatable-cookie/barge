@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use barge::{Error, ErrorKind, Result};
 use barge_gateway::{
-    elect, elect_replacing, Client, Config, Election, Mkcert, Owner, Paths, Route,
+    elect, elect_replacing, Client, Config, Election, Mkcert, Owner, Paths, Route, TcpAlias,
 };
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
@@ -63,6 +63,7 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             }
             serve(replace, high_ports).await
         }
+        "stop" | "down" if rest.is_empty() => stop(json).await,
         "status" if rest.is_empty() => {
             let status = client().await?.status().await.map_err(gateway_error)?;
             if json {
@@ -88,22 +89,16 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                 for entry in routes {
                     println!(
                         "{} → {} ({})",
-                        entry.route.name, entry.route.upstream, entry.route.owner.tool
+                        entry.route.name,
+                        route_target(&entry.route),
+                        entry.route.owner.tool
                     );
                 }
                 Ok(())
             }
         }
         "register" => {
-            let (args, tls) = match rest.split_last() {
-                Some((flag, args)) if flag == "--tls" => (args, true),
-                _ => (rest, false),
-            };
-            let [name, upstream, tool, token] = args else {
-                return Err(usage());
-            };
-            let mut route = Route::new(name, upstream, Owner::new(tool, token));
-            route.tls = tls;
+            let route = parse_route(rest)?;
             let entry = client()
                 .await?
                 .register(route)
@@ -112,7 +107,11 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             if json {
                 document("barge.gateway.register/1", vec![("route", json!(entry))])
             } else {
-                println!("Registered {} → {}", entry.route.name, entry.route.upstream);
+                println!(
+                    "Registered {} → {}",
+                    entry.route.name,
+                    route_target(&entry.route)
+                );
                 Ok(())
             }
         }
@@ -146,8 +145,84 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
     }
 }
 
+fn parse_route(args: &[String]) -> Result<Route> {
+    let [name, upstream, tool, token, flags @ ..] = args else {
+        return Err(usage());
+    };
+    let mut tls = false;
+    let mut tcp = None;
+    let mut flags = flags;
+    while !flags.is_empty() {
+        match flags {
+            [flag, remaining @ ..] if flag == "--tls" && !tls => {
+                tls = true;
+                flags = remaining;
+            }
+            [flag, bind, target, remaining @ ..] if flag == "--tcp" && tcp.is_none() => {
+                tcp = Some(TcpAlias {
+                    bind: bind
+                        .parse()
+                        .map_err(|_| Error::usage("--tcp needs an IPv4 loopback IP and port"))?,
+                    target: target.clone(),
+                });
+                flags = remaining;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let owner = Owner::new(tool, token);
+    let mut route = if upstream == "-" {
+        Route::tcp_only(
+            name,
+            tcp.ok_or_else(|| Error::usage("a TCP-only route needs --tcp"))?,
+            owner,
+        )
+    } else {
+        let mut route = Route::new(name, upstream, owner);
+        route.tcp = tcp;
+        route
+    };
+    route.tls = tls;
+    Ok(route)
+}
+
+fn route_target(route: &Route) -> &str {
+    route
+        .upstream
+        .as_deref()
+        .or_else(|| route.tcp.as_ref().map(|alias| alias.target.as_str()))
+        .unwrap_or("unconfigured")
+}
+
+async fn stop(json: bool) -> Result<()> {
+    let stopped = match client().await {
+        Ok(mut client) => {
+            client
+                .stop(IDENTITY)
+                .await
+                .map_err(|error| Error::refused(error.to_string()))?;
+            true
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if json {
+        document("barge.gateway.stop/1", vec![("stopped", json!(stopped))])
+    } else {
+        println!(
+            "{}",
+            if stopped {
+                "Barge gateway is stopping"
+            } else {
+                "No gateway is running"
+            }
+        );
+        Ok(())
+    }
+}
+
 fn usage() -> Error {
-    Error::usage("usage: barge gateway <serve|install|uninstall|status|routes|register|unregister>; see barge gateway --help")
+    Error::usage("usage: barge gateway <serve|install|uninstall|stop|status|routes|register|unregister>; see barge gateway --help")
 }
 
 fn paths() -> Result<Paths> {
@@ -180,6 +255,7 @@ async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     let issuer = issuer(&paths.state, mkcert);
     let mut config = Config::new(paths).with_issuer(issuer);
     config.identity = IDENTITY.to_owned();
+    config.control_shutdown = true;
     #[cfg(target_os = "macos")]
     {
         config.use_bind_broker = true;
@@ -211,12 +287,20 @@ async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     Ok(())
 }
 
-async fn installed_status(control: &Path) -> Result<Option<barge_gateway::Status>> {
-    let status = tokio::time::timeout(Duration::from_secs(2), async {
+async fn installed_status(control: &Path, starting: bool) -> Result<Option<barge_gateway::Status>> {
+    let probe = tokio::time::timeout(Duration::from_secs(2), async {
         Client::connect(control).await?.status().await
     })
-    .await
-    .map_err(|_| Error::refused("the existing gateway did not answer a status request"))?;
+    .await;
+    let status = match probe {
+        Ok(status) => status,
+        Err(_) if starting => return Ok(None),
+        Err(_) => {
+            return Err(Error::refused(
+                "the existing gateway did not answer a status request",
+            ))
+        }
+    };
     match status {
         Ok(status) if status.identity == IDENTITY => Ok(Some(status)),
         Ok(status) => Err(Error::refused(format!(
@@ -230,6 +314,17 @@ async fn installed_status(control: &Path) -> Result<Option<barge_gateway::Status
                     | std::io::ErrorKind::ConnectionRefused
                     | std::io::ErrorKind::WouldBlock
             ) =>
+        {
+            Ok(None)
+        }
+        Err(barge_gateway::Error::Io(error))
+            if starting
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
         {
             Ok(None)
         }

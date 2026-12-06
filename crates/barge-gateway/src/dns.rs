@@ -59,10 +59,12 @@ fn reply(bytes: &[u8], tlds: &[String], state: &Shared) -> Option<(Vec<u8>, bool
         let name = query.name().to_ascii().to_ascii_lowercase();
         let domain = name.trim_end_matches('.');
         let route = state.route(domain);
-        let local = domain
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| tlds.iter().any(|tld| tld == last));
+        let local = tlds.iter().any(|suffix| {
+            domain == suffix
+                || domain
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        });
         if route.is_none() && !local {
             continue;
         }

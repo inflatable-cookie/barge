@@ -6,12 +6,14 @@
 mod common;
 
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use barge_gateway::{elect, Clock, Election, Endpoints, Error, Owner, Route, PROTOCOL_VERSION};
+use barge_gateway::{
+    elect, Clock, Election, Endpoints, Error, Owner, Route, TcpAlias, PROTOCOL_VERSION,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, UnixStream};
 use tokio::sync::Barrier;
@@ -487,4 +489,66 @@ async fn handoff_refuses_an_older_requester_and_keeps_serving() {
         host.endpoints
     );
     host.stop().await;
+}
+
+#[tokio::test]
+async fn takeover_of_tcp_only_routes_probes_only_the_alias_target() {
+    let fixture = Fixture::new();
+    let host = fixture.start(fixture.config()).await;
+    let mut client = host.client().await;
+    let stopped = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let stopped_addr = stopped.local_addr().unwrap();
+    let live = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let name = "tcp-only.test";
+    let alias = |addr: SocketAddr, token: &str| {
+        Route::tcp_only(
+            name,
+            TcpAlias {
+                bind: SocketAddrV4::new(LOOPBACK, 0),
+                target: addr.to_string(),
+            },
+            Owner::new("tool", token),
+        )
+    };
+    client.register(alias(stopped_addr, "old")).await.unwrap();
+    drop(stopped);
+    let replaced = client
+        .register(alias(live.local_addr().unwrap(), "new"))
+        .await
+        .unwrap();
+    assert!(replaced.route.upstream.is_none());
+    let error = client
+        .register(alias(stopped_addr, "old"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Conflict { reason, .. } if reason.contains("is listening")));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn control_shutdown_requires_the_named_host_and_its_opt_in() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config.identity = "effigy".to_owned();
+    let other = fixture.start(config).await;
+    let mut client = other.client().await;
+    let error = client.stop("barge").await.unwrap_err();
+    assert!(error.to_string().contains("gateway is hosted by effigy"));
+    assert!(client
+        .stop("effigy")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("does not accept shutdown"));
+    assert_eq!(client.status().await.unwrap().identity, "effigy");
+    other.stop().await;
+
+    let mut config = fixture.config();
+    config.identity = "barge".to_owned();
+    config.control_shutdown = true;
+    let owned = fixture.start(config).await;
+    let control = owned.endpoints.control.clone();
+    owned.client().await.stop("barge").await.unwrap();
+    owned.join().await;
+    assert!(!control.exists());
 }

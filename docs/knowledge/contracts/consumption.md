@@ -368,11 +368,12 @@ lifecycle](../containers.md#lifecycle).
 
 The local gateway CLI uses the same success envelope. Status and route
 commands serialize the gateway library's public `Status` and `RouteEntry`
-types, respectively.
+types, respectively. A TCP-only route has a null `upstream` field.
 
 - `barge.gateway.status/1` has a `status` object for the gateway host.
 - `barge.gateway.routes/1` has a `routes` array of active entries.
 - `barge.gateway.register/1` has a `route` object for the published entry.
 - `barge.gateway.unregister/1` has a `name` string and a `removed` boolean.
+- `barge.gateway.stop/1` has a `stopped` boolean for an accepted shutdown.
 - `barge.gateway.setup/1` has an `operation` string (`install` or `uninstall`),
   a `dry_run` boolean, and a `steps` string array in execution order.

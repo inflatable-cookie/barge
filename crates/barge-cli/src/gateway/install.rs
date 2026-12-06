@@ -48,6 +48,8 @@ impl Layout {
 #[derive(Debug)]
 enum Step {
     Root(ElevatedStep),
+    #[cfg(target_os = "macos")]
+    RemoveBrokerSocket(PathBuf),
     UserCommand(Command),
     UserFile {
         file: ManagedFile,
@@ -73,6 +75,8 @@ impl std::fmt::Display for Step {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Root(step) => write!(out, "{step}"),
+            #[cfg(target_os = "macos")]
+            Self::RemoveBrokerSocket(path) => write!(out, "remove elevated {}", path.display()),
             Self::UserCommand(command) => write!(out, "run {command}"),
             Self::UserFile { file, create: true } => {
                 write!(out, "create {}\n{}", file.path.display(), file.contents)
@@ -185,6 +189,7 @@ impl Plan {
             }
             platform::broker(layout, installed, install, jobs, &mut steps)?;
             steps.extend(resolver.steps().iter().cloned().map(Step::Root));
+            payload.remove(&mut steps);
             if layout
                 .state
                 .join("ca/rootCA.pem")
@@ -193,7 +198,6 @@ impl Plan {
             {
                 steps.push(ca);
             }
-            payload.remove(&mut steps);
         }
         Ok(Self { steps, resolver })
     }
@@ -333,7 +337,7 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     let jobs = platform::jobs(&layout, &current)?;
     let plan = Plan::new(&layout, &current, install, jobs)?;
     if install {
-        let running = installed_status(&paths.control).await?;
+        let running = installed_status(&paths.control, false).await?;
         if let Some(status) = &running {
             if receipt.is_none() || !jobs.user {
                 return Err(Error::refused(format!(
@@ -372,7 +376,7 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     if install {
         let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(status) = installed_status(&paths.control).await? {
+                if let Some(status) = installed_status(&paths.control, true).await? {
                     let (http, https) = if high_ports {
                         (barge_gateway::setup::FALLBACK_HTTP_PORT, barge_gateway::setup::FALLBACK_HTTPS_PORT)
                     } else { (80, 443) };
@@ -588,6 +592,8 @@ mod tests {
                     fs::write(target, "fixture image").map_err(io_error)?
                 }
                 Step::RemovePayload { target, .. } => fs::remove_file(target).map_err(io_error)?,
+                #[cfg(target_os = "macos")]
+                Step::RemoveBrokerSocket(path) => fs::remove_file(path).map_err(io_error)?,
                 _ => {}
             }
             Ok(())
@@ -599,9 +605,18 @@ mod tests {
             .files()
             .iter()
             .all(|file| file.present().unwrap()));
+        #[cfg(target_os = "macos")]
+        let socket = {
+            let path = layout.system(barge_gateway::bind_broker::SOCKET_PATH);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            path
+        };
         let uninstall =
             Plan::new(&layout, &installation, false, platform::Jobs::default()).unwrap();
         uninstall.apply(&mut fake).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(!socket.exists());
         assert!(!service.present().unwrap());
         assert!(writes.iter().all(|path| !path.exists()));
     }

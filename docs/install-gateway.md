@@ -15,7 +15,8 @@ it uses an active systemd-resolved service and a systemd user unit. Linux also
 needs `ss` and `setcap` (from iproute2 and libcap). If file capabilities are
 unavailable, pass `--high-ports` to both install commands and use
 `https://<name>.test:18443`. Install requests sudo for system files and
-uses mkcert to add the gateway CA to the trust store.
+uses mkcert to add the gateway CA to the trust store. macOS may require
+administrator approval in the desktop session when trust changes.
 
 If install names an Effigy job, a foreign resolver file, or a conflicting
 listener, stop there and arrange the gateway migration. The dry run shows
@@ -30,12 +31,20 @@ barge gateway routes --json
 barge gateway unregister app.test my-tool my-project
 ```
 
+For a TCP-only route, use `-` for the HTTP upstream and pass a loopback
+bind address and an upstream to `--tcp`.
+
+```sh
+barge gateway register db.test - my-tool my-project --tcp 127.0.0.1:3307 127.0.0.1:3306
+```
+
 To replace a running gateway in the foreground, run
 `barge gateway serve --replace` with the updated executable. On Linux use
 the installed capability-bearing executable for cold starts, or keep
 `--high-ports` if the original host used it. The foreground process keeps
 serving until it exits. Start the installed user service again when returning
-to service-managed hosting.
+to service-managed hosting. Use `barge gateway stop` (also `down`) to stop
+a running Barge host and keep the installation in place.
 
 ```sh
 barge gateway uninstall --dry-run

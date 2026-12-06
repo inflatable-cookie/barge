@@ -12,6 +12,8 @@ use super::{io_error, issuer, platform, refusal, Step};
 pub(super) fn execute(step: &Step) -> Result<()> {
     match step {
         Step::Root(step) => elevated(step),
+        #[cfg(target_os = "macos")]
+        Step::RemoveBrokerSocket(path) => remove_broker_socket(path),
         Step::UserCommand(command) => run(command, false),
         Step::UserFile { file, create } => user_file(file, *create),
         Step::Payload {
@@ -45,6 +47,39 @@ pub(super) fn execute(step: &Step) -> Result<()> {
             }
             issuer(state, program).set_trust(*install).map_err(io_error)
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_broker_socket(path: &Path) -> Result<()> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let target = trusted_target(path)?;
+    match target.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == 0 && meta.mode() & 0o007 == 0 => {
+        }
+        Ok(_) => {
+            return Err(Error::refused(format!(
+                "untrusted socket {}",
+                target.display()
+            )))
+        }
+        Err(error) if error.kind() == NotFound => return Ok(()),
+        Err(error) => return Err(io_error(error)),
+    }
+    match UnixStream::connect(&target) {
+        Ok(_) => Err(Error::refused(format!(
+            "broker still listening at {}",
+            target.display()
+        ))),
+        Err(error) if error.kind() == NotFound => Ok(()),
+        Err(error) if error.kind() == ConnectionRefused => run(
+            &Command::new("/bin/rm", ["-f", platform::path_text(&target)?]),
+            true,
+        ),
+        Err(error) => Err(io_error(error)),
     }
 }
 
@@ -176,7 +211,7 @@ fn trusted_target(path: &Path) -> Result<PathBuf> {
 
     for directory in parent(&path)?.ancestors() {
         match directory.symlink_metadata() {
-            Ok(meta) if meta.is_dir() && protected_modes(meta.uid(), meta.gid(), meta.mode()) => {}
+            Ok(meta) if meta.is_dir() && protected_directory(directory, &path, &meta) => {}
             Ok(_) => {
                 return Err(Error::refused(format!(
                     "{} must be a protected root-owned directory",
@@ -188,6 +223,18 @@ fn trusted_target(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+fn protected_directory(_directory: &Path, _target: &Path, meta: &fs::Metadata) -> bool {
+    // Darwin's system runtime directory can be group-writable by daemon.
+    #[cfg(target_os = "macos")]
+    if _target == Path::new(barge_gateway::bind_broker::SOCKET_PATH)
+        && _directory == Path::new("/private/var/run")
+        && meta.gid() == 1
+    {
+        return meta.uid() == 0 && meta.mode() & 0o002 == 0;
+    }
+    protected_modes(meta.uid(), meta.gid(), meta.mode())
 }
 
 fn protected_modes(uid: u32, gid: u32, mode: u32) -> bool {

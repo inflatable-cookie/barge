@@ -154,36 +154,33 @@ impl ResolverPlan {
     pub fn new(
         root: &Path,
         platform: Resolver,
-        tlds: &[String],
+        suffixes: &[String],
         port: u16,
         action: ResolverAction,
     ) -> Result<Self, Error> {
-        if !root.is_absolute() || port == 0 || tlds.is_empty() {
+        if !root.is_absolute() || port == 0 || suffixes.is_empty() {
             return Err(invalid(
-                "resolver setup needs an absolute root, a DNS port and at least one TLD",
+                "resolver setup needs an absolute root, a DNS port and at least one DNS suffix",
             ));
         }
-        let mut names = tlds
+        let mut names = suffixes
             .iter()
-            .map(|tld| normalize_name(tld))
+            .map(|suffix| normalize_name(suffix))
             .collect::<Result<Vec<_>, _>>()?;
-        if names.iter().any(|tld| tld.contains('.')) {
-            return Err(invalid("resolver TLDs must be single DNS labels"));
-        }
         names.sort_unstable();
         names.dedup();
         let files = match platform {
             Resolver::Macos => names
                 .iter()
-                .map(|tld| ManagedFile {
-                    path: root.join("etc/resolver").join(tld),
+                .map(|suffix| ManagedFile {
+                    path: root.join("etc/resolver").join(suffix),
                     contents: format!("# {MANAGED}\nnameserver 127.0.0.1\nport {port}\n"),
                 })
                 .collect(),
             Resolver::SystemdResolved => {
                 let domains = names
                     .iter()
-                    .map(|tld| format!("~{tld}"))
+                    .map(|suffix| format!("~{suffix}"))
                     .collect::<Vec<_>>()
                     .join(" ");
                 vec![ManagedFile {
@@ -292,7 +289,7 @@ mod tests {
     fn plans_and_verifies_both_resolvers_through_the_elevation_seam() {
         for platform in [Resolver::Macos, Resolver::SystemdResolved] {
             let root = tempfile::tempdir().unwrap();
-            let names = ["test".to_owned(), "localdev".to_owned()];
+            let names = ["test".to_owned(), "DEV.cumberland.co.uk.".to_owned()];
             let plan =
                 |action| ResolverPlan::new(root.path(), platform, &names, 15453, action).unwrap();
             let mut raised = Vec::new();
@@ -316,7 +313,7 @@ mod tests {
             let first = &install.files()[0];
             match platform {
                 Resolver::Macos => {
-                    assert!(first.path.ends_with("etc/resolver/localdev"));
+                    assert!(first.path.ends_with("etc/resolver/dev.cumberland.co.uk"));
                     assert!(first
                         .contents
                         .ends_with("nameserver 127.0.0.1\nport 15453\n"));
@@ -327,7 +324,7 @@ mod tests {
                         .ends_with("etc/systemd/resolved.conf.d/90-barge-gateway.conf"));
                     assert!(first
                         .contents
-                        .ends_with("DNS=127.0.0.1:15453\nDomains=~localdev ~test\n"));
+                        .ends_with("DNS=127.0.0.1:15453\nDomains=~dev.cumberland.co.uk ~test\n"));
                 }
             }
             plan(ResolverAction::Remove).apply(&mut elevate).unwrap();

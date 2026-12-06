@@ -156,7 +156,7 @@ pub(super) fn broker(
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        use barge_gateway::bind_broker::{launch_daemon, LABEL, PLIST_PATH};
+        use barge_gateway::bind_broker::{launch_daemon, LABEL, PLIST_PATH, SOCKET_PATH};
         let file = ManagedFile {
             path: _layout.system(PLIST_PATH),
             contents: launch_daemon(
@@ -185,14 +185,20 @@ pub(super) fn broker(
                     ["bootstrap", "system", &path],
                 )));
             }
-        } else if present {
+        } else {
             if _jobs.broker {
                 _steps.push(root(Command::new(
                     LAUNCHCTL,
                     ["bootout", &format!("system/{LABEL}")],
                 )));
             }
-            _steps.push(Step::Root(ElevatedStep::Remove(file)));
+            let socket = _layout.system(SOCKET_PATH);
+            if exists(&socket)? {
+                _steps.push(Step::RemoveBrokerSocket(socket));
+            }
+            if present {
+                _steps.push(Step::Root(ElevatedStep::Remove(file)));
+            }
         }
     }
     Ok(())
@@ -440,9 +446,16 @@ fn parse_listener(line: &str) -> Option<Listener<'_>> {
         if tcp && columns.get(5) != Some(&"LISTEN") {
             return None;
         }
+        // Darwin 26 prints process:pid after the byte totals and watermarks.
+        // Older views can omit the process label. Treat missing attribution
+        // as unknown instead of mistaking a watermark for a process ID.
         let pid = columns
-            .get(if tcp { 8 } else { 7 })
-            .and_then(|pid| pid.parse().ok());
+            .iter()
+            .skip(if tcp { 6 } else { 5 })
+            .find_map(|field| {
+                let (_, pid) = field.rsplit_once(':')?;
+                pid.parse::<u32>().ok().filter(|&pid| pid > 0)
+            });
         (*columns.get(3)?, '.', pid.into_iter().collect())
     };
     #[cfg(target_os = "linux")]
@@ -494,6 +507,24 @@ pub(super) fn path_text(path: &Path) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_inventory_reads_process_pid_without_mistaking_watermarks() {
+        let https =
+            parse_listener("tcp4 0 0 127.0.0.1.443 *.* LISTEN 0 0 131072 131072 barge:1408 00100")
+                .unwrap();
+        assert_eq!(
+            (https.ip, https.port, https.pids),
+            ("127.0.0.1", 443, vec![1408])
+        );
+        let dns = parse_listener("udp4 0 0 127.0.0.1.15353 *.* 0 0 786896 9216 barge:1408 00180")
+            .unwrap();
+        assert_eq!(
+            (dns.ip, dns.port, dns.pids),
+            ("127.0.0.1", 15353, vec![1408])
+        );
+    }
 
     #[test]
     fn port_inventory_keeps_conflicts_when_owner_is_unknown_or_different() {

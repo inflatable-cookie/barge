@@ -19,9 +19,28 @@ mod protocol {
 
     use crate::listener_handoff as rights;
 
-    // The protocol has one fixed operation. The address and order are part of
-    // version 1, so a compromised client cannot select arbitrary root binds.
+    // Bind is fixed to the two conventional listeners. Alias management uses
+    // its own versioned operation, leaving existing bind clients compatible.
     const BIND: &[u8; 4] = b"BGB1";
+    const LOOPBACK: &[u8; 4] = b"BGL1";
+    const ACK: u8 = b'1';
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Loopback {
+        Add,
+        Remove,
+    }
+
+    fn check_alias(ip: Ipv4Addr) -> io::Result<()> {
+        if ip.is_loopback() && ip != Ipv4Addr::LOCALHOST && ip != Ipv4Addr::new(127, 0, 0, 0) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bind broker only changes IPv4 loopback aliases",
+            ))
+        }
+    }
     const DEADLINE: Duration = Duration::from_secs(3);
 
     pub(super) fn addresses() -> [SocketAddr; 2] {
@@ -68,6 +87,7 @@ mod protocol {
         mut stream: UnixStream,
         operator: u32,
         bind: impl Fn(SocketAddr) -> io::Result<TcpListener>,
+        alias: impl Fn(Loopback, Ipv4Addr) -> io::Result<()>,
     ) -> io::Result<()> {
         if peer_uid(&stream)? != operator {
             return Err(io::Error::new(
@@ -78,6 +98,20 @@ mod protocol {
         bounded(&stream)?;
         let mut request = [0; BIND.len()];
         stream.read_exact(&mut request)?;
+        if &request == LOOPBACK {
+            let mut payload = [0; 5];
+            stream.read_exact(&mut payload)?;
+            let [action, a, b, c, d] = payload;
+            let action = match action {
+                1 => Loopback::Add,
+                2 => Loopback::Remove,
+                _ => return Err(rights::invalid("unknown bind broker alias operation")),
+            };
+            let ip = Ipv4Addr::new(a, b, c, d);
+            check_alias(ip)?;
+            alias(action, ip)?;
+            return stream.write_all(&[ACK]);
+        }
         if &request != BIND {
             return Err(rights::invalid("unknown bind broker protocol"));
         }
@@ -111,6 +145,28 @@ mod protocol {
         Ok(listeners)
     }
 
+    pub(super) fn request_alias(
+        mut stream: UnixStream,
+        action: Loopback,
+        ip: Ipv4Addr,
+    ) -> io::Result<()> {
+        check_alias(ip)?;
+        bounded(&stream)?;
+        let [a, b, c, d] = ip.octets();
+        let action = match action {
+            Loopback::Add => 1,
+            Loopback::Remove => 2,
+        };
+        stream.write_all(LOOPBACK)?;
+        stream.write_all(&[action, a, b, c, d])?;
+        let mut response = [0];
+        stream.read_exact(&mut response)?;
+        if response != [ACK] {
+            return Err(rights::invalid("invalid bind broker alias reply"));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -121,9 +177,12 @@ mod protocol {
             let local = (Ipv4Addr::LOCALHOST, 0).into();
             std::thread::scope(|scope| {
                 let donor = scope.spawn(|| {
-                    serve(broker, crate::private_state::uid(), |_| {
-                        TcpListener::bind(local)
-                    })
+                    serve(
+                        broker,
+                        crate::private_state::uid(),
+                        |_| TcpListener::bind(local),
+                        |_, _| panic!("a bind must not configure an alias"),
+                    )
                 });
                 let [http, https] = request(client, [local; 2]).unwrap();
                 donor.join().unwrap().unwrap();
@@ -137,13 +196,56 @@ mod protocol {
         }
 
         #[test]
+        fn configures_only_authenticated_loopback_aliases() {
+            let ip = Ipv4Addr::new(127, 1, 0, 83);
+            for action in [Loopback::Add, Loopback::Remove] {
+                let (client, broker) = UnixStream::pair().unwrap();
+                std::thread::scope(|scope| {
+                    let server = scope.spawn(|| {
+                        serve(
+                            broker,
+                            crate::private_state::uid(),
+                            |_| panic!("alias requests never bind"),
+                            |actual, addr| {
+                                assert_eq!((actual, addr), (action, ip));
+                                Ok(())
+                            },
+                        )
+                    });
+                    request_alias(client, action, ip).unwrap();
+                    server.join().unwrap().unwrap();
+                });
+            }
+            for (operator, octets) in [
+                (crate::private_state::uid() ^ 1, ip.octets()),
+                (crate::private_state::uid(), [192, 0, 2, 1]),
+                (crate::private_state::uid(), Ipv4Addr::LOCALHOST.octets()),
+            ] {
+                let (mut client, broker) = UnixStream::pair().unwrap();
+                client.write_all(LOOPBACK).unwrap();
+                let [a, b, c, d] = octets;
+                client.write_all(&[2, a, b, c, d]).unwrap();
+                let result = serve(
+                    broker,
+                    operator,
+                    |_| panic!("refused requests never bind"),
+                    |_, _| panic!("refused requests never change the interface"),
+                );
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+
+        #[test]
         fn refuses_foreign_uid_and_unknown_protocol_before_binding() {
             for operator in [crate::private_state::uid() ^ 1, crate::private_state::uid()] {
                 let (mut client, broker) = UnixStream::pair().unwrap();
                 client.write_all(b"BGB0").unwrap();
-                let error = serve(broker, operator, |_| {
-                    panic!("refused requests must never bind")
-                })
+                let error = serve(
+                    broker,
+                    operator,
+                    |_| panic!("refused requests must never bind"),
+                    |_, _| panic!("refused requests must never configure aliases"),
+                )
                 .unwrap_err();
                 if operator == crate::private_state::uid() {
                     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -159,14 +261,14 @@ mod protocol {
 mod macos {
     use std::ffi::c_char;
     use std::io;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{protocol, ENTRY, LABEL, SOCKET_PATH};
+    use super::{protocol, protocol::Loopback, ENTRY, LABEL, SOCKET_PATH};
     use crate::listener_handoff::invalid;
     use crate::private_state::uid;
 
@@ -180,7 +282,7 @@ mod macos {
         Ok(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {} -->\n\
             <plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string>\n\
-            <key>ProgramArguments</key><array><string>{executable}</string><string>{ENTRY}</string><string>{operator}</string></array>\n\
+            <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>{ENTRY}</string><string>{operator}</string></array>\n\
             <key>Sockets</key><dict><key>broker</key><dict><key>SockPathName</key><string>{SOCKET_PATH}</string>\n\
             <key>SockPathOwner</key><integer>0</integer><key>SockPathGroup</key><integer>{group}</integer>\n\
             <key>SockPathMode</key><integer>432</integer><key>SockType</key><string>stream</string>\n\
@@ -215,9 +317,12 @@ mod macos {
             match stream {
                 Ok(stream) => {
                     delay = Duration::from_millis(100);
-                    if let Err(error) = protocol::serve(stream, operator, |address| {
-                        std::net::TcpListener::bind(address)
-                    }) {
+                    if let Err(error) = protocol::serve(
+                        stream,
+                        operator,
+                        std::net::TcpListener::bind,
+                        apply_loopback,
+                    ) {
                         tracing::debug!(%error, "bind broker request declined");
                     }
                 }
@@ -243,37 +348,95 @@ mod macos {
                 "the macOS broker binds only 127.0.0.1:80 and 127.0.0.1:443",
             ));
         }
-        let [http, https] = tokio::task::spawn_blocking(move || {
-            let parent = std::fs::symlink_metadata("/private/var/run")?;
-            let socket = std::fs::symlink_metadata(SOCKET_PATH)?;
-            if !parent.is_dir()
-                || parent.uid() != 0
-                || parent.mode() & 0o002 != 0
-                || (parent.mode() & 0o020 != 0 && !matches!(parent.gid(), 0 | 1))
-                || !socket.file_type().is_socket()
-                || socket.uid() != 0
-                || socket.mode() & 0o007 != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "untrusted bind broker socket",
-                ));
-            }
-            let stream = UnixStream::connect(SOCKET_PATH)?;
-            if protocol::peer_uid(&stream)? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "bind broker peer is not root",
-                ));
-            }
-            protocol::request(stream, addresses)
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let [http, https] =
+            tokio::task::spawn_blocking(move || protocol::request(connect()?, addresses))
+                .await
+                .map_err(io::Error::other)??;
         Ok((
             tokio::net::TcpListener::from_std(http)?,
             tokio::net::TcpListener::from_std(https)?,
         ))
+    }
+
+    fn connect() -> io::Result<UnixStream> {
+        let parent = std::fs::symlink_metadata("/private/var/run")?;
+        let socket = std::fs::symlink_metadata(SOCKET_PATH)?;
+        if !parent.is_dir()
+            || parent.uid() != 0
+            || parent.mode() & 0o002 != 0
+            || (parent.mode() & 0o020 != 0 && !matches!(parent.gid(), 0 | 1))
+            || !socket.file_type().is_socket()
+            || socket.uid() != 0
+            || socket.mode() & 0o007 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted bind broker socket",
+            ));
+        }
+        let stream = UnixStream::connect(SOCKET_PATH)?;
+        if protocol::peer_uid(&stream)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "bind broker peer is not root",
+            ));
+        }
+        Ok(stream)
+    }
+
+    /// Ensure an IPv4 alias is present on `lo0` through the installed broker.
+    pub fn ensure_loopback_alias(ip: Ipv4Addr) -> io::Result<()> {
+        protocol::request_alias(connect()?, Loopback::Add, ip)
+    }
+
+    /// Remove an IPv4 alias from `lo0` through the installed broker.
+    pub fn remove_loopback_alias(ip: Ipv4Addr) -> io::Result<()> {
+        protocol::request_alias(connect()?, Loopback::Remove, ip)
+    }
+
+    fn apply_loopback(action: Loopback, ip: Ipv4Addr) -> io::Result<()> {
+        let configured = ifconfig(&["lo0"])?;
+        let present = String::from_utf8_lossy(&configured).lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("inet")
+                && fields.next().and_then(|field| field.parse().ok()) == Some(ip)
+        });
+        let ip = ip.to_string();
+        match action {
+            Loopback::Add if !present => {
+                ifconfig(&["lo0", "alias", &ip, "netmask", "255.255.255.255"])?;
+            }
+            Loopback::Remove if present => {
+                ifconfig(&["lo0", "-alias", &ip])?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn ifconfig(args: &[&str]) -> io::Result<Vec<u8>> {
+        let output = std::process::Command::new("/sbin/ifconfig")
+            .args(args)
+            .output()?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(io::Error::other(format!(
+                "ifconfig {} exited with {}: {}",
+                args.join(" "),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn launch_daemon_calls_the_gateway_broker_subcommand() {
+        let plist = launch_daemon(Path::new("/opt/bin/barge"), 501, 20).unwrap();
+        assert!(plist.contains(&format!(
+            "<string>/opt/bin/barge</string><string>gateway</string><string>{ENTRY}</string><string>501</string>"
+        )));
     }
 
     extern "C" {
@@ -316,4 +479,4 @@ mod macos {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::request;
 #[cfg(target_os = "macos")]
-pub use macos::{launch_daemon, serve_launchd};
+pub use macos::{ensure_loopback_alias, launch_daemon, remove_loopback_alias, serve_launchd};

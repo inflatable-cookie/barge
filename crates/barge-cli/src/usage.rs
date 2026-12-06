@@ -60,9 +60,11 @@ usage: barge gateway <command>
 usage: barge gateway install [--dry-run] [--high-ports] [--json]
 usage: barge gateway uninstall [--dry-run] [--json]
 usage: barge gateway serve [--replace] [--high-ports]
+usage: barge gateway stop [--json]
+usage: barge gateway down [--json]
 usage: barge gateway status [--json]
 usage: barge gateway routes [--json]
-usage: barge gateway register <name> <host:port> <tool> <token> [--tls] [--json]
+usage: barge gateway register <name> <host:port|-> <tool> <token> [--tls] [--tcp <ip:port> <host:port>] [--json]
 usage: barge gateway unregister <name> <tool> <token> [--json]
 
 usage: barge container <command>

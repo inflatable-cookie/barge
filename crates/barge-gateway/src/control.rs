@@ -7,12 +7,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::private_state::{check_dir, check_peer, check_socket, parent};
 use crate::{Error, Owner, Route, RouteEntry, Status};
 
 /// Version of the local control protocol. Both sides require an exact match.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_REQUEST: usize = 64 * 1024;
 const HELLO_SIZE: usize = 1024;
@@ -45,6 +46,9 @@ pub(crate) enum Request {
     },
     List,
     Status,
+    Stop {
+        identity: String,
+    },
     Ping,
 }
 
@@ -55,6 +59,7 @@ pub(crate) enum Reply {
     Removed(bool),
     Routes(Vec<RouteEntry>),
     Status(Status),
+    Stopping,
     Pong,
 }
 
@@ -202,6 +207,20 @@ impl Client {
         }
     }
 
+    /// Request graceful shutdown of an opted-in host with the named identity.
+    /// The identity check and acceptance happen on the same connection.
+    pub async fn stop(&mut self, identity: &str) -> Result<(), Error> {
+        match self
+            .call(Request::Stop {
+                identity: identity.to_owned(),
+            })
+            .await?
+        {
+            Reply::Stopping => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
     async fn call(&mut self, request: Request) -> Result<Reply, Error> {
         // If this operation is cancelled with a partial frame in flight, the
         // stream is dropped. A later call cannot mistake its reply for another.
@@ -281,6 +300,7 @@ pub(crate) async fn serve_peer(
     requests: mpsc::Sender<Message>,
     handoff: mpsc::Sender<UnixStream>,
     state: (u64, u64),
+    stop: CancellationToken,
 ) -> Result<(), Error> {
     check_peer(&stream)?;
     let Some(hello) = deadline(receive::<Hello>(&mut stream, HELLO_SIZE)).await?? else {
@@ -312,15 +332,21 @@ pub(crate) async fn serve_peer(
             continue;
         }
         let (reply, response) = oneshot::channel();
-        deadline(async {
+        let stopping = deadline(async {
             requests
                 .send(Message { request, reply })
                 .await
                 .map_err(|_| disconnected())?;
             let response = response.await.map_err(|_| disconnected())?;
-            send(&mut stream, &response, MAX_FRAME).await
+            let stopping = matches!(&response, Ok(Reply::Stopping));
+            send(&mut stream, &response, MAX_FRAME).await?;
+            Ok::<_, Error>(stopping)
         })
         .await??;
+        if stopping {
+            stop.cancel();
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -407,7 +433,10 @@ mod tests {
             peer.write_u8(0).await.unwrap();
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         };
-        let (result, ()) = tokio::join!(serve_peer(server, requests, handoff, (0, 0)), peer_io);
+        let (result, ()) = tokio::join!(
+            serve_peer(server, requests, handoff, (0, 0), CancellationToken::new()),
+            peer_io
+        );
         assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
     }
 }

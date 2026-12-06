@@ -295,7 +295,7 @@ impl Host {
                 _ = shutdown => false,
                 _ = stop.cancelled() => false,
                 () = self.listeners.data.serve(&self.local_tlds, &self.shared, data, &self.listeners.tls) => false,
-                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state) => false,
+                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state, &stop) => false,
                 () = self.listeners.data.transfer(&mut transitions, pause, &stop) => true,
             };
             stop.cancel();
@@ -319,6 +319,7 @@ impl Listeners {
         requests: mpsc::Sender<control::Message>,
         handoff: mpsc::Sender<UnixStream>,
         state: (u64, u64),
+        stop: &CancellationToken,
     ) {
         let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
         loop {
@@ -326,9 +327,12 @@ impl Listeners {
             if let Ok(slot) = control_slots.clone().try_acquire_owned() {
                 let sender = requests.clone();
                 let handoff = handoff.clone();
+                let stop = stop.clone();
                 scope.spawn(async move {
                     let _slot = slot;
-                    if let Err(error) = control::serve_peer(stream, sender, handoff, state).await {
+                    if let Err(error) =
+                        control::serve_peer(stream, sender, handoff, state, stop).await
+                    {
                         tracing::debug!(%error, "gateway control peer disconnected");
                     }
                 });
