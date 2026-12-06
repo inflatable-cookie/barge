@@ -40,6 +40,10 @@ file.
   scores in the review. A part that this change made worse, or that is new
   and below 8, is `changes_required` with the findings that hold it back
   (file:line and what reaches 8). Real bugs come first, whatever the score.
+- A change that adds or renames a user-facing capability also meets the
+  [surface](surface.md#gate) gate: a home on the map, a help line, a
+  `barge status` line, and a place in the app or a recorded CLI-only reason.
+  The reviewer checks it.
 - A claim in a review is checked before it's acted on. Independent reads
   in the sweeps produced false positives, such as a "failing" format check
   and a "broken" macOS identity call that worked on the real drive.

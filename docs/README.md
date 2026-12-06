@@ -12,6 +12,7 @@ Barge moves heavy, rebuildable developer data (build output, caches, scratch) of
 - [Barge app](knowledge/app.md)
 - [Consumption contract](knowledge/contracts/consumption.md)
 - [Quality gate](knowledge/contracts/quality.md)
+- [Product surface](knowledge/contracts/surface.md)
 - [Open decisions](knowledge/questions.md)
 - [Knowledge map](knowledge/README.md)
 - [Install the local gateway](install-gateway.md)
