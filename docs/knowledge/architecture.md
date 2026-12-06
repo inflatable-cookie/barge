@@ -142,6 +142,11 @@ gone. The class layout is defined in [resources](resources.md#layout).
 
 `barge machine stop` runs a registered machine's configured host-side stop command. The app owns idle observation and automatic stop decisions; the machine library owns command execution and validation.
 
+`barge status` combines the storage view with parallel, read-only machine probes,
+local work leases and the local gateway. Machine probes have an 800 ms deadline
+and never wake a machine. Missing observations stay visibly incomplete; the
+storage-only detail remains available with `status --storage`.
+
 ## Library surface
 
 Storage declarations, areas, pins, roots, holds, trash, space policy and scratch

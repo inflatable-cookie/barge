@@ -1,27 +1,333 @@
-//! `barge status`: every registered volume, its states and free space.
+//! Read-only, bounded overview of the account and its machines.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use barge::{Barge, Result};
-use serde_json::json;
+use barge_machine::{MachineLink, PowerState, Registry, ServicePhase, State};
+use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
-use crate::human::{area_line, volume_line};
+use crate::human::{area_line, describe_state, format_size, volume_line};
 use crate::output::document;
 
-/// Print the account's status: read-only, so it never creates state.
-pub(crate) fn status(arguments: &[String], json: bool) -> Result<()> {
-    let options = Options::parse(arguments, &[], &[])?;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
+pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
+    let options = Options::parse(arguments, &[], &["storage"])?;
     expect_no_positionals(&options)?;
     let barge = Barge::open_read_only()?;
-    let status = barge.status()?;
-    if json {
-        document("barge.status/1", vec![("volumes", json!(status))])?;
-    } else {
-        for volume in &status {
+    let volumes = barge.status()?;
+    if options.flag("storage") && !json_output {
+        for volume in &volumes {
             println!("{}", volume_line(volume));
             for area in &volume.areas {
                 println!("  {}", area_line(area));
             }
         }
+        return Ok(());
     }
+
+    let (machines, services, probes_complete) = observe_machines();
+    let runs = barge.machine_status();
+    let containers = barge.container_status();
+    let (run_leases, run_error) = match runs {
+        Ok(status) => (
+            Some(
+                status
+                    .leases
+                    .into_iter()
+                    .filter(|lease| lease.ended.is_none())
+                    .collect::<Vec<_>>(),
+            ),
+            None,
+        ),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (container_leases, container_error) = match containers {
+        Ok(leases) => (
+            Some(
+                leases
+                    .into_iter()
+                    .filter(|lease| lease.ended.is_none())
+                    .collect::<Vec<_>>(),
+            ),
+            None,
+        ),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let network = observe_network();
+    let work = json!({"run_leases": run_leases, "run_error": run_error, "container_leases": container_leases, "container_error": container_error, "services": services, "services_complete": probes_complete});
+    if json_output {
+        return document(
+            "barge.status/1",
+            vec![
+                ("volumes", json!(volumes)),
+                ("machines", machines),
+                ("work", work),
+                ("network", network),
+            ],
+        );
+    }
+    println!("Storage");
+    if volumes.is_empty() {
+        println!("  no volumes registered");
+    }
+    for volume in &volumes {
+        let space = volume.free_bytes.map_or_else(String::new, |free| {
+            format!(
+                ", free {} (reserve {}, floor {})",
+                format_size(free),
+                format_size(volume.spec.reserve_bytes),
+                format_size(volume.spec.floor_bytes)
+            )
+        });
+        println!(
+            "  {}{}: {}{}",
+            volume.spec.name,
+            if volume.spec.ram.is_some() {
+                " (RAM)"
+            } else {
+                ""
+            },
+            describe_state(&volume.state),
+            space
+        );
+    }
+    if !volumes.iter().any(|v| v.spec.ram.is_some()) {
+        println!("  RAM: not configured");
+    }
+    match barge.doctor() {
+        Ok(report) => println!("  {} doctor issues", report.problems()),
+        Err(error) => println!("  doctor unavailable: {error}"),
+    }
+    println!("  Details: barge volume list; barge doctor");
+    println!("Machines");
+    if let Some(error) = machines["error"].as_str() {
+        println!("  unavailable: {error}");
+    }
+    if let Some(entries) = machines["entries"].as_array() {
+        if entries.is_empty() && machines["error"].is_null() {
+            println!("  no machines registered");
+        }
+        for entry in entries {
+            let pending = &entry["pending"];
+            let countdown = pending["deadline_unix_ms"]
+                .as_u64()
+                .map(|deadline| {
+                    format!(
+                        " {} {}",
+                        pending["action"].as_str().unwrap_or("action"),
+                        crate::human::until_text(crate::human::now_unix_ms(), deadline)
+                    )
+                })
+                .unwrap_or_default();
+            println!(
+                "  {}: {}{}",
+                entry["name"].as_str().unwrap_or("?"),
+                entry["state"].as_str().unwrap_or("unknown"),
+                countdown
+            );
+        }
+    }
+    println!("  Details: barge machine list; barge machine status <name>");
+    println!("Work");
+    print_list(
+        "run leases",
+        &work["run_leases"],
+        &work["run_error"],
+        "repo",
+    );
+    print_list(
+        "container leases",
+        &work["container_leases"],
+        &work["container_error"],
+        "id",
+    );
+    print_list("services", &work["services"], &Value::Null, "id");
+    if !probes_complete {
+        println!("  services incomplete: some machines could not be observed");
+    }
+    println!("  Details: barge run status; barge container status; barge service list <machine>");
+    println!("Network");
+    println!(
+        "  gateway: {}",
+        network["gateway"].as_str().unwrap_or("unknown")
+    );
+    if let Some(count) = network["route_count"].as_u64() {
+        println!("  {count} routes");
+    }
+    if let Some(error) = network["error"].as_str() {
+        println!("  {error}");
+    }
+    print_list(
+        "service forwards (gateway routes)",
+        &network["service_forwards"],
+        &Value::Null,
+        "name",
+    );
+    println!("  Details: barge gateway status; barge gateway routes");
     Ok(())
+}
+
+fn print_list(label: &str, values: &Value, error: &Value, field: &str) {
+    if let Some(error) = error.as_str() {
+        println!("  {label}: unavailable ({error})");
+        return;
+    }
+    let Some(values) = values.as_array() else {
+        println!("  {label}: unavailable");
+        return;
+    };
+    let names = values
+        .iter()
+        .take(3)
+        .filter_map(|value| value[field].as_str())
+        .collect::<Vec<_>>();
+    let suffix = if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    };
+    println!("  {} {label}{suffix}", values.len());
+}
+
+fn observe_machines() -> (Value, Vec<Value>, bool) {
+    let registry = match Registry::discover() {
+        Ok(registry) => registry,
+        Err(error) => {
+            return (
+                json!({"entries": [], "error": error.to_string()}),
+                vec![],
+                false,
+            )
+        }
+    };
+    let machines = match registry.list() {
+        Ok(machines) => machines,
+        Err(error) => {
+            return (
+                json!({"entries": [], "error": error.to_string()}),
+                vec![],
+                false,
+            )
+        }
+    };
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let (sender, receiver) = mpsc::channel();
+    let mut entries: Vec<Value> = machines
+        .iter()
+        .map(|machine| json!({"name": machine.name(), "state": "unreachable", "pending": null}))
+        .collect();
+    for (index, machine) in machines.into_iter().enumerate() {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let result = Registry::discover()
+                .and_then(|registry| registry.credentials(machine.name()))
+                .and_then(|credentials| {
+                    MachineLink::for_machine(&machine, credentials)
+                        .run(|client| client.state_with_runs_and_power())
+                        .map(|result| result.value)
+                });
+            let _ = sender.send((index, result));
+        });
+    }
+    drop(sender);
+    let mut services = Vec::new();
+    let mut complete = true;
+    let mut received = 0;
+    while received < entries.len() {
+        match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((index, Ok(state))) => {
+                received += 1;
+                let name = entries[index]["name"].as_str().unwrap_or("").to_owned();
+                entries[index] = machine_entry(&name, &state);
+                if state.max_services.is_none() {
+                    complete = false;
+                }
+                services.extend(state.services.into_iter().filter(|service| service.phase != ServicePhase::Finished).map(|service| json!({"machine": name, "id": service.id, "name": service.name, "phase": service.phase, "active_tunnels": service.active_tunnels})));
+            }
+            Ok((_index, Err(_))) => {
+                received += 1;
+                complete = false;
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    (
+        json!({"entries": entries, "error": null}),
+        services,
+        complete,
+    )
+}
+
+fn machine_entry(name: &str, state: &State) -> Value {
+    let label = if state.pending.is_some() {
+        "pending"
+    } else {
+        match state.power {
+            PowerState::Awake => "awake",
+            PowerState::Asleep => "asleep",
+            PowerState::Unknown => "unknown",
+        }
+    };
+    json!({"name": name, "state": label, "pending": state.pending})
+}
+
+fn observe_network() -> Value {
+    let paths = match barge_gateway::Paths::production() {
+        Ok(paths) => paths,
+        Err(error) => {
+            return json!({"gateway": "unknown", "route_count": null, "service_forwards": null, "error": error.to_string()})
+        }
+    };
+    observe_network_at(&paths.control)
+}
+
+fn observe_network_at(control: &std::path::Path) -> Value {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return json!({"gateway": "unknown", "route_count": null, "service_forwards": null, "error": error.to_string()})
+        }
+    };
+    runtime.block_on(async {
+        let result = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let mut client = barge_gateway::Client::connect(control).await?;
+            let routes = client.list().await?;
+            Ok::<_, barge_gateway::Error>(routes)
+        }).await;
+        match result {
+            Ok(Ok(routes)) => {
+                let forwards: Vec<_> = routes.iter().filter(|entry| entry.route.owner.tool == "barge").map(|entry| json!({"name": entry.route.name, "service_id": entry.route.owner.token})).collect();
+                json!({"gateway": "up", "route_count": routes.len(), "service_forwards": forwards, "error": null})
+            }
+            Ok(Err(barge_gateway::Error::Io(error))) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => json!({"gateway": "down", "route_count": null, "service_forwards": null, "error": null}),
+            Ok(Err(error)) => json!({"gateway": "unknown", "route_count": null, "service_forwards": null, "error": error.to_string()}),
+            Err(_) => json!({"gateway": "unknown", "route_count": null, "service_forwards": null, "error": "gateway timed out"}),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_gateway_is_down_with_unknown_routes() {
+        let fixture = barge::testing::TempDir::new("status-gateway").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(fixture.child("."), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let network = observe_network_at(&fixture.child("missing.sock"));
+        assert_eq!(network["gateway"], "down");
+        assert!(network["route_count"].is_null());
+        assert!(network["service_forwards"].is_null());
+    }
 }

@@ -1394,11 +1394,7 @@ fn every_command_answers_help_without_doing_anything() {
             "usage: barge init",
             "AGENTS.local.md",
         ),
-        (
-            vec!["status", "--help"],
-            "usage: barge status",
-            "free space",
-        ),
+        (vec!["status", "--help"], "usage: barge status", "--storage"),
         (
             vec!["path", "--help"],
             "usage: barge path",

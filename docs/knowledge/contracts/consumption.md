@@ -49,6 +49,8 @@ A free remote slot still wins over the host. A matching `local_allowed` run is
 never denied when its wait expires. Its progress names `host` while the host is
 what it awaits, or the remote's name while a full remote is.
 
+`barge status --json` keeps `volumes` unchanged and adds `machines`, `work` and `network`. Machine observations time out after 800 ms; `unreachable` does not imply asleep. Services are partial when `services_complete` is false. A null lease list or route count means unavailable, not zero. Service forwards are Barge-owned gateway routes; unnamed direct forwards are not discoverable. `status --storage --json` has the same additive document.
+
 ## Run targets
 
 Use `Barge::run_targets()` instead of reading `run-targets.json`. It returns
@@ -76,12 +78,12 @@ field below is written as `name: type`, and a type is one of:
 `crates/barge-cli/tests/contract.rs` parses this table, this grammar and the
 Shapes table, and holds every command's real document to them, nested objects
 included, so the doc and the output cannot drift. It also refuses one field
-name carrying two shapes in the `data` level, which is why the name-only fields
-below read `_name`, `_key` and `_state`.
+name carrying two shapes in the `data` level, except `machines` in the additive
+status overview; the existing machine-list array keeps its established shape.
 
 | Schema | `data` fields | Commands |
 | --- | --- | --- |
-| `barge.status/1` | `volumes: [volume-status]` | status |
+| `barge.status/1` | `volumes: [volume-status]`, `machines: overview-machines`, `work: overview-work`, `network: overview-network` | status |
 | `barge.version/1` | `version: string` | --version |
 | `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
 | `barge.volume-ejected/1` | `volume_name: string` | volume eject |
@@ -306,6 +308,12 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `volume-spec` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec` |
 | `ram-spec` | `size_bytes: int`, `source: string` |
 | `volume-state` | `state: string`, `registered?: string`, `found?: string` |
+| `overview-machines` | `entries: [overview-machine]`, `error: string?` |
+| `overview-machine` | `name: string`, `state: string`, `pending: pending?` |
+| `overview-work` | `run_leases: [machine-lease-status]?`, `run_error: string?`, `container_leases: [container-lease-status]?`, `container_error: string?`, `services: [overview-service]`, `services_complete: bool` |
+| `overview-service` | `machine: string`, `id: string`, `name: string?`, `phase: string`, `active_tunnels: int?` |
+| `overview-network` | `gateway: string`, `route_count: int?`, `service_forwards: [overview-forward]?`, `error: string?` |
+| `overview-forward` | `name: string`, `service_id: string` |
 | `volume-status` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec`, `state: volume-state`, `free_bytes: int?`, `areas: [area-status]` |
 | `area-status` | `namespace: string`, `name: string`, `volume: string`, `folder: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool`, `location?: string`, `fallback: bool`, `roots: int`, `bytes: int`, `stragglers: int`, `unavailable?: string`, `displaced_at?: string` |
 | `absent` | `kind: string`, `path?: string` |
