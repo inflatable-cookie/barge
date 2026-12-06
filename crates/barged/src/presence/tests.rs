@@ -1074,6 +1074,7 @@ fn read_presence_dir_handles_active_idle_stale_missing_and_multi_user() {
                 since_unix_ms: 900_000,
                 refreshed_at_unix_ms,
                 source: SOURCE_IDLE_MONITOR.to_string(),
+                idle_suspend_after_s: None,
             },
         )
         .unwrap();
@@ -1132,31 +1133,36 @@ fn read_presence_desk_reports_the_latest_idle_transition() {
     let temp = barge::testing::TempDir::new("barged-presence-desk").unwrap();
     let missing = temp.path().join("does-not-exist");
     assert_eq!(
-        read_presence_desk(&missing, 1_000_000, 600),
+        read_presence_desk(&missing, 1_000_000, 600).desk,
         DeskReading::Unknown
     );
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Unknown
     );
 
+    let write_user_with_policy =
+        |name: &str, state: PresenceState, since: u64, refreshed: u64, idle_suspend_after_s| {
+            write_presence_atomic(
+                &temp.child(name),
+                &PresenceDocument {
+                    schema: PRESENCE_SCHEMA.to_string(),
+                    state,
+                    since_unix_ms: since,
+                    refreshed_at_unix_ms: refreshed,
+                    source: SOURCE_IDLE_MONITOR.to_string(),
+                    idle_suspend_after_s,
+                },
+            )
+            .unwrap();
+        };
     let write_user = |name: &str, state: PresenceState, since: u64, refreshed: u64| {
-        write_presence_atomic(
-            &temp.child(name),
-            &PresenceDocument {
-                schema: PRESENCE_SCHEMA.to_string(),
-                state,
-                since_unix_ms: since,
-                refreshed_at_unix_ms: refreshed,
-                source: SOURCE_IDLE_MONITOR.to_string(),
-            },
-        )
-        .unwrap();
+        write_user_with_policy(name, state, since, refreshed, None);
     };
 
     write_user("tom.json", PresenceState::Idle, 900_000, 950_000);
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Idle {
             since_unix_ms: 900_000
         }
@@ -1166,7 +1172,7 @@ fn read_presence_desk_reports_the_latest_idle_transition() {
     // wait instead of suspending under them.
     write_user("guest.json", PresenceState::Locked, 995_000, 995_000);
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Idle {
             since_unix_ms: 995_000
         }
@@ -1175,14 +1181,14 @@ fn read_presence_desk_reports_the_latest_idle_transition() {
     // One active user means the desk is active.
     write_user("guest.json", PresenceState::Active, 996_000, 996_000);
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Active
     );
 
     // A stale active file does not hide a fresh idle one.
     write_user("guest.json", PresenceState::Active, 100_000, 100_000);
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Idle {
             since_unix_ms: 900_000
         }
@@ -1190,14 +1196,14 @@ fn read_presence_desk_reports_the_latest_idle_transition() {
 
     // Stale-only is unknown, never idle.
     assert_eq!(
-        read_presence_desk(temp.path(), 950_000 + 600_001, 600),
+        read_presence_desk(temp.path(), 950_000 + 600_001, 600).desk,
         DeskReading::Unknown
     );
 
     // A corrupt file makes the whole reading unknown.
     std::fs::write(temp.child("broken.json"), b"not json").unwrap();
     assert_eq!(
-        read_presence_desk(temp.path(), 1_000_000, 600),
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
         DeskReading::Unknown
     );
 }
@@ -1244,4 +1250,42 @@ fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_res
     let doc = read_doc(&output);
     assert_eq!(doc.state, PresenceState::Idle);
     assert_eq!(doc.source, SOURCE_IDLE_MONITOR);
+}
+
+#[test]
+fn the_published_document_carries_the_desktop_idle_policy() {
+    struct FakePolicy(Mutex<Option<u64>>);
+
+    impl DesktopPolicy for FakePolicy {
+        fn idle_suspend_after_s(&self) -> Option<u64> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("barged-presence-policy").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let policy = Arc::new(FakePolicy(Mutex::new(Some(900))));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(Arc::new(FakeSource::new(Some(400_000)))),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    )
+    .with_desktop_policy(policy.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    assert_eq!(read_doc(&out).idle_suspend_after_s, Some(900));
+
+    // A desktop set never to idle-suspend is published as zero, and the
+    // heartbeat carries a changed policy without a state change.
+    *policy.0.lock().unwrap() = Some(0);
+    clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
+    monitor.tick_heartbeat().unwrap();
+    assert_eq!(read_doc(&out).idle_suspend_after_s, Some(0));
+
+    // A policy that cannot be read is omitted rather than guessed.
+    *policy.0.lock().unwrap() = None;
+    clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
+    monitor.tick_heartbeat().unwrap();
+    assert_eq!(read_doc(&out).idle_suspend_after_s, None);
 }

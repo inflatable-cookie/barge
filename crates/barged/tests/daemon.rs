@@ -1608,6 +1608,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
             since_unix_ms: 950_000,
             refreshed_at_unix_ms: 990_000,
             source: "idle_monitor".to_string(),
+            idle_suspend_after_s: None,
         },
     )
     .unwrap();
@@ -1659,6 +1660,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
             since_unix_ms: 1_005_000,
             refreshed_at_unix_ms: 1_005_000,
             source: "idle_monitor".to_string(),
+            idle_suspend_after_s: None,
         },
     )
     .unwrap();
@@ -1680,6 +1682,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
             since_unix_ms: 1_010_000,
             refreshed_at_unix_ms: 1_010_000,
             source: "inhibitor".to_string(),
+            idle_suspend_after_s: None,
         },
     )
     .unwrap();

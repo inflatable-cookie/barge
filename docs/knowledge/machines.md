@@ -443,7 +443,8 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
     "state": "active",
     "since_unix_ms": 1733134547000,
     "refreshed_at_unix_ms": 1733134547000,
-    "source": "idle_monitor"
+    "source": "idle_monitor",
+    "idle_suspend_after_s": 900
   }
   ```
 
@@ -455,6 +456,12 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   - `source`: non-empty string naming the helper's evidence source (for example
     `"idle_monitor"`, `"inhibitor"`, `"resume_grace"`, `"logind"`, or another
     desktop's source name).
+  - `idle_suspend_after_s`: optional; the desktop's own idle-suspend timeout in
+    seconds, zero when it never idle-suspends. Linux reads GNOME's AC
+    `sleep-inactive-ac-type` and `sleep-inactive-ac-timeout` through
+    `gsettings` each time it writes (a zero timeout and the `nothing` type mean
+    never). Omitted when the helper cannot read it. `barged` follows it for the
+    idle hand-back.
 
 - **Helper behaviour (`barged presence`):** writes on state changes and
   5-minute heartbeats. It removes the file when state is unknown. Linux waits
@@ -612,8 +619,9 @@ platform runs and execute commands it is sent, strictly within these limits:
   linger before the action is scheduled. A daemon restart drops the lock. When
   the last lock drops, `barged` hands idle suspend back to the desktop rather
   than leaving the refused idle attempt unretried; `power.idle_suspend_after_s`
-  (default 900 seconds, 0 disables) sets how long the desk must be idle first.
-  The **Keeping awake** paragraph below lists every condition. On macOS
+  (absent follows the desktop's own idle-suspend policy, otherwise 900 seconds;
+  zero disables) sets how long the desk must be idle first. The **Keeping
+  awake** paragraphs below list every condition. On macOS
   `barged` takes no idle-sleep assertion, so remote-run awake behavior is
   unchanged there.
 - **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
@@ -811,8 +819,8 @@ fires only when all of these hold:
 
 - the configured desktop presence reports the desk idle, with no `unknown`
   reading counting as idle;
-- the desk has been idle for at least `power.idle_suspend_after_s` seconds
-  (default 900; 0 disables the hand-back);
+- the desk has been idle for the threshold in force (below), and the threshold
+  is not zero;
 - no other application holds a `sleep` or `idle` **block** inhibitor in
   logind's `ListInhibitors` (games, streams and media keep the machine up in
   their own right). barged's own `barged` locks and `delay`-mode inhibitors do
@@ -821,20 +829,31 @@ fires only when all of these hold:
 
 The countdown uses the same path as `POST /v1/power` and the same polkit rule,
 so `barge machine status`, the app and `barge machine cancel` see and can stop
-it. A desk that is idle but not yet for the threshold is re-checked on a
-bounded timer (`barged` wakes at the threshold, and at least every minute),
-not in a busy loop. A returning user or new work ends a pending hand-back, and
-the run that starts is admitted only while no countdown is pending. A wait that
+it. It is not one-shot: while the countdown runs, `barged` re-reads the desk,
+the inhibitors and the work every five seconds and cancels its own countdown
+(`POST /v1/power/cancel` semantics) when anything argues against it — a
+returning user, a client hold, a newly started game or stream, new work, or an
+idle period that restarted. Run admission and the sleep request also share one
+lock, so a run cannot be admitted between the work check and the sleep. A run
+admitted during the wait cancels the hand-back, and while a countdown is
+pending a new run is refused as for any other countdown. A desk that is idle
+but not yet for the threshold is re-checked on a bounded timer (`barged` wakes
+at the threshold, and at least every minute), not in a busy loop. A wait that
 spans a sleep ends too, so a resume is never suspended straight back; the next
-lock release tries again. Each request, decline and its reason is logged.
+lock release tries again. Each request, cancellation, decline and its reason is
+logged.
 
-The threshold is the config value only. `barged` does not read the desktop's
-own idle timeout: the managed `barge` account cannot read the desktop user's
-gsettings, the `barge.presence/1` document carries no timeout, and reading the
-desktop's toolkit would couple the daemon to it. A desktop configured never to
-idle-suspend therefore sets `power.idle_suspend_after_s: 0`. With no presence
-directory configured (a workstation unit), the logind reading is used and the
-wait starts at the daemon's first sighting of the idle state.
+The threshold is resolved in this order: an explicit
+`power.idle_suspend_after_s` (zero disables the hand-back); otherwise the
+desktop's own idle-suspend policy; otherwise 900 seconds. In a managed install
+`barged` cannot read the desktop user's gsettings, so the policy arrives in the
+`idle_suspend_after_s` field of the presence file the `barged presence` helper
+writes from GNOME's AC type and timeout, and it is re-read on every hand-back
+step. A desktop set to `nothing`, or to a zero timeout, therefore keeps the
+machine awake unless the operator sets a value explicitly. A workstation unit
+reads the same policy through `gsettings` itself, and with no readable policy
+the default applies. One desktop that never idle-suspends outranks another
+that does.
 
 On macOS `barged` takes no assertion and gains no hand-back, so nothing changes
 there.

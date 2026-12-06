@@ -463,6 +463,19 @@ impl PowerController {
         cancelled
     }
 
+    /// Stop `expected` if it is still the pending action, leaving any other
+    /// countdown alone. `false` means it already fired, was cancelled, or was
+    /// replaced, so the caller must not assume it can still be stopped.
+    pub fn cancel_if(&self, expected: Pending) -> bool {
+        let mut pending = self.lock();
+        if self.shared.firing.load(Ordering::SeqCst) || pending.as_ref() != Some(&expected) {
+            return false;
+        }
+        *pending = None;
+        self.shared.changed.notify_all();
+        true
+    }
+
     pub fn pending(&self) -> Option<Pending> {
         self.lock().to_owned()
     }
@@ -2292,6 +2305,27 @@ mod tests {
         assert_eq!(controller.fire_due(), None);
         assert!(backend.called().is_empty());
         assert!(!controller.cancel(), "nothing left to cancel");
+    }
+
+    #[test]
+    fn cancel_if_leaves_a_different_countdown_alone() {
+        let (controller, backend, clock) = controller();
+        let ours = controller.request(PowerActionKind::Sleep, 60).unwrap();
+        // A countdown a caller owns is not stopped by the hand-back's token.
+        let other = barge_machine::Pending {
+            action: PowerActionKind::Restart,
+            deadline_unix_ms: ours.deadline_unix_ms,
+        };
+        assert!(!controller.cancel_if(other));
+        assert_eq!(controller.pending(), Some(ours));
+
+        assert!(controller.cancel_if(ours));
+        assert_eq!(controller.pending(), None);
+        // The token stops working once the action is gone.
+        assert!(!controller.cancel_if(ours));
+        clock.advance(60_000);
+        assert_eq!(controller.fire_due(), None);
+        assert!(backend.called().is_empty());
     }
 
     #[test]

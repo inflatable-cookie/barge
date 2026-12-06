@@ -749,6 +749,43 @@ mod tests {
     }
 
     #[test]
+    fn finished_work_leaves_the_awake_counts_before_the_linger_starts() {
+        let registry = RunRegistry::new(60, 2);
+        let clock = crate::SystemClock;
+        let (batch, _) = registry
+            .register_run("batch", "digest".to_owned(), "repo", "hash", 0, 1, None)
+            .unwrap();
+        let service = Service::new(
+            "service".to_owned(),
+            None,
+            Vec::new(),
+            &clock,
+            Duration::from_secs(60),
+            0,
+        )
+        .unwrap();
+        let (service, _) = registry
+            .register_run(
+                "service",
+                "digest".to_owned(),
+                "repo",
+                "hash",
+                0,
+                1,
+                Some(service),
+            )
+            .unwrap();
+        assert_eq!(registry.awake_counts(), (1, 1));
+
+        // The lock drop after `finish` is the zero-linger release event, so the
+        // hand-back must already see the run as finished.
+        batch.finish(2, dummy_result());
+        assert_eq!(registry.awake_counts(), (0, 1));
+        service.finish(2, dummy_result());
+        assert_eq!(registry.awake_counts(), (0, 0));
+    }
+
+    #[test]
     fn service_slots_stay_reserved_through_teardown_and_do_not_consume_batch_slots() {
         let registry = RunRegistry::new(60, 1);
         let clock = crate::SystemClock;

@@ -9,10 +9,13 @@
 //! the desktop with a refused attempt nobody repeats.
 //!
 //! The hand-back runs through the ordinary power countdown, so `barge machine
-//! status`, the app and `barge machine cancel` see it like any other request.
-//! It fires only when the desk is idle for the configured time, no other
-//! application holds a blocking sleep or idle inhibitor, and no work is
-//! active. A returning user or a new run ends a pending hand-back.
+//! status`, the app and `barge machine cancel` see it like any other request,
+//! and it keeps watching the desk, inhibitors and work for as long as that
+//! countdown runs: a returning user, a client hold, a game or new work cancels
+//! it before it fires. It only starts when the desk has been idle for the
+//! configured time (the operator's value, else the desktop's own policy, else
+//! 15 minutes), no other application holds a blocking sleep or idle inhibitor,
+//! and no run, service run or presence hold is active.
 //!
 //! Linux only: on macOS barged takes no sleep assertion, so there is nothing to
 //! hand back.
@@ -22,26 +25,28 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use barge_machine::PowerActionKind;
+use barge_machine::{Pending, PowerActionKind};
 
-use crate::config::PresenceConfig;
+use crate::config::{PresenceConfig, DEFAULT_IDLE_SUSPEND_AFTER_S};
 use crate::power::{Clock, PowerController};
-use crate::presence::{self, DeskReading};
-use crate::Result;
+use crate::presence::{self, DeskReading, DesktopPolicy, PresenceReading};
 
 /// How long the hand-back's countdown runs before logind is asked to suspend.
 /// The countdown is what makes the action visible to `barge machine status`,
-/// the app and `barge machine cancel`, so it is not immediate.
+/// the app and `barge machine cancel`, and it is the window in which the
+/// hand-back keeps watching for a reason to cancel.
 const HANDBACK_COUNTDOWN_S: u32 = 60;
 
-/// Longest the hand-back sleeps before re-reading the desk, inhibitors and
-/// work. Short enough that a returning user cancels it promptly, long enough
-/// that it does no busy work.
+/// How often the hand-back re-reads the desk, inhibitors and work while it
+/// waits for the idle threshold.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often the hand-back re-reads them while its countdown runs.
+const COUNTDOWN_RECHECK: Duration = Duration::from_secs(5);
+
 /// How much further the wall clock than the monotonic clock may move between
-/// two readings before the hand-back treats it as a sleep. A wait is never
-/// longer than [`RECHECK_INTERVAL`], so this only catches a real suspend.
+/// two readings before the hand-back treats it as a sleep. No wait is longer
+/// than [`RECHECK_INTERVAL`], so this only catches a real suspend.
 const SLEEP_GAP_SLACK: Duration = Duration::from_secs(120);
 
 /// The work that keeps the machine awake in its own right, whatever the desk
@@ -56,19 +61,32 @@ pub(crate) struct Work {
     pub presence_holds: usize,
 }
 
+/// What logind says about other applications' inhibitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForeignInhibitor {
+    /// No other application holds a blocking sleep or idle inhibitor.
+    None,
+    /// Another application holds one and keeps the machine awake in its own
+    /// right.
+    Present,
+    /// This build cannot list inhibitors.
+    Unavailable,
+    /// logind could not be read, which might hide a game or a stream.
+    Unreadable,
+}
+
 /// Everything one reading of the hand-back decides on. Plain data so the
 /// decision is a function of it and tests never wait on a real clock.
+#[derive(Debug, Clone, Copy)]
 struct Conditions {
-    pub now_unix_ms: u64,
-    /// `power.idle_suspend_after_s`; zero disables the hand-back.
-    pub threshold_s: u64,
-    pub desk: DeskReading,
-    /// `None` when this build cannot list inhibitors, `Err` when logind could
-    /// not be read. Both decline, because an unreadable inhibitor might be a
-    /// game or a stream keeping the machine awake.
-    pub foreign_inhibitor: Option<Result<bool>>,
-    pub work: Work,
-    pub power_pending: bool,
+    now_unix_ms: u64,
+    /// The threshold in force: the operator's value, else the desktop's own
+    /// policy, else the default. Zero disables the hand-back.
+    threshold_s: u64,
+    desk: DeskReading,
+    foreign_inhibitor: ForeignInhibitor,
+    work: Work,
+    power_pending: bool,
 }
 
 /// What the hand-back does with one reading.
@@ -84,12 +102,13 @@ enum Decision {
     Decline(Reason),
 }
 
-/// Why the hand-back declined to suspend.
+/// Why the hand-back did not suspend, or cancelled a countdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
     Disabled,
     DeskActive,
     DeskUnknown,
+    DeskIdleNotLongEnough,
     InhibitorsUnavailable,
     InhibitorsUnreadable,
     ForeignInhibitor,
@@ -103,9 +122,10 @@ enum Reason {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Disabled => "power.idle_suspend_after_s is 0",
+            Self::Disabled => "the desktop's idle suspend is disabled",
             Self::DeskActive => "the desk is active",
             Self::DeskUnknown => "the desk state is unknown",
+            Self::DeskIdleNotLongEnough => "the desk has not been idle long enough",
             Self::InhibitorsUnavailable => "this build cannot list inhibitors",
             Self::InhibitorsUnreadable => "logind's inhibitors could not be read",
             Self::ForeignInhibitor => "another application holds a sleep or idle inhibitor",
@@ -140,11 +160,13 @@ impl Conditions {
             DeskReading::Unknown => return Decision::Decline(Reason::DeskUnknown),
             DeskReading::Idle { since_unix_ms } => since_unix_ms,
         };
-        match &self.foreign_inhibitor {
-            None => return Decision::Decline(Reason::InhibitorsUnavailable),
-            Some(Err(_)) => return Decision::Decline(Reason::InhibitorsUnreadable),
-            Some(Ok(true)) => return Decision::Decline(Reason::ForeignInhibitor),
-            Some(Ok(false)) => {}
+        match self.foreign_inhibitor {
+            ForeignInhibitor::Unavailable => {
+                return Decision::Decline(Reason::InhibitorsUnavailable)
+            }
+            ForeignInhibitor::Unreadable => return Decision::Decline(Reason::InhibitorsUnreadable),
+            ForeignInhibitor::Present => return Decision::Decline(Reason::ForeignInhibitor),
+            ForeignInhibitor::None => {}
         }
         let check_at_unix_ms = since_unix_ms.saturating_add(self.threshold_s.saturating_mul(1000));
         if self.now_unix_ms < check_at_unix_ms {
@@ -157,15 +179,21 @@ impl Conditions {
 
 /// Where the desk state comes from.
 trait DeskSource: Send + Sync {
-    /// The valid desk reading at `now_unix_ms`.
-    fn desk(&self, now_unix_ms: u64) -> DeskReading;
+    /// The desk reading at `now_unix_ms`.
+    fn read(&self, now_unix_ms: u64) -> PresenceReading;
+
+    /// Forget an idle observation that belonged to an earlier hand-back, so a
+    /// release never reuses an idle timestamp from before unobserved activity.
+    fn reset(&self);
 }
 
-/// Reads the desk from the configured presence files, or from logind when no
-/// presence directory is configured (a workstation unit).
+/// Reads the desk from the configured presence files, or from logind and the
+/// desktop's own policy when no presence directory is configured (a
+/// workstation unit).
 struct SystemDesk {
     presence: Option<PresenceConfig>,
     power: PowerController,
+    policy: Option<Arc<dyn DesktopPolicy>>,
     /// When this daemon first saw the desk idle, for a source that reports the
     /// idle state without its transition time. A logind reading is already a
     /// threshold crossing, so the wait still starts at its first sighting.
@@ -173,11 +201,11 @@ struct SystemDesk {
 }
 
 impl DeskSource for SystemDesk {
-    fn desk(&self, now_unix_ms: u64) -> DeskReading {
+    fn read(&self, now_unix_ms: u64) -> PresenceReading {
         if let Some(presence) = &self.presence {
             return presence::read_presence_desk(&presence.dir, now_unix_ms, presence.max_age_s);
         }
-        match self.power.user_activity().user_active {
+        let desk = match self.power.user_activity().user_active {
             Some(true) => {
                 *lock(&self.seen_idle_at_unix_ms) = None;
                 DeskReading::Active
@@ -189,21 +217,59 @@ impl DeskSource for SystemDesk {
                 }
             }
             None => DeskReading::Unknown,
+        };
+        PresenceReading {
+            desk,
+            idle_suspend_after_s: self
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.idle_suspend_after_s()),
         }
     }
+
+    fn reset(&self) {
+        *lock(&self.seen_idle_at_unix_ms) = None;
+    }
+}
+
+/// Settings the daemon hands the thread once; everything that changes while it
+/// runs is read again on each step.
+pub(crate) struct HandbackSettings {
+    /// Desktop presence files, when the install publishes them.
+    pub presence: Option<PresenceConfig>,
+    /// The operator's explicit `power.idle_suspend_after_s`. `None` follows
+    /// the desktop's own idle-suspend policy, then the default.
+    pub explicit_threshold_s: Option<u64>,
+    /// Reads the desktop's policy where presence files do not (a workstation
+    /// unit).
+    pub policy: Option<Arc<dyn DesktopPolicy>>,
+    /// Runs, service runs and client presence holds, read fresh each time.
+    pub work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
+    /// Serializes the sleep request against run admission, so no run can be
+    /// admitted between reading the work and scheduling the sleep.
+    pub admission: Arc<Mutex<()>>,
 }
 
 /// What one step of the hand-back did.
 enum Step {
-    /// A sleep countdown is running, and the hand-back is done for this
-    /// release.
-    Fired,
     /// The desk is idle but not for the threshold yet.
     Wait { check_at_unix_ms: u64 },
+    /// A sleep countdown is running; keep watching it.
+    Scheduled(Pending),
     /// Nothing to do for this release, for this reason.
     Declined(Reason),
     /// The backend refused the sleep request; another countdown may own it.
     Refused,
+}
+
+/// What watching a scheduled countdown found.
+enum Countdown {
+    /// Still ours, and the conditions still allow it.
+    Running,
+    /// A condition no longer holds: stop our countdown.
+    Cancel(Reason),
+    /// Not ours any more, or due to fire: stop watching.
+    Ended,
 }
 
 /// Thread control, kept apart from the step so a new release or a shutdown
@@ -234,11 +300,16 @@ impl Handback {
     pub(crate) fn start(
         clock: Arc<dyn Clock>,
         power: PowerController,
-        presence: Option<PresenceConfig>,
-        threshold_s: u64,
-        work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
+        settings: HandbackSettings,
     ) -> Option<Self> {
-        if threshold_s == 0 || !power.supported() {
+        let HandbackSettings {
+            presence,
+            explicit_threshold_s,
+            policy,
+            work,
+            admission,
+        } = settings;
+        if explicit_threshold_s == Some(0) || !power.supported() {
             return None;
         }
         let (events, receiver) = mpsc::channel();
@@ -248,10 +319,12 @@ impl Handback {
             desk: Arc::new(SystemDesk {
                 presence,
                 power,
+                policy,
                 seen_idle_at_unix_ms: Mutex::new(None),
             }),
+            explicit_threshold_s,
             work,
-            threshold_s,
+            admission,
             last: Mutex::new(None),
         };
         let spawned = thread::Builder::new()
@@ -277,7 +350,7 @@ impl Handback {
         })
     }
 
-    /// Stop the thread. It never suspends after this returns.
+    /// Stop the thread. It never suspends or cancels after this returns.
     pub(crate) fn stop(&self) {
         let _ = self.events.send(Event::Stop);
         if let Some(join) = lock(&self.join).take() {
@@ -292,8 +365,9 @@ struct Worker {
     clock: Arc<dyn Clock>,
     power: PowerController,
     desk: Arc<dyn DeskSource>,
+    explicit_threshold_s: Option<u64>,
     work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
-    threshold_s: u64,
+    admission: Arc<Mutex<()>>,
     /// The last reading's two clocks, so a sleep between readings is visible.
     last: Mutex<Option<Sample>>,
 }
@@ -310,7 +384,7 @@ impl Worker {
     fn run(&self, events: mpsc::Receiver<Event>) {
         loop {
             match events.recv() {
-                Ok(Event::Released) => *lock(&self.last) = None,
+                Ok(Event::Released) => self.begin_watch(),
                 Ok(Event::Stop) | Err(_) => return,
             }
             loop {
@@ -322,19 +396,78 @@ impl Worker {
                                 .min(RECHECK_INTERVAL);
                         match events.recv_timeout(wait) {
                             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                            Ok(Event::Released) => *lock(&self.last) = None,
+                            Ok(Event::Released) => self.begin_watch(),
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                         }
                     }
-                    Step::Declined(reason) => {
-                        if reason != Reason::Disabled {
-                            eprintln!("barged: idle suspend hand-back declined: {reason}");
+                    Step::Scheduled(pending) => {
+                        if self.watch_countdown(&events, pending) {
+                            continue;
                         }
                         break;
                     }
-                    Step::Fired | Step::Refused => break,
+                    Step::Declined(reason) => {
+                        eprintln!("barged: idle suspend hand-back declined: {reason}");
+                        break;
+                    }
+                    Step::Refused => break,
                 }
             }
+        }
+    }
+
+    /// Start a fresh hand-back: forget the previous watch's idle observation so
+    /// activity nobody sampled in between cannot be resumed from a stale
+    /// timestamp.
+    fn begin_watch(&self) {
+        self.desk.reset();
+        *lock(&self.last) = None;
+    }
+
+    /// Watch our countdown until it fires, is replaced, or something argues
+    /// against it. `true` means a new release arrived and the watch restarts.
+    fn watch_countdown(&self, events: &mpsc::Receiver<Event>, pending: Pending) -> bool {
+        loop {
+            match self.countdown_once(pending) {
+                Countdown::Running => {}
+                Countdown::Ended => return false,
+                Countdown::Cancel(reason) => {
+                    if self.power.cancel_if(pending) {
+                        eprintln!("barged: idle suspend hand-back cancelled: {reason}");
+                    } else {
+                        eprintln!(
+                            "barged: idle suspend hand-back could not cancel its sleep: {reason}; it is already firing"
+                        );
+                    }
+                    return false;
+                }
+            }
+            match events.recv_timeout(COUNTDOWN_RECHECK) {
+                Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Ok(Event::Released) => {
+                    self.begin_watch();
+                    return true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Re-read everything the hand-back decided on while its countdown runs.
+    fn countdown_once(&self, pending: Pending) -> Countdown {
+        let now_unix_ms = self.clock.now_unix_ms();
+        if now_unix_ms >= pending.deadline_unix_ms || self.power.pending() != Some(pending) {
+            return Countdown::Ended;
+        }
+        if self.slept_since_last(now_unix_ms, self.clock.now_monotonic()) {
+            return Countdown::Cancel(Reason::MachineSlept);
+        }
+        match self.conditions(now_unix_ms, false).decide() {
+            Decision::Suspend => Countdown::Running,
+            // The desk must stay idle for the threshold until the countdown
+            // fires; an idle period that restarted takes the sleep back.
+            Decision::Wait { .. } => Countdown::Cancel(Reason::DeskIdleNotLongEnough),
+            Decision::Decline(reason) => Countdown::Cancel(reason),
         }
     }
 
@@ -342,22 +475,81 @@ impl Worker {
     /// the reading allows it.
     fn step(&self) -> Step {
         let now_unix_ms = self.clock.now_unix_ms();
-        let monotonic = self.clock.now_monotonic();
-        if self.slept_since_last(now_unix_ms, monotonic) {
+        if self.slept_since_last(now_unix_ms, self.clock.now_monotonic()) {
             return Step::Declined(Reason::MachineSlept);
         }
-        let conditions = Conditions {
-            now_unix_ms,
-            threshold_s: self.threshold_s,
-            desk: self.desk.desk(now_unix_ms),
-            foreign_inhibitor: self.power.foreign_sleep_block(),
-            work: (self.work)(now_unix_ms),
-            power_pending: self.power.pending().is_some(),
-        };
+        let conditions = self.conditions(now_unix_ms, true);
         match conditions.decide() {
-            Decision::Suspend => self.suspend(&conditions),
+            Decision::Suspend => self.schedule(&conditions),
             Decision::Wait { check_at_unix_ms } => Step::Wait { check_at_unix_ms },
             Decision::Decline(reason) => Step::Declined(reason),
+        }
+    }
+
+    fn conditions(&self, now_unix_ms: u64, power_pending: bool) -> Conditions {
+        let reading = self.desk.read(now_unix_ms);
+        Conditions {
+            now_unix_ms,
+            threshold_s: self.threshold_s(&reading),
+            desk: reading.desk,
+            foreign_inhibitor: match self.power.foreign_sleep_block() {
+                None => ForeignInhibitor::Unavailable,
+                Some(Ok(true)) => ForeignInhibitor::Present,
+                Some(Ok(false)) => ForeignInhibitor::None,
+                Some(Err(_)) => ForeignInhibitor::Unreadable,
+            },
+            work: (self.work)(now_unix_ms),
+            power_pending: power_pending && self.power.pending().is_some(),
+        }
+    }
+
+    /// The threshold in force: the operator's explicit value, else the
+    /// desktop's own idle-suspend policy, else the default.
+    fn threshold_s(&self, reading: &PresenceReading) -> u64 {
+        self.explicit_threshold_s.unwrap_or_else(|| {
+            reading
+                .idle_suspend_after_s
+                .unwrap_or(DEFAULT_IDLE_SUSPEND_AFTER_S)
+        })
+    }
+
+    /// Request the sleep countdown. The work and countdown are read again
+    /// under the admission gate, so a run admitted after the first reading
+    /// cannot be slept under. Only cheap reads happen under it: the desk,
+    /// inhibitor and presence-file reads are already in `conditions`.
+    fn schedule(&self, conditions: &Conditions) -> Step {
+        let _gate = lock(&self.admission);
+        let now_unix_ms = self.clock.now_unix_ms();
+        let mut gated = *conditions;
+        gated.now_unix_ms = now_unix_ms;
+        gated.work = (self.work)(now_unix_ms);
+        gated.power_pending = self.power.pending().is_some();
+        match gated.decide() {
+            Decision::Suspend => {}
+            Decision::Wait { check_at_unix_ms } => return Step::Wait { check_at_unix_ms },
+            Decision::Decline(reason) => return Step::Declined(reason),
+        }
+        let since_unix_ms = match gated.desk {
+            DeskReading::Idle { since_unix_ms } => since_unix_ms,
+            DeskReading::Active | DeskReading::Unknown => now_unix_ms,
+        };
+        let idle_s = now_unix_ms.saturating_sub(since_unix_ms) / 1000;
+        match self
+            .power
+            .request(PowerActionKind::Sleep, HANDBACK_COUNTDOWN_S)
+        {
+            Ok(pending) => {
+                eprintln!(
+                    "barged: the keep-awake lock is released and the desk has been idle for {idle_s}s; sleeping in {HANDBACK_COUNTDOWN_S}s (cancel with POST /v1/power/cancel)"
+                );
+                Step::Scheduled(pending)
+            }
+            Err(error) => {
+                // Losing a race to another countdown needs no retry: that
+                // countdown acts on the machine anyway.
+                eprintln!("barged: idle suspend hand-back could not request a sleep: {error}");
+                Step::Refused
+            }
         }
     }
 
@@ -379,31 +571,6 @@ impl Worker {
         });
         slept
     }
-
-    fn suspend(&self, conditions: &Conditions) -> Step {
-        let since_unix_ms = match conditions.desk {
-            DeskReading::Idle { since_unix_ms } => since_unix_ms,
-            DeskReading::Active | DeskReading::Unknown => conditions.now_unix_ms,
-        };
-        let idle_s = conditions.now_unix_ms.saturating_sub(since_unix_ms) / 1000;
-        match self
-            .power
-            .request(PowerActionKind::Sleep, HANDBACK_COUNTDOWN_S)
-        {
-            Ok(_) => {
-                eprintln!(
-                    "barged: the keep-awake lock is released and the desk has been idle for {idle_s}s; sleeping in {HANDBACK_COUNTDOWN_S}s (cancel with POST /v1/power/cancel)"
-                );
-                Step::Fired
-            }
-            Err(error) => {
-                // Losing a race to another countdown needs no retry: that
-                // countdown acts on the machine anyway.
-                eprintln!("barged: idle suspend hand-back could not request a sleep: {error}");
-                Step::Refused
-            }
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -413,10 +580,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use barge_machine::PowerActionKind;
 
     use crate::power::{IdleInhibitor, PowerBackend, PowerTransition, Settled};
-    use crate::Error;
+    use crate::{Error, Result};
 
     #[derive(Debug)]
     struct FakeClock {
@@ -444,6 +613,10 @@ mod tests {
         fn sleep(&self, delta_ms: u64) {
             self.wall_ms.fetch_add(delta_ms, Ordering::SeqCst);
         }
+
+        fn set(&self, now_ms: u64) {
+            self.wall_ms.store(now_ms, Ordering::SeqCst);
+        }
     }
 
     impl Clock for FakeClock {
@@ -465,7 +638,7 @@ mod tests {
 
     #[derive(Debug)]
     struct FakePower {
-        foreign: Foreign,
+        foreign: Arc<Mutex<Foreign>>,
     }
 
     impl PowerBackend for FakePower {
@@ -478,21 +651,49 @@ mod tests {
         }
 
         fn foreign_sleep_block(&self) -> Option<Result<bool>> {
-            match self.foreign {
+            match *lock(&self.foreign) {
                 Foreign::Unavailable => None,
                 Foreign::Readable(blocked) => Some(Ok(blocked)),
                 Foreign::Unreadable => Some(Err(Error::new("logind unavailable"))),
             }
         }
+
+        fn user_active(&self) -> Option<bool> {
+            Some(false)
+        }
     }
 
     #[derive(Debug)]
-    struct FakeDesk(Mutex<DeskReading>);
+    struct FakeDesk {
+        reading: Mutex<PresenceReading>,
+        resets: AtomicUsize,
+    }
+
+    impl FakeDesk {
+        fn set(&self, reading: PresenceReading) {
+            *lock(&self.reading) = reading;
+        }
+    }
 
     impl DeskSource for FakeDesk {
-        fn desk(&self, _now_unix_ms: u64) -> DeskReading {
-            *lock(&self.0)
+        fn read(&self, _now_unix_ms: u64) -> PresenceReading {
+            *lock(&self.reading)
         }
+
+        fn reset(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn reading(desk: DeskReading, policy: Option<u64>) -> PresenceReading {
+        PresenceReading {
+            desk,
+            idle_suspend_after_s: policy,
+        }
+    }
+
+    fn idle_since(since_unix_ms: u64) -> PresenceReading {
+        reading(DeskReading::Idle { since_unix_ms }, None)
     }
 
     struct Fixture {
@@ -500,157 +701,287 @@ mod tests {
         desk: Arc<FakeDesk>,
         clock: Arc<FakeClock>,
         power: PowerController,
+        foreign: Arc<Mutex<Foreign>>,
+        work: Arc<Mutex<Work>>,
     }
 
-    fn fixture(now_ms: u64, desk: DeskReading, threshold_s: u64) -> Fixture {
-        fixture_with(
-            now_ms,
-            desk,
-            threshold_s,
-            Foreign::Readable(false),
-            Work::default(),
-        )
-    }
-
-    fn fixture_with(
+    fn fixture(
         now_ms: u64,
-        desk: DeskReading,
-        threshold_s: u64,
-        foreign: Foreign,
-        work: Work,
+        reading: PresenceReading,
+        explicit_threshold_s: Option<u64>,
     ) -> Fixture {
-        let clock = Arc::new(FakeClock::new(now_ms));
-        let power = PowerController::new(Arc::new(FakePower { foreign }), clock.clone());
-        let desk = Arc::new(FakeDesk(Mutex::new(desk)));
-        let desk_source: Arc<dyn DeskSource> = Arc::clone(&desk) as Arc<dyn DeskSource>;
+        build(
+            reading,
+            explicit_threshold_s,
+            Foreign::Readable(false),
+            None,
+        )
+        .at(now_ms)
+    }
+
+    fn build(
+        reading: PresenceReading,
+        explicit_threshold_s: Option<u64>,
+        foreign: Foreign,
+        work: Option<Arc<dyn Fn(u64) -> Work + Send + Sync>>,
+    ) -> Fixture {
+        let clock = Arc::new(FakeClock::new(0));
+        let foreign = Arc::new(Mutex::new(foreign));
+        let power = PowerController::new(
+            Arc::new(FakePower {
+                foreign: Arc::clone(&foreign),
+            }),
+            clock.clone(),
+        );
+        let desk = Arc::new(FakeDesk {
+            reading: Mutex::new(reading),
+            resets: AtomicUsize::new(0),
+        });
+        let work_state = Arc::new(Mutex::new(Work::default()));
+        let work_source: Arc<dyn Fn(u64) -> Work + Send + Sync> = match work {
+            Some(source) => source,
+            None => {
+                let work = Arc::clone(&work_state);
+                Arc::new(move |_now| *lock(&work))
+            }
+        };
         Fixture {
             worker: Worker {
                 clock: clock.clone(),
                 power: power.clone(),
-                desk: desk_source,
-                work: Arc::new(move |_now| work),
-                threshold_s,
+                desk: Arc::clone(&desk) as Arc<dyn DeskSource>,
+                explicit_threshold_s,
+                work: work_source,
+                admission: Arc::new(Mutex::new(())),
                 last: Mutex::new(None),
             },
             desk,
             clock,
             power,
+            foreign,
+            work: work_state,
         }
     }
 
-    fn pending_sleep(power: &PowerController) -> bool {
-        power
-            .pending()
-            .is_some_and(|pending| pending.action == PowerActionKind::Sleep)
+    impl Fixture {
+        fn at(self, now_ms: u64) -> Self {
+            self.clock.set(now_ms);
+            self
+        }
+
+        fn set_work(&self, work: Work) {
+            *lock(&self.work) = work;
+        }
+
+        fn set_foreign(&self, foreign: Foreign) {
+            *lock(&self.foreign) = foreign;
+        }
+
+        fn user_returns(&self) {
+            self.desk.set(reading(DeskReading::Active, None));
+        }
+
+        fn pending_sleep(&self) -> Option<Pending> {
+            self.power
+                .pending()
+                .filter(|pending| pending.action == PowerActionKind::Sleep)
+        }
+
+        fn schedule(&self) -> Pending {
+            match self.worker.step() {
+                Step::Scheduled(pending) => pending,
+                _ => panic!("expected the hand-back to schedule a sleep"),
+            }
+        }
     }
 
     fn wait_at(step: Step) -> Option<u64> {
         match step {
             Step::Wait { check_at_unix_ms } => Some(check_at_unix_ms),
-            Step::Fired | Step::Declined(_) | Step::Refused => None,
+            Step::Scheduled(_) | Step::Declined(_) | Step::Refused => None,
         }
     }
 
     #[test]
-    fn an_idle_desk_past_the_threshold_suspends_through_a_cancellable_countdown() {
-        let fixture = fixture(
-            1_100_000,
-            DeskReading::Idle {
-                since_unix_ms: 100_000,
-            },
-            900,
-        );
-        assert!(matches!(fixture.worker.step(), Step::Fired));
-
-        let pending = fixture
-            .power
-            .pending()
-            .expect("a sleep countdown is pending");
-        assert_eq!(pending.action, PowerActionKind::Sleep);
+    fn an_idle_desk_past_the_threshold_suspends_and_keeps_watching_the_countdown() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
         assert_eq!(
             pending.deadline_unix_ms,
             1_100_000 + u64::from(HANDBACK_COUNTDOWN_S) * 1000
         );
-        assert!(fixture.power.cancel(), "the operator can still cancel it");
+        assert_eq!(fixture.pending_sleep(), Some(pending));
+
+        // Nothing changes, so the countdown keeps its course.
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Running
+        ));
+        assert_eq!(fixture.pending_sleep(), Some(pending));
+    }
+
+    #[test]
+    fn a_returning_user_during_the_countdown_cancels_the_sleep() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
+
+        fixture.user_returns();
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Cancel(Reason::DeskActive)
+        ));
+        assert!(fixture.power.cancel_if(pending));
+        assert_eq!(fixture.pending_sleep(), None);
+
+        // The cancelled sleep never reaches logind.
+        fixture.clock.advance(60_000);
+        assert_eq!(fixture.power.fire_due(), None);
+    }
+
+    #[test]
+    fn new_work_during_the_countdown_cancels_it() {
+        for (work, expected) in [
+            (
+                Work {
+                    presence_holds: 1,
+                    ..Work::default()
+                },
+                Reason::PresenceHeld,
+            ),
+            (
+                Work {
+                    services: 1,
+                    ..Work::default()
+                },
+                Reason::ServiceActive,
+            ),
+        ] {
+            let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+            let pending = fixture.schedule();
+            fixture.set_work(work);
+            assert!(matches!(
+                fixture.worker.countdown_once(pending),
+                Countdown::Cancel(reason) if reason == expected
+            ));
+            assert!(fixture.power.cancel_if(pending));
+            assert_eq!(fixture.pending_sleep(), None);
+        }
+    }
+
+    #[test]
+    fn an_inhibitor_appearing_during_the_countdown_cancels_it() {
+        for (foreign, expected) in [
+            (Foreign::Readable(true), Reason::ForeignInhibitor),
+            (Foreign::Unreadable, Reason::InhibitorsUnreadable),
+            (Foreign::Unavailable, Reason::InhibitorsUnavailable),
+        ] {
+            let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+            let pending = fixture.schedule();
+            fixture.set_foreign(foreign);
+            assert!(matches!(
+                fixture.worker.countdown_once(pending),
+                Countdown::Cancel(reason) if reason == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn an_idle_period_that_restarts_during_the_countdown_cancels_it() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
+        // A second seated user has only just gone idle.
+        fixture.desk.set(idle_since(1_100_000));
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Cancel(Reason::DeskIdleNotLongEnough)
+        ));
+    }
+
+    #[test]
+    fn a_countdown_someone_else_owns_ends_the_watch_without_touching_it() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
+        assert!(fixture.power.cancel(), "drop our countdown");
+        fixture
+            .power
+            .request(PowerActionKind::Restart, 30)
+            .expect("accept another countdown");
+        let other = fixture.power.pending().expect("the other countdown");
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Ended
+        ));
+        assert_eq!(other.action, PowerActionKind::Restart);
+        assert!(
+            !fixture.power.cancel_if(pending),
+            "our token never stops someone else's countdown"
+        );
+        assert_eq!(fixture.power.pending(), Some(other));
     }
 
     #[test]
     fn an_idle_desk_waits_for_the_threshold_then_suspends() {
-        let fixture = fixture(
-            1_000_000,
-            DeskReading::Idle {
-                since_unix_ms: 900_000,
-            },
-            900,
-        );
+        let fixture = fixture(1_000_000, idle_since(900_000), Some(900));
         assert_eq!(wait_at(fixture.worker.step()), Some(1_800_000));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
 
         fixture.clock.advance(799_000);
         assert_eq!(wait_at(fixture.worker.step()), Some(1_800_000));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
 
         fixture.clock.advance(1_000);
-        assert!(matches!(fixture.worker.step(), Step::Fired));
-        assert!(pending_sleep(&fixture.power));
+        assert!(matches!(fixture.worker.step(), Step::Scheduled(_)));
+        assert!(fixture.pending_sleep().is_some());
     }
 
     #[test]
-    fn a_returning_user_before_the_threshold_cancels_the_hand_back() {
-        let fixture = fixture(
-            1_000_000,
-            DeskReading::Idle {
-                since_unix_ms: 950_000,
-            },
-            900,
-        );
+    fn a_returning_user_before_the_threshold_ends_the_wait() {
+        let fixture = fixture(1_000_000, idle_since(950_000), Some(900));
         assert_eq!(wait_at(fixture.worker.step()), Some(1_850_000));
 
-        *lock(&fixture.desk.0) = DeskReading::Active;
+        fixture.user_returns();
         fixture.clock.advance(60_000);
         assert!(matches!(
             fixture.worker.step(),
             Step::Declined(Reason::DeskActive)
         ));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
     fn an_active_desk_declines() {
-        let fixture = fixture(1_000_000, DeskReading::Active, 900);
+        let fixture = fixture(1_000_000, reading(DeskReading::Active, None), Some(900));
         assert!(matches!(
             fixture.worker.step(),
             Step::Declined(Reason::DeskActive)
         ));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
     fn an_unknown_desk_never_counts_as_idle() {
-        let fixture = fixture(10_000_000, DeskReading::Unknown, 900);
+        let fixture = fixture(10_000_000, reading(DeskReading::Unknown, None), Some(900));
         assert!(matches!(
             fixture.worker.step(),
             Step::Declined(Reason::DeskUnknown)
         ));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
     fn a_foreign_block_inhibitor_declines() {
-        let fixture = fixture_with(
-            1_100_000,
-            DeskReading::Idle {
-                since_unix_ms: 500_000,
-            },
-            900,
+        let fixture = build(
+            idle_since(100_000),
+            Some(900),
             Foreign::Readable(true),
-            Work::default(),
-        );
+            None,
+        )
+        .at(1_100_000);
         assert!(matches!(
             fixture.worker.step(),
             Step::Declined(Reason::ForeignInhibitor)
         ));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
@@ -659,20 +990,12 @@ mod tests {
             (Foreign::Unavailable, Reason::InhibitorsUnavailable),
             (Foreign::Unreadable, Reason::InhibitorsUnreadable),
         ] {
-            let fixture = fixture_with(
-                1_100_000,
-                DeskReading::Idle {
-                    since_unix_ms: 500_000,
-                },
-                900,
-                foreign,
-                Work::default(),
-            );
+            let fixture = build(idle_since(100_000), Some(900), foreign, None).at(1_100_000);
             assert!(matches!(
                 fixture.worker.step(),
                 Step::Declined(declined) if declined == reason
             ));
-            assert!(!pending_sleep(&fixture.power));
+            assert_eq!(fixture.pending_sleep(), None);
         }
     }
 
@@ -701,32 +1024,19 @@ mod tests {
                 Reason::PresenceHeld,
             ),
         ] {
-            let fixture = fixture_with(
-                1_100_000,
-                DeskReading::Idle {
-                    since_unix_ms: 500_000,
-                },
-                900,
-                Foreign::Readable(false),
-                work,
-            );
+            let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+            fixture.set_work(work);
             assert!(matches!(
                 fixture.worker.step(),
                 Step::Declined(declined) if declined == reason
             ));
-            assert!(!pending_sleep(&fixture.power));
+            assert_eq!(fixture.pending_sleep(), None);
         }
     }
 
     #[test]
     fn an_existing_power_countdown_declines() {
-        let fixture = fixture(
-            1_100_000,
-            DeskReading::Idle {
-                since_unix_ms: 500_000,
-            },
-            900,
-        );
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
         fixture
             .power
             .request(PowerActionKind::Restart, 30)
@@ -742,13 +1052,141 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_threshold_disables_the_hand_back() {
-        let fixture = fixture(1_100_000, DeskReading::Idle { since_unix_ms: 0 }, 0);
+    fn a_run_admitted_after_the_first_reading_is_not_slept_under() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let work_calls = Arc::clone(&calls);
+        let fixture = build(
+            idle_since(100_000),
+            Some(900),
+            Foreign::Readable(false),
+            Some(Arc::new(move |_now| {
+                // The first reading sees an empty machine; a run is admitted
+                // before the hand-back reaches its request under the gate.
+                if work_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Work::default()
+                } else {
+                    Work {
+                        runs: 1,
+                        ..Work::default()
+                    }
+                }
+            })),
+        )
+        .at(1_100_000);
+        assert!(matches!(
+            fixture.worker.step(),
+            Step::Declined(Reason::RunActive)
+        ));
+        assert_eq!(fixture.pending_sleep(), None);
+    }
+
+    #[test]
+    fn an_unset_threshold_follows_the_desktop_policy() {
+        // A desktop that never idle-suspends keeps the machine awake.
+        let disabled = fixture(
+            10_000_000,
+            reading(DeskReading::Idle { since_unix_ms: 0 }, Some(0)),
+            None,
+        );
+        assert!(matches!(
+            disabled.worker.step(),
+            Step::Declined(Reason::Disabled)
+        ));
+        assert_eq!(disabled.pending_sleep(), None);
+
+        // A desktop that suspends later than the default moves the wait.
+        let later = fixture(
+            1_000_000,
+            reading(
+                DeskReading::Idle {
+                    since_unix_ms: 900_000,
+                },
+                Some(1800),
+            ),
+            None,
+        );
+        assert_eq!(wait_at(later.worker.step()), Some(2_700_000));
+
+        // No policy at all falls back to the default.
+        let fallback = fixture(
+            1_000_000,
+            reading(
+                DeskReading::Idle {
+                    since_unix_ms: 900_000,
+                },
+                None,
+            ),
+            None,
+        );
+        assert_eq!(wait_at(fallback.worker.step()), Some(1_800_000));
+
+        // The operator's explicit value outranks the desktop's.
+        let explicit = fixture(
+            1_000_000,
+            reading(
+                DeskReading::Idle {
+                    since_unix_ms: 900_000,
+                },
+                Some(0),
+            ),
+            Some(900),
+        );
+        assert_eq!(wait_at(explicit.worker.step()), Some(1_800_000));
+    }
+
+    #[test]
+    fn a_zero_explicit_threshold_disables_the_hand_back() {
+        let fixture = fixture(1_100_000, idle_since(0), Some(0));
         assert!(matches!(
             fixture.worker.step(),
             Step::Declined(Reason::Disabled)
         ));
-        assert!(!pending_sleep(&fixture.power));
+        assert_eq!(fixture.pending_sleep(), None);
+    }
+
+    #[test]
+    fn a_sleep_during_the_wait_ends_the_hand_back_instead_of_suspending_again() {
+        let fixture = fixture(1_000_000, idle_since(950_000), Some(900));
+        assert_eq!(wait_at(fixture.worker.step()), Some(1_850_000));
+
+        // The desktop's own idle suspend takes the machine: the wall clock has
+        // jumped on resume while the monotonic clock has not.
+        fixture.clock.sleep(3 * 60 * 60 * 1000);
+        assert!(matches!(
+            fixture.worker.step(),
+            Step::Declined(Reason::MachineSlept)
+        ));
+        assert_eq!(fixture.pending_sleep(), None);
+    }
+
+    #[test]
+    fn each_release_forgets_the_previous_idle_observation() {
+        let fixture = fixture(1_000_000, idle_since(950_000), Some(900));
+        let _ = fixture.worker.step();
+        fixture.worker.begin_watch();
+        assert_eq!(fixture.desk.resets.load(Ordering::SeqCst), 1);
+
+        // The workstation path anchors idle time itself, so the reset means a
+        // release after unobserved activity waits the full threshold again.
+        let desk = SystemDesk {
+            presence: None,
+            power: fixture.power.clone(),
+            policy: None,
+            seen_idle_at_unix_ms: Mutex::new(None),
+        };
+        assert_eq!(
+            desk.read(2_000_000).desk,
+            DeskReading::Idle {
+                since_unix_ms: 2_000_000
+            }
+        );
+        desk.reset();
+        assert_eq!(
+            desk.read(5_000_000).desk,
+            DeskReading::Idle {
+                since_unix_ms: 5_000_000
+            }
+        );
     }
 
     #[test]
@@ -771,94 +1209,47 @@ mod tests {
 
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(1_100_000));
         let power = PowerController::new(Arc::new(Unsupported), Arc::clone(&clock));
-        assert!(
-            Handback::start(clock, power, None, 900, Arc::new(|_now| Work::default())).is_none()
-        );
+        assert!(Handback::start(clock, power, settings(None)).is_none());
     }
 
     #[test]
-    fn a_source_without_a_transition_time_anchors_the_wait_at_its_first_idle_reading() {
-        struct Inactive;
-
-        impl PowerBackend for Inactive {
-            fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
-                Ok(Box::new(Settled))
-            }
-
-            fn inhibit_idle_sleep(&self, _why: &str) -> Result<IdleInhibitor> {
-                Err(Error::new("unused"))
-            }
-
-            fn user_active(&self) -> Option<bool> {
-                Some(false)
-            }
-        }
-
-        let clock = Arc::new(FakeClock::new(1_000_000));
-        let desk = SystemDesk {
-            presence: None,
-            power: PowerController::new(Arc::new(Inactive), clock.clone()),
-            seen_idle_at_unix_ms: Mutex::new(None),
-        };
-        assert_eq!(
-            desk.desk(1_000_000),
-            DeskReading::Idle {
-                since_unix_ms: 1_000_000
-            }
+    fn an_explicitly_disabled_hand_back_never_starts() {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(1_100_000));
+        let power = PowerController::new(
+            Arc::new(FakePower {
+                foreign: Arc::new(Mutex::new(Foreign::Readable(false))),
+            }),
+            Arc::clone(&clock),
         );
-        clock.advance(300_000);
-        assert_eq!(
-            desk.desk(1_300_000),
-            DeskReading::Idle {
-                since_unix_ms: 1_000_000
-            }
-        );
-    }
-
-    #[test]
-    fn a_sleep_during_the_wait_ends_the_hand_back_instead_of_suspending_again() {
-        let fixture = fixture(
-            1_000_000,
-            DeskReading::Idle {
-                since_unix_ms: 950_000,
-            },
-            900,
-        );
-        assert_eq!(wait_at(fixture.worker.step()), Some(1_850_000));
-
-        // The desktop's own idle suspend takes the machine: the wall clock has
-        // jumped on resume while the monotonic clock has not.
-        fixture.clock.sleep(3 * 60 * 60 * 1000);
-        assert!(matches!(
-            fixture.worker.step(),
-            Step::Declined(Reason::MachineSlept)
-        ));
-        assert!(!pending_sleep(&fixture.power));
+        assert!(Handback::start(clock, power, settings(Some(0))).is_none());
     }
 
     #[test]
     fn a_release_starts_a_hand_back_that_shutdown_stops() {
-        // The thread waits for a release; a stop ends it without suspending.
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(1_100_000));
         let power = PowerController::new(
             Arc::new(FakePower {
-                foreign: Foreign::Readable(false),
+                foreign: Arc::new(Mutex::new(Foreign::Readable(false))),
             }),
             Arc::clone(&clock),
         );
-        let handback = Handback::start(
-            clock,
-            power.clone(),
-            None,
-            900,
-            Arc::new(|_now| Work {
-                runs: 1,
-                ..Work::default()
-            }),
-        )
-        .expect("the hand-back starts");
+        let handback = Handback::start(clock, power.clone(), settings(Some(900)))
+            .expect("the hand-back starts");
         handback.release_notifier()();
         handback.stop();
         assert_eq!(power.pending(), None);
+    }
+
+    fn settings(explicit_threshold_s: Option<u64>) -> HandbackSettings {
+        HandbackSettings {
+            presence: None,
+            explicit_threshold_s,
+            policy: None,
+            work: Arc::new(|_now| Work {
+                runs: 1,
+                ..Work::default()
+            }),
+            admission: Arc::new(Mutex::new(())),
+        }
     }
 }

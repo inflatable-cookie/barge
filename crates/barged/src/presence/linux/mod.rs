@@ -5,9 +5,12 @@ mod bus;
 mod gnome;
 mod inhibitors;
 mod logind;
+mod policy;
 mod selection;
 mod wayland;
 mod x11;
+
+pub(super) use policy::GsettingsIdlePolicy;
 
 use std::future::pending;
 use std::os::unix::net::UnixStream;
@@ -390,7 +393,8 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
         None,
         inhibitors,
         Arc::new(MonotonicSystemClock::default()),
-    );
+    )
+    .with_desktop_policy(Arc::new(GsettingsIdlePolicy));
     monitor.init(SessionState::Unknown)?;
     let result = (|| {
         session.select_idle(&mut monitor)?;

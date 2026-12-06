@@ -293,8 +293,10 @@ tmpfiles, sudoers) still need the owner's password.
   holds its sleep lock, so check the polkit rule above if the PC sleeps during
   runs. When the last keep-awake lock drops, `barged` hands idle suspend back
   to the desktop: it suspends the machine itself once the desk has been idle
-  for `power.idle_suspend_after_s` (default 900 seconds; 0 leaves suspend to
-  the desktop). See
+  for the desktop's own idle timeout (the presence helper publishes it from
+  GNOME's AC setting), or 900 seconds when that is unknown. Set
+  `power.idle_suspend_after_s` to override it, or to 0 to leave suspend to the
+  desktop. See
   [keeping awake](knowledge/machines.md#remote-runs) for the conditions.
 
 ##### Desktop presence on managed Linux

@@ -904,11 +904,8 @@ impl RunManager {
         };
 
         // Release the slot before publishing the terminal result so a caller
-        // reacting to `Finished` never hits a spurious `409 slot_busy`. The same
-        // goes for the sleep lock: once `Finished` is visible, the machine can
-        // sleep again.
+        // reacting to `Finished` never hits a spurious `409 slot_busy`.
         drop(slot_guard);
-        drop(keep_awake);
 
         let result = RunResult {
             machine: self.machine_name.clone(),
@@ -934,6 +931,11 @@ impl RunManager {
             labels: self.labels.clone(),
         };
         handle.finish(finished_ms, result);
+        // After `Finished`, so a zero-linger hand-back that the release wakes
+        // never sees this run as still active and declines for good. The linger
+        // (if any) starts here, so a caller reacting to `Finished` still finds
+        // the machine kept awake deliberately.
+        drop(keep_awake);
     }
 
     fn prepare_sync_stage<'a>(

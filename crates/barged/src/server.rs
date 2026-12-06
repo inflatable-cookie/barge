@@ -31,7 +31,7 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 
 use crate::config::{PresenceConfig, Serving, TailnetListen};
-use crate::idle_suspend::{Handback, Work};
+use crate::idle_suspend::{Handback, HandbackSettings, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
@@ -192,10 +192,15 @@ pub struct Daemon {
     /// Desktop presence files the idle hand-back reads. The load sample keeps
     /// its own copy through its probe.
     presence_config: Option<PresenceConfig>,
-    /// `power.idle_suspend_after_s`, with its default applied.
-    idle_suspend_after_s: u64,
+    /// `power.idle_suspend_after_s` as the operator wrote it; absent follows
+    /// the desktop's own policy.
+    idle_suspend_after_s: Option<u64>,
     /// The running idle hand-back, when this build started one.
     idle_suspend: Mutex<Option<Handback>>,
+    /// Serializes run admission with the hand-back's sleep request. A run is
+    /// admitted only while no countdown is pending, and the hand-back reads
+    /// the active work under the same lock before it schedules one.
+    admission: Arc<Mutex<()>>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -509,8 +514,9 @@ impl Daemon {
             load_cache: Mutex::new(None),
             presence: Arc::new(Mutex::new(PresenceControls::default())),
             presence_config: config.resolved_presence(),
-            idle_suspend_after_s: config.power.idle_suspend_after_s(),
+            idle_suspend_after_s: config.power.idle_suspend_after_s,
             idle_suspend: Mutex::new(None),
+            admission: Arc::new(Mutex::new(())),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -709,7 +715,7 @@ impl Daemon {
     /// There barged takes no idle-sleep assertion, so the desktop keeps its own
     /// idle behavior and there is nothing to hand back.
     pub fn start_idle_suspend(&self) {
-        if !self.runs.keeps_awake() || self.idle_suspend_after_s == 0 {
+        if !self.runs.keeps_awake() || self.idle_suspend_after_s == Some(0) {
             return;
         }
         let runs = Arc::clone(&self.runs);
@@ -726,12 +732,23 @@ impl Daemon {
                 presence_holds: controls.holds.len(),
             }
         });
+        // Presence files carry the desktop's policy in a managed install; a
+        // workstation unit reads it from the session it runs in instead.
+        let policy = self
+            .presence_config
+            .is_none()
+            .then(crate::presence::desktop_idle_policy)
+            .flatten();
         let Some(handback) = Handback::start(
             Arc::clone(&self.clock),
             self.controller.clone(),
-            self.presence_config.clone(),
-            self.idle_suspend_after_s,
-            work,
+            HandbackSettings {
+                presence: self.presence_config.clone(),
+                explicit_threshold_s: self.idle_suspend_after_s,
+                policy,
+                work,
+                admission: Arc::clone(&self.admission),
+            },
         ) else {
             return;
         };
@@ -1577,9 +1594,20 @@ impl Daemon {
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
         }
-        self.require_no_power_countdown()?;
-        let response = self.runs.start(document).map_err(run_refusal)?;
+        let response = self.admit(|| self.runs.start(document).map_err(run_refusal))?;
         Ok((202, encode(&response)?))
+    }
+
+    /// Admit work against the idle hand-back: the power countdown is checked
+    /// and the work registered under one lock, so the hand-back cannot sleep
+    /// the machine under a run admitted after it read the registry.
+    fn admit<T>(
+        &self,
+        admit: impl FnOnce() -> std::result::Result<T, Refusal>,
+    ) -> std::result::Result<T, Refusal> {
+        let _gate = lock(&self.admission);
+        self.require_no_power_countdown()?;
+        admit()
     }
 
     fn require_no_power_countdown(&self) -> std::result::Result<(), Refusal> {
