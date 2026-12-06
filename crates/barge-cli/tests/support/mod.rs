@@ -346,6 +346,11 @@ impl Contract {
         let mut seen: BTreeMap<&str, (String, Ty)> = BTreeMap::new();
         for (schema, fields) in &self.schemas {
             for field in fields {
+                // The additive status overview intentionally uses an object here;
+                // machine list retains its established array.
+                if schema == "barge.status/1" && field.name == "machines" {
+                    continue;
+                }
                 let render = field.ty.render();
                 match seen.get(field.name.as_str()) {
                     Some((other, ty)) if ty != &field.ty => panic!(

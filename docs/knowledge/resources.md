@@ -15,6 +15,10 @@ free space. Bazzite's `/var/home` can be registered directly. Barge refuses
 subfolder bind mounts and mounts whose identity cannot be resolved. Filesystems
 with noncanonical UUIDs, such as short FAT IDs, cannot currently be registered.
 
+`barge status` summarizes volume state, free space against reserve and floor,
+RAM configuration and the doctor issue count. `barge status --storage` retains
+the volume and area detail; `barge volume list` also lists the volumes.
+
 ## The problem
 
 Moving data to a registered external volume was never one move. Each placement

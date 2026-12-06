@@ -1665,3 +1665,90 @@ fn run_resolve_validates_submodules_version_and_passes_checkout_through() {
     let doc = parse_document(&resolved);
     assert_eq!(doc["data"]["resolution"]["kind"], "remote");
 }
+
+#[test]
+fn status_overview_keeps_legacy_volumes_and_reports_missing_sources() {
+    #[derive(serde::Deserialize)]
+    struct LegacyStatus {
+        volumes: Vec<Value>,
+    }
+    let fixture = Fixture::new();
+    let output = fixture.json(&["status"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document = parse_document(&output);
+    Contract::load().check(&document);
+    let legacy: LegacyStatus = serde_json::from_value(document["data"].clone()).unwrap();
+    assert!(legacy.volumes.is_empty());
+    assert_eq!(document["data"]["machines"]["entries"], json!([]));
+    assert_eq!(document["data"]["work"]["run_leases"], json!([]));
+    let human = stdout(&fixture.run(&["status"]));
+    for heading in [
+        "Storage",
+        "Machines",
+        "Work",
+        "Network",
+        "RAM: not configured",
+    ] {
+        assert!(human.contains(heading), "{human}");
+    }
+    assert_eq!(
+        parse_document(&fixture.json(&["status", "--storage"]))["data"]["volumes"],
+        json!([])
+    );
+
+    fs::write(fixture.state.join("machines.json"), "broken").unwrap();
+    fs::write(fixture.state.join("machine-leases.json"), "broken").unwrap();
+    let document = parse_document(&fixture.json(&["status"]));
+    Contract::load().check(&document);
+    assert!(document["data"]["machines"]["error"].is_string());
+    assert!(document["data"]["work"]["run_leases"].is_null());
+    assert!(document["data"]["work"]["run_error"].is_string());
+    assert_eq!(document["data"]["work"]["services_complete"], false);
+}
+
+#[test]
+fn status_overview_observes_pending_machine_and_services() {
+    let fixture = Fixture::new();
+    let (port, requests) = stub_daemon_routes(vec![(
+        "/v1/state",
+        200,
+        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","pending":{"action":"sleep","deadline_unix_ms":2000000000000},"max_services":4,"services":[{"schema":"barge.service-status/1","id":"svc-1","phase":"running","lease_until_unix_ms":2000000000000,"ports":[],"active_tunnels":1}]}"#,
+    )]);
+    register_machine(&fixture, port);
+    let document = parse_document(&fixture.json(&["status"]));
+    Contract::load().check(&document);
+    assert_eq!(
+        document["data"]["machines"]["entries"][0]["state"],
+        "pending"
+    );
+    assert_eq!(document["data"]["work"]["services"][0]["id"], "svc-1");
+    assert_eq!(document["data"]["work"]["services_complete"], true);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.starts_with("GET ")));
+}
+
+#[test]
+fn status_times_out_a_stalled_machine_without_waking_it() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    register_machine(&fixture, listener.local_addr().unwrap().port());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = support::read_http_request(&mut stream).unwrap();
+        thread::sleep(Duration::from_millis(1200));
+        String::from_utf8(request).unwrap()
+    });
+    let start = Instant::now();
+    let document = parse_document(&fixture.json(&["status"]));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        document["data"]["machines"]["entries"][0]["state"],
+        "unreachable"
+    );
+    assert_eq!(document["data"]["work"]["services_complete"], false);
+    assert!(server.join().unwrap().starts_with("GET /v1/state?"));
+}
