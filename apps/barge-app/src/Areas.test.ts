@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.svelte";
 import type {
   AppApi,
+  DoctorStatus,
   MachineView,
   NetworkSnapshot,
   Preferences,
@@ -119,6 +120,23 @@ describe("four-area sidebar", () => {
 });
 
 describe("Storage view", () => {
+  it("shows storage before a slow doctor refresh completes", async () => {
+    let finishDoctor: ((value: DoctorStatus) => void) | undefined;
+    const api = createApi({
+      storageOverview: vi.fn().mockResolvedValue({ volumes: [], ram_volumes: [], scratch: [] }),
+      doctorStatus: vi.fn(
+        () =>
+          new Promise<DoctorStatus>((resolve) => {
+            finishDoctor = resolve;
+          }),
+      ),
+    });
+    render(App, { props: { api, initialView: "storage" } });
+    expect(await screen.findByText("No volumes registered")).toBeInTheDocument();
+    expect(screen.queryByText("Checking storage…")).not.toBeInTheDocument();
+    finishDoctor?.({ observation: null, error: null });
+  });
+
   it("shows loading, then reserve/floor, RAM absence as normal, scratch per project, and doctor findings", async () => {
     let resolveStorage: ((value: StorageOverview) => void) | undefined;
     const api = createApi({
@@ -168,6 +186,7 @@ describe("Storage view", () => {
           volume: "Stash",
           roots: 2,
           bytes: 256 * MIB,
+          unmeasured_roots: 1,
           fallback: false,
           unavailable: null,
         },
@@ -182,9 +201,9 @@ describe("Storage view", () => {
     expect(screen.getByText("No RAM volume configured.")).toBeInTheDocument();
     // Scratch per project.
     expect(screen.getByText("effigy")).toBeInTheDocument();
-    expect(screen.getByText("256 MiB · 2 roots")).toBeInTheDocument();
+    expect(screen.getByText("256 MiB recorded · 1 unmeasured · 2 roots")).toBeInTheDocument();
     // Doctor findings.
-    expect(screen.getByText("cargo-registry")).toBeInTheDocument();
+    expect(await screen.findByText("cargo-registry")).toBeInTheDocument();
     expect(screen.getByText("Binding drifted")).toBeInTheDocument();
   });
 

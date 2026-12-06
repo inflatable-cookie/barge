@@ -1,7 +1,7 @@
 //! Work projection and safe actions: active remote runs, service runs, and
 //! container leases.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -227,42 +227,60 @@ pub fn read_services(
     registry: &Registry,
     urls_by_id: &HashMap<String, Vec<String>>,
     gateway_failed: bool,
+    skip: &HashSet<String>,
 ) -> Result<(Vec<ServiceRunView>, Vec<ServiceSourceError>), String> {
     let machines = registry.list().map_err(|error| error.to_string())?;
     let mut results = Vec::new();
     let mut errors = Vec::new();
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(machines.len());
-        for machine in &machines {
-            let name = machine.name().to_owned();
-            let credentials = registry.credentials(machine.name());
-            handles.push((
-                name,
-                scope.spawn(move || {
-                    let credentials = credentials.map_err(|error| error.to_string())?;
-                    let link = MachineLink::for_machine(machine, credentials);
-                    link.run(DaemonClient::service_list)
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut pending = HashSet::new();
+    for machine in machines {
+        let name = machine.name().to_owned();
+        if skip.contains(&name) {
+            errors.push(ServiceSourceError {
+                machine: name,
+                error: "Not checked (machine offline)".into(),
+            });
+            continue;
+        }
+        pending.insert(name.clone());
+        let sender = sender.clone();
+        let registry = registry.clone();
+        std::thread::spawn(move || {
+            let result = registry
+                .credentials(machine.name())
+                .map_err(|error| error.to_string())
+                .and_then(|credentials| {
+                    MachineLink::for_machine(&machine, credentials)
+                        .run(DaemonClient::service_list)
                         .map(|reply| reply.value.services)
                         .map_err(|error| error.to_string())
-                }),
-            ));
-        }
-        for (machine, handle) in handles {
-            match handle.join() {
-                Ok(Ok(list)) => {
-                    for item in list {
-                        results.push(map_service(&machine, item, urls_by_id, gateway_failed));
-                    }
+                });
+            let _ = sender.send((name, result));
+        });
+    }
+    drop(sender);
+    while !pending.is_empty() {
+        match receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok((machine, result)) => {
+                pending.remove(&machine);
+                match result {
+                    Ok(list) => results.extend(
+                        list.into_iter()
+                            .map(|item| map_service(&machine, item, urls_by_id, gateway_failed)),
+                    ),
+                    Err(error) => errors.push(ServiceSourceError { machine, error }),
                 }
-                Ok(Err(error)) => errors.push(ServiceSourceError { machine, error }),
-                Err(_) => errors.push(ServiceSourceError {
-                    machine,
-                    error: "Service query thread panicked".into(),
-                }),
             }
+            Err(_) => break,
         }
-    });
+    }
+    errors.extend(pending.into_iter().map(|machine| ServiceSourceError {
+        machine,
+        error: "Not checked (deadline exceeded)".into(),
+    }));
 
     results.sort_by(|left, right| {
         left.machine
@@ -502,6 +520,7 @@ pub fn release_container(account: &Barge, id: &str) -> Result<(), String> {
 pub fn read_menu_state(
     account: Result<&Barge, String>,
     registry: Result<&Registry, String>,
+    skip: &HashSet<String>,
 ) -> WorkMenuState {
     let account = match account {
         Ok(account) => account,
@@ -518,7 +537,7 @@ pub fn read_menu_state(
         .count();
 
     let (running_services, partial_error) = match registry {
-        Ok(registry) => match read_services(registry, &HashMap::new(), false) {
+        Ok(registry) => match read_services(registry, &HashMap::new(), false, skip) {
             Ok((services, errors)) => {
                 let count = services
                     .iter()
@@ -532,7 +551,7 @@ pub fn read_menu_state(
                         .map(|item| item.machine.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    Some(format!("Could not read services on {names}"))
+                    Some(format!("Services not checked on {names}"))
                 };
                 (count, partial)
             }
@@ -634,7 +653,11 @@ mod tests {
     #[test]
     fn read_menu_state_preserves_account_and_registry_errors() {
         assert_eq!(
-            read_menu_state(Err("account locked".into()), Err("reg failed".into())),
+            read_menu_state(
+                Err("account locked".into()),
+                Err("reg failed".into()),
+                &HashSet::new()
+            ),
             WorkMenuState::Unavailable("account locked".into())
         );
 
@@ -647,7 +670,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            read_menu_state(Ok(&account), Err("registry unreadable".into())),
+            read_menu_state(
+                Ok(&account),
+                Err("registry unreadable".into()),
+                &HashSet::new()
+            ),
             WorkMenuState::Ready {
                 active_runs: 0,
                 running_services: 0,

@@ -366,7 +366,7 @@ fn an_interrupted_move_is_reported_as_a_displaced_folder() {
 
     let area = fixture.barge.find_area("oxide/pool").unwrap();
     assert_eq!(area.displaced_folder().unwrap(), Some(displaced.clone()));
-    assert_eq!(area.status().unwrap().displaced_at, Some(displaced.clone()));
+    assert_eq!(area.status().unwrap().displaced_at, None);
 
     let doctor = fixture.barge.doctor().unwrap();
     assert!(!doctor.ok);
@@ -374,6 +374,26 @@ fn an_interrupted_move_is_reported_as_a_displaced_folder() {
     assert_eq!(doctor.misplaced_areas[0].area, "oxide/pool");
     assert_eq!(doctor.misplaced_areas[0].found, displaced);
     assert!(doctor.problems() >= 1);
+}
+
+#[test]
+fn displaced_search_does_not_enter_another_areas_root() {
+    let fixture = fixture();
+    let (_area, _) = declared_with_root(&fixture);
+    let other = fixture
+        .barge
+        .area(AreaSpec::new("other", "area", "disk"))
+        .unwrap();
+    let root = other.create_root("slot").unwrap();
+    let source = fixture.mount.join("oxide/pool");
+    // Place area-like content inside a different owned root.
+    for entry in fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), root.path.join(entry.file_name())).unwrap();
+    }
+    fs::remove_dir(&source).unwrap();
+    let area = fixture.barge.find_area("oxide/pool").unwrap();
+    assert_eq!(area.status().unwrap().displaced_at, None);
 }
 
 #[test]

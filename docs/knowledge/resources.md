@@ -408,6 +408,9 @@ that stopped being real between plan and apply is refused as a changed plan.
 
 ## Survey
 
+Status reports recorded area sizes and counts unmeasured roots without walking
+their trees. Use `root list --bytes` or `survey --bytes` for explicit measurements.
+
 `barge survey <volume>` is read-only and classifies every top-level item:
 inside a declared class, a known consumer path not yet under a class, system
 metadata, or unknown. By default it does not measure item sizes, so it gives a

@@ -259,9 +259,9 @@ until the move ends. A hold that starts during the move finds its lock taken, so
 no consumer gets a root path that the move is about to change. It renames first
 and then writes the declaration; if that write
 fails, it renames back. A crash between the two leaves the folder at the new
-path and the declaration at the old one. Nothing repairs that: `status` reports
-the area's `displaced_at` and `doctor` lists it under `misplaced_areas`, both
-naming where the roots are. The search covers three folders below the volume
+path and the declaration at the old one. Nothing repairs that: `doctor`
+searches for it and lists it under `misplaced_areas`, naming where the roots
+are. Status does not search for displaced areas. The doctor search covers three folders below the volume
 base and skips dot-folders, so a moved area deeper than that, or one with no
 roots yet, is not reported. The operator decides the repair.
 
@@ -383,9 +383,8 @@ See [gateway](gateway.md) for the API, route ownership and private mode.
   the internal drive. Above it, the area's own LRU idle roots are evicted,
   fallback roots included. Root sizes are recorded when holds are
   released; roots without a recorded size are measured once on the next
-  soft-cap check. `status` reports that recorded total too, measuring only a root
-  no release has recorded, so reading status never walks every root. The total is
-  approximate between releases. A size a walk could
+  soft-cap check. `status` reports only recorded sizes and counts roots without one; it never
+  walks root trees. The recorded total can be stale between releases. A size a walk could
   not take exactly, because an entry was unreadable, a folder could not be
   enumerated or the tree is deeper than deletion reaches, is reported as
   approximate rather than as exact. Only a complete measurement is recorded, and

@@ -1,6 +1,6 @@
 //! Work commands: active remote runs, service runs, and container leases.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 
@@ -13,11 +13,12 @@ fn build_work_snapshot(
     registry: Result<&barge_machine::Registry, String>,
     urls: &HashMap<String, Vec<String>>,
     gateway_error: Option<String>,
+    skip: &HashSet<String>,
 ) -> Result<WorkSnapshot, String> {
     let gateway_failed = gateway_error.is_some();
     let (runs, holds, containers) = read_local(account).map_err(|error| error.to_string())?;
     let (services, service_errors, registry_error) = match registry {
-        Ok(registry) => match read_services(registry, urls, gateway_failed) {
+        Ok(registry) => match read_services(registry, urls, gateway_failed, skip) {
             Ok((services, errors)) => (services, errors, None),
             Err(error) => (Vec::new(), Vec::new(), Some(error)),
         },
@@ -47,11 +48,14 @@ pub(crate) async fn work_status_in(
         },
         Err(error) => (HashMap::new(), Some(error)),
     };
-    build_work_snapshot(account, registry, &urls, gateway_error)
+    build_work_snapshot(account, registry, &urls, gateway_error, &HashSet::new())
 }
 
 #[tauri::command]
-pub async fn work_status() -> Result<WorkSnapshot, String> {
+pub async fn work_status(
+    state: tauri::State<'_, super::machines::MachineState>,
+) -> Result<WorkSnapshot, String> {
+    let skip = crate::machines::offline_names(&state.0);
     let (urls, gateway_error) = match barge_gateway::Paths::production() {
         Ok(paths) => match crate::network::service_urls_result(&paths.control).await {
             Ok(urls) => (urls, None),
@@ -67,6 +71,7 @@ pub async fn work_status() -> Result<WorkSnapshot, String> {
             registry.as_ref().map_err(Clone::clone),
             &urls,
             gateway_error,
+            &skip,
         )
     })
     .await
@@ -225,6 +230,39 @@ mod tests {
 
         renew_service(&registry, "linux-pc", "svc-1").unwrap();
         stop_service(&registry, "linux-pc", "svc-1").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn service_poll_deadline_and_offline_skip() {
+        let fixture = TempDir::new("service-deadline").unwrap();
+        let registry = Registry::open(fixture.child("reg")).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        register_loopback_machine(&registry, "slow", listener.local_addr().unwrap().port());
+        register_loopback_machine(&registry, "offline", listener.local_addr().unwrap().port());
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            wait.recv().unwrap();
+        });
+        let started = std::time::Instant::now();
+        let (_, errors) = read_services(
+            &registry,
+            &HashMap::new(),
+            false,
+            &HashSet::from(["offline".into()]),
+        )
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(errors.len(), 2);
+        assert!(errors
+            .iter()
+            .any(|error| error.machine == "slow" && error.error.contains("deadline")));
+        assert!(errors
+            .iter()
+            .any(|error| error.machine == "offline" && error.error.contains("Not checked")));
+        release.send(()).unwrap();
         server.join().unwrap();
     }
 

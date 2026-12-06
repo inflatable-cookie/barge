@@ -27,6 +27,7 @@ interface ScratchProjectView {
   volume: string;
   roots: number;
   bytes: number;
+  unmeasured_roots: number;
   fallback: boolean;
   unavailable: string | null;
 }

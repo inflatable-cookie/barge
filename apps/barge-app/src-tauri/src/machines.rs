@@ -836,6 +836,21 @@ fn pending_prompt(machine_name: &str, req: PendingPairRequest) -> PendingPairPro
     }
 }
 
+/// Machines last observed offline are not queried for services.
+pub fn offline_names(observations: &Mutex<Observations>) -> HashSet<String> {
+    observations
+        .lock()
+        .map(|store| {
+            store
+                .snapshot(now_ms())
+                .into_iter()
+                .filter(|view| view.status.phase == machine_state::Phase::Offline)
+                .map(|view| view.name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

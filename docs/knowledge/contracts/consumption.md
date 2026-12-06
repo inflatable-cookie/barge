@@ -315,7 +315,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `overview-network` | `gateway: string`, `route_count: int?`, `service_forwards: [overview-forward]?`, `error: string?` |
 | `overview-forward` | `name: string`, `service_id: string` |
 | `volume-status` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec`, `state: volume-state`, `free_bytes: int?`, `areas: [area-status]` |
-| `area-status` | `namespace: string`, `name: string`, `volume: string`, `folder: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool`, `location?: string`, `fallback: bool`, `roots: int`, `bytes: int`, `stragglers: int`, `unavailable?: string`, `displaced_at?: string` |
+| `area-status` | `namespace: string`, `name: string`, `volume: string`, `folder: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool`, `location?: string`, `fallback: bool`, `roots: int`, `bytes: int`, `bytes_approximate: bool`, `unmeasured_roots: int`, `stragglers: int`, `unavailable?: string`, `displaced_at?: string` |
 | `absent` | `kind: string`, `path?: string` |
 | `root` | `id: string`, `label: string`, `path: string`, `folder: string`, `created_unix_ms: int`, `expires_unix_ms?: int` |
 | `listed-root` | `id: string`, `label: string`, `path: string`, `created_unix_ms: int`, `last_used_unix_ms: int`, `expires_unix_ms?: int`, `held: bool`, `pinned: bool`, `bytes: int`, `bytes_approximate: bool`, `on_volume: bool` |
@@ -417,3 +417,5 @@ types, respectively. A TCP-only route has a null `upstream` field.
 Import emits its results even when some registrations fail. A blocked install
 dry run emits its setup plan. In both cases stdout has the gateway document,
 stderr has the error document, and the command exits nonzero.
+
+Area status does not search for displaced areas; `displaced_at` is reserved for compatibility. Doctor reports discovered displacements. Area status `bytes` sums recorded sizes only; `bytes_approximate` is true when `unmeasured_roots` counts roots omitted from that sum. Recorded sizes can be stale between hold releases.

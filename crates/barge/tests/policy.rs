@@ -300,7 +300,9 @@ fn status_reports_each_volume_and_area() {
         .expect("the pool area");
     assert_eq!(pool.roots, 1);
     assert_eq!(pool.stragglers, 1);
-    assert!(pool.bytes >= 300);
+    assert_eq!(pool.bytes, 0);
+    assert!(pool.bytes_approximate);
+    assert_eq!(pool.unmeasured_roots, 1);
     assert!(pool.location.is_some());
     let outputs = volume
         .areas
