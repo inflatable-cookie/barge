@@ -93,6 +93,11 @@ remain independent. See [architecture](architecture.md#boundary-with-effigy).
   through an authenticated `barged` tunnel, register their names with it. The
   two pieces are built as parallel tracks.
 
+- **One product, four areas** (Tom, 2026-12-06). Storage, Machines, Work and
+  Network organise the CLI, `barge status`, the app and the docs, with one
+  meaning per verb. The map and the wording rules are in
+  [surface](contracts/surface.md).
+
 ## Authority
 
 Tom approved Barge as a separate product on 2026-10-26, split out of Oxide's
