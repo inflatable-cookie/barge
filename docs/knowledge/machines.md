@@ -462,8 +462,10 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
     `gsettings` in a background thread every 60 seconds and publishes the
     latest readable value (a zero timeout and the `nothing` type mean never),
     so a state transition never waits for a settings read; a failed read keeps
-    the previous value. Omitted until the first read succeeds. `barged` follows
-    it for the idle hand-back.
+    the previous value. A changed policy is published at once, without waiting
+    for a state change or the heartbeat, because a hand-back may be about to
+    act on it. Omitted until the first read succeeds. `barged` follows it for
+    the idle hand-back.
 
 - **Helper behaviour (`barged presence`):** writes on state changes and
   5-minute heartbeats. It removes the file when state is unknown. Linux waits
@@ -846,9 +848,11 @@ wait ends the hand-back. A desk that is idle but not yet for the threshold is
 re-checked on a bounded timer (`barged` wakes at the threshold, and at least every
 minute), not in a busy loop. A wait or countdown that spans a sleep ends too, so
 a resume is never suspended straight back: logind's sleep and resume notices
-catch a sleep of any length, and the wall-versus-monotonic clock gap (over two
-minutes) is the backstop when that stream is unavailable. The next lock release
-tries again. Each request,
+catch a sleep of any length, and a wall-versus-monotonic clock gap of over two
+minutes is an additional signal. When the daemon cannot follow those notices at
+all — the subscription failed or its stream ended — it does not hand idle
+suspend back rather than guess, and logs `the machine's sleep notices are
+unavailable`. The next lock release tries again. Each request,
 withdrawal, cancellation, decline and its reason is logged.
 
 The threshold is resolved in this order: an explicit

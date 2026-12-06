@@ -185,6 +185,9 @@ pub enum PresenceEvent {
     /// Re-sample idle time and inhibitor state (used on platforms without an
     /// unprivileged user-active push signal).
     Refresh,
+    /// The desktop's idle-suspend policy changed; publish it now rather than at
+    /// the next heartbeat, because a hand-back may be waiting on it.
+    PolicyChanged,
     /// Stop the helper loop cleanly.
     Stop,
 }
@@ -553,9 +556,30 @@ impl PresenceMonitor {
                     self.refresh_from_idle_query();
                 }
             }
+            PresenceEvent::PolicyChanged => self.publish_desktop_policy()?,
             PresenceEvent::Stop => return Ok(()),
         }
         self.sync_file()
+    }
+
+    /// Rewrite the current document with the freshly cached desktop policy.
+    /// Nothing is written when the policy did not change.
+    fn publish_desktop_policy(&mut self) -> Result<()> {
+        let Some(current) = self.published.as_ref() else {
+            return Ok(());
+        };
+        let policy = self.policy_cache.get();
+        if current.idle_suspend_after_s == policy {
+            return Ok(());
+        }
+        let doc = PresenceDocument {
+            refreshed_at_unix_ms: self.clock.now_unix_ms(),
+            idle_suspend_after_s: policy,
+            ..current.clone()
+        };
+        write_presence_atomic(&self.output, &doc)?;
+        self.published = Some(doc);
+        Ok(())
     }
 
     /// Refresh `refreshed_at_unix_ms` (and flush any in-memory source change)

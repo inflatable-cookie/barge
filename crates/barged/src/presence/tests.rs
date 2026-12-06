@@ -1253,6 +1253,37 @@ fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_res
 }
 
 #[test]
+fn a_policy_change_is_published_while_the_desk_stays_idle() {
+    let temp = barge::testing::TempDir::new("barged-presence-policy-change").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let cache = DesktopPolicyCache::default();
+    cache.set(900);
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(Arc::new(FakeSource::new(Some(400_000)))),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    )
+    .with_desktop_policy(cache.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    let before = read_doc(&out);
+    assert_eq!(before.state, PresenceState::Idle);
+    assert_eq!(before.idle_suspend_after_s, Some(900));
+
+    // The reader observed "nothing" while the desk stayed idle: the loop is
+    // woken and republishes at once, keeping the idle transition.
+    cache.set(0);
+    clock.advance(60_000);
+    monitor.handle_event(PresenceEvent::PolicyChanged).unwrap();
+    let after = read_doc(&out);
+    assert_eq!(after.state, PresenceState::Idle);
+    assert_eq!(after.since_unix_ms, before.since_unix_ms);
+    assert_eq!(after.idle_suspend_after_s, Some(0));
+    assert_eq!(after.refreshed_at_unix_ms, 1_060_000);
+}
+
+#[test]
 fn the_published_document_carries_the_cached_desktop_idle_policy() {
     let temp = barge::testing::TempDir::new("barged-presence-policy").unwrap();
     let out = temp.child("user.json");

@@ -244,7 +244,12 @@ impl Session {
         Ok(())
     }
 
-    fn run_loop(&mut self, monitor: &mut PresenceMonitor, stop: &Async<UnixStream>) -> Result<()> {
+    fn run_loop(
+        &mut self,
+        monitor: &mut PresenceMonitor,
+        stop: &Async<UnixStream>,
+        policy_rx: &mut tokio::sync::mpsc::Receiver<()>,
+    ) -> Result<()> {
         loop {
             let wake = block_on(or(
                 async { Wake::Stop(stop.readable().await) },
@@ -252,10 +257,16 @@ impl Session {
                     async { Wake::System(self.system.next().await) },
                     or(
                         async { Wake::Desktop(next_desktop(&mut self.desktop).await) },
-                        or(async { Wake::Idle(self.idle.next().await) }, async {
-                            Timer::after(monitor.next_heartbeat_wait()).await;
-                            Wake::Heartbeat
-                        }),
+                        or(
+                            async {
+                                next_policy_change(policy_rx).await;
+                                Wake::Policy
+                            },
+                            or(async { Wake::Idle(self.idle.next().await) }, async {
+                                Timer::after(monitor.next_heartbeat_wait()).await;
+                                Wake::Heartbeat
+                            }),
+                        ),
                     ),
                 ),
             ));
@@ -278,6 +289,7 @@ impl Session {
                 }
                 Wake::Idle(Ok(event)) => monitor.handle_event(event)?,
                 Wake::Idle(Err(error)) => self.lose_idle(monitor, &error.to_string())?,
+                Wake::Policy => monitor.handle_event(PresenceEvent::PolicyChanged)?,
                 Wake::Heartbeat => {}
             }
             if self.idle.kind() != IdleKind::Logind && !monitor.idle_monitor_available {
@@ -293,6 +305,7 @@ enum Wake {
     System(Option<zbus::Result<Message>>),
     Desktop(Option<zbus::Result<Message>>),
     Idle(Result<PresenceEvent>),
+    Policy,
     Heartbeat,
 }
 
@@ -332,6 +345,17 @@ fn subscribe_desktop(conn: &Connection) -> Result<MessageStream> {
             bus::owner(inhibitors::POWERDEVIL),
         ],
     )
+}
+
+/// Wake the presence loop when the background policy reader sees a new value.
+/// `None` from the channel means the reader is gone; the branch then waits
+/// forever so the helper keeps publishing the last cached policy.
+async fn next_policy_change(rx: &mut tokio::sync::mpsc::Receiver<()>) {
+    match rx.recv().await {
+        Some(()) => {}
+        // The reader is gone; keep publishing the last cached policy.
+        None => std::future::pending().await,
+    }
 }
 
 fn stop_signal(stop_rx: mpsc::Receiver<()>) -> Result<Async<UnixStream>> {
@@ -393,10 +417,15 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     // idle publishes at once even when `gsettings` is slow.
     let policy_cache = DesktopPolicyCache::default();
     let policy_stop = Arc::new(AtomicBool::new(false));
+    let (policy_tx, mut policy_rx) = tokio::sync::mpsc::channel(1);
     policy::watch(
         Arc::new(GsettingsIdlePolicy),
         policy_cache.clone(),
         Arc::clone(&policy_stop),
+        Arc::new(move || {
+            // A pending wake is enough; a full channel already has one.
+            let _ = policy_tx.try_send(());
+        }),
     );
     let mut monitor = PresenceMonitor::new(
         output,
@@ -422,7 +451,7 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
             "barged presence: idle source {}; inhibitor sources {inhibitors}",
             session.idle.kind().label()
         );
-        session.run_loop(&mut monitor, &stop)
+        session.run_loop(&mut monitor, &stop, &mut policy_rx)
     })();
     policy_stop.store(true, Ordering::SeqCst);
     let cleanup = monitor.cleanup();

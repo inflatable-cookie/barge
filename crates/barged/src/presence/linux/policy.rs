@@ -17,8 +17,8 @@ use super::super::{DesktopPolicy, DesktopPolicyCache};
 /// How long one `gsettings` read may take before the policy counts as unknown.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often the helper re-reads the desktop's settings. A change reaches the
-/// published document at the next transition or heartbeat.
+/// How often the helper re-reads the desktop's settings. A change is published
+/// as soon as the reader sees it.
 const POLICY_REFRESH: Duration = Duration::from_secs(60);
 
 /// GNOME's power plugin settings, which `gsd-power` uses for its own idle
@@ -28,17 +28,22 @@ const AC_TYPE_KEY: &str = "sleep-inactive-ac-type";
 const AC_TIMEOUT_KEY: &str = "sleep-inactive-ac-timeout";
 
 /// Keep `cache` stocked with the desktop's policy in the background, so a
-/// presence transition never waits for `gsettings`. Stops when `stop` is set.
+/// presence transition never waits for `gsettings`. `notify` wakes the
+/// presence loop when the cached value changes, so the document carries a new
+/// policy at once rather than at the next heartbeat. Stops when `stop` is set.
 pub(super) fn watch(
     policy: Arc<dyn DesktopPolicy>,
     cache: DesktopPolicyCache,
     stop: Arc<AtomicBool>,
+    notify: Arc<dyn Fn() + Send + Sync>,
 ) {
     let spawned = thread::Builder::new()
         .name("barged-presence-policy".to_string())
         .spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                refresh(policy.as_ref(), &cache);
+                if refresh(policy.as_ref(), &cache) {
+                    notify();
+                }
                 // Wake in steps so a stopping helper does not leave the reader
                 // waiting for a full refresh interval.
                 let deadline = Instant::now() + POLICY_REFRESH;
@@ -52,12 +57,15 @@ pub(super) fn watch(
     }
 }
 
-/// One read of the desktop's policy into the cache. A failed read leaves the
-/// last readable value in place.
-fn refresh(policy: &dyn DesktopPolicy, cache: &DesktopPolicyCache) {
-    if let Some(seconds) = policy.idle_suspend_after_s() {
-        cache.set(seconds);
-    }
+/// One read of the desktop's policy into the cache, returning whether the value
+/// changed. A failed read leaves the last readable value in place.
+fn refresh(policy: &dyn DesktopPolicy, cache: &DesktopPolicyCache) -> bool {
+    let Some(seconds) = policy.idle_suspend_after_s() else {
+        return false;
+    };
+    let changed = cache.get() != Some(seconds);
+    cache.set(seconds);
+    changed
 }
 
 /// Reads GNOME's AC idle-suspend type and timeout through `gsettings`.
@@ -160,12 +168,15 @@ mod tests {
 
         let cache = DesktopPolicyCache::default();
         assert_eq!(cache.get(), None);
-        refresh(&Fake(Some(1800)), &cache);
+        // Only a changed value is reported, so the presence loop is not woken
+        // for an unchanged policy.
+        assert!(refresh(&Fake(Some(1800)), &cache));
         assert_eq!(cache.get(), Some(1800));
+        assert!(!refresh(&Fake(Some(1800)), &cache));
         // A failed read does not erase what was last read.
-        refresh(&Fake(None), &cache);
+        assert!(!refresh(&Fake(None), &cache));
         assert_eq!(cache.get(), Some(1800));
-        refresh(&Fake(Some(0)), &cache);
+        assert!(refresh(&Fake(Some(0)), &cache));
         assert_eq!(cache.get(), Some(0));
     }
 
