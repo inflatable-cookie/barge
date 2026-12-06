@@ -161,7 +161,7 @@ impl GatewaySession {
                         }
                         Reconciled::Unknown => {
                             eprintln!("barge: {error}");
-                            if !try_unregister(&mut client, &route_name, &owner).await {
+                            if !try_unregister(&mut client, &route_name, &owner, false).await {
                                 cleanup_only.push(CleanupRoute {
                                     name: route_name,
                                     _lock: lock,
@@ -190,18 +190,34 @@ impl GatewaySession {
         )
     }
 
-    /// Renew every registered route at half its lease TTL. Never returns so it
-    /// can run alongside `ServiceForward::run` inside `tokio::select!`.
+    /// Renew every registered route at half its lease TTL and retry any
+    /// unresolved cleanup claims until the host confirms removal. Never
+    /// returns so it can run alongside `ServiceForward::run` inside `tokio::select!`.
     pub(crate) async fn renew_loop(&mut self) {
         let half = (self.lease / 2).max(Duration::from_millis(1));
-        let mut ticker = interval_at(Instant::now() + half, half);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let cleanup_interval = half.min(Duration::from_secs(1));
+        let mut renew_ticker = interval_at(Instant::now() + half, half);
+        renew_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut cleanup_ticker = interval_at(Instant::now() + cleanup_interval, cleanup_interval);
+        cleanup_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            if self.routes.is_empty() {
-                std::future::pending::<()>().await;
+            match (self.routes.is_empty(), self.cleanup_only.is_empty()) {
+                (true, true) => std::future::pending::<()>().await,
+                (false, true) => {
+                    renew_ticker.tick().await;
+                    self.renew_once().await;
+                }
+                (true, false) => {
+                    cleanup_ticker.tick().await;
+                    self.cleanup_once().await;
+                }
+                (false, false) => {
+                    tokio::select! {
+                        _ = renew_ticker.tick() => self.renew_once().await,
+                        _ = cleanup_ticker.tick() => self.cleanup_once().await,
+                    }
+                }
             }
-            ticker.tick().await;
-            self.renew_once().await;
         }
     }
 
@@ -244,13 +260,25 @@ impl GatewaySession {
         }
     }
 
+    async fn cleanup_once(&mut self) {
+        let mut index = 0;
+        while index < self.cleanup_only.len() {
+            let name = self.cleanup_only[index].name.clone();
+            if try_unregister(&mut self.client, &name, &self.owner, false).await {
+                self.cleanup_only.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
     /// Remove every registered route on exit.
     pub(crate) async fn unregister_all(mut self) {
         for route in &self.routes {
-            try_unregister(&mut self.client, &route.name, &self.owner).await;
+            try_unregister(&mut self.client, &route.name, &self.owner, false).await;
         }
         for route in &self.cleanup_only {
-            try_unregister(&mut self.client, &route.name, &self.owner).await;
+            try_unregister(&mut self.client, &route.name, &self.owner, true).await;
         }
     }
 }
@@ -290,10 +318,20 @@ async fn reconcile_route(
     }
 }
 
-async fn try_unregister(client: &mut Client, name: &str, owner: &Owner) -> bool {
+async fn try_unregister(
+    client: &mut Client,
+    name: &str,
+    owner: &Owner,
+    warn_no_host: bool,
+) -> bool {
     match client.unregister(name, owner).await {
-        Ok(_) | Err(GatewayError::NotFound(_)) => true,
-        Err(error) if is_no_host(&error) => true,
+        Ok(_) | Err(GatewayError::NotFound(_) | GatewayError::Conflict { .. }) => true,
+        Err(error) if is_no_host(&error) => {
+            if warn_no_host {
+                eprintln!("barge: could not remove gateway route {name}: {error}");
+            }
+            false
+        }
         Err(error) => {
             eprintln!("barge: could not remove gateway route {name}: {error}");
             false
@@ -540,7 +578,8 @@ mod tests {
     }
 
     struct PrivateGateway {
-        _dir: tempfile::TempDir,
+        _dir: Option<tempfile::TempDir>,
+        root: PathBuf,
         stop: Option<oneshot::Sender<()>>,
         task: Option<JoinHandle<()>>,
         endpoints: Endpoints,
@@ -553,7 +592,13 @@ mod tests {
                 .permissions(Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")
                 .unwrap();
-            let mut config = Config::private(dir.path()).with_issuer(TestCa::new());
+            let mut host = Self::start_in(dir.path(), tlds, clock).await;
+            host._dir = Some(dir);
+            host
+        }
+
+        async fn start_in(root: &Path, tlds: Vec<&str>, clock: Option<FakeClock>) -> Self {
+            let mut config = Config::private(root).with_issuer(TestCa::new());
             config.local_tlds = tlds.into_iter().map(ToOwned::to_owned).collect();
             if let Some(clock) = clock {
                 config = config.with_clock(clock);
@@ -567,11 +612,16 @@ mod tests {
                 let _ = shutdown.await;
             }));
             Self {
-                _dir: dir,
+                _dir: None,
+                root: root.to_path_buf(),
                 stop: Some(stop),
                 task: Some(task),
                 endpoints,
             }
+        }
+
+        fn root(&self) -> &Path {
+            &self.root
         }
 
         async fn client(&self) -> Client {
@@ -1110,10 +1160,13 @@ mod tests {
     struct ProxyControl {
         hold_renew: AtomicBool,
         drop_register_reply: AtomicBool,
+        stop_listener_on_register: AtomicBool,
         fail_register_after_commit: AtomicBool,
         fail_list_and_first_unregister: AtomicBool,
         renew_in_flight: Notify,
         failed_register: Notify,
+        stop_accept: Notify,
+        listener_stopped: Notify,
         unregister_count: std::sync::atomic::AtomicUsize,
     }
 
@@ -1126,7 +1179,13 @@ mod tests {
         fs::set_permissions(&proxy_path, Permissions::from_mode(0o600)).unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut client, _)) = listener.accept().await else {
+                let accept = tokio::select! {
+                    accepted = listener.accept() => accepted.ok().map(|(stream, _)| stream),
+                    () = ctrl.stop_accept.notified() => None,
+                };
+                let Some(mut client) = accept else {
+                    drop(listener);
+                    ctrl.listener_stopped.notify_waiters();
                     break;
                 };
                 let target = target.clone();
@@ -1196,6 +1255,15 @@ mod tests {
                         };
                         if is_register && ctrl.drop_register_reply.swap(false, Ordering::SeqCst) {
                             // Registration committed on upstream; drop reply and close socket.
+                            break;
+                        }
+                        if is_register
+                            && ctrl.stop_listener_on_register.swap(false, Ordering::SeqCst)
+                        {
+                            // Registration committed on upstream; drop the proxy listener
+                            // so reconciliation and unregister observe ConnectionRefused.
+                            ctrl.stop_accept.notify_one();
+                            ctrl.listener_stopped.notified().await;
                             break;
                         }
                         if is_register
@@ -1623,8 +1691,8 @@ mod tests {
         assert!(client.list().await.unwrap().is_empty());
 
         // Block durable route saves so re-registration fails transiently after NotFound.
-        let store = gateway._dir.path().join("routes.json");
-        let backup = gateway._dir.path().join("routes.json.bak");
+        let store = gateway.root().join("routes.json");
+        let backup = gateway.root().join("routes.json.bak");
         fs::rename(&store, &backup).unwrap();
         fs::create_dir(&store).unwrap();
 
@@ -1887,5 +1955,166 @@ mod tests {
 
         proxy.abort();
         gateway.stop().await;
+    }
+
+    struct UnavailableRestartHarness {
+        gateway_dir: tempfile::TempDir,
+        _proxy_dir: tempfile::TempDir,
+        clock: FakeClock,
+        proxy_sock: PathBuf,
+        proxy: JoinHandle<()>,
+        _daemon: StubServiceDaemon,
+        stop: Arc<Notify>,
+        runner: JoinHandle<crate::Result<()>>,
+    }
+
+    async fn setup_committed_register_with_unavailable_host(
+        service_id: &str,
+    ) -> UnavailableRestartHarness {
+        let gateway_dir = tempfile::Builder::new()
+            .prefix("barge-gw-restart-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let clock = FakeClock::new();
+        let gateway1 =
+            PrivateGateway::start_in(gateway_dir.path(), vec!["test"], Some(clock.clone())).await;
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-unavail-proxy-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            stop_listener_on_register: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy1 = start_control_proxy(
+            gateway1.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start(service_id, Some("app"), &["http"]);
+        let status = daemon.status(service_id, Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(20),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
+        });
+
+        let published = ready_rx.await.unwrap();
+        // Both reconcile and initial unregister saw ConnectionRefused, so no HTTPS URL
+        // is advertised while the uncertain claim and per-route lock are retained.
+        assert_eq!(published[0].url, None);
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        let _ = proxy1.await;
+        gateway1.stop().await;
+
+        UnavailableRestartHarness {
+            gateway_dir,
+            _proxy_dir: proxy_dir,
+            clock,
+            proxy_sock,
+            proxy: tokio::spawn(async {}),
+            _daemon: daemon,
+            stop,
+            runner,
+        }
+    }
+
+    async fn restart_host_and_proxy(harness: &mut UnavailableRestartHarness) -> PrivateGateway {
+        let gateway2 = PrivateGateway::start_in(
+            harness.gateway_dir.path(),
+            vec!["test"],
+            Some(harness.clock.clone()),
+        )
+        .await;
+        // Verify the restarted host reloaded the unexpired committed route from routes.json.
+        assert_eq!(gateway2.client().await.list().await.unwrap().len(), 1);
+        let _ = fs::remove_file(&harness.proxy_sock);
+        harness.proxy = start_control_proxy(
+            gateway2.endpoints.control.clone(),
+            harness.proxy_sock.clone(),
+            Arc::new(ProxyControl::default()),
+        )
+        .await;
+        gateway2
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn committed_register_with_unavailable_host_cleans_up_when_host_restarts() {
+        let mut harness =
+            setup_committed_register_with_unavailable_host("svc-restart-while-running").await;
+        let gateway2 = restart_host_and_proxy(&mut harness).await;
+        let mut client = gateway2.client().await;
+
+        // Background cleanup retries once the host returns and removes the reloaded route
+        // while the forward is still running, releasing the route lock once confirmed.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        loop {
+            if client.list().await.unwrap().is_empty()
+                && acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+                    .unwrap()
+                    .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        harness.stop.notify_one();
+        let _ = harness.runner.await.unwrap();
+        harness.proxy.abort();
+        gateway2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn committed_register_with_unavailable_host_cleans_up_on_exit_after_host_restart() {
+        let mut harness =
+            setup_committed_register_with_unavailable_host("svc-restart-before-exit").await;
+        let gateway2 = restart_host_and_proxy(&mut harness).await;
+        let mut client = gateway2.client().await;
+
+        // Even if the forward exits immediately after the host restarts (before the
+        // background retry fires), exit cleanup removes the reloaded route.
+        harness.stop.notify_one();
+        let _ = harness.runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+        assert!(acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_some());
+
+        harness.proxy.abort();
+        gateway2.stop().await;
     }
 }
