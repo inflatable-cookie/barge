@@ -431,7 +431,8 @@ impl Barge {
     ///
     /// The areas on the volume hold no roots at that point, so their
     /// declarations are forgotten with the volume record. A managed RAM disk is
-    /// ejected before the record goes, under the same rules; a tmpfs mount
+    /// ejected before the record goes, with the RAM lock held across the final
+    /// root check so no root can appear on the disk it discards; a tmpfs mount
     /// belongs to the operator and stays attached. Removal never deletes data.
     pub fn remove_volume(&self, name: &str) -> Result<VolumeRemoval> {
         self.core.ensure_writable()?;
@@ -450,10 +451,13 @@ impl Barge {
             volume.spec().ram.as_ref(),
             Some(ram) if ram.source == crate::RamSource::Managed
         ) {
-            // Eject before the record goes, with no root on the volume to lose.
-            // A tmpfs mount belongs to the operator, so only the record is
-            // forgotten for one of those.
-            self.eject_ram_volume(name)?;
+            // Hold the RAM lock across the check and the eject: a root is
+            // created under this same lock, so none can appear on the disk the
+            // eject discards. A tmpfs mount belongs to the operator, so only
+            // the record is forgotten for one of those.
+            let _ram = volume.ram_lock(crate::Mode::Exclusive)?;
+            self.refuse_roots_on(name)?;
+            self.eject_ram_locked(&volume)?;
             ejected = true;
         }
         let _lock = self.core.state.lock()?;

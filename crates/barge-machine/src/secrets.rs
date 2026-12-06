@@ -882,6 +882,37 @@ mod tests {
         assert!(!format!("{:?}", resolved[0]).contains("sentinel-val"));
     }
 
+    /// `secrets.json` is the operator's to write and every Barge version reads
+    /// it, so a field a newer writer adds must not stop this one.
+    #[test]
+    fn unknown_fields_in_secrets_json_are_ignored_and_the_secret_resolves() {
+        let temp = TempDir::new("barge-secrets-compat").unwrap();
+        fs::write(
+            temp.child("secrets.json"),
+            r#"{
+                "future_document": { "written_by": "barge/9" },
+                "secrets": {
+                    "tok": {
+                        "source": { "env": "TOK" },
+                        "machines": ["bazzite"],
+                        "present": { "env": "API_TOKEN" },
+                        "future_entry": { "rotation": "weekly" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = SecretsConfig::read(temp.path()).expect("a newer secrets.json still reads");
+        let resolver = FakeResolver(BTreeMap::from([("tok".into(), "sentinel-val".into())]));
+        let resolved = config
+            .resolve_for_machine("bazzite", &["tok".into()], &resolver)
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "tok");
+        assert_eq!(resolved[0].value.as_str(), "sentinel-val");
+    }
+
     #[test]
     fn system_resolver_handles_file_and_command_sources_and_timeout() {
         let temp = TempDir::new("barge-secrets-sources").unwrap();

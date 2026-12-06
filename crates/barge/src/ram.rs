@@ -153,12 +153,23 @@ impl Barge {
     pub fn eject_ram_volume(&self, name: &str) -> Result<()> {
         self.core.ensure_writable()?;
         let volume = self.volume(name)?;
+        let _lock = volume.ram_lock(Mode::Exclusive)?;
+        self.eject_ram_locked(&volume)
+    }
+
+    /// Eject with the RAM lock already held.
+    ///
+    /// An absent disk is already ejected, a held or pinned root refuses it, and
+    /// the ownership marker must still name this volume. A caller that needs its
+    /// own check to hold against a root appearing takes the lock first, because
+    /// a root is created under the same lock.
+    pub(crate) fn eject_ram_locked(&self, volume: &Volume) -> Result<()> {
+        let name = volume.name();
         if !matches!(volume.spec().ram.as_ref(), Some(ram) if ram.source == RamSource::Managed) {
             return Err(Error::refused(format!(
                 "volume {name} is not a Barge-managed RAM disk"
             )));
         }
-        let _lock = volume.ram_lock(Mode::Exclusive)?;
         match volume.state()? {
             VolumeState::Absent => return Ok(()),
             VolumeState::Present => {}
