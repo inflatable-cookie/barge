@@ -729,7 +729,10 @@ its TTL:
 
 Registered HTTPS URLs are printed alongside the local addresses and included in
 the `--json` forward document. Takeover follows the gateway's rules: a refusal
-is printed to stderr while forwarding continues on `localhost`. When no gateway
+is printed to stderr while forwarding continues on `localhost`. Concurrent
+forwards of the same service port and port names that sanitise to the same DNS
+label are likewise refused without disturbing existing routes, keeping
+forwarding on `localhost`. When no gateway
 host answers, only localhost URLs are printed. Pass `--no-names` to disable
 gateway registration.
 

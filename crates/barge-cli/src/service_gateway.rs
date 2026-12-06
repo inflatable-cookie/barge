@@ -1,20 +1,29 @@
 //! Gateway route registration, half-TTL lease renewal, and cleanup for service forwards.
 
+use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use barge_gateway::{Client, Error as GatewayError, Owner, Paths, Route};
-use barge_machine::{sanitize_service_name, ForwardedPort};
-use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use barge_gateway::{Client, Error as GatewayError, Owner, Paths, Route, RouteEntry};
+use barge_machine::{auth, sanitize_service_name, ForwardedPort};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
 /// Default gateway route lease duration for forwarded service ports.
 pub(crate) const GATEWAY_ROUTE_LEASE: Duration = Duration::from_secs(60);
+const SAME_OWNER_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 struct RegisteredRoute {
     name: String,
     upstream: String,
+    // Kept open until after `unregister_all` completes so concurrent forwards
+    // of the same service cannot overwrite or delete this claim.
+    _lock: File,
 }
 
 /// Active gateway registrations owned by a running service forward.
@@ -29,7 +38,8 @@ pub(crate) struct GatewaySession {
 impl GatewaySession {
     /// Connect to a running gateway host and register one TLS route per
     /// forwarded port. If no host answers, returns the ports unchanged and
-    /// `None`. Refused routes warn on stderr while keeping localhost forwarding.
+    /// `None`. Colliding or refused routes warn on stderr while keeping
+    /// localhost forwarding.
     pub(crate) async fn register_for_forward(
         control_socket: Option<&Path>,
         mut ports: Vec<ForwardedPort>,
@@ -68,17 +78,54 @@ impl GatewaySession {
             .first()
             .map(String::as_str)
             .unwrap_or("test");
+
+        let route_names: Vec<String> = ports
+            .iter()
+            .map(|port| {
+                build_route_name(
+                    service_name,
+                    machine_name,
+                    &port.port,
+                    total_service_ports,
+                    tld,
+                )
+            })
+            .collect();
+        let collided = colliding_route_names(&ports, &route_names);
+
+        let existing = match client.list().await {
+            Ok(entries) => entries,
+            Err(error) if is_no_host(&error) => return (ports, None),
+            Err(error) => {
+                eprintln!("barge: gateway unavailable: {error}");
+                return (ports, None);
+            }
+        };
+
         let owner = Owner::new("barge", service_id);
         let mut registered = Vec::new();
-        for port in &mut ports {
-            let route_name = build_route_name(
-                service_name,
-                machine_name,
-                &port.port,
-                total_service_ports,
-                tld,
-            );
+        for (port, route_name) in ports.iter_mut().zip(route_names) {
+            if collided.contains_key(&route_name) {
+                continue;
+            }
+            let lock = match acquire_route_lock(&socket, &route_name) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    eprintln!(
+                        "barge: route {route_name} is already held by another active forward"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("barge: cannot lock gateway route {route_name}: {error}");
+                    continue;
+                }
+            };
             let upstream = port.local_address.to_string();
+            if same_owner_target_is_live(&existing, &route_name, &owner, &upstream).await {
+                eprintln!("barge: route {route_name} is already held by another active forward");
+                continue;
+            }
             let mut route = Route::new(&route_name, &upstream, owner.clone());
             route.tls = true;
             route.lease = Some(lease);
@@ -88,6 +135,7 @@ impl GatewaySession {
                     registered.push(RegisteredRoute {
                         name: route_name,
                         upstream,
+                        _lock: lock,
                     });
                 }
                 Err(error) => {
@@ -125,35 +173,42 @@ impl GatewaySession {
     }
 
     async fn renew_once(&mut self) {
-        let mut keep = Vec::with_capacity(self.routes.len());
-        for route in std::mem::take(&mut self.routes) {
-            match self
-                .client
-                .renew(&route.name, &self.owner, self.lease)
-                .await
-            {
-                Ok(_) => keep.push(route),
+        let mut index = 0;
+        while index < self.routes.len() {
+            let name = self.routes[index].name.clone();
+            let upstream = self.routes[index].upstream.clone();
+            match self.client.renew(&name, &self.owner, self.lease).await {
+                Ok(_) => {
+                    index += 1;
+                }
                 Err(GatewayError::Conflict { .. }) => {
-                    eprintln!("barge: gateway route {} lost to another owner", route.name);
+                    eprintln!("barge: gateway route {name} lost to another owner");
+                    self.routes.remove(index);
                 }
                 Err(GatewayError::NotFound(_)) => {
-                    let mut fresh = Route::new(&route.name, &route.upstream, self.owner.clone());
+                    let mut fresh = Route::new(&name, &upstream, self.owner.clone());
                     fresh.tls = true;
                     fresh.lease = Some(self.lease);
                     match self.client.register(fresh).await {
-                        Ok(_) => keep.push(route),
+                        Ok(_) => {
+                            index += 1;
+                        }
+                        Err(GatewayError::Conflict { .. }) => {
+                            eprintln!("barge: gateway route {name} lost to another owner");
+                            self.routes.remove(index);
+                        }
                         Err(error) => {
-                            eprintln!("barge: {error}");
+                            eprintln!("barge: gateway re-registration for {name} failed: {error}");
+                            index += 1;
                         }
                     }
                 }
                 Err(error) => {
-                    eprintln!("barge: gateway renewal for {} failed: {error}", route.name);
-                    keep.push(route);
+                    eprintln!("barge: gateway renewal for {name} failed: {error}");
+                    index += 1;
                 }
             }
         }
-        self.routes = keep;
     }
 
     /// Remove every registered route on exit.
@@ -171,6 +226,105 @@ impl GatewaySession {
             }
         }
     }
+}
+
+fn colliding_route_names(
+    ports: &[ForwardedPort],
+    route_names: &[String],
+) -> HashMap<String, Vec<String>> {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for (port, route_name) in ports.iter().zip(route_names) {
+        groups
+            .entry(route_name.clone())
+            .or_default()
+            .push(port.port.clone());
+    }
+    groups.retain(|route_name, names| {
+        if names.len() > 1 {
+            eprintln!(
+                "barge: gateway route name collision for ports {} -> {route_name}; keeping them on localhost",
+                names.join(", ")
+            );
+            true
+        } else {
+            false
+        }
+    });
+    groups
+}
+
+fn acquire_route_lock(control_socket: &Path, route_name: &str) -> io::Result<Option<File>> {
+    let runtime_dir = control_socket.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gateway control socket has no parent directory",
+        )
+    })?;
+    let lock_dir = runtime_dir.join("barge-forward-locks");
+    match DirBuilder::new().mode(0o700).create(&lock_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let dir_meta = fs::symlink_metadata(&lock_dir)?;
+    let uid = current_uid();
+    if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} must be an owner-only directory", lock_dir.display()),
+        ));
+    }
+
+    let digest = auth::hex(&Sha256::digest(route_name.as_bytes()));
+    let lock_path = lock_dir.join(format!("{digest}.lock"));
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} must be an owner-only regular file", lock_path.display()),
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+async fn same_owner_target_is_live(
+    existing: &[RouteEntry],
+    route_name: &str,
+    owner: &Owner,
+    our_upstream: &str,
+) -> bool {
+    let Some(entry) = existing
+        .iter()
+        .find(|entry| entry.route.name == route_name && entry.route.owner == *owner)
+    else {
+        return false;
+    };
+    let Some(upstream) = entry.route.upstream.as_deref() else {
+        return false;
+    };
+    if upstream == our_upstream {
+        return false;
+    }
+    matches!(
+        timeout(SAME_OWNER_PROBE_TIMEOUT, TcpStream::connect(upstream)).await,
+        Ok(Ok(_))
+    )
 }
 
 pub(crate) fn build_route_name(
@@ -876,6 +1030,493 @@ mod tests {
         assert!(gateway.client().await.list().await.unwrap().is_empty());
         stop.notify_one();
         let _ = runner.await.unwrap();
+        gateway.stop().await;
+    }
+
+    #[derive(Default)]
+    struct ProxyControl {
+        hold_renew: AtomicBool,
+        renew_in_flight: Notify,
+        failed_register: Notify,
+        unregister_count: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn start_control_proxy(
+        target: PathBuf,
+        proxy_path: PathBuf,
+        ctrl: Arc<ProxyControl>,
+    ) -> JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(&proxy_path).unwrap();
+        fs::set_permissions(&proxy_path, Permissions::from_mode(0o600)).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let target = target.clone();
+                let ctrl = Arc::clone(&ctrl);
+                tokio::spawn(async move {
+                    let Ok(mut upstream) = tokio::net::UnixStream::connect(&target).await else {
+                        return;
+                    };
+                    // Forward the Hello handshake in both directions.
+                    let Some(hello) = read_frame(&mut client).await else {
+                        return;
+                    };
+                    if write_frame(&mut upstream, &hello).await.is_err() {
+                        return;
+                    }
+                    let Some(server_hello) = read_frame(&mut upstream).await else {
+                        return;
+                    };
+                    if write_frame(&mut client, &server_hello).await.is_err() {
+                        return;
+                    }
+                    while let Some(frame) = read_frame(&mut client).await {
+                        let text = String::from_utf8_lossy(&frame);
+                        let is_renew = text.contains("\"op\":\"renew\"");
+                        let is_register = text.contains("\"op\":\"register\"");
+                        let is_unregister = text.contains("\"op\":\"unregister\"");
+                        if is_renew && ctrl.hold_renew.load(Ordering::SeqCst) {
+                            ctrl.renew_in_flight.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        if write_frame(&mut upstream, &frame).await.is_err() {
+                            break;
+                        }
+                        let Some(reply) = read_frame(&mut upstream).await else {
+                            break;
+                        };
+                        if is_unregister {
+                            ctrl.unregister_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if is_register
+                            && String::from_utf8_lossy(&reply).contains("\"kind\":\"failed\"")
+                        {
+                            ctrl.failed_register.notify_one();
+                        }
+                        if write_frame(&mut client, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    async fn read_frame(stream: &mut tokio::net::UnixStream) -> Option<Vec<u8>> {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.ok()?;
+        let size = u32::from_be_bytes(len) as usize;
+        let mut body = vec![0u8; size];
+        stream.read_exact(&mut body).await.ok()?;
+        Some(body)
+    }
+
+    async fn write_frame(stream: &mut tokio::net::UnixStream, body: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        stream.write_all(&len).await?;
+        stream.write_all(body).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_in_flight_renewal_still_unregisters_routes() {
+        let gateway = PrivateGateway::start(vec!["test"], None).await;
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-proxy-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            hold_renew: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy = start_control_proxy(
+            gateway.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-inflight", Some("app"), &["http"]);
+        let status = daemon.status("svc-inflight", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn(async move {
+            run_forward_async(
+                link,
+                "bazzite",
+                status,
+                None,
+                bindings,
+                false,
+                false,
+                Some(&proxy_sock),
+                Duration::from_secs(20),
+                |_id, ports| {
+                    let _ = ready_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert!(published[0].url.is_some());
+        let mut client = gateway.client().await;
+        assert_eq!(client.list().await.unwrap().len(), 1);
+
+        // Advance to half TTL and wait until `renew` is suspended mid-await.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        ctrl.renew_in_flight.notified().await;
+
+        // Cancel the forward while renewal is in flight; cleanup must still unregister.
+        stop.notify_one();
+        let err = runner.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("interrupted"));
+        assert_eq!(ctrl.unregister_count.load(Ordering::SeqCst), 1);
+        assert!(client.list().await.unwrap().is_empty());
+
+        proxy.abort();
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_forwards_of_same_service_protect_active_claim_in_both_exit_orders() {
+        let gateway = PrivateGateway::start(vec!["test"], None).await;
+        let mut client = gateway.client().await;
+        let daemon = StubServiceDaemon::start("svc-concurrent", Some("app"), &["http"]);
+
+        // Exit order 1: second forward exits first while first keeps the route.
+        let status_a = daemon.status("svc-concurrent", Some("app"), &["http"]);
+        let (ready_a_tx, ready_a_rx) = oneshot::channel();
+        let stop_a = Arc::new(Notify::new());
+        let stop_a_wait = Arc::clone(&stop_a);
+        let control_a = gateway.endpoints.control.clone();
+        let link_a = daemon.link();
+        let runner_a = tokio::spawn(async move {
+            run_forward_async(
+                link_a,
+                "bazzite",
+                status_a,
+                None,
+                vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))],
+                false,
+                false,
+                Some(&control_a),
+                Duration::from_secs(60),
+                |_id, ports| {
+                    let _ = ready_a_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_a_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+        let ports_a = ready_a_rx.await.unwrap();
+        assert!(ports_a[0].url.is_some());
+
+        let status_b = daemon.status("svc-concurrent", Some("app"), &["http"]);
+        let (ready_b_tx, ready_b_rx) = oneshot::channel();
+        let stop_b = Arc::new(Notify::new());
+        let stop_b_wait = Arc::clone(&stop_b);
+        let control_b = gateway.endpoints.control.clone();
+        let link_b = daemon.link();
+        let runner_b = tokio::spawn(async move {
+            run_forward_async(
+                link_b,
+                "bazzite",
+                status_b,
+                None,
+                vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))],
+                false,
+                false,
+                Some(&control_b),
+                Duration::from_secs(60),
+                |_id, ports| {
+                    let _ = ready_b_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_b_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+        let ports_b = ready_b_rx.await.unwrap();
+        assert_eq!(ports_b[0].url, None);
+
+        let routes = client.list().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            routes[0].route.upstream.as_deref(),
+            Some(ports_a[0].local_address.to_string().as_str())
+        );
+
+        stop_b.notify_one();
+        let _ = runner_b.await.unwrap();
+        let routes = client.list().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            routes[0].route.upstream.as_deref(),
+            Some(ports_a[0].local_address.to_string().as_str())
+        );
+
+        stop_a.notify_one();
+        let _ = runner_a.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        // Exit order 2: first forward exits first while second keeps forwarding on localhost.
+        let status_a = daemon.status("svc-concurrent", Some("app"), &["http"]);
+        let (ready_a_tx, ready_a_rx) = oneshot::channel();
+        let stop_a = Arc::new(Notify::new());
+        let stop_a_wait = Arc::clone(&stop_a);
+        let control_a = gateway.endpoints.control.clone();
+        let link_a = daemon.link();
+        let runner_a = tokio::spawn(async move {
+            run_forward_async(
+                link_a,
+                "bazzite",
+                status_a,
+                None,
+                vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))],
+                false,
+                false,
+                Some(&control_a),
+                Duration::from_secs(60),
+                |_id, ports| {
+                    let _ = ready_a_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_a_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+        let ports_a = ready_a_rx.await.unwrap();
+        assert!(ports_a[0].url.is_some());
+
+        let status_b = daemon.status("svc-concurrent", Some("app"), &["http"]);
+        let (ready_b_tx, ready_b_rx) = oneshot::channel();
+        let stop_b = Arc::new(Notify::new());
+        let stop_b_wait = Arc::clone(&stop_b);
+        let control_b = gateway.endpoints.control.clone();
+        let link_b = daemon.link();
+        let runner_b = tokio::spawn(async move {
+            run_forward_async(
+                link_b,
+                "bazzite",
+                status_b,
+                None,
+                vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))],
+                false,
+                false,
+                Some(&control_b),
+                Duration::from_secs(60),
+                |_id, ports| {
+                    let _ = ready_b_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_b_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+        let ports_b = ready_b_rx.await.unwrap();
+        assert_eq!(ports_b[0].url, None);
+
+        stop_a.notify_one();
+        let _ = runner_a.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        let mut stream = AsyncTcpStream::connect(ports_b[0].local_address)
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"tunnel-ok");
+
+        stop_b.notify_one();
+        let _ = runner_b.await.unwrap();
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn colliding_sanitized_port_names_are_refused_before_publishing() {
+        let gateway = PrivateGateway::start(vec!["test"], None).await;
+        let mut client = gateway.client().await;
+        let daemon =
+            StubServiceDaemon::start("svc-collide", Some("app"), &["http", "api_v1", "api__v1"]);
+        let status = daemon.status("svc-collide", Some("app"), &["http", "api_v1", "api__v1"]);
+        let bindings = vec![
+            ("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            (
+                "api_v1".to_owned(),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ),
+            (
+                "api__v1".to_owned(),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ),
+        ];
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let control = gateway.endpoints.control.clone();
+        let link = daemon.link();
+        let runner = tokio::spawn(async move {
+            run_forward_async(
+                link,
+                "bazzite",
+                status,
+                None,
+                bindings,
+                false,
+                false,
+                Some(&control),
+                Duration::from_secs(60),
+                |_id, ports| {
+                    let _ = ready_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert_eq!(published.len(), 3);
+        assert!(published[0].url.is_some());
+        assert_eq!(published[1].url, None);
+        assert_eq!(published[2].url, None);
+
+        let routes = client.list().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].route.name, "app.bazzite.test");
+
+        for port in &published[1..] {
+            let mut stream = AsyncTcpStream::connect(port.local_address).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"tunnel-ok");
+        }
+
+        stop.notify_one();
+        let _ = runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+        gateway.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reregistration_after_not_found_retains_route_and_recovers() {
+        let clock = FakeClock::new();
+        let gateway = PrivateGateway::start(vec!["test"], Some(clock.clone())).await;
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-retry-proxy-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl::default());
+        let proxy = start_control_proxy(
+            gateway.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-retry", Some("app"), &["http"]);
+        let status = daemon.status("svc-retry", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn(async move {
+            run_forward_async(
+                link,
+                "bazzite",
+                status,
+                None,
+                bindings,
+                false,
+                false,
+                Some(&proxy_sock),
+                Duration::from_secs(20),
+                |_id, ports| {
+                    let _ = ready_tx.send(ports.to_vec());
+                    Ok(())
+                },
+                async move {
+                    stop_wait.notified().await;
+                    crate::Error::refused("service forward interrupted")
+                },
+            )
+            .await
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert!(published[0].url.is_some());
+        let mut client = gateway.client().await;
+        assert_eq!(client.list().await.unwrap().len(), 1);
+
+        // Expire the route on the host's fake clock and flush the empty table to disk.
+        clock.advance(Duration::from_secs(25));
+        assert!(!client
+            .unregister("nonexistent.test", &Owner::new("other", "flush"))
+            .await
+            .unwrap());
+        assert!(client.list().await.unwrap().is_empty());
+
+        // Block durable route saves so re-registration fails transiently after NotFound.
+        let store = gateway._dir.path().join("routes.json");
+        let backup = gateway._dir.path().join("routes.json.bak");
+        fs::rename(&store, &backup).unwrap();
+        fs::create_dir(&store).unwrap();
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        ctrl.failed_register.notified().await;
+        assert!(client.list().await.unwrap().is_empty());
+
+        // Restore the route store and confirm the retained entry re-registers on the next tick.
+        fs::remove_dir(&store).unwrap();
+        fs::rename(&backup, &store).unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        loop {
+            let routes = client.list().await.unwrap();
+            if routes.len() == 1 && routes[0].route.name == "app.bazzite.test" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        stop.notify_one();
+        let _ = runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        proxy.abort();
         gateway.stop().await;
     }
 }
