@@ -149,7 +149,7 @@ fn storage_aliases_write_the_same_records() {
 }
 
 #[test]
-fn gateway_aliases_share_dispatch_and_argument_validation() {
+fn gateway_aliases_share_argument_validation() {
     let fixture = Fixture::new();
     for (old, new, args) in [
         ("serve", "start", &["--invalid"][..]),
@@ -157,7 +157,7 @@ fn gateway_aliases_share_dispatch_and_argument_validation() {
         ("register", "add", &["app.test"][..]),
         ("unregister", "remove", &["app.test"][..]),
     ] {
-        let run = |verb| fixture.json(&[&["gateway", verb][..], args].concat());
+        let run = |verb| fixture.run(&[&["gateway", verb][..], args].concat());
         let legacy = run(old);
         let canonical = run(new);
         assert_eq!(legacy.status.code(), Some(2));
@@ -191,18 +191,38 @@ fn machine_ids_and_names_address_the_same_operator_hold() {
         assert_eq!(status["data"]["machine_holds"], json!([]));
     }
 
-    // Older CLI versions could have written a hold under the literal ID.
-    barge::Barge::open_with(
+    let barge = barge::Barge::open_with(
         &fixture.state,
         barge::os::platform(),
         std::sync::Arc::new(barge::clock::SystemClock::new()),
     )
-    .unwrap()
-    .machine_hold("mid-1", None)
     .unwrap();
-    parse_document(&fixture.json(&["machine", "release", "mid-1"]));
+
+    // Seed the literal keys older clients could leave behind.
+    for (key, release) in [("mid-1", "pc"), ("pc", "mid-1")] {
+        barge.machine_hold(key, None).unwrap();
+        parse_document(&fixture.json(&["machine", "release", release]));
+        let status = parse_document(&fixture.json(&["run", "status"]));
+        assert_eq!(status["data"]["machine_holds"], json!([]));
+    }
+    for key in ["pc", "mid-1"] {
+        barge.machine_hold(key, None).unwrap();
+    }
+    parse_document(&fixture.json(&["machine", "release", "pc"]));
     let status = parse_document(&fixture.json(&["run", "status"]));
     assert_eq!(status["data"]["machine_holds"], json!([]));
+
+    // A registered name owns its key even when another machine has that ID.
+    let other = barge_machine::Machine::new("mid-1", "other.local", "00:11:22:33:44:ee").unwrap();
+    registry.add(other).unwrap();
+    barge.machine_hold("mid-1", None).unwrap();
+    barge.machine_hold("pc", None).unwrap();
+    parse_document(&fixture.json(&["machine", "release", "pc"]));
+    let status = parse_document(&fixture.json(&["run", "status"]));
+    assert_eq!(
+        status["data"]["machine_holds"],
+        json!([{"machine":"mid-1","reason":null}])
+    );
 }
 
 fn check_pair_decision_documents() {

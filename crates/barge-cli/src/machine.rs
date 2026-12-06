@@ -257,8 +257,9 @@ fn operator_hold<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, value_flags, &[])?;
     let selector = options.single(&format!("machine {command}"), "name")?;
     let registry = (env.discover)()?;
-    let registered = lookup_machine(&registry, &selector)?;
-    let name = registered.as_ref().map_or(selector.as_str(), Machine::name);
+    let machines = registry.list().map_err(machine_error)?;
+    let registered = lookup_machine(&machines, &selector)?;
+    let name = registered.map_or(selector.as_str(), Machine::name);
     let barge = Barge::open()?;
     if holding {
         let reason = options.get("reason");
@@ -272,11 +273,17 @@ fn operator_hold<S: DatagramSender, B: MdnsBrowser>(
             println!("held new runs on {name}");
         }
     } else {
-        // A hold written before name resolution may still use the supplied ID.
-        if name != selector {
-            barge.machine_release(&selector)?;
+        // Older versions could write under the ID. Clear both keys in one
+        // update, provided the ID still resolves to this same machine.
+        let legacy_id = registered.and_then(Machine::id).filter(|id| {
+            *id != name
+                && matches!(lookup_machine(&machines, id), Ok(Some(found)) if found.name() == name)
+        });
+        if let Some(id) = legacy_id {
+            barge.machine_release_many(&[name, id])?;
+        } else {
+            barge.machine_release(name)?;
         }
-        barge.machine_release(name)?;
         if json {
             document(
                 "barge.machine-released/1",
@@ -290,17 +297,18 @@ fn operator_hold<S: DatagramSender, B: MdnsBrowser>(
 }
 
 pub(crate) fn find_machine(registry: &Registry, selector: &str) -> Result<Machine> {
-    lookup_machine(registry, selector)?
+    let machines = registry.list().map_err(machine_error)?;
+    lookup_machine(&machines, selector)?
+        .cloned()
         .ok_or_else(|| Error::not_found(format!("machine {selector:?} is not registered")))
 }
 
-fn lookup_machine(registry: &Registry, selector: &str) -> Result<Option<Machine>> {
-    let machines = registry.list().map_err(machine_error)?;
+fn lookup_machine<'a>(machines: &'a [Machine], selector: &str) -> Result<Option<&'a Machine>> {
     if let Some(machine) = machines.iter().find(|machine| machine.name() == selector) {
-        return Ok(Some(machine.clone()));
+        return Ok(Some(machine));
     }
     let mut ids = machines
-        .into_iter()
+        .iter()
         .filter(|machine| machine.id() == Some(selector));
     let machine = ids.next();
     if ids.next().is_some() {

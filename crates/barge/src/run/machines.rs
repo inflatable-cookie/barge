@@ -123,21 +123,33 @@ impl Barge {
 
     /// Allow new leases on this machine. Releasing an absent hold succeeds.
     pub fn machine_release(&self, machine: &str) -> Result<()> {
-        validate_machine(machine)?;
+        self.machine_release_many(&[machine])
+    }
+
+    /// Clear the operator holds for several keys in one state update.
+    pub fn machine_release_many(&self, machines: &[&str]) -> Result<()> {
+        for machine in machines {
+            validate_machine(machine)?;
+        }
         self.core.ensure_writable()?;
         let _lock = self.core.state.lock()?;
         let state = self.state_dir();
         let mut records = MachineState::read(state)?;
-        let Some(record) = records.machines.get_mut(machine) else {
-            return Ok(());
-        };
-        if record.hold.take().is_none() {
-            return Ok(());
+        let mut changed = false;
+        for machine in machines {
+            if let Some(record) = records.machines.get_mut(*machine) {
+                if record.hold.take().is_some() {
+                    changed = true;
+                    if record.slots.is_empty() {
+                        records.machines.remove(*machine);
+                    }
+                }
+            }
         }
-        if record.slots.is_empty() {
-            records.machines.remove(machine);
+        if changed {
+            records.write(state)?;
         }
-        records.write(state)
+        Ok(())
     }
 
     /// Return the slot after the consumer has stopped its work. Repeating a

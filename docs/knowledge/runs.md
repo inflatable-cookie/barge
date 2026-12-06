@@ -304,8 +304,8 @@ placement skips it when `when_user_active` is `skip`; an already running run
 continues. An operator hold blocks new leases only on the initiating account.
 `barge machine hold <name> [--reason TEXT]` blocks new leases for the initiating
 account and lets current leases finish. `barge machine release <name>` clears
-the operator hold. Both commands also accept the machine's ID. Use the ID to
-clear a hold that was recorded under that ID by an older CLI.
+the operator hold. Both commands also accept the machine's ID. Release also
+clears an older hold keyed by an ID that still resolves to that machine.
 `barge run status` shows the account's leases and holds.
 
 ## Local container leases
