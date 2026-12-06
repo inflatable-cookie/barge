@@ -25,6 +25,7 @@ const emptyStorage: StorageOverview = {
   volumes: [],
   ram_volumes: [],
   scratch: [],
+  housekeeping: { last_run: null, error: null },
 };
 
 const emptyWork: WorkSnapshot = {
@@ -191,6 +192,7 @@ describe("Storage", () => {
           },
         ],
         scratch: [],
+        housekeeping: { last_run: null, error: null },
       }),
       doctorStatus: async () => ({
         observation: {
@@ -265,6 +267,52 @@ describe("Storage", () => {
     expect(await screen.findByText("6 s ago")).toBeInTheDocument();
     await refresh();
     expect(await screen.findByText("now")).toBeInTheDocument();
+  });
+
+  it("shows housekeeping quietly when healthy and prominently on failure", async () => {
+    const healthy = createApi({
+      storageOverview: async () => ({
+        ...emptyStorage,
+        volumes: [stash],
+        housekeeping: {
+          last_run: {
+            finished_unix_ms: Date.now() - 120_000,
+            reclaimed_bytes: 64 * MIB,
+            reclaimed_entries: 2,
+            complete: true,
+            error: null,
+          },
+          error: null,
+        },
+      }),
+    });
+    const first = render(App, { props: { api: healthy, initialView: "storage" } });
+    expect(await screen.findByText(/Housekeeping/)).toHaveTextContent(
+      /Reclaimed 64\.0 MiB \(2 entries\)/,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    first.unmount();
+
+    const failed = createApi({
+      storageOverview: async () => ({
+        ...emptyStorage,
+        volumes: [stash],
+        housekeeping: {
+          last_run: {
+            finished_unix_ms: Date.now() - 60_000,
+            reclaimed_bytes: 0,
+            reclaimed_entries: 0,
+            complete: false,
+            error: "permission denied in .trash",
+          },
+          error: null,
+        },
+      }),
+    });
+    render(App, { props: { api: failed, initialView: "storage" } });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Housekeeping failed");
+    expect(alert).toHaveTextContent("permission denied in .trash");
   });
 });
 

@@ -11,6 +11,7 @@
   import { itemSelection } from "./selection.svelte";
   import DetailFact from "./DetailFact.svelte";
   import ItemDetail from "./ItemDetail.svelte";
+  import ObservedAge from "./ObservedAge.svelte";
   import OverviewGroup from "./OverviewGroup.svelte";
   import OverviewHeader from "./OverviewHeader.svelte";
   import OverviewRow from "./OverviewRow.svelte";
@@ -43,6 +44,11 @@
   let volumes = $derived(storage.data?.volumes ?? []);
   let ramVolumes = $derived(storage.data?.ram_volumes ?? []);
   let scratch = $derived(measured ?? storage.data?.scratch ?? []);
+  let housekeeping = $derived(storage.data?.housekeeping ?? null);
+  let housekeepingRun = $derived(housekeeping?.last_run ?? null);
+  let housekeepingFailure = $derived(
+    housekeeping?.error ?? housekeepingRun?.error ?? null,
+  );
   let primary = $derived(volumes.length ? volumes : ramVolumes);
   let totalFree = $derived(
     primary.reduce((sum, volume) => sum + (volume.free_bytes ?? 0), 0),
@@ -253,6 +259,24 @@
     onRetry={() => void readStorage()}
   />
 {/if}
+{#if housekeepingFailure}
+  <div class="read-issue housekeeping-failure" role="alert">
+    <div class="issue-heading">
+      <StatusIndicator status="danger" label="Housekeeping failed" />
+      {#if housekeepingRun}
+        <span class="muted">
+          <ObservedAge at={housekeepingRun.finished_unix_ms} {now} />
+          {#if housekeepingRun.reclaimed_entries > 0}
+            · Reclaimed <span class="tabular"
+              >{formatBytes(housekeepingRun.reclaimed_bytes)}</span
+            >
+          {/if}
+        </span>
+      {/if}
+    </div>
+    <p class="housekeeping-error">{housekeepingFailure}</p>
+  </div>
+{/if}
 
 {#if hasFree || worst || findings > 0}
   <div class="overview-summary">
@@ -358,6 +382,24 @@
       </ul>
     </OverviewGroup>
   {/if}
+{/if}
+{#if storage.data && !housekeepingFailure}
+  <p class="muted housekeeping-line">
+    {#if housekeepingRun}
+      Housekeeping · <ObservedAge at={housekeepingRun.finished_unix_ms} {now} /> ·
+      Reclaimed <span class="tabular"
+        >{formatBytes(housekeepingRun.reclaimed_bytes)}</span
+      >
+      {#if housekeepingRun.reclaimed_entries > 0}
+        ({countLabel(housekeepingRun.reclaimed_entries, "entry", "entries")})
+      {/if}
+      {#if !housekeepingRun.complete}
+        · Paused at time limit
+      {/if}
+    {:else}
+      Housekeeping · Not yet run
+    {/if}
+  </p>
 {/if}
 
 {#snippet capacity(
@@ -522,5 +564,17 @@
     justify-content: space-between;
     gap: 6px;
     font-size: 12px;
+  }
+  .housekeeping-line {
+    font-size: 12px;
+  }
+  .housekeeping-failure {
+    margin-bottom: 14px;
+  }
+  .housekeeping-error {
+    margin: 6px 0 0;
+    font-size: 13px;
+    color: var(--poodle-color-text-primary);
+    overflow-wrap: anywhere;
   }
 </style>

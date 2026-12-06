@@ -33,10 +33,24 @@ export interface ScratchProjectView {
   unavailable: string | null;
 }
 
+interface MaintainRunView {
+  finished_unix_ms: number;
+  reclaimed_bytes: number;
+  reclaimed_entries: number;
+  complete: boolean;
+  error: string | null;
+}
+
+interface HousekeepingView {
+  last_run: MaintainRunView | null;
+  error: string | null;
+}
+
 export interface StorageOverview {
   volumes: Array<DiskVolumeView>;
   ram_volumes: Array<RamVolumeView>;
   scratch: Array<ScratchProjectView>;
+  housekeeping: HousekeepingView;
 }
 
 interface DoctorFinding {

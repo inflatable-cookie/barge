@@ -88,6 +88,30 @@ or free space is below the reserve. A run that fills its disk receives the
 filesystem's normal `ENOSPC` error. Use `scratch sweep --volume <name>`
 to sweep either location directly.
 
+### Housekeeping
+
+`barge maintain` runs one idempotent pass over every registered volume (including
+an attached RAM volume, without mounting an absent one). It sweeps expired idle
+scratch roots and reaps leftover entries in Barge area `.trash/` folders,
+respecting holds, pins and ownership markers identically to `scratch sweep` and
+`evict`. It never deletes inside folders owned by other tools.
+
+To avoid stalling interactive builds or walking unbounded trees, `maintain`
+lowers disk I/O priority (`setiopolicy_np` `IOPOL_THROTTLE` on macOS, `ioprio`
+on Linux) and bounds each run in time (default 5 minutes, override with
+`--budget`). When a pass hits its time bound, it saves a cursor in
+`maintain.json` and resumes from that point on the next run. Each real run
+records its finish time, reclaimed bytes and entries, completion flag and any
+failure in `maintain.json` — a Barge-only state file outside the shared files.
+`barge status` shows one Housekeeping line in Storage, and the app's Storage
+view shows a quiet line that turns prominent only on failure. `--dry-run`
+previews what would be reclaimed without deleting anything, mounting RAM, or
+recording a run.
+
+Operators opt into hourly background runs once with `barge maintain install`
+and remove them with `barge maintain uninstall`; upgrades never install timers
+automatically. See [the housekeeping schedule guide](../install-maintain.md).
+
 `volume remove <name>` forgets a volume and the area declarations that name it.
 It never leaves a record pointing at a volume that is gone: an area record left
 behind made `volume list` and `status` refuse the whole account on 2026-12-06.

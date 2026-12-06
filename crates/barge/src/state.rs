@@ -15,12 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::area::{AreaKey, AreaRecord, AREA_SCHEMA};
 use crate::error::{Error, Result};
 use crate::hold::Mode;
+use crate::maintain::{MaintainState, MAINTAIN_STATE_SCHEMA};
 use crate::volume::{VolumeSpec, VOLUMES_SCHEMA};
 
 /// The state lock's file name inside the account state directory.
 const LOCK_NAME: &str = "lock";
+/// The lock file used to serialize background maintenance runs.
+const MAINTAIN_LOCK_NAME: &str = "maintain.lock";
 /// The file that lists registered volumes.
 const VOLUMES_NAME: &str = "volumes.json";
+/// The file that records the last maintenance run and resume cursor.
+const MAINTAIN_NAME: &str = "maintain.json";
 /// The folder holding one file per declared area.
 const AREAS_DIR: &str = "areas";
 
@@ -99,6 +104,10 @@ impl StateDir {
         self.root.join(VOLUMES_NAME)
     }
 
+    fn maintain_path(&self) -> PathBuf {
+        self.root.join(MAINTAIN_NAME)
+    }
+
     fn areas_dir(&self) -> PathBuf {
         self.root.join(AREAS_DIR)
     }
@@ -117,6 +126,51 @@ impl StateDir {
         let file = StateLock::open(&self.root)?;
         let acquired = crate::os::flock(&file, Mode::Exclusive, false)?;
         Ok(acquired.then_some(StateLock { _file: file }))
+    }
+
+    /// Try the maintenance lock without waiting for another run.
+    pub(crate) fn try_maintain_lock(&self) -> Result<Option<StateLock>> {
+        let file = crate::os::open_lock(
+            &self.root.join(MAINTAIN_LOCK_NAME),
+            "cannot open the maintenance lock",
+        )?;
+        let acquired = crate::os::flock(&file, Mode::Exclusive, false)?;
+        Ok(acquired.then_some(StateLock { _file: file }))
+    }
+
+    /// Read `maintain.json`. A missing file means maintenance has not run yet.
+    pub(crate) fn read_maintain_state(&self) -> Result<Option<MaintainState>> {
+        let path = self.maintain_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(Error::io("cannot read", &path, &source)),
+        };
+        let state: MaintainState = serde_json::from_slice(&bytes).map_err(|source| {
+            Error::unknown_state(format!("cannot parse {}: {source}", path.display()))
+        })?;
+        if state.schema != MAINTAIN_STATE_SCHEMA {
+            return Err(Error::unknown_state(format!(
+                "{} has schema {}, not {MAINTAIN_STATE_SCHEMA}",
+                path.display(),
+                state.schema
+            )));
+        }
+        Ok(Some(state))
+    }
+
+    /// Publish `maintain.json` by atomic rename.
+    pub(crate) fn write_maintain_state(&self, state: &MaintainState) -> Result<()> {
+        if state.schema != MAINTAIN_STATE_SCHEMA {
+            return Err(Error::unknown_state(format!(
+                "refusing to publish maintain schema {}, not {MAINTAIN_STATE_SCHEMA}",
+                state.schema
+            )));
+        }
+        let bytes = serde_json::to_vec_pretty(state).map_err(|source| {
+            Error::unknown_state(format!("cannot encode maintain state: {source}"))
+        })?;
+        publish(&self.maintain_path(), &bytes)
     }
 
     /// Take the account lock for a snapshot without creating any files.

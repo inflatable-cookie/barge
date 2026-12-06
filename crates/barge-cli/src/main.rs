@@ -21,6 +21,7 @@ mod human;
 mod init;
 mod layout;
 mod machine;
+mod maintain;
 mod move_resource;
 mod output;
 mod prune;
@@ -171,6 +172,10 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
         }
         "scratch" => {
             scratch::scratch(rest, json)?;
+            ExitCode::SUCCESS
+        }
+        "maintain" => {
+            maintain::maintain(rest, json)?;
             ExitCode::SUCCESS
         }
         "machine" => {

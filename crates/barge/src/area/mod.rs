@@ -773,39 +773,57 @@ impl Area {
             if info.expires_unix_ms.is_none_or(|expires| expires > now) {
                 continue;
             }
-            if !info.idle_and_unpinned() {
-                report.kept.push(SkippedRoot {
-                    path: info.path,
-                    reason: "held or pinned".to_string(),
-                });
-                continue;
-            }
-            match self.evict_listed(&info) {
-                Ok(eviction) if eviction.deleted => report.deleted.push(SweptRoot {
-                    path: eviction.trash_path,
-                    bytes: eviction.bytes,
-                }),
-                Ok(eviction) => report.kept.push(SkippedRoot {
-                    path: eviction.trash_path,
-                    reason: eviction
-                        .kept_reason
-                        .unwrap_or_else(|| "trash retained".into()),
-                }),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        crate::ErrorKind::Refused | crate::ErrorKind::NotFound
-                    ) =>
-                {
-                    report.kept.push(SkippedRoot {
-                        path: info.path,
-                        reason: error.message().to_string(),
-                    })
-                }
-                Err(error) => return Err(error),
-            }
+            self.evict_expired_root(info, false, &mut report)?;
         }
         Ok(report)
+    }
+
+    pub(crate) fn evict_expired_root(
+        &self,
+        info: RootInfo,
+        dry_run: bool,
+        report: &mut SweepReport,
+    ) -> Result<()> {
+        if !info.idle_and_unpinned() {
+            report.kept.push(SkippedRoot {
+                path: info.path,
+                reason: "held or pinned".to_string(),
+            });
+            return Ok(());
+        }
+        if dry_run {
+            let bytes = tree_bytes(&info.path).bytes;
+            report.deleted.push(SweptRoot {
+                path: info.path,
+                bytes,
+            });
+            return Ok(());
+        }
+        match self.evict_listed(&info) {
+            Ok(eviction) if eviction.deleted => report.deleted.push(SweptRoot {
+                path: eviction.trash_path,
+                bytes: eviction.bytes,
+            }),
+            Ok(eviction) => report.kept.push(SkippedRoot {
+                path: eviction.trash_path,
+                reason: eviction
+                    .kept_reason
+                    .unwrap_or_else(|| "trash retained".into()),
+            }),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    crate::ErrorKind::Refused | crate::ErrorKind::NotFound
+                ) =>
+            {
+                report.kept.push(SkippedRoot {
+                    path: info.path,
+                    reason: error.message().to_string(),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     /// This area's line in the status document.
