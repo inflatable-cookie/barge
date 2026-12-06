@@ -736,8 +736,10 @@ forwarding on `localhost`. When no gateway
 host answers, only localhost URLs are printed. Pass `--no-names` to disable
 gateway registration.
 
-The forward exits with a reason on Ctrl-C or when the service stops, removing
-every route it registered before exit. Ctrl-C
+The forward exits with a reason on Ctrl-C or when the service stops,
+unregistering its claims before exit (or retaining the route lock and retrying
+until removal is confirmed or the lease expires if the gateway host is
+unavailable). Ctrl-C
 closes the local listeners and their connections. The service keeps its lease.
 Add `--renew` to either forwarding command to renew the current lease halfway
 through each term while forwarding. The daemon closes every tunnel when the

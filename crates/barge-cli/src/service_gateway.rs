@@ -21,6 +21,7 @@ const SAME_OWNER_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 struct RegisteredRoute {
     name: String,
     upstream: String,
+    expires_at: Instant,
     // Kept open until after `unregister_all` completes so concurrent forwards
     // of the same service cannot overwrite or delete this claim.
     _lock: File,
@@ -29,6 +30,7 @@ struct RegisteredRoute {
 #[derive(Debug)]
 struct CleanupRoute {
     name: String,
+    expires_at: Instant,
     _lock: File,
 }
 
@@ -143,6 +145,7 @@ impl GatewaySession {
                     registered.push(RegisteredRoute {
                         name: route_name,
                         upstream,
+                        expires_at: Instant::now() + lease,
                         _lock: lock,
                     });
                 }
@@ -153,6 +156,7 @@ impl GatewaySession {
                             registered.push(RegisteredRoute {
                                 name: route_name,
                                 upstream,
+                                expires_at: Instant::now() + lease,
                                 _lock: lock,
                             });
                         }
@@ -164,6 +168,7 @@ impl GatewaySession {
                             if !try_unregister(&mut client, &route_name, &owner, false).await {
                                 cleanup_only.push(CleanupRoute {
                                     name: route_name,
+                                    expires_at: Instant::now() + lease,
                                     _lock: lock,
                                 });
                             }
@@ -228,6 +233,7 @@ impl GatewaySession {
             let upstream = self.routes[index].upstream.clone();
             match self.client.renew(&name, &self.owner, self.lease).await {
                 Ok(_) => {
+                    self.routes[index].expires_at = Instant::now() + self.lease;
                     index += 1;
                 }
                 Err(GatewayError::Conflict { .. }) => {
@@ -240,6 +246,7 @@ impl GatewaySession {
                     fresh.lease = Some(self.lease);
                     match self.client.register(fresh).await {
                         Ok(_) => {
+                            self.routes[index].expires_at = Instant::now() + self.lease;
                             index += 1;
                         }
                         Err(GatewayError::Conflict { .. }) => {
@@ -247,12 +254,18 @@ impl GatewaySession {
                             self.routes.remove(index);
                         }
                         Err(error) => {
+                            if is_ambiguous_register_error(&error) && !is_no_host(&error) {
+                                self.routes[index].expires_at = Instant::now() + self.lease;
+                            }
                             eprintln!("barge: gateway re-registration for {name} failed: {error}");
                             index += 1;
                         }
                     }
                 }
                 Err(error) => {
+                    if is_ambiguous_register_error(&error) && !is_no_host(&error) {
+                        self.routes[index].expires_at = Instant::now() + self.lease;
+                    }
                     eprintln!("barge: gateway renewal for {name} failed: {error}");
                     index += 1;
                 }
@@ -261,24 +274,55 @@ impl GatewaySession {
     }
 
     async fn cleanup_once(&mut self) {
-        let mut index = 0;
-        while index < self.cleanup_only.len() {
-            let name = self.cleanup_only[index].name.clone();
-            if try_unregister(&mut self.client, &name, &self.owner, false).await {
-                self.cleanup_only.remove(index);
-            } else {
-                index += 1;
-            }
-        }
+        retry_cleanup_claims(&mut self.client, &self.owner, &mut self.cleanup_only, false).await;
+        let now = Instant::now();
+        self.cleanup_only.retain(|claim| now < claim.expires_at);
     }
 
-    /// Remove every registered route on exit.
+    /// Remove every active and uncertain claim before exiting, retrying under
+    /// lock while a host is unavailable until removal is confirmed or the
+    /// claim's lease expires so a restarted host cannot restore it.
     pub(crate) async fn unregister_all(mut self) {
-        for route in &self.routes {
-            try_unregister(&mut self.client, &route.name, &self.owner, false).await;
+        let mut pending: Vec<CleanupRoute> = self
+            .routes
+            .drain(..)
+            .map(|route| CleanupRoute {
+                name: route.name,
+                expires_at: route.expires_at,
+                _lock: route._lock,
+            })
+            .chain(self.cleanup_only.drain(..))
+            .collect();
+
+        retry_cleanup_claims(&mut self.client, &self.owner, &mut pending, false).await;
+        let now = Instant::now();
+        pending.retain(|claim| now < claim.expires_at);
+        if pending.is_empty() {
+            return;
         }
-        for route in &self.cleanup_only {
-            try_unregister(&mut self.client, &route.name, &self.owner, true).await;
+
+        eprintln!(
+            "barge: gateway unavailable on stop; keeping {} route lock(s) until removal or lease expiry",
+            pending.len()
+        );
+        let retry_step =
+            ((self.lease / 2).max(Duration::from_millis(1))).min(Duration::from_secs(1));
+        let mut ticker = interval_at(Instant::now() + retry_step, retry_step);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        while !pending.is_empty() {
+            let now = Instant::now();
+            pending.retain(|claim| now < claim.expires_at);
+            let Some(next_expiry) = pending.iter().map(|claim| claim.expires_at).min() else {
+                break;
+            };
+            tokio::select! {
+                _ = ticker.tick() => {
+                    retry_cleanup_claims(&mut self.client, &self.owner, &mut pending, false).await;
+                }
+                () = tokio::time::sleep_until(next_expiry) => {
+                    retry_cleanup_claims(&mut self.client, &self.owner, &mut pending, false).await;
+                }
+            }
         }
     }
 }
@@ -315,6 +359,23 @@ async fn reconcile_route(
             }
         }
         Err(_) => Reconciled::Unknown,
+    }
+}
+
+async fn retry_cleanup_claims(
+    client: &mut Client,
+    owner: &Owner,
+    claims: &mut Vec<CleanupRoute>,
+    warn_no_host: bool,
+) {
+    let mut index = 0;
+    while index < claims.len() {
+        let name = claims[index].name.clone();
+        if try_unregister(client, &name, owner, warn_no_host).await {
+            claims.remove(index);
+        } else {
+            index += 1;
+        }
     }
 }
 
@@ -2115,6 +2176,68 @@ mod tests {
             .is_some());
 
         harness.proxy.abort();
+        gateway2.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_host_unavailable_retains_lock_until_host_restarts_and_cleans_up() {
+        let mut harness =
+            setup_committed_register_with_unavailable_host("svc-stop-while-unavail").await;
+
+        // Stop the forward while the host is still unavailable. Cleanup must keep the
+        // uncertain claim and its route lock alive rather than exiting immediately.
+        harness.stop.notify_one();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(!harness.runner.is_finished());
+        assert!(acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        // Only now restart the host; it reloads the unexpired route from routes.json,
+        // and the still-waiting exit cleanup removes it and releases the lock.
+        let gateway2 = restart_host_and_proxy(&mut harness).await;
+        let mut client = gateway2.client().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let _ = harness.runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+        assert!(acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_some());
+
+        harness.proxy.abort();
+        gateway2.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_while_host_unavailable_releases_claim_once_lease_expires() {
+        let harness =
+            setup_committed_register_with_unavailable_host("svc-stop-lease-expires").await;
+
+        harness.stop.notify_one();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(!harness.runner.is_finished());
+        assert!(acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        // Once the lease has expired on both host and forward clocks, a restarted host
+        // can no longer restore the claim, so exit cleanup finishes and frees the lock.
+        harness.clock.advance(Duration::from_secs(25));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let _ = harness.runner.await.unwrap();
+        assert!(acquire_route_lock(&harness.proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_some());
+
+        let gateway2 = PrivateGateway::start_in(
+            harness.gateway_dir.path(),
+            vec!["test"],
+            Some(harness.clock.clone()),
+        )
+        .await;
+        assert!(gateway2.client().await.list().await.unwrap().is_empty());
         gateway2.stop().await;
     }
 }
