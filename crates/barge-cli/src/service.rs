@@ -18,7 +18,7 @@ use barge_machine::{
 use serde_json::json;
 
 use crate::args::Options;
-use crate::machine::machine_error;
+use crate::machine::{find_machine, machine_error};
 use crate::output::document;
 use crate::run::write_event;
 use crate::service_gateway::{GatewaySession, GATEWAY_ROUTE_LEASE};
@@ -56,7 +56,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
                     list.max_services
                 );
                 for status in &list.services {
-                    show_status(status, false)?;
+                    show_status(status, false, None)?;
                 }
                 Ok(())
             }
@@ -71,21 +71,21 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
             let (_, link) = machine_link(&registry, machine)?;
             match verb.as_str() {
                 "logs" => logs(&link, id, options.flag("follow"), json),
-                "stop" => show_status(&stop(&link, id)?, json),
+                "stop" => show_status(&stop(&link, id)?, json, Some("stopped")),
                 "renew" => {
                     let ttl = options.get("ttl").as_deref().map(parse_ttl).transpose()?;
                     let status = link
                         .run(|client| client.service_renew(id, ttl))
                         .map_err(machine_error)?
                         .value;
-                    show_status(&status, json)
+                    show_status(&status, json, Some("renewed"))
                 }
                 _ => {
                     let status = link
                         .run(|client| client.service_status(id))
                         .map_err(machine_error)?
                         .value;
-                    show_status(&status, json)
+                    show_status(&status, json, None)
                 }
             }
         }
@@ -94,7 +94,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
 }
 
 fn machine_link(registry: &Registry, name: &str) -> Result<(String, MachineLink)> {
-    let machine = registry.get(name).map_err(machine_error)?;
+    let machine = find_machine(registry, name)?;
     let credentials = registry
         .credentials(machine.name())
         .map_err(machine_error)?;
@@ -166,9 +166,10 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
         Some(name) => name,
         None => default_service_name(&request.owner),
     };
+    let machine = find_machine(registry, &machine)?;
     let status = start_service_named(
         registry,
-        &machine,
+        machine.name(),
         &request,
         ttl,
         ports,
@@ -187,7 +188,7 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
                 )
             })
             .collect();
-        let (machine_name, link) = machine_link(registry, &machine)?;
+        let (machine_name, link) = machine_link(registry, machine.name())?;
         return run_forward(
             link,
             &machine_name,
@@ -199,7 +200,7 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
             json,
         );
     }
-    show_status(&status, json)
+    show_status(&status, json, Some("started"))
 }
 
 fn default_service_name(owner: &RunOwner) -> String {
@@ -414,7 +415,7 @@ fn default_request() -> Result<RunRequest> {
 }
 
 fn parse_ttl(text: &str) -> Result<u64> {
-    crate::args::parse_duration_seconds("ttl", text)
+    Ok(crate::args::positive_duration("ttl", text)?.as_secs())
 }
 
 fn parse_port(text: &str) -> Result<ServicePort> {
@@ -462,7 +463,7 @@ fn stop(link: &MachineLink, id: &str) -> Result<ServiceStatus> {
     Ok(status)
 }
 
-fn show_status(status: &ServiceStatus, json: bool) -> Result<()> {
+fn show_status(status: &ServiceStatus, json: bool, action: Option<&str>) -> Result<()> {
     if json {
         let mut fields = vec![("id", json!(status.id))];
         if let Some(name) = &status.name {
@@ -480,17 +481,23 @@ fn show_status(status: &ServiceStatus, json: bool) -> Result<()> {
         ]);
         return document("barge.service-status/1", fields);
     }
-    if let Some(name) = &status.name {
-        println!(
-            "{}  {name}  {:?}  lease until {}",
-            status.id, status.phase, status.lease_until_unix_ms
-        );
-    } else {
-        println!(
-            "{}  {:?}  lease until {}",
-            status.id, status.phase, status.lease_until_unix_ms
-        );
+    let phase = match status.phase {
+        ServicePhase::Starting => "starting",
+        ServicePhase::Running => "running",
+        ServicePhase::Stopping => "stopping",
+        ServicePhase::Finished => "finished",
+        ServicePhase::Unknown => "unknown",
+    };
+    if let Some(action) = action {
+        print!("{action} service ");
     }
+    if let Some(name) = &status.name {
+        print!("{name} ");
+    }
+    println!(
+        "{}  {phase}  lease until {}",
+        status.id, status.lease_until_unix_ms
+    );
     if let Some(count) = status.active_tunnels {
         println!("  {count} active tunnels");
     }

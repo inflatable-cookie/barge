@@ -76,8 +76,8 @@ second default otherwise. Set it when registering or editing a machine:
 ```sh
 barge machine add --name barge-display --hostname localhost \
   --wake-command '["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]' \
-  --wake-timeout 150
-barge machine set barge-display --wake-timeout 150
+  --wake-timeout 150s
+barge machine set barge-display --wake-timeout 150s
 ```
 
 The registry stores it as `wake_timeout_s: integer?`, and
@@ -85,7 +85,16 @@ The registry stores it as `wake_timeout_s: integer?`, and
 
 ## VM stop commands
 
-A machine may set `stop_command` to a JSON argv array and `idle_stop_s` to 60–86400 seconds. The interval is ignored without a stop command. Set these with `barge machine set NAME --stop-command '["tart","stop","NAME"]' --idle-stop-s 3600`; clear them with `--clear-stop-command` and `--clear-idle-stop`. `barge machine stop NAME` runs the command on demand. Commands run directly, with only PATH and HOME, and must finish within 30 seconds.
+A machine may set `stop_command` to a JSON argv array and `idle_stop_s` to
+60–86,400 seconds. The interval is ignored without a stop command.
+
+```sh
+barge machine set barge-display --stop-command '["tart","stop","barge-display"]' --idle-stop 1h
+```
+
+Clear the fields with `--clear-stop-command` and `--clear-idle-stop`.
+`barge machine stop <name>` runs the command on demand. Commands run directly
+with only PATH and HOME and must finish within 30 seconds.
 
 The app uses best-effort host-side idle detection: it counts continuously observed idle time while a machine is reachable and awake, with no reported active runs, post-run keep-awake window, pending action, or manual presence override or hold. Busy or unreachable observations reset the timer. Immediately before stopping, the app polls again and abandons the stop if the machine is busy or unreachable. This is not atomic: a run can start after the check. Older daemons omit the active run count, so an active run may be undetectable even during the check; their other reported safeguards still apply. A failed stop is retried no more than once per minute. Automatic stopping only runs while the app is running.
 
@@ -98,12 +107,12 @@ without removing and re-pairing the machine:
 barge machine set barge-display \
   --wake-command '["/opt/homebrew/bin/tart","run","--no-graphics","barge-display"]'
 barge machine set barge-display --hostname 192.0.2.30 --mac 00:11:22:33:44:55
-barge machine set barge-display --no-wake-command
+barge machine set barge-display --clear-wake-command
 ```
 
 The command accepts `--hostname`, `--mac`, `--tailscale-name`,
-`--wake-timeout SECONDS` or `--no-wake-timeout`, and either
-`--wake-command '<json argv>'` or `--no-wake-command`. Only supplied fields
+`--wake-timeout DUR` or `--clear-wake-timeout`, and either
+`--wake-command '<json argv>'` or `--clear-wake-command`. Only supplied fields
 change. Pairing credentials stay in place. The resulting record must have a MAC
 address or a wake command; clearing the only wake method is refused.
 
@@ -360,12 +369,13 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 
 ### Client presence holds
 
-A presence hold makes the machine report its user as active to every client;
-an operator hold blocks new leases only on the initiating account
-([runs](runs.md#machine-leases)). `barge machine presence hold <machine>
-[--for 3m] [--reason TEXT]` sets or refreshes this client's hold (default three
-minutes); `barge machine presence release <machine>` releases it. `machine
-status` shows the live hold with the latest expiry. Holds are in memory, are
+A presence hold makes the machine report its user as active to every client.
+An operator hold blocks new leases only on the initiating account
+([runs](runs.md#machine-leases)). `barge machine presence active <name>
+[--for 3m] [--reason TEXT]` sets or refreshes this client's hold, which defaults
+to three minutes. `barge machine presence auto <name> --client-only` clears
+it for the calling client. `machine status` shows the live hold with the latest
+expiry. Holds are in memory, are
 independent per authenticated client, and disappear on daemon restart. A locked
 or idle desktop does not clear them. They affect activity reporting only: they
 neither change power nor cancel an already running run.
@@ -398,17 +408,16 @@ input.
 
 ### Allow runs while active
 
-`barge machine presence allow <machine> [--ttl 30m]` temporarily lets remote
+`barge machine presence allow-runs <name> [--for 30m]` temporarily lets remote
 runs through the presence check while you use the desktop, including through
-Moonlight. The TTL defaults to 30 minutes and accepts 60–86,400 seconds as
-whole seconds, seconds with an `s` suffix, or minutes with an `m` suffix.
-`barge machine presence auto <machine>` restores automatic presence immediately.
+Moonlight. The duration defaults to 30 minutes and ranges from `1m` to `24h`.
+`barge machine presence auto <name>` clears the allow-runs override immediately.
 `barge machine status` shows the active override and its expiry.
 
 The override is machine-wide and lives in daemon memory until it expires,
-is cleared, or the daemon restarts. A new `allow` replaces its deadline. A
-client presence hold cancels the override when set, and any live hold makes
-`allow` fail with HTTP 409 (`presence_held`). Releasing or expiring a hold
+is cleared, or the daemon restarts. A new `allow-runs` replaces its deadline.
+A client presence hold cancels the override when set, and any live hold
+makes `allow-runs` fail with HTTP 409 (`presence_held`). Releasing or expiring a hold
 returns to automatic presence. `auto` leaves client holds in effect.
 
 Both endpoints use the same authentication as presence holds.
@@ -980,10 +989,12 @@ the PC, not a terminal):
   the code and Approve and Deny actions, through the session's
   `org.freedesktop.Notifications` service (no-op when absent). It already runs
   as a user unit in that session.
-- **From any paired client,** such as the Mac app, with the same code and
-  buttons, for when the PC is in another room.
-- `barged pair --approve` in a terminal stays as the fallback when no UI is
-  running.
+- **From a paired client on the LAN**, use the Mac app or run
+  `barge machine approve <name> [request]` or `barge machine deny <name> [request]`.
+  Omit the request ID to see pending requests and their verification codes.
+  Check the code against the requesting client before entering its ID.
+- **On the daemon host**, `barged pair --approve` uses the loopback listener and
+  can approve the first client.
 
 - `barge machine clients <name>` (`GET /v1/clients`) and the app's details
   dialog list a machine's paired clients and can revoke one (`barge machine

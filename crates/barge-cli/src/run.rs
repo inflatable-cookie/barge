@@ -16,10 +16,17 @@ use serde_json::json;
 
 use crate::machine::machine_error;
 use crate::output::document;
+use crate::usage::known_command;
 
 pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     let (flags, arguments) = take_flags(arguments)?;
-    match arguments.as_slice() {
+    let path = ["run", arguments.first().map_or("", String::as_str)];
+    let public_args = if known_command(&path) {
+        arguments.as_slice()
+    } else {
+        &[]
+    };
+    match public_args {
         [command] if command == "resolve" => resolve(json, flags),
         [command] if command == "remote" => remote(json, flags),
         [command] if command == "targets" && flags.platform.is_none() && flags.cwd.is_none() => {
@@ -31,7 +38,10 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
         _ if flags.cwd.is_some() => {
             Err(Error::usage("--cwd applies to run resolve and run remote"))
         }
-        [command, reference] if command == "log" && !json => log(reference),
+        [command, _] if command == "log" && json => {
+            Err(Error::usage("run log does not support --json"))
+        }
+        [command, reference] if command == "log" => log(reference),
         [command, reference, path, dest] if command == "output" => {
             output(reference, path, dest, json)
         }

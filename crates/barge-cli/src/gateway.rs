@@ -40,7 +40,8 @@ pub(crate) fn gateway(args: &[String], json: bool) -> Result<()> {
 async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
     match command {
         "install" | "uninstall" => install::run(command == "install", rest, json).await,
-        "serve" if !json => {
+        "start" if json => Err(Error::usage("gateway start does not support --json")),
+        "start" => {
             let mut replace = false;
             let mut high_ports = false;
             for flag in rest {
@@ -52,7 +53,7 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             }
             serve(replace, high_ports).await
         }
-        "stop" | "down" if rest.is_empty() => stop(json).await,
+        "stop" if rest.is_empty() => stop(json).await,
         "status" if rest.is_empty() => {
             let status = client().await?.status().await.map_err(gateway_error)?;
             if json {
@@ -94,7 +95,7 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             let dry_run = options.flag("dry-run");
             import::run(Path::new(file), dry_run, json, || Ok(paths()?.control)).await
         }
-        "register" => {
+        "add" => {
             let route = parse_route(rest)?;
             let entry = client()
                 .await?
@@ -105,14 +106,14 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                 document("barge.gateway.register/1", vec![("route", json!(entry))])
             } else {
                 println!(
-                    "Registered {} → {}",
+                    "added route {} to {}",
                     entry.route.name,
                     route_target(&entry.route)
                 );
                 Ok(())
             }
         }
-        "unregister" => {
+        "remove" => {
             let [name, tool, token] = rest else {
                 return Err(usage());
             };
@@ -130,9 +131,9 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                 println!(
                     "{}",
                     if removed {
-                        format!("Removed {name}")
+                        format!("removed route {name}")
                     } else {
-                        format!("{name} was already absent")
+                        format!("found no route named {name}")
                     }
                 );
                 Ok(())
@@ -179,9 +180,7 @@ fn parse_route(args: &[String]) -> Result<Route> {
                 flags = remaining;
             }
             [flag, duration, remaining @ ..] if flag == "--lease" && lease.is_none() => {
-                lease = Some(Duration::from_secs(crate::args::parse_duration_seconds(
-                    "lease", duration,
-                )?));
+                lease = Some(crate::args::positive_duration("lease", duration)?);
                 flags = remaining;
             }
             _ => return Err(usage()),
@@ -232,9 +231,9 @@ async fn stop(json: bool) -> Result<()> {
         println!(
             "{}",
             if stopped {
-                "Barge gateway is stopping"
+                "requested gateway stop"
             } else {
-                "No gateway is running"
+                "found no running gateway"
             }
         );
         Ok(())
@@ -242,7 +241,7 @@ async fn stop(json: bool) -> Result<()> {
 }
 
 fn usage() -> Error {
-    Error::usage("usage: barge gateway <serve|install|uninstall|stop|status|routes|import|register|unregister>; see barge gateway --help")
+    Error::usage("see barge gateway --help")
 }
 
 fn paths() -> Result<Paths> {
@@ -283,10 +282,10 @@ async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     .map_err(gateway_error)?;
     let Election::Host(host) = result else {
         return Err(Error::refused(
-            "a gateway is already running; use gateway status or explicit gateway serve --replace",
+            "a gateway is already running; use gateway status or explicit gateway start --replace",
         ));
     };
-    eprintln!("Barge gateway listening at {}", host.endpoints().https);
+    eprintln!("started gateway at {}", host.endpoints().https);
     host.serve(async {
         tokio::select! {
             _ = terminate.recv() => {}

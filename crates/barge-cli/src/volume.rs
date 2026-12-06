@@ -13,12 +13,12 @@ use crate::output::document;
 pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
     let Some(subcommand) = arguments.first().map(String::as_str) else {
         return Err(Error::usage(
-            "volume needs register, add-ram, eject, list or status",
+            "volume needs add, add-ram, eject, list or status",
         ));
     };
     let rest = &arguments[1..];
     match subcommand {
-        "register" => {
+        "add" => {
             let options = Options::parse(
                 rest,
                 &[
@@ -77,7 +77,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             if options.flag("import-layout") {
                 barge.import_volume_layout(&name)?;
             } else if !json && barge.has_unimported_volume_layout(&name)? {
-                eprintln!("barge: volume {name} has a layout record; register with --import-layout to import it");
+                eprintln!("barge: volume {name} has a layout record; add it with --import-layout to import it");
             }
             if json {
                 document(
@@ -86,7 +86,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                 )?;
             } else {
                 println!(
-                    "registered volume {} at {} ({})",
+                    "added volume {} at {} ({})",
                     volume.name(),
                     volume.spec().mount.display(),
                     describe_state(&state)
@@ -116,7 +116,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                 )?;
             } else {
                 println!(
-                    "registered RAM volume {} at {} ({})",
+                    "added RAM volume {} at {} ({})",
                     volume.name(),
                     volume.spec().mount.display(),
                     describe_state(&state)
@@ -131,7 +131,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document("barge.volume-ejected/1", vec![("volume_name", json!(name))])?;
             } else {
-                println!("RAM volume {name} is ejected");
+                println!("ejected RAM volume {name}");
             }
             Ok(())
         }
@@ -199,7 +199,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             Ok(())
         }
         other => Err(Error::usage(format!(
-            "unknown volume command {other:?}; use register, add-ram, eject, list or status"
+            "unknown volume command {other:?}; use add, add-ram, eject, list or status"
         ))),
     }
 }

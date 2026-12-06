@@ -153,10 +153,10 @@ pub(super) async fn run(
     } else {
         for Report { name, outcome } in &results {
             match outcome {
-                Outcome::Validated => println!("Validated {name}"),
-                Outcome::Registered { .. } => println!("Registered {name}"),
-                Outcome::Skipped { warning } => eprintln!("Skipped {name}: {warning}"),
-                Outcome::Failed { error } => eprintln!("Could not register {name}: {error}"),
+                Outcome::Validated => println!("validated route {name}"),
+                Outcome::Registered { .. } => println!("added route {name}"),
+                Outcome::Skipped { warning } => eprintln!("skipped route {name}: {warning}"),
+                Outcome::Failed { error } => eprintln!("failed to add route {name}: {error}"),
             }
         }
     }

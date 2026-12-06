@@ -473,6 +473,10 @@ pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()
     }
     if json {
         show(install, dry_run, json, &steps)?;
+    } else if install {
+        println!("installed the gateway");
+    } else {
+        println!("uninstalled the gateway");
     }
     Ok(())
 }
@@ -685,7 +689,7 @@ fn show(install: bool, dry_run: bool, json: bool, steps: &[String]) -> Result<()
         );
     }
     if steps.is_empty() {
-        println!("No Barge gateway installation found");
+        println!("found no gateway installation");
     } else {
         for step in steps {
             println!("{step}");

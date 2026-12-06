@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use barge::{Absent, Error, Result};
 
@@ -34,28 +35,47 @@ pub(crate) fn parse_size(text: &str) -> Result<u64> {
         .ok_or_else(|| Error::usage(format!("size {text:?} is too large")))
 }
 
-pub(crate) fn parse_duration_seconds(flag: &str, text: &str) -> Result<u64> {
-    let split = text
+pub(crate) fn parse_duration(flag: &str, text: &str) -> Result<Duration> {
+    // Discovery and pairing historically accepted fractional bare seconds.
+    if flag == "timeout" {
+        if let Ok(seconds) = text.parse::<f64>() {
+            return Duration::try_from_secs_f64(seconds)
+                .map_err(|_| Error::usage("--timeout must be 0-3600 seconds"));
+        }
+    }
+    let unsigned = text.strip_prefix('+').unwrap_or(text);
+    let split = unsigned
         .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let seconds = match unit {
+        .unwrap_or(unsigned.len());
+    let (number, unit) = unsigned.split_at(split);
+    let multiplier = match unit {
         "" | "s" => 1,
         "m" => 60,
         "h" => 3600,
+        // Already accepted for service TTLs and gateway leases.
         "d" => 86400,
         _ => {
             return Err(Error::usage(format!(
-                "--{flag} uses whole seconds or a suffix of s, m, h or d"
+                "--{flag} uses seconds or a suffix of s, m, h or d"
             )))
         }
     };
     number
         .parse::<u64>()
         .ok()
-        .and_then(|number| number.checked_mul(seconds))
-        .filter(|ttl| *ttl > 0)
-        .ok_or_else(|| Error::usage(format!("--{flag} must be a positive duration")))
+        .and_then(|number| number.checked_mul(multiplier))
+        .map(Duration::from_secs)
+        .ok_or_else(|| Error::usage(format!("--{flag} needs a valid duration")))
+}
+
+pub(crate) fn positive_duration(flag: &str, text: &str) -> Result<Duration> {
+    let duration = parse_duration(flag, text)?;
+    if duration.is_zero() {
+        return Err(Error::usage(format!(
+            "--{flag} must be a positive duration"
+        )));
+    }
+    Ok(duration)
 }
 
 pub(crate) fn parse_bool(field: &str, text: &str) -> Result<bool> {
@@ -108,7 +128,16 @@ impl Options {
         value_flags: &[&str],
         flag_flags: &[&str],
     ) -> Result<Self> {
-        Self::parse_repeated(arguments, value_flags, flag_flags, None)
+        Self::parse_with_aliases(arguments, value_flags, flag_flags, &[])
+    }
+
+    pub(crate) fn parse_with_aliases(
+        arguments: &[String],
+        value_flags: &[&str],
+        flag_flags: &[&str],
+        aliases: &[(&str, &str)],
+    ) -> Result<Self> {
+        Self::parse_options(arguments, value_flags, flag_flags, None, aliases)
     }
 
     pub(crate) fn parse_repeated(
@@ -116,6 +145,16 @@ impl Options {
         value_flags: &[&str],
         flag_flags: &[&str],
         repeat: Option<&str>,
+    ) -> Result<Self> {
+        Self::parse_options(arguments, value_flags, flag_flags, repeat, &[])
+    }
+
+    fn parse_options(
+        arguments: &[String],
+        value_flags: &[&str],
+        flag_flags: &[&str],
+        repeat: Option<&str>,
+        aliases: &[(&str, &str)],
     ) -> Result<Self> {
         let mut options = Self::default();
         let mut index = 0;
@@ -136,6 +175,10 @@ impl Options {
                 Some((name, value)) => (name, Some(value.to_string())),
                 None => (rest, None),
             };
+            let name = aliases
+                .iter()
+                .find_map(|(old, new)| (*old == name).then_some(*new))
+                .unwrap_or(name);
             if flag_flags.contains(&name) {
                 if inline.is_some() {
                     return Err(Error::usage(format!("--{name} takes no value")));
@@ -173,6 +216,13 @@ impl Options {
         self.values.get(name).cloned()
     }
 
+    pub(crate) fn duration(&self, name: &str) -> Result<Option<Duration>> {
+        self.values
+            .get(name)
+            .map(|text| parse_duration(name, text))
+            .transpose()
+    }
+
     pub(crate) fn required(&self, name: &str) -> Result<String> {
         self.get(name)
             .ok_or_else(|| Error::usage(format!("--{name} is required")))
@@ -200,11 +250,104 @@ impl Options {
     }
 }
 
+/// Options that never take a value: the word after one is a command word or a
+/// positional, never its value. Anything else starting with `--` consumes the
+/// next word as its value, unless that word starts with `-` too.
+const VALUELESS_OPTIONS: &[&str] = &[
+    "apply",
+    "bytes",
+    "check",
+    "clear-stop-command",
+    "clear-wake-command",
+    "clear-wake-timeout",
+    "client-only",
+    "clear-idle-stop",
+    "confirm-stopped",
+    "dry-run",
+    "follow",
+    "forward",
+    "high-ports",
+    "h",
+    "help",
+    "import-layout",
+    "json",
+    "no-bytes",
+    "no-names",
+    "no-wake-command",
+    "no-wake-timeout",
+    "plan",
+    "renew",
+    "replace",
+    "retarget-unrecorded",
+    "tls",
+    "yes",
+];
+
+/// The command words in an argument list: option names and their values
+/// skipped, so `--help` matches the command no matter where the options sit.
+/// Stops at `--`, whose words are not parsed as barge arguments.
+pub(crate) fn command_words(path: &[String]) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < path.len() {
+        let argument = path[index].as_str();
+        if argument == "--" {
+            break;
+        }
+        if argument.starts_with('-') && argument != "-" {
+            if let Some(name) = argument.strip_prefix("--") {
+                let (name, inline) = match name.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (name, false),
+                };
+                if !inline && !VALUELESS_OPTIONS.contains(&name) {
+                    if let Some(next) = path.get(index + 1) {
+                        if !next.starts_with('-') {
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        words.push(argument);
+        index += 1;
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_absent, parse_size, Options};
     use barge::Absent;
     use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn durations_convert_units_and_keep_legacy_seconds() {
+        for (input, seconds) in [
+            ("30", 30),
+            ("30s", 30),
+            ("10m", 600),
+            ("2h", 7200),
+            ("1d", 86400),
+            ("0", 0),
+        ] {
+            assert_eq!(
+                super::parse_duration("for", input).unwrap(),
+                Duration::from_secs(seconds)
+            );
+        }
+        assert_eq!(
+            super::parse_duration("timeout", "0.5").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert!(super::positive_duration("lease", "0s").is_err());
+        for input in ["-1", "0.5", "6ms", "1m30s", "18446744073709551615h"] {
+            assert!(super::parse_duration("delay", input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn sizes_parse_and_refuse() {

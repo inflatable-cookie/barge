@@ -46,30 +46,29 @@ an export from another tool.
 The following example forwards to a local HTTP server on port 3000.
 
 ```sh
-barge gateway register app.test 127.0.0.1:3000 my-tool my-project --tls
+barge gateway add app.test 127.0.0.1:3000 my-tool my-project --tls
 curl https://app.test
 barge gateway routes --json
-barge gateway unregister app.test my-tool my-project
+barge gateway remove app.test my-tool my-project
 ```
 
 Use `--checkout PATH` to associate a claim with its absolute checkout path.
-Use `--lease DUR` to expire it after a duration in whole seconds or with a
-suffix of `s`, `m`, `h`, or `d`.
+Use `--lease DUR` to expire it after a duration such as `30s`, `10m` or `2h`.
 
 For a TCP-only route, use `-` for the HTTP upstream and pass a loopback
 bind address and an upstream to `--tcp`.
 
 ```sh
-barge gateway register db.test - my-tool my-project --tcp 127.0.0.1:3307 127.0.0.1:3306
+barge gateway add db.test - my-tool my-project --tcp 127.0.0.1:3307 127.0.0.1:3306
 ```
 
 To replace a running gateway in the foreground, run
-`barge gateway serve --replace` with the updated executable. On Linux use
+`barge gateway start --replace` with the updated executable. On Linux use
 the installed capability-bearing executable for cold starts, or keep
 `--high-ports` if the original host used it. The foreground process keeps
 serving until it exits. Start the installed user service again when returning
-to service-managed hosting. Use `barge gateway stop` (also `down`) to stop
-a running Barge host and keep the installation in place.
+to service-managed hosting. Use `barge gateway stop` to stop a running Barge
+host and keep the installation in place.
 
 ```sh
 barge gateway uninstall --dry-run

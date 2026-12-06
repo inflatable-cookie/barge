@@ -77,6 +77,12 @@ fn machine_presence_allow_and_auto() {
         status["data"]["machine_state"]["load"]["presence_override"],
         true
     );
+    let canonical = fixture.json(&["machine", "presence", "allow-runs", "pc", "--for", "0h"]);
+    assert_eq!(canonical.status.code(), Some(2));
+    let canonical = fixture.json(&["machine", "presence", "allow-runs", "pc", "--for", "1h"]);
+    let legacy = fixture.json(&["machine", "presence", "allow", "pc", "--ttl", "3600"]);
+    assert_eq!(parse_document(&canonical), parse_document(&legacy));
+
     let auto = fixture.json(&["machine", "presence", "auto", "pc"]);
     assert_eq!(
         parse_document(&auto),
@@ -105,10 +111,154 @@ fn machine_presence_allow_and_auto() {
         [
             json!({"ttl_s": 1800}),
             json!({"ttl_s": 120}),
-            json!({"ttl_s": 90})
+            json!({"ttl_s": 90}),
+            json!({"ttl_s": 3600}),
+            json!({"ttl_s": 3600}),
         ]
     );
     assert_eq!(bodies("/v1/presence/auto"), [json!({}), json!({})]);
+}
+
+#[test]
+fn storage_aliases_write_the_same_records() {
+    let fixture = Fixture::new();
+    let volume = |verb| {
+        parse_document(&fixture.json(&[
+            "volume",
+            verb,
+            "--name",
+            "Builds",
+            "--mount",
+            fixture.mount(),
+        ]))
+    };
+    let area = |verb| {
+        parse_document(&fixture.json(&[
+            "area",
+            verb,
+            "--namespace",
+            "tool",
+            "--name",
+            "cache",
+            "--volume",
+            "Builds",
+        ]))
+    };
+    assert_eq!(volume("register"), volume("add"));
+    assert_eq!(area("declare"), area("add"));
+}
+
+#[test]
+fn gateway_aliases_share_dispatch_and_argument_validation() {
+    let fixture = Fixture::new();
+    for (old, new, args) in [
+        ("serve", "start", &["--invalid"][..]),
+        ("down", "stop", &["unexpected"][..]),
+        ("register", "add", &["app.test"][..]),
+        ("unregister", "remove", &["app.test"][..]),
+    ] {
+        let run = |verb| fixture.json(&[&["gateway", verb][..], args].concat());
+        let legacy = run(old);
+        let canonical = run(new);
+        assert_eq!(legacy.status.code(), Some(2));
+        assert_eq!(legacy.status, canonical.status);
+        assert_eq!(legacy.stderr, canonical.stderr);
+        assert!(legacy.stdout.is_empty());
+    }
+}
+
+#[test]
+fn machine_ids_and_names_address_the_same_operator_hold() {
+    let fixture = Fixture::new();
+    let registry = barge_machine::Registry::open(&fixture.state).unwrap();
+    let machine = barge_machine::Machine::new("pc", "pc.local", "00:11:22:33:44:ff")
+        .unwrap()
+        .with_id(Some("mid-1".to_owned()));
+    registry.add(machine).unwrap();
+
+    for (hold, release) in [("pc", "mid-1"), ("mid-1", "pc")] {
+        let held = parse_document(&fixture.json(&["machine", "hold", hold]));
+        assert_eq!(held["data"]["machine_id"], hold);
+        let status = parse_document(&fixture.json(&["run", "status"]));
+        assert_eq!(
+            status["data"]["machine_holds"],
+            json!([{"machine":"pc","reason":null}])
+        );
+
+        let released = parse_document(&fixture.json(&["machine", "release", release]));
+        assert_eq!(released["data"]["machine_id"], release);
+        let status = parse_document(&fixture.json(&["run", "status"]));
+        assert_eq!(status["data"]["machine_holds"], json!([]));
+    }
+
+    // Older CLI versions could have written a hold under the literal ID.
+    barge::Barge::open_with(
+        &fixture.state,
+        barge::os::platform(),
+        std::sync::Arc::new(barge::clock::SystemClock::new()),
+    )
+    .unwrap()
+    .machine_hold("mid-1", None)
+    .unwrap();
+    parse_document(&fixture.json(&["machine", "release", "mid-1"]));
+    let status = parse_document(&fixture.json(&["run", "status"]));
+    assert_eq!(status["data"]["machine_holds"], json!([]));
+}
+
+fn check_pair_decision_documents() {
+    let fixture = Fixture::new();
+    let (port, requests) = stub_daemon_routes(vec![
+        (
+            "/v1/pair/pending",
+            200,
+            r#"{"schema":"barge.pair-pending/1","requests":[{"request_id":"req-1","client_name":"Deck","code":"123456","created_at_unix_ms":42,"expires_at_unix_ms":10000}]}"#,
+        ),
+        (
+            "/v1/pair/req-1/approve",
+            200,
+            r#"{"schema":"barge.pair-approved/1","request_id":"req-1","client":{"id":"cid-deck","name":"Deck","paired_at_unix_ms":42}}"#,
+        ),
+        (
+            "/v1/pair/req-2/deny",
+            200,
+            r#"{"schema":"barge.pair-denied/1","request_id":"req-2"}"#,
+        ),
+    ]);
+    register_machine(&fixture, port);
+    barge_machine::Registry::open(&fixture.state)
+        .unwrap()
+        .pair_client("pc", "approver", &[7; 32])
+        .unwrap();
+
+    let cancelled = run_with_stdin(&fixture, &["machine", "approve", "pc"], "\n");
+    assert_eq!(cancelled.status.code(), Some(1), "{}", stderr(&cancelled));
+    assert!(stderr(&cancelled).contains("123456"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let approved = run_with_stdin(&fixture, &["machine", "approve", "pc", "--json"], "req-1\n");
+    assert!(approved.status.success(), "{}", stderr(&approved));
+    assert_eq!(
+        parse_document(&approved)["data"],
+        json!({
+            "machine_name": "pc", "request_id": "req-1", "decision": "approved",
+        })
+    );
+    let denied = fixture.json(&["machine", "deny", "pc", "req-2"]);
+    assert_eq!(
+        parse_document(&denied)["data"],
+        json!({
+            "machine_name": "pc", "request_id": "req-2", "decision": "denied",
+        })
+    );
+    let requests = requests.lock().unwrap();
+    assert!(requests[2].starts_with("POST /v1/pair/req-1/approve "));
+    assert!(requests[3].starts_with("POST /v1/pair/req-2/deny "));
+    for request in requests.iter() {
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("x-barge-client-id: approver"));
+        assert!(request.to_ascii_lowercase().contains("x-barge-signature:"));
+    }
 }
 
 /// `barge volume register` plus the layout and folders the rest needs.
@@ -680,6 +830,10 @@ fn every_documented_success_document_matches_its_commands_output() {
     let fixture = fixture();
     let contract = Contract::load();
 
+    parse_document(&fixture.json(&["--version"]));
+    check_pair_decision_documents();
+    check_ram_volume_documents();
+
     // Storage: volume, area, roots, pruning and scratch.
     parse_document(&fixture.json(&["status"]));
     parse_document(&fixture.json(&["volume", "list"]));
@@ -894,17 +1048,23 @@ fn every_documented_success_document_matches_its_commands_output() {
     ]));
     parse_document(&fixture.json(&["machine", "stop", "pc"]));
     parse_document(&fixture.json(&["machine", "status", "pc"]));
-    parse_document(&fixture.json(&[
-        "machine",
-        "presence",
-        "hold",
-        "pc",
-        "--for",
-        "3m",
-        "--reason",
-        "streaming",
-    ]));
-    parse_document(&fixture.json(&["machine", "presence", "release", "pc"]));
+    let active = |verb, duration| {
+        parse_document(&fixture.json(&[
+            "machine",
+            "presence",
+            verb,
+            "pc",
+            "--for",
+            duration,
+            "--reason",
+            "streaming",
+        ]))
+    };
+    assert_eq!(active("hold", "180"), active("active", "3m"));
+    let released = parse_document(&fixture.json(&["machine", "presence", "release", "pc"]));
+    let client_only =
+        parse_document(&fixture.json(&["machine", "presence", "auto", "pc", "--client-only"]));
+    assert_eq!(released, client_only);
     parse_document(&fixture.json(&["machine", "sleep", "pc"]));
     parse_document(&fixture.json(&["machine", "cancel", "pc"]));
     parse_document(&fixture.json(&["machine", "remove", "pc"]));
@@ -1007,8 +1167,7 @@ fn every_documented_success_document_matches_its_commands_output() {
     assert!(unseen.is_empty(), "no command produced {unseen:?}");
 }
 
-#[test]
-fn ram_volume_contract_and_scratch_fallback() {
+fn check_ram_volume_documents() {
     let fixture = fixture();
     let absent_mount = fixture.state.join("absent-tmpfs");
     let absent_mount = absent_mount.to_str().unwrap();
@@ -1106,7 +1265,7 @@ fn check_container_documents(fixture: &Fixture) {
     );
     assert_eq!(ended["data"]["leases"][0]["ended"]["remove_volumes"], false);
 
-    let returned = parse_document(&fixture.json(&["container", "return", &id]));
+    let returned = parse_document(&fixture.json(&["container", "release", &id]));
     assert_eq!(returned["data"]["id"], id);
     assert_eq!(
         parse_document(&fixture.json(&["container", "return", &id])),
