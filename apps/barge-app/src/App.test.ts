@@ -506,6 +506,31 @@ describe("Machines", () => {
     expect(control).not.toHaveAccessibleDescription();
   });
 
+  it("reconciles presence as soon as an older poll settles", async () => {
+    const api = fixture();
+    const oldPoll = deferred<Array<MachineView>>();
+    const freshPoll = deferred<Array<MachineView>>();
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    vi.mocked(api.refreshMachines)
+      .mockReturnValueOnce(oldPoll.promise)
+      .mockReturnValueOnce(freshPoll.promise);
+    render(App, { props: { api } });
+
+    const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
+    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledOnce());
+    await fireEvent.click(control);
+    expect(api.presenceAllow).toHaveBeenCalledOnce();
+    expect(control).toBeDisabled();
+    expect(api.refreshMachines).toHaveBeenCalledOnce();
+
+    oldPoll.finish([awake()]);
+    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledTimes(2));
+    expect(control).toBeDisabled();
+    freshPoll.finish([overrideMachine(now() + 30 * 60_000)]);
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(control).toBeChecked();
+  });
+
   it("keeps automatic presence when the daemon refuses to allow runs", async () => {
     const api = fixture();
     const command = deferred();
@@ -620,6 +645,35 @@ describe("Machines", () => {
     // The poll owns the state afterwards, not the renderer's copy.
     sent.finish();
     await waitFor(() => expect(within(region).getByText("Offline for 12 min")).toBeInTheDocument());
+  });
+
+  it("reconciles a power send after a poll that started during the send", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = fixture();
+    const send = deferred();
+    const oldPoll = deferred<Array<MachineView>>();
+    vi.mocked(api.machines).mockResolvedValue([offline()]);
+    vi.mocked(api.beginMachineAction).mockResolvedValue([waking()]);
+    vi.mocked(api.machineAction).mockReturnValue(send.promise);
+    vi.mocked(api.refreshMachines)
+      .mockResolvedValueOnce([offline()])
+      .mockReturnValueOnce(oldPoll.promise)
+      .mockResolvedValue([awake()]);
+    render(App, { props: { api } });
+
+    const region = await card();
+    await vi.waitFor(() => expect(api.pendingPairs).toHaveBeenCalledOnce());
+    await fireEvent.click(within(region).getByRole("button", { name: "Wake linux-pc" }));
+    expect(await within(region).findByText("Waking…")).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(api.refreshMachines).toHaveBeenCalledTimes(2);
+
+    send.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.refreshMachines).toHaveBeenCalledTimes(2);
+    oldPoll.finish([waking()]);
+    expect(await within(region).findByText("Awake")).toBeInTheDocument();
+    expect(api.refreshMachines).toHaveBeenCalledTimes(3);
   });
 
   it("says so and puts the card back when the send fails", async () => {
@@ -763,6 +817,33 @@ describe("Machines", () => {
     );
     expect(await screen.findByText("Remove linux-pc?")).toBeInTheDocument();
     expect(api.removeMachine).not.toHaveBeenCalled();
+  });
+
+  it("removes a machine as soon as the poll overlapping removal settles", async () => {
+    const api = fixture();
+    const oldPoll = deferred<Array<MachineView>>();
+    const freshPoll = deferred<Array<MachineView>>();
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    vi.mocked(api.removeMachine).mockResolvedValue(undefined);
+    vi.mocked(api.refreshMachines)
+      .mockReturnValueOnce(oldPoll.promise)
+      .mockReturnValueOnce(freshPoll.promise);
+    render(App, { props: { api } });
+
+    const region = await card();
+    await fireEvent.click(
+      within(await openDetails(region)).getByRole("button", { name: "Remove…" }),
+    );
+    const confirmation = await screen.findByRole("alertdialog", { name: "Remove linux-pc?" });
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Remove" }));
+    expect(api.removeMachine).toHaveBeenCalledExactlyOnceWith("linux-pc");
+    expect(api.refreshMachines).toHaveBeenCalledOnce();
+
+    oldPoll.finish([awake()]);
+    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledTimes(2));
+    expect(within(region).getByRole("button", { name: "Sleep linux-pc" })).toBeDisabled();
+    freshPoll.finish([]);
+    await waitFor(() => expect(region).not.toBeInTheDocument());
   });
 
   it("never shows the last observation in the future, even as polls outrun a slow clock", async () => {

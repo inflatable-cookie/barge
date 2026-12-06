@@ -84,6 +84,7 @@ import type { PairingState } from './PairDialog.svelte';
   let pairTimer: ReturnType<typeof setTimeout> | undefined;
   let mounted = true;
   let machineEpoch = 0;
+  let refreshInFlight: Promise<void> | undefined;
 
   /** What the registry names, without touching the network: shows at once. */
   async function snapshot() {
@@ -102,28 +103,42 @@ import type { PairingState } from './PairDialog.svelte';
     }
   }
 
-  /** Poll every daemon and pending pair requests; a slow one holds only itself. */
+  /** Share an in-flight refresh, including any read it needs after a change. */
   async function refresh() {
-    if (refreshing) { return; }
+    if (mounted) {
+      await (refreshInFlight ??= Promise.resolve().then(pollMachines));
+    }
+  }
+
+  async function pollMachines() {
     refreshing = true;
-    const epoch = machineEpoch;
     try {
-      const nextMachines = await api.refreshMachines();
-      if (epoch === machineEpoch) {
-        machines = nextMachines;
-        observed = true;
-        now = Date.now();
+      // A change can invalidate a poll while it is running. Read again before
+      // action callers resume and before scheduling the next interval.
+      while (mounted) {
+        const epoch = machineEpoch;
+        try {
+          const nextMachines = await api.refreshMachines();
+          if (!mounted || epoch !== machineEpoch) { continue; }
+          machines = nextMachines;
+          observed = true;
+          now = Date.now();
+          pollError = "";
+          void api
+            .pendingPairs()
+            .then((nextPending) => {
+              if (mounted) { pendingPairs = nextPending; }
+            })
+            .catch(() => {});
+        } catch (error_) {
+          if (mounted && epoch === machineEpoch) {
+            pollError = `Could not read machines: ${describe(error_)}`;
+          }
+        }
+        if (epoch === machineEpoch) { break; }
       }
-      pollError = "";
-      void api
-        .pendingPairs()
-        .then((nextPending) => {
-          if (mounted) {pendingPairs = nextPending;}
-        })
-        .catch(() => {});
-    } catch (error_) {
-      pollError = `Could not read machines: ${describe(error_)}`;
     } finally {
+      refreshInFlight = undefined;
       refreshing = false;
       schedule();
     }
@@ -177,6 +192,7 @@ import type { PairingState } from './PairDialog.svelte';
           ? `Cancel could not be confirmed: ${describe(error_)}`
           : `${offerLabel(offer, isVm ? "vm" : "machine")} failed: ${describe(error_)}`;
     } finally {
+      machineEpoch += 1;
       working.delete(machine);
       await refresh();
     }
@@ -223,8 +239,9 @@ import type { PairingState } from './PairDialog.svelte';
       } catch (error_) {
         error = `Could not remove machine: ${describe(error_)}`;
       } finally {
-        working.delete(asked.name);
+        machineEpoch += 1;
         await refresh();
+        working.delete(asked.name);
       }
     } else if (asked.kind === "revoke") {
       working.add(asked.machine);
@@ -233,6 +250,7 @@ import type { PairingState } from './PairDialog.svelte';
         await api.revokeClient(asked.machine, asked.client.id);
         error = "";
         if (asked.client.this_client) {
+          machineEpoch += 1;
           clients = [];
           await snapshot();
           await refresh();
@@ -339,6 +357,7 @@ import type { PairingState } from './PairDialog.svelte';
         machineName: result.machine_name,
       };
       if (result.status === "approved") {
+        machineEpoch += 1;
         await snapshot();
         await refresh();
         await discover();

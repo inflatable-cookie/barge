@@ -335,7 +335,8 @@ Agent control, app updates, applying prune, and machine metrics beyond power sta
   written to the shared state as the click is accepted, so the card and the
   menu show its wait without waiting for the command or the next poll. A
   refused send removes that record and reports the error; the next poll is
-  always the truth.
+  always the truth. When a poll overlaps a completed change, Machines reads
+  again as soon as that poll finishes.
 - **Confirmation names the target.** Restart, shutdown and applying a move
   need a confirmation that names the machine or move and what it interrupts.
   Escape cancels it.
