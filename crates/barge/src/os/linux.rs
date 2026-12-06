@@ -78,6 +78,43 @@ fn parse_loadavg_1m(text: &str) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn set_low_io_priority() -> Option<libc::c_long> {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_CLASS_BE: libc::c_long = 2;
+    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+
+    let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
+    let lowest_be = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 7;
+    // SAFETY: `SYS_ioprio_get` and `SYS_ioprio_set` take plain integer scalars for
+    // `IOPRIO_WHO_PROCESS` with who=0 (calling thread/process).
+    #[allow(unsafe_code)]
+    unsafe {
+        let previous = libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+        if previous < 0 || previous == idle {
+            return None;
+        }
+        if libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, idle) == 0
+            || libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, lowest_be) == 0
+        {
+            Some(previous)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn restore_io_priority(previous: libc::c_long) {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    // SAFETY: `previous` came from `SYS_ioprio_get` for the calling process.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, previous);
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn volume_uuid(mount: &Path) -> Result<Option<String>> {
     let Ok(canonical) = std::fs::canonicalize(mount) else {
         return Ok(None);

@@ -17,6 +17,7 @@ Barge moves heavy, rebuildable developer data (build output, caches, scratch) of
 - [Knowledge map](knowledge/README.md)
 - [Install the local gateway](install-gateway.md)
 - [Install `barged` on Linux or macOS](install-barged.md)
+- [Schedule storage housekeeping](install-maintain.md)
 - [Set up RAM-backed scratch](install-scratch.md)
 
 Repository knowledge records current truth, not work status.

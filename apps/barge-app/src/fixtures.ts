@@ -103,6 +103,25 @@ const storagePopulated: StorageOverview = {
       unavailable: null,
     },
   ],
+  housekeeping: {
+    last_run:
+      scenario === "housekeeping-failed"
+        ? {
+            finished_unix_ms: now - 8 * 60_000,
+            reclaimed_bytes: 12 * MIB,
+            reclaimed_entries: 1,
+            complete: false,
+            error: "permission denied removing /Volumes/Stash/scratch/effigy/.trash/run-9a",
+          }
+        : {
+            finished_unix_ms: now - 12 * 60_000,
+            reclaimed_bytes: 148 * MIB,
+            reclaimed_entries: 3,
+            complete: true,
+            error: null,
+          },
+    error: null,
+  },
 };
 
 const doctorPopulated: DoctorStatus = {
@@ -400,7 +419,12 @@ const api: AppApi = {
       throw new Error("the account state is unreadable");
     }
     if (scenario === "empty") {
-      return { volumes: [], ram_volumes: [], scratch: [] };
+      return {
+        volumes: [],
+        ram_volumes: [],
+        scratch: [],
+        housekeeping: { last_run: null, error: null },
+      };
     }
     return storagePopulated;
   },

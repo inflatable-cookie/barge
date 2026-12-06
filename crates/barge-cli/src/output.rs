@@ -4,7 +4,9 @@
 
 use std::io::Write;
 
-use barge::{BindingRecord, Error, ErrorKind, Layout, Result, VolumeSpec, VolumeStatus};
+use barge::{
+    BindingRecord, Error, ErrorKind, Layout, MaintainRun, Result, VolumeSpec, VolumeStatus,
+};
 use serde_json::{json, Value};
 
 /// A stored record in its documented shape: the fields this build understands.
@@ -43,6 +45,12 @@ pub(crate) fn documented_binding(mut record: BindingRecord) -> Value {
     record.extra.clear();
     record.applied.extra.clear();
     json!(record)
+}
+
+/// A recorded maintenance run in the documented shape.
+pub(crate) fn documented_maintain_run(mut run: MaintainRun) -> Value {
+    run.extra.clear();
+    json!(run)
 }
 
 /// Print one success document: `{"schema": ..., "data": {...}}` on stdout.

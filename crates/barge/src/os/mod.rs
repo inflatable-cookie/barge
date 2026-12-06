@@ -105,6 +105,48 @@ pub fn console_lock_state() -> crate::run::LockState {
     }
 }
 
+/// Best-effort low I/O priority guard that restores the prior policy on drop.
+#[derive(Debug)]
+pub(crate) struct IoPriorityGuard {
+    #[cfg(target_os = "macos")]
+    previous: Option<libc::c_int>,
+    #[cfg(target_os = "linux")]
+    previous: Option<libc::c_long>,
+}
+
+impl Drop for IoPriorityGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = self.previous {
+            macos::restore_io_priority(previous);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(previous) = self.previous {
+            linux::restore_io_priority(previous);
+        }
+    }
+}
+
+/// Lower this process's disk I/O priority for background housekeeping.
+pub(crate) fn low_io_priority() -> IoPriorityGuard {
+    #[cfg(target_os = "macos")]
+    {
+        IoPriorityGuard {
+            previous: macos::set_low_io_priority(),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        IoPriorityGuard {
+            previous: linux::set_low_io_priority(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        IoPriorityGuard {}
+    }
+}
+
 /// Total physical memory, if the host can report it.
 pub(crate) fn memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]

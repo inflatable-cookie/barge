@@ -269,10 +269,58 @@ pub(super) fn console_lock_state() -> crate::run::LockState {
     }
 }
 
+const IOPOL_TYPE_DISK: libc::c_int = 0;
+const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+const IOPOL_THROTTLE: libc::c_int = 3;
+
+unsafe extern "C" {
+    fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
+    fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+}
+
+/// Set `IOPOL_THROTTLE` on the current process and return its previous policy.
+pub(super) fn set_low_io_priority() -> Option<libc::c_int> {
+    // SAFETY: `getiopolicy_np` and `setiopolicy_np` take plain integer enum constants.
+    unsafe {
+        let previous = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
+        if previous < 0 || previous == IOPOL_THROTTLE {
+            return None;
+        }
+        if setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE) == 0 {
+            Some(previous)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn restore_io_priority(previous: libc::c_int) {
+    // SAFETY: `previous` came from a valid `getiopolicy_np` call on the same scope.
+    unsafe {
+        let _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, previous);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn low_io_priority_sets_throttle_and_restores_previous_policy() {
+        // SAFETY: `getiopolicy_np` reads the current process disk I/O policy.
+        let initial = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
+        assert!(initial >= 0);
+        {
+            let _guard = crate::os::low_io_priority();
+            // SAFETY: `getiopolicy_np` reads the active process disk I/O policy.
+            let active = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
+            assert_eq!(active, IOPOL_THROTTLE);
+        }
+        // SAFETY: `getiopolicy_np` verifies restoration after the guard drops.
+        let restored = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
+        assert_eq!(restored, initial);
+    }
 
     #[test]
     fn a_missing_path_has_no_identity() {

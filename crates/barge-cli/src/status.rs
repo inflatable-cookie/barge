@@ -3,13 +3,13 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use barge::{Barge, Result};
+use barge::{Barge, MaintainRun, Result};
 use barge_machine::{MachineLink, PowerState, Registry, ServicePhase, State};
 use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
-use crate::human::{area_line, describe_state, format_size, volume_line};
-use crate::output::{document, documented_status};
+use crate::human::{age_text, area_line, describe_state, format_size, now_unix_ms, volume_line};
+use crate::output::{document, documented_maintain_run, documented_status};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -56,9 +56,20 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         ),
         Err(error) => (None, Some(error.to_string())),
     };
+    let maintain = barge.last_maintain();
     let network = observe_network();
     let work = json!({"run_leases": run_leases, "run_error": run_error, "container_leases": container_leases, "container_error": container_error, "services": services, "services_complete": probes_complete});
     if json_output {
+        let housekeeping = match maintain {
+            Ok(last_run) => json!({
+                "last_run": last_run.map(documented_maintain_run),
+                "error": null,
+            }),
+            Err(error) => json!({
+                "last_run": null,
+                "error": error.to_string(),
+            }),
+        };
         return document(
             "barge.status/1",
             vec![
@@ -69,6 +80,7 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
                         .map(documented_status)
                         .collect::<Vec<_>>()),
                 ),
+                ("housekeeping", housekeeping),
                 ("machines", machines),
                 ("work", work),
                 ("network", network),
@@ -103,6 +115,7 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     if !volumes.iter().any(|v| v.spec.ram.is_some()) {
         println!("  RAM: not configured");
     }
+    println!("{}", housekeeping_line(now_unix_ms(), &maintain));
     println!("  Doctor: run barge doctor");
     println!("  Details: barge volume list");
     println!("Machines");
@@ -171,6 +184,38 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     );
     println!("  Details: barge gateway status; barge gateway routes");
     Ok(())
+}
+
+fn housekeeping_line(now_ms: u64, maintain: &Result<Option<MaintainRun>>) -> String {
+    match maintain {
+        Ok(None) => "  Housekeeping: not yet run".to_string(),
+        Ok(Some(run)) => {
+            let age = age_text(now_ms, run.finished_unix_ms);
+            let size = format_size(run.reclaimed_bytes);
+            let noun = if run.reclaimed_entries == 1 {
+                "entry"
+            } else {
+                "entries"
+            };
+            if let Some(error) = &run.error {
+                format!(
+                    "  Housekeeping: failed {age} ({error}); reclaimed {size} in {} {noun}",
+                    run.reclaimed_entries
+                )
+            } else if run.complete {
+                format!(
+                    "  Housekeeping: {age}, reclaimed {size} in {} {noun}",
+                    run.reclaimed_entries
+                )
+            } else {
+                format!(
+                    "  Housekeeping: {age}, reclaimed {size} in {} {noun} (paused at time limit)",
+                    run.reclaimed_entries
+                )
+            }
+        }
+        Err(error) => format!("  Housekeeping: unavailable ({error})"),
+    }
 }
 
 fn print_list(label: &str, values: &Value, error: &Value, field: &str) {

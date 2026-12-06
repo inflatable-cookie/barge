@@ -72,8 +72,9 @@ Tom approved the four-area product map ([surface](contracts/surface.md)):
   Open in browser). All data comes through Tauri commands calling the Rust
   libraries directly.
 - **Storage:** shows free space against reserve and floor, RAM volume state
-  (treating "no RAM volume" as a normal state), scratch use per project, and
-  doctor findings. A prune dry-run preview is deferred to a later release.
+  (treating "no RAM volume" as a normal state), scratch use per project,
+  doctor findings, and a quiet line for the last housekeeping run (prominent
+  only on failure). A prune dry-run preview is deferred to a later release.
 
 Tom chose **Grouped overview (option A)** in the design pass. The main
 window leads with each area's status and exceptions, then full-width groups of
@@ -268,6 +269,9 @@ The Details dialog shows a configured host stop command and idle interval. When 
     when configured.
   - **Doctor (built):** the count opens the structured findings when action
     is needed. The overview loads independently of the doctor check.
+  - **Housekeeping (built):** a quiet line at the bottom of Storage shows the
+    last `barge maintain` run time and reclaimed space, or turns into a
+    prominent alert banner when the last run failed or its state is unreadable.
   - **Layout (planned):** each class, its volume and folder, and whether the two
     layout copies agree.
   - **Bindings (planned):** each binding with its doctor state (ok, drifted with

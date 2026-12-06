@@ -24,6 +24,7 @@ pub mod hold;
 pub mod known_links;
 pub mod layout;
 mod lease_owner;
+pub mod maintain;
 pub mod move_plan;
 pub mod os;
 pub mod pin;
@@ -57,6 +58,10 @@ pub use extra::Extra;
 pub use hold::{Hold, Mode};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
+pub use maintain::{
+    MaintainCursor, MaintainOptions, MaintainPhase, MaintainReport, MaintainRun,
+    DEFAULT_MAINTAIN_BUDGET,
+};
 pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,
 };

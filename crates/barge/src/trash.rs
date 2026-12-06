@@ -29,12 +29,14 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::area::{Area, AreaLock, TRASH_DIR};
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::hold::Mode;
 use crate::os::{Reaped, Removed, Tree};
-use crate::root::{read_marker_in, MarkerRead, MARKER_NAME};
+use crate::root::{read_marker_in, tree_bytes, MarkerRead, MARKER_NAME};
 use crate::space::{SkippedRoot, SweepReport, SweptRoot};
 
 /// A folder opened for deletion, with the marker that was read through the same
@@ -231,6 +233,261 @@ impl Area {
     }
 }
 
+/// Time-bounded sweep cursor and progress state shared across trash and scratch passes.
+pub(crate) struct BoundedSweep<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) clock: &'a dyn Clock,
+    pub(crate) did_work: bool,
+    pub(crate) report: SweepReport,
+}
+
+impl<'a> BoundedSweep<'a> {
+    pub(crate) fn new(deadline: Instant, clock: &'a dyn Clock) -> Self {
+        Self {
+            deadline,
+            clock,
+            did_work: false,
+            report: SweepReport::default(),
+        }
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.did_work && self.clock.now_monotonic() >= self.deadline
+    }
+}
+
+/// Inspect `<directory>/.trash` in dry-run mode up to `sweep.deadline`, resuming
+/// after `after_entry`. Returns `true` when stopped at the time bound.
+pub(crate) fn dry_run_trash(
+    area: &Area,
+    directory: &Path,
+    after_entry: Option<&str>,
+    sweep: &mut BoundedSweep<'_>,
+    last_entry: &mut Option<String>,
+) -> Result<bool> {
+    let trash = directory.join(TRASH_DIR);
+    let entries = sorted_trash_entries(&trash)?;
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let key = area.key().label();
+    for path in entries {
+        let name = entry_name(&path);
+        if after_entry.is_some_and(|cursor| name.as_str() <= cursor) {
+            continue;
+        }
+        if sweep.expired() {
+            return Ok(true);
+        }
+        match inspect_trash_entry(&path, &key)? {
+            EntryAction::Gone => continue,
+            EntryAction::Keep(reason) => sweep.report.kept.push(SkippedRoot { path, reason }),
+            EntryAction::Opened(Opened::Owned(_)) => {
+                let bytes = tree_bytes(&path).bytes;
+                sweep.report.deleted.push(SweptRoot { path, bytes });
+            }
+            EntryAction::Opened(Opened::Unmarked(tree)) => {
+                if tree.holds_only(&[])? {
+                    sweep.report.deleted.push(SweptRoot { path, bytes: 0 });
+                } else {
+                    sweep.report.kept.push(SkippedRoot {
+                        path,
+                        reason: format!("it has no {MARKER_NAME} and is not empty"),
+                    });
+                }
+            }
+            EntryAction::Opened(Opened::Refused(reason)) => {
+                sweep.report.kept.push(SkippedRoot { path, reason });
+            }
+        }
+        sweep.did_work = true;
+        *last_entry = Some(name);
+    }
+    Ok(false)
+}
+
+/// Claim and delete entries from `<directory>/.trash` one at a time until the
+/// folder is clear or `sweep.deadline` expires. Returns `true` when paused by
+/// the deadline.
+pub(crate) fn sweep_trash_bounded(
+    area: &Area,
+    directory: &Path,
+    after_entry: Option<&str>,
+    sweep: &mut BoundedSweep<'_>,
+    last_entry: &mut Option<String>,
+) -> Result<bool> {
+    let trash = directory.join(TRASH_DIR);
+    if !trash.exists() {
+        return Ok(false);
+    }
+    area.ensure_layout(directory)?;
+    let key = area.key().label();
+    let mut reported_kept = HashSet::new();
+    let mut skipped_names: HashSet<String> = HashSet::new();
+    loop {
+        let mut paused = false;
+        let claimed = {
+            let _lock = AreaLock::acquire(directory)?;
+            let mut next_claim = None;
+            for path in sorted_trash_entries(&trash)? {
+                let name = entry_name(&path);
+                if after_entry.is_some_and(|cursor| name.as_str() <= cursor)
+                    || skipped_names.contains(&name)
+                {
+                    continue;
+                }
+                if sweep.expired() {
+                    paused = true;
+                    break;
+                }
+                let opened = match inspect_trash_entry(&path, &key)? {
+                    EntryAction::Gone => continue,
+                    EntryAction::Keep(reason) => {
+                        kept(&mut sweep.report, &mut reported_kept, path, &reason);
+                        skipped_names.insert(name.clone());
+                        *last_entry = Some(name);
+                        sweep.did_work = true;
+                        continue;
+                    }
+                    EntryAction::Opened(opened) => opened,
+                };
+                match handle_opened_trash(
+                    opened,
+                    &path,
+                    &trash,
+                    &mut sweep.report,
+                    &mut reported_kept,
+                )? {
+                    Some(claimed) => {
+                        next_claim = Some((name, claimed));
+                        break;
+                    }
+                    None => {
+                        skipped_names.insert(name.clone());
+                        *last_entry = Some(name);
+                        sweep.did_work = true;
+                    }
+                }
+            }
+            next_claim
+        };
+        if paused {
+            return Ok(true);
+        }
+        let Some((name, claim)) = claimed else {
+            return Ok(false);
+        };
+        delete_claimed(claim, &mut sweep.report)?;
+        sweep.did_work = true;
+        *last_entry = Some(name);
+    }
+}
+
+/// Handle an opened trash entry under the area lock: claim an owned tree for
+/// deletion outside the lock, reap an empty unmarked residue, or record a kept
+/// entry.
+fn handle_opened_trash(
+    opened: Opened,
+    path: &Path,
+    trash: &Path,
+    report: &mut SweepReport,
+    reported_kept: &mut HashSet<PathBuf>,
+) -> Result<Option<Claimed>> {
+    match opened {
+        Opened::Owned(tree) => {
+            if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+                kept(
+                    report,
+                    reported_kept,
+                    path.to_path_buf(),
+                    "another sweep is deleting it",
+                );
+                return Ok(None);
+            }
+            Ok(Some(Claimed {
+                tree: claim(tree, path, trash)?,
+                path: path.to_path_buf(),
+            }))
+        }
+        // Deletion removes a root's marker last, so a deletion interrupted at
+        // its last step leaves an empty folder with none. That residue is the
+        // only folder without a marker a sweep touches, and it is reaped only
+        // while no deletion holds it: a live one holds this same exclusive
+        // lock between removing its marker and removing the folder.
+        Opened::Unmarked(tree) => {
+            if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+                kept(
+                    report,
+                    reported_kept,
+                    path.to_path_buf(),
+                    "another sweep is deleting it",
+                );
+                return Ok(None);
+            }
+            reap_unmarked(tree, path.to_path_buf(), report, reported_kept);
+            Ok(None)
+        }
+        Opened::Refused(reason) => {
+            kept(report, reported_kept, path.to_path_buf(), &reason);
+            Ok(None)
+        }
+    }
+}
+
+enum EntryAction {
+    Gone,
+    Keep(String),
+    Opened(Opened),
+}
+
+fn entry_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn sorted_trash_entries(trash: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(trash) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(Error::io("cannot list the trash at", trash, &source)),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        #[cfg(test)]
+        let entry = if FAIL_READ.with(|flag| flag.replace(false)) {
+            Err(std::io::Error::other("injected readdir failure"))
+        } else {
+            entry
+        };
+        let entry =
+            entry.map_err(|source| Error::io("cannot read a trash entry at", trash, &source))?;
+        paths.push(entry.path());
+    }
+    paths.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(paths)
+}
+
+fn inspect_trash_entry(path: &Path, area: &str) -> Result<EntryAction> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(EntryAction::Gone)
+        }
+        Err(source) => return Err(Error::io("cannot inspect", path, &source)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(EntryAction::Keep(
+            "a symbolic link, never followed".to_string(),
+        ));
+    }
+    if !metadata.is_dir() {
+        return Ok(EntryAction::Keep("not a folder".to_string()));
+    }
+    Ok(EntryAction::Opened(open_owned(path, area, None)?))
+}
+
 /// The name a sweep gives a trash entry while it deletes it. Eviction never
 /// makes a name with this prefix, so a leftover claim is recognised as one.
 const CLAIM_PREFIX: &str = ".barge-claim-";
@@ -254,73 +511,23 @@ fn claim_trash(
     reported_kept: &mut HashSet<PathBuf>,
     first: bool,
 ) -> Result<Vec<Claimed>> {
-    let entries = match fs::read_dir(trash) {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(Error::io("cannot list the trash at", trash, &source)),
-    };
     let mut claimed = Vec::new();
-    for entry in entries {
-        #[cfg(test)]
-        let entry = if FAIL_READ.with(|flag| flag.replace(false)) {
-            Err(std::io::Error::other("injected readdir failure"))
-        } else {
-            entry
-        };
-        let entry =
-            entry.map_err(|source| Error::io("cannot read a trash entry at", trash, &source))?;
-        let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(Error::io("cannot inspect", &path, &source)),
-        };
-        if metadata.file_type().is_symlink() {
-            kept(
-                report,
-                reported_kept,
-                path,
-                "a symbolic link, never followed",
-            );
-            continue;
-        }
-        if !metadata.is_dir() {
-            kept(report, reported_kept, path, "not a folder");
-            continue;
-        }
-        if claimed.len() >= CLAIM_BATCH {
-            // The next pass lists it again, after this batch is deleted.
-            continue;
-        }
-        if !first && is_claim(&path) {
-            // A claim this sweep left behind holds what it could not remove; it
-            // was reported when it was claimed, and the next sweep takes it.
-            continue;
-        }
-        match open_owned(&path, area, None)? {
-            Opened::Owned(tree) => {
-                if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
-                    kept(report, reported_kept, path, "another sweep is deleting it");
+    for path in sorted_trash_entries(trash)? {
+        match inspect_trash_entry(&path, area)? {
+            EntryAction::Gone => continue,
+            EntryAction::Keep(reason) => {
+                kept(report, reported_kept, path, &reason);
+            }
+            EntryAction::Opened(opened) => {
+                if claimed.len() >= CLAIM_BATCH || (!first && is_claim(&path)) {
                     continue;
                 }
-                claimed.push(Claimed {
-                    tree: claim(tree, &path, trash)?,
-                    path,
-                });
-            }
-            // Deletion removes a root's marker last, so a deletion interrupted at
-            // its last step leaves an empty folder with none. That residue is the
-            // only folder without a marker a sweep touches, and it is reaped only
-            // while no deletion holds it: a live one holds this same exclusive
-            // lock between removing its marker and removing the folder.
-            Opened::Unmarked(tree) => {
-                if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
-                    kept(report, reported_kept, path, "another sweep is deleting it");
-                    continue;
+                if let Some(claim) =
+                    handle_opened_trash(opened, &path, trash, report, reported_kept)?
+                {
+                    claimed.push(claim);
                 }
-                reap_unmarked(tree, path, report, reported_kept);
             }
-            Opened::Refused(reason) => kept(report, reported_kept, path, &reason),
         }
     }
     Ok(claimed)

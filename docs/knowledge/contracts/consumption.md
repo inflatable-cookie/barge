@@ -74,6 +74,8 @@ Strict parsing stays where strictness is a safety property:
   it was installed with, and a mistyped config key must be refused by name.
 - The `barge.gateway.import/1` input document, which is an operator's reviewed
   input rather than reader state.
+- `maintain.json` (and `maintain/installation.json`), which only Barge itself
+  reads and writes for housekeeping history, resume cursors and timer setup.
 
 Non-Rust consumers use the CLI's `barge.<kind>/<n>` JSON documents. The
 document schema name and integer version identify the contract; consumers must
@@ -109,7 +111,7 @@ A free remote slot still wins over the host. A matching `local_allowed` run is
 never denied when its wait expires. Its progress names `host` while the host is
 what it awaits, or the remote's name while a full remote is.
 
-`barge status --json` keeps `volumes` unchanged and adds `machines`, `work` and `network`. Machine observations time out after 800 ms; `unreachable` does not imply asleep. Services are partial when `services_complete` is false. A null lease list or route count means unavailable, not zero. Service forwards are Barge-owned gateway routes; unnamed direct forwards are not discoverable. `status --storage --json` has the same additive document.
+`barge status --json` keeps `volumes` unchanged and adds `housekeeping`, `machines`, `work` and `network`. Machine observations time out after 800 ms; `unreachable` does not imply asleep. Services are partial when `services_complete` is false. A null lease list or route count means unavailable, not zero. Service forwards are Barge-owned gateway routes; unnamed direct forwards are not discoverable. `status --storage --json` has the same additive document.
 
 ## Run targets
 
@@ -143,7 +145,7 @@ status overview; the existing machine-list array keeps its established shape.
 
 | Schema | `data` fields | Commands |
 | --- | --- | --- |
-| `barge.status/1` | `volumes: [volume-status]`, `machines: overview-machines`, `work: overview-work`, `network: overview-network` | status |
+| `barge.status/1` | `volumes: [volume-status], housekeeping: housekeeping-status, machines: overview-machines, work: overview-work, network: overview-network` | status |
 | `barge.version/1` | `version: string` | --version |
 | `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
 | `barge.volume-removed/1` | `volume_name: string`, `ejected: bool`, `forgotten_areas: [string]` | volume remove |
@@ -158,6 +160,8 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.prune/1` | `prune: prune-report` | prune |
 | `barge.scratch/1` | `area_key: string`, `root: root`, `volume_name: string` | scratch new |
 | `barge.sweep/1` | `sweep: sweep-report` | scratch sweep |
+| `barge.maintain/1` | `maintain: maintain-report` | maintain |
+| `barge.maintain.setup/1` | `operation: string`, `dry_run: bool`, `steps: [string]` | maintain install, maintain uninstall |
 | `barge.layout-show/1` | `layout: layout`, `disagreements: [string]` | layout show |
 | `barge.layout-updated/1` | `layout: layout` | layout set |
 | `barge.path/1` | `path: string`, `fallback: bool` | path |
@@ -388,6 +392,9 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `swept-root` | `path: string`, `bytes: int` |
 | `skipped-root` | `path: string`, `reason: string` |
 | `sweep-report` | `deleted: [swept-root]`, `kept: [skipped-root]` |
+| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]` |
+| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string` |
+| `housekeeping-status` | `last_run: maintain-run?`, `error: string?` |
 | `layout` | `schema: string`, `classes: {*: placement}` |
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |
 | `survey-item` | `path: string`, `classification: string`, `bytes: int?`, `bytes_approximate: bool` |

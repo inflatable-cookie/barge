@@ -128,8 +128,9 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 
 Account state lives in `~/Library/Application Support/barge/` on macOS
 (`$XDG_STATE_HOME/barge/` on Linux; `BARGE_STATE_DIR` overrides both):
-`volumes.json`, `areas/<namespace>.<area>.json`, `layout.json`, `bindings.json`
-and `machines.json` ([machines](machines.md#registry-state)). Writes take the
+`volumes.json`, `areas/<namespace>.<area>.json`, `layout.json`, `bindings.json`,
+`machines.json` ([machines](machines.md#registry-state)) and `maintain.json`
+([resources](resources.md#housekeeping)). Writes take the
 one `lock` file there and publish by atomic rename. Every shared file reads a
 field it does not know by ignoring it and keeps it for the next write; the
 [consumption contract](contracts/consumption.md#forward-compatibility) owns that
@@ -223,6 +224,8 @@ let run = barge.scratch("Builds", "effigy")?.create("test-run", ttl)?;
 let (scratch, run) = barge.scratch_preferred(&["RAM", "Stash"], "effigy", "test-run", ttl)?;
 scratch.area().volume().name();                 // selected volume
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
+barge.maintain(MaintainOptions::default())?;      // bounded pass over every volume
+barge.last_maintain()?;                           // last recorded housekeeping run
 ```
 
 `Barge::open_read_only()` and `Barge::open_read_only_with(...)` inspect account

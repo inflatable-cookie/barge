@@ -1,0 +1,1 @@
+Added `barge maintain` (bounded, resumable low-I/O-priority sweeps of expired scratch and leftover area trash), per-user `barge maintain install|uninstall` scheduling (LaunchAgent on macOS, systemd user timer on Linux), and last-run visibility in `barge status` and the app's Storage view.

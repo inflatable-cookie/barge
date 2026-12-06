@@ -108,11 +108,27 @@ pub fn scratch_sizes(barge: &Barge) -> barge::Result<Vec<ScratchProjectView>> {
     Ok(scratch)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MaintainRunView {
+    pub finished_unix_ms: u64,
+    pub reclaimed_bytes: u64,
+    pub reclaimed_entries: usize,
+    pub complete: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HousekeepingView {
+    pub last_run: Option<MaintainRunView>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StorageOverview {
     pub volumes: Vec<DiskVolumeView>,
     pub ram_volumes: Vec<RamVolumeView>,
     pub scratch: Vec<ScratchProjectView>,
+    pub housekeeping: HousekeepingView,
 }
 
 /// Inspect registered volumes without acquiring a Barge write lock or creating state.
@@ -189,10 +205,28 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
     }
     sort_scratch(&mut scratch);
 
+    let housekeeping = match barge.last_maintain() {
+        Ok(last_run) => HousekeepingView {
+            last_run: last_run.map(|run| MaintainRunView {
+                finished_unix_ms: run.finished_unix_ms,
+                reclaimed_bytes: run.reclaimed_bytes,
+                reclaimed_entries: run.reclaimed_entries,
+                complete: run.complete,
+                error: run.error,
+            }),
+            error: None,
+        },
+        Err(error) => HousekeepingView {
+            last_run: None,
+            error: Some(error.to_string()),
+        },
+    };
+
     Ok(StorageOverview {
         volumes,
         ram_volumes,
         scratch,
+        housekeeping,
     })
 }
 
@@ -305,5 +339,17 @@ mod tests {
         assert_eq!(full.scratch[0].project, "effigy");
         assert_eq!(full.scratch[0].volume, "Stash");
         assert_eq!(full.scratch[0].roots, 1);
+        assert!(full.housekeeping.last_run.is_none());
+        assert!(full.housekeeping.error.is_none());
+
+        writer.maintain(barge::MaintainOptions::new()).unwrap();
+        let after = overview(&reader).unwrap();
+        assert!(after.housekeeping.last_run.is_some());
+        assert!(after.housekeeping.error.is_none());
+
+        std::fs::write(state.join("maintain.json"), "not valid json").unwrap();
+        let corrupt = overview(&reader).unwrap();
+        assert!(corrupt.housekeeping.last_run.is_none());
+        assert!(corrupt.housekeeping.error.is_some());
     }
 }

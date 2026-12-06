@@ -64,6 +64,9 @@ const AREAS: &[Area] = &[
                 "--volume V [--fallback V] --project P --label L [--ttl DUR]",
             ]),
             Command::new("scratch sweep", "--volume V [--project P]", "delete expired idle scratch roots"),
+            Command::new("maintain", "[--dry-run] [--budget DUR]", "sweep expired scratch and leftover area trash"),
+            Command::new("maintain install", "[--dry-run]", "install the scheduled housekeeping timer"),
+            Command::new("maintain uninstall", "[--dry-run]", "remove the scheduled housekeeping timer"),
             Command::new("prune", "--volume V [--dry-run]", "evict idle roots to meet space policy"),
             Command::new("layout show", "", "show resource placements"),
             Command::new("layout set", "<class> --volume V --path PATH [--absent POLICY]", "set a resource placement"),
@@ -259,7 +262,10 @@ pub(crate) fn help_for(arguments: &[String]) -> String {
             return leaf_help(command);
         }
     }
-    if let Some(command) = commands().find(|command| matches_path(words, command.path)) {
+    if let Some(command) = commands()
+        .filter(|command| matches_path(words, command.path))
+        .max_by_key(|command| command.path.len())
+    {
         return leaf_help(command);
     }
 

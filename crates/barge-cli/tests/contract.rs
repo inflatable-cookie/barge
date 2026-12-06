@@ -1777,3 +1777,112 @@ fn status_times_out_a_stalled_machine_without_waking_it() {
     assert_eq!(document["data"]["work"]["services_complete"], false);
     assert!(server.join().unwrap().starts_with("GET /v1/state?"));
 }
+
+#[test]
+fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
+    let fixture = Fixture::new();
+
+    // Before maintain runs, status reports "Housekeeping: not yet run".
+    let before_human = stdout(&fixture.run(&["status"]));
+    assert!(
+        before_human.contains("Housekeeping: not yet run"),
+        "{before_human}"
+    );
+    let before_json = parse_document(&fixture.json(&["status"]));
+    assert!(before_json["data"]["housekeeping"]["last_run"].is_null());
+    assert!(before_json["data"]["housekeeping"]["error"].is_null());
+
+    // Register a volume, create an expired scratch root and an active one.
+    assert!(fixture
+        .run(&[
+            "volume",
+            "add",
+            "--name",
+            "Builds",
+            "--mount",
+            fixture.mount(),
+        ])
+        .status
+        .success());
+    let created = parse_document(&fixture.json(&[
+        "scratch",
+        "new",
+        "--volume",
+        "Builds",
+        "--project",
+        "effigy",
+        "--label",
+        "old",
+        "--ttl",
+        "0s",
+    ]));
+    let old_path = PathBuf::from(created["data"]["root"]["path"].as_str().unwrap());
+    fs::write(old_path.join("artifact.bin"), vec![b'z'; 4096]).unwrap();
+
+    // Dry-run previews reclamation without deleting or updating status.
+    let dry = fixture.json(&["maintain", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    let dry_doc = parse_document(&dry);
+    assert_eq!(dry_doc["data"]["maintain"]["dry_run"], true);
+    assert_eq!(dry_doc["data"]["maintain"]["reclaimed_entries"], 1);
+    assert!(old_path.exists());
+    assert!(
+        parse_document(&fixture.json(&["status"]))["data"]["housekeeping"]["last_run"].is_null()
+    );
+
+    // Live run deletes expired root and surfaces in `barge status`.
+    let live = fixture.json(&["maintain", "--budget", "1m"]);
+    assert!(live.status.success(), "{}", stderr(&live));
+    let live_doc = parse_document(&live);
+    assert_eq!(live_doc["data"]["maintain"]["dry_run"], false);
+    assert_eq!(live_doc["data"]["maintain"]["complete"], true);
+    assert_eq!(live_doc["data"]["maintain"]["reclaimed_entries"], 1);
+    assert!(!old_path.exists());
+
+    let after_human = stdout(&fixture.run(&["status"]));
+    assert!(
+        after_human.contains("Housekeeping: ") && after_human.contains("reclaimed"),
+        "{after_human}"
+    );
+    let after_json = parse_document(&fixture.json(&["status"]));
+    assert_eq!(
+        after_json["data"]["housekeeping"]["last_run"]["reclaimed_entries"],
+        1
+    );
+
+    // Scheduling dry-run shows the plist / systemd units and managed marker.
+    let install_dry = fixture.json(&["maintain", "install", "--dry-run"]);
+    assert!(install_dry.status.success(), "{}", stderr(&install_dry));
+    let install_doc = parse_document(&install_dry);
+    assert_eq!(install_doc["data"]["operation"], "install");
+    assert_eq!(install_doc["data"]["dry_run"], true);
+    let steps = install_doc["data"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(steps.contains("Managed by Barge maintain"), "{steps}");
+    #[cfg(target_os = "macos")]
+    assert!(steps.contains("<key>StartInterval</key>"), "{steps}");
+    #[cfg(target_os = "linux")]
+    assert!(steps.contains("OnUnitActiveSec=1h"), "{steps}");
+
+    let uninstall_dry = fixture.json(&["maintain", "uninstall", "--dry-run"]);
+    assert!(uninstall_dry.status.success(), "{}", stderr(&uninstall_dry));
+    let uninstall_doc = parse_document(&uninstall_dry);
+    assert_eq!(uninstall_doc["data"]["operation"], "uninstall");
+    assert_eq!(uninstall_doc["data"]["dry_run"], true);
+
+    // Usage checks and help.
+    assert_eq!(
+        fixture.run(&["maintain", "--budget", "0s"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(fixture.run(&["maintain", "bogus"]).status.code(), Some(2));
+    assert!(stdout(&fixture.run(&["maintain", "--help"])).contains("usage: barge maintain "));
+    assert!(stdout(&fixture.run(&["maintain", "install", "--help"]))
+        .contains("usage: barge maintain install "));
+    assert!(stdout(&fixture.run(&["help", "storage"])).contains("maintain"));
+}
