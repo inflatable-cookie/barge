@@ -1688,6 +1688,7 @@ fn status_overview_keeps_legacy_volumes_and_reports_missing_sources() {
         "Work",
         "Network",
         "RAM: not configured",
+        "Doctor: run barge doctor",
     ] {
         assert!(human.contains(heading), "{human}");
     }

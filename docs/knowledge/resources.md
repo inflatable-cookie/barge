@@ -16,9 +16,11 @@ subfolder bind mounts and mounts whose identity cannot be resolved. Filesystems
 with noncanonical UUIDs, such as short FAT IDs, cannot currently be registered.
 
 `barge status` summarizes volume state, free space against reserve and floor,
-and RAM configuration. Run `barge doctor` for the issue count.
+and RAM configuration, with a hint to run `barge doctor` for the issue count.
 `barge status --storage` retains the volume and area detail; `barge volume list`
-also lists the volumes.
+also lists the volumes. Status and overview paths do not populate `displaced_at`;
+`barge doctor` reports displaced folders instead. This compatibility change was
+approved by the planner on 2026-12-06.
 
 ## The problem
 
