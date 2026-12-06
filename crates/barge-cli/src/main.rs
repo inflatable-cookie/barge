@@ -17,6 +17,7 @@ mod args;
 mod bind;
 mod container;
 mod doctor;
+mod gateway;
 mod human;
 mod init;
 mod layout;
@@ -155,6 +156,10 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
         }
         "machine" => {
             machine::machine(rest, json)?;
+            ExitCode::SUCCESS
+        }
+        "gateway" => {
+            gateway::gateway(rest, json)?;
             ExitCode::SUCCESS
         }
         "container" => {

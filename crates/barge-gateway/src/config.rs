@@ -1,7 +1,7 @@
 use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::net::SocketAddr as UnixSocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -47,22 +47,77 @@ impl Paths {
         }
     }
 
-    /// Machine-wide lock and socket under `/tmp/barge-gateway`, with persistent
-    /// state in the designated host user's `~/.barge/gateway`.
+    /// Per-user lock and socket with durable state in `~/.barge/gateway`.
+    /// Linux uses `$XDG_RUNTIME_DIR/barge-gateway` (or `/run/user/<uid>` as
+    /// the runtime base). macOS uses `/tmp/barge-gateway-<uid>`.
     pub fn production() -> Result<Self, Error> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .ok_or_else(|| invalid("HOME must name an absolute directory for gateway state"))?;
-        let mut paths = Self::new("/tmp/barge-gateway");
+        let uid = crate::private_state::uid();
+        #[cfg(target_os = "linux")]
+        let runtime = {
+            let runtime = linux_runtime(env::var_os("XDG_RUNTIME_DIR"), uid)?;
+            let base = crate::private_state::parent(&runtime)?;
+            crate::private_state::check_dir(base).map_err(|error| {
+                invalid(format!(
+                    "cannot use gateway runtime directory {}: {error}",
+                    base.display()
+                ))
+            })?;
+            runtime
+        };
+        #[cfg(target_os = "macos")]
+        let runtime = macos_runtime(uid);
+        let mut paths = Self::new(runtime);
         paths.state = home.join(".barge/gateway");
+        check_control_path(&paths.control)?;
         Ok(paths)
+    }
+
+    pub(crate) fn transition_lock(&self) -> PathBuf {
+        let mut path = self.lock.as_os_str().to_owned();
+        path.push(".transition");
+        path.into()
     }
 
     /// Location of the atomically published [crate::Endpoints] JSON snapshot.
     pub fn snapshot(&self) -> PathBuf {
         self.state.join("endpoints.json")
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_runtime(value: Option<std::ffi::OsString>, uid: u32) -> Result<PathBuf, Error> {
+    let base = value
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from);
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(invalid(
+            "XDG_RUNTIME_DIR must be absolute and cannot contain '..'",
+        ));
+    }
+    Ok(base.join("barge-gateway"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_runtime(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/tmp/barge-gateway-{uid}"))
+}
+
+fn check_control_path(path: &Path) -> Result<(), Error> {
+    UnixSocketAddr::from_pathname(path).map_err(|error| {
+        invalid(format!(
+            "invalid gateway control socket path {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 /// Runtime configuration for a gateway host.
@@ -77,14 +132,21 @@ pub struct Config {
     pub http_bind: SocketAddr,
     /// HTTPS listener address.
     pub https_bind: SocketAddr,
-    /// Local TLDs (for example `test`). Registered names also resolve.
+    /// DNS suffixes such as `test` or `dev.example.com`. Registered names also resolve.
     pub local_tlds: Vec<String>,
     /// Optional proxy status namespace, such as `/_gateway`.
     pub status_prefix: Option<String>,
     /// Minimum age before an orphaned cached certificate can be removed.
     pub orphan_cert_age: Duration,
+    /// Exit after the route table stays empty for this long. Off by default.
+    pub idle_grace: Option<Duration>,
+    /// Allow a same-user control client naming this host identity to stop it.
+    pub control_shutdown: bool,
     /// Label identifying this host to control clients.
     pub identity: String,
+    /// Obtain conventional macOS HTTP(S) descriptors from the root broker.
+    #[cfg(target_os = "macos")]
+    pub use_bind_broker: bool,
     pub(crate) private: bool,
     pub(crate) issuer: Option<Arc<dyn CertificateIssuer>>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -96,13 +158,17 @@ impl Config {
     pub fn new(paths: Paths) -> Self {
         Self {
             paths,
-            dns_bind: (Ipv4Addr::LOCALHOST, 15353).into(),
+            dns_bind: (Ipv4Addr::LOCALHOST, crate::setup::DNS_PORT).into(),
             http_bind: (Ipv4Addr::LOCALHOST, 80).into(),
             https_bind: (Ipv4Addr::LOCALHOST, 443).into(),
             local_tlds: vec!["test".to_owned()],
             status_prefix: None,
             orphan_cert_age: Duration::from_secs(30 * 24 * 3600),
+            idle_grace: None,
+            control_shutdown: false,
             identity: "barge-gateway".to_owned(),
+            #[cfg(target_os = "macos")]
+            use_bind_broker: false,
             private: false,
             issuer: Some(Arc::new(Mkcert::default())),
             clock: Arc::new(SystemClock),
@@ -121,6 +187,14 @@ impl Config {
         config.private = true;
         config.issuer = None;
         config
+    }
+
+    /// Use the conventional fallback ports where low-port binding is unavailable.
+    #[must_use]
+    pub fn with_high_ports(mut self) -> Self {
+        self.http_bind.set_port(crate::setup::FALLBACK_HTTP_PORT);
+        self.https_bind.set_port(crate::setup::FALLBACK_HTTPS_PORT);
+        self
     }
 
     /// Use a caller-provided CA or certificate command.
@@ -149,22 +223,29 @@ impl Config {
                 ));
             }
         }
-        UnixSocketAddr::from_pathname(&self.paths.control).map_err(|error| {
-            invalid(format!(
-                "invalid gateway control socket path {}: {error}",
-                self.paths.control.display()
-            ))
-        })?;
-        if self.paths.lock == self.paths.control {
+        check_control_path(&self.paths.control)?;
+        if self.paths.lock == self.paths.control
+            || self.paths.transition_lock() == self.paths.control
+        {
             return Err(invalid("lock and control socket need distinct paths"));
         }
         for reserved in ["routes.json", "certs", "endpoints.json"] {
             let slot = self.paths.state.join(reserved);
-            for runtime in [&self.paths.lock, &self.paths.control] {
+            for runtime in [
+                &self.paths.lock,
+                &self.paths.control,
+                &self.paths.transition_lock(),
+            ] {
                 if runtime.starts_with(&slot) || slot.starts_with(runtime) {
                     return Err(invalid("gateway runtime paths overlap a state entry"));
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if self.private && self.use_bind_broker {
+            return Err(invalid(
+                "private mode cannot contact the system bind broker",
+            ));
         }
         if self.private {
             if self.paths.lock != self.paths.state.join("host.lock")
@@ -185,11 +266,6 @@ impl Config {
         }
         for tld in &mut self.local_tlds {
             *tld = normalize_name(tld)?;
-            if tld.contains('.') {
-                return Err(invalid(format!(
-                    "local TLD {tld} contains more than one label"
-                )));
-            }
         }
         if let Some(prefix) = &self.status_prefix {
             let normalized = prefix.trim_end_matches('/');
@@ -211,5 +287,28 @@ impl Config {
             return Err(invalid("gateway host identity cannot be empty"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_runtimes_are_per_user_and_enforce_socket_length() {
+        assert_eq!(
+            linux_runtime(Some("/run/user/1001".into()), 1001).unwrap(),
+            Path::new("/run/user/1001/barge-gateway")
+        );
+        assert_eq!(
+            linux_runtime(None, 1002).unwrap(),
+            Path::new("/run/user/1002/barge-gateway")
+        );
+        assert!(linux_runtime(Some("relative".into()), 1001).is_err());
+        assert!(linux_runtime(Some("/run/user/../tmp".into()), 1001).is_err());
+        assert_ne!(macos_runtime(501), macos_runtime(502));
+        assert!(check_control_path(&macos_runtime(501).join("control.sock")).is_ok());
+        let long = linux_runtime(Some(format!("/run/{}", "x".repeat(108)).into()), 1001).unwrap();
+        assert!(check_control_path(&long.join("control.sock")).is_err());
     }
 }

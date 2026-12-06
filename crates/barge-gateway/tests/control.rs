@@ -6,12 +6,14 @@
 mod common;
 
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use barge_gateway::{elect, Clock, Election, Endpoints, Error, Owner, Route, PROTOCOL_VERSION};
+use barge_gateway::{
+    elect, Clock, Election, Endpoints, Error, Owner, Route, TcpAlias, PROTOCOL_VERSION,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, UnixStream};
 use tokio::sync::Barrier;
@@ -410,7 +412,143 @@ async fn an_inconclusive_target_probe_preserves_the_owner_claim() {
             Owner::new("tool", "foreign"),
         ))
         .await;
-    assert!(matches!(takeover, Err(Error::Conflict { .. })));
+    assert!(
+        matches!(takeover, Err(Error::Conflict { reason, .. }) if reason == "tool: cannot resolve [::invalid]:1234: invalid IPv6 address")
+    );
     assert_eq!(client.list().await.unwrap(), vec![original]);
     host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_control_client_reconnects_for_a_lease_renewal() {
+    let fixture = Fixture::new();
+    let host = fixture.start(fixture.config()).await;
+    let owner = Owner::new("tool", "lease");
+    let mut client = host.client().await;
+    let mut route = Route::new("renew.test", "127.0.0.1:32000", owner.clone());
+    route.lease = Some(Duration::from_secs(120));
+    let original = client.register(route).await.unwrap();
+
+    tokio::time::advance(Duration::from_secs(61)).await;
+
+    let renewed = client
+        .renew("renew.test", &owner, Duration::from_secs(180))
+        .await
+        .unwrap();
+    assert!(renewed.expires_at_ms > original.expires_at_ms);
+    host.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_shutdown_counts_only_continuously_empty_time() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config.idle_grace = Some(Duration::from_secs(10));
+    let host = fixture.start(config).await;
+    let mut client = host.client().await;
+    let owner = Owner::new("tool", "keep-alive");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let mut route = Route::new("idle.test", "127.0.0.1:32000", owner.clone());
+    route.lease = Some(Duration::from_secs(60));
+    client.register(route).await.unwrap();
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+    assert_eq!(client.status().await.unwrap().stats.routes, 1);
+
+    assert!(client.unregister("idle.test", &owner).await.unwrap());
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert_eq!(client.status().await.unwrap().stats.routes, 0);
+    host.join().await;
+    assert!(!fixture.config().paths.control.exists());
+}
+
+#[tokio::test]
+async fn handoff_refuses_an_older_requester_and_keeps_serving() {
+    let fixture = Fixture::new();
+    let host = fixture.start(fixture.config()).await;
+    let mut peer = UnixStream::connect(&host.endpoints.control).await.unwrap();
+    let hello = serde_json::to_vec(&serde_json::json!({
+        "version": PROTOCOL_VERSION - 1,
+        "replace": true
+    }))
+    .unwrap();
+    peer.write_u32(hello.len().try_into().unwrap())
+        .await
+        .unwrap();
+    peer.write_all(&hello).await.unwrap();
+    let size = within(peer.read_u32()).await.unwrap();
+    let mut answer = vec![0; size as usize];
+    peer.read_exact(&mut answer).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
+        serde_json::json!({"version": PROTOCOL_VERSION})
+    );
+    assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+    assert_eq!(
+        host.client().await.status().await.unwrap().endpoints,
+        host.endpoints
+    );
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn takeover_of_tcp_only_routes_probes_only_the_alias_target() {
+    let fixture = Fixture::new();
+    let host = fixture.start(fixture.config()).await;
+    let mut client = host.client().await;
+    let stopped = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let stopped_addr = stopped.local_addr().unwrap();
+    let live = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let name = "tcp-only.test";
+    let alias = |addr: SocketAddr, token: &str| {
+        Route::tcp_only(
+            name,
+            TcpAlias {
+                bind: SocketAddrV4::new(LOOPBACK, 0),
+                target: addr.to_string(),
+            },
+            Owner::new("tool", token),
+        )
+    };
+    client.register(alias(stopped_addr, "old")).await.unwrap();
+    drop(stopped);
+    let replaced = client
+        .register(alias(live.local_addr().unwrap(), "new"))
+        .await
+        .unwrap();
+    assert!(replaced.route.upstream.is_none());
+    let error = client
+        .register(alias(stopped_addr, "old"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Conflict { reason, .. } if reason.contains("is listening")));
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn control_shutdown_requires_the_named_host_and_its_opt_in() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config.identity = "effigy".to_owned();
+    let other = fixture.start(config).await;
+    let mut client = other.client().await;
+    let error = client.stop("barge").await.unwrap_err();
+    assert!(error.to_string().contains("gateway is hosted by effigy"));
+    assert!(client
+        .stop("effigy")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("does not accept shutdown"));
+    assert_eq!(client.status().await.unwrap().identity, "effigy");
+    other.stop().await;
+
+    let mut config = fixture.config();
+    config.identity = "barge".to_owned();
+    config.control_shutdown = true;
+    let owned = fixture.start(config).await;
+    let control = owned.endpoints.control.clone();
+    owned.client().await.stop("barge").await.unwrap();
+    owned.join().await;
+    assert!(!control.exists());
 }

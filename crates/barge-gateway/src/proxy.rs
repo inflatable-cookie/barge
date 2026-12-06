@@ -112,6 +112,13 @@ async fn handle(
         state.counters.no_route_requests.fetch_add(1, Relaxed);
         return response(StatusCode::NOT_FOUND, format!("no route for {name}"));
     };
+    let (Some(upstream), Some(pool)) = (&route.entry.route.upstream, &route.upstreams) else {
+        state.counters.no_route_requests.fetch_add(1, Relaxed);
+        return response(
+            StatusCode::NOT_FOUND,
+            format!("no HTTP upstream for {name}"),
+        );
+    };
     let path = req.uri().path_and_query().cloned();
     if route.entry.route.tls && sni.is_none() {
         let port = state.endpoints().https.port();
@@ -139,7 +146,7 @@ async fn handle(
 
     let mut uri = Uri::builder()
         .scheme(Scheme::HTTP)
-        .authority(route.entry.route.upstream.as_str());
+        .authority(upstream.as_str());
     if let Some(path) = path {
         uri = uri.path_and_query(path);
     }
@@ -163,7 +170,7 @@ async fn handle(
         headers.insert("x-forwarded-for", ip);
     }
 
-    let mut upstream = match timeout(RESPONSE_TIMEOUT, route.upstreams.request(req)).await {
+    let mut upstream = match timeout(RESPONSE_TIMEOUT, pool.request(req)).await {
         Ok(Ok(upstream)) => upstream,
         Ok(Err(error)) => {
             state.counters.upstream_errors.fetch_add(1, Relaxed);

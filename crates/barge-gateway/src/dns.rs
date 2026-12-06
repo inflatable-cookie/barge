@@ -6,18 +6,22 @@ use hickory_proto::rr::{rdata::A, DNSClass, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use tokio::net::UdpSocket;
 
-use crate::host::retry_after_receive_error;
+use crate::host::ReceiveBackoff;
 use crate::registration::Shared;
 
 const DNS_UDP_LIMIT: usize = 512;
 
 pub(crate) async fn serve(socket: &UdpSocket, tlds: &[String], state: &Shared) {
     let mut buffer = [0; DNS_UDP_LIMIT + 1];
+    let mut backoff = ReceiveBackoff::default();
     loop {
         let (length, peer) = match socket.recv_from(&mut buffer).await {
-            Ok(packet) => packet,
+            Ok(packet) => {
+                backoff.reset();
+                packet
+            }
             Err(error) => {
-                retry_after_receive_error("DNS", &error).await;
+                backoff.failed("DNS", &error).await;
                 continue;
             }
         };
@@ -55,10 +59,12 @@ fn reply(bytes: &[u8], tlds: &[String], state: &Shared) -> Option<(Vec<u8>, bool
         let name = query.name().to_ascii().to_ascii_lowercase();
         let domain = name.trim_end_matches('.');
         let route = state.route(domain);
-        let local = domain
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| tlds.iter().any(|tld| tld == last));
+        let local = tlds.iter().any(|suffix| {
+            domain == suffix
+                || domain
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        });
         if route.is_none() && !local {
             continue;
         }

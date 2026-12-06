@@ -6,15 +6,20 @@
 //!
 //! The gateway uses Unix sockets and supports macOS and Linux.
 
+pub mod bind_broker;
 mod config;
 mod control;
 mod dns;
 mod error;
 mod host;
+mod listener_handoff;
+#[cfg(target_os = "macos")]
+mod macos_socket;
 mod private_state;
 mod proxy;
 mod registration;
 mod routes;
+pub mod setup;
 mod stats;
 mod tcp_alias;
 mod tls;
@@ -22,7 +27,7 @@ mod tls;
 pub use config::{Clock, Config, Paths};
 pub use control::{Client, PROTOCOL_VERSION};
 pub use error::Error;
-pub use host::{elect, Election, Host};
+pub use host::{elect, elect_replacing, Election, Host};
 pub use routes::{Owner, Route, RouteEntry, TcpAlias};
 pub use stats::{Endpoints, Stats, Status};
 pub use tls::{Certificate, CertificateIssuer, Mkcert};

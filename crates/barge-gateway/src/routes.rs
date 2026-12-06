@@ -68,14 +68,15 @@ pub struct TcpAlias {
     pub target: String,
 }
 
-/// A named HTTP route with optional TLS, TCP forwarding and expiry.
+/// A named route with an HTTP upstream, a TCP alias, or both.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Route {
     /// DNS name (case-insensitive, with no wildcard).
     pub name: String,
     /// HTTP upstream as `host:port`, including bracketed IPv6 when needed.
-    pub upstream: String,
+    /// A TCP-only route has no upstream.
+    pub upstream: Option<String>,
     /// Serve HTTPS for this name and redirect plain HTTP to it.
     pub tls: bool,
     /// Optional TCP listener. Its address also becomes the DNS A answer.
@@ -91,7 +92,7 @@ impl Route {
     pub fn new(name: impl Into<String>, upstream: impl Into<String>, owner: Owner) -> Self {
         Self {
             name: name.into(),
-            upstream: upstream.into(),
+            upstream: Some(upstream.into()),
             tls: false,
             tcp: None,
             owner,
@@ -99,12 +100,34 @@ impl Route {
         }
     }
 
+    /// Construct a DNS and TCP route with no HTTP upstream or lease.
+    pub fn tcp_only(name: impl Into<String>, tcp: TcpAlias, owner: Owner) -> Self {
+        Self {
+            name: name.into(),
+            upstream: None,
+            tls: false,
+            tcp: Some(tcp),
+            owner,
+            lease: None,
+        }
+    }
+
     pub(crate) fn validate(&mut self, private: bool) -> Result<(), Error> {
         self.name = normalize_name(&self.name)?;
-        if self.tls && self.name.parse::<IpAddr>().is_ok() {
-            return Err(invalid("TLS routes need a DNS hostname for SNI"));
+        if self.upstream.is_none() && self.tcp.is_none() {
+            return Err(invalid("a route needs an HTTP upstream or a TCP alias"));
         }
-        self.upstream = target(&self.upstream)?.to_string();
+        if self.tls {
+            if self.upstream.is_none() {
+                return Err(invalid("TLS routes need an HTTP upstream"));
+            }
+            if self.name.parse::<IpAddr>().is_ok() {
+                return Err(invalid("TLS routes need a DNS hostname for SNI"));
+            }
+        }
+        if let Some(upstream) = &mut self.upstream {
+            *upstream = target(upstream)?.to_string();
+        }
         self.owner.validate()?;
         if self.lease.is_some_and(|lease| lease.is_zero()) {
             return Err(invalid("lease must be positive"));

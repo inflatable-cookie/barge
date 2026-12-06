@@ -72,6 +72,21 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<File>, Error> {
     }
 }
 
+/// Check that a transferred lock refers to the same file as the election path.
+/// The duplicate keeps the donor's flock until both processes close it.
+pub(crate) fn adopt_lock(file: File, path: &Path) -> Result<File, Error> {
+    let descriptor = file.metadata()?;
+    let expected = fs::symlink_metadata(path)?;
+    if !expected.is_file()
+        || !owner_only(&expected)
+        || expected.nlink() != 1
+        || (descriptor.dev(), descriptor.ino()) != (expected.dev(), expected.ino())
+    {
+        return Err(invalid("handoff lock does not match the gateway lock file"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn read_file(path: &Path) -> io::Result<File> {
     let file = File::options()
         .read(true)
@@ -146,7 +161,7 @@ pub(crate) async fn bind_control(path: &Path) -> Result<(UnixListener, RemoveOnD
         Err(error) => return Err(error.into()),
     }
     let listener = UnixListener::bind(path)?;
-    let cleanup = RemoveOnDrop(path.to_owned());
+    let cleanup = RemoveOnDrop::new(path.to_owned());
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok((listener, cleanup))
 }
@@ -163,14 +178,27 @@ pub(crate) fn check_peer(stream: &UnixStream) -> Result<(), Error> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct RemoveOnDrop(pub(crate) PathBuf);
+#[derive(Debug, Default)]
+pub(crate) struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_file(&self.0) {
+        let Some(path) = &self.0 else {
+            return;
+        };
+        if let Err(error) = fs::remove_file(path) {
             if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(path = %self.0.display(), %error, "could not remove gateway runtime file");
+                tracing::warn!(path = %path.display(), %error, "could not remove gateway runtime file");
             }
         }
     }
