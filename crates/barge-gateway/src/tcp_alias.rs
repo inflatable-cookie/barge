@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use tokio::time::timeout;
 
 use crate::host::{receive_with_retry, Scope};
 use crate::registration::Shared;
-use crate::{Error, Route};
+use crate::{Config, Error, Route};
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Key {
@@ -37,8 +37,31 @@ impl Key {
     }
 }
 
+trait AliasBroker: std::fmt::Debug + Send + Sync {
+    fn configure(&self, ip: Ipv4Addr, add: bool) -> io::Result<()>;
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct MacosBroker;
+
+#[cfg(target_os = "macos")]
+impl AliasBroker for MacosBroker {
+    fn configure(&self, ip: Ipv4Addr, add: bool) -> io::Result<()> {
+        if add {
+            crate::bind_broker::ensure_loopback_alias(ip)
+        } else {
+            crate::bind_broker::remove_loopback_alias(ip)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct Aliases(BTreeMap<Key, Listener>);
+pub(crate) struct Aliases {
+    listeners: BTreeMap<Key, Listener>,
+    broker: Option<Arc<dyn AliasBroker>>,
+    managed_ips: BTreeSet<Ipv4Addr>,
+}
 
 #[derive(Debug)]
 struct Listener {
@@ -67,8 +90,84 @@ impl Plan {
 }
 
 impl Aliases {
+    pub(crate) fn use_config(&mut self, _config: &Config) {
+        #[cfg(target_os = "macos")]
+        if _config.use_bind_broker {
+            self.broker = Some(Arc::new(MacosBroker));
+        }
+    }
+
+    pub(crate) fn remember(&mut self, route: &Route) {
+        if let Some(alias) = &route.tcp {
+            if self.broker.is_some() && *alias.bind.ip() != Ipv4Addr::LOCALHOST {
+                self.managed_ips.insert(*alias.bind.ip());
+            }
+        }
+    }
+
+    async fn configure_ip(&self, ip: Ipv4Addr, add: bool) -> io::Result<()> {
+        let Some(broker) = self.broker.clone() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || broker.configure(ip, add))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn ensure_new_ips(
+        &mut self,
+        desired: impl Iterator<Item = Ipv4Addr>,
+    ) -> Result<(), Error> {
+        if self.broker.is_none() {
+            return Ok(());
+        }
+        let bound = self.bound_ips();
+        let requested = desired
+            .filter(|ip| *ip != Ipv4Addr::LOCALHOST)
+            .collect::<BTreeSet<_>>();
+        for &ip in requested.difference(&bound) {
+            // If the broker configures the alias but loses its reply, it
+            // still needs to be cleaned up after the failed registration.
+            self.managed_ips.insert(ip);
+            self.configure_ip(ip, true)
+                .await
+                .map_err(|source| Error::Bind {
+                    service: "TCP loopback alias",
+                    address: (ip, 0).into(),
+                    source,
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn remove_unused_ips(&mut self) {
+        let bound = self.bound_ips();
+        let unused = self
+            .managed_ips
+            .difference(&bound)
+            .copied()
+            .collect::<Vec<_>>();
+        for ip in unused {
+            match self.configure_ip(ip, false).await {
+                Ok(()) => {
+                    self.managed_ips.remove(&ip);
+                }
+                Err(error) => {
+                    tracing::warn!(%ip, %error, "could not remove unused gateway loopback alias")
+                }
+            }
+        }
+    }
+
+    fn bound_ips(&self) -> BTreeSet<Ipv4Addr> {
+        self.listeners
+            .keys()
+            .map(|key| *key.address().ip())
+            .collect()
+    }
+
     pub(crate) fn offer(&self) -> Vec<(Key, Arc<TcpListener>)> {
-        self.0
+        self.listeners
             .iter()
             .map(|(key, listener)| (key.clone(), listener.socket.clone()))
             .collect()
@@ -83,14 +182,14 @@ impl Aliases {
             socket: Arc::new(socket),
             task: None,
         };
-        if self.0.insert(key, entry).is_some() {
+        if self.listeners.insert(key, entry).is_some() {
             return Err(crate::listener_handoff::invalid("duplicate TCP alias in handoff").into());
         }
         Ok(())
     }
 
     pub(crate) async fn prepare<'a>(
-        &self,
+        &mut self,
         routes: impl Iterator<Item = &'a Route>,
     ) -> Result<Plan, Error> {
         let mut desired = BTreeMap::new();
@@ -111,10 +210,12 @@ impl Aliases {
             }
         }
 
+        self.ensure_new_ips(desired.keys().map(|key| *key.address().ip()))
+            .await?;
         let mut addresses = BTreeMap::new();
         let mut new_listeners = BTreeMap::new();
         for key in desired.into_keys() {
-            if let Some(active) = self.0.get(&key) {
+            if let Some(active) = self.listeners.get(&key) {
                 addresses.insert(key, active.address);
                 continue;
             }
@@ -139,10 +240,10 @@ impl Aliases {
     }
 
     pub(crate) async fn apply(&mut self, mut plan: Plan) {
-        let mut retired = std::mem::take(&mut self.0);
+        let mut retired = std::mem::take(&mut self.listeners);
         for (key, address) in plan.addresses {
             if let Some(listener) = plan.new_listeners.remove(&key) {
-                self.0.insert(
+                self.listeners.insert(
                     key,
                     Listener {
                         address,
@@ -151,7 +252,7 @@ impl Aliases {
                     },
                 );
             } else if let Some(listener) = retired.remove(&key) {
-                self.0.insert(key, listener);
+                self.listeners.insert(key, listener);
             }
         }
         for task in retired
@@ -168,7 +269,7 @@ impl Aliases {
     }
 
     pub(crate) fn start(&mut self, shared: &Arc<Shared>, accepts: &Scope, forwards: &Scope) {
-        for (key, listener) in &mut self.0 {
+        for (key, listener) in &mut self.listeners {
             if listener.task.as_ref().is_some_and(JoinHandle::is_finished) {
                 listener.task = None;
             }
@@ -201,4 +302,50 @@ async fn forward(mut inbound: TcpStream, target: &str) -> io::Result<()> {
     let mut outbound = timeout(Duration::from_secs(5), TcpStream::connect(target)).await??;
     copy_bidirectional(&mut inbound, &mut outbound).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct FakeBroker(Mutex<Vec<(Ipv4Addr, bool)>>);
+
+    impl AliasBroker for FakeBroker {
+        fn configure(&self, ip: Ipv4Addr, add: bool) -> io::Result<()> {
+            self.0.lock().unwrap().push((ip, add));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_alias_is_kept_until_the_last_listener_is_gone() {
+        let broker = Arc::new(FakeBroker::default());
+        let mut aliases = Aliases {
+            broker: Some(broker.clone()),
+            ..Aliases::default()
+        };
+        let ip = Ipv4Addr::new(127, 1, 0, 9);
+        let keys = [11111, 11112].map(|port| Key::Fixed(SocketAddrV4::new(ip, port)));
+        aliases
+            .ensure_new_ips([Ipv4Addr::LOCALHOST, ip, ip].into_iter())
+            .await
+            .unwrap();
+        // The fake broker does not configure the test machine. Give the
+        // logical alias keys real, ephemeral sockets on the primary IP.
+        for key in &keys {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            aliases.adopt(key.clone(), socket).unwrap();
+        }
+        aliases.ensure_new_ips([ip].into_iter()).await.unwrap();
+        aliases.listeners.remove(&keys[0]);
+        aliases.remove_unused_ips().await;
+        assert_eq!(*broker.0.lock().unwrap(), vec![(ip, true)]);
+
+        aliases.listeners.remove(&keys[1]);
+        aliases.remove_unused_ips().await;
+        aliases.remove_unused_ips().await;
+        assert_eq!(*broker.0.lock().unwrap(), vec![(ip, true), (ip, false)]);
+    }
 }

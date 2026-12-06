@@ -112,7 +112,8 @@ impl Route {
         }
     }
 
-    pub(crate) fn validate(&mut self, private: bool) -> Result<(), Error> {
+    /// Validate and normalize a route without probing targets or binding listeners.
+    pub fn validate(&mut self) -> Result<(), Error> {
         self.name = normalize_name(&self.name)?;
         if self.upstream.is_none() && self.tcp.is_none() {
             return Err(invalid("a route needs an HTTP upstream or a TCP alias"));
@@ -137,9 +138,6 @@ impl Route {
                 || *tcp.bind.ip() == std::net::Ipv4Addr::new(127, 0, 0, 0)
             {
                 return Err(invalid("TCP aliases must bind an IPv4 loopback address"));
-            }
-            if private && tcp.bind.port() != 0 {
-                return Err(invalid("private TCP aliases need an ephemeral port"));
             }
             tcp.target = target(&tcp.target)?.to_string();
         }

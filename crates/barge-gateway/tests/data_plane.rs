@@ -368,6 +368,10 @@ impl TestCa {
 }
 
 impl CertificateIssuer for TestCa {
+    fn trust_anchor(&self) -> io::Result<Option<rustls::pki_types::CertificateDer<'static>>> {
+        Ok(Some(self.issuer.der().clone()))
+    }
+
     fn issue(&self, name: &str) -> io::Result<Certificate> {
         self.issued.fetch_add(1, Relaxed);
         let key = KeyPair::generate().map_err(io::Error::other)?;
@@ -407,6 +411,34 @@ async fn tls_get(connector: &TlsConnector, address: SocketAddr, name: &str) -> (
     drop(sender);
     within(driver).await.unwrap().unwrap();
     (cert, body)
+}
+
+#[tokio::test]
+async fn restart_with_a_different_ca_refreshes_a_cached_leaf() {
+    let fixture = Fixture::new();
+    let upstream = Upstream::http("ready").await;
+    let old = TestCa::new();
+    let host = fixture
+        .start(fixture.config().with_issuer(old.clone()))
+        .await;
+    let mut route = Route::new(
+        "app.test",
+        upstream.address.to_string(),
+        Owner::new("fixture", "app"),
+    );
+    route.tls = true;
+    host.client().await.register(route).await.unwrap();
+    let (old_leaf, _) = tls_get(&old.connector(), host.endpoints.https, "app.test").await;
+    host.stop().await;
+
+    let adopted = TestCa::new();
+    let host = fixture
+        .start(fixture.config().with_issuer(adopted.clone()))
+        .await;
+    let (new_leaf, _) = tls_get(&adopted.connector(), host.endpoints.https, "app.test").await;
+    assert_ne!(new_leaf, old_leaf);
+    assert_eq!(adopted.issued.load(Relaxed), 1);
+    host.stop().await;
 }
 
 #[tokio::test]

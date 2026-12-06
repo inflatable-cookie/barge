@@ -7,7 +7,7 @@ use std::process::{Command as Process, Stdio};
 use barge::{Error, Result};
 use barge_gateway::setup::{Command, ElevatedStep, ManagedFile};
 
-use super::{io_error, issuer, platform, refusal, Step};
+use super::{ca_issuer, io_error, platform, refusal, Step};
 
 pub(super) fn execute(step: &Step) -> Result<()> {
     match step {
@@ -25,14 +25,20 @@ pub(super) fn execute(step: &Step) -> Result<()> {
         Step::Trust {
             install,
             program,
-            state,
+            ca_root,
+            external,
         } => {
-            let ca = state.join("ca");
+            if *external {
+                return ca_issuer(ca_root, program, true)?
+                    .set_trust(*install)
+                    .map_err(io_error);
+            }
+            let ca = ca_root;
             if *install {
                 DirBuilder::new()
                     .mode(0o700)
                     .recursive(true)
-                    .create(&ca)
+                    .create(ca)
                     .map_err(io_error)?;
             }
             let metadata = ca.symlink_metadata().map_err(io_error)?;
@@ -45,7 +51,9 @@ pub(super) fn execute(step: &Step) -> Result<()> {
                     ca.display()
                 )));
             }
-            issuer(state, program).set_trust(*install).map_err(io_error)
+            ca_issuer(ca, program, false)?
+                .set_trust(*install)
+                .map_err(io_error)
         }
     }
 }

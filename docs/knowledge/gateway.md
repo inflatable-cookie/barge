@@ -10,12 +10,11 @@ targets to register.
 Set the same [`Paths`](../../crates/barge-gateway/src/config.rs) in both tools.
 The lock and control socket live under `$XDG_RUNTIME_DIR/barge-gateway` on
 Linux. When `XDG_RUNTIME_DIR` is unset, the runtime base is `/run/user/<uid>`.
-On macOS they live under `/tmp/barge-gateway-<uid>`. The Barge CLI places
-durable gateway state under the
-[Barge account state directory](architecture.md#layout-on-a-volume).
-Other hosts can supply that same state path through `Paths`. Use owner-only
-directories and keep the complete control socket path within the platform's
-Unix socket limit.
+On macOS they live under `/tmp/barge-gateway-<uid>`. `Paths::production()`
+puts durable state in the `gateway` subdirectory of the
+[Barge account state directory](architecture.md#layout-on-a-volume) and
+honors `BARGE_STATE_DIR`. Use owner-only directories and keep the complete
+control socket path within the platform's Unix socket limit.
 
 Call `elect(config).await`. The lock winner binds the listeners and returns
 `Election::Host`. Run `host.serve(shutdown).await` on a Tokio runtime, with a
@@ -40,11 +39,19 @@ and `routes` below a URL prefix to loopback HTTP clients.
 
 The [install guide](../install-gateway.md) covers the Barge host. Installation
 is explicit and checks for an existing Effigy job, conflicting listeners and
-foreign configuration before changing the machine. Barge keeps its own
-mkcert CA in account state and configures trust as the host user.
+foreign configuration before changing the machine. A blocked dry run prints
+the plan for a clear system and exits with the preflight refusal.
 
-Uninstall removes the services and managed files before asking mkcert to
-remove CA trust. If macOS refuses the trust change, the command exits
+Barge configures trust as the host user. It can create a CA in account state
+or adopt an external mkcert CA with an owner-controlled private key. The
+installation receipt records the external CA path and ownership. The installer
+skips trust installation when the CA is already trusted by the system.
+Leaf certificates are cached in Barge's state directory and checked against
+the configured CA before reuse.
+
+Uninstall removes the services and managed files. It keeps an external CA
+and its trust intact. For a Barge-managed CA, it then asks mkcert to remove
+trust. If macOS refuses the trust change, the command exits
 nonzero, identifies the CA certificate, and prints a retry command for the
 installing user's desktop session. The installation receipt stays available
 for that retry. The macOS SSH validation covered service and file removal.
@@ -52,8 +59,9 @@ Removing the VM fixture's CA trust is deferred because macOS requires
 interactive authorization.
 
 The library can plan, verify and remove macOS per-suffix resolver files and
-the Linux systemd-resolved drop-in. Both accept names such as `test` and
-`dev.example.com`. The plan lists the files and resolver service commands,
+the Linux systemd-resolved drop-in. The suffix list in the installation
+receipt configures the resolver, the host's DNS answers, and uninstall.
+The default is `test`. The plan lists the files and resolver service commands,
 and the caller supplies elevation. Removal requires matching contents with
 the Barge ownership marker.
 
@@ -122,8 +130,55 @@ connection pool per route, and passes WebSocket upgrades through to the
 upstream. A TCP alias takes an IPv4 loopback address, a port, and a
 destination as `host:port`. With port zero the host picks a port and
 reports it as `RouteEntry::tcp_addr`. Aliases on different ports can share an
-IP. The caller supplies additional loopback addresses through the macOS
-broker where needed.
+IP. A macOS host using the broker ensures each additional IP on `lo0`
+before binding, including on cold start. It removes the IP after the last
+listener using it is retired. Private mode never calls the system broker.
+
+## Import schema
+
+`barge gateway import FILE` accepts the `barge.gateway.routes/1` document
+printed by `barge gateway routes --json`. For example, this document
+imports a TCP-only route under the original Effigy checkout claim.
+
+```json
+{
+  "schema": "barge.gateway.routes/1",
+  "data": {
+    "routes": [
+      {
+        "route": {
+          "name": "db.test",
+          "upstream": null,
+          "tls": false,
+          "tcp": {"bind": "127.1.0.9:0", "target": "127.0.0.1:5432"},
+          "owner": {"tool": "effigy", "token": "/p", "checkout": "/p"},
+          "lease": null
+        },
+        "expires_at_ms": null,
+        "tcp_addr": "127.1.0.9:49152"
+      }
+    ]
+  }
+}
+```
+
+`data.routes` holds [`RouteEntry`](../../crates/barge-gateway/src/routes.rs)
+objects. An HTTP route uses a `host:port` string for `upstream`, may set
+`tls` to true, and can set `tcp` to null. The original claim is
+`route.owner`, including an absolute `checkout` path or null. Tool and
+token identify the claim. An export's `route.lease` is null or a duration
+with `secs` and `nanos` fields.
+
+Import derives the lease from `expires_at_ms`. Null makes a persistent
+claim. A future Unix millisecond timestamp becomes the remaining lease and
+a past deadline skips the route with a warning. Import uses `route.tcp.bind`
+as the bind request and ignores the host-assigned `tcp_addr`.
+
+Import validates the document before connecting. `--dry-run` stops after
+validation and reports expired entries. Actual import registers each route
+through the running host under the normal takeover rules and reports the
+outcome per route. A registration failure makes the command exit nonzero
+after it tries the remaining routes. Successful registrations stay in place.
 
 ## Certificates and private mode
 

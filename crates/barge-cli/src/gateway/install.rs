@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 
 use barge::{Error, Result};
 use barge_gateway::setup::{
-    Command, ElevatedStep, ManagedFile, ResolverAction, ResolverPlan, DNS_PORT, MANAGED,
+    normalize_suffixes, Command, ElevatedStep, ManagedFile, ResolverAction, ResolverPlan,
+    DEFAULT_SUFFIX, DNS_PORT, MANAGED,
 };
+use barge_gateway::{Config, Mkcert};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{installed_status, io_error, issuer, paths};
+use super::{gateway_error, installed_status, io_error, paths};
+use crate::args::{expect_no_positionals, Options};
 use crate::output::document;
 
 mod elevate;
@@ -27,6 +30,16 @@ struct Installation {
     uid: u32,
     gid: u32,
     high_ports: bool,
+    #[serde(default = "default_suffixes")]
+    suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_root: Option<PathBuf>,
+    #[serde(default)]
+    ca_external: bool,
+}
+
+fn default_suffixes() -> Vec<String> {
+    vec![DEFAULT_SUFFIX.to_owned()]
 }
 
 #[derive(Debug)]
@@ -45,7 +58,7 @@ impl Layout {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Step {
     Root(ElevatedStep),
     #[cfg(target_os = "macos")]
@@ -67,7 +80,8 @@ enum Step {
     Trust {
         install: bool,
         program: PathBuf,
-        state: PathBuf,
+        ca_root: PathBuf,
+        external: bool,
     },
 }
 
@@ -111,12 +125,13 @@ impl std::fmt::Display for Step {
             Self::Trust {
                 install,
                 program,
-                state,
+                ca_root,
+                ..
             } => {
                 write!(
                     out,
                     "run with CAROOT={:?} {} {}",
-                    state.join("ca"),
+                    ca_root,
                     program.display(),
                     if *install { "-install" } else { "-uninstall" }
                 )
@@ -137,40 +152,56 @@ impl Plan {
         installed: &Installation,
         install: bool,
         jobs: platform::Jobs,
+        trust: Option<Step>,
+    ) -> Result<Self> {
+        Self::build(layout, installed, install, jobs, trust, true)
+    }
+
+    fn build(
+        layout: &Layout,
+        installed: &Installation,
+        install: bool,
+        jobs: platform::Jobs,
+        trust: Option<Step>,
+        inspect: bool,
     ) -> Result<Self> {
         let action = if install {
             ResolverAction::Install
         } else {
             ResolverAction::Remove
         };
-        let resolver = ResolverPlan::new(
-            &layout.root,
-            platform::RESOLVER,
-            &["test".to_owned()],
-            DNS_PORT,
-            action,
-        )
+        let resolver = if inspect {
+            ResolverPlan::new(
+                &layout.root,
+                platform::RESOLVER,
+                &installed.suffixes,
+                DNS_PORT,
+                action,
+            )
+        } else {
+            ResolverPlan::preview_install(
+                &layout.root,
+                platform::RESOLVER,
+                &installed.suffixes,
+                DNS_PORT,
+            )
+        }
         .map_err(refusal)?;
         let service = platform::service(layout, installed)?;
-        let service_present = service.present().map_err(refusal)?;
+        let service_present = inspect && service.present().map_err(refusal)?;
         if jobs.user && !service_present {
             return Err(Error::refused(format!(
                 "a gateway job is loaded without the expected file {}",
                 service.path.display()
             )));
         }
-        let payload = Payload::new(layout, installed)?;
-        let ca = Step::Trust {
-            install,
-            program: installed.mkcert.clone(),
-            state: layout.state.clone(),
-        };
+        let payload = Payload::new(layout, installed, inspect)?;
         let mut steps = Vec::new();
         if install {
             payload.install(installed, &mut steps);
-            platform::broker(layout, installed, install, jobs, &mut steps)?;
+            platform::broker(layout, installed, install, jobs, inspect, &mut steps)?;
             steps.extend(resolver.steps().iter().cloned().map(Step::Root));
-            steps.push(ca);
+            steps.extend(trust);
             if !service_present {
                 steps.push(Step::UserFile {
                     file: service.clone(),
@@ -187,19 +218,16 @@ impl Plan {
                 });
                 platform::user_cleanup(&mut steps);
             }
-            platform::broker(layout, installed, install, jobs, &mut steps)?;
+            platform::broker(layout, installed, install, jobs, inspect, &mut steps)?;
             steps.extend(resolver.steps().iter().cloned().map(Step::Root));
             payload.remove(&mut steps);
-            if layout
-                .state
-                .join("ca/rootCA.pem")
-                .try_exists()
-                .map_err(io_error)?
-            {
-                steps.push(ca);
-            }
+            steps.extend(trust);
         }
         Ok(Self { steps, resolver })
+    }
+
+    fn step_text(&self) -> Vec<String> {
+        self.steps.iter().map(ToString::to_string).collect()
     }
 
     fn apply(&self, mut execute: impl FnMut(&Step) -> Result<()>) -> Result<()> {
@@ -258,7 +286,7 @@ struct Payload {
 }
 
 impl Payload {
-    fn new(layout: &Layout, installed: &Installation) -> Result<Self> {
+    fn new(layout: &Layout, installed: &Installation, inspect: bool) -> Result<Self> {
         if installed.high_ports {
             return Ok(Self {
                 marker: None,
@@ -274,8 +302,8 @@ impl Payload {
             contents: format!("{MANAGED}\nuid={}\n", installed.uid),
         };
         let executable = directory.join("barge");
-        let marker_present = marker.present().map_err(refusal)?;
-        let executable_present = exists(&executable)?;
+        let marker_present = inspect && marker.present().map_err(refusal)?;
+        let executable_present = inspect && exists(&executable)?;
         if executable_present && !marker_present {
             return Err(Error::refused(format!(
                 "{} is already occupied",
@@ -338,7 +366,19 @@ impl Payload {
     }
 }
 
-pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bool) -> Result<()> {
+pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()> {
+    let (values, flags, repeat): (&[_], &[_], _) = if install {
+        (&["ca-root"], &["dry-run", "high-ports"], Some("suffix"))
+    } else {
+        (&[], &["dry-run"], None)
+    };
+    let options = Options::parse_repeated(args, values, flags, repeat)?;
+    expect_no_positionals(&options)?;
+    let dry_run = options.flag("dry-run");
+    let high_ports = options.flag("high-ports");
+    if high_ports && !cfg!(target_os = "linux") {
+        return Err(Error::usage("--high-ports is only available on Linux"));
+    }
     let paths = paths()?;
     let layout = Layout {
         root: PathBuf::from("/"),
@@ -355,43 +395,58 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     if !install && receipt.is_none() {
         return show(false, dry_run, json, &[]);
     }
-    if install {
-        platform::legacy_conflict(&layout, uid)?;
-    }
-    let current = match receipt {
-        Some(ref receipt) if !install || receipt.high_ports == high_ports => receipt.clone(),
-        Some(_) => {
-            return Err(Error::refused(
-                "uninstall the current Barge gateway before changing the port plan",
-            ))
-        }
-        None => Installation::discover(uid, gid, high_ports)?,
+    let legacy = if install {
+        platform::legacy_conflict(&layout)
+    } else {
+        Ok(())
+    };
+    let legacy = if dry_run {
+        legacy
+    } else {
+        legacy?;
+        Ok(())
+    };
+    let ca_root = options
+        .values
+        .get("ca-root")
+        .map(|path| {
+            fs::canonicalize(path).map_err(|error| {
+                Error::refused(format!("cannot open CA directory {path:?}: {error}"))
+            })
+        })
+        .transpose()?;
+    let suffixes = normalize_suffixes(&options.repeated).map_err(gateway_error)?;
+    let current = if let Some(current) = &receipt {
+        current.check_options(install, high_ports, &suffixes, ca_root.as_deref())?;
+        current.clone()
+    } else {
+        Installation::discover(uid, gid, high_ports, suffixes, ca_root)?
     };
     if current.uid != uid {
         return Err(Error::refused(
             "this gateway installation belongs to another user",
         ));
     }
-    let jobs = platform::jobs(&layout, &current)?;
-    let plan = Plan::new(&layout, &current, install, jobs)?;
-    if install {
-        let running = installed_status(&paths.control, false).await?;
-        if let Some(status) = &running {
-            if receipt.is_none() || !jobs.user {
-                return Err(Error::refused(format!(
-                    "stop the foreground Barge gateway (PID {}) before installing its user service",
-                    status.pid,
-                )));
-            }
+    let trust = current.trust_step(&layout.state, install, platform::ca_trusted)?;
+    let checked = async {
+        legacy?;
+        let jobs = platform::jobs(&layout, &current)?;
+        if install {
+            install_preflight(&paths.control, &current, receipt.is_some() && jobs.user).await?;
         }
-        platform::check_ports(running.as_ref(), high_ports)?;
-        platform::verify_prerequisites(&current)?;
+        Plan::new(&layout, &current, install, jobs, trust.clone())
     }
-    let steps = plan
-        .steps
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    .await;
+    let plan = match checked {
+        Ok(plan) => plan,
+        Err(blocked) if install && dry_run => {
+            return show_blocked_install(&layout, &current, trust, blocked, |steps| {
+                show(true, true, json, steps)
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let steps = plan.step_text();
     if dry_run || !json {
         show(install, dry_run, json, &steps)?;
     }
@@ -412,24 +467,7 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     }
     if install {
         plan.apply(elevate::execute)?;
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if let Some(status) = installed_status(&paths.control, true).await? {
-                    let (http, https) = if high_ports {
-                        (barge_gateway::setup::FALLBACK_HTTP_PORT, barge_gateway::setup::FALLBACK_HTTPS_PORT)
-                    } else { (80, 443) };
-                    if status.endpoints.dns.port() == DNS_PORT
-                        && status.endpoints.http.port() == http
-                        && status.endpoints.https.port() == https
-                    {
-                        return Ok::<_, Error>(());
-                    }
-                    return Err(Error::refused("the running Barge gateway uses a different port plan"));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        }).await.map_err(|_| Error::refused("the installed gateway did not start; check the user service logs and retry install"))?;
-        ready?;
+        wait_until_ready(&paths.control, high_ports).await?;
     } else {
         plan.uninstall(&layout, &current, elevate::execute)?;
     }
@@ -439,8 +477,80 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     Ok(())
 }
 
+async fn wait_until_ready(control: &Path, high_ports: bool) -> Result<()> {
+    use barge_gateway::setup::{FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT};
+    use std::time::Duration;
+
+    let ports = if high_ports {
+        (FALLBACK_HTTP_PORT, FALLBACK_HTTPS_PORT)
+    } else {
+        (80, 443)
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = installed_status(control, true).await? {
+                let endpoints = status.endpoints;
+                if (endpoints.http.port(), endpoints.https.port()) == ports
+                    && endpoints.dns.port() == DNS_PORT
+                {
+                    return Ok(());
+                }
+                return Err(Error::refused(
+                    "the running Barge gateway uses a different port plan",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        Error::refused(
+            "the installed gateway did not start; check the user service logs and retry install",
+        )
+    })?
+}
+
+async fn install_preflight(control: &Path, current: &Installation, managed: bool) -> Result<()> {
+    let running = installed_status(control, false).await?;
+    if let Some(status) = &running {
+        if !managed {
+            return Err(Error::refused(format!(
+                "stop the foreground Barge gateway (PID {}) before installing its user service",
+                status.pid,
+            )));
+        }
+    }
+    platform::check_ports(running.as_ref(), current.high_ports)?;
+    platform::verify_prerequisites(current)
+}
+
+fn show_blocked_install(
+    layout: &Layout,
+    current: &Installation,
+    trust: Option<Step>,
+    blocked: Error,
+    show_steps: impl FnOnce(&[String]) -> Result<()>,
+) -> Result<()> {
+    let preview = Plan::build(
+        layout,
+        current,
+        true,
+        platform::Jobs::default(),
+        trust,
+        false,
+    )?;
+    show_steps(&preview.step_text())?;
+    Err(blocked)
+}
+
 impl Installation {
-    fn discover(uid: u32, gid: u32, high_ports: bool) -> Result<Self> {
+    fn discover(
+        uid: u32,
+        gid: u32,
+        high_ports: bool,
+        suffixes: Vec<String>,
+        ca_root: Option<PathBuf>,
+    ) -> Result<Self> {
         let home = absolute_env("HOME")?;
         let service_dir = platform::service_dir(&home)?;
         Ok(Self {
@@ -450,7 +560,91 @@ impl Installation {
             uid,
             gid,
             high_ports,
+            suffixes: if suffixes.is_empty() {
+                default_suffixes()
+            } else {
+                suffixes
+            },
+            ca_external: ca_root.is_some(),
+            ca_root,
         })
+    }
+
+    fn check_options(
+        &self,
+        install: bool,
+        high_ports: bool,
+        suffixes: &[String],
+        ca: Option<&Path>,
+    ) -> Result<()> {
+        if install
+            && (self.high_ports != high_ports
+                || (!suffixes.is_empty() && self.suffixes != suffixes)
+                || ca.is_some_and(|ca| self.ca_root.as_deref() != Some(ca)))
+        {
+            return Err(Error::refused(
+                "uninstall the current Barge gateway before changing its ports, suffixes or CA",
+            ));
+        }
+        Ok(())
+    }
+
+    fn trust_step(
+        &self,
+        state: &Path,
+        install: bool,
+        trusted: impl FnOnce(&Path) -> Result<bool>,
+    ) -> Result<Option<Step>> {
+        let ca_root = self.ca_root.clone().unwrap_or_else(|| state.join("ca"));
+        let certificate = ca_root.join("rootCA.pem");
+        if install {
+            if self.ca_external {
+                ca_issuer(&ca_root, &self.mkcert, true)?;
+            }
+            if certificate.try_exists().map_err(io_error)? && trusted(&certificate)? {
+                return Ok(None);
+            }
+        } else if self.ca_external || !certificate.try_exists().map_err(io_error)? {
+            return Ok(None);
+        }
+        Ok(Some(Step::Trust {
+            install,
+            ca_root,
+            program: self.mkcert.clone(),
+            external: self.ca_external,
+        }))
+    }
+}
+
+pub(super) fn configure(config: Config) -> Result<Config> {
+    let layout = Layout {
+        root: PathBuf::from("/"),
+        state: config.paths.state.clone(),
+    };
+    let program = env::var_os("BARGE_GATEWAY_MKCERT").map(PathBuf::from);
+    let Some(installation) = read_receipt(&layout)? else {
+        let program = program.unwrap_or_else(|| PathBuf::from("mkcert"));
+        return Ok(config.with_issuer(Mkcert::new(program).with_ca_root(layout.state.join("ca"))));
+    };
+    let mut config = config.with_issuer(ca_issuer(
+        &installation
+            .ca_root
+            .unwrap_or_else(|| layout.state.join("ca")),
+        &program.unwrap_or(installation.mkcert),
+        installation.ca_external,
+    )?);
+    config.local_tlds = installation.suffixes;
+    Ok(config)
+}
+
+fn ca_issuer(root: &Path, program: &Path, external: bool) -> Result<Mkcert> {
+    let issuer = Mkcert::new(program);
+    if external {
+        issuer
+            .with_existing_ca_root(root)
+            .map_err(|error| Error::refused(error.to_string()))
+    } else {
+        Ok(issuer.with_ca_root(root))
     }
 }
 
@@ -554,9 +748,21 @@ fn read_receipt(layout: &Layout) -> Result<Option<Installation>> {
             path.display()
         )));
     }
-    serde_json::from_reader(file.take(65536))
-        .map(Some)
-        .map_err(|error| Error::refused(format!("cannot read {}: {error}", path.display())))
+    let installation: Installation = serde_json::from_reader(file.take(65536))
+        .map_err(|error| Error::refused(format!("cannot read {}: {error}", path.display())))?;
+    if installation.ca_external != installation.ca_root.is_some()
+        || installation
+            .ca_root
+            .as_ref()
+            .is_some_and(|root| !root.is_absolute())
+        || installation.suffixes.is_empty()
+    {
+        return Err(Error::refused(format!(
+            "invalid gateway installation record {}",
+            path.display()
+        )));
+    }
+    Ok(Some(installation))
 }
 
 fn write_receipt(layout: &Layout, installation: &Installation) -> Result<()> {
@@ -589,6 +795,28 @@ fn refusal(error: barge_gateway::Error) -> Error {
 mod tests {
     use super::*;
 
+    fn installation_at(root: &Path) -> Installation {
+        Installation {
+            executable: root.join("owner's bin/barge"),
+            mkcert: root.join("bin/mkcert"),
+            service_dir: root.join("user-services"),
+            uid: 1000,
+            gid: 1000,
+            high_ports: false,
+            suffixes: vec!["dev.example.co.uk".to_owned(), DEFAULT_SUFFIX.to_owned()],
+            ca_root: None,
+            ca_external: false,
+        }
+    }
+
+    fn fixture_trust(installation: &Installation, layout: &Layout, install: bool) -> Option<Step> {
+        installation
+            .trust_step(&layout.state, install, |_| {
+                panic!("managed CA should not probe")
+            })
+            .unwrap()
+    }
+
     #[test]
     fn install_and_uninstall_plan_routes_machine_writes_through_elevation() {
         let tmp = tempfile::tempdir().unwrap();
@@ -596,16 +824,19 @@ mod tests {
             root: tmp.path().join("system"),
             state: tmp.path().join("owner's state/gateway"),
         };
-        let installation = Installation {
-            executable: tmp.path().join("owner's bin/barge"),
-            mkcert: tmp.path().join("bin/mkcert"),
-            service_dir: tmp.path().join("user-services"),
-            uid: 1000,
-            gid: 1000,
-            high_ports: false,
-        };
+        let installation = installation_at(tmp.path());
         let service = platform::service(&layout, &installation).unwrap();
-        let install = Plan::new(&layout, &installation, true, platform::Jobs::default()).unwrap();
+        let install = Plan::new(
+            &layout,
+            &installation,
+            true,
+            platform::Jobs::default(),
+            fixture_trust(&installation, &layout, true),
+        )
+        .unwrap();
+        let steps = install.step_text().join("\n");
+        assert!(steps.contains("dev.example.co.uk"));
+        assert!(steps.contains("test"));
         assert!(!layout.root.exists());
         assert!(!service.path.exists());
         let mut writes = Vec::new();
@@ -656,8 +887,14 @@ mod tests {
             fs::write(&path, []).unwrap();
             path
         };
-        let uninstall =
-            Plan::new(&layout, &installation, false, platform::Jobs::default()).unwrap();
+        let uninstall = Plan::new(
+            &layout,
+            &installation,
+            false,
+            platform::Jobs::default(),
+            fixture_trust(&installation, &layout, false),
+        )
+        .unwrap();
         #[cfg(target_os = "macos")]
         let uninstall = {
             let denied = "The authorization was denied since no user interaction was possible.";
@@ -689,7 +926,14 @@ mod tests {
                 .system(barge_gateway::bind_broker::PLIST_PATH)
                 .exists());
             assert!(!layout.system(platform::PAYLOAD_DIR).join("barge").exists());
-            Plan::new(&layout, &installation, false, platform::Jobs::default()).unwrap()
+            Plan::new(
+                &layout,
+                &installation,
+                false,
+                platform::Jobs::default(),
+                fixture_trust(&installation, &layout, false),
+            )
+            .unwrap()
         };
         let mut trust_removed = false;
         uninstall
@@ -718,7 +962,30 @@ mod tests {
         fs::create_dir_all(definition.parent().unwrap()).unwrap();
         fs::write(&definition, "foreign definition").unwrap();
 
-        let error = platform::legacy_conflict(&layout, 1000).unwrap_err();
+        let resolver = ResolverPlan::preview_install(
+            &layout.root,
+            platform::RESOLVER,
+            &default_suffixes(),
+            DNS_PORT,
+        )
+        .unwrap();
+        let foreign_resolver = &resolver.files()[0].path;
+        fs::create_dir_all(foreign_resolver.parent().unwrap()).unwrap();
+        fs::write(foreign_resolver, "foreign resolver").unwrap();
+
+        let blocked = platform::legacy_conflict(&layout).unwrap_err();
+        let installation = installation_at(tmp.path());
+        let trust = fixture_trust(&installation, &layout, true);
+        let error = show_blocked_install(&layout, &installation, trust, blocked, |steps| {
+            assert!(steps.iter().any(|line| line.contains("dev.example.co.uk")));
+            assert!(steps
+                .iter()
+                .any(|line| line.contains("root-owned executable")));
+            assert!(steps.iter().any(|line| line.contains("mkcert -install")));
+            assert!(steps.iter().any(|line| line.contains("user-services")));
+            Ok(())
+        })
+        .unwrap_err();
         assert!(error
             .to_string()
             .contains("dev.effigy.gateway.bind-broker.501.plist"));
@@ -726,6 +993,108 @@ mod tests {
             fs::read_to_string(&definition).unwrap(),
             "foreign definition"
         );
+        assert_eq!(
+            fs::read_to_string(foreign_resolver).unwrap(),
+            "foreign resolver"
+        );
         assert!(!layout.state.exists());
+    }
+
+    #[test]
+    fn adopts_trusted_external_ca_and_keeps_it_on_uninstall() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: tmp.path().join("system"),
+            state: tmp.path().join("state/gateway"),
+        };
+        let ca = tmp.path().join("mkcert");
+        fs::create_dir(&ca).unwrap();
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o755)).unwrap();
+        let cert = ca.join("rootCA.pem");
+        let key = ca.join("rootCA-key.pem");
+        fs::write(&cert, "fixture CA").unwrap();
+        fs::write(&key, "fixture private key").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut installation = installation_at(tmp.path());
+        installation.ca_external = true;
+        installation.ca_root = Some(ca);
+        let refused = installation
+            .trust_step(&layout.state, true, |_| {
+                panic!("insecure key must fail first")
+            })
+            .unwrap_err();
+        assert!(refused.message().contains("private key"));
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut checked = false;
+        let trust = installation
+            .trust_step(&layout.state, true, |path| {
+                assert_eq!(path, cert);
+                checked = true;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(checked);
+        assert!(trust.is_none());
+        let install = Plan::new(
+            &layout,
+            &installation,
+            true,
+            platform::Jobs::default(),
+            trust,
+        )
+        .unwrap();
+        assert!(install
+            .steps
+            .iter()
+            .all(|step| !matches!(step, Step::Trust { .. })));
+        assert!(matches!(
+            installation
+                .trust_step(&layout.state, true, |_| Ok(false))
+                .unwrap(),
+            Some(Step::Trust {
+                external: true,
+                install: true,
+                ..
+            })
+        ));
+
+        fs::create_dir_all(&layout.state).unwrap();
+        write_receipt(&layout, &installation).unwrap();
+        let persisted = read_receipt(&layout).unwrap().unwrap();
+        assert_eq!(persisted, installation);
+        let host_config = configure(Config::private(&layout.state)).unwrap();
+        assert_eq!(host_config.local_tlds, installation.suffixes);
+        let trust = persisted
+            .trust_step(&layout.state, false, |_| {
+                panic!("external CA must be left alone")
+            })
+            .unwrap();
+        let uninstall =
+            Plan::new(&layout, &persisted, false, platform::Jobs::default(), trust).unwrap();
+        uninstall
+            .uninstall(&layout, &persisted, |step| {
+                assert!(!matches!(step, Step::Trust { .. }));
+                Ok(())
+            })
+            .unwrap();
+        assert!(!layout.receipt().exists());
+        assert_eq!(fs::read_to_string(cert).unwrap(), "fixture CA");
+        assert_eq!(fs::read_to_string(key).unwrap(), "fixture private key");
+    }
+
+    #[test]
+    fn legacy_receipt_uses_managed_ca_and_default_suffix() {
+        let legacy: Installation = serde_json::from_value(json!({
+            "executable": "/bin/barge", "mkcert": "/bin/mkcert", "service_dir": "/services",
+            "uid": 1000, "gid": 1000, "high_ports": false
+        }))
+        .unwrap();
+        assert_eq!(legacy.suffixes, default_suffixes());
+        assert!(!legacy.ca_external);
+        assert!(legacy.ca_root.is_none());
     }
 }
