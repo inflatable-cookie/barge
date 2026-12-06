@@ -32,7 +32,7 @@ use crate::Result;
 /// How long the hand-back's countdown runs before logind is asked to suspend.
 /// The countdown is what makes the action visible to `barge machine status`,
 /// the app and `barge machine cancel`, so it is not immediate.
-pub(crate) const HANDBACK_COUNTDOWN_S: u32 = 60;
+const HANDBACK_COUNTDOWN_S: u32 = 60;
 
 /// Longest the hand-back sleeps before re-reading the desk, inhibitors and
 /// work. Short enough that a returning user cancels it promptly, long enough
@@ -58,7 +58,7 @@ pub(crate) struct Work {
 
 /// Everything one reading of the hand-back decides on. Plain data so the
 /// decision is a function of it and tests never wait on a real clock.
-pub(crate) struct Conditions {
+struct Conditions {
     pub now_unix_ms: u64,
     /// `power.idle_suspend_after_s`; zero disables the hand-back.
     pub threshold_s: u64,
@@ -73,7 +73,7 @@ pub(crate) struct Conditions {
 
 /// What the hand-back does with one reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Decision {
+enum Decision {
     /// The desk has been idle for the threshold and nothing else objects.
     Suspend,
     /// The desk is idle but not for the threshold yet. Look again at this
@@ -86,7 +86,7 @@ pub(crate) enum Decision {
 
 /// Why the hand-back declined to suspend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reason {
+enum Reason {
     Disabled,
     DeskActive,
     DeskUnknown,
@@ -156,7 +156,7 @@ impl Conditions {
 }
 
 /// Where the desk state comes from.
-pub(crate) trait DeskSource: Send + Sync {
+trait DeskSource: Send + Sync {
     /// The valid desk reading at `now_unix_ms`.
     fn desk(&self, now_unix_ms: u64) -> DeskReading;
 }

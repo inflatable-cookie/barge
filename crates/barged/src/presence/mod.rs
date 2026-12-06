@@ -177,7 +177,8 @@ pub enum DeskReading {
 /// `UserActivitySource::PresenceFile`. If at least one fresh file is present
 /// and none are active (and no `.json` file is corrupt/unreadable), returns
 /// `Some(false)` with `UserActivitySource::PresenceFile`. Missing directories,
-/// empty directories, and stale-only directories return `Unknown`.
+/// empty directories, stale-only directories and unreadable files return
+/// `Unknown`.
 pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserActivity {
     let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
         return UserActivity::unknown();
