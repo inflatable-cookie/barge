@@ -232,6 +232,8 @@ name = "barge-app"
 version = "0.1.0"
 dependencies = [
  "barge",
+ "barge-containers",
+ "barge-gateway",
  "barge-machine",
  "block2",
  "longhorn-config",
@@ -249,6 +251,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
+ "tokio",
 ]
 
 [[package]]

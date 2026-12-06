@@ -1,9 +1,9 @@
-//! Read-only storage projection for the app renderer.
+//! Read-only storage projection for the app renderer and menu bar.
 
-use barge::{Barge, VolumeState};
+use barge::{Availability, Barge, Durability, RamSource, VolumeState};
 use serde::Serialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Presence {
     Present,
@@ -11,11 +11,63 @@ pub enum Presence {
     Mismatch,
 }
 
+impl From<&VolumeState> for Presence {
+    fn from(state: &VolumeState) -> Self {
+        match state {
+            VolumeState::Present => Self::Present,
+            VolumeState::Absent => Self::Absent,
+            VolumeState::Mismatch { .. } => Self::Mismatch,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VolumeSummary {
     pub name: String,
     pub presence: Presence,
     pub free_bytes: Option<u64>,
+    pub is_ram: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiskVolumeView {
+    pub name: String,
+    pub mount: String,
+    pub presence: Presence,
+    pub free_bytes: Option<u64>,
+    pub reserve_bytes: u64,
+    pub floor_bytes: u64,
+    pub availability: &'static str,
+    pub durability: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RamVolumeView {
+    pub name: String,
+    pub mount: String,
+    pub presence: Presence,
+    pub size_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub reserve_bytes: u64,
+    pub source: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScratchProjectView {
+    pub project: String,
+    pub volume: String,
+    pub roots: usize,
+    pub bytes: u64,
+    pub fallback: bool,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StorageOverview {
+    pub volumes: Vec<DiskVolumeView>,
+    pub ram_volumes: Vec<RamVolumeView>,
+    pub scratch: Vec<ScratchProjectView>,
 }
 
 /// Inspect registered volumes without acquiring a Barge write lock or creating state.
@@ -33,16 +85,92 @@ pub fn volumes(barge: &Barge) -> barge::Result<Vec<VolumeSummary>> {
                 name: volume.name().to_owned(),
                 presence,
                 free_bytes,
+                is_ram: volume.spec().ram.is_some(),
             })
         })
         .collect()
 }
 
+/// Inspect disk volumes, RAM volumes and per-project scratch use without writing state.
+pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
+    let statuses = barge.status()?;
+    let mut volumes = Vec::new();
+    let mut ram_volumes = Vec::new();
+    let mut scratch = Vec::new();
+
+    for entry in statuses {
+        let presence = Presence::from(&entry.state);
+        if let Some(ram) = &entry.spec.ram {
+            let used_bytes = entry
+                .free_bytes
+                .map(|free| ram.size_bytes.saturating_sub(free));
+            ram_volumes.push(RamVolumeView {
+                name: entry.spec.name.clone(),
+                mount: entry.spec.mount.display().to_string(),
+                presence,
+                size_bytes: ram.size_bytes,
+                free_bytes: entry.free_bytes,
+                used_bytes,
+                reserve_bytes: entry.spec.reserve_bytes,
+                source: match ram.source {
+                    RamSource::Managed => "managed",
+                    RamSource::Tmpfs => "tmpfs",
+                },
+            });
+        } else {
+            volumes.push(DiskVolumeView {
+                name: entry.spec.name.clone(),
+                mount: entry.spec.mount.display().to_string(),
+                presence,
+                free_bytes: entry.free_bytes,
+                reserve_bytes: entry.spec.reserve_bytes,
+                floor_bytes: entry.spec.floor_bytes,
+                availability: match entry.spec.availability {
+                    Availability::Permanent => "permanent",
+                    Availability::Ephemeral => "ephemeral",
+                },
+                durability: match entry.spec.durability {
+                    Durability::Expendable => "expendable",
+                    Durability::Kept => "kept",
+                },
+            });
+        }
+
+        for area in entry.areas {
+            if area.namespace == "scratch" || area.namespace.starts_with("scratch-") {
+                scratch.push(ScratchProjectView {
+                    project: area.name,
+                    volume: area.volume,
+                    roots: area.roots,
+                    bytes: area.bytes,
+                    fallback: area.fallback,
+                    unavailable: area.unavailable,
+                });
+            }
+        }
+    }
+
+    scratch.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.project.cmp(&right.project))
+            .then_with(|| left.volume.cmp(&right.volume))
+    });
+
+    Ok(StorageOverview {
+        volumes,
+        ram_volumes,
+        scratch,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use barge::{testing::TempDir, FakeOs, ManualClock, VolumeRegistration};
+    use barge::{testing::TempDir, FakeOs, ManualClock, RamRegistration, VolumeRegistration};
 
     use super::*;
 
@@ -57,6 +185,7 @@ mod tests {
         )
         .unwrap();
         assert!(volumes(&account).unwrap().is_empty());
+        assert_eq!(overview(&account).unwrap(), StorageOverview::default());
         assert!(!state.exists());
     }
 
@@ -73,17 +202,77 @@ mod tests {
         let clock = Arc::new(ManualClock::new(0));
         let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
         writer
-            .register_volume(VolumeRegistration::new("Builds", &mount))
+            .register_volume(
+                VolumeRegistration::new("Builds", &mount)
+                    .reserve_bytes(500)
+                    .floor_bytes(200),
+            )
             .unwrap();
         let account = Barge::open_read_only_with(&state, os.clone(), clock).unwrap();
         let snapshot = || volumes(&account).unwrap().remove(0);
         assert_eq!(snapshot().presence, Presence::Present);
         assert_eq!(snapshot().free_bytes, Some(1234));
+        assert!(!snapshot().is_ram);
+
+        let full = overview(&account).unwrap();
+        assert_eq!(full.volumes.len(), 1);
+        assert_eq!(full.volumes[0].reserve_bytes, 500);
+        assert_eq!(full.volumes[0].floor_bytes, 200);
+        assert!(full.ram_volumes.is_empty());
+
         os.set_uuid(&mount, None);
         assert_eq!(snapshot().presence, Presence::Absent);
         assert_eq!(snapshot().free_bytes, None);
         os.set_uuid(&mount, Some("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
         assert_eq!(snapshot().presence, Presence::Mismatch);
         assert_eq!(snapshot().free_bytes, None);
+    }
+
+    #[test]
+    fn overview_reports_ram_volume_and_scratch_per_project() {
+        let fixture = TempDir::new("app-ram-scratch").unwrap();
+        let disk_mount = fixture.folder("stash").unwrap();
+        let ram_mount = fixture.folder("ram").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &disk_mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100 * 1024 * 1024 * 1024,
+        ));
+        os.add_volume(
+            &ram_mount,
+            Some("11111111-2222-3333-4444-555555555555"),
+            6 * 1024 * 1024 * 1024,
+        );
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Stash", &disk_mount))
+            .unwrap();
+        writer
+            .register_ram_volume(RamRegistration {
+                name: "RAM".into(),
+                size_bytes: 8 * 1024 * 1024 * 1024,
+                mount: Some(ram_mount.clone()),
+                reserve_bytes: Some(2 * 1024 * 1024 * 1024),
+            })
+            .unwrap();
+        let scratch = writer.scratch("Stash", "effigy").unwrap();
+        scratch
+            .create("test-run", Duration::from_secs(3600))
+            .unwrap();
+
+        let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
+        let full = overview(&reader).unwrap();
+        assert_eq!(full.volumes.len(), 1);
+        assert_eq!(full.volumes[0].name, "Stash");
+        assert_eq!(full.ram_volumes.len(), 1);
+        assert_eq!(full.ram_volumes[0].name, "RAM");
+        assert_eq!(full.ram_volumes[0].size_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(full.ram_volumes[0].presence, Presence::Absent);
+        assert_eq!(full.scratch.len(), 1);
+        assert_eq!(full.scratch[0].project, "effigy");
+        assert_eq!(full.scratch[0].volume, "Stash");
+        assert_eq!(full.scratch[0].roots, 1);
     }
 }

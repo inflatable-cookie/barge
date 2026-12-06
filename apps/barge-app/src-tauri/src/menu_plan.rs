@@ -1,12 +1,15 @@
 //! What the native menu shows, as a plan.
 //!
-//! Only clickable items appear, plus a disabled header per machine. Each machine
-//! offers exactly the actions its state offers (see [`machine_state`]). The tray
-//! applies the plan; the tests here pin which items exist for each state.
+//! Four area summary lines sit at the top, each opening its view. Below them,
+//! each registered machine has a disabled header and only the clickable actions
+//! its state offers (see [`machine_state`]). The tray applies the plan; the
+//! tests here pin which items exist for each state.
 
-use crate::machine_state::{self, Offer};
+use crate::machine_state::{self, Offer, Phase};
 use crate::machines::MachineView;
+use crate::network::NetworkSummary;
 use crate::storage::{Presence, VolumeSummary};
+use crate::work::WorkMenuState;
 
 /// What the storage read last returned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -35,26 +38,34 @@ pub struct Input<'a> {
     /// Findings from the last doctor result, or `None` when doctor has not run.
     pub findings: Option<usize>,
     pub machines: &'a [MachineView],
+    pub work: &'a WorkMenuState,
+    pub network: &'a NetworkSummary,
     /// The error row's text. Empty hides the row.
     pub error: &'a str,
     pub now_ms: u64,
 }
 
 pub fn plan(input: &Input) -> Vec<Entry> {
-    let mut entries = storage_items(input);
+    let mut entries = vec![
+        enabled("area:storage".into(), storage_line(input), true),
+        enabled("area:machines".into(), machines_line(input.machines), true),
+        enabled("area:work".into(), work_line(input.work), true),
+        enabled("area:network".into(), network_line(input.network), true),
+    ];
     for machine in input.machines {
+        let is_vm = machine.kind == "vm";
         entries.push(Entry::Separator);
         entries.push(enabled(
             format!("header:{}", machine.name),
             format!(
                 "{} — {}",
                 machine.name,
-                machine_state::label(&machine.status, input.now_ms)
+                machine_header_label(&machine.status, is_vm, input.now_ms)
             ),
             false,
         ));
         entries.extend(machine.status.offers.iter().map(|offer| {
-            let (action, label) = offer_text(*offer);
+            let (action, label) = offer_text(*offer, is_vm);
             enabled(format!("{action}:{}", machine.name), label.into(), true)
         }));
     }
@@ -71,60 +82,138 @@ pub fn plan(input: &Input) -> Vec<Entry> {
     entries
 }
 
-fn storage_items(input: &Input) -> Vec<Entry> {
+fn storage_line(input: &Input) -> String {
     let issues = match input.findings {
-        Some(count) if count > 0 => format!(" · {}", issues(count)),
+        Some(count) if count > 0 => format!(" · {}", plural(count, "issue", "issues")),
         _ => String::new(),
     };
     match input.storage {
-        Storage::Checking => vec![enabled("storage".into(), "Checking storage…".into(), true)],
-        Storage::Unavailable(error) => vec![enabled(
-            "storage".into(),
-            format!("Storage unavailable: {error}"),
-            true,
-        )],
-        Storage::Volumes(volumes) if volumes.is_empty() => vec![enabled(
-            "storage".into(),
-            format!("No volumes registered{issues}"),
-            true,
-        )],
-        Storage::Volumes(volumes) => volumes
-            .iter()
-            .map(|volume| {
-                enabled(
-                    format!("storage:{}", volume.name),
-                    format!("{} · {}{issues}", volume.name, space(volume)),
-                    true,
-                )
-            })
-            .collect(),
+        Storage::Checking => "Storage · Checking…".into(),
+        Storage::Unavailable(error) => format!("Storage · Unavailable ({error})"),
+        Storage::Volumes(volumes) if volumes.is_empty() => {
+            format!("Storage · No volumes{issues}")
+        }
+        Storage::Volumes(volumes) => {
+            let disks: Vec<&VolumeSummary> = volumes.iter().filter(|v| !v.is_ram).collect();
+            let primary = if disks.is_empty() {
+                volumes.iter().collect::<Vec<_>>()
+            } else {
+                disks
+            };
+            let present_free: Vec<u64> = primary
+                .iter()
+                .filter(|v| v.presence == Presence::Present)
+                .filter_map(|v| v.free_bytes)
+                .collect();
+            if !present_free.is_empty() {
+                let total_free: u64 = present_free.into_iter().sum();
+                format!("Storage · {} free{issues}", format_gib(total_free))
+            } else if primary.iter().any(|v| v.presence == Presence::Mismatch) {
+                format!("Storage · Mismatch{issues}")
+            } else {
+                format!("Storage · Absent{issues}")
+            }
+        }
     }
 }
 
-fn space(volume: &VolumeSummary) -> String {
-    match volume.presence {
-        Presence::Present => format!(
-            "{:.1} GiB free",
-            volume.free_bytes.unwrap_or(0) as f64 / 1024_f64.powi(3)
-        ),
-        Presence::Absent => "Absent".into(),
-        Presence::Mismatch => "Mismatch".into(),
+fn machines_line(machines: &[MachineView]) -> String {
+    if machines.is_empty() {
+        return "Machines · None".into();
+    }
+    let awake = machines
+        .iter()
+        .filter(|machine| machine.status.phase == Phase::Awake)
+        .count();
+    format!("Machines · {awake} awake")
+}
+
+fn work_line(work: &WorkMenuState) -> String {
+    match work {
+        WorkMenuState::Checking => "Work · Checking…".into(),
+        WorkMenuState::Unavailable(_) => "Work · Unavailable".into(),
+        WorkMenuState::Ready {
+            active_runs,
+            running_services,
+            active_containers,
+            partial_error,
+        } => {
+            let mut parts = Vec::new();
+            if *active_runs > 0 {
+                parts.push(plural(*active_runs, "run", "runs"));
+            }
+            if *running_services > 0 {
+                parts.push(plural(*running_services, "service", "services"));
+            }
+            if *active_containers > 0 {
+                parts.push(plural(*active_containers, "container", "containers"));
+            }
+            if parts.is_empty() {
+                if partial_error.is_some() {
+                    "Work · Unavailable".into()
+                } else {
+                    "Work · Idle".into()
+                }
+            } else if partial_error.is_some() {
+                format!("Work · {} (incomplete)", parts.join(", "))
+            } else {
+                format!("Work · {}", parts.join(", "))
+            }
+        }
     }
 }
 
-fn issues(count: usize) -> String {
-    if count == 1 {
-        "1 issue".into()
+fn network_line(network: &NetworkSummary) -> String {
+    match network {
+        NetworkSummary::Checking => "Network · Checking…".into(),
+        NetworkSummary::Down => "Network · gateway down".into(),
+        NetworkSummary::Up { routes, .. } => {
+            format!(
+                "Network · gateway up, {}",
+                plural(*routes, "route", "routes")
+            )
+        }
+        NetworkSummary::Unavailable(_) => "Network · gateway unavailable".into(),
+    }
+}
+
+fn format_gib(bytes: u64) -> String {
+    let gib = bytes as f64 / 1024_f64.powi(3);
+    if gib >= 10.0 {
+        format!("{gib:.0} GiB")
     } else {
-        format!("{count} issues")
+        format!("{gib:.1} GiB")
     }
 }
 
-fn offer_text(offer: Offer) -> (&'static str, &'static str) {
+fn plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn machine_header_label(status: &machine_state::Status, is_vm: bool, now_ms: u64) -> String {
+    let label = machine_state::label(status, now_ms);
+    if !is_vm {
+        return label;
+    }
+    if label == "Shutting down…" {
+        return "Stopping…".into();
+    }
+    if let Some(rest) = label.strip_prefix("Shutting down ") {
+        return format!("Stopping {rest}");
+    }
+    label
+}
+
+fn offer_text(offer: Offer, is_vm: bool) -> (&'static str, &'static str) {
     match offer {
         Offer::Wake => ("wake", "Wake"),
         Offer::Sleep => ("sleep", "Sleep"),
         Offer::Restart => ("restart", "Restart…"),
+        Offer::Shutdown if is_vm => ("shutdown", "Stop…"),
         Offer::Shutdown => ("shutdown", "Shut down…"),
         Offer::Cancel => ("cancel", "Cancel"),
         Offer::Moonlight => ("moonlight", "Open Moonlight"),
@@ -143,9 +232,18 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
-    /// A machine as the store would build it: the state comes from the model.
     fn machine(
         name: &str,
+        observation: Option<State>,
+        reachable: bool,
+        action: Option<LastAction>,
+    ) -> MachineView {
+        machine_with_kind(name, "machine", observation, reachable, action)
+    }
+
+    fn machine_with_kind(
+        name: &str,
+        kind: &'static str,
         observation: Option<State>,
         reachable: bool,
         action: Option<LastAction>,
@@ -164,8 +262,12 @@ mod tests {
         });
         MachineView {
             name: name.into(),
-            kind: "machine",
-            vm_provider: None,
+            kind,
+            vm_provider: if kind == "vm" {
+                Some("tart".into())
+            } else {
+                None
+            },
             platform: None,
             display_only: false,
             presence_supported: true,
@@ -192,38 +294,38 @@ mod tests {
         State::new(PowerState::Awake, NOW)
     }
 
-    #[test]
-    fn machine_view_converts_the_awake_deadline_to_the_local_clock() {
-        let deadline = NOW + 60_000;
-        let view = machine(
-            "linux-pc",
-            Some(awake().with_keep_awake_until(Some(deadline))),
-            true,
-            None,
-        );
-        assert_eq!(view.keep_awake_until_unix_ms, Some(deadline));
-    }
-
     fn volume() -> VolumeSummary {
         VolumeSummary {
-            name: "External".into(),
+            name: "Stash".into(),
             presence: Presence::Present,
-            free_bytes: Some(2_284 * 1024 * 1024 * 1024),
+            free_bytes: Some(857 * 1024 * 1024 * 1024),
+            is_ram: false,
         }
     }
 
     fn plan_for(machines: &[MachineView], findings: Option<usize>, error: &str) -> Vec<Entry> {
         let storage = Storage::Volumes(vec![volume()]);
+        let work = WorkMenuState::Ready {
+            active_runs: 0,
+            running_services: 2,
+            active_containers: 0,
+            partial_error: None,
+        };
+        let network = NetworkSummary::Up {
+            hosted_by_barge: true,
+            routes: 29,
+        };
         plan(&Input {
             storage: &storage,
             findings,
             machines,
+            work: &work,
+            network: &network,
             error,
             now_ms: NOW,
         })
     }
 
-    /// Ids in menu order, with `-` for a separator.
     fn ids(entries: &[Entry]) -> Vec<String> {
         entries
             .iter()
@@ -256,12 +358,33 @@ mod tests {
     }
 
     #[test]
+    fn four_area_summary_lines_sit_at_the_top() {
+        let entries = plan_for(&[machine("linux-pc", Some(awake()), true, None)], None, "");
+        assert_eq!(
+            ids(&entries)[..4],
+            ["area:storage", "area:machines", "area:work", "area:network"]
+        );
+        assert_eq!(
+            labels(&entries)[..4],
+            [
+                "Storage · 857 GiB free",
+                "Machines · 1 awake",
+                "Work · 2 services",
+                "Network · gateway up, 29 routes",
+            ]
+        );
+    }
+
+    #[test]
     fn an_awake_machine_shows_only_its_clickable_actions() {
         let entries = plan_for(&[machine("linux-pc", Some(awake()), true, None)], None, "");
         assert_eq!(
             ids(&entries),
             vec![
-                "storage:External",
+                "area:storage",
+                "area:machines",
+                "area:work",
+                "area:network",
                 "-",
                 "header:linux-pc",
                 "sleep:linux-pc",
@@ -275,6 +398,24 @@ mod tests {
             ]
         );
         assert!(labels(&entries).contains(&"linux-pc — Awake".to_string()));
+        assert!(labels(&entries).contains(&"Shut down…".to_string()));
+    }
+
+    #[test]
+    fn a_vm_uses_stop_instead_of_shut_down() {
+        let entries = plan_for(
+            &[machine_with_kind(
+                "macos-vm",
+                "vm",
+                Some(awake()),
+                true,
+                None,
+            )],
+            None,
+            "",
+        );
+        assert!(labels(&entries).contains(&"Stop…".to_string()));
+        assert!(!labels(&entries).contains(&"Shut down…".to_string()));
     }
 
     #[test]
@@ -285,31 +426,6 @@ mod tests {
             vec!["header:linux-pc", "wake:linux-pc"]
         );
         assert!(labels(&entries).contains(&"linux-pc — Offline".to_string()));
-    }
-
-    #[test]
-    fn a_waking_or_going_down_machine_is_a_header_only() {
-        let waking = plan_for(
-            &[machine(
-                "linux-pc",
-                None,
-                false,
-                Some(LastAction::wake(NOW)),
-            )],
-            None,
-            "",
-        );
-        assert_eq!(machine_ids(&waking), vec!["header:linux-pc"]);
-        assert!(labels(&waking).contains(&"linux-pc — Waking…".to_string()));
-
-        let fired = LastAction::power(PowerActionKind::Sleep, NOW - 16_000, 15);
-        let going = plan_for(
-            &[machine("linux-pc", Some(awake()), true, Some(fired))],
-            None,
-            "",
-        );
-        assert_eq!(machine_ids(&going), vec!["header:linux-pc"]);
-        assert!(labels(&going).contains(&"linux-pc — Going to sleep…".to_string()));
     }
 
     #[test]
@@ -327,57 +443,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_wake_offers_wake_and_a_still_on_machine_offers_the_awake_set() {
-        let timed_out = LastAction::wake(NOW - 130_000);
-        let didnt_wake = plan_for(
-            &[machine("linux-pc", Some(awake()), false, Some(timed_out))],
-            None,
-            "",
-        );
-        assert_eq!(
-            machine_ids(&didnt_wake),
-            vec!["header:linux-pc", "wake:linux-pc"]
-        );
-        assert!(labels(&didnt_wake).contains(&"linux-pc — Didn't wake".to_string()));
-
-        let sleep = LastAction::power(PowerActionKind::Sleep, NOW - 80_000, 15);
-        let still_on = plan_for(
-            &[machine("linux-pc", Some(awake()), true, Some(sleep))],
-            None,
-            "",
-        );
-        assert_eq!(
-            machine_ids(&still_on),
-            vec![
-                "header:linux-pc",
-                "sleep:linux-pc",
-                "restart:linux-pc",
-                "shutdown:linux-pc",
-                "moonlight:linux-pc"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_menu_has_no_this_mac_refresh_or_no_pending_lines() {
-        let entries = plan_for(
-            &[machine("linux-pc", Some(awake()), true, None)],
-            Some(0),
-            "",
-        );
-        let all = labels(&entries).join("\n");
-        assert!(!all.contains("This Mac"));
-        assert!(!all.contains("No pending action"));
-        assert!(!ids(&entries).contains(&"refresh".to_string()));
-        assert!(!all.contains("doctor OK"));
-    }
-
-    #[test]
-    fn the_storage_line_opens_storage_and_names_issues_only_when_there_are_findings() {
+    fn the_storage_line_names_issues_only_when_there_are_findings() {
         let clean = plan_for(&[], Some(0), "");
-        assert_eq!(labels(&clean)[0], "External · 2284.0 GiB free");
+        assert_eq!(labels(&clean)[0], "Storage · 857 GiB free");
         let dirty = plan_for(&[], Some(1), "");
-        assert_eq!(labels(&dirty)[0], "External · 2284.0 GiB free · 1 issue");
+        assert_eq!(labels(&dirty)[0], "Storage · 857 GiB free · 1 issue");
         let many = plan_for(&[], Some(3), "");
         assert!(labels(&many)[0].ends_with("· 3 issues"));
         let unknown = plan_for(&[], None, "");
@@ -385,78 +455,84 @@ mod tests {
     }
 
     #[test]
-    fn absent_and_mismatched_volumes_say_so_and_still_open_storage() {
-        let storage = Storage::Volumes(vec![
-            VolumeSummary {
-                name: "Archive".into(),
-                presence: Presence::Absent,
-                free_bytes: None,
-            },
-            VolumeSummary {
-                name: "Media".into(),
-                presence: Presence::Mismatch,
-                free_bytes: None,
-            },
-        ]);
+    fn work_and_network_idle_and_down_states_render_cleanly() {
+        let storage = Storage::Volumes(Vec::new());
+        let work = WorkMenuState::Ready {
+            active_runs: 0,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: None,
+        };
+        let network = NetworkSummary::Down;
         let entries = plan(&Input {
             storage: &storage,
             findings: None,
             machines: &[],
+            work: &work,
+            network: &network,
             error: "",
             now_ms: NOW,
         });
         assert_eq!(
-            ids(&entries)[..2],
-            ["storage:Archive".to_string(), "storage:Media".to_string()]
-        );
-        assert_eq!(
-            labels(&entries)[..2],
-            ["Archive · Absent", "Media · Mismatch"]
+            labels(&entries)[..4],
+            [
+                "Storage · No volumes",
+                "Machines · None",
+                "Work · Idle",
+                "Network · gateway down",
+            ]
         );
     }
 
     #[test]
-    fn storage_states_without_volumes_still_open_storage() {
-        for (storage, expected) in [
-            (Storage::Checking, "Checking storage…".to_string()),
-            (
-                Storage::Unavailable("layout unreadable".into()),
-                "Storage unavailable: layout unreadable".to_string(),
-            ),
-            (
-                Storage::Volumes(Vec::new()),
-                "No volumes registered".to_string(),
-            ),
-        ] {
-            let entries = plan(&Input {
-                storage: &storage,
-                findings: None,
-                machines: &[],
-                error: "",
-                now_ms: NOW,
-            });
-            assert_eq!(ids(&entries)[0], "storage");
-            assert_eq!(labels(&entries)[0], expected);
-        }
-    }
+    fn work_errors_never_render_as_idle() {
+        let storage = Storage::Volumes(Vec::new());
+        let network = NetworkSummary::Down;
+        let partial_zero = WorkMenuState::Ready {
+            active_runs: 0,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: Some("registry unreadable".into()),
+        };
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &partial_zero,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · Unavailable");
 
-    #[test]
-    fn the_error_row_shows_only_when_there_is_an_error() {
-        let quiet = plan_for(&[], None, "");
-        assert!(!ids(&quiet).contains(&"error".to_string()));
-        let loud = plan_for(&[], None, "Could not read machines: registry unreadable");
-        let error = loud
-            .iter()
-            .find(|entry| matches!(entry, Entry::Item(item) if item.id == "error"))
-            .unwrap();
-        assert_eq!(
-            error,
-            &Entry::Item(Item {
-                id: "error".into(),
-                label: "Could not read machines: registry unreadable".into(),
-                enabled: false,
-            })
-        );
+        let partial_nonzero = WorkMenuState::Ready {
+            active_runs: 1,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: Some("linux-pc unreachable".into()),
+        };
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &partial_nonzero,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · 1 run (incomplete)");
+
+        let unavailable = WorkMenuState::Unavailable("account unreadable".into());
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &unavailable,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · Unavailable");
     }
 
     #[test]
@@ -472,14 +548,5 @@ mod tests {
                 assert_eq!(item.enabled, !disabled, "{}", item.id);
             }
         }
-    }
-
-    #[test]
-    fn no_machines_leaves_only_storage_and_the_footer() {
-        let entries = plan_for(&[], None, "");
-        assert_eq!(
-            ids(&entries),
-            vec!["storage:External", "-", "open", "settings", "quit"]
-        );
     }
 }

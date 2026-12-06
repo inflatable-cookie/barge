@@ -1,9 +1,170 @@
 type Presence = "present" | "absent" | "mismatch";
-export interface VolumeSummary {
+
+export interface DiskVolumeView {
   name: string;
+  mount: string;
   presence: Presence;
   free_bytes: number | null;
+  reserve_bytes: number;
+  floor_bytes: number;
+  availability: "permanent" | "ephemeral";
+  durability: "expendable" | "kept";
 }
+
+export interface RamVolumeView {
+  name: string;
+  mount: string;
+  presence: Presence;
+  size_bytes: number;
+  free_bytes: number | null;
+  used_bytes: number | null;
+  reserve_bytes: number;
+  source: "managed" | "tmpfs";
+}
+
+interface ScratchProjectView {
+  project: string;
+  volume: string;
+  roots: number;
+  bytes: number;
+  fallback: boolean;
+  unavailable: string | null;
+}
+
+export interface StorageOverview {
+  volumes: Array<DiskVolumeView>;
+  ram_volumes: Array<RamVolumeView>;
+  scratch: Array<ScratchProjectView>;
+}
+
+export interface DoctorFinding {
+  kind: "volume" | "binding" | "misplaced_area";
+  target: string;
+  summary: string;
+  detail: string | null;
+}
+
+export interface DoctorStatus {
+  observation: {
+    findings: number;
+    observed_at_unix_ms: number;
+    items: Array<DoctorFinding>;
+  } | null;
+  error: string | null;
+}
+
+interface RemoteRunView {
+  id: string;
+  machine: string;
+  slot: number;
+  repo: string;
+  owner: string;
+  cwd: string | null;
+  ended: "owner_ended" | "hold_released" | null;
+}
+
+interface MachineHoldView {
+  machine: string;
+  reason: string | null;
+}
+
+interface ServicePortView {
+  name: string;
+  port: number;
+  address: string | null;
+}
+
+export interface ServiceRunView {
+  id: string;
+  name: string;
+  machine: string;
+  phase: "starting" | "running" | "stopping" | "finished" | "unknown";
+  lease_until_unix_ms: number;
+  lease_remaining_ms: number | null;
+  lease_expired: boolean;
+  ports: Array<ServicePortView>;
+  active_tunnels: number | null;
+  forward_state: "forwarded" | "not_forwarded" | "unknown";
+  urls: Array<string>;
+}
+
+interface ServiceSourceError {
+  machine: string;
+  error: string;
+}
+
+export interface ContainerLeaseView {
+  id: string;
+  profile: string;
+  project: string;
+  owner: string;
+  class: "worker" | "interactive";
+  ended: "owner_ended" | "hold_released" | null;
+  remove_volumes: boolean;
+}
+
+export interface WorkSnapshot {
+  runs: Array<RemoteRunView>;
+  holds: Array<MachineHoldView>;
+  services: Array<ServiceRunView>;
+  service_errors: Array<ServiceSourceError>;
+  registry_error: string | null;
+  gateway_error: string | null;
+  containers: Array<ContainerLeaseView>;
+}
+
+interface GatewayStateView {
+  running: boolean;
+  identity: string | null;
+  hosted_by_barge: boolean;
+  pid: number | null;
+  uptime_secs: number | null;
+  dns: string | null;
+  http: string | null;
+  https: string | null;
+  control: string;
+  local_tlds: Array<string>;
+  route_count: number;
+  tls_route_count: number;
+  tcp_listener_count: number;
+  error: string | null;
+}
+
+export interface GatewayInstallView {
+  state: "installed" | "not_installed" | "partial" | "error";
+  suffixes: Array<string>;
+  high_ports: boolean;
+  detail: string | null;
+}
+
+interface GatewayRouteView {
+  name: string;
+  upstream: string | null;
+  tls: boolean;
+  url: string | null;
+  tcp_bind: string | null;
+  tcp_target: string | null;
+  owner_tool: string;
+  owner_token: string;
+  checkout: string | null;
+  expires_at_ms: number | null;
+}
+
+interface ServiceForwardView {
+  route_name: string;
+  service_id: string;
+  upstream: string;
+  url: string | null;
+  expires_at_ms: number | null;
+}
+
+export interface NetworkSnapshot {
+  gateway: GatewayStateView;
+  install: GatewayInstallView;
+  routes: Array<GatewayRouteView>;
+  forwards: Array<ServiceForwardView>;
+}
+
 export type Theme = "system" | "light" | "dark";
 export interface Preferences {
   launch_at_login: boolean;
@@ -11,9 +172,16 @@ export interface Preferences {
   theme: Theme;
   show_window_at_launch: boolean;
 }
+
 export interface AppApi {
-  volumes(): Promise<Array<VolumeSummary>>;
+  storageOverview(): Promise<StorageOverview>;
   doctorStatus(): Promise<DoctorStatus>;
+  workStatus(): Promise<WorkSnapshot>;
+  stopService(machine: string, id: string): Promise<void>;
+  renewService(machine: string, id: string): Promise<void>;
+  releaseContainer(id: string): Promise<void>;
+  networkStatus(): Promise<NetworkSnapshot>;
+  openUrl(url: string): Promise<void>;
   preferences(): Promise<Preferences>;
   /** Resolves with what was stored: launch at login comes back from the OS. */
   savePreferences(preferences: Preferences): Promise<Preferences>;
@@ -40,10 +208,6 @@ export interface AppApi {
   moonlight(): Promise<void>;
 }
 
-export interface DoctorStatus {
-  observation: { findings: number; observed_at_unix_ms: number } | null;
-  error: string | null;
-}
 type PowerAction = "sleep" | "restart" | "shutdown" | "unknown";
 /** The states `machine_state.rs` returns; the window words them, the menu words them the same way. */
 type Phase =
@@ -70,13 +234,14 @@ export interface MachineStatus {
   /** Whether Barge polls this machine fast until the state settles. */
   waiting: boolean;
 }
+export type MachineKind = "machine" | "vm";
 export interface MachineView {
-  kind: "machine" | "vm";
+  kind: MachineKind;
   vm_provider: string | null;
   platform: string | null;
   display_only: boolean;
   presence_supported: boolean;
-  stop_command?: string[] | null;
+  stop_command?: Array<string> | null;
   idle_stop_s?: number | null;
   name: string;
   hostname: string;
