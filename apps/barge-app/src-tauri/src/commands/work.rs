@@ -822,4 +822,150 @@ mod tests {
         assert!(runtime.volumes.lock().unwrap().is_empty());
         assert!(account.container_status().unwrap().is_empty());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_release_through_compose_retains_lease_on_volume_inspect_errors_and_retries() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        use barge_containers::compose::{Compose, ComposeSpec};
+        use barge_containers::leases::{
+            default_sweep_lock_dir, LeaseError, LeaseRuntime, ObservedContainer, TeardownOutcome,
+        };
+        use barge_containers::Nerdctl;
+
+        use crate::work::release_container_with_runtime;
+
+        struct ComposeFixtureRuntime {
+            program: PathBuf,
+        }
+
+        impl LeaseRuntime for ComposeFixtureRuntime {
+            fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                Ok(vec!["colima".into()])
+            }
+
+            fn list_containers(
+                &self,
+                _profile: &str,
+            ) -> Result<Vec<ObservedContainer>, LeaseError> {
+                Ok(Vec::new())
+            }
+
+            fn teardown_project(
+                &self,
+                _profile: &str,
+                project: &str,
+                remove_volumes: bool,
+            ) -> Result<TeardownOutcome, LeaseError> {
+                let nerdctl = Nerdctl::direct().with_program(&self.program);
+                let compose = Compose::new(ComposeSpec::new(nerdctl, project, Vec::new()))
+                    .map_err(|error| LeaseError::runtime(error.to_string()))?;
+                crate::work::teardown_compose_project(&compose, remove_volumes)
+            }
+        }
+
+        let fixture = TempDir::new("work-cmd-compose-vol").unwrap();
+        let state = fixture.child("state");
+        let checkout = fixture.folder("gone-repo").unwrap();
+        let engine_root = fixture.folder("engine").unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("container-profiles.json"),
+            r#"{"profiles":[{"name":"colima","max":2}]}"#,
+        )
+        .unwrap();
+
+        let program = engine_root.join("fake-nerdctl");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+root='{}'
+case "$*" in
+  'ps --all --no-trunc --filter label=com.docker.compose.project=vol-proj --format'*|'ps --all --no-trunc --format'*)
+    exit 0
+    ;;
+  'volume ls --quiet')
+    if [ ! -f "$root/volume-removed" ]; then
+      printf 'vol-proj_pgdata\n'
+    fi
+    ;;
+  'volume inspect vol-proj_pgdata')
+    mode=$(/bin/cat "$root/inspect-mode")
+    case "$mode" in
+      fail) exit 1 ;;
+      malformed) printf '{{not-valid-json' ;;
+      ok)
+        if [ -f "$root/volume-removed" ]; then
+          exit 1
+        fi
+        printf '[{{"Name":"vol-proj_pgdata","Labels":{{"com.docker.compose.project":"vol-proj"}}}}]'
+        ;;
+      *) exit 92 ;;
+    esac
+    ;;
+  'volume rm vol-proj_pgdata')
+    : > "$root/volume-removed"
+    ;;
+  *)
+    printf 'unexpected nerdctl invocation: %s\n' "$*" >&2
+    exit 91
+    ;;
+esac
+"#,
+            engine_root.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        let mut perms = std::fs::metadata(&program).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&program, perms).unwrap();
+
+        let account = Barge::open_with(
+            &state,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap();
+        let lock_dir = default_sweep_lock_dir(&state);
+        let request = ContainerLeaseRequest {
+            profile: "colima".into(),
+            project: "vol-proj".into(),
+            owner: ContainerOwner::Checkout(checkout.clone()),
+            class: ContainerClass::Worker,
+            hold: false,
+            wait: None,
+        };
+        let ContainerLeaseOutcome::Leased(lease) = account.container_lease(&request).unwrap()
+        else {
+            panic!("expected lease");
+        };
+        let lease_id = lease.id().to_owned();
+        drop(lease);
+        std::fs::remove_dir_all(&checkout).unwrap();
+
+        let runtime = ComposeFixtureRuntime { program };
+
+        // Attempt 1: volume inspect fails while the volume is still present -> lease is retained.
+        std::fs::write(engine_root.join("inspect-mode"), "fail").unwrap();
+        let err =
+            release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!engine_root.join("volume-removed").exists());
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // Attempt 2: volume inspect emits malformed JSON -> lease is still retained.
+        std::fs::write(engine_root.join("inspect-mode"), "malformed").unwrap();
+        let err =
+            release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!engine_root.join("volume-removed").exists());
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // Attempt 3: volume inspect succeeds -> owned volume is removed, verified absent, and lease is returned.
+        std::fs::write(engine_root.join("inspect-mode"), "ok").unwrap();
+        release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap();
+        assert!(engine_root.join("volume-removed").exists());
+        assert!(account.container_status().unwrap().is_empty());
+    }
 }

@@ -1592,3 +1592,118 @@ esac
     assert_eq!(calls.lines().count(), 2, "{calls}");
     assert!(!fixture.path("removed").exists());
 }
+
+#[test]
+fn list_retained_volumes_preserves_inspection_uncertainty_as_errors() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine(
+            "nerdctl",
+            r#"
+case "$*" in
+  'volume ls --quiet')
+    /bin/cat "$root/volumes"
+    ;;
+  'volume inspect '*)
+    name="${3}"
+    mode=$(/bin/cat "$root/mode-$name" 2>/dev/null || printf 'ok')
+    case "$mode" in
+      vanish)
+        printf 'demo_data\n' > "$root/volumes"
+        exit 1
+        ;;
+      fail)
+        exit 1
+        ;;
+      malformed)
+        printf '{not-json'
+        ;;
+      empty)
+        printf '[]'
+        ;;
+      wrong-name)
+        printf '[{"Name":"other_name","Labels":{"com.docker.compose.project":"demo"}}]'
+        ;;
+      ok)
+        /bin/cat "$root/inspect-$name"
+        ;;
+      *) exit 92 ;;
+    esac
+    ;;
+  *) exit 91 ;;
+esac
+"#,
+        )
+        .unwrap();
+    let compose = Compose::new(ComposeSpec::new(
+        Nerdctl::direct().with_program(program),
+        "demo",
+        vec!["compose.yml".into()],
+    ))
+    .unwrap();
+
+    // Owned volume, foreign volume, unlabeled volume, and a concurrently
+    // disappearing volume: only the owned volume is returned.
+    fixture
+        .write("volumes", "demo_data\nforeign_data\nunlabeled\ngone_vol\n")
+        .unwrap();
+    fixture
+        .write(
+            "inspect-demo_data",
+            r#"[{"Name":"demo_data","Labels":{"com.docker.compose.project":"demo"}}]"#,
+        )
+        .unwrap();
+    fixture
+        .write(
+            "inspect-foreign_data",
+            r#"[{"Name":"foreign_data","Labels":{"com.docker.compose.project":"other"}}]"#,
+        )
+        .unwrap();
+    fixture
+        .write(
+            "inspect-unlabeled",
+            r#"[{"Name":"unlabeled","Labels":null}]"#,
+        )
+        .unwrap();
+    fixture.write("mode-gone_vol", "vanish").unwrap();
+    assert_eq!(
+        compose.list_retained_volumes(TIMEOUT).unwrap(),
+        vec!["demo_data".to_string()]
+    );
+
+    // Inspection failure while the volume is still listed must fail.
+    fixture.write("volumes", "demo_data\n").unwrap();
+    fixture.write("mode-demo_data", "fail").unwrap();
+    assert!(matches!(
+        compose.list_retained_volumes(TIMEOUT),
+        Err(Error::Failed { status, .. }) if status.code() == Some(1)
+    ));
+
+    // Malformed JSON must fail.
+    fixture.write("mode-demo_data", "malformed").unwrap();
+    assert!(matches!(
+        compose.list_retained_volumes(TIMEOUT),
+        Err(Error::InvalidOutput(_))
+    ));
+
+    // Empty inspect array must fail.
+    fixture.write("mode-demo_data", "empty").unwrap();
+    assert!(matches!(
+        compose.list_retained_volumes(TIMEOUT),
+        Err(Error::InvalidOutput(_))
+    ));
+
+    // Mismatched volume name must fail.
+    fixture.write("mode-demo_data", "wrong-name").unwrap();
+    assert!(matches!(
+        compose.list_retained_volumes(TIMEOUT),
+        Err(Error::InvalidOutput(_))
+    ));
+
+    // Once inspection recovers, the owned volume is returned cleanly.
+    fixture.write("mode-demo_data", "ok").unwrap();
+    assert_eq!(
+        compose.list_retained_volumes(TIMEOUT).unwrap(),
+        vec!["demo_data".to_string()]
+    );
+}

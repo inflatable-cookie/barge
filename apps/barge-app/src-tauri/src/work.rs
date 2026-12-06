@@ -337,70 +337,76 @@ impl LeaseRuntime for ColimaLeaseRuntime {
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
         let compose = Compose::new(ComposeSpec::new(nerdctl, project, Vec::new()))
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
-        let containers = compose
+        teardown_compose_project(&compose, remove_volumes)
+    }
+}
+
+/// Tear down a Compose project's containers and (when requested) its
+/// project-owned volumes, then re-verify that no owned containers or volumes
+/// remain.
+pub(crate) fn teardown_compose_project(
+    compose: &Compose,
+    remove_volumes: bool,
+) -> Result<TeardownOutcome, LeaseError> {
+    let containers = compose
+        .ps(PsScope::All, TEARDOWN_TIMEOUT)
+        .map_err(|error| LeaseError::runtime(error.to_string()))?;
+
+    let mut removed = 0usize;
+    let mut failures = Vec::new();
+    for container in &containers {
+        match compose.remove_retained_container(&container.id, STOP_GRACE_SECS, TEARDOWN_TIMEOUT) {
+            Ok(()) => removed += 1,
+            Err(error) => failures.push(TeardownFailure::new(
+                container.name.clone(),
+                error.to_string(),
+            )),
+        }
+    }
+
+    // Discover project-owned volumes directly from the engine rather than
+    // from currently present containers, so retries after container removal
+    // (or leases whose containers were already gone) still remove and verify
+    // every owned volume before returning the lease.
+    if remove_volumes && failures.is_empty() {
+        let volumes = compose
+            .list_retained_volumes(TEARDOWN_TIMEOUT)
+            .map_err(|error| LeaseError::runtime(error.to_string()))?;
+        for volume in volumes {
+            match compose.remove_retained_volume(&volume, TEARDOWN_TIMEOUT) {
+                Ok(()) => removed += 1,
+                Err(error) => failures.push(TeardownFailure::new(volume, error.to_string())),
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        let remaining = compose
             .ps(PsScope::All, TEARDOWN_TIMEOUT)
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
-
-        let mut removed = 0usize;
-        let mut failures = Vec::new();
-        for container in &containers {
-            match compose.remove_retained_container(
-                &container.id,
-                STOP_GRACE_SECS,
-                TEARDOWN_TIMEOUT,
-            ) {
-                Ok(()) => removed += 1,
-                Err(error) => failures.push(TeardownFailure::new(
-                    container.name.clone(),
-                    error.to_string(),
-                )),
-            }
+        for survivor in remaining {
+            failures.push(TeardownFailure::new(
+                survivor.name,
+                "container remained present after teardown",
+            ));
         }
-
-        // Discover project-owned volumes directly from the engine rather than
-        // from currently present containers, so retries after container removal
-        // (or leases whose containers were already gone) still remove and verify
-        // every owned volume before returning the lease.
-        if remove_volumes && failures.is_empty() {
-            let volumes = compose
+        if remove_volumes {
+            let remaining_volumes = compose
                 .list_retained_volumes(TEARDOWN_TIMEOUT)
                 .map_err(|error| LeaseError::runtime(error.to_string()))?;
-            for volume in volumes {
-                match compose.remove_retained_volume(&volume, TEARDOWN_TIMEOUT) {
-                    Ok(()) => removed += 1,
-                    Err(error) => failures.push(TeardownFailure::new(volume, error.to_string())),
-                }
-            }
-        }
-
-        if failures.is_empty() {
-            let remaining = compose
-                .ps(PsScope::All, TEARDOWN_TIMEOUT)
-                .map_err(|error| LeaseError::runtime(error.to_string()))?;
-            for survivor in remaining {
+            for survivor in remaining_volumes {
                 failures.push(TeardownFailure::new(
-                    survivor.name,
-                    "container remained present after teardown",
+                    survivor,
+                    "volume remained present after teardown",
                 ));
             }
-            if remove_volumes {
-                let remaining_volumes = compose
-                    .list_retained_volumes(TEARDOWN_TIMEOUT)
-                    .map_err(|error| LeaseError::runtime(error.to_string()))?;
-                for survivor in remaining_volumes {
-                    failures.push(TeardownFailure::new(
-                        survivor,
-                        "volume remained present after teardown",
-                    ));
-                }
-            }
         }
+    }
 
-        if failures.is_empty() {
-            Ok(TeardownOutcome::ok(removed))
-        } else {
-            Ok(TeardownOutcome::with_failures(removed, failures))
-        }
+    if failures.is_empty() {
+        Ok(TeardownOutcome::ok(removed))
+    } else {
+        Ok(TeardownOutcome::with_failures(removed, failures))
     }
 }
 
