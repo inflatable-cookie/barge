@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use crate::private_state::{check_dir, check_peer, check_socket, parent};
 use crate::{Error, Owner, Route, RouteEntry, Status};
 
-/// Version of the local control protocol. Both sides require an exact match.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Version of the local control protocol. Ordinary clients require an exact match.
+pub const PROTOCOL_VERSION: u32 = 4;
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_REQUEST: usize = 64 * 1024;
 const HELLO_SIZE: usize = 1024;
@@ -373,7 +373,11 @@ async fn deadline<T>(future: impl std::future::Future<Output = T>) -> Result<T, 
     })
 }
 
-async fn send<T: Serialize>(stream: &mut UnixStream, value: &T, limit: usize) -> Result<(), Error> {
+pub(crate) async fn send<T: Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+    limit: usize,
+) -> Result<(), Error> {
     let bytes = serde_json::to_vec(value).map_err(|error| Error::Protocol(error.to_string()))?;
     if bytes.len() > limit {
         return Err(Error::Protocol(
@@ -386,7 +390,7 @@ async fn send<T: Serialize>(stream: &mut UnixStream, value: &T, limit: usize) ->
     Ok(())
 }
 
-async fn receive<T: DeserializeOwned>(
+pub(crate) async fn receive<T: DeserializeOwned>(
     stream: &mut UnixStream,
     limit: usize,
 ) -> Result<Option<T>, Error> {

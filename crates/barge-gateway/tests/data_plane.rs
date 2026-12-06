@@ -127,11 +127,19 @@ impl Upstream {
         let address = listener.local_addr().unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut received = [0];
-                if stream.read_exact(&mut received).await.is_ok() {
-                    assert_eq!(received, [b'?']);
-                    stream.write_all(&[reply]).await.unwrap();
+            let mut clients = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(result) = clients.join_next(), if !clients.is_empty() => result.unwrap(),
+                    connection = listener.accept() => {
+                        let (mut stream, _) = connection.unwrap();
+                        clients.spawn(async move {
+                            while let Ok(byte) = stream.read_u8().await {
+                                assert_eq!(byte, b'?');
+                                stream.write_u8(reply).await.unwrap();
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -635,11 +643,44 @@ async fn a_failed_certificate_issue_keeps_the_existing_route() {
     host.stop().await;
 }
 
+#[derive(Debug)]
+struct FailingIssuer {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    fail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl CertificateIssuer for FailingIssuer {
+    fn issue(&self, _: &str) -> io::Result<Certificate> {
+        self.entered
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        self.fail
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .blocking_recv()
+            .unwrap();
+        Err(io::Error::other(
+            "fixture rejected the successor certificate",
+        ))
+    }
+}
+
+async fn tcp_round_trip(stream: &mut TcpStream) {
+    within(stream.write_u8(b'?')).await.unwrap();
+    assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn private_hosts_transfer_listeners_while_dns_and_https_requests_continue() {
-    use barge_gateway::{elect_replacing, Election};
+async fn private_hosts_keep_traffic_live_across_failed_and_successful_handoffs() {
+    use barge_gateway::{elect, elect_replacing, Election};
     use common::Running;
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, watch};
 
     let fixture = Fixture::new();
     let issuer = TestCa::new();
@@ -650,21 +691,34 @@ async fn private_hosts_transfer_listeners_while_dns_and_https_requests_continue(
     let endpoints = old.endpoints.clone();
     let name = "upgrade.test";
     let upstream = Upstream::http("upgrade").await;
-    let mut route = Route::new(
-        name,
-        upstream.address.to_string(),
-        Owner::new("tool", "upgrade"),
-    );
+    let tcp = Upstream::tcp(b'x').await;
+    let owner = Owner::new("tool", "upgrade");
+    let mut route = Route::new(name, upstream.address.to_string(), owner.clone());
     route.tls = true;
-    old.client().await.register(route).await.unwrap();
+    let mut control = old.client().await;
+    control.register(route).await.unwrap();
+    let alias = control
+        .register(Route::tcp_only(
+            "tcp.test",
+            TcpAlias {
+                bind: SocketAddrV4::new(LOOPBACK, 0),
+                target: tcp.address.to_string(),
+            },
+            owner.clone(),
+        ))
+        .await
+        .unwrap()
+        .tcp_addr
+        .unwrap();
     let (cert, _) = tls_get(&connector, endpoints.https, name).await;
+    let mut established = within(TcpStream::connect(alias)).await.unwrap();
+    tcp_round_trip(&mut established).await;
 
-    let (started, probing) = oneshot::channel();
+    let (progress, mut probes) = watch::channel(0);
     let (finished, mut done) = oneshot::channel();
     let probe = tokio::spawn({
         let endpoints = endpoints.clone();
         async move {
-            let mut started = Some(started);
             let mut iterations = 0;
             loop {
                 let dns = dns_query(endpoints.dns, "upgrade.test.", RecordType::A).await;
@@ -677,17 +731,62 @@ async fn private_hosts_transfer_listeners_while_dns_and_https_requests_continue(
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+                let mut socket = within(TcpStream::connect(alias)).await.unwrap();
+                tcp_round_trip(&mut socket).await;
                 iterations += 1;
-                if let Some(started) = started.take() {
-                    started.send(()).unwrap();
-                }
+                progress.send_replace(iterations);
                 if done.try_recv().is_ok() {
                     return iterations;
                 }
             }
         }
     });
-    within(probing).await.unwrap();
+    within(probes.wait_for(|&iterations| iterations > 0))
+        .await
+        .unwrap();
+
+    // Make the successor issue a certificate instead of reusing the cache.
+    // Hold that issuance until all listeners have answered another probe.
+    let leaf = fixture.root().join("certs/c-upgrade.test");
+    let backup = fixture.root().join("saved-leaf");
+    fs::rename(&leaf, &backup).unwrap();
+    let (entered, preparing) = oneshot::channel();
+    let (fail, release) = oneshot::channel();
+    let bad = fixture.config().with_issuer(FailingIssuer {
+        entered: std::sync::Mutex::new(Some(entered)),
+        fail: std::sync::Mutex::new(Some(release)),
+    });
+    let attempt = tokio::spawn(elect_replacing(bad));
+    within(preparing).await.unwrap();
+    let before = *probes.borrow_and_update();
+    within(probes.wait_for(|&iterations| iterations > before))
+        .await
+        .unwrap();
+    fail.send(()).unwrap();
+    assert!(matches!(
+        within(attempt).await.unwrap(),
+        Err(Error::Certificate { name, .. }) if name == "upgrade.test"
+    ));
+    fs::rename(&backup, &leaf).unwrap();
+    assert_eq!(control.status().await.unwrap().identity, "old");
+    control
+        .renew("tcp.test", &owner, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    // Force a failure at the last publication step, after TLS and aliases
+    // have been prepared, then restore the original discovery snapshot.
+    let snapshot = fixture.config().paths.snapshot();
+    let backup = fixture.root().join("saved-snapshot");
+    fs::rename(&snapshot, &backup).unwrap();
+    fs::create_dir(&snapshot).unwrap();
+    assert!(matches!(
+        within(elect_replacing(fixture.config())).await,
+        Err(Error::Io(_))
+    ));
+    fs::remove_dir(&snapshot).unwrap();
+    fs::rename(&backup, &snapshot).unwrap();
+    assert_eq!(control.status().await.unwrap().identity, "old");
 
     let mut config = fixture.config().with_issuer(issuer);
     config.identity = "new".to_owned();
@@ -695,13 +794,36 @@ async fn private_hosts_transfer_listeners_while_dns_and_https_requests_continue(
         unreachable!("an explicit handoff elects the successor")
     };
     let new = Running::start(*new);
-    let status = new.client().await.status().await.unwrap();
+    let mut control = new.client().await;
+    let status = control.status().await.unwrap();
     assert_eq!(status.identity, "new");
     assert_eq!(status.endpoints, endpoints);
-    assert_eq!(status.stats.routes, 1);
+    assert_eq!(status.stats.routes, 2);
+    assert_eq!(status.stats.tcp_listeners, 1);
+    assert_eq!(
+        control
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| entry.tcp_addr),
+        Some(alias)
+    );
+    assert!(matches!(
+        within(elect(fixture.config())).await.unwrap(),
+        Election::Client(_)
+    ));
+    tcp_round_trip(&mut established).await;
+    drop(established);
 
+    let before = *probes.borrow_and_update();
+    within(probes.wait_for(|&iterations| iterations > before))
+        .await
+        .unwrap();
     finished.send(()).unwrap();
-    assert!(within(probe).await.unwrap() >= 2);
+    within(probe).await.unwrap();
     old.join().await;
     new.stop().await;
+    assert!(!endpoints.control.exists());
+    assert!(!snapshot.exists());
 }

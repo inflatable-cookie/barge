@@ -4,6 +4,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -13,7 +14,7 @@ use crate::host::{receive_with_retry, Scope};
 use crate::registration::Shared;
 use crate::{Error, Route};
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Key {
     Ephemeral(String, SocketAddrV4),
     Fixed(SocketAddrV4),
@@ -29,7 +30,7 @@ impl Key {
         })
     }
 
-    fn address(&self) -> SocketAddrV4 {
+    pub(crate) fn address(&self) -> SocketAddrV4 {
         match self {
             Self::Ephemeral(_, address) | Self::Fixed(address) => *address,
         }
@@ -42,12 +43,15 @@ pub(crate) struct Aliases(BTreeMap<Key, Listener>);
 #[derive(Debug)]
 struct Listener {
     address: SocketAddrV4,
-    task: JoinHandle<()>,
+    socket: Arc<TcpListener>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -63,6 +67,28 @@ impl Plan {
 }
 
 impl Aliases {
+    pub(crate) fn offer(&self) -> Vec<(Key, Arc<TcpListener>)> {
+        self.0
+            .iter()
+            .map(|(key, listener)| (key.clone(), listener.socket.clone()))
+            .collect()
+    }
+
+    pub(crate) fn adopt(&mut self, key: Key, socket: TcpListener) -> Result<(), Error> {
+        let SocketAddr::V4(address) = socket.local_addr()? else {
+            return Err(io::Error::other("TCP alias bound an unexpected IPv6 address").into());
+        };
+        let entry = Listener {
+            address,
+            socket: Arc::new(socket),
+            task: None,
+        };
+        if self.0.insert(key, entry).is_some() {
+            return Err(crate::listener_handoff::invalid("duplicate TCP alias in handoff").into());
+        }
+        Ok(())
+    }
+
     pub(crate) async fn prepare<'a>(
         &self,
         routes: impl Iterator<Item = &'a Route>,
@@ -88,7 +114,7 @@ impl Aliases {
         let mut addresses = BTreeMap::new();
         let mut new_listeners = BTreeMap::new();
         for key in desired.into_keys() {
-            if let Some(active) = self.0.get(&key).filter(|active| !active.task.is_finished()) {
+            if let Some(active) = self.0.get(&key) {
                 addresses.insert(key, active.address);
                 continue;
             }
@@ -112,31 +138,57 @@ impl Aliases {
         })
     }
 
-    pub(crate) async fn apply(&mut self, mut plan: Plan, shared: &Arc<Shared>, scope: &Scope) {
+    pub(crate) async fn apply(&mut self, mut plan: Plan) {
         let mut retired = std::mem::take(&mut self.0);
         for (key, address) in plan.addresses {
             if let Some(listener) = plan.new_listeners.remove(&key) {
-                let task =
-                    scope.spawn(accept(listener, key.clone(), shared.clone(), scope.clone()));
-                self.0.insert(key, Listener { address, task });
+                self.0.insert(
+                    key,
+                    Listener {
+                        address,
+                        socket: Arc::new(listener),
+                        task: None,
+                    },
+                );
             } else if let Some(listener) = retired.remove(&key) {
                 self.0.insert(key, listener);
             }
         }
-        for listener in retired.values() {
-            listener.task.abort();
+        for task in retired
+            .values()
+            .filter_map(|listener| listener.task.as_ref())
+        {
+            task.abort();
         }
         for mut listener in retired.into_values() {
-            let _ = (&mut listener.task).await;
+            if let Some(task) = listener.task.take() {
+                let _ = task.await;
+            }
+        }
+    }
+
+    pub(crate) fn start(&mut self, shared: &Arc<Shared>, accepts: &Scope, forwards: &Scope) {
+        for (key, listener) in &mut self.0 {
+            if listener.task.as_ref().is_some_and(JoinHandle::is_finished) {
+                listener.task = None;
+            }
+            listener.task.get_or_insert_with(|| {
+                accepts.spawn(accept(
+                    listener.socket.clone(),
+                    key.clone(),
+                    shared.clone(),
+                    forwards.clone(),
+                ))
+            });
         }
     }
 }
 
-async fn accept(listener: TcpListener, key: Key, shared: Arc<Shared>, scope: Scope) {
+async fn accept(listener: Arc<TcpListener>, key: Key, shared: Arc<Shared>, forwards: Scope) {
     loop {
         let (inbound, _) = receive_with_retry("TCP alias", || listener.accept()).await;
         if let Some(target) = shared.tcp_target(&key) {
-            scope.spawn(async move {
+            forwards.spawn(async move {
                 if let Err(error) = forward(inbound, &target).await {
                     tracing::debug!(%error, "TCP alias connection closed");
                 }

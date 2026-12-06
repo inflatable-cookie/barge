@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, interval_at, timeout, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -129,7 +129,7 @@ impl Shared {
 
 /// Hold the registry between mutations during a listener transfer.
 pub(crate) struct Pause {
-    pub(crate) ready: oneshot::Sender<()>,
+    pub(crate) ready: oneshot::Sender<Vec<(Key, Arc<TcpListener>)>>,
     pub(crate) resume: oneshot::Receiver<()>,
 }
 
@@ -145,6 +145,8 @@ pub(crate) struct Registry {
     orphan_cert_age: Duration,
     private: bool,
     control_shutdown: bool,
+    serving: bool,
+    pending_expiry: bool,
 }
 
 impl Registry {
@@ -153,17 +155,21 @@ impl Registry {
         shared: Arc<Shared>,
         scope: Scope,
         proxy_scope: Scope,
+        offered_aliases: Option<Aliases>,
     ) -> Result<Self, Error> {
+        let preparing_handoff = offered_aliases.is_some();
         let mut registry = Self {
             shared,
             scope,
             proxy_scope,
-            aliases: Aliases::default(),
+            aliases: offered_aliases.unwrap_or_default(),
             certs: Cache::open(config.paths.state.join("certs"), config.issuer.clone())?,
             store: config.paths.state.join("routes.json"),
             orphan_cert_age: config.orphan_cert_age,
             private: config.private,
             control_shutdown: config.control_shutdown,
+            serving: false,
+            pending_expiry: false,
         };
         let mut table = BTreeMap::new();
         let current = registry.shared.clock.now();
@@ -188,8 +194,14 @@ impl Registry {
                 return Err(invalid(format!("duplicate stored name {name}")));
             }
         }
-        registry.publish(table, expired).await?;
-        registry.prune();
+        // The donor still owns durable routes while a successor prepares.
+        registry
+            .publish(table, expired && !preparing_handoff)
+            .await?;
+        registry.pending_expiry = expired && preparing_handoff;
+        if !preparing_handoff {
+            registry.prune();
+        }
         Ok(registry)
     }
 
@@ -200,6 +212,9 @@ impl Registry {
         stop: &CancellationToken,
         idle_grace: Option<Duration>,
     ) {
+        self.serving = true;
+        self.aliases
+            .start(&self.shared, &self.scope, &self.proxy_scope);
         let mut expiry = interval(Duration::from_secs(1));
         expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut prune = interval_at(Instant::now() + PRUNE_INTERVAL, PRUNE_INTERVAL);
@@ -228,7 +243,7 @@ impl Registry {
                 }
                 _ = stop.cancelled() => return,
                 Some(pause) = pauses.recv() => {
-                    if pause.ready.send(()).is_ok() {
+                    if pause.ready.send(self.aliases.offer()).is_ok() {
                         tokio::select! {
                             _ = stop.cancelled() => return,
                             _ = pause.resume => {}
@@ -389,7 +404,11 @@ impl Registry {
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = table;
-        self.aliases.apply(plan, &self.shared, &self.scope).await;
+        self.aliases.apply(plan).await;
+        if self.serving {
+            self.aliases
+                .start(&self.shared, &self.scope, &self.proxy_scope);
+        }
         Ok(durability?)
     }
 
@@ -397,13 +416,15 @@ impl Registry {
         let now = millis(self.shared.clock.now());
         let mut table = {
             let current = self.shared.table();
-            if current.values().all(|route| route.live(now)) {
+            if !self.pending_expiry && current.values().all(|route| route.live(now)) {
                 return Ok(());
             }
             current.clone()
         };
         table.retain(|_, route| route.live(now));
-        self.publish(table, true).await
+        self.publish(table, true).await?;
+        self.pending_expiry = false;
+        Ok(())
     }
 
     fn prune(&self) {

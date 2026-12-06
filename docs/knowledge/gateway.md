@@ -72,12 +72,18 @@ On Linux, Barge's user unit invokes a root-owned copy with only the
 
 `elect_replacing` coordinates with normal election using a transition lock.
 The running host checks the successor's protocol and state directory, pauses
-route mutations and sends the bound DNS, HTTP and HTTPS sockets. It releases
-the primary lock after the successor validates the descriptors and acknowledges
-them. The successor uses the same sockets and reloads the route table. Accepted
-HTTP and HTTPS connections can drain in the old process for up to 30 seconds.
-Optional TCP aliases are rebound from the route table. A declined or timed-out
-transfer before acknowledgement leaves the original host in service.
+route mutations, and offers the election lock and bound control, DNS, HTTP,
+HTTPS and TCP alias sockets. While the original host serves traffic, the
+successor validates the descriptors, opens the registry, prepares TLS and
+publishes the endpoint snapshot. If preparation fails or the offer times out,
+the original host keeps its listeners and resumes mutations.
+
+After the successor acknowledges readiness, the original host stops accepting
+connections and passes responsibility for the runtime files to the successor.
+The same lock and listener descriptors stay open throughout. Accepted HTTP,
+HTTPS and TCP alias connections can drain in the original process for up to
+30 seconds. Live replacement requires transactional handoff (protocol 4 or
+later) on both hosts and refuses an older requester.
 
 An embedding tool can set `Config::idle_grace` to exit after the live route
 table stays empty for that duration. Barge's installed host keeps serving an

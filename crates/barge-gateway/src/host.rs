@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io;
@@ -7,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -21,10 +22,11 @@ use crate::dns;
 use crate::error::invalid;
 use crate::listener_handoff as rights;
 use crate::private_state::{
-    atomic_write, bind_control, parent, private_dir, try_lock, RemoveOnDrop,
+    adopt_lock, atomic_write, bind_control, check_dir, parent, private_dir, try_lock, RemoveOnDrop,
 };
 use crate::proxy;
 use crate::registration::{Pause, Registry, Shared};
+use crate::tcp_alias::{Aliases, Key};
 use crate::{Client, Config, Endpoints, Error, PROTOCOL_VERSION};
 
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,6 +35,7 @@ const RECEIVE_RETRY: Duration = Duration::from_millis(100);
 const MAX_RECEIVE_RETRY: Duration = Duration::from_secs(5);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOFF_DRAIN: Duration = Duration::from_secs(30);
+const TRANSACTIONAL_HANDOFF_VERSION: u32 = 4;
 
 /// Result of contending for the configured gateway lock.
 #[derive(Debug)]
@@ -51,7 +54,8 @@ pub async fn elect(mut config: Config) -> Result<Election, Error> {
 }
 
 /// Take over a running host's listeners or bind new ones if it has stopped.
-/// The running host must understand handoff and use an equal or older protocol.
+/// The running host must support transactional handoff and use an equal or
+/// older protocol.
 pub async fn elect_replacing(mut config: Config) -> Result<Election, Error> {
     elect_host(&mut config, true).await
 }
@@ -64,8 +68,9 @@ async fn elect_host(config: &mut Config, replace: bool) -> Result<Election, Erro
     let _transition =
         election_deadline(deadline, wait_for_lock(&config.paths.transition_lock())).await?;
     match election_deadline(deadline, contend(config, replace)).await? {
-        Contender::Host { lock, handed } => Ok(Election::Host(Box::new(
-            Host::bind(config, lock, handed).await?,
+        Contender::Cold(lock) => Ok(Election::Host(Box::new(Host::bind(config, lock).await?))),
+        Contender::Handoff(offer) => Ok(Election::Host(Box::new(
+            offer.adopt(config, deadline).await?,
         ))),
         Contender::Client(client) => Ok(Election::Client(client)),
     }
@@ -81,17 +86,15 @@ async fn election_deadline<T>(
 }
 
 enum Contender {
-    Host {
-        lock: File,
-        handed: Option<DataListeners>,
-    },
+    Cold(File),
+    Handoff(Offer),
     Client(Client),
 }
 
 async fn contend(config: &Config, replace: bool) -> Result<Contender, Error> {
     loop {
         if let Some(lock) = try_lock(&config.paths.lock)? {
-            return Ok(Contender::Host { lock, handed: None });
+            return Ok(Contender::Cold(lock));
         }
         let result = if replace {
             request_handoff(config).await.map(Ok)
@@ -99,13 +102,7 @@ async fn contend(config: &Config, replace: bool) -> Result<Contender, Error> {
             Client::connect(&config.paths.control).await.map(Err)
         };
         match result {
-            Ok(Ok(listeners)) => {
-                let lock = wait_for_lock(&config.paths.lock).await?;
-                return Ok(Contender::Host {
-                    lock,
-                    handed: Some(listeners),
-                });
-            }
+            Ok(Ok(offer)) => return Ok(Contender::Handoff(offer)),
             Ok(Err(client)) => return Ok(Contender::Client(client)),
             Err(Error::Io(error))
                 if matches!(
@@ -136,7 +133,42 @@ fn state_identity(path: &std::path::Path) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-async fn request_handoff(config: &Config) -> Result<DataListeners, Error> {
+struct Offer {
+    lock: File,
+    listeners: Listeners,
+    aliases: Aliases,
+    stream: UnixStream,
+}
+
+impl Offer {
+    async fn adopt(self, config: &Config, deadline: tokio::time::Instant) -> Result<Host, Error> {
+        let Self {
+            lock,
+            listeners,
+            aliases,
+            mut stream,
+        } = self;
+        // Any preparation error drops only the duplicates and tells the donor
+        // to resume mutations by closing the offer stream without acknowledging.
+        let mut host = election_deadline(
+            deadline,
+            Host::prepare(config, lock, listeners, Some(aliases)),
+        )
+        .await?;
+        stream.write_u8(rights::ADOPTED).await?;
+        if stream.read_u8().await? != rights::COMMITTED || stream.read(&mut [0]).await? != 0 {
+            return Err(rights::invalid("listener handoff was not committed").into());
+        }
+        // EOF after COMMITTED means the donor has stopped its registry and
+        // accept loops. The shared flock has remained held the entire time.
+        host.socket_cleanup = RemoveOnDrop::new(config.paths.control.clone());
+        host.snapshot_cleanup = RemoveOnDrop::new(config.paths.snapshot());
+        Ok(host)
+    }
+}
+
+async fn request_handoff(config: &Config) -> Result<Offer, Error> {
+    check_dir(&config.paths.state)?;
     let state = state_identity(&config.paths.state)?;
     let (mut stream, host) = control::handshake(
         &config.paths.control,
@@ -147,7 +179,7 @@ async fn request_handoff(config: &Config) -> Result<DataListeners, Error> {
         },
     )
     .await?;
-    if host.version > PROTOCOL_VERSION {
+    if !(TRANSACTIONAL_HANDOFF_VERSION..=PROTOCOL_VERSION).contains(&host.version) {
         return Err(Error::Incompatible {
             client: PROTOCOL_VERSION,
             host: host.version,
@@ -159,19 +191,39 @@ async fn request_handoff(config: &Config) -> Result<DataListeners, Error> {
             host.version
         )));
     }
-    let [dns, http, https] = stream
-        .async_io(Interest::READABLE, || rights::receive(stream.as_raw_fd()))
-        .await?;
+    let keys = control::receive::<Vec<Key>>(&mut stream, control::MAX_FRAME)
+        .await?
+        .ok_or_else(|| rights::invalid("listener handoff did not include an alias list"))?;
+    let [lock, control_socket, dns, http, https] = rights::receive_ready(&stream).await?;
+    let lock = adopt_lock(File::from(lock), &config.paths.lock)?;
+    let control = UnixListener::from_std(rights::control(control_socket, &config.paths.control)?)?;
     let dns = UdpSocket::from_std(rights::udp(dns, config.dns_bind)?)?;
     let http = TcpListener::from_std(rights::tcp(http, config.http_bind)?)?;
     let https = TcpListener::from_std(rights::tcp(https, config.https_bind)?)?;
-    if http.local_addr()? == https.local_addr()? {
+    let mut addresses = BTreeSet::from([http.local_addr()?, https.local_addr()?]);
+    if addresses.len() != 2 {
         return Err(Error::Protocol(
             "handoff returned the same TCP endpoint twice".to_owned(),
         ));
     }
-    stream.write_u8(rights::ADOPTED).await?;
-    Ok(DataListeners { dns, http, https })
+    let mut aliases = Aliases::default();
+    for key in keys {
+        let [fd] = rights::receive_ready(&stream).await?;
+        let socket = TcpListener::from_std(rights::tcp(fd, key.address().into())?)?;
+        if !addresses.insert(socket.local_addr()?) {
+            return Err(rights::invalid("handoff returned a duplicate TCP endpoint").into());
+        }
+        aliases.adopt(key, socket)?;
+    }
+    Ok(Offer {
+        lock,
+        listeners: Listeners {
+            data: DataListeners { dns, http, https },
+            control,
+        },
+        aliases,
+        stream,
+    })
 }
 
 /// Elected gateway host with its lock and listeners reserved.
@@ -186,10 +238,11 @@ pub struct Host {
     idle_grace: Option<Duration>,
     state: (u64, u64),
     listeners: Listeners,
-    _socket: RemoveOnDrop,
-    _snapshot: RemoveOnDrop,
+    tls: TlsAcceptor,
+    socket_cleanup: RemoveOnDrop,
+    snapshot_cleanup: RemoveOnDrop,
     // Keep the lock through filesystem cleanup, even before serve starts.
-    _lock: Arc<File>,
+    lock: Arc<File>,
 }
 
 impl std::fmt::Debug for Host {
@@ -202,31 +255,36 @@ impl std::fmt::Debug for Host {
 }
 
 impl Host {
-    async fn bind(
-        config: &Config,
-        lock: File,
-        handed: Option<DataListeners>,
-    ) -> Result<Self, Error> {
-        let lock = Arc::new(lock);
+    async fn bind(config: &Config, lock: File) -> Result<Self, Error> {
         private_dir(&config.paths.state)?;
-        let state = state_identity(&config.paths.state)?;
         let (control, socket_cleanup) = bind_control(&config.paths.control).await?;
         let snapshot = config.paths.snapshot();
-        let snapshot_cleanup = RemoveOnDrop(snapshot.clone());
         match fs::remove_file(&snapshot) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
 
-        let data = match handed {
-            Some(listeners) => listeners,
-            None => DataListeners::bind(config).await?,
-        };
+        let snapshot_cleanup = RemoveOnDrop::new(snapshot);
+        let data = DataListeners::bind(config).await?;
+        let mut host = Self::prepare(config, lock, Listeners { data, control }, None).await?;
+        host.socket_cleanup = socket_cleanup;
+        host.snapshot_cleanup = snapshot_cleanup;
+        Ok(host)
+    }
+
+    async fn prepare(
+        config: &Config,
+        lock: File,
+        listeners: Listeners,
+        aliases: Option<Aliases>,
+    ) -> Result<Self, Error> {
+        let lock = Arc::new(lock);
+        let state = state_identity(&config.paths.state)?;
         let endpoints = Endpoints {
-            dns: data.dns.local_addr()?,
-            http: data.http.local_addr()?,
-            https: data.https.local_addr()?,
+            dns: listeners.data.dns.local_addr()?,
+            http: listeners.data.http.local_addr()?,
+            https: listeners.data.https.local_addr()?,
             control: config.paths.control.clone(),
         };
 
@@ -235,12 +293,18 @@ impl Host {
         let data_scope = Scope::new(None);
         let data_cancel = Some(data_scope.cancel.clone().drop_guard());
         let shared = Arc::new(Shared::new(config, endpoints));
-        let registry =
-            Registry::open(config, shared.clone(), scope.clone(), data_scope.clone()).await?;
+        let registry = Registry::open(
+            config,
+            shared.clone(),
+            scope.clone(),
+            data_scope.clone(),
+            aliases,
+        )
+        .await?;
         let tls = crate::tls::acceptor(shared.clone())?;
         let encoded =
             serde_json::to_vec(shared.endpoints()).map_err(|error| invalid(error.to_string()))?;
-        atomic_write(&snapshot, &encoded)??;
+        atomic_write(&config.paths.snapshot(), &encoded)??;
         Ok(Self {
             _cancel: cancel,
             scope,
@@ -251,10 +315,11 @@ impl Host {
             local_tlds: config.local_tlds.clone(),
             idle_grace: config.idle_grace,
             state,
-            listeners: Listeners { data, tls, control },
-            _socket: socket_cleanup,
-            _snapshot: snapshot_cleanup,
-            _lock: lock,
+            listeners,
+            tls,
+            socket_cleanup: RemoveOnDrop::default(),
+            snapshot_cleanup: RemoveOnDrop::default(),
+            lock,
         })
     }
 
@@ -264,17 +329,24 @@ impl Host {
     }
 
     /// Serve until shutdown, idle expiry, or a successful listener handoff.
-    /// On handoff, allow accepted proxy connections to drain for up to 30 seconds.
+    /// On handoff, allow accepted HTTP(S) and TCP alias connections to drain
+    /// for up to 30 seconds.
     pub async fn serve(mut self, shutdown: impl Future<Output = ()>) {
         let data = self.data_scope.clone();
         let _cancel_data = self.data_cancel.take();
-        let handed_off = self.run(shutdown, &data).await;
+        let committed = self.run(shutdown, &data).await;
+        if committed.is_some() {
+            self.socket_cleanup.disarm();
+            self.snapshot_cleanup.disarm();
+        }
         self.scope.cancel.cancel();
         self.scope.tasks.close();
         self.scope.tasks.wait().await;
-        // Control, aliases and durable-state ownership end before the successor
-        // starts. Already accepted HTTP/TLS connections only read the old table.
+        // Stop accepts and release the donor's state before signaling EOF.
+        // Accepted connections keep their independent draining scope.
         drop(self);
+        let handed_off = committed.is_some();
+        drop(committed);
         if handed_off {
             data.tasks.close();
             let _ = timeout(HANDOFF_DRAIN, data.tasks.wait()).await;
@@ -284,22 +356,26 @@ impl Host {
         data.tasks.wait().await;
     }
 
-    async fn run(&mut self, shutdown: impl Future<Output = ()>, data: &Scope) -> bool {
+    async fn run(
+        &mut self,
+        shutdown: impl Future<Output = ()>,
+        data: &Scope,
+    ) -> Option<UnixStream> {
         let (requests, incoming) = mpsc::channel(32);
         let (handoff, mut transitions) = mpsc::channel(1);
         let stop = CancellationToken::new();
         let (pause, pauses) = mpsc::channel(1);
         let registry = self.registry.run(incoming, pauses, &stop, self.idle_grace);
         let listeners = async {
-            let handed_off = tokio::select! {
-                _ = shutdown => false,
-                _ = stop.cancelled() => false,
-                () = self.listeners.data.serve(&self.local_tlds, &self.shared, data, &self.listeners.tls) => false,
-                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state, &stop) => false,
-                () = self.listeners.data.transfer(&mut transitions, pause, &stop) => true,
+            let committed = tokio::select! {
+                _ = shutdown => None,
+                _ = stop.cancelled() => None,
+                () = self.listeners.data.serve(&self.local_tlds, &self.shared, data, &self.tls) => None,
+                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state, &stop) => None,
+                stream = self.listeners.transfer(&self.lock, &mut transitions, pause) => Some(stream),
             };
             stop.cancel();
-            handed_off
+            committed
         };
         let (handed_off, ()) = tokio::join!(listeners, registry);
         handed_off
@@ -308,7 +384,6 @@ impl Host {
 
 struct Listeners {
     data: DataListeners,
-    tls: TlsAcceptor,
     control: UnixListener,
 }
 
@@ -338,6 +413,50 @@ impl Listeners {
                 });
             }
         }
+    }
+
+    async fn transfer(
+        &self,
+        lock: &File,
+        transitions: &mut mpsc::Receiver<UnixStream>,
+        pauses: mpsc::Sender<Pause>,
+    ) -> UnixStream {
+        while let Some(mut stream) = transitions.recv().await {
+            let fds = [
+                lock.as_raw_fd(),
+                self.control.as_raw_fd(),
+                self.data.dns.as_raw_fd(),
+                self.data.http.as_raw_fd(),
+                self.data.https.as_raw_fd(),
+            ];
+            let offer = async {
+                let (ready, quiesced) = oneshot::channel();
+                let (_resume, resume) = oneshot::channel();
+                pauses
+                    .send(Pause { ready, resume })
+                    .await
+                    .map_err(io::Error::other)?;
+                let aliases = quiesced.await.map_err(io::Error::other)?;
+                let keys = aliases.iter().map(|(key, _)| key).collect::<Vec<_>>();
+                control::send(&mut stream, &keys, control::MAX_FRAME).await?;
+                rights::send_ready(&stream, &fds).await?;
+                for (_, socket) in aliases {
+                    rights::send_ready(&stream, &[socket.as_raw_fd()]).await?;
+                }
+                if stream.read_u8().await? != rights::ADOPTED {
+                    return Err(rights::invalid("listener handoff was not acknowledged").into());
+                }
+                stream.write_u8(rights::COMMITTED).await?;
+                Ok::<_, Error>(())
+            };
+            match timeout(HANDOFF_TIMEOUT, offer).await {
+                Ok(Ok(())) => return stream,
+                Ok(Err(error)) => tracing::debug!(%error, "gateway listener handoff declined"),
+                Err(error) => tracing::debug!(%error, "gateway listener handoff timed out"),
+            }
+        }
+        // A closed control channel cannot commit a handoff.
+        std::future::pending().await
     }
 }
 
@@ -373,47 +492,6 @@ impl DataListeners {
             serve_proxy(&self.http, "HTTP", shared, scope, None),
             serve_proxy(&self.https, "HTTPS", shared, scope, Some(tls)),
         );
-    }
-
-    async fn transfer(
-        &self,
-        transitions: &mut mpsc::Receiver<UnixStream>,
-        pauses: mpsc::Sender<Pause>,
-        stop: &CancellationToken,
-    ) {
-        while let Some(mut stream) = transitions.recv().await {
-            let fds = [
-                self.dns.as_raw_fd(),
-                self.http.as_raw_fd(),
-                self.https.as_raw_fd(),
-            ];
-            let offer = async {
-                let (ready, quiesced) = oneshot::channel();
-                let (_resume, resume) = oneshot::channel();
-                pauses
-                    .send(Pause { ready, resume })
-                    .await
-                    .map_err(io::Error::other)?;
-                quiesced.await.map_err(io::Error::other)?;
-                stream
-                    .async_io(Interest::WRITABLE, || {
-                        rights::send(stream.as_raw_fd(), &fds)
-                    })
-                    .await?;
-                if stream.read_u8().await? != rights::ADOPTED {
-                    return Err(rights::invalid("listener handoff was not acknowledged"));
-                }
-                stop.cancel();
-                Ok(())
-            };
-            match timeout(HANDOFF_TIMEOUT, offer).await {
-                Ok(Ok(())) => return,
-                Ok(Err(error)) => tracing::debug!(%error, "gateway listener handoff declined"),
-                Err(error) => tracing::debug!(%error, "gateway listener handoff timed out"),
-            }
-        }
-        // A closed control channel cannot commit a handoff.
-        std::future::pending().await
     }
 }
 

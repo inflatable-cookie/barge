@@ -1,20 +1,35 @@
 //! SCM_RIGHTS framing shared by the host transition and the macOS bind broker.
 use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-#[cfg(target_os = "macos")]
-use std::os::fd::AsRawFd;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
 
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::sys::socket::{
     getsockopt, recvmsg, sendmsg, sockopt, ControlMessage, ControlMessageOwned, MsgFlags,
 };
+use tokio::io::Interest;
+use tokio::net::UnixStream;
 
 #[cfg(target_os = "macos")]
 use crate::macos_socket;
 
 const DESCRIPTORS: u8 = b'D';
 pub(crate) const ADOPTED: u8 = b'A';
+pub(crate) const COMMITTED: u8 = b'C';
+
+pub(crate) async fn send_ready(stream: &UnixStream, fds: &[RawFd]) -> io::Result<()> {
+    stream
+        .async_io(Interest::WRITABLE, || send(stream.as_raw_fd(), fds))
+        .await
+}
+
+pub(crate) async fn receive_ready<const N: usize>(stream: &UnixStream) -> io::Result<[OwnedFd; N]> {
+    stream
+        .async_io(Interest::READABLE, || receive(stream.as_raw_fd()))
+        .await
+}
 
 pub(crate) fn send(socket: RawFd, fds: &[RawFd]) -> io::Result<()> {
     let sent = sendmsg::<()>(
@@ -91,6 +106,22 @@ pub(crate) fn udp(fd: OwnedFd, expected: SocketAddr) -> io::Result<UdpSocket> {
     }
     let socket = UdpSocket::from(fd);
     check_address(socket.local_addr()?, expected)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+pub(crate) fn control(fd: OwnedFd, path: &Path) -> io::Result<UnixListener> {
+    if getsockopt(&fd, sockopt::SockType)? != nix::sys::socket::SockType::Stream {
+        return Err(invalid("handed control descriptor is not a stream socket"));
+    }
+    #[cfg(target_os = "linux")]
+    if !listening(&fd)? {
+        return Err(invalid("handed control descriptor is not listening"));
+    }
+    let socket = UnixListener::from(fd);
+    if socket.local_addr()?.as_pathname() != Some(path) {
+        return Err(invalid("handed control descriptor has a different path"));
+    }
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
