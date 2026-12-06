@@ -332,6 +332,223 @@ mod protocol {
     }
 }
 
+/// Which activated socket the broker accepts from launchd.
+///
+/// `getsockname` on the launchd socket does not always name [SOCKET_PATH].
+/// It may say `/var/run/...` (`/var` links to `/private/var`), carry NUL
+/// padding, or, when launchd activates on demand, keep its pre-rename staging
+/// path `/var/run/com.apple.launchd.<token>/broker`. The staging path is
+/// accepted only when that directory is root-owned and private and the socket
+/// at [SOCKET_PATH] is root-owned and not world-accessible.
+#[cfg(any(target_os = "macos", test))]
+mod activation {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Kind {
+        Directory,
+        Socket,
+        Other,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Node {
+        pub kind: Kind,
+        pub uid: u32,
+        pub gid: u32,
+        pub mode: u32,
+    }
+
+    /// Filesystem facts the check reads, so tests run without root.
+    pub(super) trait Namespace {
+        /// Metadata without following a final symlink.
+        fn node(&self, path: &Path) -> Option<Node>;
+        fn canonical(&self, path: &Path) -> Option<PathBuf>;
+    }
+
+    const RUN: &str = "/private/var/run";
+
+    /// Root-owned and not writable outside a root system group. macOS ships
+    /// `/private/var/run` as root:daemon 0775.
+    fn run_dir_trusted(node: Node) -> bool {
+        node.kind == Kind::Directory
+            && node.uid == 0
+            && node.mode & 0o002 == 0
+            && (node.mode & 0o020 == 0 || matches!(node.gid, 0 | 1))
+    }
+
+    fn trim_nul(raw: &[u8]) -> &Path {
+        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+        Path::new(OsStr::from_bytes(&raw[..end]))
+    }
+
+    pub(super) fn accepted(raw: &[u8], expected: &Path, ns: &impl Namespace) -> bool {
+        let path = trim_nul(raw);
+        let canonical = |path: &Path| ns.canonical(path).unwrap_or_else(|| path.to_path_buf());
+        canonical(path) == canonical(expected) || staged(path, expected, ns)
+    }
+
+    fn staged(path: &Path, expected: &Path, ns: &impl Namespace) -> bool {
+        if path.file_name() != Some(OsStr::new("broker")) {
+            return false;
+        }
+        let Some(staging) = path.parent() else {
+            return false;
+        };
+        let token = staging
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix("com.apple.launchd."));
+        if !token.is_some_and(|token| !token.is_empty()) {
+            return false;
+        }
+        let run = Path::new(RUN);
+        if staging
+            .parent()
+            .and_then(|parent| ns.canonical(parent))
+            .as_deref()
+            != Some(run)
+            || !ns.node(run).is_some_and(run_dir_trusted)
+        {
+            return false;
+        }
+        let private_dir = ns.node(staging).is_some_and(|dir| {
+            dir.kind == Kind::Directory && dir.uid == 0 && dir.mode & 0o077 == 0
+        });
+        let trusted_socket = ns.node(expected).is_some_and(|socket| {
+            socket.kind == Kind::Socket && socket.uid == 0 && socket.mode & 0o007 == 0
+        });
+        private_dir && trusted_socket
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::HashMap;
+
+        const EXPECTED: &str = "/private/var/run/dev.barge.gateway.bind-broker.sock";
+        const STAGED: &str = "/var/run/com.apple.launchd.AbC123/broker";
+
+        #[derive(Default)]
+        struct Fake {
+            nodes: HashMap<PathBuf, Node>,
+            links: HashMap<PathBuf, PathBuf>,
+        }
+
+        impl Fake {
+            fn macos() -> Self {
+                let mut fake = Self::default();
+                fake.links.insert("/var/run".into(), RUN.into());
+                fake.links.insert(
+                    "/var/run/dev.barge.gateway.bind-broker.sock".into(),
+                    EXPECTED.into(),
+                );
+                fake.set(RUN, Kind::Directory, 0, 1, 0o40775);
+                fake.set(
+                    "/var/run/com.apple.launchd.AbC123",
+                    Kind::Directory,
+                    0,
+                    0,
+                    0o40700,
+                );
+                fake.set(EXPECTED, Kind::Socket, 0, 20, 0o140660);
+                fake
+            }
+
+            fn set(&mut self, path: &str, kind: Kind, uid: u32, gid: u32, mode: u32) {
+                let node = Node {
+                    kind,
+                    uid,
+                    gid,
+                    mode,
+                };
+                self.nodes.insert(path.into(), node);
+            }
+        }
+
+        impl Namespace for Fake {
+            fn node(&self, path: &Path) -> Option<Node> {
+                self.nodes.get(path).copied()
+            }
+            fn canonical(&self, path: &Path) -> Option<PathBuf> {
+                self.links
+                    .get(path)
+                    .cloned()
+                    .or_else(|| self.nodes.contains_key(path).then(|| path.to_path_buf()))
+            }
+        }
+
+        fn accepts(raw: &str, fake: &Fake) -> bool {
+            accepted(raw.as_bytes(), Path::new(EXPECTED), fake)
+        }
+
+        #[test]
+        fn accepts_the_pinned_path_its_var_alias_and_nul_padding() {
+            let fake = Fake::macos();
+            assert!(accepts(EXPECTED, &fake));
+            assert!(accepts(
+                "/var/run/dev.barge.gateway.bind-broker.sock",
+                &fake
+            ));
+            assert!(accepts(&format!("{EXPECTED}\0\0\0"), &fake));
+            assert!(!accepts("/private/var/run/other.sock", &fake));
+        }
+
+        #[test]
+        fn accepts_launchd_staging_only_when_every_owner_checks_out() {
+            assert!(accepts(STAGED, &Fake::macos()));
+            assert!(accepts(&format!("{STAGED}\0"), &Fake::macos()));
+
+            let mut open_dir = Fake::macos();
+            open_dir.set(
+                "/var/run/com.apple.launchd.AbC123",
+                Kind::Directory,
+                0,
+                0,
+                0o40755,
+            );
+            assert!(!accepts(STAGED, &open_dir));
+
+            let mut user_dir = Fake::macos();
+            user_dir.set(
+                "/var/run/com.apple.launchd.AbC123",
+                Kind::Directory,
+                501,
+                0,
+                0o40700,
+            );
+            assert!(!accepts(STAGED, &user_dir));
+
+            let mut user_socket = Fake::macos();
+            user_socket.set(EXPECTED, Kind::Socket, 501, 20, 0o140660);
+            assert!(!accepts(STAGED, &user_socket));
+
+            let mut world_socket = Fake::macos();
+            world_socket.set(EXPECTED, Kind::Socket, 0, 20, 0o140666);
+            assert!(!accepts(STAGED, &world_socket));
+
+            let mut not_socket = Fake::macos();
+            not_socket.set(EXPECTED, Kind::Other, 0, 20, 0o100600);
+            assert!(!accepts(STAGED, &not_socket));
+
+            let mut writable_run = Fake::macos();
+            writable_run.set(RUN, Kind::Directory, 0, 20, 0o40775);
+            assert!(!accepts(STAGED, &writable_run));
+        }
+
+        #[test]
+        fn refuses_staging_shapes_outside_launchd_run() {
+            let fake = Fake::macos();
+            assert!(!accepts("/var/run/com.apple.launchd.AbC123/other", &fake));
+            assert!(!accepts("/var/run/com.apple.launchd./broker", &fake));
+            assert!(!accepts("/var/run/elsewhere.AbC123/broker", &fake));
+            assert!(!accepts("/tmp/com.apple.launchd.AbC123/broker", &fake));
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_char;
@@ -343,7 +560,7 @@ mod macos {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{protocol, protocol::Loopback, ENTRY, LABEL, SOCKET_PATH};
+    use super::{activation, protocol, protocol::Loopback, ENTRY, LABEL, SOCKET_PATH};
     use crate::listener_handoff::invalid;
     use crate::private_state::uid;
 
@@ -366,6 +583,33 @@ mod macos {
         ))
     }
 
+    /// The live filesystem behind [activation::Namespace].
+    struct Disk;
+
+    impl activation::Namespace for Disk {
+        fn node(&self, path: &Path) -> Option<activation::Node> {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            let file_type = meta.file_type();
+            let kind = if file_type.is_dir() {
+                activation::Kind::Directory
+            } else if file_type.is_socket() {
+                activation::Kind::Socket
+            } else {
+                activation::Kind::Other
+            };
+            Some(activation::Node {
+                kind,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                mode: meta.mode(),
+            })
+        }
+
+        fn canonical(&self, path: &Path) -> Option<std::path::PathBuf> {
+            std::fs::canonicalize(path).ok()
+        }
+    }
+
     /// Run the privileged broker as a root launchd job for the selected UID.
     pub fn serve_launchd(operator: u32) -> io::Result<()> {
         if uid() != 0 || operator == 0 {
@@ -375,17 +619,18 @@ mod macos {
             ));
         }
         let listener = UnixListener::from(activate()?);
+        // Accepted streams inherit the listener's flags; the protocol reads
+        // with blocking timeouts.
+        listener.set_nonblocking(false)?;
         let address = listener.local_addr()?;
-        // Darwin can include a trailing NUL in the returned sockaddr path.
         use std::os::unix::ffi::OsStrExt;
-        let expected = SOCKET_PATH.as_bytes();
         let actual = address
             .as_pathname()
             .map(|path| path.as_os_str().as_bytes());
-        if !actual.is_some_and(|path| path.strip_suffix(&[0]).unwrap_or(path) == expected) {
-            return Err(invalid(format!(
-                "unexpected launchd broker socket {address:?}"
-            )));
+        if !actual.is_some_and(|raw| activation::accepted(raw, Path::new(SOCKET_PATH), &Disk)) {
+            let message = format!("unexpected launchd broker socket {address:?}");
+            eprintln!("barge bind broker: {message}");
+            return Err(invalid(message));
         }
         let mut delay = Duration::from_millis(100);
         for stream in listener.incoming() {

@@ -258,7 +258,11 @@ impl Cache {
             .map_err(|error| cert_error(name, error))?
             .map_err(|error| cert_error(name, error))?;
         let bundle = certificate.into_bundle();
-        let certified = certified_key(name, &bundle, now, self.issuer.as_deref())?;
+        // The issuer stamps notBefore at issue time, which can be a second or
+        // more after `now` was sampled. Check a fresh certificate at the later
+        // of the two.
+        let issued_at = now.max(SystemTime::now());
+        let certified = certified_key(name, &bundle, issued_at, self.issuer.as_deref())?;
         atomic_write(&path, &bundle)??;
         Ok(Arc::new(certified))
     }

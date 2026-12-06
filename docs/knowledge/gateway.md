@@ -75,6 +75,10 @@ copies after acknowledgement. It also exposes add and remove operations for
 IPv4 loopback aliases on `lo0`. These accept addresses in `127/8` and protect
 the primary `127.0.0.1` address. The user host runs DNS, TLS and the proxy.
 The library owns the broker identifiers and job definition for both hosts.
+When launchd starts the broker on demand, the socket may report launchd's
+staging path, `/var/run/com.apple.launchd.<token>/broker`. The broker accepts
+that path only if the staging directory is root-owned and private and the
+pinned socket is root-owned and not world-accessible.
 On Linux, Barge's user unit invokes a root-owned copy with only the
 `CAP_NET_BIND_SERVICE` file capability. The explicit fallback uses ports
 18080 and 18443 without the capability.
@@ -191,7 +195,9 @@ after it tries the remaining routes. Successful registrations stay in place.
 
 A TLS registration reuses a valid cached key and certificate for its
 name or issues a replacement through `CertificateIssuer`. The production
-configuration uses mkcert for issuance. The host user configures
+configuration uses mkcert for issuance. A new certificate is checked at the
+later of the registration clock and the time issuance finished, because
+mkcert stamps `notBefore` when it runs. The host user configures
 trust through mkcert. The host prunes aged orphan certificates on startup
 and during maintenance. Any name still in the route table keeps its
 cached certificate, even with TLS disabled.

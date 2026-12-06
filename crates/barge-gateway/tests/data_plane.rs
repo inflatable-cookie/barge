@@ -441,6 +441,66 @@ async fn restart_with_a_different_ca_refreshes_a_cached_leaf() {
     host.stop().await;
 }
 
+/// A clock frozen in the past, as when `now` is sampled before a slow issuer runs.
+#[derive(Debug)]
+struct BehindClock(SystemTime);
+
+impl barge_gateway::Clock for BehindClock {
+    fn now(&self) -> SystemTime {
+        self.0
+    }
+}
+
+/// Issues certificates valid only from the real issue time, like mkcert.
+#[derive(Clone, Debug)]
+struct FreshCa(TestCa);
+
+impl CertificateIssuer for FreshCa {
+    fn trust_anchor(&self) -> io::Result<Option<rustls::pki_types::CertificateDer<'static>>> {
+        self.0.trust_anchor()
+    }
+
+    fn issue(&self, name: &str) -> io::Result<Certificate> {
+        let key = KeyPair::generate().map_err(io::Error::other)?;
+        let mut params = CertificateParams::new(vec![name.to_owned()]).map_err(io::Error::other)?;
+        params.not_before = time::OffsetDateTime::now_utc();
+        let certificate = params
+            .signed_by(&key, &self.0.issuer)
+            .map_err(io::Error::other)?;
+        Ok(Certificate::from_pem(
+            certificate.pem().into_bytes(),
+            key.serialize_pem().into_bytes(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn accepts_a_certificate_issued_after_the_registration_clock() {
+    let fixture = Fixture::new();
+    let ca = FreshCa(TestCa::new());
+    let connector = ca.0.connector();
+    let upstream = Upstream::http("fresh").await;
+    let behind = SystemTime::now() - Duration::from_secs(60);
+    let host = fixture
+        .start(
+            fixture
+                .config()
+                .with_issuer(ca.clone())
+                .with_clock(BehindClock(behind)),
+        )
+        .await;
+    let mut route = Route::new(
+        "fresh.test",
+        upstream.address.to_string(),
+        Owner::new("tool", "checkout"),
+    );
+    route.tls = true;
+    host.client().await.register(route).await.unwrap();
+    let (_, body) = tls_get(&connector, host.endpoints.https, "fresh.test").await;
+    assert!(!body.is_empty());
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn issues_per_name_sni_certs_and_only_prunes_old_orphans() {
     let fixture = Fixture::new();
