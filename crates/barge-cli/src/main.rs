@@ -1,8 +1,7 @@
 //! Barge's CLI: argument parsing, the JSON envelope, exit codes and the human
 //! summary. Every mechanic lives in the `barge` library.
 //!
-//! Exit codes: 0 success, 1 refused (nothing changed, including a name that does
-//! not exist), 2 usage error, 3 internal error. `--json` prints one document with
+//! Exit codes: 0 success, 1 refused or not found, 2 usage error, 3 internal error. `--json` prints one document with
 //! a top-level `schema` field, `barge.<kind>/<version>`.
 //!
 //! This file is dispatch only: each command is a module, and the document

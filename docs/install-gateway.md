@@ -19,8 +19,29 @@ uses mkcert to add the gateway CA to the trust store. macOS may require
 administrator approval in the desktop session when trust changes.
 
 If install names an Effigy job, a foreign resolver file, or a conflicting
-listener, stop there and arrange the gateway migration. The dry run shows
-the files and service commands the operator is authorizing.
+listener, resolve that conflict before installing. A blocked dry run still
+prints the planned steps and exits nonzero with the reason.
+
+Use repeated `--suffix DOMAIN` flags to replace the default `test` suffix.
+Pass `--ca-root DIR` to reuse an mkcert CA with a private `rootCA-key.pem`.
+A CA that the system already trusts needs no additional trust installation.
+On Linux, checking existing system trust uses OpenSSL. Uninstall and
+reinstall to change the configured CA or suffixes.
+
+```sh
+barge gateway install --dry-run --ca-root "$(mkcert -CAROOT)" --suffix test --suffix dev.example.co.uk
+```
+
+For a migration, save and validate a Barge-format route export before
+switching hosts. Apply the import once Barge is running.
+
+```sh
+barge gateway import routes.json --dry-run
+barge gateway import routes.json
+```
+
+See the [import schema](knowledge/gateway.md#import-schema) when preparing
+an export from another tool.
 
 The following example forwards to a local HTTP server on port 3000.
 
@@ -30,6 +51,10 @@ curl https://app.test
 barge gateway routes --json
 barge gateway unregister app.test my-tool my-project
 ```
+
+Use `--checkout PATH` to associate a claim with its absolute checkout path.
+Use `--lease DUR` to expire it after a duration in whole seconds or with a
+suffix of `s`, `m`, `h`, or `d`.
 
 For a TCP-only route, use `-` for the HTTP upstream and pass a loopback
 bind address and an upstream to `--tcp`.
@@ -51,7 +76,8 @@ barge gateway uninstall --dry-run
 barge gateway uninstall
 ```
 
-Uninstall stops the installed jobs, removes its resolver and service files,
-and removes trust for the gateway CA. Route and certificate data stay under
-the account's Barge state directory. See [the gateway contract](knowledge/gateway.md)
+Uninstall stops the installed jobs and removes the resolver and service
+files. It removes trust for a CA managed by Barge and leaves an adopted CA
+and its trust in place. Route and certificate data stay under the account's
+Barge state directory. See [the gateway contract](knowledge/gateway.md)
 for listener handoff and library integration.

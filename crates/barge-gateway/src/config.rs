@@ -47,14 +47,12 @@ impl Paths {
         }
     }
 
-    /// Per-user lock and socket with durable state in `~/.barge/gateway`.
+    /// Per-user lock and socket with durable state in the account state
+    /// directory's `gateway` subdirectory (honors `BARGE_STATE_DIR`).
     /// Linux uses `$XDG_RUNTIME_DIR/barge-gateway` (or `/run/user/<uid>` as
     /// the runtime base). macOS uses `/tmp/barge-gateway-<uid>`.
     pub fn production() -> Result<Self, Error> {
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| invalid("HOME must name an absolute directory for gateway state"))?;
+        let state = account_state()?.join("gateway");
         let uid = crate::private_state::uid();
         #[cfg(target_os = "linux")]
         let runtime = {
@@ -71,7 +69,7 @@ impl Paths {
         #[cfg(target_os = "macos")]
         let runtime = macos_runtime(uid);
         let mut paths = Self::new(runtime);
-        paths.state = home.join(".barge/gateway");
+        paths.state = state;
         check_control_path(&paths.control)?;
         Ok(paths)
     }
@@ -86,6 +84,31 @@ impl Paths {
     pub fn snapshot(&self) -> PathBuf {
         self.state.join("endpoints.json")
     }
+}
+
+// Keep discovery in step with barge's StateDir. The gateway does not link
+// the storage crate; barge-cli tests both entry points in the same environment.
+fn account_state() -> Result<PathBuf, Error> {
+    let get = |key| {
+        env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let state = get("BARGE_STATE_DIR");
+    #[cfg(target_os = "linux")]
+    let state = state.or_else(|| get("XDG_STATE_HOME").map(|base| base.join("barge")));
+    let state = state.or_else(|| {
+        get("HOME").map(|home| {
+            if cfg!(target_os = "macos") {
+                home.join("Library/Application Support/barge")
+            } else {
+                home.join(".local/state/barge")
+            }
+        })
+    });
+    state
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| invalid("set BARGE_STATE_DIR or an absolute account state directory"))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -161,7 +184,7 @@ impl Config {
             dns_bind: (Ipv4Addr::LOCALHOST, crate::setup::DNS_PORT).into(),
             http_bind: (Ipv4Addr::LOCALHOST, 80).into(),
             https_bind: (Ipv4Addr::LOCALHOST, 443).into(),
-            local_tlds: vec!["test".to_owned()],
+            local_tlds: vec![crate::setup::DEFAULT_SUFFIX.to_owned()],
             status_prefix: None,
             orphan_cert_age: Duration::from_secs(30 * 24 * 3600),
             idle_grace: None,

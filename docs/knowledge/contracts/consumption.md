@@ -285,8 +285,9 @@ named secrets in `secrets.json`) in version 2's `prepare` phase instead.
 ## Error documents
 
 A failing command writes `{"schema": "barge.error/1", "error": {"kind": "...",
-"message": "..."}}` to **stderr** in `--json` mode, and nothing to stdout. Human mode prints a plain error to stderr. `kind`
-is one of `refused`, `not_found`, `usage`, `io`, `unknown_state`,
+"message": "..."}}` to **stderr** in `--json` mode. Some commands also report
+completed work or a plan on stdout. See [gateway documents](#gateway-documents)
+for those cases. Human mode prints a plain error to stderr. `kind` is one of `refused`, `not_found`, `usage`, `io`, `unknown_state`,
 `unsupported`. [Architecture](../architecture.md#cli) owns the exit codes each
 kind maps to. `--json` may appear anywhere before `--` and selects the
 document form. `--help` (or `-h`) before `--` prints the deepest matching
@@ -389,8 +390,18 @@ types, respectively. A TCP-only route has a null `upstream` field.
 
 - `barge.gateway.status/1` has a `status` object for the gateway host.
 - `barge.gateway.routes/1` has a `routes` array of active entries.
+- `barge.gateway.import/1` has a `dry_run` boolean and a `results` array.
+  Each result has a `name` and a `status` of `validated`, `registered`,
+  `skipped`, or `failed`. A registered result includes an `entry` object,
+  a skipped result has a `warning` string, and a failed result has an
+  `error` string. For the input document, see the
+  [import schema](../gateway.md#import-schema).
 - `barge.gateway.register/1` has a `route` object for the published entry.
 - `barge.gateway.unregister/1` has a `name` string and a `removed` boolean.
 - `barge.gateway.stop/1` has a `stopped` boolean for an accepted shutdown.
 - `barge.gateway.setup/1` has an `operation` string (`install` or `uninstall`),
   a `dry_run` boolean, and a `steps` string array in execution order.
+
+Import emits its results even when some registrations fail. A blocked install
+dry run emits its setup plan. In both cases stdout has the gateway document,
+stderr has the error document, and the command exits nonzero.

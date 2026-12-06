@@ -15,7 +15,7 @@ use barge_gateway::{
     elect, Clock, Election, Endpoints, Error, Owner, Route, TcpAlias, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, UnixStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream};
 use tokio::sync::Barrier;
 
 use common::{within, Fixture, Running};
@@ -243,7 +243,14 @@ async fn lease_renewal_and_expiry_survive_a_host_restart() {
     let mut client = host.client().await;
     let owner = Owner::new("remote", "service");
     let target = stopped_socket().local_addr().unwrap().to_string();
-    let mut route = Route::new("leased.test", &target, owner.clone());
+    let mut route = Route::tcp_only(
+        "leased.test",
+        TcpAlias {
+            bind: SocketAddrV4::new(LOOPBACK, 0),
+            target: target.clone(),
+        },
+        owner.clone(),
+    );
     route.lease = Some(Duration::from_secs(10));
     let first = client.register(route).await.unwrap();
     assert_eq!(first.expires_at_ms, Some(1_010_000));
@@ -265,10 +272,12 @@ async fn lease_renewal_and_expiry_survive_a_host_restart() {
         .start(fixture.config().with_clock(clock.clone()))
         .await;
     let mut client = host.client().await;
-    assert_eq!(
-        client.list().await.unwrap(),
-        vec![renewed, permanent.clone()]
-    );
+    let live = client.list().await.unwrap();
+    assert_eq!(live[0].route, renewed.route);
+    assert_eq!(live[0].expires_at_ms, renewed.expires_at_ms);
+    assert_eq!(live[1], permanent);
+    let alias = live[0].tcp_addr.unwrap();
+    assert_eq!(client.status().await.unwrap().stats.tcp_listeners, 1);
     clock.advance(11);
     assert!(matches!(
         client
@@ -277,6 +286,11 @@ async fn lease_renewal_and_expiry_survive_a_host_restart() {
         Err(Error::NotFound(_))
     ));
     assert_eq!(client.list().await.unwrap(), vec![permanent.clone()]);
+    assert_eq!(client.status().await.unwrap().stats.tcp_listeners, 0);
+    assert_eq!(
+        TcpStream::connect(alias).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     let store = fs::read_to_string(fixture.root().join("routes.json")).unwrap();
     assert!(!store.contains("leased.test"));
     host.stop().await;

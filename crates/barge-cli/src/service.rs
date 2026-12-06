@@ -271,27 +271,7 @@ fn default_request() -> Result<RunRequest> {
 }
 
 fn parse_ttl(text: &str) -> Result<u64> {
-    let split = text
-        .find(|ch: char| !ch.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (number, unit) = text.split_at(split);
-    let seconds = match unit {
-        "" | "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        _ => {
-            return Err(Error::usage(
-                "--ttl uses whole seconds or a suffix of s, m, h or d",
-            ))
-        }
-    };
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|number| number.checked_mul(seconds))
-        .filter(|ttl| *ttl > 0)
-        .ok_or_else(|| Error::usage("--ttl must be a positive duration"))
+    crate::args::parse_duration_seconds("ttl", text)
 }
 
 fn parse_port(text: &str) -> Result<ServicePort> {

@@ -57,14 +57,15 @@ usage: barge init [--json] [--project P] [--path DIR] [--check]
 usage: barge prune [--json] --volume V [--dry-run]
   prune --volume V [--dry-run]            evict idle roots to meet policy
 usage: barge gateway <command>
-usage: barge gateway install [--dry-run] [--high-ports] [--json]
+usage: barge gateway install [--dry-run] [--high-ports] [--ca-root DIR] [--suffix DOMAIN]... [--json]
 usage: barge gateway uninstall [--dry-run] [--json]
 usage: barge gateway serve [--replace] [--high-ports]
 usage: barge gateway stop [--json]
 usage: barge gateway down [--json]
 usage: barge gateway status [--json]
 usage: barge gateway routes [--json]
-usage: barge gateway register <name> <host:port|-> <tool> <token> [--tls] [--tcp <ip:port> <host:port>] [--json]
+usage: barge gateway import FILE [--dry-run] [--json]
+usage: barge gateway register <name> <host:port|-> <tool> <token> [--tls] [--tcp <ip:port> <host:port>] [--checkout PATH] [--lease DUR] [--json]
 usage: barge gateway unregister <name> <tool> <token> [--json]
 
 usage: barge container <command>

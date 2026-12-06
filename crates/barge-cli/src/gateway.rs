@@ -1,15 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use std::io::Write;
+
 use barge::{Error, ErrorKind, Result};
 use barge_gateway::{
-    elect, elect_replacing, Client, Config, Election, Mkcert, Owner, Paths, Route, TcpAlias,
+    elect, elect_replacing, Client, Config, Election, Owner, Paths, Route, TcpAlias,
 };
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::output::document;
+use crate::output::{document, write_document};
 
+mod import;
 mod install;
 
 const IDENTITY: &str = "barge";
@@ -36,21 +39,7 @@ pub(crate) fn gateway(args: &[String], json: bool) -> Result<()> {
 
 async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
     match command {
-        "install" | "uninstall" => {
-            let installing = command == "install";
-            let mut dry_run = false;
-            let mut high_ports = false;
-            for flag in rest {
-                match flag.as_str() {
-                    "--dry-run" if !dry_run => dry_run = true,
-                    "--high-ports" if installing && cfg!(target_os = "linux") && !high_ports => {
-                        high_ports = true
-                    }
-                    _ => return Err(usage()),
-                }
-            }
-            install::run(installing, dry_run, high_ports, json).await
-        }
+        "install" | "uninstall" => install::run(command == "install", rest, json).await,
         "serve" if !json => {
             let mut replace = false;
             let mut high_ports = false;
@@ -84,7 +73,7 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
         "routes" if rest.is_empty() => {
             let routes = client().await?.list().await.map_err(gateway_error)?;
             if json {
-                document("barge.gateway.routes/1", vec![("routes", json!(routes))])
+                write_routes_json(std::io::stdout().lock(), &routes)
             } else {
                 for entry in routes {
                     println!(
@@ -96,6 +85,14 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                 }
                 Ok(())
             }
+        }
+        "import" => {
+            let options = crate::args::Options::parse(rest, &[], &["dry-run"])?;
+            let [file] = options.positionals.as_slice() else {
+                return Err(usage());
+            };
+            let dry_run = options.flag("dry-run");
+            import::run(Path::new(file), dry_run, json, || Ok(paths()?.control)).await
         }
         "register" => {
             let route = parse_route(rest)?;
@@ -145,12 +142,22 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
     }
 }
 
+fn write_routes_json(writer: impl Write, routes: &[barge_gateway::RouteEntry]) -> Result<()> {
+    write_document(
+        writer,
+        import::ROUTES_SCHEMA,
+        vec![("routes", json!(routes))],
+    )
+}
+
 fn parse_route(args: &[String]) -> Result<Route> {
     let [name, upstream, tool, token, flags @ ..] = args else {
         return Err(usage());
     };
     let mut tls = false;
     let mut tcp = None;
+    let mut checkout = None;
+    let mut lease = None;
     let mut flags = flags;
     while !flags.is_empty() {
         match flags {
@@ -167,10 +174,21 @@ fn parse_route(args: &[String]) -> Result<Route> {
                 });
                 flags = remaining;
             }
+            [flag, path, remaining @ ..] if flag == "--checkout" && checkout.is_none() => {
+                checkout = Some(PathBuf::from(path));
+                flags = remaining;
+            }
+            [flag, duration, remaining @ ..] if flag == "--lease" && lease.is_none() => {
+                lease = Some(Duration::from_secs(crate::args::parse_duration_seconds(
+                    "lease", duration,
+                )?));
+                flags = remaining;
+            }
             _ => return Err(usage()),
         }
     }
-    let owner = Owner::new(tool, token);
+    let mut owner = Owner::new(tool, token);
+    owner.checkout = checkout;
     let mut route = if upstream == "-" {
         Route::tcp_only(
             name,
@@ -183,6 +201,8 @@ fn parse_route(args: &[String]) -> Result<Route> {
         route
     };
     route.tls = tls;
+    route.lease = lease;
+    route.validate().map_err(gateway_error)?;
     Ok(route)
 }
 
@@ -222,23 +242,17 @@ async fn stop(json: bool) -> Result<()> {
 }
 
 fn usage() -> Error {
-    Error::usage("usage: barge gateway <serve|install|uninstall|stop|status|routes|register|unregister>; see barge gateway --help")
+    Error::usage("usage: barge gateway <serve|install|uninstall|stop|status|routes|import|register|unregister>; see barge gateway --help")
 }
 
 fn paths() -> Result<Paths> {
-    let mut paths = Paths::production().map_err(gateway_error)?;
-    paths.state = barge::Barge::open_read_only()?.state_dir().join("gateway");
-    Ok(paths)
+    Paths::production().map_err(gateway_error)
 }
 
 async fn client() -> Result<Client> {
     Client::connect(paths()?.control)
         .await
         .map_err(gateway_error)
-}
-
-fn issuer(state: &Path, program: impl Into<PathBuf>) -> Mkcert {
-    Mkcert::new(program).with_ca_root(state.join("ca"))
 }
 
 fn init_logging() {
@@ -249,11 +263,7 @@ fn init_logging() {
 
 async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     init_logging();
-    let paths = paths()?;
-    let mkcert = std::env::var_os("BARGE_GATEWAY_MKCERT")
-        .map_or_else(|| PathBuf::from("mkcert"), PathBuf::from);
-    let issuer = issuer(&paths.state, mkcert);
-    let mut config = Config::new(paths).with_issuer(issuer);
+    let mut config = install::configure(Config::new(paths()?))?;
     config.identity = IDENTITY.to_owned();
     config.control_shutdown = true;
     #[cfg(target_os = "macos")]
@@ -356,4 +366,83 @@ fn gateway_error(error: barge_gateway::Error) -> Error {
         _ => ErrorKind::UnknownState,
     };
     Error::new(kind, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use super::*;
+
+    #[test]
+    fn register_accepts_checkout_and_lease() {
+        let args = [
+            "app.test",
+            "localhost:3000",
+            "tool",
+            "claim",
+            "--checkout",
+            "/project",
+            "--lease",
+            "5m",
+        ]
+        .map(str::to_owned);
+        let route = parse_route(&args).unwrap();
+        assert_eq!(route.owner.checkout, Some(PathBuf::from("/project")));
+        assert_eq!(route.lease, Some(Duration::from_secs(300)));
+        assert!(parse_route(
+            &[
+                "app.test",
+                "localhost:3000",
+                "tool",
+                "claim",
+                "--lease",
+                "0s"
+            ]
+            .map(str::to_owned)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn production_gateway_and_storage_agree_on_account_state() {
+        const CHILD: &str = "BARGE_TEST_GATEWAY_STATE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let gateway = paths().unwrap();
+            let barge = barge::Barge::open_read_only().unwrap();
+            assert_eq!(gateway.state, barge.state_dir().join("gateway"));
+            assert!(!gateway.state.exists());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runtime)
+            .unwrap();
+        let xdg = tmp.path().join("xdg");
+        for (home, xdg_state, explicit) in [
+            (tmp.path(), Path::new(""), Path::new("")),
+            (tmp.path(), &xdg, Path::new("")),
+            (Path::new(""), &xdg, tmp.path()),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway::tests::production_gateway_and_storage_agree_on_account_state",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home)
+                .env("XDG_STATE_HOME", xdg_state)
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("BARGE_STATE_DIR", explicit)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
 }

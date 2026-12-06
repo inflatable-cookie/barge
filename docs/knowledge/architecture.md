@@ -453,7 +453,7 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 document's fields and their shapes are the
 [consumption contract](contracts/consumption.md). `env` refuses `--json`
 because its output is shell code. Exit codes: 0 success, 1
-refused or not found (nothing changed), 2 usage error, 3 internal error.
+refused or not found, 2 usage error, 3 internal error.
 `doctor` exits 1 when its read-only report is not ok; `init --check` exits 1 when
 the block is stale or missing.
 

@@ -1,13 +1,13 @@
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustls::client::verify_server_name;
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio_rustls::TlsAcceptor;
@@ -49,6 +49,11 @@ pub trait CertificateIssuer: std::fmt::Debug + Send + Sync + 'static {
     /// Issue a certificate for the normalized DNS name. The caller owns trust
     /// configuration and must use an isolated CA for a private fixture.
     fn issue(&self, name: &str) -> io::Result<Certificate>;
+
+    /// An optional trust anchor used to verify issued and cached certificates.
+    fn trust_anchor(&self) -> io::Result<Option<CertificateDer<'static>>> {
+        Ok(None)
+    }
 }
 
 /// Issue certificates with mkcert. No trust store installation is performed.
@@ -56,6 +61,7 @@ pub trait CertificateIssuer: std::fmt::Debug + Send + Sync + 'static {
 pub struct Mkcert {
     program: PathBuf,
     ca_root: Option<PathBuf>,
+    external_ca: bool,
 }
 
 impl Default for Mkcert {
@@ -70,6 +76,7 @@ impl Mkcert {
         Self {
             program: program.into(),
             ca_root: None,
+            external_ca: false,
         }
     }
 
@@ -77,12 +84,37 @@ impl Mkcert {
     #[must_use]
     pub fn with_ca_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.ca_root = Some(root.into());
+        self.external_ca = false;
         self
     }
+
+    /// Adopt an existing CA. The key must be an owner-controlled regular file.
+    /// Issuance checks the files again so mkcert cannot silently create a new CA.
+    pub fn with_existing_ca_root(mut self, root: impl Into<PathBuf>) -> io::Result<Self> {
+        self = self.with_ca_root(root);
+        self.external_ca = true;
+        self.check_external_ca()?;
+        Ok(self)
+    }
+
+    fn check_external_ca(&self) -> io::Result<()> {
+        if let Some(root) = self.ca_root.as_deref().filter(|_| self.external_ca) {
+            check_ca_file(&root.join("rootCA.pem"), false)?;
+            check_ca_file(&root.join("rootCA-key.pem"), true)?;
+        }
+        Ok(())
+    }
+
     /// Install or untrust this CA via mkcert as the host user.
     /// The caller chooses when to request trust-store changes.
     pub fn set_trust(&self, install: bool) -> io::Result<()> {
-        let mut command = self.command();
+        if self.external_ca && !install {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot untrust an external CA",
+            ));
+        }
+        let mut command = self.command()?;
         let arg = if install { "-install" } else { "-uninstall" };
         let output = command.arg(arg).output()?;
         if output.status.success() {
@@ -96,13 +128,41 @@ impl Mkcert {
         }
     }
 
-    fn command(&self) -> Command {
+    fn command(&self) -> io::Result<Command> {
+        self.check_external_ca()?;
         let mut command = Command::new(&self.program);
         if let Some(root) = &self.ca_root {
             command.env("CAROOT", root);
         }
-        command
+        Ok(command)
     }
+}
+
+fn check_ca_file(path: &Path, private: bool) -> io::Result<()> {
+    let metadata = path.symlink_metadata().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })?;
+    if !metadata.is_file()
+        || (private
+            && (metadata.uid() != crate::private_state::uid() || metadata.mode() & 0o066 != 0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a regular {}file",
+                path.display(),
+                if private {
+                    "owner-controlled private key "
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl CertificateIssuer for Mkcert {
@@ -110,6 +170,22 @@ impl CertificateIssuer for Mkcert {
         let name = crate::routes::normalize_name(name)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         issue_with_mkcert(self, &name)
+    }
+
+    fn trust_anchor(&self) -> io::Result<Option<CertificateDer<'static>>> {
+        let Some(root) = &self.ca_root else {
+            return Ok(None);
+        };
+        let pem = match fs::read(root.join("rootCA.pem")) {
+            Ok(pem) => pem,
+            Err(error) if !self.external_ca && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        CertificateDer::from_pem_slice(&pem)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 }
 
@@ -119,7 +195,7 @@ fn issue_with_mkcert(mkcert: &Mkcert, name: &str) -> io::Result<Certificate> {
         .tempdir()?;
     let chain = directory.path().join("chain.pem");
     let key = directory.path().join("key.pem");
-    let mut command = mkcert.command();
+    let mut command = mkcert.command()?;
     let output = command
         .arg("-cert-file")
         .arg(&chain)
@@ -164,7 +240,7 @@ impl Cache {
             Ok(mut file) => {
                 let mut bundle = vec![];
                 file.read_to_end(&mut bundle)?;
-                if let Ok(existing) = certified_key(name, &bundle, now) {
+                if let Ok(existing) = certified_key(name, &bundle, now, self.issuer.as_deref()) {
                     return Ok(Arc::new(existing));
                 }
             }
@@ -182,7 +258,7 @@ impl Cache {
             .map_err(|error| cert_error(name, error))?
             .map_err(|error| cert_error(name, error))?;
         let bundle = certificate.into_bundle();
-        let certified = certified_key(name, &bundle, now)?;
+        let certified = certified_key(name, &bundle, now, self.issuer.as_deref())?;
         atomic_write(&path, &bundle)??;
         Ok(Arc::new(certified))
     }
@@ -221,16 +297,40 @@ impl Cache {
     }
 }
 
-fn certified_key(name: &str, bundle: &[u8], now: SystemTime) -> Result<CertifiedKey, Error> {
+fn certified_key(
+    name: &str,
+    bundle: &[u8],
+    now: SystemTime,
+    issuer: Option<&dyn CertificateIssuer>,
+) -> Result<CertifiedKey, Error> {
     let certs = CertificateDer::pem_slice_iter(bundle)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| cert_error(name, error))?;
-    let leaf = certs
-        .first()
+    let (leaf, chain) = certs
+        .split_first()
         .ok_or_else(|| cert_error(name, "certificate chain is empty"))?;
     let parsed = ParsedCertificate::try_from(leaf).map_err(|error| cert_error(name, error))?;
     let server_name = ServerName::try_from(name).map_err(|error| cert_error(name, error))?;
     verify_server_name(&parsed, &server_name).map_err(|error| cert_error(name, error))?;
+
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(anchor) = issuer
+        .map(CertificateIssuer::trust_anchor)
+        .transpose()
+        .map_err(|error| cert_error(name, error))?
+        .flatten()
+    {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(anchor).map_err(|error| cert_error(name, error))?;
+        verify_server_cert_signed_by_trust_anchor(
+            &parsed,
+            &roots,
+            chain,
+            UnixTime::since_unix_epoch(now.duration_since(UNIX_EPOCH).unwrap_or_default()),
+            provider.signature_verification_algorithms.all,
+        )
+        .map_err(|error| cert_error(name, error))?;
+    }
 
     let (_, leaf) = x509_parser::parse_x509_certificate(leaf.as_ref())
         .map_err(|error| cert_error(name, error))?;
@@ -245,8 +345,7 @@ fn certified_key(name: &str, bundle: &[u8], now: SystemTime) -> Result<Certified
 
     let key = PrivateKeyDer::from_pem_slice(bundle).map_err(|error| cert_error(name, error))?;
     let certified =
-        CertifiedKey::from_der(certs, key, &rustls::crypto::aws_lc_rs::default_provider())
-            .map_err(|error| cert_error(name, error))?;
+        CertifiedKey::from_der(certs, key, &provider).map_err(|error| cert_error(name, error))?;
     certified
         .keys_match()
         .map_err(|error| cert_error(name, error))?;

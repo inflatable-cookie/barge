@@ -34,6 +34,30 @@ pub(crate) fn parse_size(text: &str) -> Result<u64> {
         .ok_or_else(|| Error::usage(format!("size {text:?} is too large")))
 }
 
+pub(crate) fn parse_duration_seconds(flag: &str, text: &str) -> Result<u64> {
+    let split = text
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let seconds = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => {
+            return Err(Error::usage(format!(
+                "--{flag} uses whole seconds or a suffix of s, m, h or d"
+            )))
+        }
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(seconds))
+        .filter(|ttl| *ttl > 0)
+        .ok_or_else(|| Error::usage(format!("--{flag} must be a positive duration")))
+}
+
 pub(crate) fn parse_bool(field: &str, text: &str) -> Result<bool> {
     match text {
         "true" | "yes" => Ok(true),

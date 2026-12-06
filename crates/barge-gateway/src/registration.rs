@@ -171,6 +171,7 @@ impl Registry {
             serving: false,
             pending_expiry: false,
         };
+        registry.aliases.use_config(config);
         let mut table = BTreeMap::new();
         let current = registry.shared.clock.now();
         let stored = load(&registry.store)?;
@@ -180,10 +181,11 @@ impl Registry {
             expires_at_ms,
         } in stored
         {
-            route.validate(config.private)?;
+            validate_route(&mut route, config.private)?;
             if route.lease.is_some() != expires_at_ms.is_some() {
                 return Err(invalid("stored route lease does not match its expiration"));
             }
+            registry.aliases.remember(&route);
             if expires_at_ms.is_some_and(|end| end <= millis(current)) {
                 expired = true;
                 continue;
@@ -256,6 +258,7 @@ impl Registry {
                     let _ = message.reply.send(result);
                 }
                 _ = expiry.tick() => {
+                    self.aliases.remove_unused_ips().await;
                     if let Err(error) = self.expire().await {
                         tracing::warn!(%error, "could not persist expired gateway leases");
                     }
@@ -304,7 +307,7 @@ impl Registry {
     }
 
     async fn register(&mut self, mut route: Route) -> Result<RouteEntry, Error> {
-        route.validate(self.private)?;
+        validate_route(&mut route, self.private)?;
         let mut table = self.shared.table().clone();
         if let Some(existing) = table.get(&route.name) {
             check_takeover(&existing.entry.route, &route.owner).await?;
@@ -383,11 +386,24 @@ impl Registry {
         })
     }
 
-    async fn publish(&mut self, mut table: Table, persist: bool) -> Result<(), Error> {
+    async fn publish(&mut self, table: Table, persist: bool) -> Result<(), Error> {
+        let result = self.commit(table, persist).await;
+        // During startup or a pending handoff the durable routes can still
+        // reference an address with no listener here. Wait until we serve.
+        if self.serving {
+            self.aliases.remove_unused_ips().await;
+        }
+        result
+    }
+
+    async fn commit(&mut self, mut table: Table, persist: bool) -> Result<(), Error> {
         // Bind first so a failed alias leaves the old route and listener in place.
         let plan = self
             .aliases
-            .prepare(table.values().map(|active| &active.entry.route))
+            .prepare(
+                table.values().map(|active| &active.entry.route),
+                TcpListener::bind,
+            )
             .await?;
         for active in table.values_mut() {
             active.entry.tcp_addr = plan.address(&active.entry.route);
@@ -437,6 +453,14 @@ impl Registry {
             tracing::warn!(%error, "could not prune orphan gateway certificates");
         }
     }
+}
+
+fn validate_route(route: &mut Route, private: bool) -> Result<(), Error> {
+    route.validate()?;
+    if private && route.tcp.as_ref().is_some_and(|tcp| tcp.bind.port() != 0) {
+        return Err(invalid("private TCP aliases need an ephemeral port"));
+    }
+    Ok(())
 }
 
 fn require_owner(route: &Route, owner: &Owner) -> Result<(), Error> {

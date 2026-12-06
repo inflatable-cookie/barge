@@ -152,6 +152,7 @@ pub(super) fn broker(
     _installed: &Installation,
     _install: bool,
     _jobs: Jobs,
+    _inspect: bool,
     _steps: &mut Vec<Step>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -166,7 +167,7 @@ pub(super) fn broker(
             )
             .map_err(io_error)?,
         };
-        let present = file.present().map_err(refusal)?;
+        let present = _inspect && file.present().map_err(refusal)?;
         if _jobs.broker && !present {
             return Err(Error::refused(format!(
                 "launchd already has a job named {LABEL} without the expected {}",
@@ -262,7 +263,7 @@ pub(super) fn user_cleanup(_steps: &mut Vec<Step>) {
     )));
 }
 
-pub(super) fn legacy_conflict(layout: &Layout, _uid: u32) -> Result<()> {
+pub(super) fn legacy_conflict(layout: &Layout) -> Result<()> {
     let launch_daemons = layout.system("/Library/LaunchDaemons");
     match std::fs::read_dir(&launch_daemons) {
         Ok(entries) => {
@@ -336,6 +337,32 @@ fn migration(found: impl std::fmt::Display) -> Error {
     Error::refused(format!(
         "found {found}; migrate or stop the existing gateway before installing Barge"
     ))
+}
+
+pub(super) fn ca_trusted(certificate: &Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Process::new("/usr/bin/security");
+        // Evaluate a CA against the system anchors without network lookups.
+        command.args(["verify-cert", "-p", "basic", "-l", "-L", "-c"]);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Process::new("/usr/bin/openssl");
+        command
+            .arg("verify")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR");
+        command
+    };
+    let output = command.arg(certificate).output().map_err(|error| {
+        Error::refused(format!(
+            "cannot check system trust for {}: {error}",
+            certificate.display()
+        ))
+    })?;
+    Ok(output.status.success())
 }
 
 pub(super) fn verify_prerequisites(installed: &Installation) -> Result<()> {

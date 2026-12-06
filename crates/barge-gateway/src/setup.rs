@@ -11,6 +11,8 @@ use crate::Error;
 
 /// Header used by the library's generated system configuration.
 pub const MANAGED: &str = "Managed by Barge gateway";
+/// DNS suffix used when no custom suffixes are configured.
+pub const DEFAULT_SUFFIX: &str = "test";
 /// Conventional DNS listener port for resolver plans.
 pub const DNS_PORT: u16 = 15353;
 /// Explicit unprivileged Linux fallback for HTTP.
@@ -139,12 +141,24 @@ pub enum ResolverAction {
     Remove,
 }
 
+/// Validate DNS suffixes and return them in canonical order without duplicates.
+pub fn normalize_suffixes(suffixes: &[String]) -> Result<Vec<String>, Error> {
+    let mut names = suffixes
+        .iter()
+        .map(|suffix| normalize_name(suffix))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 /// A read-only resolver plan. The host supplies sudo, osascript, or a fixture.
 #[derive(Debug)]
 pub struct ResolverPlan {
     files: Vec<ManagedFile>,
     steps: Vec<ElevatedStep>,
     action: ResolverAction,
+    inspect: bool,
 }
 
 impl ResolverPlan {
@@ -158,17 +172,40 @@ impl ResolverPlan {
         port: u16,
         action: ResolverAction,
     ) -> Result<Self, Error> {
+        Self::plan(root, platform, suffixes, port, action, true)
+    }
+
+    /// Describe the install on a clear system for a blocked dry run.
+    pub fn preview_install(
+        root: &Path,
+        platform: Resolver,
+        suffixes: &[String],
+        port: u16,
+    ) -> Result<Self, Error> {
+        Self::plan(
+            root,
+            platform,
+            suffixes,
+            port,
+            ResolverAction::Install,
+            false,
+        )
+    }
+
+    fn plan(
+        root: &Path,
+        platform: Resolver,
+        suffixes: &[String],
+        port: u16,
+        action: ResolverAction,
+        inspect: bool,
+    ) -> Result<Self, Error> {
         if !root.is_absolute() || port == 0 || suffixes.is_empty() {
             return Err(invalid(
                 "resolver setup needs an absolute root, a DNS port and at least one DNS suffix",
             ));
         }
-        let mut names = suffixes
-            .iter()
-            .map(|suffix| normalize_name(suffix))
-            .collect::<Result<Vec<_>, _>>()?;
-        names.sort_unstable();
-        names.dedup();
+        let names = normalize_suffixes(suffixes)?;
         let files = match platform {
             Resolver::Macos => names
                 .iter()
@@ -194,7 +231,7 @@ impl ResolverPlan {
         let mut steps = Vec::new();
         if action != ResolverAction::Verify {
             for file in &files {
-                match (action, file.present()?) {
+                match (action, inspect && file.present()?) {
                     (ResolverAction::Install, false) => {
                         steps.push(ElevatedStep::Create(file.clone()))
                     }
@@ -216,6 +253,7 @@ impl ResolverPlan {
             files,
             steps,
             action,
+            inspect,
         })
     }
 
@@ -234,6 +272,9 @@ impl ResolverPlan {
         &self,
         mut elevate: impl FnMut(&ElevatedStep) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if !self.inspect {
+            return Err(invalid("a resolver preview cannot be applied"));
+        }
         for step in &self.steps {
             match step {
                 ElevatedStep::Create(file) if file.present()? => continue,
