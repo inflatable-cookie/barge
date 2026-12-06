@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use barge::run::{RunMode, RunOutcome, RunPhase, RunStage};
 use barge::{Area, Barge, ErrorKind as BargeErrorKind, Root};
 use barge_machine::{
-    base64, RunStreamEventKind, ServiceBinding, ServiceList, ServiceLog, ServicePhase, ServicePort,
-    ServiceStart, ServiceStatus, SERVICE_LIST_SCHEMA, SERVICE_LOG_SCHEMA, SERVICE_STATUS_SCHEMA,
+    base64, validate_service_name, RunStreamEventKind, ServiceBinding, ServiceList, ServiceLog,
+    ServicePhase, ServicePort, ServiceStart, ServiceStatus, SERVICE_LIST_SCHEMA,
+    SERVICE_LOG_SCHEMA, SERVICE_STATUS_SCHEMA,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -34,6 +35,7 @@ const SERVICE_BUILDS_AREA: &str = "service-builds";
 
 pub(super) struct Service {
     id: String,
+    name: Option<String>,
     // Immutable declarations used to configure the command before it launches.
     ports: Vec<ServicePort>,
     lease: Mutex<Lease>,
@@ -62,6 +64,7 @@ pub(crate) struct ServiceTunnel {
 impl Service {
     pub(super) fn new(
         id: String,
+        name: Option<String>,
         ports: Vec<ServicePort>,
         now: &dyn Clock,
         ttl: Duration,
@@ -69,6 +72,7 @@ impl Service {
     ) -> Result<Self, RunError> {
         Ok(Self {
             id,
+            name,
             ports,
             lease: Mutex::new(Lease {
                 deadline: lease_deadline(now.now_monotonic(), ttl)?,
@@ -91,6 +95,7 @@ impl Service {
         ServiceStatus {
             schema: SERVICE_STATUS_SCHEMA.to_owned(),
             id: self.id.clone(),
+            name: self.name.clone(),
             phase: if outcome.is_some() {
                 ServicePhase::Finished
             } else {
@@ -366,8 +371,17 @@ impl RunManager {
         self.require_enabled()?;
         let digest = request.request_digest();
         let ServiceStart {
-            run, ttl_s, ports, ..
+            run,
+            ttl_s,
+            ports,
+            name,
+            ..
         } = request;
+        let name = name
+            .as_deref()
+            .map(validate_service_name)
+            .transpose()
+            .map_err(|error| RunError::BadRequest(error.message().to_owned()))?;
         if self.max_services == 0 {
             return Err(RunError::Conflict {
                 code: "services_disabled",
@@ -400,6 +414,7 @@ impl RunManager {
         let ttl = self.service_ttl(ttl_s)?;
         let service = Service::new(
             run.request_id.clone(),
+            name,
             ports,
             self.clock.as_ref(),
             ttl,
@@ -711,7 +726,7 @@ mod tests {
             elapsed_ms: AtomicU64::new(0),
         };
         let ttl = Duration::from_secs(1);
-        let service = Service::new("svc".to_owned(), Vec::new(), &clock, ttl, 0).unwrap();
+        let service = Service::new("svc".to_owned(), None, Vec::new(), &clock, ttl, 0).unwrap();
         let handle = RunHandle::new("digest".to_owned(), Some((0, service)));
         let service = handle.service().unwrap();
         clock.elapsed_ms.store(900, Ordering::SeqCst);
@@ -754,5 +769,70 @@ mod tests {
         assert!(published_addresses(table, &[9000]).is_err());
         assert!(published_addresses("4173/tcp -> 0.0.0.0:49152\n", &[4173]).is_err());
         assert!(published_addresses("4173/udp -> 127.0.0.1:49152\n", &[4173]).is_err());
+    }
+
+    #[test]
+    fn service_name_is_validated_stored_and_optional_for_older_clients() {
+        use barge::run::{RunOwner, RunVersion};
+        use barge_machine::RunStartRequest;
+
+        let config = crate::config::RunsConfig {
+            enabled: true,
+            volume: Some("Builds".to_owned()),
+            mode: Some(RunMode::Workstation),
+            max_service_ttl_s: 900,
+            ..Default::default()
+        };
+        let runs = Arc::new(RunManager::new(
+            &config,
+            "test".to_owned(),
+            Arc::new(crate::SystemClock),
+        ));
+        let mut request = RunStartRequest::new(
+            "fixture",
+            "repo",
+            "deadbeef",
+            "tree",
+            vec!["fixture".to_owned()],
+            BTreeMap::new(),
+            0,
+            0,
+            RunOwner::Checkout("/unused".into()),
+        );
+        request.version = RunVersion::V2;
+
+        // Invalid DNS label name is refused before starting.
+        let invalid = ServiceStart::new(request.clone(), None, Vec::new()).with_name("bad.name");
+        assert_bad_request(runs.start_service(invalid), "invalid service name");
+
+        // Valid name is normalized and exposed on status; omitted name remains None.
+        let clock = FakeClock {
+            base: Instant::now(),
+            elapsed_ms: AtomicU64::new(0),
+        };
+        let named = Service::new(
+            "svc-named".to_owned(),
+            Some("proof".to_owned()),
+            Vec::new(),
+            &clock,
+            Duration::from_secs(60),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            named.status(None, clock.now_monotonic()).name.as_deref(),
+            Some("proof")
+        );
+
+        let legacy = Service::new(
+            "svc-legacy".to_owned(),
+            None,
+            Vec::new(),
+            &clock,
+            Duration::from_secs(60),
+            1,
+        )
+        .unwrap();
+        assert_eq!(legacy.status(None, clock.now_monotonic()).name, None);
     }
 }

@@ -29,7 +29,10 @@ The client checks an idle connection before sending the next operation and
 reconnects once if the peer has closed it.
 
 `Client` exposes `register`, `unregister`, `renew`, `list` and `status`.
-Status gives the host label, PID, versions, bound endpoints and counters.
+Status gives the host label, PID, versions, bound endpoints, configured `local_tlds`, and counters.
+[Forwarded service ports](runs.md#forward-a-service-port) register `.test`
+(or first configured suffix) TLS routes over this client when a host answers,
+renewing their leases at half TTL and unregistering on exit.
 List and status reflect lease expiry even while the host retries an expiry
 write. Hosts can opt into `Client::stop`. The stop request names the host
 identity, so `barge gateway stop` and `down` leave an Effigy host running. `Config::status_prefix` can expose read-only `health`, `status`, `stats`

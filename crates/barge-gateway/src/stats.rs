@@ -61,6 +61,9 @@ pub struct Status {
     pub uptime_secs: u64,
     /// Bound listener addresses.
     pub endpoints: Endpoints,
+    /// Configured local DNS suffixes, in declaration order.
+    #[serde(default)]
+    pub local_tlds: Vec<String>,
     /// Current route and traffic statistics.
     pub stats: Stats,
 }

@@ -63,6 +63,7 @@ async fn contenders_elect_one_host_and_use_its_control_socket() {
     assert_eq!(status.protocol_version, PROTOCOL_VERSION);
     assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.pid, std::process::id());
+    assert_eq!(status.local_tlds, vec!["test"]);
     assert_eq!(
         fs::metadata(&paths.control).unwrap().permissions().mode() & 0o777,
         0o600

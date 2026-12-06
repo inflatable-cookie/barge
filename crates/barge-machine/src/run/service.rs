@@ -6,8 +6,9 @@ use super::{
     RunEvent, SourceProgress, SyncTarget, Transport, UdpSender, STREAM_IDLE_TIMEOUT,
 };
 use crate::{
-    Error, ErrorKind, PowerState, Registry, Result, RunStartResponse, RunStreamEventKind,
-    ServicePhase, ServicePort, ServiceStart, ServiceStatus, SystemGitCredentialFiller,
+    validate_service_name, Error, ErrorKind, PowerState, Registry, Result, RunStartResponse,
+    RunStreamEventKind, ServicePhase, ServicePort, ServiceStart, ServiceStatus,
+    SystemGitCredentialFiller,
 };
 use barge::run::{validate_image_profile, RunOutcome, RunRequest, RunStage, RunVersion};
 use std::time::Duration;
@@ -25,6 +26,19 @@ pub fn start_service(
     ports: Vec<ServicePort>,
     events: &mut dyn FnMut(RunEvent),
 ) -> Result<ServiceStatus> {
+    start_service_named(registry, machine, request, ttl_s, ports, None, events)
+}
+
+/// Like [`start_service`], attaching a validated DNS-label service name.
+pub fn start_service_named(
+    registry: &Registry,
+    machine: &str,
+    request: &RunRequest,
+    ttl_s: Option<u64>,
+    ports: Vec<ServicePort>,
+    name: Option<&str>,
+    events: &mut dyn FnMut(RunEvent),
+) -> Result<ServiceStatus> {
     if request.version != RunVersion::V2
         || request.command_offline
         || !request.outputs.is_empty()
@@ -34,6 +48,7 @@ pub fn start_service(
             "services require a version 2 request with networking and no declared outputs",
         ));
     }
+    let name = name.map(validate_service_name).transpose()?;
     if let Some(image) = &request.image {
         validate_image_profile(image).map_err(|error| Error::usage(error.to_string()))?;
     }
@@ -97,6 +112,9 @@ pub fn start_service(
 
     let endpoints = RunStartResponse::new(&start.request_id);
     let mut service = ServiceStart::new(start, ttl_s, ports);
+    if let Some(name) = name {
+        service = service.with_name(name);
+    }
     let request_digest = service.request_digest();
     seal_start(&mut service.run, &request_digest, &identity, secrets)?;
     let receipt = client.service_start(&service);

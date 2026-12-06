@@ -476,6 +476,7 @@ mod tests {
         let registry = Arc::new(RunRegistry::new(retention, 1));
         let service = Service::new(
             "quiet".to_owned(),
+            None,
             Vec::new(),
             &SystemClock,
             Duration::from_secs(3600),

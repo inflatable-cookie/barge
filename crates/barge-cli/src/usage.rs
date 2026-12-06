@@ -74,9 +74,9 @@ usage: barge container status [--json]
 usage: barge container return [--json] <id>
   container return <id>                 release a lease after stopping its stack
 usage: barge service <command>
-usage: barge service start [--json] <machine> [--port NAME=PORT]... [--ttl DUR] [--request FILE] [--image PROFILE] [--cwd PATH] [--forward [--renew]] -- ARGV...
+usage: barge service start [--json] <machine> [--name NAME] [--port NAME=PORT]... [--ttl DUR] [--request FILE] [--image PROFILE] [--cwd PATH] [--forward [--renew] [--no-names]] -- ARGV...
   service start                         start a leased service on a named machine
-usage: barge service forward [--json] <machine> <service-id> [--port NAME] [--local 127.0.0.1:PORT] [--renew]
+usage: barge service forward [--json] <machine> <service-id> [--port NAME] [--local 127.0.0.1:PORT] [--renew] [--no-names]
   service forward                       forward a service port to this machine's loopback
 usage: barge service list [--json] <machine>
   service list                          show live services
@@ -155,14 +155,17 @@ const VALUELESS_OPTIONS: &[&str] = &[
     "confirm-stopped",
     "dry-run",
     "follow",
+    "forward",
     "h",
     "help",
     "import-layout",
     "json",
     "no-bytes",
+    "no-names",
     "no-wake-command",
     "no-wake-timeout",
     "plan",
+    "renew",
     "replace",
     "retarget-unrecorded",
     "yes",

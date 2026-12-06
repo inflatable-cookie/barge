@@ -235,7 +235,7 @@ fn check_service_forward_document() {
     });
     let refused = fixture.json(&["service", "forward", "pc", "svc", "--local", "0.0.0.0:0"]);
     assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
-    let output = fixture.json(&["service", "forward", "pc", "svc"]);
+    let output = fixture.json(&["service", "forward", "pc", "svc", "--no-names"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stderr(&output).contains("svc: service is Finished"));
     let receipt = parse_document(&output);
@@ -252,6 +252,20 @@ fn check_service_forward_document() {
     assert_eq!(*address.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(address.port(), 0);
     daemon.join().unwrap();
+
+    // Also verify the documented contract accepts `url` on `forwarded-port`.
+    let with_url = json!({
+        "schema": "barge.service-forward/1",
+        "data": {
+            "service": "svc",
+            "forwards": [{
+                "port": "http",
+                "local_address": "127.0.0.1:30001",
+                "url": "https://app.pc.test"
+            }]
+        }
+    });
+    support::contract().check(&with_url);
 }
 
 /// One route of [`serve_run_daemon`]: an exact request target, the body it

@@ -49,6 +49,7 @@ pub(crate) struct Shared {
     table: RwLock<Table>,
     clock: Arc<dyn Clock>,
     endpoints: Endpoints,
+    local_tlds: Vec<String>,
     identity: String,
     pub(crate) counters: Counters,
     pub(crate) status_prefix: Option<String>,
@@ -60,6 +61,7 @@ impl Shared {
             table: RwLock::new(Table::new()),
             clock: config.clock.clone(),
             endpoints,
+            local_tlds: config.local_tlds.clone(),
             identity: config.identity.clone(),
             counters: Counters::new(),
             status_prefix: config.status_prefix.clone(),
@@ -118,6 +120,7 @@ impl Shared {
             protocol_version: PROTOCOL_VERSION,
             uptime_secs: self.counters.started.elapsed().as_secs(),
             endpoints: self.endpoints.clone(),
+            local_tlds: self.local_tlds.clone(),
             stats: self.counters.snapshot(routes, tls_routes, aliases.len()),
         }
     }

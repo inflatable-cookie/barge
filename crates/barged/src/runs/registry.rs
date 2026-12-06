@@ -741,6 +741,7 @@ mod tests {
             let service = is_service.then(|| {
                 Service::new(
                     id.to_owned(),
+                    None,
                     Vec::new(),
                     &clock,
                     Duration::from_secs(60),

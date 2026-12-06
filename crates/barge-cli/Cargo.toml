@@ -21,6 +21,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 barge-machine = { workspace = true }
 # The JSON envelope: the CLI encodes one document per command.
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "time"] }
 # The local time-zone offset for human output and the terminal's echo for
 # `machine pair`: the CLI's only platform calls (src/human.rs, src/console.rs).
@@ -30,6 +31,8 @@ libc.workspace = true
 # library the binary links.
 [dev-dependencies]
 barge = { workspace = true, features = ["testing"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
