@@ -22,6 +22,7 @@ struct RegisteredRoute {
     name: String,
     upstream: String,
     expires_at: Instant,
+    in_flight: bool,
     // Kept open until after `unregister_all` completes so concurrent forwards
     // of the same service cannot overwrite or delete this claim.
     _lock: File,
@@ -146,6 +147,7 @@ impl GatewaySession {
                         name: route_name,
                         upstream,
                         expires_at: Instant::now() + lease,
+                        in_flight: false,
                         _lock: lock,
                     });
                 }
@@ -157,6 +159,7 @@ impl GatewaySession {
                                 name: route_name,
                                 upstream,
                                 expires_at: Instant::now() + lease,
+                                in_flight: false,
                                 _lock: lock,
                             });
                         }
@@ -231,31 +234,42 @@ impl GatewaySession {
         while index < self.routes.len() {
             let name = self.routes[index].name.clone();
             let upstream = self.routes[index].upstream.clone();
+            let prev_expires = self.routes[index].expires_at;
+            // Extend conservatively before awaiting so cancellation of `renew_loop`
+            // after the host commits cannot leave `unregister_all` with a stale deadline.
+            self.routes[index].in_flight = true;
+            self.routes[index].expires_at = Instant::now() + self.lease;
             match self.client.renew(&name, &self.owner, self.lease).await {
                 Ok(_) => {
+                    self.routes[index].in_flight = false;
                     self.routes[index].expires_at = Instant::now() + self.lease;
                     index += 1;
                 }
                 Err(GatewayError::Conflict { .. }) => {
-                    eprintln!("barge: gateway route {name} lost to another owner");
                     self.routes.remove(index);
+                    eprintln!("barge: gateway route {name} lost to another owner");
                 }
                 Err(GatewayError::NotFound(_)) => {
+                    self.routes[index].expires_at = Instant::now() + self.lease;
                     let mut fresh = Route::new(&name, &upstream, self.owner.clone());
                     fresh.tls = true;
                     fresh.lease = Some(self.lease);
                     match self.client.register(fresh).await {
                         Ok(_) => {
+                            self.routes[index].in_flight = false;
                             self.routes[index].expires_at = Instant::now() + self.lease;
                             index += 1;
                         }
                         Err(GatewayError::Conflict { .. }) => {
-                            eprintln!("barge: gateway route {name} lost to another owner");
                             self.routes.remove(index);
+                            eprintln!("barge: gateway route {name} lost to another owner");
                         }
                         Err(error) => {
+                            self.routes[index].in_flight = false;
                             if is_ambiguous_register_error(&error) && !is_no_host(&error) {
                                 self.routes[index].expires_at = Instant::now() + self.lease;
+                            } else {
+                                self.routes[index].expires_at = prev_expires;
                             }
                             eprintln!("barge: gateway re-registration for {name} failed: {error}");
                             index += 1;
@@ -263,8 +277,11 @@ impl GatewaySession {
                     }
                 }
                 Err(error) => {
+                    self.routes[index].in_flight = false;
                     if is_ambiguous_register_error(&error) && !is_no_host(&error) {
                         self.routes[index].expires_at = Instant::now() + self.lease;
+                    } else {
+                        self.routes[index].expires_at = prev_expires;
                     }
                     eprintln!("barge: gateway renewal for {name} failed: {error}");
                     index += 1;
@@ -283,12 +300,17 @@ impl GatewaySession {
     /// lock while a host is unavailable until removal is confirmed or the
     /// claim's lease expires so a restarted host cannot restore it.
     pub(crate) async fn unregister_all(mut self) {
+        let cancel_deadline = Instant::now() + self.lease;
         let mut pending: Vec<CleanupRoute> = self
             .routes
             .drain(..)
             .map(|route| CleanupRoute {
                 name: route.name,
-                expires_at: route.expires_at,
+                expires_at: if route.in_flight {
+                    route.expires_at.max(cancel_deadline)
+                } else {
+                    route.expires_at
+                },
                 _lock: route._lock,
             })
             .chain(self.cleanup_only.drain(..))
@@ -1220,11 +1242,13 @@ mod tests {
     #[derive(Default)]
     struct ProxyControl {
         hold_renew: AtomicBool,
+        hold_renew_reply_after_commit: AtomicBool,
         drop_register_reply: AtomicBool,
         stop_listener_on_register: AtomicBool,
         fail_register_after_commit: AtomicBool,
         fail_list_and_first_unregister: AtomicBool,
         renew_in_flight: Notify,
+        renew_committed: Notify,
         failed_register: Notify,
         stop_accept: Notify,
         listener_stopped: Notify,
@@ -1314,6 +1338,16 @@ mod tests {
                         let Some(reply) = read_frame(&mut upstream).await else {
                             break;
                         };
+                        if is_renew
+                            && ctrl
+                                .hold_renew_reply_after_commit
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            // Renewal committed on upstream; hold reply so cancelling the
+                            // forward drops the in-flight `renew` future before it resolves.
+                            ctrl.renew_committed.notify_one();
+                            std::future::pending::<()>().await;
+                        }
                         if is_register && ctrl.drop_register_reply.swap(false, Ordering::SeqCst) {
                             // Registration committed on upstream; drop reply and close socket.
                             break;
@@ -2238,6 +2272,125 @@ mod tests {
         )
         .await;
         assert!(gateway2.client().await.list().await.unwrap().is_empty());
+        gateway2.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_committed_renewal_keeps_extended_deadline_when_host_unavailable() {
+        let gateway_dir = tempfile::Builder::new()
+            .prefix("barge-gw-renew-cancel-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let clock = FakeClock::new();
+        let start_ms = clock.millis();
+        let gateway1 =
+            PrivateGateway::start_in(gateway_dir.path(), vec!["test"], Some(clock.clone())).await;
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-renew-cancel-proxy-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            hold_renew_reply_after_commit: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy1 = start_control_proxy(
+            gateway1.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-renew-cancel", Some("app"), &["http"]);
+        let status = daemon.status("svc-renew-cancel", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(20),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert!(published[0].url.is_some());
+        assert_eq!(
+            gateway1.client().await.list().await.unwrap()[0].expires_at_ms,
+            Some(start_ms + 20_000)
+        );
+
+        // Trigger the half-TTL renewal, let the host commit `start_ms + 30_000`, and
+        // hold the reply in flight before stopping the host and cancelling `renew_loop`.
+        clock.advance(Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        ctrl.renew_committed.notified().await;
+        assert_eq!(
+            gateway1.client().await.list().await.unwrap()[0].expires_at_ms,
+            Some(start_ms + 30_000)
+        );
+
+        ctrl.stop_accept.notify_one();
+        ctrl.listener_stopped.notified().await;
+        proxy1.abort();
+        gateway1.stop().await;
+        stop.notify_one();
+
+        // Advancing past the original 20s deadline (25s total) must keep the session
+        // and lock alive because the cancelled renewal extended the claim to 30s.
+        clock.advance(Duration::from_secs(15));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::task::yield_now().await;
+        assert!(!runner.is_finished());
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        // Restarting the host before the renewed 30s deadline restores the route from
+        // disk, and the still-waiting exit cleanup removes it and frees the lock.
+        let gateway2 =
+            PrivateGateway::start_in(gateway_dir.path(), vec!["test"], Some(clock.clone())).await;
+        let mut client2 = gateway2.client().await;
+        assert_eq!(client2.list().await.unwrap().len(), 1);
+        let _ = fs::remove_file(&proxy_sock);
+        let proxy2 = start_control_proxy(
+            gateway2.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::new(ProxyControl::default()),
+        )
+        .await;
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let _ = runner.await.unwrap();
+        assert!(client2.list().await.unwrap().is_empty());
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_some());
+
+        proxy2.abort();
         gateway2.stop().await;
     }
 }
