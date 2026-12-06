@@ -622,6 +622,21 @@ impl RunRegistry {
             .count()
     }
 
+    /// Unfinished runs and service runs, counted apart.
+    pub(crate) fn awake_counts(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        let mut runs = 0;
+        let mut services = 0;
+        for handle in state.runs.values().filter(|handle| !handle.is_finished()) {
+            if handle.service().is_some() {
+                services += 1;
+            } else {
+                runs += 1;
+            }
+        }
+        (runs, services)
+    }
+
     /// Signal cancellation on every active run and return how many were active.
     pub(crate) fn cancel_all(&self) -> usize {
         let handles: Vec<Arc<RunHandle>> = lock(&self.state).runs.values().cloned().collect();
@@ -731,6 +746,43 @@ mod tests {
             mode: None,
             labels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finished_work_leaves_the_awake_counts_before_the_linger_starts() {
+        let registry = RunRegistry::new(60, 2);
+        let clock = crate::SystemClock;
+        let (batch, _) = registry
+            .register_run("batch", "digest".to_owned(), "repo", "hash", 0, 1, None)
+            .unwrap();
+        let service = Service::new(
+            "service".to_owned(),
+            None,
+            Vec::new(),
+            &clock,
+            Duration::from_secs(60),
+            0,
+        )
+        .unwrap();
+        let (service, _) = registry
+            .register_run(
+                "service",
+                "digest".to_owned(),
+                "repo",
+                "hash",
+                0,
+                1,
+                Some(service),
+            )
+            .unwrap();
+        assert_eq!(registry.awake_counts(), (1, 1));
+
+        // The lock drop after `finish` is the zero-linger release event, so the
+        // hand-back must already see the run as finished.
+        batch.finish(2, dummy_result());
+        assert_eq!(registry.awake_counts(), (0, 1));
+        service.finish(2, dummy_result());
+        assert_eq!(registry.awake_counts(), (0, 0));
     }
 
     #[test]

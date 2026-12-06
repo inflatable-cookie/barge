@@ -404,13 +404,33 @@ impl RunManager {
     pub(crate) fn with_keep_awake_after_s(mut self, seconds: u64) -> Self {
         self.keep_awake_after_s = seconds;
         if let Some(power) = &self.power {
-            self.awake = Some(RunAwake::new(
-                seconds,
-                Arc::clone(&self.clock),
-                power.clone(),
-            ));
+            let hook = self.awake.as_ref().and_then(RunAwake::release_hook);
+            let awake = RunAwake::new(seconds, Arc::clone(&self.clock), power.clone());
+            if let Some(hook) = hook {
+                awake.on_release(hook);
+            }
+            self.awake = Some(awake);
         }
         self
+    }
+
+    /// Tell `hook` whenever the last keep-awake lock is released. The daemon
+    /// uses it to hand idle suspend back to the desktop.
+    pub(crate) fn on_lock_release(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(awake) = &self.awake {
+            awake.on_release(hook);
+        }
+    }
+
+    /// Whether this build holds keep-awake locks at all.
+    pub(crate) fn keeps_awake(&self) -> bool {
+        self.awake.is_some()
+    }
+
+    /// Unfinished runs and service runs, counted apart so the idle hand-back
+    /// can tell ordinary work from a service lease.
+    pub(crate) fn awake_work(&self) -> (usize, usize) {
+        self.registry.awake_counts()
     }
 
     pub(crate) fn keep_awake_until_unix_ms(&self) -> Option<u64> {
@@ -884,11 +904,8 @@ impl RunManager {
         };
 
         // Release the slot before publishing the terminal result so a caller
-        // reacting to `Finished` never hits a spurious `409 slot_busy`. The same
-        // goes for the sleep lock: once `Finished` is visible, the machine can
-        // sleep again.
+        // reacting to `Finished` never hits a spurious `409 slot_busy`.
         drop(slot_guard);
-        drop(keep_awake);
 
         let result = RunResult {
             machine: self.machine_name.clone(),
@@ -914,6 +931,11 @@ impl RunManager {
             labels: self.labels.clone(),
         };
         handle.finish(finished_ms, result);
+        // After `Finished`, so a zero-linger hand-back that the release wakes
+        // never sees this run as still active and declines for good. The linger
+        // (if any) starts here, so a caller reacting to `Finished` still finds
+        // the machine kept awake deliberately.
+        drop(keep_awake);
     }
 
     fn prepare_sync_stage<'a>(

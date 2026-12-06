@@ -105,8 +105,8 @@ impl Daemon {
                 if request.schema != SERVICE_START_SCHEMA {
                     return Err(schema_mismatch(SERVICE_START_SCHEMA, &request.schema));
                 }
-                self.require_no_power_countdown()?;
-                let status = self.runs.start_service(request).map_err(run_refusal)?;
+                let status =
+                    self.admit(|| self.runs.start_service(request).map_err(run_refusal))?;
                 return Ok(Handled::Json(202, encode(&status)?));
             }
             _ => {}

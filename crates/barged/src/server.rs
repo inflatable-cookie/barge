@@ -31,6 +31,7 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 
 use crate::config::{PresenceConfig, Serving, TailnetListen};
+use crate::idle_suspend::{Handback, HandbackSettings, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
@@ -187,7 +188,19 @@ pub struct Daemon {
     offloop_in_flight: Arc<AtomicUsize>,
     load_probe: Arc<dyn LoadProbe>,
     load_cache: Mutex<Option<CachedLoad>>,
-    presence: Mutex<PresenceControls>,
+    presence: Arc<Mutex<PresenceControls>>,
+    /// Desktop presence files the idle hand-back reads. The load sample keeps
+    /// its own copy through its probe.
+    presence_config: Option<PresenceConfig>,
+    /// `power.idle_suspend_after_s` as the operator wrote it; absent follows
+    /// the desktop's own policy.
+    idle_suspend_after_s: Option<u64>,
+    /// The running idle hand-back, when this build started one.
+    idle_suspend: Mutex<Option<Handback>>,
+    /// Serializes run admission with the hand-back's sleep request. A run is
+    /// admitted only while no countdown is pending, and the hand-back reads
+    /// the active work under the same lock before it schedules one.
+    admission: Arc<Mutex<()>>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -499,7 +512,11 @@ impl Daemon {
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
             load_probe,
             load_cache: Mutex::new(None),
-            presence: Mutex::default(),
+            presence: Arc::new(Mutex::new(PresenceControls::default())),
+            presence_config: config.resolved_presence(),
+            idle_suspend_after_s: config.power.idle_suspend_after_s,
+            idle_suspend: Mutex::new(None),
+            admission: Arc::new(Mutex::new(())),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -684,8 +701,69 @@ impl Daemon {
                 std::thread::sleep(ACCEPT_POLL);
             }
         }
+        self.stop_idle_suspend();
         self.runs.shutdown(RUN_SHUTDOWN_WAIT);
         Ok(())
+    }
+
+    /// Start handing idle suspend back to the desktop when the last keep-awake
+    /// lock drops.
+    ///
+    /// Does nothing when the hand-back is disabled
+    /// (`power.idle_suspend_after_s` is 0), when no component holds keep-awake
+    /// locks, or when this build cannot perform power actions, such as macOS.
+    /// There barged takes no idle-sleep assertion, so the desktop keeps its own
+    /// idle behavior and there is nothing to hand back.
+    pub fn start_idle_suspend(&self) {
+        if !self.runs.keeps_awake() || self.idle_suspend_after_s == Some(0) {
+            return;
+        }
+        let runs = Arc::clone(&self.runs);
+        let presence = Arc::clone(&self.presence);
+        let work = Arc::new(move |now_unix_ms: u64| {
+            let (runs, services) = runs.awake_work();
+            let mut controls = lock(&presence);
+            controls
+                .holds
+                .retain(|_, hold| hold.until_unix_ms > now_unix_ms);
+            Work {
+                runs,
+                services,
+                presence_holds: controls.holds.len(),
+            }
+        });
+        // Presence files carry the desktop's policy in a managed install; a
+        // workstation unit reads it from the session it runs in instead.
+        let policy = self
+            .presence_config
+            .is_none()
+            .then(crate::presence::desktop_idle_policy)
+            .flatten();
+        let Some(handback) = Handback::start(
+            Arc::clone(&self.clock),
+            self.controller.clone(),
+            HandbackSettings {
+                presence: self.presence_config.clone(),
+                explicit_threshold_s: self.idle_suspend_after_s,
+                policy,
+                work,
+                admission: Arc::clone(&self.admission),
+            },
+        ) else {
+            return;
+        };
+        self.runs.on_lock_release(handback.release_notifier());
+        let previous = lock(&self.idle_suspend).replace(handback);
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+    }
+
+    /// Stop the idle-suspend hand-back. It never suspends after this returns.
+    pub fn stop_idle_suspend(&self) {
+        if let Some(handback) = lock(&self.idle_suspend).take() {
+            handback.stop();
+        }
     }
 
     /// Let the tailnet side bind, rebind or retry if its time has come.
@@ -1516,9 +1594,27 @@ impl Daemon {
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
         }
-        self.require_no_power_countdown()?;
-        let response = self.runs.start(document).map_err(run_refusal)?;
+        let response = self.admit(|| self.runs.start(document).map_err(run_refusal))?;
         Ok((202, encode(&response)?))
+    }
+
+    /// Admit work against the idle hand-back: the power countdown is checked
+    /// and the work registered under one lock, so the hand-back cannot sleep
+    /// the machine under a run admitted after it read the registry.
+    ///
+    /// New work takes the machine back from the idle hand-back: its countdown
+    /// is withdrawn and the run is admitted. A caller's explicit countdown is
+    /// not ours to withdraw, so that is still refused.
+    fn admit<T>(
+        &self,
+        admit: impl FnOnce() -> std::result::Result<T, Refusal>,
+    ) -> std::result::Result<T, Refusal> {
+        let _gate = lock(&self.admission);
+        if self.controller.cancel_handback() {
+            eprintln!("barged: new work withdrew the idle-suspend hand-back");
+        }
+        self.require_no_power_countdown()?;
+        admit()
     }
 
     fn require_no_power_countdown(&self) -> std::result::Result<(), Refusal> {
@@ -2244,6 +2340,125 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    fn run_start_body(request_id: &str) -> String {
+        serde_json::json!({
+            "schema": barge_machine::RUN_START_REQUEST_SCHEMA,
+            "request_id": request_id,
+            "repo": "https://example.invalid/r.git",
+            "base": "a".repeat(40),
+            "expected_tree": "b".repeat(40),
+            "command": ["true"],
+            "budget_ms": 1000,
+            "slot": 0,
+            "owner": {"worktree": "lease-1"},
+            "version": 2,
+        })
+        .to_string()
+    }
+
+    fn service_start_body(request_id: &str) -> String {
+        let run: serde_json::Value =
+            serde_json::from_str(&run_start_body(request_id)).expect("valid run document");
+        serde_json::json!({
+            "schema": barge_machine::SERVICE_START_SCHEMA,
+            "run": run,
+            "ttl_s": 60,
+            "ports": [{"name": "http", "port": 8080}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn new_work_withdraws_a_hand_back_countdown_but_not_a_caller_countdown() {
+        use barge_machine::PowerActionKind;
+
+        let temp = barge::testing::TempDir::new("admit-handback").unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &tailscale_config(&temp),
+            controller.clone(),
+            Arc::new(FixedLookup(None)),
+            clock,
+        )
+        .unwrap();
+
+        // Both run and service starts admit through this gate.
+        assert!(daemon.admit(|| Ok::<_, Refusal>(())).is_ok());
+
+        // The idle hand-back's countdown yields to new work: the request gets
+        // past admission and is refused only because runs are disabled here.
+        controller
+            .request_handback(PowerActionKind::Sleep, 30, Arc::new(|| Ok(())))
+            .unwrap();
+        let (status, refusal) = daemon
+            .runs_start(&run_start_body("run-handback"))
+            .unwrap_err();
+        assert_eq!(status, 403);
+        assert!(refusal.contains("runs_disabled"), "{refusal}");
+        assert_eq!(controller.pending(), None);
+
+        // A caller's explicit countdown is not ours to withdraw.
+        controller.request(PowerActionKind::Restart, 30).unwrap();
+        let (status, refusal) = daemon
+            .runs_start(&run_start_body("run-caller"))
+            .unwrap_err();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("power_pending"), "{refusal}");
+        assert!(controller.pending().is_some());
+        assert!(controller.cancel());
+    }
+
+    #[test]
+    fn a_service_start_also_withdraws_a_hand_back_countdown() {
+        use barge_machine::PowerActionKind;
+
+        let temp = barge::testing::TempDir::new("admit-service-handback").unwrap();
+        let config = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","allowed_nodes":["mac"],"state_dir":{},"runs":{{"enabled":true,"mode":"managed","volume":"Builds"}}}}"#,
+                serde_json::to_string(temp.path()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &config,
+            controller.clone(),
+            Arc::new(FixedLookup(None)),
+            clock,
+        )
+        .unwrap();
+        let start = || match daemon.dispatch_services(
+            "POST",
+            "/v1/services/start",
+            &service_start_body("service-handback"),
+        ) {
+            Some(Err(refusal)) => refusal,
+            Some(Ok(_)) => panic!("this machine has no run image, so the start is refused"),
+            None => panic!("the service route handles this path"),
+        };
+
+        // The hand-back's countdown yields to a service start: admission passes
+        // and the refusal is about the missing image, not the countdown.
+        controller
+            .request_handback(PowerActionKind::Sleep, 30, Arc::new(|| Ok(())))
+            .unwrap();
+        let (status, refusal) = start();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("\"refused\""), "{refusal}");
+        assert!(!refusal.contains("power_pending"), "{refusal}");
+        assert_eq!(controller.pending(), None);
+
+        // A caller's countdown still refuses the service.
+        controller.request(PowerActionKind::Restart, 30).unwrap();
+        let (status, refusal) = start();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("power_pending"), "{refusal}");
     }
 
     #[test]

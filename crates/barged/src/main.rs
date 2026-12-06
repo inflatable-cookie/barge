@@ -103,6 +103,9 @@ fn run(arguments: &[String]) -> Result<()> {
     let daemon =
         Daemon::new(&config, controller.clone(), peers, clock)?.with_network(network.clone());
     daemon.validate_startup()?;
+    // Hand idle suspend back to the desktop once the last keep-awake lock
+    // drops (Linux only; a no-op on macOS).
+    daemon.start_idle_suspend();
     let listeners = daemon.bind_all()?;
     let bound_addr = listeners
         .first()

@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge::run::UserActivitySource;
@@ -55,6 +55,38 @@ pub struct PresenceDocument {
     pub since_unix_ms: u64,
     pub refreshed_at_unix_ms: u64,
     pub source: String,
+    /// The desktop's own idle-suspend timeout in seconds: `Some(0)` when the
+    /// desktop never idle-suspends, `Some(n)` when it does after `n` seconds,
+    /// and `None` when the helper could not read it. `barged` follows it for
+    /// the idle hand-back (docs/knowledge/machines.md, "Keeping awake").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_suspend_after_s: Option<u64>,
+}
+
+/// Reads the desktop's own idle-suspend policy from the session it runs in.
+pub trait DesktopPolicy: Send + Sync {
+    /// The desktop's idle-suspend timeout in seconds, zero when it never
+    /// idle-suspends, or `None` when the policy cannot be read.
+    fn idle_suspend_after_s(&self) -> Option<u64>;
+}
+
+/// The desktop's idle-suspend policy, shared between the monitor that publishes
+/// it and the thread that reads the desktop's settings. A state transition
+/// never waits for a settings read.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopPolicyCache(Arc<Mutex<Option<u64>>>);
+
+impl DesktopPolicyCache {
+    /// Remember the last readable timeout in seconds; zero means the desktop
+    /// never idle-suspends. A failed read leaves the previous value in place.
+    pub fn set(&self, seconds: u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(seconds);
+    }
+
+    /// The last readable timeout, or `None` when none has been read yet.
+    pub fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Desktop session classification supplied by logind.
@@ -153,8 +185,35 @@ pub enum PresenceEvent {
     /// Re-sample idle time and inhibitor state (used on platforms without an
     /// unprivileged user-active push signal).
     Refresh,
+    /// The desktop's idle-suspend policy changed; publish it now rather than at
+    /// the next heartbeat, because a hand-back may be waiting on it.
+    PolicyChanged,
     /// Stop the helper loop cleanly.
     Stop,
+}
+
+/// What a desktop presence file says about the desk.
+///
+/// Distinct from [`UserActivity`] because the idle hand-back needs both the
+/// classification and, when the desk is idle, the moment it became idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskReading {
+    /// A fresh presence file reports someone at the desk.
+    Active,
+    /// Every fresh presence file is idle or locked, since this moment.
+    Idle { since_unix_ms: u64 },
+    /// No usable presence file: missing, stale or unreadable.
+    Unknown,
+}
+
+/// What the desk is doing and what its desktops would do about idle suspend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresenceReading {
+    /// The desk state from the fresh presence files.
+    pub desk: DeskReading,
+    /// The least eager desktop idle-suspend timeout among fresh files: zero
+    /// when a desktop never idle-suspends, `None` when none reports one.
+    pub idle_suspend_after_s: Option<u64>,
 }
 
 /// Read all `<user>.json` files in `dir` and classify `user_active`.
@@ -163,21 +222,89 @@ pub enum PresenceEvent {
 /// `UserActivitySource::PresenceFile`. If at least one fresh file is present
 /// and none are active (and no `.json` file is corrupt/unreadable), returns
 /// `Some(false)` with `UserActivitySource::PresenceFile`. Missing directories,
-/// empty directories, and stale-only directories return `Unknown`.
+/// empty directories, stale-only directories and unreadable files return
+/// `Unknown`.
 pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserActivity {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return UserActivity::unknown(),
+    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
+        return UserActivity::unknown();
     };
-    let max_age_ms = max_age_s.saturating_mul(1000);
-    let mut saw_fresh_inactive = false;
-    let mut saw_unreadable = false;
-
-    for entry in entries {
-        let Ok(entry) = entry else {
-            saw_unreadable = true;
-            continue;
+    if documents
+        .iter()
+        .any(|doc| doc.state == PresenceState::Active)
+    {
+        return UserActivity {
+            user_active: Some(true),
+            source: UserActivitySource::PresenceFile,
         };
+    }
+    if documents.is_empty() {
+        UserActivity::unknown()
+    } else {
+        UserActivity {
+            user_active: Some(false),
+            source: UserActivitySource::PresenceFile,
+        }
+    }
+}
+
+/// Read the desk reading from every fresh `<user>.json` file in `dir`.
+///
+/// An active file means someone is at the desk. Otherwise the desk is idle
+/// since the latest transition among the fresh files, so a user who has only
+/// just gone idle still restarts the wait. Missing, empty and stale-only
+/// directories return `Unknown`, which never counts as idle. The desktop policy
+/// is the least eager one reported, because the machine should stay awake when
+/// any seated desktop would never idle-suspend.
+pub fn read_presence_desk(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> PresenceReading {
+    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
+        return PresenceReading {
+            desk: DeskReading::Unknown,
+            idle_suspend_after_s: None,
+        };
+    };
+    let desk = if documents
+        .iter()
+        .any(|doc| doc.state == PresenceState::Active)
+    {
+        DeskReading::Active
+    } else {
+        match documents.iter().map(|doc| doc.since_unix_ms).max() {
+            Some(since_unix_ms) => DeskReading::Idle { since_unix_ms },
+            None => DeskReading::Unknown,
+        }
+    };
+    PresenceReading {
+        desk,
+        idle_suspend_after_s: least_eager_policy(&documents),
+    }
+}
+
+/// The least eager desktop idle-suspend timeout among `documents`.
+///
+/// A desktop that never idle-suspends reports zero, which outranks any finite
+/// timeout: the machine stays awake when any seated desktop would.
+fn least_eager_policy(documents: &[PresenceDocument]) -> Option<u64> {
+    let never = u64::MAX;
+    documents
+        .iter()
+        .filter_map(|doc| doc.idle_suspend_after_s)
+        .map(|seconds| if seconds == 0 { never } else { seconds })
+        .max()
+        .map(|seconds| if seconds == never { 0 } else { seconds })
+}
+
+/// Fresh presence documents in `dir`, or `None` when the directory or one of
+/// its presence files could not be read.
+fn fresh_presence_documents(
+    dir: &Path,
+    now_unix_ms: u64,
+    max_age_s: u64,
+) -> Option<Vec<PresenceDocument>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let max_age_ms = max_age_s.saturating_mul(1000);
+    let mut documents = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -185,46 +312,16 @@ pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserAc
         if name.starts_with('.') || !name.ends_with(".json") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            saw_unreadable = true;
-            continue;
-        };
-        if !file_type.is_file() {
+        if !entry.file_type().ok()?.is_file() {
             continue;
         }
-        match read_presence_file(&entry.path()) {
-            Ok(doc) => {
-                if now_unix_ms.saturating_sub(doc.refreshed_at_unix_ms) > max_age_ms {
-                    continue;
-                }
-                match doc.state {
-                    PresenceState::Active => {
-                        return UserActivity {
-                            user_active: Some(true),
-                            source: UserActivitySource::PresenceFile,
-                        };
-                    }
-                    PresenceState::Idle | PresenceState::Locked => {
-                        saw_fresh_inactive = true;
-                    }
-                }
-            }
-            Err(_) => {
-                saw_unreadable = true;
-            }
+        let doc = read_presence_file(&entry.path()).ok()?;
+        if now_unix_ms.saturating_sub(doc.refreshed_at_unix_ms) > max_age_ms {
+            continue;
         }
+        documents.push(doc);
     }
-
-    if saw_unreadable {
-        UserActivity::unknown()
-    } else if saw_fresh_inactive {
-        UserActivity {
-            user_active: Some(false),
-            source: UserActivitySource::PresenceFile,
-        }
-    } else {
-        UserActivity::unknown()
-    }
+    Some(documents)
 }
 
 fn read_presence_file(path: &Path) -> Result<PresenceDocument> {
@@ -326,6 +423,7 @@ pub struct PresenceMonitor {
     resume: ResumeTracker,
     latest_source: Option<&'static str>,
     published: Option<PresenceDocument>,
+    policy_cache: DesktopPolicyCache,
 }
 
 impl std::fmt::Debug for PresenceMonitor {
@@ -367,7 +465,17 @@ impl PresenceMonitor {
             resume: ResumeTracker::default(),
             latest_source: None,
             published: None,
+            policy_cache: DesktopPolicyCache::default(),
         }
+    }
+
+    /// Publish the desktop's own idle-suspend policy with every write, so
+    /// `barged` can follow it instead of guessing. The value comes from the
+    /// cache another thread fills; the event loop never blocks on a settings
+    /// read.
+    pub fn with_desktop_policy(mut self, cache: DesktopPolicyCache) -> Self {
+        self.policy_cache = cache;
+        self
     }
 
     /// Override the liveness heartbeat interval (tests use shorter durations
@@ -448,9 +556,30 @@ impl PresenceMonitor {
                     self.refresh_from_idle_query();
                 }
             }
+            PresenceEvent::PolicyChanged => self.publish_desktop_policy()?,
             PresenceEvent::Stop => return Ok(()),
         }
         self.sync_file()
+    }
+
+    /// Rewrite the current document with the freshly cached desktop policy.
+    /// Nothing is written when the policy did not change.
+    fn publish_desktop_policy(&mut self) -> Result<()> {
+        let Some(current) = self.published.as_ref() else {
+            return Ok(());
+        };
+        let policy = self.policy_cache.get();
+        if current.idle_suspend_after_s == policy {
+            return Ok(());
+        }
+        let doc = PresenceDocument {
+            refreshed_at_unix_ms: self.clock.now_unix_ms(),
+            idle_suspend_after_s: policy,
+            ..current.clone()
+        };
+        write_presence_atomic(&self.output, &doc)?;
+        self.published = Some(doc);
+        Ok(())
     }
 
     /// Refresh `refreshed_at_unix_ms` (and flush any in-memory source change)
@@ -466,6 +595,7 @@ impl PresenceMonitor {
             if let Some(source) = self.latest_source {
                 current.source = source.to_string();
             }
+            current.idle_suspend_after_s = self.policy_cache.get();
             write_presence_atomic(&self.output, current)?;
         }
         Ok(())
@@ -735,6 +865,7 @@ impl PresenceMonitor {
             since_unix_ms: now,
             refreshed_at_unix_ms: now,
             source: source.to_string(),
+            idle_suspend_after_s: self.policy_cache.get(),
         };
         write_presence_atomic(&self.output, &doc)?;
         self.published = Some(doc);
@@ -763,6 +894,19 @@ pub fn run_presence_helper(_output: &Path, _stop_rx: mpsc::Receiver<()>) -> Resu
         "barged presence helper requires Linux or macOS; {} is not supported",
         std::env::consts::OS
     )))
+}
+
+/// The desktop idle-suspend policy reader for this platform: GNOME's AC
+/// type and timeout through `gsettings`, or `None` where there is none.
+pub fn desktop_idle_policy() -> Option<Arc<dyn DesktopPolicy>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(linux::GsettingsIdlePolicy))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]

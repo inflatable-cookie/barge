@@ -1074,6 +1074,7 @@ fn read_presence_dir_handles_active_idle_stale_missing_and_multi_user() {
                 since_unix_ms: 900_000,
                 refreshed_at_unix_ms,
                 source: SOURCE_IDLE_MONITOR.to_string(),
+                idle_suspend_after_s: None,
             },
         )
         .unwrap();
@@ -1128,6 +1129,86 @@ fn read_presence_dir_handles_active_idle_stale_missing_and_multi_user() {
 }
 
 #[test]
+fn read_presence_desk_reports_the_latest_idle_transition() {
+    let temp = barge::testing::TempDir::new("barged-presence-desk").unwrap();
+    let missing = temp.path().join("does-not-exist");
+    assert_eq!(
+        read_presence_desk(&missing, 1_000_000, 600).desk,
+        DeskReading::Unknown
+    );
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Unknown
+    );
+
+    let write_user_with_policy =
+        |name: &str, state: PresenceState, since: u64, refreshed: u64, idle_suspend_after_s| {
+            write_presence_atomic(
+                &temp.child(name),
+                &PresenceDocument {
+                    schema: PRESENCE_SCHEMA.to_string(),
+                    state,
+                    since_unix_ms: since,
+                    refreshed_at_unix_ms: refreshed,
+                    source: SOURCE_IDLE_MONITOR.to_string(),
+                    idle_suspend_after_s,
+                },
+            )
+            .unwrap();
+        };
+    let write_user = |name: &str, state: PresenceState, since: u64, refreshed: u64| {
+        write_user_with_policy(name, state, since, refreshed, None);
+    };
+
+    write_user("tom.json", PresenceState::Idle, 900_000, 950_000);
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Idle {
+            since_unix_ms: 900_000
+        }
+    );
+
+    // The latest transition wins, so one user who just went idle restarts the
+    // wait instead of suspending under them.
+    write_user("guest.json", PresenceState::Locked, 995_000, 995_000);
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Idle {
+            since_unix_ms: 995_000
+        }
+    );
+
+    // One active user means the desk is active.
+    write_user("guest.json", PresenceState::Active, 996_000, 996_000);
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Active
+    );
+
+    // A stale active file does not hide a fresh idle one.
+    write_user("guest.json", PresenceState::Active, 100_000, 100_000);
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Idle {
+            since_unix_ms: 900_000
+        }
+    );
+
+    // Stale-only is unknown, never idle.
+    assert_eq!(
+        read_presence_desk(temp.path(), 950_000 + 600_001, 600).desk,
+        DeskReading::Unknown
+    );
+
+    // A corrupt file makes the whole reading unknown.
+    std::fs::write(temp.child("broken.json"), b"not json").unwrap();
+    assert_eq!(
+        read_presence_desk(temp.path(), 1_000_000, 600).desk,
+        DeskReading::Unknown
+    );
+}
+
+#[test]
 fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_restores_it() {
     let temp = barge::testing::TempDir::new("presence-lock-vs-inhibitor").unwrap();
     let output = temp.path().join("user.json");
@@ -1169,4 +1250,71 @@ fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_res
     let doc = read_doc(&output);
     assert_eq!(doc.state, PresenceState::Idle);
     assert_eq!(doc.source, SOURCE_IDLE_MONITOR);
+}
+
+#[test]
+fn a_policy_change_is_published_while_the_desk_stays_idle() {
+    let temp = barge::testing::TempDir::new("barged-presence-policy-change").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let cache = DesktopPolicyCache::default();
+    cache.set(900);
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(Arc::new(FakeSource::new(Some(400_000)))),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    )
+    .with_desktop_policy(cache.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    let before = read_doc(&out);
+    assert_eq!(before.state, PresenceState::Idle);
+    assert_eq!(before.idle_suspend_after_s, Some(900));
+
+    // The reader observed "nothing" while the desk stayed idle: the loop is
+    // woken and republishes at once, keeping the idle transition.
+    cache.set(0);
+    clock.advance(60_000);
+    monitor.handle_event(PresenceEvent::PolicyChanged).unwrap();
+    let after = read_doc(&out);
+    assert_eq!(after.state, PresenceState::Idle);
+    assert_eq!(after.since_unix_ms, before.since_unix_ms);
+    assert_eq!(after.idle_suspend_after_s, Some(0));
+    assert_eq!(after.refreshed_at_unix_ms, 1_060_000);
+}
+
+#[test]
+fn the_published_document_carries_the_cached_desktop_idle_policy() {
+    let temp = barge::testing::TempDir::new("barged-presence-policy").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let cache = DesktopPolicyCache::default();
+    let source = Arc::new(FakeSource::new(Some(400_000)));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    )
+    .with_desktop_policy(cache.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    // Nothing has been read yet: the document is written at once without it
+    // rather than waiting for a settings read.
+    assert_eq!(read_doc(&out).idle_suspend_after_s, None);
+
+    // A returning user is published immediately with whatever the cache holds;
+    // the monitor never calls the (potentially slow) settings source itself.
+    cache.set(900);
+    clock.advance(1_000);
+    source.set_idle_ms(Some(1_000));
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.idle_suspend_after_s, Some(900));
+
+    // A policy change rides the next heartbeat without a state change.
+    cache.set(0);
+    clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
+    monitor.tick_heartbeat().unwrap();
+    assert_eq!(read_doc(&out).idle_suspend_after_s, Some(0));
 }

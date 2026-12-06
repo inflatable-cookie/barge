@@ -55,6 +55,16 @@ pub trait PowerBackend: Send + Sync + 'static {
     /// the daemon itself while a run is active, so they never rely on this lock.
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor>;
 
+    /// Whether another application holds a blocking `sleep` or `idle` inhibitor,
+    /// which keeps the machine awake in its own right. `None` when this build
+    /// cannot ask (no logind); an error when it could not be read, which the
+    /// idle hand-back treats as inhibited. barged's own `barged` locks and
+    /// `delay`-mode inhibitors never count (docs/knowledge/machines.md,
+    /// "Keeping awake").
+    fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        None
+    }
+
     /// Whether a seated graphical session is active, unlocked and not idle.
     /// Returns `None` when session state cannot be determined (non-Linux or
     /// unreachable logind).
@@ -360,9 +370,42 @@ pub fn logind_method(action: PowerActionKind) -> Option<&'static str> {
     }
 }
 
+/// Who asked for a countdown. New work may take the machine back from the idle
+/// hand-back but never from an explicit request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingOwner {
+    /// A caller's explicit power request.
+    Requested,
+    /// The idle hand-back's own sleep countdown.
+    IdleHandback,
+}
+
+/// The last check before a hand-back countdown performs its action. `Err` is
+/// the reason to withdraw it.
+pub(crate) type LastCheck = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
+
+/// One countdown, with who owns it and the check that runs immediately before
+/// its action.
+#[derive(Clone)]
+struct PendingEntry {
+    pending: Pending,
+    owner: PendingOwner,
+    last_check: Option<LastCheck>,
+}
+
+impl fmt::Debug for PendingEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingEntry")
+            .field("pending", &self.pending)
+            .field("owner", &self.owner)
+            .field("has_last_check", &self.last_check.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
-    pending: Mutex<Option<Pending>>,
+    pending: Mutex<Option<PendingEntry>>,
     changed: Condvar,
     stopped: AtomicBool,
     /// Set while the pending action's backend call is in flight. Written only
@@ -411,6 +454,33 @@ impl PowerController {
         action: PowerActionKind,
         delay_s: u32,
     ) -> std::result::Result<Pending, RequestError> {
+        self.request_entry(action, delay_s, PendingOwner::Requested, None)
+    }
+
+    /// Accept the idle hand-back's countdown. `last_check` runs immediately
+    /// before the action is performed, so a condition that changed after the
+    /// hand-back's last sample still withdraws it before logind is asked.
+    pub(crate) fn request_handback(
+        &self,
+        action: PowerActionKind,
+        delay_s: u32,
+        last_check: LastCheck,
+    ) -> std::result::Result<Pending, RequestError> {
+        self.request_entry(
+            action,
+            delay_s,
+            PendingOwner::IdleHandback,
+            Some(last_check),
+        )
+    }
+
+    fn request_entry(
+        &self,
+        action: PowerActionKind,
+        delay_s: u32,
+        owner: PendingOwner,
+        last_check: Option<LastCheck>,
+    ) -> std::result::Result<Pending, RequestError> {
         if action == PowerActionKind::Unknown {
             return Err(RequestError::UnknownAction);
         }
@@ -424,7 +494,7 @@ impl PowerController {
         }
         let mut pending = self.lock();
         if let Some(current) = pending.as_ref() {
-            return Err(RequestError::Pending(*current));
+            return Err(RequestError::Pending(current.pending));
         }
         let deadline_unix_ms = self
             .clock
@@ -434,7 +504,11 @@ impl PowerController {
             action,
             deadline_unix_ms,
         };
-        *pending = Some(requested);
+        *pending = Some(PendingEntry {
+            pending: requested,
+            owner,
+            last_check,
+        });
         self.shared.changed.notify_all();
         Ok(requested)
     }
@@ -453,13 +527,53 @@ impl PowerController {
         cancelled
     }
 
+    /// Stop `expected` if it is still the pending action, leaving any other
+    /// countdown alone. `false` means it already fired, was cancelled, or was
+    /// replaced, so the caller must not assume it can still be stopped.
+    pub fn cancel_if(&self, expected: Pending) -> bool {
+        let mut pending = self.lock();
+        let matches = pending
+            .as_ref()
+            .is_some_and(|entry| entry.pending == expected);
+        if self.shared.firing.load(Ordering::SeqCst) || !matches {
+            return false;
+        }
+        *pending = None;
+        self.shared.changed.notify_all();
+        true
+    }
+
+    /// Withdraw a countdown the idle hand-back owns, so new work can be
+    /// admitted at once. `false` when nothing is pending, a caller owns it, or
+    /// its action is already being performed.
+    pub(crate) fn cancel_handback(&self) -> bool {
+        let mut pending = self.lock();
+        if self.shared.firing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let handback = pending
+            .as_ref()
+            .is_some_and(|entry| entry.owner == PendingOwner::IdleHandback);
+        if handback {
+            *pending = None;
+            self.shared.changed.notify_all();
+        }
+        handback
+    }
+
     pub fn pending(&self) -> Option<Pending> {
-        self.lock().to_owned()
+        self.lock().as_ref().map(|entry| entry.pending)
     }
 
     /// Ask the backend for an idle-sleep lock, held while the value lives.
     pub fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor> {
         self.backend.inhibit_idle_sleep(why)
+    }
+
+    /// Whether another application holds a blocking sleep or idle inhibitor.
+    /// See [`PowerBackend::foreign_sleep_block`].
+    pub fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        self.backend.foreign_sleep_block()
     }
 
     /// Whether a seated graphical session is active, unlocked and not idle.
@@ -489,10 +603,49 @@ impl PowerController {
             return None;
         }
         let now = self.clock.now_unix_ms();
-        let requested = pending
+        let due = pending
             .as_ref()
-            .filter(|entry| entry.deadline_unix_ms <= now)
-            .copied()?;
+            .filter(|entry| entry.pending.deadline_unix_ms <= now)
+            .cloned()?;
+        drop(pending);
+
+        // A hand-back countdown validates once more here, with no lock held, so
+        // a condition that changed after its last sample still withdraws it
+        // before the backend is asked.
+        if let Some(last_check) = due.last_check.clone() {
+            if let Err(reason) = last_check() {
+                self.withdraw(due.pending, &reason);
+                return None;
+            }
+        }
+        self.perform_if_still_due(due.pending)
+    }
+
+    /// Clear `expected` if it is still pending, and say why it was withdrawn.
+    fn withdraw(&self, expected: Pending, reason: &str) {
+        let mut pending = self.lock();
+        let matches = pending
+            .as_ref()
+            .is_some_and(|entry| entry.pending == expected);
+        if matches {
+            *pending = None;
+            self.shared.changed.notify_all();
+            eprintln!("barged: {} withdrawn: {reason}", expected.action.as_str());
+        }
+    }
+
+    /// Perform `requested` if it is still the due action.
+    fn perform_if_still_due(&self, requested: Pending) -> Option<PowerActionKind> {
+        let pending = self.lock();
+        let still_due = pending.as_ref().is_some_and(|entry| {
+            entry.pending == requested && entry.pending.deadline_unix_ms <= self.clock.now_unix_ms()
+        });
+        if self.shared.stopped.load(Ordering::SeqCst)
+            || self.shared.firing.load(Ordering::SeqCst)
+            || !still_due
+        {
+            return None;
+        }
         self.shared.firing.store(true, Ordering::SeqCst);
         drop(pending);
         let end = match self.backend.perform(requested.action) {
@@ -512,6 +665,12 @@ impl PowerController {
         self.shared.firing.store(false, Ordering::SeqCst);
         self.shared.changed.notify_all();
         Some(requested.action)
+    }
+
+    /// The backend, so a hand-back last check can read logind's inhibitors
+    /// without holding the controller (and so without a reference cycle).
+    pub(crate) fn backend(&self) -> Arc<dyn PowerBackend> {
+        Arc::clone(&self.backend)
     }
 
     /// Start the countdown thread. It ends when [`PowerController::stop`] is
@@ -551,6 +710,7 @@ impl PowerController {
             Some(entry) if !self.shared.firing.load(Ordering::SeqCst) => {
                 let wait = Duration::from_millis(
                     entry
+                        .pending
                         .deadline_unix_ms
                         .saturating_sub(self.clock.now_unix_ms()),
                 );
@@ -562,7 +722,7 @@ impl PowerController {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingEntry>> {
         self.shared
             .pending
             .lock()
@@ -640,6 +800,7 @@ impl Notices {
                     let monotonic = (!starting)
                         .then(|| clock_time(libc::CLOCK_MONOTONIC))
                         .flatten();
+                    SLEEP_NOTICES.fetch_add(1, Ordering::SeqCst);
                     resume_tracker()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -722,8 +883,57 @@ impl Notices {
 #[cfg(target_os = "linux")]
 static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
 
+/// logind's sleep and resume notices seen by this process. The idle hand-back
+/// compares them between readings, so a sleep of a few seconds is noticed as
+/// well as a long one (docs/knowledge/machines.md, "Keeping awake").
+#[cfg(target_os = "linux")]
+static SLEEP_NOTICES: AtomicU64 = AtomicU64::new(0);
+
+/// Bumped whenever the notice subscription is replaced. A hand-back that
+/// sampled the old subscription sees the change even when the notice count
+/// happens to match, so a loss and a reconnection cannot hide a sleep.
+#[cfg(target_os = "linux")]
+static SLEEP_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Continuity of the logind sleep-notice subscription: which subscription it is
+/// and how many notices it has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SleepNotices {
+    /// The subscription generation; a replacement changes it.
+    pub(crate) generation: u64,
+    /// Sleep and resume notices seen on this process so far.
+    pub(crate) count: u64,
+}
+
 #[cfg(target_os = "linux")]
 static RESUME_TRACKER: Mutex<ResumeTracker> = Mutex::new(ResumeTracker::new());
+
+/// The current sleep-notice subscription and its notice count, or `None` when
+/// continuity cannot be established: this build has no notice stream, the
+/// subscription failed, or the stream ended. Any change between two readings —
+/// a new notice or a replaced subscription — means continuity was broken, and a
+/// sleep of any length may have happened.
+pub(crate) fn sleep_notices() -> Option<SleepNotices> {
+    #[cfg(target_os = "linux")]
+    {
+        let notices = NOTICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .cloned()?;
+        if notices.lost.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(SleepNotices {
+            generation: SLEEP_NOTICE_GENERATION.load(Ordering::SeqCst),
+            count: SLEEP_NOTICES.load(Ordering::SeqCst),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn resume_tracker() -> &'static Mutex<ResumeTracker> {
@@ -743,12 +953,16 @@ fn notices() -> Result<Arc<Notices>> {
     let mut slot = NOTICES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot
+    let lost = slot
         .as_ref()
-        .is_some_and(|notices| notices.lost.load(Ordering::SeqCst))
-    {
+        .is_some_and(|notices| notices.lost.load(Ordering::SeqCst));
+    if lost {
         mark_resume_unavailable();
     }
+    // Only a live subscription exists between `live_or_subscribe` and the bump,
+    // so a reader holding this lock always sees the new generation with the new
+    // stream.
+    let replacing = slot.as_ref().is_none_or(|_| lost);
     let result = live_or_subscribe(
         &mut slot,
         |notices| notices.lost.load(Ordering::SeqCst),
@@ -756,6 +970,8 @@ fn notices() -> Result<Arc<Notices>> {
     );
     if result.is_err() {
         mark_resume_unavailable();
+    } else if replacing {
+        SLEEP_NOTICE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     result
 }
@@ -865,6 +1081,28 @@ impl PowerTransition for LogindTransition {
     }
 }
 
+/// One row of logind's `ListInhibitors`: what, who, why, mode, the owner's UID
+/// and its PID.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+type InhibitorRow = (String, String, String, String, u32, u32);
+
+/// Whether `rows` from logind's `ListInhibitors` include a blocking `sleep` or
+/// `idle` inhibitor that is not barged's own.
+///
+/// `delay`-mode inhibitors only postpone a sleep their holder was asked for,
+/// and the `barged` rows are the locks this daemon is about to release, so
+/// neither counts.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn has_foreign_block_inhibitor(rows: &[InhibitorRow]) -> bool {
+    rows.iter().any(|(what, who, _why, mode, _uid, _pid)| {
+        mode == "block"
+            && who != "barged"
+            && what
+                .split(':')
+                .any(|kind| kind == "sleep" || kind == "idle")
+    })
+}
+
 /// Linux's power backend: logind over the system bus.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -949,6 +1187,31 @@ impl PowerBackend for Logind {
                 .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
             Ok(IdleInhibitor::new(lock))
         })
+    }
+
+    fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        Some(futures_lite::future::block_on(async {
+            let connection = zbus::Connection::system()
+                .await
+                .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+            let reply = connection
+                .call_method(
+                    Some("org.freedesktop.login1"),
+                    "/org/freedesktop/login1",
+                    Some(LOGIND_MANAGER),
+                    "ListInhibitors",
+                    &(),
+                )
+                .await
+                .map_err(|error| {
+                    Error::new(format!("logind refused to list inhibitors: {error}"))
+                })?;
+            let rows: Vec<InhibitorRow> = reply
+                .body()
+                .deserialize()
+                .map_err(|error| Error::new(format!("logind sent no inhibitor list: {error}")))?;
+            Ok(has_foreign_block_inhibitor(&rows))
+        }))
     }
 
     fn user_active(&self) -> Option<bool> {
@@ -1506,6 +1769,7 @@ impl PowerBackend for Unavailable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     #[test]
@@ -1543,6 +1807,47 @@ mod tests {
         controller.wait_for_change();
         assert_eq!(controller.fire_due(), None);
         assert!(backend.called().is_empty());
+    }
+
+    #[test]
+    fn only_foreign_block_sleep_or_idle_inhibitors_count() {
+        let row = |what: &str, who: &str, mode: &str| {
+            (
+                what.to_string(),
+                who.to_string(),
+                "why".to_string(),
+                mode.to_string(),
+                1000,
+                42,
+            )
+        };
+        assert!(!has_foreign_block_inhibitor(&[]));
+        // barged's own locks are the ones about to be released.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "sleep:idle",
+            "barged",
+            "block"
+        )]));
+        // A delay inhibitor only postpones a sleep its holder asked for.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "sleep:idle",
+            "player",
+            "delay"
+        )]));
+        // Shutdown-only and handle-power-key inhibitors are unrelated.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "shutdown", "updater", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[row(
+            "idle", "streamer", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[row(
+            "sleep", "game", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[
+            row("sleep:idle", "barged", "block"),
+            row("idle", "game", "block")
+        ]));
     }
 
     /// Accepts every action, and reports the same end for each one.
@@ -2188,6 +2493,88 @@ mod tests {
         assert_eq!(controller.fire_due(), None);
         assert!(backend.called().is_empty());
         assert!(!controller.cancel(), "nothing left to cancel");
+    }
+
+    #[test]
+    fn a_hand_back_countdown_is_withdrawn_when_its_last_check_refuses() {
+        let (controller, backend, clock) = controller();
+        let allow = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&allow);
+        controller
+            .request_handback(
+                PowerActionKind::Sleep,
+                15,
+                Arc::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("the desk is active".to_string())
+                    }
+                }),
+            )
+            .unwrap();
+        clock.advance(15_000);
+        assert_eq!(controller.fire_due(), None);
+        assert_eq!(controller.pending(), None);
+        assert!(backend.called().is_empty());
+    }
+
+    #[test]
+    fn a_hand_back_countdown_that_passes_its_last_check_fires() {
+        let (controller, backend, clock) = controller();
+        let allow = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&allow);
+        controller
+            .request_handback(
+                PowerActionKind::Sleep,
+                15,
+                Arc::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("the desk is active".to_string())
+                    }
+                }),
+            )
+            .unwrap();
+        clock.advance(15_000);
+        assert_eq!(controller.fire_due(), Some(PowerActionKind::Sleep));
+        assert_eq!(backend.called(), vec![PowerActionKind::Sleep]);
+    }
+
+    #[test]
+    fn new_work_withdraws_a_hand_back_countdown_but_not_a_caller_countdown() {
+        let (controller, _backend, _clock) = controller();
+        controller
+            .request_handback(PowerActionKind::Sleep, 60, Arc::new(|| Ok(())))
+            .unwrap();
+        assert!(controller.cancel_handback());
+        assert_eq!(controller.pending(), None);
+
+        let caller = controller.request(PowerActionKind::Restart, 30).unwrap();
+        assert!(!controller.cancel_handback());
+        assert_eq!(controller.pending(), Some(caller));
+    }
+
+    #[test]
+    fn cancel_if_leaves_a_different_countdown_alone() {
+        let (controller, backend, clock) = controller();
+        let ours = controller.request(PowerActionKind::Sleep, 60).unwrap();
+        // A countdown a caller owns is not stopped by the hand-back's token.
+        let other = barge_machine::Pending {
+            action: PowerActionKind::Restart,
+            deadline_unix_ms: ours.deadline_unix_ms,
+        };
+        assert!(!controller.cancel_if(other));
+        assert_eq!(controller.pending(), Some(ours));
+
+        assert!(controller.cancel_if(ours));
+        assert_eq!(controller.pending(), None);
+        // The token stops working once the action is gone.
+        assert!(!controller.cancel_if(ours));
+        clock.advance(60_000);
+        assert_eq!(controller.fire_due(), None);
+        assert!(backend.called().is_empty());
     }
 
     #[test]
