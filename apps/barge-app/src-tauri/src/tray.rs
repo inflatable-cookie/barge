@@ -91,7 +91,7 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
     let summary_shared = shared.clone();
     std::thread::spawn(move || loop {
         let storage = read_storage();
-        let work = read_work();
+        let work = read_work(&summary_app);
         let network = read_network();
         if let Ok(mut state) = summary_shared.lock() {
             state.storage = storage;
@@ -180,12 +180,14 @@ fn read_storage() -> Storage {
         .map_or_else(Storage::Unavailable, Storage::Volumes)
 }
 
-fn read_work() -> WorkMenuState {
+fn read_work(app: &AppHandle) -> WorkMenuState {
+    let skip = crate::machines::service_poll_skips(&app.state::<MachineState>().0);
     let account = barge::Barge::open_read_only().map_err(|error| error.to_string());
     let registry = barge_machine::Registry::discover().map_err(|error| error.to_string());
     work::read_menu_state(
         account.as_ref().map_err(Clone::clone),
         registry.as_ref().map_err(Clone::clone),
+        &skip,
     )
 }
 

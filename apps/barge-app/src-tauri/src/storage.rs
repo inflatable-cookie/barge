@@ -59,6 +59,7 @@ pub struct ScratchProjectView {
     pub volume: String,
     pub roots: usize,
     pub bytes: u64,
+    pub unmeasured_roots: usize,
     pub fallback: bool,
     pub unavailable: Option<String>,
 }
@@ -143,6 +144,7 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
                     volume: area.volume,
                     roots: area.roots,
                     bytes: area.bytes,
+                    unmeasured_roots: area.unmeasured_roots,
                     fallback: area.fallback,
                     unavailable: area.unavailable,
                 });

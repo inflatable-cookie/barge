@@ -76,6 +76,9 @@
       const nextOverview = await api.storageOverview();
       if (epoch !== readEpoch) {return;}
       overview = nextOverview;
+      observedAt = Date.now();
+      storageError = "";
+      loading = false;
       try {
         const nextDoctor = await api.doctorStatus();
         if (epoch !== readEpoch) {return;}
@@ -84,8 +87,6 @@
         if (epoch !== readEpoch) {return;}
         doctor = { observation: doctor?.observation ?? null, error: describe(error) };
       }
-      observedAt = Date.now();
-      storageError = "";
     } catch (error) {
       if (epoch !== readEpoch) {return;}
       // Keep the last observation and say when it was, rather than implying the
@@ -228,7 +229,7 @@
                   <p class="muted">{item.unavailable}</p>
                 {:else}
                   <p class="muted tabular">
-                    {formatBytes(item.bytes)} · {item.roots} {item.roots === 1 ? "root" : "roots"}
+                    {formatBytes(item.bytes)}{#if item.unmeasured_roots > 0}{" "}recorded · {item.unmeasured_roots} unmeasured{/if} · {item.roots} {item.roots === 1 ? "root" : "roots"}
                   </p>
                 {/if}
               </div>

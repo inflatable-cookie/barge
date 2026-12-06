@@ -728,15 +728,20 @@ fn status_uses_recorded_sizes_instead_of_walking_every_root() {
     let recorded = hold::read_activity_bytes(&activity, &root.id).expect("a recorded size");
 
     crate::root::reset_tree_bytes_calls();
-    let status = area.status().unwrap();
+    let unknown = area.create_root("unmeasured").unwrap();
+    fs::write(unknown.path.join("data"), b"unmeasured").unwrap();
+    let status = barge.status().unwrap();
+    let status = &status[0].areas[0];
 
     assert_eq!(
         crate::root::tree_bytes_calls(),
         0,
         "no root tree was walked"
     );
-    assert_eq!(status.roots, 1);
+    assert_eq!(status.roots, 2);
     assert_eq!(status.bytes, recorded);
+    assert!(status.bytes_approximate);
+    assert_eq!(status.unmeasured_roots, 1);
 }
 
 #[test]

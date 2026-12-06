@@ -836,6 +836,27 @@ fn pending_prompt(machine_name: &str, req: PendingPairRequest) -> PendingPairPro
     }
 }
 
+/// Machines last observed asleep or offline are not queried for services.
+pub fn service_poll_skips(observations: &Mutex<Observations>) -> HashSet<String> {
+    observations
+        .lock()
+        .map(|store| {
+            store
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.power == barge_machine::PowerState::Asleep)
+                        || entry.view(now_ms()).status.phase == machine_state::Phase::Offline
+                })
+                .map(|entry| entry.machine.name().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +907,24 @@ mod tests {
 
     fn sleep_action(sent_at_ms: u64) -> LastAction {
         LastAction::power(PowerActionKind::Sleep, sent_at_ms, 15)
+    }
+
+    #[test]
+    fn service_poll_skips_last_observed_asleep_and_offline_machines() {
+        let mut observations = Observations::default();
+        observations.apply(vec![poll(T0, Ok(State::new(PowerState::Asleep, T0)))]);
+        let observations = Mutex::new(observations);
+        assert!(service_poll_skips(&observations).contains("pc"));
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![poll(T0 + 1, Ok(awake(T0 + 1)))]);
+        assert!(!service_poll_skips(&observations).contains("pc"));
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![poll(T0 + 2, Err("offline".into()))]);
+        assert!(service_poll_skips(&observations).contains("pc"));
     }
 
     #[test]

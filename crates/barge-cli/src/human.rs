@@ -94,7 +94,15 @@ pub(crate) fn area_line(area: &AreaStatus) -> String {
             path.display(),
             if area.fallback { " (fallback)" } else { "" },
             area.roots,
-            format_size(area.bytes),
+            if area.unmeasured_roots > 0 {
+                format!(
+                    "{} recorded ({} unmeasured)",
+                    format_size(area.bytes),
+                    area.unmeasured_roots
+                )
+            } else {
+                format_size(area.bytes)
+            },
             if area.stragglers > 0 {
                 format!(", {} kept stragglers", area.stragglers)
             } else {

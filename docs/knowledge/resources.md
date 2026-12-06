@@ -16,8 +16,11 @@ subfolder bind mounts and mounts whose identity cannot be resolved. Filesystems
 with noncanonical UUIDs, such as short FAT IDs, cannot currently be registered.
 
 `barge status` summarizes volume state, free space against reserve and floor,
-RAM configuration and the doctor issue count. `barge status --storage` retains
-the volume and area detail; `barge volume list` also lists the volumes.
+and RAM configuration, with a hint to run `barge doctor` for the issue count.
+`barge status --storage` retains the volume and area detail; `barge volume list`
+also lists the volumes. Status and overview paths do not populate `displaced_at`;
+`barge doctor` reports displaced folders instead. This compatibility change was
+approved by the planner on 2026-12-06.
 
 ## The problem
 
@@ -407,6 +410,9 @@ the account's home lives is a platform fact. Apply re-plans first, so a location
 that stopped being real between plan and apply is refused as a changed plan.
 
 ## Survey
+
+Status reports recorded area sizes and counts unmeasured roots without walking
+their trees. Use `root list --bytes` or `survey --bytes` for explicit measurements.
 
 `barge survey <volume>` is read-only and classifies every top-level item:
 inside a declared class, a known consumer path not yet under a class, system

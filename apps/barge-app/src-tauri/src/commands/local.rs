@@ -160,12 +160,24 @@ impl DoctorState {
 }
 
 #[tauri::command]
-pub fn doctor_status(doctor: tauri::State<'_, DoctorState>) -> Result<DoctorStatus, String> {
-    doctor
-        .0
-        .lock()
-        .map(|status| status.clone())
-        .map_err(|error| error.to_string())
+pub async fn doctor_status(doctor: tauri::State<'_, DoctorState>) -> Result<DoctorStatus, String> {
+    let doctor = DoctorState(doctor.0.clone());
+    super::blocking(move || {
+        match barge::Barge::open_read_only() {
+            Ok(account) => {
+                let _ = doctor.refresh_in(&account);
+            }
+            Err(error) => {
+                let _ = doctor.record(Err(error.to_string()));
+            }
+        }
+        doctor
+            .0
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 /// Opens Moonlight. The menu and the window both launch it through here.

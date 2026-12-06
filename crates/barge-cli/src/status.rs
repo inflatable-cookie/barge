@@ -97,11 +97,8 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     if !volumes.iter().any(|v| v.spec.ram.is_some()) {
         println!("  RAM: not configured");
     }
-    match barge.doctor() {
-        Ok(report) => println!("  {} doctor issues", report.problems()),
-        Err(error) => println!("  doctor unavailable: {error}"),
-    }
-    println!("  Details: barge volume list; barge doctor");
+    println!("  Doctor: run barge doctor");
+    println!("  Details: barge volume list");
     println!("Machines");
     if let Some(error) = machines["error"].as_str() {
         println!("  unavailable: {error}");

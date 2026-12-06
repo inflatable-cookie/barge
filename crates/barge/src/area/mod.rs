@@ -808,23 +808,36 @@ impl Area {
 
     /// This area's line in the status document.
     ///
-    /// Sizes are the ones recorded when holds were released, and a root with no
-    /// record is measured once: a status read never walks every root tree.
+    /// Sizes are recorded on hold release; unrecorded roots are not measured.
     pub fn status(&self) -> Result<AreaStatus> {
         let location = self.location()?;
-        let (roots, bytes, stragglers) = match location.path() {
+        let (roots, bytes, unmeasured_roots, stragglers) = match location.path() {
             Some(_) => {
                 let listing = self.list_without_bytes()?;
-                let bytes = listing
-                    .roots
-                    .iter()
-                    .map(|info| self.recorded_or_measure_bytes(info, false).bytes)
-                    .fold(0_u64, u64::saturating_add);
-                (listing.roots.len(), bytes, listing.stragglers.len())
+                let mut bytes = 0_u64;
+                let mut unmeasured = 0;
+                for info in &listing.roots {
+                    let recorded = parent(&info.path).ok().and_then(|directory| {
+                        hold::read_activity_bytes(
+                            &directory.join(BARGE_DIR).join(ACTIVITY_DIR),
+                            &info.id,
+                        )
+                    });
+                    if let Some(size) = recorded {
+                        bytes = bytes.saturating_add(size);
+                    } else {
+                        unmeasured += 1;
+                    }
+                }
+                (
+                    listing.roots.len(),
+                    bytes,
+                    unmeasured,
+                    listing.stragglers.len(),
+                )
             }
-            None => (0, 0, 0),
+            None => (0, 0, 0, 0),
         };
-        let displaced_at = self.displaced_folder()?;
         let (path, fallback, unavailable) = match &location {
             Location::Volume(path) => (Some(path.clone()), false, None),
             Location::Fallback(path) => (Some(path.clone()), true, None),
@@ -842,9 +855,11 @@ impl Area {
             fallback,
             roots,
             bytes,
+            bytes_approximate: unmeasured_roots > 0,
+            unmeasured_roots,
             stragglers,
             unavailable,
-            displaced_at,
+            displaced_at: None,
         })
     }
 
@@ -922,11 +937,14 @@ pub struct AreaStatus {
     pub fallback: bool,
     pub roots: usize,
     pub bytes: u64,
+    /// True when roots without a recorded size are omitted.
+    pub bytes_approximate: bool,
+    /// Roots omitted from bytes because no complete size was recorded.
+    pub unmeasured_roots: usize,
     pub stragglers: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
-    /// Where this area's roots are when its recorded folder is missing: a
-    /// relocation that stopped before its declaration was written.
+    /// Reserved for compatibility. Displaced-area discovery runs in doctor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub displaced_at: Option<PathBuf>,
 }

@@ -266,6 +266,11 @@ fn find_area_folder(directory: &Path, area: &str, depth: u32) -> Option<PathBuf>
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
+        // A root's contents belong to its consumer, including when it belongs
+        // to another area. Never search inside one for a displaced folder.
+        if fs::symlink_metadata(path.join(crate::root::MARKER_NAME)).is_ok() {
+            continue;
+        }
         if holds_roots_of(&path, area) {
             return Some(path);
         }
