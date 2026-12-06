@@ -14,8 +14,10 @@ use crate::{
     machine_state::FAST_POLL_MS,
     machines::now_ms,
     menu_plan::{self, Entry, Storage},
+    network::{self, NetworkSummary},
     preferences::Store,
     storage,
+    work::{self, WorkSummary},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -24,11 +26,24 @@ use tauri::{
 };
 
 /// What the background loops last saw. The menu reads it each second.
-#[derive(Default)]
 struct Shared {
     storage: Storage,
+    work: WorkSummary,
+    network: NetworkSummary,
     poll_error: String,
     action_error: String,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            storage: Storage::Checking,
+            work: WorkSummary::default(),
+            network: NetworkSummary::Checking,
+            poll_error: String::new(),
+            action_error: String::new(),
+        }
+    }
 }
 
 type SharedState = Arc<Mutex<Shared>>;
@@ -72,14 +87,18 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
         })
         .build(app)?;
 
-    let storage_app = app.clone();
-    let storage_shared = shared.clone();
+    let summary_app = app.clone();
+    let summary_shared = shared.clone();
     std::thread::spawn(move || loop {
         let storage = read_storage();
-        if let Ok(mut state) = storage_shared.lock() {
+        let work = read_work();
+        let network = read_network();
+        if let Ok(mut state) = summary_shared.lock() {
             state.storage = storage;
+            state.work = work;
+            state.network = network;
         }
-        std::thread::sleep(Duration::from_secs(refresh_interval(&storage_app)));
+        std::thread::sleep(Duration::from_secs(refresh_interval(&summary_app)));
     });
 
     let poll_app = app.clone();
@@ -161,17 +180,40 @@ fn read_storage() -> Storage {
         .map_or_else(Storage::Unavailable, Storage::Volumes)
 }
 
+fn read_work() -> WorkSummary {
+    let Ok(account) = barge::Barge::open_read_only() else {
+        return WorkSummary::default();
+    };
+    let registry = barge_machine::Registry::discover().ok();
+    work::read_summary(&account, registry.as_ref())
+}
+
+fn read_network() -> NetworkSummary {
+    let Ok(paths) = barge_gateway::Paths::production() else {
+        return NetworkSummary::Down;
+    };
+    tauri::async_runtime::block_on(network::read_summary(&paths.control))
+}
+
 /// The menu as it stands now: machines are read at the current time, so a
 /// countdown or a timeout moves without waiting for the next poll.
 fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
     let now = now_ms();
-    let (storage, poll_error, action_error) = match shared.lock() {
+    let (storage, work, network, poll_error, action_error) = match shared.lock() {
         Ok(state) => (
             state.storage.clone(),
+            state.work.clone(),
+            state.network.clone(),
             state.poll_error.clone(),
             state.action_error.clone(),
         ),
-        Err(_) => (Storage::Checking, String::new(), String::new()),
+        Err(_) => (
+            Storage::Checking,
+            WorkSummary::default(),
+            NetworkSummary::Checking,
+            String::new(),
+            String::new(),
+        ),
     };
     let doctor = app
         .state::<DoctorState>()
@@ -181,7 +223,7 @@ fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
         .map(|status| status.clone());
     let findings = doctor
         .as_ref()
-        .and_then(|status| status.observation.map(|value| value.findings));
+        .and_then(|status| status.observation.as_ref().map(|value| value.findings));
     let doctor_error = doctor
         .and_then(|status| status.error)
         .map(|error| format!("Doctor: {error}"))
@@ -201,6 +243,8 @@ fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
         storage: &storage,
         findings,
         machines: &machines,
+        work: &work,
+        network: &network,
         error: &error,
         now_ms: now,
     })
@@ -252,7 +296,10 @@ fn handle(app: &AppHandle, id: &str, shared: &SharedState, poll_wake: &PollWake)
         "quit" => app.exit(0),
         "open" => show_view(app, None),
         "settings" => show_view(app, Some("settings")),
-        "storage" => show_view(app, Some("storage")),
+        "area:storage" | "storage" => show_view(app, Some("storage")),
+        "area:machines" => show_view(app, Some("machines")),
+        "area:work" => show_view(app, Some("work")),
+        "area:network" => show_view(app, Some("network")),
         _ if id.starts_with("storage:") => show_view(app, Some("storage")),
         _ => {
             if let Some((action, name)) = id.split_once(':') {
@@ -292,8 +339,20 @@ fn run_action(
     let shared = shared.clone();
     let poll_wake = poll_wake.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let is_vm = app
+            .state::<MachineState>()
+            .0
+            .lock()
+            .ok()
+            .is_some_and(|store| {
+                store
+                    .snapshot(now_ms())
+                    .iter()
+                    .any(|machine| machine.name == name && machine.kind == "vm")
+            });
         let label = match action.as_str() {
             "restart" => Some("Restart"),
+            "shutdown" if is_vm => Some("Stop"),
             "shutdown" => Some("Shut down"),
             _ => None,
         };

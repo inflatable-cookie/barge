@@ -6,20 +6,28 @@ import type {
   DiscoveredMachineView,
   DoctorStatus,
   MachineView,
+  NetworkSnapshot,
   PairPollView,
   PairStartView,
   PairedClientView,
   PendingPairPrompt,
   Preferences,
-  VolumeSummary,
+  StorageOverview,
+  WorkSnapshot,
 } from "./types";
 import "@inflatable-cookie/poodle-core/tokens/styles.css";
 import "@inflatable-cookie/poodle-core/tokens/themes.css";
 import "./style.css";
 
 const api: AppApi = {
-  volumes: () => invoke<Array<VolumeSummary>>("storage_volumes"),
+  storageOverview: () => invoke<StorageOverview>("storage_overview"),
   doctorStatus: () => invoke<DoctorStatus>("doctor_status"),
+  workStatus: () => invoke<WorkSnapshot>("work_status"),
+  stopService: (machine, id) => invoke("work_service_stop", { machine, id }),
+  renewService: (machine, id) => invoke("work_service_renew", { machine, id }),
+  releaseContainer: (id) => invoke("work_container_release", { id }),
+  networkStatus: () => invoke<NetworkSnapshot>("network_status"),
+  openUrl: (url) => invoke("open_url", { url }),
   preferences: () => invoke<Preferences>("preferences_get"),
   savePreferences: (preferences) => invoke<Preferences>("preferences_set", { preferences }),
   openWindow: () => invoke("open_main_window"),
@@ -56,7 +64,7 @@ if (window.__BARGE_CHROME__ === "overlay") {
 }
 const target = document.getElementById("app");
 // The menu opens the window on a view by its hash (see commands/window.rs).
-const views = ["machines", "storage", "activity", "settings"];
+const views = ["storage", "machines", "work", "network", "settings"];
 const hashView = location.hash.slice(1);
 if (target) {
   mount(App, {

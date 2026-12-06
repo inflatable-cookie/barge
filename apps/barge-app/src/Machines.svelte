@@ -65,7 +65,7 @@ import type { PairingState } from './PairDialog.svelte';
   let clientsError = $state("");
 
   type PendingConfirm =
-    | { kind: "power"; name: string; offer: Offer }
+    | { kind: "power"; name: string; offer: Offer; isVm: boolean }
     | { kind: "remove"; name: string }
     | { kind: "revoke"; machine: string; client: PairedClientView };
 
@@ -144,7 +144,7 @@ import type { PairingState } from './PairDialog.svelte';
     }, delay);
   }
 
-  async function perform(machine: string, offer: Offer) {
+  async function perform(machine: string, offer: Offer, isVm = false) {
     working.add(machine);
     machineEpoch += 1;
     try {
@@ -160,7 +160,7 @@ import type { PairingState } from './PairDialog.svelte';
       error =
         offer === "cancel"
           ? `Cancel could not be confirmed: ${describe(error_)}`
-          : `${offerLabel(offer)} failed: ${describe(error_)}`;
+          : `${offerLabel(offer, isVm ? "vm" : "machine")} failed: ${describe(error_)}`;
     } finally {
       working.delete(machine);
       await refresh();
@@ -171,9 +171,9 @@ import type { PairingState } from './PairDialog.svelte';
     if (offer === "moonlight") {
       void api.moonlight().catch((error_) => (error = `Could not open Moonlight: ${describe(error_)}`));
     } else if (needsConfirmation(offer)) {
-      confirm = { kind: "power", name: machine.name, offer };
+      confirm = { kind: "power", name: machine.name, offer, isVm: machine.kind === "vm" };
     } else {
-      void perform(machine.name, offer);
+      void perform(machine.name, offer, machine.kind === "vm");
     }
   }
 
@@ -230,7 +230,7 @@ import type { PairingState } from './PairDialog.svelte';
         working.delete(asked.machine);
       }
     } else {
-      await perform(asked.name, asked.offer);
+      await perform(asked.name, asked.offer, asked.isVm);
     }
   }
 
@@ -669,7 +669,7 @@ import type { PairingState } from './PairDialog.svelte';
     : confirm?.kind === "revoke"
       ? `Revoke ${confirm.client.name}?`
       : confirm?.kind === "power"
-        ? `${confirm.offer === "restart" ? "Restart" : "Shut down"} ${confirm.name}?`
+        ? `${confirm.offer === "restart" ? "Restart" : confirm.isVm ? "Stop" : "Shut down"} ${confirm.name}?`
         : ""}
   description={confirm?.kind === "remove"
     ? "This removes the machine and its pairing key from Barge."
@@ -684,7 +684,9 @@ import type { PairingState } from './PairDialog.svelte';
       ? "Revoke"
       : confirm?.kind === "power" && confirm.offer === "restart"
         ? "Restart"
-        : "Shut down"}
+        : confirm?.kind === "power" && confirm.isVm
+          ? "Stop"
+          : "Shut down"}
   tone={confirm?.kind === "remove" || confirm?.kind === "revoke" ? "danger" : "warning"}
   onConfirm={confirmed}
   onCancel={() => (confirm = null)}

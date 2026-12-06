@@ -1,9 +1,9 @@
 # Barge app
 
-Status: Machines and Storage read views built; the Machines cards were reworked on Tom's 2026-11-19 feedback, tightened after PR #106 (instant wait, one countdown, one actions menu), and updated on Tom's 2026-11-20 ruling for mDNS discovery, six-digit pairing, approval prompts and paired clients. Moves, Activity and general notifications remain planned.
+Status: Four-area structure built (Storage, Machines, Work, Network) plus Settings, following Tom's 2026-12-06 surface ruling. Machines cards follow Tom's 2026-11-19 and 2026-11-20 rulings (instant wait, one countdown, one actions menu, mDNS discovery, six-digit pairing, approval prompts, paired clients). Moves, prune dry-run preview, layout/bindings/survey views and general notifications remain planned.
 
-The Barge app is a macOS menu-bar app for the two things an operator checks
-most often: the machines Barge controls, and the storage it manages. It sits
+The Barge app is a macOS menu-bar app covering Barge's four product areas:
+Storage, Machines, Work, and Network ([surface](contracts/surface.md)). It sits
 next to the CLI and never replaces it. Everything the app does, the CLI can
 also do, and both go through the same library code.
 
@@ -54,6 +54,25 @@ After using the cards once more (PR #106) Tom asked for:
   right, because a sleeping machine's single icon claimed a whole row;
 - the card down to the height of its power button and text.
 
+## Decisions (Tom, 2026-12-06)
+
+Tom approved the four-area product map ([surface](contracts/surface.md)):
+
+- **Sidebar:** Storage, Machines, Work, Network, Settings. `Activity` is
+  replaced by `Work`.
+- **Menu bar:** one summary line per area opening its view, above the existing
+  per-machine actions.
+- **Labels:** follow the surface wording — VM "Shut down" becomes "Stop"
+  (physical machines keep "Shut down"), and the presence switch stays readable
+  ("Allow runs while active") while mapping to `allow-runs`.
+- **Work and Network:** first releases are read-only plus the obvious safe
+  actions (service Stop, Renew, Copy URL; container lease Release; HTTPS route
+  Open in browser). All data comes through Tauri commands calling the Rust
+  libraries directly.
+- **Storage:** shows free space against reserve and floor, RAM volume state
+  (treating "no RAM volume" as a normal state), scratch use per project, and
+  doctor findings. A prune dry-run preview is deferred to a later release.
+
 ## Form
 
 - **Menu-bar icon:** a monochrome template image opens a native menu with the
@@ -96,16 +115,20 @@ line. Other platforms keep their decorations.
 
 ### Native menu
 
-Only clickable items, plus a disabled header per machine. Items appear and
-disappear as state changes; the countdown text updates every second.
+Four clickable area summary lines sit at the top, each opening its view. Below
+them, each registered machine has a disabled header and only the clickable
+actions its state offers; countdown text updates every second.
 
 ```
-<volume> · 2,284 GiB free        → opens the Storage view
+Storage · 857 GiB free           → opens the Storage view
+Machines · 1 awake               → opens the Machines view
+Work · 2 services                → opens the Work view
+Network · gateway up, 29 routes  → opens the Network view
 ─────────
-linux-pc — Awake               (disabled header)
+linux-pc — Awake                 (disabled header)
   Sleep
   Restart…
-  Shut down…
+  Shut down…                     (VMs read "Stop…")
   Open Moonlight
 ─────────
 Open Barge
@@ -113,8 +136,14 @@ Settings…
 Quit
 ```
 
-- Each registered volume is one storage line that opens the Storage view.
-  "· N issues" is added only when the last doctor result has findings.
+- The Storage summary line shows free space across present disk volumes (or
+  Absent / Mismatch / No volumes / Checking…). "· N issues" is added only when
+  the last doctor result has findings.
+- The Machines summary line shows how many machines are awake (or None).
+- The Work summary line summarizes active remote runs, running services, and
+  active container leases (or Idle).
+- The Network summary line shows whether the gateway is up and its route count
+  (or gateway down).
 - Offline: the header reads "linux-pc — Offline" with Wake beneath it only.
   Waiting states show the header only. Pending shows its countdown and Cancel.
 - A chosen action shows in the menu's header at once, before the daemon answers
@@ -202,9 +231,15 @@ The Details dialog shows a configured host stop command and idle interval. When 
 
 ### Storage
 
-- **Storage (built: Volumes + Doctor summary; planned: Layout, Bindings, Survey, Moves, Prune):**
-  - **Volumes (built):** identity, present, absent or mismatched, free space
-    against reserve and floor, plus a Doctor status summary.
+  - **Storage (built: Volumes, RAM volume, Scratch, Doctor findings; planned: Layout, Bindings, Survey, Moves, Prune preview):**
+  - **Volumes (built):** identity, present, absent or mismatched, and free space
+    against reserve and floor.
+  - **RAM volume (built):** size, usage, reserve and attached state; when no
+    RAM volume is declared, the view treats that as a normal state.
+  - **Scratch (built):** per-project scratch use (volume, root count, bytes,
+    fallback state).
+  - **Doctor (built):** doctor status summary and structured findings list
+    (volume, binding and misplaced-area issues).
   - **Layout (planned):** each class, its volume and folder, and whether the two
     layout copies agree.
   - **Bindings (planned):** each binding with its doctor state (ok, drifted with
@@ -214,14 +249,32 @@ The Details dialog shows a configured host stop command and idle interval. When 
   - **Moves (planned):** build a `barge move` plan from a survey item or a
     class, review it (rename, bindings, layout change, consumers to stop, manual
     steps), and apply it.
-  - **Prune (planned):** dry-run results only in the first release. Applying a
-    prune stays a CLI action until there's a reason to add it.
+  - **Prune (deferred):** dry-run preview is deferred to a later release;
+    applying a prune stays a CLI action until there's a reason to add it.
 
-### Activity
+### Work
 
-A log kept by the app of the actions taken through it: time, target, result,
-and any error. It never invents history. Actions taken through the CLI don't
-appear, which the view says plainly.
+Read-only first release plus safe actions, replacing the earlier Activity
+placeholder:
+
+- **Remote runs:** active remote run leases and their target machine, slot,
+  repo, owner and working directory, plus any active operator machine holds.
+- **Service runs:** name, machine, phase, ports, lease expiry and forward
+  state, with **Copy URL** (when forwarded via the gateway), **Renew**, and
+  **Stop** (confirmed).
+- **Container leases:** profile, project, class, owner and state, with
+  **Release** (confirmed).
+
+### Network
+
+- **Gateway:** running state, whether hosted by Barge, PID, uptime, DNS / HTTP
+  / HTTPS listeners, and route counts.
+- **Install state:** read-only verification of the installation receipt and
+  platform resolver files (Installed, Partial, Not installed, or Error).
+- **Service forwards:** active forwarded service routes registered with the
+  gateway, with **Open in browser** for HTTPS URLs.
+- **Routes:** registered routes with owner tool, checkout, TLS or TCP alias,
+  and lease expiry, with **Open in browser** for HTTPS routes.
 
 ### Settings
 
@@ -264,15 +317,16 @@ Agent control, app updates, applying prune, and machine metrics beyond power sta
 Svelte + Poodle (renderer)
         │  typed Tauri commands, registered by qualified path
 Tauri Rust host (apps/barge-app/src-tauri)
-  ├── barge          storage: read-only opener for reads; a writable
-  │                  open only inside an explicit action
-  ├── barge-machine  registry, Wake-on-LAN, barged client
+  ├── barge          storage, runs, container leases: read-only opener for
+  │                  reads; a writable open only inside an explicit action
+  ├── barge-machine  registry, Wake-on-LAN, barged client, service actions
+  ├── barge-gateway  gateway control client and read-only resolver verification
   └── Longhorn       config, settings, notifications, operation,
                      credential keyring
 ```
 
-- **Library, not CLI:** the Rust side calls `barge` and `barge-machine`
-  directly. It never shells out to the CLI or parses CLI output.
+- **Library, not CLI:** the Rust side calls `barge`, `barge-machine` and
+  `barge-gateway` directly. It never shells out to the CLI or parses CLI output.
 - **Reads use the read-only account opener.** A writable open happens only
   inside an action the operator started (pair, move apply), and is released
   when the action ends. The app holds no Barge locks or holds while idle.
@@ -317,7 +371,7 @@ Tauri Rust host (apps/barge-app/src-tauri)
   marked `icon_as_template`, so macOS tints and scales it for any display.
   Longhorn has no menu-bar system today.
 - **Poodle components,** a first mapping:
-  - `SidebarNav` for the window's navigation (Machines, Storage, Activity,
+  - `SidebarNav` for the window's navigation (Storage, Machines, Work, Network,
     Settings);
   - `Card` for a machine, `IconButton` for its power button, `Menu` for its
     actions, `Switch` for its presence override, and `Dialog` with `DetailItem`

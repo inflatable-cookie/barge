@@ -7,11 +7,13 @@ mod commands;
 mod machine_state;
 mod machines;
 mod menu_plan;
+mod network;
 mod notifications;
 mod preferences;
 mod settings;
 mod storage;
 mod tray;
+mod work;
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -109,6 +111,7 @@ fn run() -> tauri::Result<()> {
         .invoke_handler(tauri::generate_handler![
             commands::local::doctor_status,
             commands::local::open_moonlight,
+            commands::local::open_url,
             commands::machines::machines_list,
             commands::machines::machines_refresh,
             commands::machines::machines_discover,
@@ -125,9 +128,14 @@ fn run() -> tauri::Result<()> {
             commands::machines::machines_action,
             commands::machines::machines_presence_allow,
             commands::machines::machines_presence_auto,
-            commands::storage::storage_volumes,
+            commands::network::network_status,
+            commands::storage::storage_overview,
             commands::window::open_main_window,
             commands::window::quit_app,
+            commands::work::work_status,
+            commands::work::work_service_stop,
+            commands::work::work_service_renew,
+            commands::work::work_container_release,
             commands::preferences::preferences_get,
             commands::preferences::preferences_set,
             longhorn_tauri_settings::longhorn_settings_registry,

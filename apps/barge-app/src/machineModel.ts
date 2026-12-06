@@ -3,7 +3,7 @@
 //! The card menu's labels are plain ("Restart"); the native menu keeps its
 //! ellipses (`menu_plan.rs`), so the two wordings differ on purpose.
 
-import type { MachineStatus, Offer } from "./types";
+import type { MachineKind, MachineStatus, Offer } from "./types";
 
 export type Tone = "neutral" | "info" | "success" | "warning" | "danger" | "pending";
 
@@ -20,7 +20,11 @@ export function awakeUntilLabel(deadline: number | null, now: number): string | 
   return `Awake until ${time}`;
 }
 
-export function stateLabel(status: MachineStatus, now: number): string {
+export function stateLabel(
+  status: MachineStatus,
+  now: number,
+  kind: MachineKind = "machine",
+): string {
   switch (status.phase) {
     case "offline": {
       // The last observation folds into the label, so the card needs no
@@ -49,7 +53,9 @@ export function stateLabel(status: MachineStatus, now: number): string {
       return "Restarting…";
     case "going_down":
       return status.action === "shutdown"
-        ? "Shutting down…"
+        ? kind === "vm"
+          ? "Stopping…"
+          : "Shutting down…"
         : status.action === "unknown"
           ? "Power action in progress…"
           : "Going to sleep…";
@@ -58,7 +64,9 @@ export function stateLabel(status: MachineStatus, now: number): string {
         status.action === "restart"
           ? "Restarting"
           : status.action === "shutdown"
-            ? "Shutting down"
+            ? kind === "vm"
+              ? "Stopping"
+              : "Shutting down"
             : status.action === "unknown"
               ? "Power action"
               : "Sleeping";
@@ -86,7 +94,7 @@ export function tone(status: MachineStatus): Tone {
   }
 }
 
-export function offerLabel(offer: Offer): string {
+export function offerLabel(offer: Offer, kind: MachineKind = "machine"): string {
   switch (offer) {
     case "wake":
       return "Wake";
@@ -95,7 +103,7 @@ export function offerLabel(offer: Offer): string {
     case "restart":
       return "Restart";
     case "shutdown":
-      return "Shut down";
+      return kind === "vm" ? "Stop" : "Shut down";
     case "cancel":
       return "Cancel";
     case "moonlight":
@@ -177,16 +185,21 @@ export interface PowerButton {
  * Otherwise the machine is waiting (or unknown): the button shows what is
  * happening and can't be pressed.
  */
-export function powerButton(status: MachineStatus, now: number): PowerButton {
+export function powerButton(
+  status: MachineStatus,
+  now: number,
+  kind: MachineKind = "machine",
+): PowerButton {
   const offer = primaryOffer(status);
   if (offer === "cancel") {
     const action =
       status.action === "restart" ? "restart" : status.action === "shutdown" ? "shutdown" : "sleep";
+    const actionLabel = action === "shutdown" ? (kind === "vm" ? "stop" : "shut down") : action;
     return {
       offer,
       icon: "cancel",
       label: "Cancel",
-      tooltip: `Cancel the ${action === "shutdown" ? "shut down" : action}`,
+      tooltip: `Cancel the ${actionLabel}`,
     };
   }
   if (offer === "wake") {
@@ -195,7 +208,7 @@ export function powerButton(status: MachineStatus, now: number): PowerButton {
   if (offer === "sleep") {
     return { offer, icon: "sleep", label: "Sleep", tooltip: "Sleep" };
   }
-  const label = stateLabel(status, now);
+  const label = stateLabel(status, now, kind);
   const icon: PowerIcon =
     status.phase === "restarting"
       ? "restart"
