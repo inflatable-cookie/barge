@@ -15,36 +15,43 @@ use crate::{os, root, Error, Mode, Result};
 const SCHEMA: &str = "barge.machine-leases/1";
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct MachineState {
     schema: String,
     pub(super) machines: BTreeMap<String, MachineRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) host_display: Option<SlotRecord>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct MachineRecord {
     pub(super) hold: Option<HoldRecord>,
     pub(super) slots: BTreeMap<u32, SlotRecord>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct HoldRecord {
     pub(super) reason: Option<String>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct SlotRecord {
     pub(super) repo: String,
     pub(super) lease: Option<LeaseRecord>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LeaseRecord {
     pub(super) id: String,
     pub(super) owner: RunOwner,
@@ -53,6 +60,9 @@ pub(super) struct LeaseRecord {
     pub(super) display: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cwd: Option<String>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 pub(super) enum Unavailable {
@@ -78,6 +88,7 @@ impl MachineState {
                     schema: SCHEMA.to_owned(),
                     machines: BTreeMap::new(),
                     host_display: None,
+                    extra: crate::Extra::new(),
                 });
             }
             Err(error) => return Err(Error::io("cannot read", &path, &error)),

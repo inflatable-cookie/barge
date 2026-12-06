@@ -187,6 +187,7 @@ fn ram_scratch_refuses_layout_relocation_and_adoption() {
                 volume: "RAM".into(),
                 path: "builds".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap_err();
@@ -314,6 +315,7 @@ fn absent_ram_and_disk_report_both_without_using_the_layout_fallback() {
                 volume: "Stash".into(),
                 path: "test-temp".into(),
                 absent: Absent::Fallback { path: host.clone() },
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -403,6 +405,35 @@ fn opportunistic_and_explicit_sweep_keep_holds_then_eject() {
     fixture.barge.eject_ram_volume("RAM").unwrap();
     assert_eq!(fixture.ram.state().unwrap(), VolumeState::Absent);
     fixture.barge.eject_ram_volume("RAM").unwrap();
+}
+
+#[test]
+fn removing_a_ram_volume_ejects_the_disk_and_forgets_its_areas() {
+    let fixture = Fixture::new();
+    let (scratch, root) = fixture.preferred("repo").unwrap();
+    let key = scratch.area().key();
+    assert_eq!(fixture.ram.state().unwrap(), VolumeState::Present);
+
+    let hold = scratch.area().hold(&root.id, Mode::Shared).unwrap();
+    let refused = fixture.barge.remove_volume("RAM").unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::Refused, "{refused}");
+    assert!(
+        refused.message().contains("held or pinned root"),
+        "{refused}"
+    );
+    assert_eq!(fixture.barge.volumes().unwrap().len(), 2);
+    drop(hold);
+
+    let removal = fixture.barge.remove_volume("RAM").unwrap();
+    assert!(removal.ejected);
+    assert_eq!(removal.areas, [key.label()]);
+    assert_eq!(fixture.ram.state().unwrap(), VolumeState::Absent);
+    assert_eq!(fixture.barge.volumes().unwrap().len(), 1);
+    assert!(fixture.barge.find_area(&key.label()).is_err());
+    // The disk's data went with the ejected disk; the record is what was
+    // forgotten, and the disk itself is detached.
+    assert!(!root.path.exists());
+    assert!(fixture.barge.remove_volume("RAM").is_err());
 }
 
 #[test]

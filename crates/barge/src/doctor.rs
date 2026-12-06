@@ -436,6 +436,7 @@ mod tests {
                 volume: "disk".into(),
                 path: "caches".into(),
                 absent: crate::Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

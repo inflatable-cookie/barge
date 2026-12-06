@@ -130,7 +130,10 @@ Account state lives in `~/Library/Application Support/barge/` on macOS
 (`$XDG_STATE_HOME/barge/` on Linux; `BARGE_STATE_DIR` overrides both):
 `volumes.json`, `areas/<namespace>.<area>.json`, `layout.json`, `bindings.json`
 and `machines.json` ([machines](machines.md#registry-state)). Writes take the
-one `lock` file there and publish by atomic rename. The account layout is the
+one `lock` file there and publish by atomic rename. Every shared file reads a
+field it does not know by ignoring it and keeps it for the next write; the
+[consumption contract](contracts/consumption.md#forward-compatibility) owns that
+rule and its strict exceptions. The account layout is the
 authority for class placement; each volume also carries `<mount>/.barge/layout.json`,
 which lists the classes that volume holds ([resources](resources.md#layout)).
 

@@ -23,6 +23,11 @@ Eject discards the contents of the RAM disk. Barge refuses while a root is held
 or pinned. Keep a [hold](knowledge/architecture.md#library-surface) while a
 consumer needs to protect a root from sweep and eject.
 
+`barge volume remove RAM` forgets the volume instead: it ejects the disk first,
+refuses under the same held-or-pinned rule, and drops the declarations of the
+areas on that volume. On Linux it forgets the record and leaves the tmpfs mount
+to you.
+
 ## Linux
 
 Provision a dedicated tmpfs mount with an `/etc/fstab` entry. In this example,

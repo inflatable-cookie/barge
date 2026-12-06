@@ -130,34 +130,52 @@ impl StateDir {
 
     /// Read `volumes.json`. A missing file is an empty account.
     pub(crate) fn read_volumes(&self) -> Result<Vec<VolumeSpec>> {
-        let path = self.volumes_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => return Err(Error::io("cannot read", &path, &source)),
+        let Some(document) = self.read_volumes_document()? else {
+            return Ok(Vec::new());
         };
-        let document: VolumesDocument = serde_json::from_slice(&bytes).map_err(|source| {
-            Error::unknown_state(format!("cannot parse {}: {source}", path.display()))
-        })?;
         if document.schema != VOLUMES_SCHEMA {
             return Err(Error::unknown_state(format!(
                 "{} has schema {}, not {VOLUMES_SCHEMA}",
-                path.display(),
+                self.volumes_path().display(),
                 document.schema
             )));
         }
         for spec in &document.volumes {
-            spec.validate()
-                .map_err(|e| Error::unknown_state(format!("invalid {}: {e}", path.display())))?;
+            spec.validate().map_err(|e| {
+                Error::unknown_state(format!("invalid {}: {e}", self.volumes_path().display()))
+            })?;
         }
         Ok(document.volumes)
     }
 
+    /// Read the stored `volumes.json` document, including the fields this build
+    /// does not know, so a write can put them back.
+    fn read_volumes_document(&self) -> Result<Option<VolumesDocument>> {
+        let path = self.volumes_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(Error::io("cannot read", &path, &source)),
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|source| {
+            Error::unknown_state(format!("cannot parse {}: {source}", path.display()))
+        })
+    }
+
     /// Publish `volumes.json` by atomic rename.
+    ///
+    /// The document keeps the fields this build did not understand when it read
+    /// the file, so a consumer pinned to an older Barge never drops data a newer
+    /// one wrote.
     pub(crate) fn write_volumes(&self, volumes: &[VolumeSpec]) -> Result<()> {
+        let extra = self
+            .read_volumes_document()?
+            .map(|document| document.extra)
+            .unwrap_or_default();
         let document = VolumesDocument {
             schema: VOLUMES_SCHEMA.to_string(),
             volumes: volumes.to_vec(),
+            extra,
         };
         let bytes = serde_json::to_vec_pretty(&document)
             .map_err(|source| Error::unknown_state(format!("cannot encode volumes: {source}")))?;
@@ -237,13 +255,25 @@ impl StateDir {
             .map_err(|source| Error::unknown_state(format!("cannot encode area: {source}")))?;
         publish(&self.area_path(&record.key()), &bytes)
     }
+
+    /// Forget one area declaration. A file already gone is already forgotten.
+    pub(crate) fn remove_area(&self, key: &AreaKey) -> Result<()> {
+        let path = self.area_path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(Error::io("cannot remove", &path, &source)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct VolumesDocument {
     schema: String,
     volumes: Vec<VolumeSpec>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    extra: crate::Extra,
 }
 
 /// The held account state lock. Dropping it releases the lock.
@@ -425,6 +455,7 @@ mod tests {
             reserve_bytes: 0,
             floor_bytes: 0,
             ram: None,
+            extra: crate::Extra::new(),
         };
         state.write_volumes(&[volume]).unwrap();
         assert_eq!(

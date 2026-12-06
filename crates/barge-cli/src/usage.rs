@@ -49,6 +49,7 @@ const AREAS: &[Area] = &[
             ]),
             Command::new("volume add-ram", "--name N --size SIZE [--mount PATH] [--reserve SIZE]", "add a RAM-backed scratch volume"),
             Command::new("volume eject", "<name>", "detach a managed RAM disk"),
+            Command::new("volume remove", "<name>", "forget a volume and the areas on it"),
             Command::new("volume list", "", "list registered volumes and their state"),
             Command::new("volume status", "<name>", "show a volume's identity and free space"),
             Command::new("area add", "--namespace NS --name A --volume V [options]", "add a storage area").forms(&[

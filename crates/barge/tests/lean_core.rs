@@ -940,6 +940,7 @@ fn scratch_follows_placed_class() {
                 volume: "Builds".into(),
                 path: "custom-scratch".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

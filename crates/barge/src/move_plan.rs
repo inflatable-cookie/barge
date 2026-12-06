@@ -1,5 +1,9 @@
 //! Reviewed resource moves on a registered volume.
 //!
+//! A plan is applied exactly as it was reviewed, so its own fields are strict:
+//! an unknown field is refused rather than ignored. The shared records it
+//! carries read like the files they come from.
+//!
 //! A plan lists the data, every binding and area it carries, and any link in a
 //! documented tool location ([`crate::known_links`]) that points into the moved
 //! source and that no binding records. Such a link would be stranded by the
@@ -24,6 +28,7 @@ const MOVE_PLAN_SCHEMA: &str = "barge.move-plan/2";
 
 /// A recorded link and its exact observed and planned values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveBinding {
     pub record: BindingRecord,
     pub before: Observed,
@@ -89,6 +94,7 @@ pub struct MoveApplyOptions {
 
 /// A class placement before and after its folder is moved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveLayout {
     pub class: Class,
     pub before: Placement,
@@ -97,6 +103,7 @@ pub struct MoveLayout {
 
 /// A declared area carried with a moved folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveArea {
     pub before: AreaRecord,
     pub after: AreaRecord,
@@ -1110,6 +1117,7 @@ mod tests {
                 volume: "volume".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1153,6 +1161,7 @@ mod tests {
                 volume: "volume".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1212,6 +1221,7 @@ mod tests {
                 volume: "volume".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1306,6 +1316,7 @@ mod tests {
                 volume: "volume".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

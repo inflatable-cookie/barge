@@ -281,7 +281,7 @@ fn check_pair_decision_documents() {
     }
 }
 
-/// `barge volume register` plus the layout and folders the rest needs.
+/// `barge volume add` plus the layout and folders the rest needs.
 fn fixture() -> Fixture {
     let fixture = Fixture::new();
     let registered = fixture.json(&[
@@ -858,6 +858,30 @@ fn every_documented_success_document_matches_its_commands_output() {
     parse_document(&fixture.json(&["status"]));
     parse_document(&fixture.json(&["volume", "list"]));
     parse_document(&fixture.json(&["volume", "status", "Builds"]));
+
+    // A volume added, then forgotten: every documented volume document.
+    let spare = fixture.temp.folder("spare-mount").unwrap();
+    let spare = spare.to_str().unwrap().to_owned();
+    let added = fixture.json(&[
+        "volume",
+        "add-ram",
+        "--name",
+        "Spare",
+        "--size",
+        "64MiB",
+        "--reserve",
+        "16MiB",
+        "--mount",
+        &spare,
+    ]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    parse_document(&added);
+    let removed = fixture.json(&["volume", "remove", "Spare"]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let removed = parse_document(&removed);
+    assert_eq!(removed["data"]["volume_name"], "Spare");
+    assert_eq!(removed["data"]["ejected"], false);
+    assert_eq!(removed["data"]["forgotten_areas"], serde_json::json!([]));
 
     let fallback = fixture.temp.folder("internal-pool").unwrap();
     let absent = format!("fallback:{}", fallback.display());

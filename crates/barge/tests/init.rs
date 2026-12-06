@@ -30,6 +30,7 @@ fn layout(fixture: &Fixture) {
                 volume: "Builds".into(),
                 path: "scratch".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

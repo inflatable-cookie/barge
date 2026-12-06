@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
 use crate::human::{area_line, describe_state, format_size, volume_line};
-use crate::output::document;
+use crate::output::{document, documented_status};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -62,7 +62,13 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         return document(
             "barge.status/1",
             vec![
-                ("volumes", json!(volumes)),
+                (
+                    "volumes",
+                    json!(volumes
+                        .into_iter()
+                        .map(documented_status)
+                        .collect::<Vec<_>>()),
+                ),
                 ("machines", machines),
                 ("work", work),
                 ("network", network),

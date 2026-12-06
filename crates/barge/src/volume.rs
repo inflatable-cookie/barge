@@ -35,8 +35,11 @@ pub enum Durability {
 }
 
 /// A registered volume as it is stored in `volumes.json`.
+///
+/// The reader ignores a field it does not know and the writer puts it back, so a
+/// consumer pinned to an older Barge keeps working across an additive change
+/// ([`crate::extra`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     pub name: String,
     /// The filesystem UUID for a disk, or Barge's stable identity for RAM.
@@ -52,6 +55,9 @@ pub struct VolumeSpec {
     pub floor_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram: Option<crate::ram::RamSpec>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 impl VolumeSpec {
@@ -177,6 +183,7 @@ impl VolumeRegistration {
             reserve_bytes: self.reserve_bytes,
             floor_bytes: self.floor_bytes,
             ram: None,
+            extra: crate::Extra::new(),
         };
         spec.validate_pending()?;
         Ok(spec)
@@ -278,6 +285,17 @@ pub(crate) fn identity_refusal(spec: &VolumeSpec, registered: &str, found: &str)
     ))
 }
 
+/// What forgetting a volume registration forgot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeRemoval {
+    /// The volume's registered name.
+    pub name: String,
+    /// Whether a managed RAM disk was ejected before the record was forgotten.
+    pub ejected: bool,
+    /// Area declarations forgotten with the volume, as `<namespace>/<area>`.
+    pub areas: Vec<String>,
+}
+
 /// One volume in the status document.
 #[derive(Debug, Clone, Serialize)]
 pub struct VolumeStatus {
@@ -341,6 +359,9 @@ impl Barge {
                         spec.name, stored[index].uuid, spec.uuid
                     )));
                 }
+                // Re-registering a volume refreshes the fields this call knows and
+                // keeps the ones a newer writer added.
+                spec.extra = stored[index].extra.clone();
                 stored[index] = spec.clone();
             }
             None => stored.push(spec.clone()),
@@ -348,5 +369,65 @@ impl Barge {
         stored.sort_by(|left, right| left.name.cmp(&right.name));
         self.core.state.write_volumes(&stored)?;
         Ok(Volume::new(self.core.clone(), spec))
+    }
+
+    /// Forget a registered volume and the area declarations that name it.
+    ///
+    /// A managed RAM disk is ejected first, under the same rule: the removal
+    /// refuses while a root on the volume is held or pinned, and names it. An
+    /// idle root's data is left on the mount untouched; removal forgets the
+    /// record, it never deletes the data.
+    pub fn remove_volume(&self, name: &str) -> Result<VolumeRemoval> {
+        self.core.ensure_writable()?;
+        let volume = self.volume(name)?;
+        let mut ejected = false;
+        if matches!(
+            volume.spec().ram.as_ref(),
+            Some(ram) if ram.source == crate::RamSource::Managed
+        ) {
+            // Eject refuses a held or pinned root itself, under the RAM lock
+            // that area writes and hold acquisition share. A tmpfs mount is the
+            // operator's, so only the record is forgotten.
+            self.eject_ram_volume(name)?;
+            ejected = true;
+        }
+        let _lock = self.core.state.lock()?;
+        let areas: Vec<crate::Area> = self
+            .areas()?
+            .into_iter()
+            .filter(|area| area.record().volume == name)
+            .collect();
+        for area in &areas {
+            if let Some(root) = area
+                .list_without_bytes()?
+                .roots
+                .into_iter()
+                .find(|root| !root.idle_and_unpinned())
+            {
+                return Err(Error::refused(format!(
+                    "volume {name} has a held or pinned root at {} in area {}; release it before removing the volume",
+                    root.path.display(),
+                    area.key().label()
+                )));
+            }
+        }
+        let mut stored = self.core.state.read_volumes()?;
+        let Some(index) = stored.iter().position(|spec| spec.name == name) else {
+            return Err(Error::not_found(format!("volume {name} is not registered")));
+        };
+        let spec = stored.remove(index);
+        // The volume record first: a reader then sees the areas gone with the
+        // volume that gave them meaning, never the other way round.
+        self.core.state.write_volumes(&stored)?;
+        let mut forgotten = Vec::with_capacity(areas.len());
+        for area in &areas {
+            self.core.state.remove_area(&area.key())?;
+            forgotten.push(area.key().label());
+        }
+        Ok(VolumeRemoval {
+            name: spec.name,
+            ejected,
+            areas: forgotten,
+        })
     }
 }

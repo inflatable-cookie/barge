@@ -14,7 +14,6 @@ const DIR: &str = "container-leases";
 const SCHEMA: &str = "barge.container-lease/1";
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct LeaseRecord {
     schema: String,
     pub(super) id: String,
@@ -25,6 +24,9 @@ pub(super) struct LeaseRecord {
     pub(super) hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) checkout_location: Option<CheckoutLocation>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub(super) extra: crate::Extra,
 }
 
 impl LeaseRecord {
@@ -41,6 +43,7 @@ impl LeaseRecord {
             class: request.class,
             hold: request.hold,
             checkout_location,
+            extra: crate::Extra::new(),
         })
     }
 

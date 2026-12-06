@@ -28,6 +28,7 @@ fn layout(fixture: &Fixture) {
                 volume: "Builds".into(),
                 path: "caches".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -50,6 +51,7 @@ fn vms_layout(fixture: &Fixture) -> PathBuf {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

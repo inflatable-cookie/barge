@@ -91,8 +91,10 @@ impl SecretPresentation {
 }
 
 /// One operator-configured secret entry in `secrets.json`.
+///
+/// A field this build does not know is ignored: the file is the operator's, a
+/// client pinned to an older Barge reads it, and a newer Barge may add to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SecretEntry {
     /// Where to read the secret value on the initiator.
     pub source: SecretSource,
@@ -126,7 +128,7 @@ fn default_secret_phases() -> Vec<RunPhase> {
 
 /// Account-level `secrets.json` document stored beside `run-targets.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SecretsConfig {
     /// Named secret definitions keyed by secret name.
     pub secrets: BTreeMap<String, SecretEntry>,

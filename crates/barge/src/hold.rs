@@ -278,7 +278,6 @@ pub(crate) enum RecordedSize {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActivityRecord {
     schema: String,
     root_id: String,
@@ -287,6 +286,9 @@ struct ActivityRecord {
     /// bound is never cached where a later reader would report it as exact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_bytes: Option<u64>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    extra: crate::Extra,
 }
 
 /// Record a root's last use. The record is advisory: a failure is not a reason
@@ -309,6 +311,10 @@ pub(crate) fn record_activity(
         root_id: root_id.to_string(),
         last_used_unix_ms: unix_ms,
         root_bytes,
+        // A rewrite keeps whatever a newer build recorded here.
+        extra: read_activity_record(activity_dir, root_id)
+            .map(|record| record.extra)
+            .unwrap_or_default(),
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(|source| {
         Error::unknown_state(format!("cannot encode an activity record: {source}"))

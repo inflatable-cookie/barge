@@ -32,6 +32,7 @@ fn plans_class_and_item_moves_without_writing() {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -72,6 +73,7 @@ fn apply_retargets_links_and_rejects_drift() {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -121,6 +123,7 @@ fn source_replacement_and_absent_volume_are_refused() {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -146,6 +149,7 @@ fn held_root_inside_source_refuses_move() {
                 volume: "Builds".into(),
                 path: "builds".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -190,6 +194,7 @@ fn moves_a_binding_link_inside_the_source() {
                     volume: "Builds".into(),
                     path: name.into(),
                     absent: Absent::Fail,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
@@ -231,6 +236,7 @@ fn item_outside_its_destination_volume_is_refused() {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -255,6 +261,7 @@ fn creates_missing_class_folder_for_item_move() {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -289,6 +296,7 @@ fn vms_layout(f: &Fixture) {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();

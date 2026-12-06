@@ -4,7 +4,7 @@ use barge::{Absent, Barge, Class, Error, ErrorKind, Placement, Result};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, parse_absent, Options};
-use crate::output::document;
+use crate::output::{document, documented_layout};
 
 pub(crate) fn layout(arguments: &[String], json: bool) -> Result<()> {
     let (command, rest) = arguments
@@ -21,7 +21,7 @@ pub(crate) fn layout(arguments: &[String], json: bool) -> Result<()> {
                 document(
                     "barge.layout-show/1",
                     vec![
-                        ("layout", json!(layout)),
+                        ("layout", documented_layout(layout)),
                         ("disagreements", json!(disagreements)),
                     ],
                 )?;
@@ -65,10 +65,14 @@ pub(crate) fn layout(arguments: &[String], json: bool) -> Result<()> {
                 volume,
                 path,
                 absent,
+                extra: Default::default(),
             };
             let result = barge.set_layout(class, placement)?;
             if json {
-                document("barge.layout-updated/1", vec![("layout", json!(result))])?;
+                document(
+                    "barge.layout-updated/1",
+                    vec![("layout", documented_layout(result))],
+                )?;
             } else {
                 println!("updated {} layout", class.name());
             }

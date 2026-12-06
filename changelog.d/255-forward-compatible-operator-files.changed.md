@@ -1,0 +1,1 @@
+Read every shared operator and state file leniently and write unknown fields back, so a consumer pinned to an older Barge keeps working across an additive change. Adds `barge volume remove <name>`, which refuses while a root is held or pinned and ejects a managed RAM disk first.

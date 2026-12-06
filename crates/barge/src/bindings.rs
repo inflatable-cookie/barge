@@ -134,7 +134,6 @@ pub enum EntryKind {
 /// pointed the link at. A record kept before identities were captured has none,
 /// and is then compared by path alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EntryIdentity {
     pub dev: u64,
     pub ino: u64,
@@ -177,7 +176,6 @@ impl fmt::Display for Prior {
 
 /// The value Barge applied and when it applied it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Applied {
     /// The resolved class value the target now points at.
     pub value: PathBuf,
@@ -187,11 +185,17 @@ pub struct Applied {
     /// block, which has no destination of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<EntryIdentity>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 /// One recorded binding.
+///
+/// The reader ignores a field it does not know and the writer puts it back, so a
+/// consumer pinned to an older Barge keeps working across an additive change
+/// ([`crate::extra`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BindingRecord {
     pub consumer: String,
     pub class: Class,
@@ -199,6 +203,9 @@ pub struct BindingRecord {
     pub target: BindingTarget,
     pub applied: Applied,
     pub prior: Prior,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 impl BindingRecord {
@@ -323,7 +330,12 @@ impl Binding {
 }
 
 /// The exact before and after of a link binding; applying takes this plan back.
+///
+/// A plan is applied exactly as reviewed, so its own fields are strict: an
+/// unknown field is refused rather than ignored. The records it carries are the
+/// shared types, which read leniently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinkPlan {
     pub consumer: String,
     pub class: Class,
@@ -478,8 +490,10 @@ impl Bindings {
                 value: destination,
                 at_unix_ms: self.core.clock.now_unix_ms(),
                 identity: Some(identity),
+                extra: crate::Extra::new(),
             },
             prior: prior.clone(),
+            extra: crate::Extra::new(),
         };
         records.push(record.clone());
         if let Err(error) = write(&self.core, &records) {
@@ -604,8 +618,10 @@ impl Bindings {
                 value: resolved.clone(),
                 at_unix_ms: self.core.clock.now_unix_ms(),
                 identity: Some(entry_identity(&resolved)?),
+                extra: crate::Extra::new(),
             },
             prior: Prior::Link { destination },
+            extra: crate::Extra::new(),
         };
         records.push(record.clone());
         write(&self.core, &records)?;
@@ -1094,10 +1110,24 @@ pub(crate) fn observe(path: &Path) -> Result<Observed> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BindingsDocument {
     schema: String,
     bindings: Vec<BindingRecord>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    extra: crate::Extra,
+}
+
+/// The stored document's fields this build does not know, so a write puts them
+/// back. A document that cannot be read is an error everywhere else, so a
+/// failed read here leaves nothing to keep.
+fn stored_extra(core: &Core) -> crate::Extra {
+    let path = core.state.root().join(BINDINGS_NAME);
+    fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BindingsDocument>(&bytes).ok())
+        .map(|document| document.extra)
+        .unwrap_or_default()
 }
 
 pub(crate) fn read(core: &Core) -> Result<Vec<BindingRecord>> {
@@ -1145,6 +1175,7 @@ pub(crate) fn write(core: &Core, records: &[BindingRecord]) -> Result<()> {
     let document = BindingsDocument {
         schema: BINDINGS_SCHEMA.to_string(),
         bindings: records.to_vec(),
+        extra: stored_extra(core),
     };
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|source| Error::unknown_state(format!("cannot encode bindings: {source}")))?;
@@ -1439,6 +1470,7 @@ mod rollback_kind_tests {
                     volume: "volume".into(),
                     path: "scratch".into(),
                     absent: Absent::Fail,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
@@ -1520,6 +1552,7 @@ mod rollback_kind_tests {
                     volume: "volume".into(),
                     path: "caches".into(),
                     absent: Absent::Fail,
+                    extra: Default::default(),
                 },
             )
             .unwrap();
