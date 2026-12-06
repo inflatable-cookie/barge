@@ -256,11 +256,10 @@ pub(super) fn acquire_with(
         return Ok(LeaseAcquireOutcome::NotManaged);
     }
 
-    if let Some(renewed) = renew_released_lease(barge, request)? {
+    let sweep_options = options.sweep_options();
+    if let Some(renewed) = renew_released_lease(barge, request, &sweep_options)? {
         return Ok(renewed);
     }
-
-    let sweep_options = options.sweep_options();
     let mut announced_wait = false;
     let mut attempted_full_sweep = false;
     let mut last_sweep_notes = Vec::new();
@@ -369,11 +368,29 @@ pub(super) fn acquire_with(
 }
 
 /// Return and retake `(profile, project)` when its own owner comes back after
-/// the hold ended, so a sweep does not tear the stack down first.
+/// the hold ended, coordinated under the per-profile sweep lock so a concurrent
+/// sweeper or release cannot tear the stack down mid-renewal.
 pub(super) fn renew_released_lease(
     barge: &Barge,
     request: &ContainerLeaseRequest,
+    sweep_options: &super::SweepOptions,
 ) -> Result<Option<LeaseAcquireOutcome>, LeaseError> {
+    let initial = find_lease(barge, &request.profile, &request.project)?.filter(|lease| {
+        lease.owner == request.owner
+            && lease
+                .ended
+                .is_some_and(|ending| ending.reason == ContainerEndReason::HoldReleased)
+    });
+    if initial.is_none() {
+        return Ok(None);
+    }
+    let lock_dir = sweep_options
+        .lock_dir
+        .clone()
+        .unwrap_or_else(|| super::default_sweep_lock_dir(barge.state_dir()));
+    let _guard =
+        super::acquire_profile_sweep_lock(&lock_dir, &request.profile, SweepLockMode::Blocking)?;
+
     let released = find_lease(barge, &request.profile, &request.project)?.filter(|lease| {
         lease.owner == request.owner
             && lease

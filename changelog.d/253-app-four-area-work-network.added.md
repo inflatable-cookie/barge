@@ -1,0 +1,1 @@
+Restructure the Barge menu-bar app into the four-area map (Storage, Machines, Work, Network) with Work and Network views, enriched Storage (reserve/floor, RAM volume, per-project scratch, doctor findings), per-area menu-bar summaries, and VM Stop wording.

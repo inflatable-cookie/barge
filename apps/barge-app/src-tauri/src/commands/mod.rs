@@ -5,9 +5,11 @@
 //! wrapper into scope, the path does.
 pub mod local;
 pub mod machines;
+pub mod network;
 pub mod preferences;
 pub mod storage;
 pub mod window;
+pub mod work;
 
 /// Runs blocking work off the runtime's worker, so a filesystem read or a
 /// store write never stalls the renderer's thread.

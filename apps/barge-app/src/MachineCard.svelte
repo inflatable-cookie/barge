@@ -16,14 +16,14 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
   } = $props();
 
   let status = $derived(machine.status);
-  let power = $derived(powerButton(status, now));
+  let power = $derived(powerButton(status, now, machine.kind));
   let awakeUntil = $derived(status.phase === "awake" ? awakeUntilLabel(machine.keep_awake_until_unix_ms, now) : null);
   /** The ring runs while a countdown or a send is in flight, and nothing else repeats it. */
   let ring = $derived(busy || status.waiting || status.phase === "pending");
   /** Everything the state offers beside the power button, then Details. */
   let actions = $derived(secondaryOffers(status));
   let menu = $derived<Array<MenuItem>>([
-    ...actions.map((offer) => ({ value: offer, label: offerLabel(offer), disabled: busy })),
+    ...actions.map((offer) => ({ value: offer, label: offerLabel(offer, machine.kind), disabled: busy })),
     ...(actions.length > 0 ? [{ value: "separator", label: "", kind: "separator" as const }] : []),
     { value: "details", label: "Details" },
   ]);
@@ -74,7 +74,7 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
           </Menu>
         </div>
       </div>
-      <StatusIndicator status={tone(status)} label={stateLabel(status, now)} />
+      <StatusIndicator status={tone(status)} label={stateLabel(status, now, machine.kind)} />
       <p class="muted">{machine.kind === "vm" ? (machine.vm_provider ? `${machine.vm_provider} VM` : "Local VM") : (machine.mode === "lan" ? "LAN" : "Tailscale")}{machine.platform ? ` · ${machine.platform}` : ""} · {machine.address}</p>
       {#if awakeUntil}<p class="note">{awakeUntil}</p>{/if}
       {#if machine.presence_supported}

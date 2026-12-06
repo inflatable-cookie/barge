@@ -2,7 +2,16 @@ import { render, screen, fireEvent, waitFor, within } from "@testing-library/sve
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.svelte";
 import { awakeUntilLabel, observedAge } from "./machineModel";
-import type { AppApi, MachineStatus, MachineView, Preferences, VolumeSummary } from "./types";
+import type {
+  AppApi,
+  DiskVolumeView,
+  MachineStatus,
+  MachineView,
+  NetworkSnapshot,
+  Preferences,
+  StorageOverview,
+  WorkSnapshot,
+} from "./types";
 
 const preferences: Preferences = {
   launch_at_login: false,
@@ -22,10 +31,65 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(volumes: Array<VolumeSummary> = []): AppApi {
+const emptyWork: WorkSnapshot = {
+  runs: [],
+  holds: [],
+  services: [],
+  service_errors: [],
+  registry_error: null,
+  gateway_error: null,
+  containers: [],
+};
+
+const emptyNetwork: NetworkSnapshot = {
+  gateway: {
+    running: false,
+    identity: null,
+    hosted_by_barge: false,
+    pid: null,
+    uptime_secs: null,
+    dns: null,
+    http: null,
+    https: null,
+    control: "/tmp/gateway.sock",
+    local_tlds: [],
+    route_count: 0,
+    tls_route_count: 0,
+    tcp_listener_count: 0,
+    error: null,
+  },
+  install: { state: "not_installed", suffixes: [], high_ports: false, detail: null },
+  routes: [],
+  forwards: [],
+};
+
+type SimpleVolume = Pick<DiskVolumeView, "name" | "presence" | "free_bytes">;
+
+function toStorageOverview(volumes: Array<SimpleVolume>): StorageOverview {
+  return {
+    volumes: volumes.map((volume) => ({
+      ...volume,
+      mount: `/Volumes/${volume.name}`,
+      reserve_bytes: 0,
+      floor_bytes: 0,
+      availability: "permanent",
+      durability: "expendable",
+    })),
+    ram_volumes: [],
+    scratch: [],
+  };
+}
+
+function fixture(volumes: Array<SimpleVolume> = []): AppApi {
   const api: AppApi = {
-    volumes: vi.fn().mockResolvedValue(volumes),
+    storageOverview: vi.fn().mockResolvedValue(toStorageOverview(volumes)),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
+    workStatus: vi.fn().mockResolvedValue(emptyWork),
+    stopService: vi.fn().mockResolvedValue(undefined),
+    renewService: vi.fn().mockResolvedValue(undefined),
+    releaseContainer: vi.fn().mockResolvedValue(undefined),
+    networkStatus: vi.fn().mockResolvedValue(emptyNetwork),
+    openUrl: vi.fn().mockResolvedValue(undefined),
     preferences: vi.fn().mockResolvedValue({ ...preferences }),
     savePreferences: vi.fn(async (next: Preferences) => next),
     openWindow: vi.fn().mockResolvedValue(undefined),
@@ -65,18 +129,21 @@ describe("window navigation", () => {
     const api = fixture();
     render(App, { props: { api } });
     await screen.findByRole("heading", { name: "Machines" });
-    expect(api.volumes).not.toHaveBeenCalled();
+    expect(api.storageOverview).not.toHaveBeenCalled();
     await fireEvent.click(screen.getByRole("button", { name: "Storage" }));
-    await waitFor(() => expect(api.volumes).toHaveBeenCalledOnce());
+    await waitFor(() => expect(api.storageOverview).toHaveBeenCalledOnce());
   });
-  it("shows the machines, storage, activity and settings views", async () => {
+  it("shows the storage, machines, work, network and settings views", async () => {
     const api = fixture();
     render(App, { props: { api } });
     expect(await screen.findByRole("heading", { name: "Machines" })).toBeInTheDocument();
     await fireEvent.click(screen.getByRole("button", { name: "Storage" }));
     expect(await screen.findByText("No volumes registered")).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole("button", { name: "Activity" }));
-    expect(screen.getByText("No activity yet")).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Work" }));
+    expect(await screen.findByRole("heading", { name: "Work" })).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Network" }));
+    expect(await screen.findByRole("heading", { name: "Network" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Activity" })).not.toBeInTheDocument();
     await settingsView();
     expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked();
     expect(screen.getByRole("switch", { name: "Show window at launch" })).toBeChecked();
@@ -106,14 +173,14 @@ describe("window navigation", () => {
     const api = fixture([{ name: "Builds", presence: "present", free_bytes: 1024 ** 3 }]);
     render(App, { props: { api, initialView: "storage" } });
     await vi.waitFor(() => expect(screen.getByText("1.0 GiB free")).toBeInTheDocument());
-    expect(api.volumes).toHaveBeenCalledTimes(1);
+    expect(api.storageOverview).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(120_000);
     await fireEvent(window, new Event("focus"));
-    expect(api.volumes).toHaveBeenCalledTimes(1);
+    expect(api.storageOverview).toHaveBeenCalledTimes(1);
 
     await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await vi.waitFor(() => expect(api.volumes).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(api.storageOverview).toHaveBeenCalledTimes(2));
   });
 
   it("marks the volumes stale with their observation time when a refresh fails", async () => {
@@ -122,7 +189,7 @@ describe("window navigation", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Storage" }));
     expect(await screen.findByText("1.0 GiB free")).toBeInTheDocument();
 
-    vi.mocked(api.volumes).mockRejectedValue(new Error("the volume is not mounted"));
+    vi.mocked(api.storageOverview).mockRejectedValue(new Error("the volume is not mounted"));
     await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("the volume is not mounted");
@@ -191,21 +258,25 @@ describe("doctor in Storage", () => {
     const api = fixture([{ name: "Builds", presence: "present", free_bytes: 1024 ** 3 }]);
     vi.mocked(api.doctorStatus)
       .mockResolvedValueOnce({
-        observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000 },
+        observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000, items: [] },
         error: "layout unreadable",
       })
       .mockResolvedValue({
-        observation: { findings: 2, observed_at_unix_ms: Date.now() },
+        observation: {
+          findings: 2,
+          observed_at_unix_ms: Date.now(),
+          items: [{ kind: "volume", target: "Builds", summary: "Volume is absent", detail: null }],
+        },
         error: null,
       });
     render(App, { props: { api, initialView: "storage" } });
     expect(await screen.findByText("layout unreadable")).toBeInTheDocument();
     expect(screen.getByText("1.0 GiB free")).toBeInTheDocument();
-    expect(screen.getByText(/Last doctor result: OK/)).toBeInTheDocument();
+    expect(screen.getByText("Doctor OK")).toBeInTheDocument();
     expect(screen.getByText(/earlier result/)).toBeInTheDocument();
     expect(document.querySelector("time[datetime]")).not.toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText(/Last doctor result: 2 findings/)).toBeInTheDocument();
+    expect(await screen.findByText("2 findings")).toBeInTheDocument();
     expect(screen.queryByText("layout unreadable")).not.toBeInTheDocument();
   });
 });

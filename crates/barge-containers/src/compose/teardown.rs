@@ -187,6 +187,36 @@ impl Compose {
         self.remove_owned_container(&container, grace_secs, budget)
     }
 
+    /// List retained named volumes owned by this Compose project, independently
+    /// of whether any containers are currently present.
+    ///
+    /// A listed volume whose inspection fails while it is still present, or
+    /// whose inspection output is malformed or mismatched, returns an error so
+    /// callers never treat uncertain volume state as clean.
+    pub fn list_retained_volumes(&self, timeout: Duration) -> Result<Vec<String>, Error> {
+        const OP: &str = "list retained Compose volumes";
+        let budget = Budget::new(timeout, OP)?;
+        let output = checked_output(self.runtime(&["volume", "ls", "--quiet"], budget, OP)?, OP)?;
+        let names = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::InvalidOutput("invalid Compose volume listing"))?;
+        let mut owned = BTreeSet::new();
+        for listed in names.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            validate_name(listed)
+                .map_err(|_| Error::InvalidOutput("invalid Compose volume name in listing"))?;
+            let Some(row) = self.inspect_volume(listed, budget)? else {
+                continue;
+            };
+            let Some(labels) = row.labels.as_ref() else {
+                continue;
+            };
+            if self.require_owned_volume(listed, labels).is_err() {
+                continue;
+            }
+            owned.insert(listed.to_owned());
+        }
+        Ok(owned.into_iter().collect())
+    }
+
     /// Remove an explicitly named retained volume after inspecting its project
     /// and caller labels. The engine may refuse a volume that is in use.
     /// Serialize volume creation and removal with other project writers.
@@ -194,18 +224,37 @@ impl Compose {
         const OP: &str = "remove retained Compose volume";
         validate_name(name)?;
         let budget = Budget::new(timeout, OP)?;
+        let Some(row) = self.inspect_volume(name, budget)? else {
+            return Ok(());
+        };
+        let labels = row.labels.as_ref().ok_or(Error::InvalidSpec(
+            "Compose volume ownership labels are missing",
+        ))?;
+        self.require_owned_volume(name, labels)?;
+        let status = self
+            .runtime(&["volume", "rm", name], budget, OP)?
+            .status()?;
+        if !status.success() && !self.volume_is_present(name, budget)? {
+            return Ok(());
+        }
+        require_success(OP, status)
+    }
+
+    fn inspect_volume(&self, name: &str, budget: Budget<'_>) -> Result<Option<Volume>, Error> {
+        const OP: &str = "inspect retained Compose volume";
         let output = self
             .runtime(&["volume", "inspect", name], budget, OP)?
             .output()?;
         if !output.status.success() {
             if !self.volume_is_present(name, budget)? {
-                return Ok(());
+                return Ok(None);
             }
-            return require_success("inspect retained Compose volume", output.status);
+            require_success(OP, output.status)?;
         }
-        let rows: Vec<Volume> = serde_json::from_slice(&output.stdout)
-            .map_err(|_| Error::InvalidOutput("invalid Compose volume inspect output"))?;
-        let [row] = rows.as_slice() else {
+        let mut rows = serde_json::from_slice::<Vec<Volume>>(&output.stdout)
+            .map_err(|_| Error::InvalidOutput("invalid Compose volume inspect output"))?
+            .into_iter();
+        let (Some(row), None) = (rows.next(), rows.next()) else {
             return Err(Error::InvalidOutput(
                 "Compose volume inspect did not return one volume",
             ));
@@ -215,9 +264,14 @@ impl Compose {
                 "Compose volume inspect returned a different name",
             ));
         }
-        let labels = row.labels.as_ref().ok_or(Error::InvalidSpec(
-            "Compose volume ownership labels are missing",
-        ))?;
+        Ok(Some(row))
+    }
+
+    fn require_owned_volume(
+        &self,
+        name: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
         self.require_owned(labels)?;
         // nerdctl 2.3.1 only copies standard labels onto its named volumes.
         // When using project-only ownership, also require its generated name
@@ -240,13 +294,7 @@ impl Compose {
                 "nerdctl volume has no Compose volume key or project-qualified name",
             ));
         }
-        let status = self
-            .runtime(&["volume", "rm", name], budget, OP)?
-            .status()?;
-        if !status.success() && !self.volume_is_present(name, budget)? {
-            return Ok(());
-        }
-        require_success(OP, status)
+        Ok(())
     }
 
     pub(super) fn clear_name_conflict(

@@ -289,7 +289,7 @@ pub fn hold_existing_lease(
         hold: true,
         wait: None,
     };
-    let outcome = match acquire::renew_released_lease(barge, &request)? {
+    let outcome = match acquire::renew_released_lease(barge, &request, &SweepOptions::default())? {
         Some(renewed) => renewed,
         None if found.ended.is_none() => match barge.container_lease(&request)? {
             ContainerLeaseOutcome::Leased(lease) => LeaseAcquireOutcome::Leased(lease),

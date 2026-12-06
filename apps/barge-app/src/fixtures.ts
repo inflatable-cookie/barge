@@ -1,25 +1,30 @@
 /**
- * Fixture harness for renderer screenshots: `/fixtures.html?view=machines&scenario=awake&theme=dark`.
+ * Fixture harness for renderer screenshots:
+ *   `/fixtures.html?view=storage&scenario=populated&theme=dark`
+ *   `/fixtures.html?view=work&scenario=populated&theme=dark`
+ *   `/fixtures.html?view=network&scenario=populated&theme=dark`
+ *   `/fixtures.html?view=machines&scenario=awake&theme=dark`
  * `&details` opens the first machine's details, `&menu` opens its actions menu,
  * and `&chrome=native` drops the macOS top strip.
  *
  * It mounts the real App against a fake api, so a screenshot shows the same
- * markup and Poodle styles the app renders. Not part of the app build. The
- * machine states are fixed here; the Rust state model is what produces them in
- * the app, and its tests cover each one.
+ * markup and Poodle styles the app renders. Not part of the app build.
  */
 import { mount } from "svelte";
 import App from "./App.svelte";
 import type {
   AppApi,
   DiscoveredMachineView,
+  DoctorStatus,
   MachineStatus,
   MachineView,
+  NetworkSnapshot,
   PairedClientView,
   PendingPairPrompt,
   Preferences,
+  StorageOverview,
   Theme,
-  VolumeSummary,
+  WorkSnapshot,
 } from "./types";
 import "@inflatable-cookie/poodle-core/tokens/styles.css";
 import "@inflatable-cookie/poodle-core/tokens/themes.css";
@@ -27,18 +32,232 @@ import "./style.css";
 
 const params = new URLSearchParams(location.search);
 const view = params.get("view") ?? "machines";
-const scenario = params.get("scenario") ?? "storage";
+const scenario = params.get("scenario") ?? "populated";
 const rawTheme = params.get("theme");
 const theme: Theme = rawTheme === "light" || rawTheme === "dark" ? rawTheme : "system";
 if (params.get("chrome") !== "native") {
   document.documentElement.dataset.chrome = "overlay";
 }
 
-const volumes: Array<VolumeSummary> = [
-  { name: "Builds", presence: "present", free_bytes: 214 * 1024 ** 3 },
-  { name: "Archive", presence: "absent", free_bytes: null },
-  { name: "Media", presence: "mismatch", free_bytes: null },
-];
+const now = Date.now();
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+const storagePopulated: StorageOverview = {
+  volumes: [
+    {
+      name: "Stash",
+      mount: "/Volumes/Stash",
+      presence: "present",
+      free_bytes: 857 * GIB,
+      reserve_bytes: 120 * GIB,
+      floor_bytes: 10 * GIB,
+      availability: "permanent",
+      durability: "expendable",
+    },
+    {
+      name: "Archive",
+      mount: "/Volumes/Archive",
+      presence: "absent",
+      free_bytes: null,
+      reserve_bytes: 50 * GIB,
+      floor_bytes: 10 * GIB,
+      availability: "ephemeral",
+      durability: "kept",
+    },
+  ],
+  ram_volumes:
+    scenario === "with-ram"
+      ? [
+          {
+            name: "RAM",
+            mount: "/Volumes/barge-ram",
+            presence: "present",
+            size_bytes: 8 * GIB,
+            free_bytes: 5.4 * GIB,
+            used_bytes: 2.6 * GIB,
+            reserve_bytes: 2 * GIB,
+            source: "managed",
+          },
+        ]
+      : [],
+  scratch: [
+    {
+      project: "effigy",
+      volume: "Stash",
+      roots: 3,
+      bytes: 420 * MIB,
+      fallback: false,
+      unavailable: null,
+    },
+    {
+      project: "oxide",
+      volume: "Stash",
+      roots: 1,
+      bytes: 128 * MIB,
+      fallback: false,
+      unavailable: null,
+    },
+  ],
+};
+
+const doctorPopulated: DoctorStatus = {
+  observation: {
+    findings: scenario === "findings" ? 1 : 0,
+    observed_at_unix_ms: now - 12_000,
+    items:
+      scenario === "findings"
+        ? [
+            {
+              kind: "volume",
+              target: "Archive",
+              summary: "Volume is absent",
+              detail: "/Volumes/Archive",
+            },
+          ]
+        : [],
+  },
+  error: null,
+};
+
+const workPopulated: WorkSnapshot = {
+  runs: [
+    {
+      id: "run-84f2a1",
+      machine: "linux-pc",
+      slot: 1,
+      repo: "inflatable-cookie/barge",
+      owner: "worktree ns-t-2caa5134",
+      cwd: "crates/barge-gateway",
+      ended: null,
+    },
+  ],
+  holds: [],
+  services: [
+    {
+      id: "svc-web-01",
+      name: "web",
+      machine: "linux-pc",
+      phase: "running",
+      lease_until_unix_ms: now + 42 * 60_000,
+      lease_remaining_ms: 42 * 60_000,
+      lease_expired: false,
+      ports: [{ name: "http", port: 3000, address: "127.0.0.1:41022" }],
+      active_tunnels: 1,
+      forward_state: "forwarded",
+      urls: ["https://web.linux-pc.test"],
+    },
+    {
+      id: "svc-db-02",
+      name: "postgres",
+      machine: "linux-pc",
+      phase: "running",
+      lease_until_unix_ms: now + 18 * 60_000,
+      lease_remaining_ms: 18 * 60_000,
+      lease_expired: false,
+      ports: [{ name: "pg", port: 5432, address: "127.0.0.1:41023" }],
+      active_tunnels: 0,
+      forward_state: "not_forwarded",
+      urls: [],
+    },
+  ],
+  service_errors: [],
+  registry_error: null,
+  gateway_error: null,
+  containers: [
+    {
+      id: "ctr-9a01b2",
+      profile: "colima-default",
+      project: "effigy",
+      owner: "/Users/tom/dev/effigy",
+      class: "interactive",
+      ended: null,
+      remove_volumes: false,
+    },
+    {
+      id: "ctr-4d8e91",
+      profile: "colima-default",
+      project: "barge",
+      owner: "worktree ns-old",
+      class: "worker",
+      ended: "hold_released",
+      remove_volumes: false,
+    },
+  ],
+};
+
+const networkPopulated: NetworkSnapshot = {
+  gateway: {
+    running: true,
+    identity: "barge",
+    hosted_by_barge: true,
+    pid: 48_210,
+    uptime_secs: 5 * 3600 + 18 * 60,
+    dns: "127.0.0.1:15353",
+    http: "127.0.0.1:80",
+    https: "127.0.0.1:443",
+    control: "/Users/tom/Library/Application Support/barge/gateway/control.sock",
+    local_tlds: ["test"],
+    route_count: 3,
+    tls_route_count: 2,
+    tcp_listener_count: 1,
+    error: null,
+  },
+  install: {
+    state: "installed",
+    suffixes: ["test"],
+    high_ports: false,
+    detail: null,
+  },
+  forwards: [
+    {
+      route_name: "web.linux-pc.test",
+      service_id: "svc-web-01",
+      upstream: "127.0.0.1:51842",
+      url: "https://web.linux-pc.test",
+      expires_at_ms: now + 45_000,
+    },
+  ],
+  routes: [
+    {
+      name: "web.linux-pc.test",
+      upstream: "127.0.0.1:51842",
+      tls: true,
+      url: "https://web.linux-pc.test",
+      tcp_bind: null,
+      tcp_target: null,
+      owner_tool: "barge",
+      owner_token: "svc-web-01",
+      checkout: null,
+      expires_at_ms: now + 45_000,
+    },
+    {
+      name: "effigy.test",
+      upstream: "127.0.0.1:4173",
+      tls: true,
+      url: "https://effigy.test",
+      tcp_bind: null,
+      tcp_target: null,
+      owner_tool: "effigy",
+      owner_token: "effigy-main",
+      checkout: "/Users/tom/dev/effigy",
+      expires_at_ms: null,
+    },
+    {
+      name: "pg.effigy.test",
+      upstream: null,
+      tls: false,
+      url: null,
+      tcp_bind: "127.0.0.1:5432",
+      tcp_target: "127.0.0.1:15432",
+      owner_tool: "effigy",
+      owner_token: "effigy-pg",
+      checkout: "/Users/tom/dev/effigy",
+      expires_at_ms: null,
+    },
+  ],
+};
+
 const preferences: Preferences = {
   launch_at_login: true,
   refresh_interval: 10,
@@ -46,7 +265,6 @@ const preferences: Preferences = {
   show_window_at_launch: true,
 };
 
-const now = Date.now();
 const awakeOffers: MachineStatus["offers"] = ["sleep", "restart", "shutdown", "moonlight"];
 const status = (fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): MachineStatus => ({
   action: null,
@@ -112,7 +330,6 @@ const clientsFixture: Array<PairedClientView> = [
   },
 ];
 
-/** The machine each Machines scenario shows. */
 const machineFor = new Map<string, Array<MachineView>>([
   [
     "offline",
@@ -141,6 +358,7 @@ const machineFor = new Map<string, Array<MachineView>>([
     ],
   ],
   ["awake", [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })]],
+  ["populated", [linuxPc({ status: status({ phase: "awake", offers: awakeOffers }) })]],
   [
     "pending",
     [
@@ -169,7 +387,7 @@ const pendingFor = new Map<string, Array<PendingPairPrompt>>([["approval", [appr
 
 let reads = 0;
 const api: AppApi = {
-  volumes: async () => {
+  storageOverview: async () => {
     reads += 1;
     if (scenario === "stale" && reads > 1) {
       throw new Error("the volume is not mounted");
@@ -177,12 +395,60 @@ const api: AppApi = {
     if (scenario === "failed") {
       throw new Error("the account state is unreadable");
     }
-    return scenario === "empty" ? [] : volumes;
+    if (scenario === "empty") {
+      return { volumes: [], ram_volumes: [], scratch: [] };
+    }
+    return storagePopulated;
   },
-  doctorStatus: async () => ({
-    observation: { findings: 0, observed_at_unix_ms: Date.now() - 12_000 },
-    error: null,
-  }),
+  doctorStatus: async () => doctorPopulated,
+  workStatus: async () => {
+    if (scenario === "failed") {
+      throw new Error("could not read account state");
+    }
+    if (scenario === "empty") {
+      return {
+        runs: [],
+        holds: [],
+        services: [],
+        service_errors: [],
+        registry_error: null,
+        gateway_error: null,
+        containers: [],
+      };
+    }
+    return workPopulated;
+  },
+  stopService: async () => {},
+  renewService: async () => {},
+  releaseContainer: async () => {},
+  networkStatus: async () => {
+    if (scenario === "failed") {
+      throw new Error("could not inspect gateway socket");
+    }
+    if (scenario === "empty") {
+      return {
+        gateway: {
+          ...networkPopulated.gateway,
+          running: false,
+          identity: null,
+          hosted_by_barge: false,
+          pid: null,
+          uptime_secs: null,
+          dns: null,
+          http: null,
+          https: null,
+          route_count: 0,
+          tls_route_count: 0,
+          tcp_listener_count: 0,
+        },
+        install: { state: "not_installed", suffixes: [], high_ports: false, detail: null },
+        routes: [],
+        forwards: [],
+      };
+    }
+    return networkPopulated;
+  },
+  openUrl: async () => {},
   preferences: async () => preferences,
   savePreferences: async (next: Preferences) => {
     if (scenario === "save-failed") {
@@ -221,7 +487,6 @@ if (target) {
   mount(App, { target, props: { api, initialView: view } });
 }
 
-// Reach the states a screenshot needs to show.
 if (scenario === "stale") {
   setTimeout(
     () =>
@@ -246,7 +511,6 @@ if (scenario === "pairing") {
   }, 150);
 }
 if (params.has("details")) {
-  // Details lives in the card's actions menu, like every action beside the power button.
   setTimeout(() => {
     document.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click();
     setTimeout(() => {
@@ -261,4 +525,11 @@ if (params.has("menu")) {
     () => document.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click(),
     150,
   );
+}
+if (params.has("release")) {
+  setTimeout(() => {
+    [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((node) => node.textContent?.trim() === "Release" && !node.disabled)
+      ?.click();
+  }, 150);
 }

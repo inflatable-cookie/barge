@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import Machines from "./Machines.svelte";
   import Storage from "./Storage.svelte";
-  import Activity from "./Activity.svelte";
+  import Machines from "./Machines.svelte";
+  import Work from "./Work.svelte";
+  import Network from "./Network.svelte";
   import Settings from "./Settings.svelte";
   import { listen } from "@tauri-apps/api/event";
   import { SidebarNav } from "@inflatable-cookie/poodle-svelte";
@@ -17,11 +18,11 @@
     theme: "system",
     show_window_at_launch: true,
   };
-  const views = new Set(["machines", "storage", "activity", "settings"]);
+  const views = new Set(["storage", "machines", "work", "network", "settings"]);
   const groups = [
     {
       id: "main",
-      items: ["Machines", "Storage", "Activity", "Settings"].map((label) => ({
+      items: ["Storage", "Machines", "Work", "Network", "Settings"].map((label) => ({
         label,
         value: label.toLowerCase(),
       })),
@@ -30,7 +31,7 @@
 
   // Only the initial view matters: navigation takes over afterwards.
   let view = $state(untrack(() => initialView));
-  // Bumped on each request from the menu, so Storage re-reads when it is opened.
+  // Bumped on each request from the menu, so read-on-open views refresh when opened.
   let visit = $state(0);
   // The value the store holds. A failed save falls back to this.
   let saved = $state<Preferences>({ ...savedDefaults });
@@ -114,12 +115,14 @@
     <SidebarNav {groups} bind:value={view} ariaLabel="Barge navigation" />
   </aside>
   <main class="content">
-    {#if view === "machines"}
-      <Machines {api} refreshInterval={preferences.refresh_interval} />
-    {:else if view === "storage"}
+    {#if view === "storage"}
       {#key visit}<Storage {api} />{/key}
-    {:else if view === "activity"}
-      <Activity />
+    {:else if view === "machines"}
+      <Machines {api} refreshInterval={preferences.refresh_interval} />
+    {:else if view === "work"}
+      {#key visit}<Work {api} />{/key}
+    {:else if view === "network"}
+      {#key visit}<Network {api} />{/key}
     {:else}
       <Settings {preferences} {saving} {settingsError} onSave={(next) => void save(next)} />
     {/if}
