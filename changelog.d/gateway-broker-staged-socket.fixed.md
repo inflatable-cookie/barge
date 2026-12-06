@@ -1,0 +1,1 @@
+The macOS gateway bind broker now accepts launchd's on-demand staging socket path, and newly issued TLS certificates no longer fail as "not valid yet" when issuance finishes after the registration clock.
