@@ -1601,11 +1601,18 @@ impl Daemon {
     /// Admit work against the idle hand-back: the power countdown is checked
     /// and the work registered under one lock, so the hand-back cannot sleep
     /// the machine under a run admitted after it read the registry.
+    ///
+    /// New work takes the machine back from the idle hand-back: its countdown
+    /// is withdrawn and the run is admitted. A caller's explicit countdown is
+    /// not ours to withdraw, so that is still refused.
     fn admit<T>(
         &self,
         admit: impl FnOnce() -> std::result::Result<T, Refusal>,
     ) -> std::result::Result<T, Refusal> {
         let _gate = lock(&self.admission);
+        if self.controller.cancel_handback() {
+            eprintln!("barged: new work withdrew the idle-suspend hand-back");
+        }
         self.require_no_power_countdown()?;
         admit()
     }
@@ -2333,6 +2340,125 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    fn run_start_body(request_id: &str) -> String {
+        serde_json::json!({
+            "schema": barge_machine::RUN_START_REQUEST_SCHEMA,
+            "request_id": request_id,
+            "repo": "https://example.invalid/r.git",
+            "base": "a".repeat(40),
+            "expected_tree": "b".repeat(40),
+            "command": ["true"],
+            "budget_ms": 1000,
+            "slot": 0,
+            "owner": {"worktree": "lease-1"},
+            "version": 2,
+        })
+        .to_string()
+    }
+
+    fn service_start_body(request_id: &str) -> String {
+        let run: serde_json::Value =
+            serde_json::from_str(&run_start_body(request_id)).expect("valid run document");
+        serde_json::json!({
+            "schema": barge_machine::SERVICE_START_SCHEMA,
+            "run": run,
+            "ttl_s": 60,
+            "ports": [{"name": "http", "port": 8080}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn new_work_withdraws_a_hand_back_countdown_but_not_a_caller_countdown() {
+        use barge_machine::PowerActionKind;
+
+        let temp = barge::testing::TempDir::new("admit-handback").unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &tailscale_config(&temp),
+            controller.clone(),
+            Arc::new(FixedLookup(None)),
+            clock,
+        )
+        .unwrap();
+
+        // Both run and service starts admit through this gate.
+        assert!(daemon.admit(|| Ok::<_, Refusal>(())).is_ok());
+
+        // The idle hand-back's countdown yields to new work: the request gets
+        // past admission and is refused only because runs are disabled here.
+        controller
+            .request_handback(PowerActionKind::Sleep, 30, Arc::new(|| Ok(())))
+            .unwrap();
+        let (status, refusal) = daemon
+            .runs_start(&run_start_body("run-handback"))
+            .unwrap_err();
+        assert_eq!(status, 403);
+        assert!(refusal.contains("runs_disabled"), "{refusal}");
+        assert_eq!(controller.pending(), None);
+
+        // A caller's explicit countdown is not ours to withdraw.
+        controller.request(PowerActionKind::Restart, 30).unwrap();
+        let (status, refusal) = daemon
+            .runs_start(&run_start_body("run-caller"))
+            .unwrap_err();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("power_pending"), "{refusal}");
+        assert!(controller.pending().is_some());
+        assert!(controller.cancel());
+    }
+
+    #[test]
+    fn a_service_start_also_withdraws_a_hand_back_countdown() {
+        use barge_machine::PowerActionKind;
+
+        let temp = barge::testing::TempDir::new("admit-service-handback").unwrap();
+        let config = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","allowed_nodes":["mac"],"state_dir":{},"runs":{{"enabled":true,"mode":"managed","volume":"Builds"}}}}"#,
+                serde_json::to_string(temp.path()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let daemon = Daemon::new(
+            &config,
+            controller.clone(),
+            Arc::new(FixedLookup(None)),
+            clock,
+        )
+        .unwrap();
+        let start = || match daemon.dispatch_services(
+            "POST",
+            "/v1/services/start",
+            &service_start_body("service-handback"),
+        ) {
+            Some(Err(refusal)) => refusal,
+            Some(Ok(_)) => panic!("this machine has no run image, so the start is refused"),
+            None => panic!("the service route handles this path"),
+        };
+
+        // The hand-back's countdown yields to a service start: admission passes
+        // and the refusal is about the missing image, not the countdown.
+        controller
+            .request_handback(PowerActionKind::Sleep, 30, Arc::new(|| Ok(())))
+            .unwrap();
+        let (status, refusal) = start();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("\"refused\""), "{refusal}");
+        assert!(!refusal.contains("power_pending"), "{refusal}");
+        assert_eq!(controller.pending(), None);
+
+        // A caller's countdown still refuses the service.
+        controller.request(PowerActionKind::Restart, 30).unwrap();
+        let (status, refusal) = start();
+        assert_eq!(status, 409);
+        assert!(refusal.contains("power_pending"), "{refusal}");
     }
 
     #[test]

@@ -833,15 +833,18 @@ it. It is not one-shot: while the countdown runs, `barged` re-reads the desk,
 the inhibitors and the work every five seconds and cancels its own countdown
 (`POST /v1/power/cancel` semantics) when anything argues against it — a
 returning user, a client hold, a newly started game or stream, new work, or an
-idle period that restarted. Run admission and the sleep request also share one
-lock, so a run cannot be admitted between the work check and the sleep. A run
-admitted during the wait cancels the hand-back, and while a countdown is
-pending a new run is refused as for any other countdown. A desk that is idle
-but not yet for the threshold is re-checked on a bounded timer (`barged` wakes
-at the threshold, and at least every minute), not in a busy loop. A wait that
-spans a sleep ends too, so a resume is never suspended straight back; the next
-lock release tries again. Each request, cancellation, decline and its reason is
-logged.
+idle period that restarted. The countdown also runs one final check immediately
+before logind is asked to suspend, so a condition that changed after the last
+sample still withdraws the sleep instead of suspending under a returning user.
+Run admission and the sleep request share one lock, so a run cannot be admitted
+between the work check and the sleep. A run or service start always wins over
+the hand-back: it withdraws the hand-back's countdown and is admitted, where a
+caller's explicit power countdown is still refused. A run admitted during the
+wait ends the hand-back. A desk that is idle but not yet for the threshold is
+re-checked on a bounded timer (`barged` wakes at the threshold, and at least every
+minute), not in a busy loop. A wait that spans a sleep ends too, so a resume is
+never suspended straight back; the next lock release tries again. Each request,
+withdrawal, cancellation, decline and its reason is logged.
 
 The threshold is resolved in this order: an explicit
 `power.idle_suspend_after_s` (zero disables the hand-back); otherwise the
@@ -852,7 +855,10 @@ writes from GNOME's AC type and timeout, and it is re-read on every hand-back
 step. A desktop set to `nothing`, or to a zero timeout, therefore keeps the
 machine awake unless the operator sets a value explicitly. A workstation unit
 reads the same policy through `gsettings` itself, and with no readable policy
-the default applies. One desktop that never idle-suspends outranks another
+the default applies. GNOME's `sleep-inactive-ac-timeout` is a signed int32,
+which `gsettings` prints as a bare number; `barged presence` and the daemon
+accept both that and the `uint32` form, and ignore a negative or unparsable
+value. One desktop that never idle-suspends outranks another
 that does.
 
 On macOS `barged` takes no assertion and gains no hand-back, so nothing changes

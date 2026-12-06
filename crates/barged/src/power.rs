@@ -370,9 +370,42 @@ pub fn logind_method(action: PowerActionKind) -> Option<&'static str> {
     }
 }
 
+/// Who asked for a countdown. New work may take the machine back from the idle
+/// hand-back but never from an explicit request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingOwner {
+    /// A caller's explicit power request.
+    Requested,
+    /// The idle hand-back's own sleep countdown.
+    IdleHandback,
+}
+
+/// The last check before a hand-back countdown performs its action. `Err` is
+/// the reason to withdraw it.
+pub(crate) type LastCheck = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
+
+/// One countdown, with who owns it and the check that runs immediately before
+/// its action.
+#[derive(Clone)]
+struct PendingEntry {
+    pending: Pending,
+    owner: PendingOwner,
+    last_check: Option<LastCheck>,
+}
+
+impl fmt::Debug for PendingEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingEntry")
+            .field("pending", &self.pending)
+            .field("owner", &self.owner)
+            .field("has_last_check", &self.last_check.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
-    pending: Mutex<Option<Pending>>,
+    pending: Mutex<Option<PendingEntry>>,
     changed: Condvar,
     stopped: AtomicBool,
     /// Set while the pending action's backend call is in flight. Written only
@@ -421,6 +454,33 @@ impl PowerController {
         action: PowerActionKind,
         delay_s: u32,
     ) -> std::result::Result<Pending, RequestError> {
+        self.request_entry(action, delay_s, PendingOwner::Requested, None)
+    }
+
+    /// Accept the idle hand-back's countdown. `last_check` runs immediately
+    /// before the action is performed, so a condition that changed after the
+    /// hand-back's last sample still withdraws it before logind is asked.
+    pub(crate) fn request_handback(
+        &self,
+        action: PowerActionKind,
+        delay_s: u32,
+        last_check: LastCheck,
+    ) -> std::result::Result<Pending, RequestError> {
+        self.request_entry(
+            action,
+            delay_s,
+            PendingOwner::IdleHandback,
+            Some(last_check),
+        )
+    }
+
+    fn request_entry(
+        &self,
+        action: PowerActionKind,
+        delay_s: u32,
+        owner: PendingOwner,
+        last_check: Option<LastCheck>,
+    ) -> std::result::Result<Pending, RequestError> {
         if action == PowerActionKind::Unknown {
             return Err(RequestError::UnknownAction);
         }
@@ -434,7 +494,7 @@ impl PowerController {
         }
         let mut pending = self.lock();
         if let Some(current) = pending.as_ref() {
-            return Err(RequestError::Pending(*current));
+            return Err(RequestError::Pending(current.pending));
         }
         let deadline_unix_ms = self
             .clock
@@ -444,7 +504,11 @@ impl PowerController {
             action,
             deadline_unix_ms,
         };
-        *pending = Some(requested);
+        *pending = Some(PendingEntry {
+            pending: requested,
+            owner,
+            last_check,
+        });
         self.shared.changed.notify_all();
         Ok(requested)
     }
@@ -468,7 +532,10 @@ impl PowerController {
     /// replaced, so the caller must not assume it can still be stopped.
     pub fn cancel_if(&self, expected: Pending) -> bool {
         let mut pending = self.lock();
-        if self.shared.firing.load(Ordering::SeqCst) || pending.as_ref() != Some(&expected) {
+        let matches = pending
+            .as_ref()
+            .is_some_and(|entry| entry.pending == expected);
+        if self.shared.firing.load(Ordering::SeqCst) || !matches {
             return false;
         }
         *pending = None;
@@ -476,8 +543,26 @@ impl PowerController {
         true
     }
 
+    /// Withdraw a countdown the idle hand-back owns, so new work can be
+    /// admitted at once. `false` when nothing is pending, a caller owns it, or
+    /// its action is already being performed.
+    pub(crate) fn cancel_handback(&self) -> bool {
+        let mut pending = self.lock();
+        if self.shared.firing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let handback = pending
+            .as_ref()
+            .is_some_and(|entry| entry.owner == PendingOwner::IdleHandback);
+        if handback {
+            *pending = None;
+            self.shared.changed.notify_all();
+        }
+        handback
+    }
+
     pub fn pending(&self) -> Option<Pending> {
-        self.lock().to_owned()
+        self.lock().as_ref().map(|entry| entry.pending)
     }
 
     /// Ask the backend for an idle-sleep lock, held while the value lives.
@@ -518,10 +603,49 @@ impl PowerController {
             return None;
         }
         let now = self.clock.now_unix_ms();
-        let requested = pending
+        let due = pending
             .as_ref()
-            .filter(|entry| entry.deadline_unix_ms <= now)
-            .copied()?;
+            .filter(|entry| entry.pending.deadline_unix_ms <= now)
+            .cloned()?;
+        drop(pending);
+
+        // A hand-back countdown validates once more here, with no lock held, so
+        // a condition that changed after its last sample still withdraws it
+        // before the backend is asked.
+        if let Some(last_check) = due.last_check.clone() {
+            if let Err(reason) = last_check() {
+                self.withdraw(due.pending, &reason);
+                return None;
+            }
+        }
+        self.perform_if_still_due(due.pending)
+    }
+
+    /// Clear `expected` if it is still pending, and say why it was withdrawn.
+    fn withdraw(&self, expected: Pending, reason: &str) {
+        let mut pending = self.lock();
+        let matches = pending
+            .as_ref()
+            .is_some_and(|entry| entry.pending == expected);
+        if matches {
+            *pending = None;
+            self.shared.changed.notify_all();
+            eprintln!("barged: {} withdrawn: {reason}", expected.action.as_str());
+        }
+    }
+
+    /// Perform `requested` if it is still the due action.
+    fn perform_if_still_due(&self, requested: Pending) -> Option<PowerActionKind> {
+        let pending = self.lock();
+        let still_due = pending.as_ref().is_some_and(|entry| {
+            entry.pending == requested && entry.pending.deadline_unix_ms <= self.clock.now_unix_ms()
+        });
+        if self.shared.stopped.load(Ordering::SeqCst)
+            || self.shared.firing.load(Ordering::SeqCst)
+            || !still_due
+        {
+            return None;
+        }
         self.shared.firing.store(true, Ordering::SeqCst);
         drop(pending);
         let end = match self.backend.perform(requested.action) {
@@ -541,6 +665,12 @@ impl PowerController {
         self.shared.firing.store(false, Ordering::SeqCst);
         self.shared.changed.notify_all();
         Some(requested.action)
+    }
+
+    /// The backend, so a hand-back last check can read logind's inhibitors
+    /// without holding the controller (and so without a reference cycle).
+    pub(crate) fn backend(&self) -> Arc<dyn PowerBackend> {
+        Arc::clone(&self.backend)
     }
 
     /// Start the countdown thread. It ends when [`PowerController::stop`] is
@@ -580,6 +710,7 @@ impl PowerController {
             Some(entry) if !self.shared.firing.load(Ordering::SeqCst) => {
                 let wait = Duration::from_millis(
                     entry
+                        .pending
                         .deadline_unix_ms
                         .saturating_sub(self.clock.now_unix_ms()),
                 );
@@ -591,7 +722,7 @@ impl PowerController {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PendingEntry>> {
         self.shared
             .pending
             .lock()
@@ -1582,6 +1713,7 @@ impl PowerBackend for Unavailable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     #[test]
@@ -2305,6 +2437,67 @@ mod tests {
         assert_eq!(controller.fire_due(), None);
         assert!(backend.called().is_empty());
         assert!(!controller.cancel(), "nothing left to cancel");
+    }
+
+    #[test]
+    fn a_hand_back_countdown_is_withdrawn_when_its_last_check_refuses() {
+        let (controller, backend, clock) = controller();
+        let allow = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&allow);
+        controller
+            .request_handback(
+                PowerActionKind::Sleep,
+                15,
+                Arc::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("the desk is active".to_string())
+                    }
+                }),
+            )
+            .unwrap();
+        clock.advance(15_000);
+        assert_eq!(controller.fire_due(), None);
+        assert_eq!(controller.pending(), None);
+        assert!(backend.called().is_empty());
+    }
+
+    #[test]
+    fn a_hand_back_countdown_that_passes_its_last_check_fires() {
+        let (controller, backend, clock) = controller();
+        let allow = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&allow);
+        controller
+            .request_handback(
+                PowerActionKind::Sleep,
+                15,
+                Arc::new(move || {
+                    if flag.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("the desk is active".to_string())
+                    }
+                }),
+            )
+            .unwrap();
+        clock.advance(15_000);
+        assert_eq!(controller.fire_due(), Some(PowerActionKind::Sleep));
+        assert_eq!(backend.called(), vec![PowerActionKind::Sleep]);
+    }
+
+    #[test]
+    fn new_work_withdraws_a_hand_back_countdown_but_not_a_caller_countdown() {
+        let (controller, _backend, _clock) = controller();
+        controller
+            .request_handback(PowerActionKind::Sleep, 60, Arc::new(|| Ok(())))
+            .unwrap();
+        assert!(controller.cancel_handback());
+        assert_eq!(controller.pending(), None);
+
+        let caller = controller.request(PowerActionKind::Restart, 30).unwrap();
+        assert!(!controller.cancel_handback());
+        assert_eq!(controller.pending(), Some(caller));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use barge_machine::{Pending, PowerActionKind};
 
 use crate::config::{PresenceConfig, DEFAULT_IDLE_SUSPEND_AFTER_S};
-use crate::power::{Clock, PowerController};
+use crate::power::{Clock, LastCheck, PowerController};
 use crate::presence::{self, DeskReading, DesktopPolicy, PresenceReading};
 
 /// How long the hand-back's countdown runs before logind is asked to suspend.
@@ -48,6 +48,16 @@ const COUNTDOWN_RECHECK: Duration = Duration::from_secs(5);
 /// two readings before the hand-back treats it as a sleep. No wait is longer
 /// than [`RECHECK_INTERVAL`], so this only catches a real suspend.
 const SLEEP_GAP_SLACK: Duration = Duration::from_secs(120);
+
+/// Classify what the backend reports about foreign inhibitors.
+fn classify_foreign_inhibitor(reported: Option<crate::Result<bool>>) -> ForeignInhibitor {
+    match reported {
+        None => ForeignInhibitor::Unavailable,
+        Some(Ok(true)) => ForeignInhibitor::Present,
+        Some(Ok(false)) => ForeignInhibitor::None,
+        Some(Err(_)) => ForeignInhibitor::Unreadable,
+    }
+}
 
 /// The work that keeps the machine awake in its own right, whatever the desk
 /// is doing.
@@ -325,7 +335,7 @@ impl Handback {
             explicit_threshold_s,
             work,
             admission,
-            last: Mutex::new(None),
+            last: Arc::new(Mutex::new(None)),
         };
         let spawned = thread::Builder::new()
             .name("barged-idle-handback".to_string())
@@ -369,7 +379,8 @@ struct Worker {
     work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
     admission: Arc<Mutex<()>>,
     /// The last reading's two clocks, so a sleep between readings is visible.
-    last: Mutex<Option<Sample>>,
+    /// Shared with the countdown's last check.
+    last: Arc<Mutex<Option<Sample>>>,
 }
 
 /// One reading of both clocks. The wall clock jumps across a sleep and the
@@ -492,12 +503,7 @@ impl Worker {
             now_unix_ms,
             threshold_s: self.threshold_s(&reading),
             desk: reading.desk,
-            foreign_inhibitor: match self.power.foreign_sleep_block() {
-                None => ForeignInhibitor::Unavailable,
-                Some(Ok(true)) => ForeignInhibitor::Present,
-                Some(Ok(false)) => ForeignInhibitor::None,
-                Some(Err(_)) => ForeignInhibitor::Unreadable,
-            },
+            foreign_inhibitor: classify_foreign_inhibitor(self.power.foreign_sleep_block()),
             work: (self.work)(now_unix_ms),
             power_pending: power_pending && self.power.pending().is_some(),
         }
@@ -534,10 +540,11 @@ impl Worker {
             DeskReading::Active | DeskReading::Unknown => now_unix_ms,
         };
         let idle_s = now_unix_ms.saturating_sub(since_unix_ms) / 1000;
-        match self
-            .power
-            .request(PowerActionKind::Sleep, HANDBACK_COUNTDOWN_S)
-        {
+        match self.power.request_handback(
+            PowerActionKind::Sleep,
+            HANDBACK_COUNTDOWN_S,
+            self.fire_check(),
+        ) {
             Ok(pending) => {
                 eprintln!(
                     "barged: the keep-awake lock is released and the desk has been idle for {idle_s}s; sleeping in {HANDBACK_COUNTDOWN_S}s (cancel with POST /v1/power/cancel)"
@@ -554,23 +561,64 @@ impl Worker {
     }
 
     /// Whether the machine slept between this reading and the previous one.
-    /// Acting on a wait that spanned a sleep would suspend the machine straight
-    /// back after a resume, so it ends the hand-back instead.
     fn slept_since_last(&self, now_unix_ms: u64, monotonic: Instant) -> bool {
-        let mut last = lock(&self.last);
-        let slept = last.as_ref().is_some_and(|last| {
-            let wall = u128::from(now_unix_ms.saturating_sub(last.wall_unix_ms));
-            let steady = monotonic
-                .saturating_duration_since(last.monotonic)
-                .as_millis();
-            steady + SLEEP_GAP_SLACK.as_millis() < wall
-        });
-        *last = Some(Sample {
-            wall_unix_ms: now_unix_ms,
-            monotonic,
-        });
-        slept
+        slept_between(&self.last, now_unix_ms, monotonic)
     }
+
+    /// The check that runs immediately before the countdown's action, so a
+    /// condition that changed after the last five-second sample still
+    /// withdraws the sleep before logind is asked.
+    fn fire_check(&self) -> LastCheck {
+        let clock = Arc::clone(&self.clock);
+        let backend = self.power.backend();
+        let desk = Arc::clone(&self.desk);
+        let work = Arc::clone(&self.work);
+        let last = Arc::clone(&self.last);
+        let explicit_threshold_s = self.explicit_threshold_s;
+        Arc::new(move || {
+            let now_unix_ms = clock.now_unix_ms();
+            if slept_between(&last, now_unix_ms, clock.now_monotonic()) {
+                return Err(Reason::MachineSlept.to_string());
+            }
+            let reading = desk.read(now_unix_ms);
+            let conditions = Conditions {
+                now_unix_ms,
+                threshold_s: explicit_threshold_s.unwrap_or_else(|| {
+                    reading
+                        .idle_suspend_after_s
+                        .unwrap_or(DEFAULT_IDLE_SUSPEND_AFTER_S)
+                }),
+                desk: reading.desk,
+                foreign_inhibitor: classify_foreign_inhibitor(backend.foreign_sleep_block()),
+                work: work(now_unix_ms),
+                power_pending: false,
+            };
+            match conditions.decide() {
+                Decision::Suspend => Ok(()),
+                Decision::Wait { .. } => Err(Reason::DeskIdleNotLongEnough.to_string()),
+                Decision::Decline(reason) => Err(reason.to_string()),
+            }
+        })
+    }
+}
+
+/// Whether the machine slept between this reading and the previous one. Acting
+/// on a wait that spanned a sleep would suspend the machine straight back after
+/// a resume, so it ends the hand-back instead.
+fn slept_between(last: &Mutex<Option<Sample>>, now_unix_ms: u64, monotonic: Instant) -> bool {
+    let mut last = lock(last);
+    let slept = last.as_ref().is_some_and(|last| {
+        let wall = u128::from(now_unix_ms.saturating_sub(last.wall_unix_ms));
+        let steady = monotonic
+            .saturating_duration_since(last.monotonic)
+            .as_millis();
+        steady + SLEEP_GAP_SLACK.as_millis() < wall
+    });
+    *last = Some(Sample {
+        wall_unix_ms: now_unix_ms,
+        monotonic,
+    });
+    slept
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -639,10 +687,12 @@ mod tests {
     #[derive(Debug)]
     struct FakePower {
         foreign: Arc<Mutex<Foreign>>,
+        performed: Arc<AtomicUsize>,
     }
 
     impl PowerBackend for FakePower {
         fn perform(&self, _action: PowerActionKind) -> Result<Box<dyn PowerTransition>> {
+            self.performed.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Settled))
         }
 
@@ -703,6 +753,7 @@ mod tests {
         power: PowerController,
         foreign: Arc<Mutex<Foreign>>,
         work: Arc<Mutex<Work>>,
+        performed: Arc<AtomicUsize>,
     }
 
     fn fixture(
@@ -727,9 +778,11 @@ mod tests {
     ) -> Fixture {
         let clock = Arc::new(FakeClock::new(0));
         let foreign = Arc::new(Mutex::new(foreign));
+        let performed = Arc::new(AtomicUsize::new(0));
         let power = PowerController::new(
             Arc::new(FakePower {
                 foreign: Arc::clone(&foreign),
+                performed: Arc::clone(&performed),
             }),
             clock.clone(),
         );
@@ -753,13 +806,14 @@ mod tests {
                 explicit_threshold_s,
                 work: work_source,
                 admission: Arc::new(Mutex::new(())),
-                last: Mutex::new(None),
+                last: Arc::new(Mutex::new(None)),
             },
             desk,
             clock,
             power,
             foreign,
             work: work_state,
+            performed,
         }
     }
 
@@ -779,6 +833,10 @@ mod tests {
 
         fn user_returns(&self) {
             self.desk.set(reading(DeskReading::Active, None));
+        }
+
+        fn performed(&self) -> usize {
+            self.performed.load(Ordering::SeqCst)
         }
 
         fn pending_sleep(&self) -> Option<Pending> {
@@ -895,6 +953,35 @@ mod tests {
             fixture.worker.countdown_once(pending),
             Countdown::Cancel(Reason::DeskIdleNotLongEnough)
         ));
+    }
+
+    #[test]
+    fn a_user_returning_after_the_last_sample_withdraws_the_sleep_at_the_deadline() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let _pending = fixture.schedule();
+
+        // No periodic sample runs: the deadline alone must revalidate the desk
+        // before logind is asked.
+        fixture.user_returns();
+        fixture
+            .clock
+            .advance(u64::from(HANDBACK_COUNTDOWN_S) * 1000);
+        assert_eq!(fixture.power.fire_due(), None);
+        assert_eq!(fixture.performed(), 0, "logind was never asked to sleep");
+        assert_eq!(fixture.pending_sleep(), None);
+    }
+
+    #[test]
+    fn an_inhibitor_arriving_after_the_last_sample_withdraws_the_sleep_at_the_deadline() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let _pending = fixture.schedule();
+        fixture.set_foreign(Foreign::Readable(true));
+        fixture
+            .clock
+            .advance(u64::from(HANDBACK_COUNTDOWN_S) * 1000);
+        assert_eq!(fixture.power.fire_due(), None);
+        assert_eq!(fixture.performed(), 0);
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
@@ -1218,6 +1305,7 @@ mod tests {
         let power = PowerController::new(
             Arc::new(FakePower {
                 foreign: Arc::new(Mutex::new(Foreign::Readable(false))),
+                performed: Arc::new(AtomicUsize::new(0)),
             }),
             Arc::clone(&clock),
         );
@@ -1230,6 +1318,7 @@ mod tests {
         let power = PowerController::new(
             Arc::new(FakePower {
                 foreign: Arc::new(Mutex::new(Foreign::Readable(false))),
+                performed: Arc::new(AtomicUsize::new(0)),
             }),
             Arc::clone(&clock),
         );

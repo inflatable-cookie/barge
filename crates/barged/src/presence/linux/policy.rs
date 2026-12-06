@@ -41,15 +41,24 @@ impl DesktopPolicy for GsettingsIdlePolicy {
 fn parse_idle_suspend(kind_output: &str, timeout_output: &str) -> Option<u64> {
     let kind = kind_output.trim().trim_matches('\'');
     match kind {
-        "suspend" | "hibernate" => timeout_output
-            .trim()
-            .strip_prefix("uint32 ")?
-            .trim()
-            .parse()
-            .ok(),
+        "suspend" | "hibernate" => parse_timeout(timeout_output),
         "nothing" => Some(0),
         _ => None,
     }
+}
+
+/// `sleep-inactive-ac-timeout` is a signed `int32` in GNOME's schema, which
+/// `gsettings` prints as a bare number (`1800`). Its other integer settings are
+/// `uint32` and carry a type prefix, so both forms are accepted; a negative or
+/// unparsable value is refused rather than guessed at.
+fn parse_timeout(output: &str) -> Option<u64> {
+    let raw = output.trim();
+    let raw = raw
+        .strip_prefix("int32 ")
+        .or_else(|| raw.strip_prefix("uint32 "))
+        .unwrap_or(raw)
+        .trim();
+    u64::try_from(raw.parse::<i64>().ok()?).ok()
 }
 
 /// One `gsettings get`, bounded so a stuck settings service cannot hold the
@@ -87,20 +96,29 @@ mod tests {
 
     #[test]
     fn the_desktop_timeout_is_read_from_its_type_and_value() {
-        assert_eq!(parse_idle_suspend("'suspend'\n", "uint32 900\n"), Some(900));
-        assert_eq!(parse_idle_suspend("'hibernate'", "uint32 60"), Some(60));
+        // Real `gsettings get` output: the signed timeout prints bare, the
+        // type prints quoted.
+        assert_eq!(parse_idle_suspend("'suspend'\n", "1800\n"), Some(1800));
+        assert_eq!(parse_idle_suspend("'hibernate'", "7200"), Some(7200));
         // A zero timeout means never, as `nothing` does.
-        assert_eq!(parse_idle_suspend("'suspend'", "uint32 0"), Some(0));
-        assert_eq!(parse_idle_suspend("'nothing'", "uint32 0"), Some(0));
-        assert_eq!(parse_idle_suspend("'nothing'", "uint32 900"), Some(0));
+        assert_eq!(parse_idle_suspend("'suspend'", "0"), Some(0));
+        assert_eq!(parse_idle_suspend("'nothing'", "0"), Some(0));
+        assert_eq!(parse_idle_suspend("'nothing'", "1800"), Some(0));
+        // An explicit type prefix (as `gsettings` prints unsigned settings) is
+        // accepted too.
+        assert_eq!(parse_idle_suspend("'suspend'", "int32 900"), Some(900));
+        assert_eq!(parse_idle_suspend("'suspend'", "uint32 900"), Some(900));
     }
 
     #[test]
     fn a_policy_this_cannot_follow_is_unknown() {
-        assert_eq!(parse_idle_suspend("'blank'", "uint32 300"), None);
-        assert_eq!(parse_idle_suspend("'shutdown'", "uint32 300"), None);
-        assert_eq!(parse_idle_suspend("'interactive'", "uint32 30"), None);
-        assert_eq!(parse_idle_suspend("'suspend'", "900"), None);
+        assert_eq!(parse_idle_suspend("'blank'", "300"), None);
+        assert_eq!(parse_idle_suspend("'shutdown'", "300"), None);
+        assert_eq!(parse_idle_suspend("'interactive'", "30"), None);
+        assert_eq!(parse_idle_suspend("'suspend'", "-1"), None);
+        assert_eq!(parse_idle_suspend("'suspend'", "1.5"), None);
+        assert_eq!(parse_idle_suspend("'suspend'", "never"), None);
+        assert_eq!(parse_idle_suspend("'suspend'", ""), None);
         assert_eq!(parse_idle_suspend("", ""), None);
     }
 }
