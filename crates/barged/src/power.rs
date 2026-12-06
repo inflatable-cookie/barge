@@ -889,14 +889,31 @@ static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
 #[cfg(target_os = "linux")]
 static SLEEP_NOTICES: AtomicU64 = AtomicU64::new(0);
 
+/// Bumped whenever the notice subscription is replaced. A hand-back that
+/// sampled the old subscription sees the change even when the notice count
+/// happens to match, so a loss and a reconnection cannot hide a sleep.
+#[cfg(target_os = "linux")]
+static SLEEP_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Continuity of the logind sleep-notice subscription: which subscription it is
+/// and how many notices it has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SleepNotices {
+    /// The subscription generation; a replacement changes it.
+    pub(crate) generation: u64,
+    /// Sleep and resume notices seen on this process so far.
+    pub(crate) count: u64,
+}
+
 #[cfg(target_os = "linux")]
 static RESUME_TRACKER: Mutex<ResumeTracker> = Mutex::new(ResumeTracker::new());
 
-/// How many sleep or resume notices this process has seen, or `None` when
+/// The current sleep-notice subscription and its notice count, or `None` when
 /// continuity cannot be established: this build has no notice stream, the
-/// subscription failed, or the stream ended. Any change between two readings
-/// means the machine slept in between, however short the sleep was.
-pub(crate) fn sleep_notices() -> Option<u64> {
+/// subscription failed, or the stream ended. Any change between two readings —
+/// a new notice or a replaced subscription — means continuity was broken, and a
+/// sleep of any length may have happened.
+pub(crate) fn sleep_notices() -> Option<SleepNotices> {
     #[cfg(target_os = "linux")]
     {
         let notices = NOTICES
@@ -907,7 +924,10 @@ pub(crate) fn sleep_notices() -> Option<u64> {
         if notices.lost.load(Ordering::SeqCst) {
             return None;
         }
-        Some(SLEEP_NOTICES.load(Ordering::SeqCst))
+        Some(SleepNotices {
+            generation: SLEEP_NOTICE_GENERATION.load(Ordering::SeqCst),
+            count: SLEEP_NOTICES.load(Ordering::SeqCst),
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -933,12 +953,16 @@ fn notices() -> Result<Arc<Notices>> {
     let mut slot = NOTICES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot
+    let lost = slot
         .as_ref()
-        .is_some_and(|notices| notices.lost.load(Ordering::SeqCst))
-    {
+        .is_some_and(|notices| notices.lost.load(Ordering::SeqCst));
+    if lost {
         mark_resume_unavailable();
     }
+    // Only a live subscription exists between `live_or_subscribe` and the bump,
+    // so a reader holding this lock always sees the new generation with the new
+    // stream.
+    let replacing = slot.as_ref().is_none_or(|_| lost);
     let result = live_or_subscribe(
         &mut slot,
         |notices| notices.lost.load(Ordering::SeqCst),
@@ -946,6 +970,8 @@ fn notices() -> Result<Arc<Notices>> {
     );
     if result.is_err() {
         mark_resume_unavailable();
+    } else if replacing {
+        SLEEP_NOTICE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     result
 }

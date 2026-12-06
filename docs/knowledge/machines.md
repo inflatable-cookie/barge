@@ -848,9 +848,11 @@ wait ends the hand-back. A desk that is idle but not yet for the threshold is
 re-checked on a bounded timer (`barged` wakes at the threshold, and at least every
 minute), not in a busy loop. A wait or countdown that spans a sleep ends too, so
 a resume is never suspended straight back: logind's sleep and resume notices
-catch a sleep of any length, and a wall-versus-monotonic clock gap of over two
-minutes is an additional signal. When the daemon cannot follow those notices at
-all — the subscription failed or its stream ended — it does not hand idle
+catch a sleep of any length, a replaced notice subscription counts as a break
+even when the notice count looks unchanged (so a loss and reconnection between
+two readings cannot hide a sleep), and a wall-versus-monotonic clock gap of over
+two minutes is an additional signal. When the daemon cannot follow those notices
+at all — the subscription failed or its stream ended — it does not hand idle
 suspend back rather than guess, and logs `the machine's sleep notices are
 unavailable`. The next lock release tries again. Each request,
 withdrawal, cancellation, decline and its reason is logged.

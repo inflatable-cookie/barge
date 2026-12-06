@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use barge_machine::{Pending, PowerActionKind};
 
 use crate::config::{PresenceConfig, DEFAULT_IDLE_SUSPEND_AFTER_S};
-use crate::power::{Clock, LastCheck, PowerController};
+use crate::power::{Clock, LastCheck, PowerController, SleepNotices};
 use crate::presence::{self, DeskReading, DesktopPolicy, PresenceReading};
 
 /// How long the hand-back's countdown runs before logind is asked to suspend.
@@ -382,7 +382,7 @@ struct Worker {
     work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
     admission: Arc<Mutex<()>>,
     /// Sleep notices seen by the daemon, so even a short sleep is visible.
-    sleep_notices: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    sleep_notices: Arc<dyn Fn() -> Option<SleepNotices> + Send + Sync>,
     /// The last reading's two clocks and sleep notice count, so a sleep between
     /// readings is visible. Shared with the countdown's last check.
     last: Arc<Mutex<Option<Sample>>>,
@@ -395,7 +395,7 @@ struct Worker {
 struct Sample {
     wall_unix_ms: u64,
     monotonic: Instant,
-    sleep_notices: Option<u64>,
+    sleep_notices: Option<SleepNotices>,
 }
 
 impl Worker {
@@ -634,21 +634,24 @@ enum Continuity {
 ///
 /// Acting on a wait that spanned a sleep would suspend the machine straight
 /// back after a resume, so it ends the hand-back instead. logind's notices
-/// catch a sleep of any length; the clock gap is the backstop for a stream that
-/// has only just gone quiet and needs a sleep longer than [`SLEEP_GAP_SLACK`].
-/// When the notice stream is unavailable the caller must not act at all, so a
-/// short sleep during the outage cannot slip through.
+/// catch a sleep of any length; a new subscription generation catches a loss
+/// and reconnection that happened between readings; the clock gap is an
+/// additional signal that needs a sleep longer than [`SLEEP_GAP_SLACK`]. When
+/// the notice stream is unavailable the caller must not act at all, so a short
+/// sleep during the outage cannot slip through.
 fn sleep_continuity(
     last: &Mutex<Option<Sample>>,
     now_unix_ms: u64,
     monotonic: Instant,
-    sleep_notices: Option<u64>,
+    sleep_notices: Option<SleepNotices>,
 ) -> Continuity {
     let mut last = lock(last);
     let previous = last.as_ref();
     let continuity = match sleep_notices {
         None => Continuity::Unwatched,
         Some(current) => {
+            // A new notice, or a replaced subscription: either way continuity
+            // was broken, and a replaced stream hides a sleep in the gap.
             let noticed = previous
                 .and_then(|last| last.sleep_notices)
                 .is_some_and(|previous| previous != current);
@@ -808,6 +811,7 @@ mod tests {
         work: Arc<Mutex<Work>>,
         performed: Arc<AtomicUsize>,
         notices: Arc<AtomicU64>,
+        generation: Arc<AtomicU64>,
         notices_available: Arc<AtomicBool>,
     }
 
@@ -847,6 +851,8 @@ mod tests {
         });
         let notices = Arc::new(AtomicU64::new(0));
         let notices_source = Arc::clone(&notices);
+        let generation = Arc::new(AtomicU64::new(0));
+        let generation_source = Arc::clone(&generation);
         let notices_available = Arc::new(AtomicBool::new(true));
         let availability = Arc::clone(&notices_available);
         let work_state = Arc::new(Mutex::new(Work::default()));
@@ -866,9 +872,10 @@ mod tests {
                 work: work_source,
                 admission: Arc::new(Mutex::new(())),
                 sleep_notices: Arc::new(move || {
-                    availability
-                        .load(Ordering::SeqCst)
-                        .then(|| notices_source.load(Ordering::SeqCst))
+                    availability.load(Ordering::SeqCst).then(|| SleepNotices {
+                        generation: generation_source.load(Ordering::SeqCst),
+                        count: notices_source.load(Ordering::SeqCst),
+                    })
                 }),
                 last: Arc::new(Mutex::new(None)),
             },
@@ -879,6 +886,7 @@ mod tests {
             work: work_state,
             performed,
             notices,
+            generation,
             notices_available,
         }
     }
@@ -900,6 +908,12 @@ mod tests {
         /// The logind notice subscription failed or ended.
         fn lose_sleep_notices(&self) {
             self.notices_available.store(false, Ordering::SeqCst);
+        }
+
+        /// A later call replaced the lost subscription. The notice count can
+        /// look unchanged; the generation cannot.
+        fn replace_notice_subscription(&self) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
 
         fn set_foreign(&self, foreign: Foreign) {
@@ -1079,7 +1093,12 @@ mod tests {
             explicit_threshold_s: Some(900),
             work: Arc::new(|_now| Work::default()),
             admission: Arc::new(Mutex::new(())),
-            sleep_notices: Arc::new(|| Some(0)),
+            sleep_notices: Arc::new(|| {
+                Some(SleepNotices {
+                    generation: 0,
+                    count: 0,
+                })
+            }),
             last: Arc::new(Mutex::new(None)),
         };
         let _pending = match worker.step() {
@@ -1145,7 +1164,12 @@ mod tests {
             explicit_threshold_s: None,
             work: Arc::new(|_now| Work::default()),
             admission: Arc::new(Mutex::new(())),
-            sleep_notices: Arc::new(|| Some(0)),
+            sleep_notices: Arc::new(|| {
+                Some(SleepNotices {
+                    generation: 0,
+                    count: 0,
+                })
+            }),
             last: Arc::new(Mutex::new(None)),
         };
         let _pending = match worker.step() {
@@ -1160,6 +1184,38 @@ mod tests {
         assert_eq!(power.fire_due(), None);
         assert_eq!(performed.load(Ordering::SeqCst), 0);
         assert_eq!(power.pending(), None);
+    }
+
+    #[test]
+    fn a_notice_subscription_replaced_between_samples_ends_the_hand_back() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
+
+        // The stream is lost, a short sleep happens during the outage, and
+        // another status or power call replaces the subscription before the
+        // next sample. The count looks unchanged; the generation does not.
+        fixture.replace_notice_subscription();
+        fixture.clock.sleep(30_000);
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Cancel(Reason::MachineSlept)
+        ));
+        assert!(fixture.power.cancel_if(pending));
+        assert_eq!(fixture.performed(), 0);
+    }
+
+    #[test]
+    fn a_replaced_notice_subscription_withdraws_the_sleep_at_the_deadline() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let _pending = fixture.schedule();
+
+        // Loss and reconnection both happen after the last sample, with a
+        // short sleep across the deadline; the last check must see the break.
+        fixture.replace_notice_subscription();
+        fixture.clock.sleep(u64::from(HANDBACK_COUNTDOWN_S) * 1000);
+        assert_eq!(fixture.power.fire_due(), None);
+        assert_eq!(fixture.performed(), 0, "logind was never asked to sleep");
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]
