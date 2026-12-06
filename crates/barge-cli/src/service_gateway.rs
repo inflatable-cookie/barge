@@ -26,12 +26,19 @@ struct RegisteredRoute {
     _lock: File,
 }
 
+#[derive(Debug)]
+struct CleanupRoute {
+    name: String,
+    _lock: File,
+}
+
 /// Active gateway registrations owned by a running service forward.
 #[derive(Debug)]
 pub(crate) struct GatewaySession {
     client: Client,
     owner: Owner,
     routes: Vec<RegisteredRoute>,
+    cleanup_only: Vec<CleanupRoute>,
     lease: Duration,
 }
 
@@ -104,6 +111,7 @@ impl GatewaySession {
 
         let owner = Owner::new("barge", service_id);
         let mut registered = Vec::new();
+        let mut cleanup_only = Vec::new();
         for (port, route_name) in ports.iter_mut().zip(route_names) {
             if collided.contains_key(&route_name) {
                 continue;
@@ -138,12 +146,36 @@ impl GatewaySession {
                         _lock: lock,
                     });
                 }
+                Err(error) if is_ambiguous_register_error(&error) => {
+                    match reconcile_route(&mut client, &route_name, &owner, &upstream).await {
+                        Reconciled::Committed => {
+                            port.url = Some(https_url(&route_name, https_port));
+                            registered.push(RegisteredRoute {
+                                name: route_name,
+                                upstream,
+                                _lock: lock,
+                            });
+                        }
+                        Reconciled::NotCommitted => {
+                            eprintln!("barge: {error}");
+                        }
+                        Reconciled::Unknown => {
+                            eprintln!("barge: {error}");
+                            if !try_unregister(&mut client, &route_name, &owner).await {
+                                cleanup_only.push(CleanupRoute {
+                                    name: route_name,
+                                    _lock: lock,
+                                });
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     eprintln!("barge: {error}");
                 }
             }
         }
-        if registered.is_empty() {
+        if registered.is_empty() && cleanup_only.is_empty() {
             return (ports, None);
         }
         (
@@ -152,6 +184,7 @@ impl GatewaySession {
                 client,
                 owner,
                 routes: registered,
+                cleanup_only,
                 lease,
             }),
         )
@@ -214,16 +247,56 @@ impl GatewaySession {
     /// Remove every registered route on exit.
     pub(crate) async fn unregister_all(mut self) {
         for route in &self.routes {
-            match self.client.unregister(&route.name, &self.owner).await {
-                Ok(_) | Err(GatewayError::NotFound(_)) => {}
-                Err(error) if is_no_host(&error) => {}
-                Err(error) => {
-                    eprintln!(
-                        "barge: could not remove gateway route {}: {error}",
-                        route.name
-                    );
-                }
+            try_unregister(&mut self.client, &route.name, &self.owner).await;
+        }
+        for route in &self.cleanup_only {
+            try_unregister(&mut self.client, &route.name, &self.owner).await;
+        }
+    }
+}
+
+enum Reconciled {
+    Committed,
+    NotCommitted,
+    Unknown,
+}
+
+fn is_ambiguous_register_error(error: &GatewayError) -> bool {
+    matches!(
+        error,
+        GatewayError::Io(_) | GatewayError::Protocol(_) | GatewayError::Remote(_)
+    )
+}
+
+async fn reconcile_route(
+    client: &mut Client,
+    route_name: &str,
+    owner: &Owner,
+    upstream: &str,
+) -> Reconciled {
+    match client.list().await {
+        Ok(entries) => {
+            if entries.iter().any(|entry| {
+                entry.route.name == route_name
+                    && entry.route.owner == *owner
+                    && entry.route.upstream.as_deref() == Some(upstream)
+            }) {
+                Reconciled::Committed
+            } else {
+                Reconciled::NotCommitted
             }
+        }
+        Err(_) => Reconciled::Unknown,
+    }
+}
+
+async fn try_unregister(client: &mut Client, name: &str, owner: &Owner) -> bool {
+    match client.unregister(name, owner).await {
+        Ok(_) | Err(GatewayError::NotFound(_)) => true,
+        Err(error) if is_no_host(&error) => true,
+        Err(error) => {
+            eprintln!("barge: could not remove gateway route {name}: {error}");
+            false
         }
     }
 }
@@ -1036,6 +1109,9 @@ mod tests {
     #[derive(Default)]
     struct ProxyControl {
         hold_renew: AtomicBool,
+        drop_register_reply: AtomicBool,
+        fail_register_after_commit: AtomicBool,
+        fail_list_and_first_unregister: AtomicBool,
         renew_in_flight: Notify,
         failed_register: Notify,
         unregister_count: std::sync::atomic::AtomicUsize,
@@ -1077,9 +1153,40 @@ mod tests {
                         let is_renew = text.contains("\"op\":\"renew\"");
                         let is_register = text.contains("\"op\":\"register\"");
                         let is_unregister = text.contains("\"op\":\"unregister\"");
+                        let is_list = text.contains("\"op\":\"list\"");
                         if is_renew && ctrl.hold_renew.load(Ordering::SeqCst) {
                             ctrl.renew_in_flight.notify_one();
                             std::future::pending::<()>().await;
+                        }
+                        if is_list
+                            && !ctrl.drop_register_reply.load(Ordering::SeqCst)
+                            && ctrl.fail_list_and_first_unregister.load(Ordering::SeqCst)
+                        {
+                            let failed = serde_json::json!({
+                                "Err": {
+                                    "kind": "failed",
+                                    "message": "simulated reconcile list failure"
+                                }
+                            });
+                            let _ = write_frame(&mut client, &serde_json::to_vec(&failed).unwrap())
+                                .await;
+                            continue;
+                        }
+                        if is_unregister
+                            && !ctrl.drop_register_reply.load(Ordering::SeqCst)
+                            && ctrl
+                                .fail_list_and_first_unregister
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            let failed = serde_json::json!({
+                                "Err": {
+                                    "kind": "failed",
+                                    "message": "simulated initial cleanup failure"
+                                }
+                            });
+                            let _ = write_frame(&mut client, &serde_json::to_vec(&failed).unwrap())
+                                .await;
+                            continue;
                         }
                         if write_frame(&mut upstream, &frame).await.is_err() {
                             break;
@@ -1087,6 +1194,25 @@ mod tests {
                         let Some(reply) = read_frame(&mut upstream).await else {
                             break;
                         };
+                        if is_register && ctrl.drop_register_reply.swap(false, Ordering::SeqCst) {
+                            // Registration committed on upstream; drop reply and close socket.
+                            break;
+                        }
+                        if is_register
+                            && ctrl
+                                .fail_register_after_commit
+                                .swap(false, Ordering::SeqCst)
+                        {
+                            let failed = serde_json::json!({
+                                "Err": {
+                                    "kind": "failed",
+                                    "message": "simulated post-commit dir sync error"
+                                }
+                            });
+                            let _ = write_frame(&mut client, &serde_json::to_vec(&failed).unwrap())
+                                .await;
+                            continue;
+                        }
                         if is_unregister {
                             ctrl.unregister_count.fetch_add(1, Ordering::SeqCst);
                         }
@@ -1146,27 +1272,30 @@ mod tests {
         let stop = Arc::new(Notify::new());
         let stop_wait = Arc::clone(&stop);
         let link = daemon.link();
-        let runner = tokio::spawn(async move {
-            run_forward_async(
-                link,
-                "bazzite",
-                status,
-                None,
-                bindings,
-                false,
-                false,
-                Some(&proxy_sock),
-                Duration::from_secs(20),
-                |_id, ports| {
-                    let _ = ready_tx.send(ports.to_vec());
-                    Ok(())
-                },
-                async move {
-                    stop_wait.notified().await;
-                    crate::Error::refused("service forward interrupted")
-                },
-            )
-            .await
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(20),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
         });
 
         let published = ready_rx.await.unwrap();
@@ -1454,27 +1583,30 @@ mod tests {
         let stop = Arc::new(Notify::new());
         let stop_wait = Arc::clone(&stop);
         let link = daemon.link();
-        let runner = tokio::spawn(async move {
-            run_forward_async(
-                link,
-                "bazzite",
-                status,
-                None,
-                bindings,
-                false,
-                false,
-                Some(&proxy_sock),
-                Duration::from_secs(20),
-                |_id, ports| {
-                    let _ = ready_tx.send(ports.to_vec());
-                    Ok(())
-                },
-                async move {
-                    stop_wait.notified().await;
-                    crate::Error::refused("service forward interrupted")
-                },
-            )
-            .await
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(20),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
         });
 
         let published = ready_rx.await.unwrap();
@@ -1511,6 +1643,243 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+
+        stop.notify_one();
+        let _ = runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        proxy.abort();
+        gateway.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_register_reply_reconciles_committed_route_renews_and_cleans_up() {
+        let clock = FakeClock::new();
+        let start_ms = clock.millis();
+        let gateway = PrivateGateway::start(vec!["test"], Some(clock.clone())).await;
+        let https_port = gateway.endpoints.https.port();
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-lost-reply-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            drop_register_reply: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy = start_control_proxy(
+            gateway.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-lost-reply", Some("app"), &["http"]);
+        let status = daemon.status("svc-lost-reply", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(20),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert_eq!(
+            published[0].url.as_deref(),
+            Some(format!("https://app.bazzite.test:{https_port}").as_str())
+        );
+        // Lock must remain held after reconciling the lost reply.
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        let mut client = gateway.client().await;
+        let routes = client.list().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].expires_at_ms, Some(start_ms + 20_000));
+
+        // Half-TTL renewal must still fire for the reconciled route.
+        clock.advance(Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        loop {
+            let routes = client.list().await.unwrap();
+            if routes[0].expires_at_ms == Some(start_ms + 30_000) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        stop.notify_one();
+        let _ = runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        proxy.abort();
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn post_commit_register_error_reconciles_committed_route_and_cleans_up() {
+        let gateway = PrivateGateway::start(vec!["test"], None).await;
+        let https_port = gateway.endpoints.https.port();
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-post-commit-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            fail_register_after_commit: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy = start_control_proxy(
+            gateway.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-post-commit", Some("app"), &["http"]);
+        let status = daemon.status("svc-post-commit", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(60),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
+        });
+
+        let published = ready_rx.await.unwrap();
+        assert_eq!(
+            published[0].url.as_deref(),
+            Some(format!("https://app.bazzite.test:{https_port}").as_str())
+        );
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        let mut client = gateway.client().await;
+        assert_eq!(client.list().await.unwrap().len(), 1);
+
+        stop.notify_one();
+        let _ = runner.await.unwrap();
+        assert!(client.list().await.unwrap().is_empty());
+
+        proxy.abort();
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unreconciled_ambiguous_register_retains_lock_and_cleans_up_on_exit() {
+        let gateway = PrivateGateway::start(vec!["test"], None).await;
+        let proxy_dir = tempfile::Builder::new()
+            .prefix("barge-unreconciled-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let proxy_sock = proxy_dir.path().join("control.sock");
+        let ctrl = Arc::new(ProxyControl {
+            drop_register_reply: AtomicBool::new(true),
+            fail_list_and_first_unregister: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let proxy = start_control_proxy(
+            gateway.endpoints.control.clone(),
+            proxy_sock.clone(),
+            Arc::clone(&ctrl),
+        )
+        .await;
+
+        let daemon = StubServiceDaemon::start("svc-unknown", Some("app"), &["http"]);
+        let status = daemon.status("svc-unknown", Some("app"), &["http"]);
+        let bindings = vec![("http".to_owned(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))];
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let stop = Arc::new(Notify::new());
+        let stop_wait = Arc::clone(&stop);
+        let link = daemon.link();
+        let runner = tokio::spawn({
+            let proxy_sock = proxy_sock.clone();
+            async move {
+                run_forward_async(
+                    link,
+                    "bazzite",
+                    status,
+                    None,
+                    bindings,
+                    false,
+                    false,
+                    Some(&proxy_sock),
+                    Duration::from_secs(60),
+                    |_id, ports| {
+                        let _ = ready_tx.send(ports.to_vec());
+                        Ok(())
+                    },
+                    async move {
+                        stop_wait.notified().await;
+                        crate::Error::refused("service forward interrupted")
+                    },
+                )
+                .await
+            }
+        });
+
+        let published = ready_rx.await.unwrap();
+        // Reconciliation failed, so no HTTPS URL is advertised, but the lock and
+        // exit cleanup keep ownership until the forward exits.
+        assert_eq!(published[0].url, None);
+        assert!(acquire_route_lock(&proxy_sock, "app.bazzite.test")
+            .unwrap()
+            .is_none());
+
+        let mut client = gateway.client().await;
+        assert_eq!(client.list().await.unwrap().len(), 1);
 
         stop.notify_one();
         let _ = runner.await.unwrap();
