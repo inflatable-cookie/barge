@@ -43,6 +43,14 @@ is explicit and checks for an existing Effigy job, conflicting listeners and
 foreign configuration before changing the machine. Barge keeps its own
 mkcert CA in account state and configures trust as the host user.
 
+Uninstall removes the services and managed files before asking mkcert to
+remove CA trust. If macOS refuses the trust change, the command exits
+nonzero, identifies the CA certificate, and prints a retry command for the
+installing user's desktop session. The installation receipt stays available
+for that retry. The macOS SSH validation covered service and file removal.
+Removing the VM fixture's CA trust is deferred because macOS requires
+interactive authorization.
+
 The library can plan, verify and remove macOS per-suffix resolver files and
 the Linux systemd-resolved drop-in. Both accept names such as `test` and
 `dev.example.com`. The plan lists the files and resolver service commands,

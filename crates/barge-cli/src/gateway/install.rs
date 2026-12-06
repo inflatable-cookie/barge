@@ -208,6 +208,44 @@ impl Plan {
         }
         self.resolver.verify().map_err(refusal)
     }
+
+    fn uninstall(
+        &self,
+        layout: &Layout,
+        installed: &Installation,
+        mut execute: impl FnMut(&Step) -> Result<()>,
+    ) -> Result<()> {
+        self.apply(|step| {
+            execute(step).map_err(|error| {
+                if cfg!(target_os = "macos") && matches!(step, Step::Trust { install: false, .. }) {
+                    macos_untrust_error(layout, installed, error)
+                } else {
+                    error
+                }
+            })
+        })?;
+        fs::remove_file(layout.receipt()).map_err(io_error)
+    }
+}
+
+fn macos_untrust_error(layout: &Layout, installed: &Installation, error: Error) -> Error {
+    let Some(state_dir) = layout.state.parent() else {
+        return error;
+    };
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    Error::new(
+        error.kind(),
+        format!(
+            "Could not remove trust for the Barge gateway CA at {}. It may still be trusted.\n\
+             {}\n\
+             To finish, run this command from a macOS desktop session as the account that installed the gateway.\n\
+             BARGE_STATE_DIR={} {} gateway uninstall",
+            layout.state.join("ca/rootCA.pem").display(),
+            error.message(),
+            quote(state_dir),
+            quote(&installed.executable),
+        ),
+    )
 }
 
 #[derive(Debug)]
@@ -372,8 +410,8 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
     if install && receipt.is_none() {
         write_receipt(&layout, &current)?;
     }
-    plan.apply(elevate::execute)?;
     if install {
+        plan.apply(elevate::execute)?;
         let ready = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(status) = installed_status(&paths.control, true).await? {
@@ -393,7 +431,7 @@ pub(super) async fn run(install: bool, dry_run: bool, high_ports: bool, json: bo
         }).await.map_err(|_| Error::refused("the installed gateway did not start; check the user service logs and retry install"))?;
         ready?;
     } else {
-        fs::remove_file(layout.receipt()).map_err(io_error)?;
+        plan.uninstall(&layout, &current, elevate::execute)?;
     }
     if json {
         show(install, dry_run, json, &steps)?;
@@ -556,10 +594,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = Layout {
             root: tmp.path().join("system"),
-            state: tmp.path().join("state/gateway"),
+            state: tmp.path().join("owner's state/gateway"),
         };
         let installation = Installation {
-            executable: tmp.path().join("bin/barge"),
+            executable: tmp.path().join("owner's bin/barge"),
             mkcert: tmp.path().join("bin/mkcert"),
             service_dir: tmp.path().join("user-services"),
             uid: 1000,
@@ -605,6 +643,10 @@ mod tests {
             .files()
             .iter()
             .all(|file| file.present().unwrap()));
+        let cert = layout.state.join("ca/rootCA.pem");
+        fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        fs::write(&cert, "fixture CA").unwrap();
+        write_receipt(&layout, &installation).unwrap();
         #[cfg(target_os = "macos")]
         let socket = {
             let path = layout.system(barge_gateway::bind_broker::SOCKET_PATH);
@@ -616,7 +658,48 @@ mod tests {
         };
         let uninstall =
             Plan::new(&layout, &installation, false, platform::Jobs::default()).unwrap();
-        uninstall.apply(&mut fake).unwrap();
+        #[cfg(target_os = "macos")]
+        let uninstall = {
+            let denied = "The authorization was denied since no user interaction was possible.";
+            let error = uninstall
+                .uninstall(&layout, &installation, |step| {
+                    if matches!(step, Step::Trust { install: false, .. }) {
+                        return Err(io_error(io::Error::other(denied)));
+                    }
+                    fake(step)
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), barge::ErrorKind::Io);
+            assert!(error.message().contains(denied));
+            assert!(error.message().contains(cert.to_str().unwrap()));
+            assert!(error.message().contains("macOS desktop session"));
+            let base = tmp.path().to_string_lossy().replace('\'', "'\\''");
+            assert!(error.message().ends_with(&format!(
+                "BARGE_STATE_DIR='{base}/owner'\\''s state' '{base}/owner'\\''s bin/barge' gateway uninstall"
+            )));
+            assert_eq!(read_receipt(&layout).unwrap(), Some(installation.clone()));
+            assert!(!socket.exists());
+            assert!(!service.present().unwrap());
+            assert!(uninstall
+                .resolver
+                .files()
+                .iter()
+                .all(|file| !file.path.exists()));
+            assert!(!layout
+                .system(barge_gateway::bind_broker::PLIST_PATH)
+                .exists());
+            assert!(!layout.system(platform::PAYLOAD_DIR).join("barge").exists());
+            Plan::new(&layout, &installation, false, platform::Jobs::default()).unwrap()
+        };
+        let mut trust_removed = false;
+        uninstall
+            .uninstall(&layout, &installation, |step| {
+                trust_removed |= matches!(step, Step::Trust { install: false, .. });
+                fake(step)
+            })
+            .unwrap();
+        assert!(trust_removed);
+        assert_eq!(read_receipt(&layout).unwrap(), None);
         #[cfg(target_os = "macos")]
         assert!(!socket.exists());
         assert!(!service.present().unwrap());
