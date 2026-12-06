@@ -291,7 +291,11 @@ tmpfiles, sudoers) still need the owner's password.
 - **Desktop idle suspend.** GNOME suspends the PC after its own idle delay
   (15 minutes by default on Bazzite). `barged` blocks that only while a run
   holds its sleep lock, so check the polkit rule above if the PC sleeps during
-  runs.
+  runs. When the last keep-awake lock drops, `barged` hands idle suspend back
+  to the desktop: it suspends the machine itself once the desk has been idle
+  for `power.idle_suspend_after_s` (default 900 seconds; 0 leaves suspend to
+  the desktop). See
+  [keeping awake](knowledge/machines.md#remote-runs) for the conditions.
 
 ##### Desktop presence on managed Linux
 

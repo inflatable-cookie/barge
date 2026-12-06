@@ -55,6 +55,16 @@ pub trait PowerBackend: Send + Sync + 'static {
     /// the daemon itself while a run is active, so they never rely on this lock.
     fn inhibit_idle_sleep(&self, why: &str) -> Result<IdleInhibitor>;
 
+    /// Whether another application holds a blocking `sleep` or `idle` inhibitor,
+    /// which keeps the machine awake in its own right. `None` when this build
+    /// cannot ask (no logind); an error when it could not be read, which the
+    /// idle hand-back treats as inhibited. barged's own `barged` locks and
+    /// `delay`-mode inhibitors never count (docs/knowledge/machines.md,
+    /// "Keeping awake").
+    fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        None
+    }
+
     /// Whether a seated graphical session is active, unlocked and not idle.
     /// Returns `None` when session state cannot be determined (non-Linux or
     /// unreachable logind).
@@ -462,6 +472,12 @@ impl PowerController {
         self.backend.inhibit_idle_sleep(why)
     }
 
+    /// Whether another application holds a blocking sleep or idle inhibitor.
+    /// See [`PowerBackend::foreign_sleep_block`].
+    pub fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        self.backend.foreign_sleep_block()
+    }
+
     /// Whether a seated graphical session is active, unlocked and not idle.
     pub fn user_active(&self) -> Option<bool> {
         self.backend.user_activity().user_active
@@ -865,6 +881,28 @@ impl PowerTransition for LogindTransition {
     }
 }
 
+/// One row of logind's `ListInhibitors`: what, who, why, mode, the owner's UID
+/// and its PID.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+type InhibitorRow = (String, String, String, String, u32, u32);
+
+/// Whether `rows` from logind's `ListInhibitors` include a blocking `sleep` or
+/// `idle` inhibitor that is not barged's own.
+///
+/// `delay`-mode inhibitors only postpone a sleep their holder was asked for,
+/// and the `barged` rows are the locks this daemon is about to release, so
+/// neither counts.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn has_foreign_block_inhibitor(rows: &[InhibitorRow]) -> bool {
+    rows.iter().any(|(what, who, _why, mode, _uid, _pid)| {
+        mode == "block"
+            && who != "barged"
+            && what
+                .split(':')
+                .any(|kind| kind == "sleep" || kind == "idle")
+    })
+}
+
 /// Linux's power backend: logind over the system bus.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -949,6 +987,31 @@ impl PowerBackend for Logind {
                 .map_err(|error| Error::new(format!("logind sent no lock descriptor: {error}")))?;
             Ok(IdleInhibitor::new(lock))
         })
+    }
+
+    fn foreign_sleep_block(&self) -> Option<Result<bool>> {
+        Some(futures_lite::future::block_on(async {
+            let connection = zbus::Connection::system()
+                .await
+                .map_err(|error| Error::new(format!("cannot reach the system D-Bus: {error}")))?;
+            let reply = connection
+                .call_method(
+                    Some("org.freedesktop.login1"),
+                    "/org/freedesktop/login1",
+                    Some(LOGIND_MANAGER),
+                    "ListInhibitors",
+                    &(),
+                )
+                .await
+                .map_err(|error| {
+                    Error::new(format!("logind refused to list inhibitors: {error}"))
+                })?;
+            let rows: Vec<InhibitorRow> = reply
+                .body()
+                .deserialize()
+                .map_err(|error| Error::new(format!("logind sent no inhibitor list: {error}")))?;
+            Ok(has_foreign_block_inhibitor(&rows))
+        }))
     }
 
     fn user_active(&self) -> Option<bool> {
@@ -1543,6 +1606,47 @@ mod tests {
         controller.wait_for_change();
         assert_eq!(controller.fire_due(), None);
         assert!(backend.called().is_empty());
+    }
+
+    #[test]
+    fn only_foreign_block_sleep_or_idle_inhibitors_count() {
+        let row = |what: &str, who: &str, mode: &str| {
+            (
+                what.to_string(),
+                who.to_string(),
+                "why".to_string(),
+                mode.to_string(),
+                1000,
+                42,
+            )
+        };
+        assert!(!has_foreign_block_inhibitor(&[]));
+        // barged's own locks are the ones about to be released.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "sleep:idle",
+            "barged",
+            "block"
+        )]));
+        // A delay inhibitor only postpones a sleep its holder asked for.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "sleep:idle",
+            "player",
+            "delay"
+        )]));
+        // Shutdown-only and handle-power-key inhibitors are unrelated.
+        assert!(!has_foreign_block_inhibitor(&[row(
+            "shutdown", "updater", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[row(
+            "idle", "streamer", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[row(
+            "sleep", "game", "block"
+        )]));
+        assert!(has_foreign_block_inhibitor(&[
+            row("sleep:idle", "barged", "block"),
+            row("idle", "game", "block")
+        ]));
     }
 
     /// Accepts every action, and reports the same end for each one.

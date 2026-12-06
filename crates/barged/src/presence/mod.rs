@@ -157,6 +157,20 @@ pub enum PresenceEvent {
     Stop,
 }
 
+/// What a desktop presence file says about the desk.
+///
+/// Distinct from [`UserActivity`] because the idle hand-back needs both the
+/// classification and, when the desk is idle, the moment it became idle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskReading {
+    /// A fresh presence file reports someone at the desk.
+    Active,
+    /// Every fresh presence file is idle or locked, since this moment.
+    Idle { since_unix_ms: u64 },
+    /// No usable presence file: missing, stale or unreadable.
+    Unknown,
+}
+
 /// Read all `<user>.json` files in `dir` and classify `user_active`.
 ///
 /// Any fresh file with `state == "active"` yields `Some(true)` with
@@ -165,19 +179,62 @@ pub enum PresenceEvent {
 /// `Some(false)` with `UserActivitySource::PresenceFile`. Missing directories,
 /// empty directories, and stale-only directories return `Unknown`.
 pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserActivity {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return UserActivity::unknown(),
+    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
+        return UserActivity::unknown();
     };
-    let max_age_ms = max_age_s.saturating_mul(1000);
-    let mut saw_fresh_inactive = false;
-    let mut saw_unreadable = false;
-
-    for entry in entries {
-        let Ok(entry) = entry else {
-            saw_unreadable = true;
-            continue;
+    if documents
+        .iter()
+        .any(|doc| doc.state == PresenceState::Active)
+    {
+        return UserActivity {
+            user_active: Some(true),
+            source: UserActivitySource::PresenceFile,
         };
+    }
+    if documents.is_empty() {
+        UserActivity::unknown()
+    } else {
+        UserActivity {
+            user_active: Some(false),
+            source: UserActivitySource::PresenceFile,
+        }
+    }
+}
+
+/// Read the desk reading from every fresh `<user>.json` file in `dir`.
+///
+/// An active file means someone is at the desk. Otherwise the desk is idle
+/// since the latest transition among the fresh files, so a user who has only
+/// just gone idle still restarts the wait. Missing, empty and stale-only
+/// directories return `Unknown`, which never counts as idle.
+pub fn read_presence_desk(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> DeskReading {
+    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
+        return DeskReading::Unknown;
+    };
+    if documents
+        .iter()
+        .any(|doc| doc.state == PresenceState::Active)
+    {
+        return DeskReading::Active;
+    }
+    match documents.iter().map(|doc| doc.since_unix_ms).max() {
+        Some(since_unix_ms) => DeskReading::Idle { since_unix_ms },
+        None => DeskReading::Unknown,
+    }
+}
+
+/// Fresh presence documents in `dir`, or `None` when the directory or one of
+/// its presence files could not be read.
+fn fresh_presence_documents(
+    dir: &Path,
+    now_unix_ms: u64,
+    max_age_s: u64,
+) -> Option<Vec<PresenceDocument>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let max_age_ms = max_age_s.saturating_mul(1000);
+    let mut documents = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -185,46 +242,16 @@ pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserAc
         if name.starts_with('.') || !name.ends_with(".json") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            saw_unreadable = true;
-            continue;
-        };
-        if !file_type.is_file() {
+        if !entry.file_type().ok()?.is_file() {
             continue;
         }
-        match read_presence_file(&entry.path()) {
-            Ok(doc) => {
-                if now_unix_ms.saturating_sub(doc.refreshed_at_unix_ms) > max_age_ms {
-                    continue;
-                }
-                match doc.state {
-                    PresenceState::Active => {
-                        return UserActivity {
-                            user_active: Some(true),
-                            source: UserActivitySource::PresenceFile,
-                        };
-                    }
-                    PresenceState::Idle | PresenceState::Locked => {
-                        saw_fresh_inactive = true;
-                    }
-                }
-            }
-            Err(_) => {
-                saw_unreadable = true;
-            }
+        let doc = read_presence_file(&entry.path()).ok()?;
+        if now_unix_ms.saturating_sub(doc.refreshed_at_unix_ms) > max_age_ms {
+            continue;
         }
+        documents.push(doc);
     }
-
-    if saw_unreadable {
-        UserActivity::unknown()
-    } else if saw_fresh_inactive {
-        UserActivity {
-            user_active: Some(false),
-            source: UserActivitySource::PresenceFile,
-        }
-    } else {
-        UserActivity::unknown()
-    }
+    Some(documents)
 }
 
 fn read_presence_file(path: &Path) -> Result<PresenceDocument> {

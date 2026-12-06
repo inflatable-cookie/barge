@@ -38,6 +38,12 @@ pub const DEFAULT_RUN_MAX_SEED_BYTES: u64 = 512 << 20;
 pub const DEFAULT_KEEP_AWAKE_AFTER_S: u64 = 10 * 60;
 /// Maximum configured linger after the last remote run (1 hour).
 pub const MAX_KEEP_AWAKE_AFTER_S: u64 = 60 * 60;
+/// Default idle time before the daemon hands idle suspend back to the desktop
+/// after its last keep-awake lock drops (15 minutes, matching the default
+/// desktop idle delay on Bazzite).
+pub const DEFAULT_IDLE_SUSPEND_AFTER_S: u64 = 15 * 60;
+/// Maximum configured idle time before the hand-back (24 hours).
+pub const MAX_IDLE_SUSPEND_AFTER_S: u64 = 24 * 60 * 60;
 /// Default cap on total bytes fetched for git submodules in one run (2 GiB).
 pub const DEFAULT_RUN_MAX_SUBMODULE_BYTES: u64 = 2 << 30;
 /// GitHub hosts whose SSH dependency URLs are rewritten to HTTPS for runs.
@@ -123,12 +129,27 @@ pub struct PowerConfig {
     /// Defaults to 600; zero disables the linger, and the maximum is 3600.
     #[serde(default = "default_keep_awake_after_s")]
     pub keep_awake_after_s: u64,
+    /// Seconds the desk must be idle before `barged` suspends the machine
+    /// itself once its last keep-awake lock drops. Absent follows
+    /// [`DEFAULT_IDLE_SUSPEND_AFTER_S`]; zero disables the hand-back, and the
+    /// maximum is 86400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_suspend_after_s: Option<u64>,
+}
+
+impl PowerConfig {
+    /// The idle time the hand-back waits for, with the default applied.
+    pub fn idle_suspend_after_s(&self) -> u64 {
+        self.idle_suspend_after_s
+            .unwrap_or(DEFAULT_IDLE_SUSPEND_AFTER_S)
+    }
 }
 
 impl Default for PowerConfig {
     fn default() -> Self {
         Self {
             keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
+            idle_suspend_after_s: None,
         }
     }
 }
@@ -406,6 +427,13 @@ impl Config {
             return Err(Error::new(format!(
                 "power.keep_awake_after_s must be 0-{MAX_KEEP_AWAKE_AFTER_S} seconds"
             )));
+        }
+        if let Some(seconds) = self.power.idle_suspend_after_s {
+            if seconds > MAX_IDLE_SUSPEND_AFTER_S {
+                return Err(Error::new(format!(
+                    "power.idle_suspend_after_s must be 0-{MAX_IDLE_SUSPEND_AFTER_S} seconds"
+                )));
+            }
         }
         if self.runs.enabled
             && self
@@ -950,6 +978,29 @@ mod tests {
             assert_eq!(result.is_ok(), accepted, "keep_awake_after_s={seconds}");
             if let Ok(config) = result {
                 assert_eq!(config.power.keep_awake_after_s, seconds);
+            }
+        }
+    }
+
+    #[test]
+    fn idle_suspend_after_defaults_to_fifteen_minutes_and_caps_at_a_day() {
+        let minimal = br#"{"listen":"192.0.2.20:9777","mode":"lan"}"#;
+        assert_eq!(
+            Config::parse(minimal).unwrap().power.idle_suspend_after_s(),
+            DEFAULT_IDLE_SUSPEND_AFTER_S
+        );
+
+        for (seconds, accepted) in [(0, true), (900, true), (86_400, true), (86_401, false)] {
+            let document = serde_json::json!({
+                "listen": "192.0.2.20:9777",
+                "mode": "lan",
+                "power": {"idle_suspend_after_s": seconds}
+            });
+            let result = Config::parse(&serde_json::to_vec(&document).unwrap());
+            assert_eq!(result.is_ok(), accepted, "idle_suspend_after_s={seconds}");
+            if let Ok(config) = result {
+                assert_eq!(config.power.idle_suspend_after_s, Some(seconds));
+                assert_eq!(config.power.idle_suspend_after_s(), seconds);
             }
         }
     }

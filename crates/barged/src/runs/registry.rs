@@ -622,6 +622,21 @@ impl RunRegistry {
             .count()
     }
 
+    /// Unfinished runs and service runs, counted apart.
+    pub(crate) fn awake_counts(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        let mut runs = 0;
+        let mut services = 0;
+        for handle in state.runs.values().filter(|handle| !handle.is_finished()) {
+            if handle.service().is_some() {
+                services += 1;
+            } else {
+                runs += 1;
+            }
+        }
+        (runs, services)
+    }
+
     /// Signal cancellation on every active run and return how many were active.
     pub(crate) fn cancel_all(&self) -> usize {
         let handles: Vec<Arc<RunHandle>> = lock(&self.state).runs.values().cloned().collect();

@@ -31,6 +31,7 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 
 use crate::config::{PresenceConfig, Serving, TailnetListen};
+use crate::idle_suspend::{Handback, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
@@ -187,7 +188,14 @@ pub struct Daemon {
     offloop_in_flight: Arc<AtomicUsize>,
     load_probe: Arc<dyn LoadProbe>,
     load_cache: Mutex<Option<CachedLoad>>,
-    presence: Mutex<PresenceControls>,
+    presence: Arc<Mutex<PresenceControls>>,
+    /// Desktop presence files the idle hand-back reads. The load sample keeps
+    /// its own copy through its probe.
+    presence_config: Option<PresenceConfig>,
+    /// `power.idle_suspend_after_s`, with its default applied.
+    idle_suspend_after_s: u64,
+    /// The running idle hand-back, when this build started one.
+    idle_suspend: Mutex<Option<Handback>>,
 }
 
 /// RAII counter guard for concurrent off-loop upload/have handlers.
@@ -499,7 +507,10 @@ impl Daemon {
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
             load_probe,
             load_cache: Mutex::new(None),
-            presence: Mutex::default(),
+            presence: Arc::new(Mutex::new(PresenceControls::default())),
+            presence_config: config.resolved_presence(),
+            idle_suspend_after_s: config.power.idle_suspend_after_s(),
+            idle_suspend: Mutex::new(None),
         };
         daemon.tailnet = tailnet_listen.map(|listen| {
             Mutex::new(TailnetSide::new(
@@ -684,8 +695,58 @@ impl Daemon {
                 std::thread::sleep(ACCEPT_POLL);
             }
         }
+        self.stop_idle_suspend();
         self.runs.shutdown(RUN_SHUTDOWN_WAIT);
         Ok(())
+    }
+
+    /// Start handing idle suspend back to the desktop when the last keep-awake
+    /// lock drops.
+    ///
+    /// Does nothing when the hand-back is disabled
+    /// (`power.idle_suspend_after_s` is 0), when no component holds keep-awake
+    /// locks, or when this build cannot perform power actions, such as macOS.
+    /// There barged takes no idle-sleep assertion, so the desktop keeps its own
+    /// idle behavior and there is nothing to hand back.
+    pub fn start_idle_suspend(&self) {
+        if !self.runs.keeps_awake() || self.idle_suspend_after_s == 0 {
+            return;
+        }
+        let runs = Arc::clone(&self.runs);
+        let presence = Arc::clone(&self.presence);
+        let work = Arc::new(move |now_unix_ms: u64| {
+            let (runs, services) = runs.awake_work();
+            let mut controls = lock(&presence);
+            controls
+                .holds
+                .retain(|_, hold| hold.until_unix_ms > now_unix_ms);
+            Work {
+                runs,
+                services,
+                presence_holds: controls.holds.len(),
+            }
+        });
+        let Some(handback) = Handback::start(
+            Arc::clone(&self.clock),
+            self.controller.clone(),
+            self.presence_config.clone(),
+            self.idle_suspend_after_s,
+            work,
+        ) else {
+            return;
+        };
+        self.runs.on_lock_release(handback.release_notifier());
+        let previous = lock(&self.idle_suspend).replace(handback);
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+    }
+
+    /// Stop the idle-suspend hand-back. It never suspends after this returns.
+    pub fn stop_idle_suspend(&self) {
+        if let Some(handback) = lock(&self.idle_suspend).take() {
+            handback.stop();
+        }
     }
 
     /// Let the tailnet side bind, rebind or retry if its time has come.

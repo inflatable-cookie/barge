@@ -3,6 +3,6 @@
   "allowed_nodes": ["laptop.example.ts.net"],
   "tailscale_socket": "/var/run/tailscale/tailscaled.sock",
   "labels": [],
-  "power": {"keep_awake_after_s": 600},
+  "power": {"keep_awake_after_s": 600, "idle_suspend_after_s": 900},
   "runs": {"enabled": false, "log_retention_s": 604800, "outputs_max_bytes": 1073741824, "max_seed_bytes": 536870912, "max_submodule_bytes": 2147483648, "git_https_rewrite": true, "git_https_rewrite_hosts": ["github.com"], "env": {}}
 }

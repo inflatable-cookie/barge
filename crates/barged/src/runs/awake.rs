@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use crate::{Clock, IdleInhibitor, PowerController};
 
+/// Told whenever the last keep-awake lock is released, so the daemon can hand
+/// idle suspend back to the desktop.
+type ReleaseHook = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct RunAwake {
     inner: Arc<Inner>,
 }
@@ -16,6 +20,7 @@ struct Inner {
     power: PowerController,
     state: Mutex<State>,
     changed: Condvar,
+    release: Mutex<Option<ReleaseHook>>,
 }
 
 #[derive(Default)]
@@ -45,8 +50,19 @@ impl RunAwake {
                 power,
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
+                release: Mutex::new(None),
             }),
         }
+    }
+
+    /// Tell `hook` whenever the last keep-awake lock is released. The daemon
+    /// uses it to hand idle suspend back to the desktop.
+    pub(crate) fn on_release(&self, hook: ReleaseHook) {
+        *lock(&self.inner.release) = Some(hook);
+    }
+
+    pub(crate) fn release_hook(&self) -> Option<ReleaseHook> {
+        lock(&self.inner.release).clone()
     }
 
     pub(crate) fn begin_run(&self, request_id: &str) -> ActiveRun {
@@ -110,7 +126,12 @@ impl RunAwake {
             self.inner.changed.notify_all();
             linger
         };
-        drop(linger);
+        if linger.is_some() {
+            // Release the lock itself before telling the daemon, so the
+            // hand-back reads the machine as it will be after the release.
+            drop(linger);
+            notify_release(&self.inner);
+        }
     }
 
     pub(crate) fn shutdown(&self) {
@@ -147,18 +168,24 @@ impl Drop for ActiveRun {
 }
 
 fn finish_run(inner: &Arc<Inner>, active_inhibitor: Option<IdleInhibitor>) -> Option<u64> {
-    let start_linger = {
+    let (start_linger, last_finished, stopping) = {
         let mut state = lock(&inner.state);
         state.active_runs = state.active_runs.saturating_sub(1);
-        let start = state.active_runs == 0 && inner.after_s > 0 && !state.stopping;
-        if start {
+        let last_finished = state.active_runs == 0;
+        let start_linger = last_finished && inner.after_s > 0 && !state.stopping;
+        if start_linger {
             state.transitioning = true;
         }
-        start
+        (start_linger, last_finished, state.stopping)
     };
 
     if !start_linger {
         drop(active_inhibitor);
+        // With no linger the last run's end releases the machine at once, so
+        // there is no timer to tell the daemon the lock has dropped.
+        if last_finished && inner.after_s == 0 && !stopping {
+            notify_release(inner);
+        }
         return None;
     }
 
@@ -231,6 +258,8 @@ fn wait_for_expiry(inner: Arc<Inner>, deadline_unix_ms: u64) {
         if remaining_ms == 0 {
             state.linger.take();
             inner.changed.notify_all();
+            drop(state);
+            notify_release(&inner);
             return;
         }
         let (next, _) = inner
@@ -254,7 +283,10 @@ fn expire_if_due(inner: &Arc<Inner>) {
         }
         linger
     };
-    drop(linger);
+    if linger.is_some() {
+        drop(linger);
+        notify_release(inner);
+    }
 }
 
 fn release_if_deadline(inner: &Arc<Inner>, deadline_unix_ms: u64) {
@@ -270,7 +302,17 @@ fn release_if_deadline(inner: &Arc<Inner>, deadline_unix_ms: u64) {
         }
         linger
     };
-    drop(linger);
+    if linger.is_some() {
+        drop(linger);
+        notify_release(inner);
+    }
+}
+
+fn notify_release(inner: &Inner) {
+    let hook = lock(&inner.release).clone();
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -423,6 +465,80 @@ mod tests {
         awake.release_linger();
         assert_eq!(held.load(Ordering::SeqCst), 0);
         assert_eq!(awake.keep_awake_until_unix_ms(), None);
+    }
+
+    #[test]
+    fn linger_expiry_notifies_the_release_once() {
+        let (awake, clock, _held, _) = awake(600, 1_000);
+        let released = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::clone(&released);
+        awake.on_release(Arc::new(move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        }));
+        drop(awake.begin_run("one"));
+        assert_eq!(awake.keep_awake_until_unix_ms(), Some(601_000));
+
+        clock.advance(599_999);
+        assert_eq!(awake.keep_awake_until_unix_ms(), Some(601_000));
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+
+        clock.advance(1);
+        assert_eq!(awake.keep_awake_until_unix_ms(), None);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        // Nothing is left to release, so a later poll does not notify again.
+        clock.advance(60_000);
+        assert_eq!(awake.keep_awake_until_unix_ms(), None);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn zero_linger_notifies_when_the_last_run_ends() {
+        let (awake, _clock, _held, _) = awake(0, 1_000);
+        let released = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::clone(&released);
+        awake.on_release(Arc::new(move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        }));
+        let first = awake.begin_run("one");
+        let second = awake.begin_run("two");
+        drop(first);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+        drop(second);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_explicit_power_action_notifies_the_release_it_forces() {
+        let (awake, _clock, held, _) = awake(600, 1_000);
+        let released = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::clone(&released);
+        awake.on_release(Arc::new(move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        }));
+        drop(awake.begin_run("one"));
+
+        awake.release_linger();
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+
+        // Nothing was held, so a second release is not a lock release.
+        awake.release_linger();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_releases_without_notifying() {
+        let (awake, _clock, held, _) = awake(600, 1_000);
+        let released = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::clone(&released);
+        awake.on_release(Arc::new(move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        }));
+        drop(awake.begin_run("one"));
+        awake.shutdown();
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        assert_eq!(released.load(Ordering::SeqCst), 0);
     }
 
     #[test]
