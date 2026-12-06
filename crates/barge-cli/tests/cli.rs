@@ -36,6 +36,65 @@ fn register(fixture: &Fixture) -> Output {
 /// A `volumes.json` a newer Barge wrote must not break this build: the reader
 /// ignores what it does not know, `list` and `status` still report every volume,
 /// and a write puts the unknown fields back.
+/// A removed volume leaves no record behind: an area still naming it used to
+/// make `volume list` and `status` refuse the whole account.
+#[test]
+fn volume_list_and_status_still_work_after_a_volume_is_removed() {
+    let fixture = Fixture::new();
+    let added = register(&fixture);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let declared = fixture.json(&[
+        "area",
+        "add",
+        "--namespace",
+        "test",
+        "--name",
+        "pool",
+        "--volume",
+        "Builds",
+    ]);
+    assert!(declared.status.success(), "{}", stderr(&declared));
+
+    let removed = fixture.json(&["volume", "remove", "Builds"]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let removed = parse_document(&removed);
+    assert_eq!(removed["data"]["volume_name"], "Builds");
+    assert_eq!(removed["data"]["ejected"], false);
+    assert_eq!(
+        removed["data"]["forgotten_areas"],
+        serde_json::json!(["test/pool"])
+    );
+
+    for command in [
+        &["volume", "list"][..],
+        &["status"][..],
+        &["area", "list"][..],
+    ] {
+        let document = fixture.json(command);
+        assert!(
+            document.status.success(),
+            "{command:?}: {}",
+            stderr(&document)
+        );
+        let document = parse_document(&document);
+        if let Some(volumes) = document["data"]["volumes"].as_array() {
+            assert!(volumes.is_empty(), "{command:?}: {volumes:?}");
+        }
+        if let Some(areas) = document["data"]["areas"].as_array() {
+            assert!(areas.is_empty(), "{command:?}: {areas:?}");
+        }
+    }
+
+    // The human summary reads after the removal too.
+    let human = fixture.run(&["status"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("no volumes registered"),
+        "{}",
+        stdout(&human)
+    );
+}
+
 #[test]
 fn a_volumes_file_from_a_newer_barge_still_lists_and_reports() {
     let fixture = Fixture::new();

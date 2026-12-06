@@ -30,36 +30,47 @@ fn place(fixture: &Fixture, class: Class, path: &str) {
         .unwrap();
 }
 
-/// A volume the operator registered is forgotten with the areas that named it,
-/// once no root on it is held or pinned. Removal forgets the record; it never
-/// deletes data from the mount.
+/// A volume the operator registered is forgotten only once nothing lives on it,
+/// and the areas that hold no roots go with the record. An area left naming a
+/// volume that is gone used to make `volume list` and `status` refuse the whole
+/// account.
 #[test]
-fn volume_removal_refuses_a_held_root_and_forgets_areas() {
+fn volume_removal_refuses_any_root_and_forgets_empty_areas() {
     let fixture = Fixture::new();
     fixture.register();
-    let area = fixture.area("pool");
-    let root = area.create_root("slot").unwrap();
+    let pool = fixture.area("pool");
+    fixture.area("cache");
+    let root = pool.create_root("slot").unwrap();
 
-    let held = area.hold(&root.id, Mode::Exclusive).unwrap();
+    let held = pool.hold(&root.id, Mode::Exclusive).unwrap();
     let refused = fixture.barge.remove_volume("Builds").unwrap_err();
+    let message = refused.message().to_owned();
+    assert!(message.contains("volume Builds holds 1 root"), "{message}");
     assert!(
-        refused.message().contains("held or pinned root"),
-        "{refused}"
+        message.contains(&root.path.display().to_string()),
+        "{message}"
     );
-    assert!(refused.message().contains(&root.path.display().to_string()));
+    assert!(message.contains("a held root"), "{message}");
+    assert!(message.contains("evict or prune it"), "{message}");
     assert_eq!(fixture.barge.volumes().unwrap().len(), 1);
     drop(held);
 
+    // Releasing the hold is not enough: an idle root is still data the removal
+    // would leave untracked.
+    let refused = fixture.barge.remove_volume("Builds").unwrap_err();
+    assert!(refused.message().contains("an idle root"), "{refused}");
+    assert!(refused.message().contains("evict or prune it"), "{refused}");
+
+    pool.evict(&root.id).unwrap();
     let removal = fixture.barge.remove_volume("Builds").unwrap();
     assert_eq!(removal.name, "Builds");
     assert!(!removal.ejected);
-    assert_eq!(removal.areas, ["test/pool"]);
+    assert_eq!(removal.areas, ["test/cache", "test/pool"]);
     assert!(fixture.barge.volumes().unwrap().is_empty());
     assert!(fixture.barge.areas().unwrap().is_empty());
+    assert!(fixture.barge.area_statuses(None).unwrap().is_empty());
     assert!(fixture.barge.status().unwrap().is_empty());
     assert!(fixture.barge.volume("Builds").is_err());
-    // The root's data stays where it is: forgetting a volume is not deleting it.
-    assert!(root.path.is_dir());
 }
 
 /// A placement naming a volume that is gone is drift every later status would

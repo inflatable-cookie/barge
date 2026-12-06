@@ -371,15 +371,6 @@ impl Barge {
         Ok(Volume::new(self.core.clone(), spec))
     }
 
-    /// Forget a registered volume and the area declarations that name it.
-    ///
-    /// A managed RAM disk is ejected first, under the same rule: the removal
-    /// refuses while a root on the volume is held or pinned, and names it. An
-    /// idle root's data is left on the mount untouched; removal forgets the
-    /// record, it never deletes the data. A class the layout places on the
-    /// volume refuses it too, because a placement naming a forgotten volume is
-    /// drift every later status reports.
-    ///
     /// The classes the account layout places on `volume`, in name order.
     fn classes_on(&self, volume: &str) -> Result<Vec<String>> {
         let layout = self.layout()?;
@@ -402,12 +393,50 @@ impl Barge {
         Ok(classes)
     }
 
-    /// Forget a registered volume and the area declarations that name it.
+    /// Every root in an area on `volume`, with the area that owns it.
+    fn roots_on(&self, volume: &str) -> Result<Vec<(String, crate::RootInfo)>> {
+        let mut roots = Vec::new();
+        for area in self.areas()? {
+            if area.record().volume != volume {
+                continue;
+            }
+            let label = area.key().label();
+            for root in area.list_without_bytes()?.roots {
+                roots.push((label.clone(), root));
+            }
+        }
+        Ok(roots)
+    }
+
+    /// Refuse a removal while any root exists on `volume`, naming each one.
+    fn refuse_roots_on(&self, volume: &str) -> Result<()> {
+        let roots = self.roots_on(volume)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        Err(Error::refused(format!(
+            "volume {volume} holds {}; evict or prune {} before removing the volume",
+            root_list(&roots),
+            if roots.len() == 1 { "it" } else { "them" },
+        )))
+    }
+
+    /// Forget a registered volume and the declarations that name it.
+    ///
+    /// It refuses, naming what is there, while the layout places a class on the
+    /// volume and while any root exists in an area on it, held, pinned or idle.
+    /// A forgotten idle root would be untracked data, and an area record left
+    /// naming a volume that is gone makes `volume list` and `status` refuse the
+    /// whole account, so evict or prune the roots first and move the classes.
+    ///
+    /// The areas on the volume hold no roots at that point, so their
+    /// declarations are forgotten with the volume record. A managed RAM disk is
+    /// ejected before the record goes, under the same rules; a tmpfs mount
+    /// belongs to the operator and stays attached. Removal never deletes data.
     pub fn remove_volume(&self, name: &str) -> Result<VolumeRemoval> {
         self.core.ensure_writable()?;
         let volume = self.volume(name)?;
-        // A class placed here would be left naming a volume that is gone, which
-        // doctor would then report as drift. The placement moves first.
+        // Nothing is touched until the record can actually go.
         let placed = self.classes_on(name)?;
         if !placed.is_empty() {
             return Err(Error::refused(format!(
@@ -415,37 +444,28 @@ impl Barge {
                 class_list(&placed)
             )));
         }
+        self.refuse_roots_on(name)?;
         let mut ejected = false;
         if matches!(
             volume.spec().ram.as_ref(),
             Some(ram) if ram.source == crate::RamSource::Managed
         ) {
-            // Eject refuses a held or pinned root itself, under the RAM lock
-            // that area writes and hold acquisition share. A tmpfs mount is the
-            // operator's, so only the record is forgotten.
+            // Eject before the record goes, with no root on the volume to lose.
+            // A tmpfs mount belongs to the operator, so only the record is
+            // forgotten for one of those.
             self.eject_ram_volume(name)?;
             ejected = true;
         }
         let _lock = self.core.state.lock()?;
+        // An area could have been declared and given a root while this ran, so
+        // the refusal is repeated under the account lock before anything is
+        // written.
+        self.refuse_roots_on(name)?;
         let areas: Vec<crate::Area> = self
             .areas()?
             .into_iter()
             .filter(|area| area.record().volume == name)
             .collect();
-        for area in &areas {
-            if let Some(root) = area
-                .list_without_bytes()?
-                .roots
-                .into_iter()
-                .find(|root| !root.idle_and_unpinned())
-            {
-                return Err(Error::refused(format!(
-                    "volume {name} has a held or pinned root at {} in area {}; release it before removing the volume",
-                    root.path.display(),
-                    area.key().label()
-                )));
-            }
-        }
         let mut stored = self.core.state.read_volumes()?;
         let Some(index) = stored.iter().position(|spec| spec.name == name) else {
             return Err(Error::not_found(format!("volume {name} is not registered")));
@@ -464,6 +484,41 @@ impl Barge {
             ejected,
             areas: forgotten,
         })
+    }
+}
+
+/// A refusal names up to three roots and counts the rest.
+fn root_list(roots: &[(String, crate::RootInfo)]) -> String {
+    /// How many roots a refusal names before it counts the rest.
+    const SHOWN: usize = 3;
+
+    let count = roots.len();
+    let noun = if count == 1 { "root" } else { "roots" };
+    let shown = roots
+        .iter()
+        .take(SHOWN)
+        .map(|(area, root)| {
+            format!(
+                "{} at {} in area {area}",
+                root_state(root),
+                root.path.display()
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut list = format!("{count} {noun}: {}", shown.join(", "));
+    if count > SHOWN {
+        list.push_str(&format!(" and {} more", count - SHOWN));
+    }
+    list
+}
+
+/// What kind of root is in the way: held, pinned or idle.
+fn root_state(root: &crate::RootInfo) -> &'static str {
+    match (root.held, root.pinned) {
+        (true, true) => "a held and pinned root",
+        (true, false) => "a held root",
+        (false, true) => "a pinned root",
+        (false, false) => "an idle root",
     }
 }
 

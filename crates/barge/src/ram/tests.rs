@@ -417,12 +417,14 @@ fn removing_a_ram_volume_ejects_the_disk_and_forgets_its_areas() {
     let hold = scratch.area().hold(&root.id, Mode::Shared).unwrap();
     let refused = fixture.barge.remove_volume("RAM").unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Refused, "{refused}");
-    assert!(
-        refused.message().contains("held or pinned root"),
-        "{refused}"
-    );
+    assert!(refused.message().contains("a held root"), "{refused}");
     assert_eq!(fixture.barge.volumes().unwrap().len(), 2);
     drop(hold);
+
+    // An idle root refuses it too: forgetting it would leave untracked data.
+    let refused = fixture.barge.remove_volume("RAM").unwrap_err();
+    assert!(refused.message().contains("an idle root"), "{refused}");
+    scratch.area().evict(&root.id).unwrap();
 
     let removal = fixture.barge.remove_volume("RAM").unwrap();
     assert!(removal.ejected);
