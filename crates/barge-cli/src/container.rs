@@ -1,4 +1,4 @@
-//! CLI inspection and explicit return for container reservations.
+//! CLI inspection and explicit release for container reservations.
 
 use barge::container::{ContainerClass, ContainerEndReason, ContainerOwner};
 use barge::{Barge, Error, Result};
@@ -9,11 +9,11 @@ use crate::output::document;
 
 pub(crate) fn container(arguments: &[String], json: bool) -> Result<()> {
     let Some((command, rest)) = arguments.split_first() else {
-        return Err(Error::usage("container needs status or return"));
+        return Err(Error::usage("container needs status or release"));
     };
     match command.as_str() {
         "status" => status(rest, json),
-        "return" => give_back(rest, json),
+        "release" => release(rest, json),
         other => Err(Error::usage(format!("unknown container command {other:?}"))),
     }
 }
@@ -49,13 +49,13 @@ fn status(arguments: &[String], json: bool) -> Result<()> {
     Ok(())
 }
 
-fn give_back(arguments: &[String], json: bool) -> Result<()> {
-    let id = Options::parse(arguments, &[], &[])?.single("container return", "id")?;
+fn release(arguments: &[String], json: bool) -> Result<()> {
+    let id = Options::parse(arguments, &[], &[])?.single("container release", "id")?;
     Barge::open()?.container_return(&id)?;
     if json {
         document("barge.container-return/1", vec![("id", json!(id))])
     } else {
-        println!("returned container lease {id}");
+        println!("released container lease {id}");
         Ok(())
     }
 }

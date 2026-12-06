@@ -7,11 +7,11 @@ use crate::output::document;
 
 pub(crate) fn area(arguments: &[String], json: bool) -> Result<()> {
     let Some(subcommand) = arguments.first().map(String::as_str) else {
-        return Err(Error::usage("area needs declare or list"));
+        return Err(Error::usage("area needs add or list"));
     };
     let rest = &arguments[1..];
     match subcommand {
-        "declare" => {
+        "add" => {
             let options = Options::parse(
                 rest,
                 &[
@@ -48,7 +48,7 @@ pub(crate) fn area(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document("barge.area-declared/1", vec![("area", json!(status))])?;
             } else {
-                println!("declared area {}", area_line(&status));
+                println!("added area {}", area_line(&status));
             }
             Ok(())
         }
@@ -69,7 +69,7 @@ pub(crate) fn area(arguments: &[String], json: bool) -> Result<()> {
             Ok(())
         }
         other => Err(Error::usage(format!(
-            "unknown area command {other:?}; use declare or list"
+            "unknown area command {other:?}; use add or list"
         ))),
     }
 }

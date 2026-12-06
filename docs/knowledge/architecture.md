@@ -432,38 +432,18 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 
 ## CLI
 
-`barge` wraps the library. Every current verb:
-
-- `volume register [--import-layout] | volume add-ram | volume eject <name> |
-  volume list | volume status <name>`;
-- `area declare | area list [--volume v]`;
-- `root list <namespace>/<area> [--bytes]`, and
-  `root pin|unpin|evict <namespace>/<area> <id>`;
-- `prune --volume v [--dry-run]`;
-- `scratch new [--fallback <volume>] | scratch sweep`;
-- `container status | return <id>` ([containers](containers.md#cli));
-- `run resolve | remote | targets | log | output | status` ([runs](runs.md));
-- `status`;
-- `layout show | layout set`;
-- `path <class> [--project p]`; `env [--shell zsh|bash|fish]`;
-- `survey <volume> [--bytes] [--no-bytes]` (classification only by default;
-  `--bytes` walks every non-system item and can take minutes on a large drive;
-  `--no-bytes` is deprecated);
-- `bind list | plan | apply | adopt | undo`;
-- `init [--project p] [--path dir] [--check]`, which writes or reports the
-  uncommitted `AGENTS.local.md` scratch file from the layout
-  ([resources](resources.md#reaching-tools-and-agents-without-coupling));
-- `move --plan | --apply [--retarget-unrecorded]`;
-- `doctor`;
-- `machine discover | add | set | list | remove | wake | stop | pair | unpair | clients | revoke | status | hold | release | presence hold|release|allow|auto | sleep | restart | shutdown | cancel`
-  ([machines](machines.md)).
+`barge --help` lists the CLI by [product area](contracts/surface.md). Use
+`barge help <area>` for one area or `barge <command> --help` for a command's
+arguments. `barge --version` prints the installed version. Renamed commands
+and options retain their previous spellings as hidden aliases.
 
 `--json` prints one document with a top-level `schema` field
 (`barge.<kind>/<n>`); consumers check it and refuse unknown versions. Every
 document's fields and their shapes are the
-[consumption contract](contracts/consumption.md). `env` refuses `--json`
-because its output is shell code. Exit codes: 0 success, 1
-refused or not found, 2 usage error, 3 internal error.
+[consumption contract](contracts/consumption.md). Help identifies commands
+with raw or foreground output and any other JSON requirements. Exit code 0
+means success, 1 means refused or not found, 2 means a usage error, and 3
+means an internal error.
 `doctor` exits 1 when its read-only report is not ok; `init --check` exits 1 when
 the block is stale or missing.
 

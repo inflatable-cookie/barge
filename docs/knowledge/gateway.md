@@ -35,8 +35,13 @@ Status gives the host label, PID, versions, bound endpoints, configured `local_t
 renewing their leases at half TTL and unregistering on exit.
 List and status reflect lease expiry even while the host retries an expiry
 write. Hosts can opt into `Client::stop`. The stop request names the host
-identity, so `barge gateway stop` and `down` leave an Effigy host running. `Config::status_prefix` can expose read-only `health`, `status`, `stats`
-and `routes` below a URL prefix to loopback HTTP clients.
+identity, so `barge gateway stop` leaves an Effigy host running.
+`Config::status_prefix` can expose read-only `health`, `status`, `stats` and
+`routes` below a URL prefix to loopback HTTP clients.
+
+Use `barge gateway start` to run the Barge host in the foreground. Add a route
+with `barge gateway add app.test 127.0.0.1:3000 my-tool my-project --lease 1h`
+and remove it with `barge gateway remove app.test my-tool my-project`.
 
 ## Privileged setup and hosting
 

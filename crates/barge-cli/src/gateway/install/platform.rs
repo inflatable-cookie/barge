@@ -74,7 +74,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             contents: format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {MANAGED} -->\n\
                 <plist version=\"1.0\"><dict><key>Label</key><string>{USER_LABEL}</string>\n\
-                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>serve</string></array>\n\
+                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>start</string></array>\n\
                 <key>EnvironmentVariables</key><dict><key>BARGE_STATE_DIR</key><string>{state}</string>\n\
                 <key>BARGE_GATEWAY_MKCERT</key><string>{mkcert}</string></dict>\n\
                 <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
@@ -106,7 +106,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             path: installed.service_dir.join(UNIT),
             contents: format!("# {MANAGED}\n[Unit]\nDescription=Barge local gateway\n\n\
                 [Service]\nType=exec\nEnvironment=\"BARGE_STATE_DIR={state}\"\n\
-                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway serve{ports}\n\
+                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway start{ports}\n\
                 Restart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"),
         })
     }

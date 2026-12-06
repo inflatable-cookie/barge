@@ -290,8 +290,8 @@ fn machine_power_confirms_restart_and_shutdown_unless_yes_is_given() {
     // machine's zone, so the test checks its shape and not a fixed clock.
     let line = stdout(&confirmed);
     assert!(
-        line.starts_with("shutdown of pc will fire at ")
-            && line.contains(" local (in 15s); cancel with `barge machine cancel pc`"),
+        line.starts_with("scheduled shutdown of pc for ")
+            && line.contains(" local (in 15s), cancellable with `barge machine cancel pc`"),
         "{line}"
     );
     assert!(!line.contains("15000"), "{line}");
@@ -300,7 +300,7 @@ fn machine_power_confirms_restart_and_shutdown_unless_yes_is_given() {
     assert!(sent.starts_with("POST /v1/power "), "{sent}");
     assert!(sent.contains(r#""action":"shutdown""#), "{sent}");
 
-    let assume_yes = fixture.run(&["machine", "restart", "pc", "--yes", "--delay", "5"]);
+    let assume_yes = fixture.run(&["machine", "restart", "pc", "--yes", "--delay", "5s"]);
     assert_eq!(assume_yes.status.code(), Some(0), "{}", stderr(&assume_yes));
     assert!(
         stderr(&assume_yes).is_empty(),
@@ -1126,10 +1126,10 @@ fn help_ignores_options_and_never_runs_the_command() {
     assert_eq!(hold.status.code(), Some(0), "{}", stderr(&hold));
     let text = stdout(&hold);
     assert!(
-        text.contains("usage: barge machine presence hold"),
+        text.contains("usage: barge machine presence active"),
         "{text}"
     );
-    assert!(text.contains("machine presence hold"), "{text}");
+    assert!(!text.contains("machine presence hold"), "{text}");
     assert!(
         !text.contains("machine presence release"),
         "{text} names release"
@@ -1140,7 +1140,7 @@ fn help_ignores_options_and_never_runs_the_command() {
     assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
     let text = stdout(&status);
     assert!(text.contains("usage: barge container status"), "{text}");
-    assert!(!text.contains("container return"), "{text}");
+    assert!(!text.contains("container release"), "{text}");
     assert!(stderr(&status).is_empty(), "{}", stderr(&status));
 
     // An extra positional does not run status: exit 0 with usage, and a
@@ -1373,14 +1373,14 @@ fn every_command_answers_help_without_doing_anything() {
         (
             vec!["volume", "--help"],
             "usage: barge volume",
-            "volume register",
+            "volume add",
         ),
         (
             vec!["layout", "--help"],
             "usage: barge layout",
-            "layout show|set",
+            "layout show",
         ),
-        (vec!["area", "--help"], "usage: barge area", "area declare"),
+        (vec!["area", "--help"], "usage: barge area", "area add"),
         (vec!["root", "--help"], "usage: barge root", "root evict"),
         (vec!["bind", "--help"], "usage: barge bind", "bind undo"),
         (vec!["move", "--help"], "usage: barge move", "move --apply"),
@@ -1440,4 +1440,52 @@ fn every_command_answers_help_without_doing_anything() {
     let unknown = fixture.run(&["doctor", "--bogus"]);
     assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
     assert_eq!(stderr(&unknown), "barge: unknown option --bogus\n");
+}
+
+#[test]
+fn help_uses_the_four_product_areas_and_hides_legacy_spellings() {
+    let fixture = Fixture::new();
+    let full = stdout(&fixture.run(&["--help"]));
+    for (area, entry) in [
+        ("Storage", "path <class>"),
+        ("Machines", "machine list"),
+        ("Work", "service start"),
+        ("Network", "service forward"),
+    ] {
+        assert!(full.contains(&format!("\n{area}\n")), "{full}");
+        let area_help = stdout(&fixture.run(&["help", &area.to_ascii_lowercase()]));
+        assert!(area_help.contains(entry), "{area_help}");
+        for other in ["Storage", "Machines", "Work", "Network"] {
+            assert_eq!(area_help.contains(&format!("\n{other}\n")), area == other);
+        }
+    }
+    let work = stdout(&fixture.run(&["help", "work"]));
+    assert!(!work.contains("service forward"), "{work}");
+    let gateway = stdout(&fixture.run(&["gateway", "--help"]));
+    for entry in [
+        "gateway start",
+        "gateway stop",
+        "gateway add",
+        "gateway remove",
+    ] {
+        assert!(gateway.contains(entry), "{gateway}");
+    }
+    for hidden in [
+        "--idle-stop-s",
+        "--no-wake-command",
+        "--no-wake-timeout",
+        "gateway down",
+    ] {
+        assert!(!full.contains(hidden), "{full}");
+    }
+    let version = fixture.run(&["--version"]);
+    assert!(version.status.success(), "{}", stderr(&version));
+    assert_eq!(
+        stdout(&version).trim(),
+        concat!("barge ", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        parse_document(&fixture.json(&["--version"]))["data"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 }

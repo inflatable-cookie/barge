@@ -34,8 +34,8 @@ support. Platform details and limits are in
 ## Using the CLI
 
 ```sh
-barge volume register --name '<name>' --mount '<volume mount>' --reserve 20GiB
-barge area declare --namespace oxide --name pool --volume '<name>' \
+barge volume add --name '<name>' --mount '<volume mount>' --reserve 20GiB
+barge area add --namespace oxide --name pool --volume '<name>' \
   --absent fallback:/Users/me/Library/Caches/oxide-pool
 barge root list oxide/pool
 barge prune --volume '<name>' --dry-run
@@ -47,7 +47,7 @@ Replace `<name>` and `<volume mount>` with your volume's name and mount path;
 on macOS, use `/Volumes` as the parent directory and `<name>` as the directory
 name.
 
-`area declare` records the declaration that the library and later callers must
+`area add` records the declaration that the library and later callers must
 match. Run `barge --help` for every command. Exit codes: 0 success, 1 refused
 or not found (nothing changed), 2 usage error, 3 internal error.
 

@@ -82,11 +82,12 @@ below read `_name`, `_key` and `_state`.
 | Schema | `data` fields | Commands |
 | --- | --- | --- |
 | `barge.status/1` | `volumes: [volume-status]` | status |
-| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume register, volume add-ram |
+| `barge.version/1` | `version: string` | --version |
+| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
 | `barge.volume-ejected/1` | `volume_name: string` | volume eject |
 | `barge.volume-list/1` | `volumes: [volume-status]` | volume list |
 | `barge.volume/1` | `volume: volume-spec`, `state: volume-state`, `free_bytes: int?` | volume status |
-| `barge.area-declared/1` | `area: area-status` | area declare |
+| `barge.area-declared/1` | `area: area-status` | area add |
 | `barge.areas/1` | `areas: [area-status]` | area list |
 | `barge.roots/1` | `area_key: string`, `bytes_included: bool`, `roots: [listed-root]`, `stragglers: [straggler]` | root list |
 | `barge.root-action/1` | `area_key: string`, `id: string`, `action: string` | root pin, root unpin |
@@ -112,17 +113,18 @@ below read `_name`, `_key` and `_state`.
 | `barge.machine-stop/1` | `machine_name: string` | machine stop |
 | `barge.machine-wake/2` | `machine_name: string`, `method: string`, `destination: string?`, `bytes_sent: int?` | machine wake; destination and bytes are null for a configured command |
 | `barge.machine-paired/1` | `machine_name: string`, `client_id: string` | machine pair |
+| `barge.machine-pair-decision/1` | `machine_name: string`, `request_id: string`, `decision: string` | machine approve, machine deny |
 | `barge.machine-unpaired/1` | `machine_name: string` | machine unpair |
 | `barge.machine-clients/1` | `machine_name: string`, `clients: [paired-client]` | machine clients |
 | `barge.machine-client-revoked/1` | `machine_name: string`, `client_id: string` | machine revoke |
 | `barge.machine-status/1` | `machine_name: string`, `mode: string`, `machine_state: machine-state`, `wake_command: [string]?`, `wake_timeout_s: int?` | machine status; wake fields are null when no override is configured |
-| `barge.machine-presence/1` | `machine_name: string`, `until_unix_ms: int?` | expiry after `presence hold` or `presence allow`, null after `presence release` or `presence auto` |
+| `barge.machine-presence/1` | `machine_name: string`, `until_unix_ms: int?` | expiry after `presence active` or `presence allow-runs`, null after `presence auto` |
 | `barge.machine-held/1` | `machine_id: string`, `reason: string?` | machine hold |
 | `barge.machine-released/1` | `machine_id: string` | machine release |
 | `barge.machine-power/1` | `machine_name: string`, `action: string`, `deadline_unix_ms: int` | machine sleep, restart, shutdown |
 | `barge.machine-cancel/1` | `machine_name: string`, `cancelled: bool` | machine cancel |
 | `barge.container-status/1` | `leases: [container-lease-status]` | container status |
-| `barge.container-return/1` | `id: string` | container return |
+| `barge.container-return/1` | `id: string` | container release |
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
 | `barge.run-result/1` | `result: run-result` | run remote |
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
@@ -294,8 +296,7 @@ for those cases. Human mode prints a plain error to stderr. `kind` is one of `re
 kind maps to. `--json` may appear anywhere before `--` and selects the
 document form. `--help` (or `-h`) before `--` prints the deepest matching
 command's usage, or the top-level usage when nothing matches, and exits 0
-without running anything. `env` emits
-shell assignments and refuses `--json`. A move or bind plan is read from a file
+without running anything. `env`, `run log` and `gateway start` refuse `--json`. A move or bind plan is read from a file
 or from standard input (`-`). Input that cannot be read is `usage`.
 
 ## Shapes

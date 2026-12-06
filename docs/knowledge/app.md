@@ -6,6 +6,8 @@ The Barge app is a macOS menu-bar app for the two things an operator checks
 most often: the machines Barge controls, and the storage it manages. It sits
 next to the CLI and never replaces it. Everything the app does, the CLI can
 also do, and both go through the same library code.
+Use `barge --version` in the terminal to identify the installed CLI, which
+can be installed separately from the app.
 
 ## Decisions (Tom, 2026-11-18)
 

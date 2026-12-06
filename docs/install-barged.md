@@ -218,7 +218,7 @@ mountpoint -q "$mount" &&
   sudo install -d -m 0700 -o barge -g barge "$mount/.barge" "$mount/managed-runs"
 sudo install -m 0755 ~/.local/bin/barged ~/.local/bin/barge "$service_home/.local/bin/"
 sudo install -m 0644 packaging/barged/barged.service "$service_home/.config/systemd/user/"
-sudo -Hu barge "$service_home/.local/bin/barge" volume register \
+sudo -Hu barge "$service_home/.local/bin/barge" volume add \
   --name Builds --mount "$mount" --root-dir managed-runs
 ```
 
@@ -393,7 +393,7 @@ point, enable ownership, and register it under the service account.
 mount=/Volumes/BargeRuns
 sudo diskutil enableOwnership "$mount" &&
   sudo install -d -m 0700 -o barge -g staff "$mount/.barge" "$mount/managed-runs"
-sudo -Hu barge /usr/local/bin/barge volume register \
+sudo -Hu barge /usr/local/bin/barge volume add \
   --name Builds --mount "$mount" --root-dir managed-runs
 curl -fsSL https://sh.rustup.rs | sudo -Hu barge /bin/sh -s -- -y --no-modify-path
 ```
@@ -885,7 +885,7 @@ guest's user, and register it under the name the config uses. Substitute your
 volume's name for `<name>`:
 
 ```sh
-~/.local/bin/barge volume register --name '<name>' --mount '<volume mount>'
+~/.local/bin/barge volume add --name '<name>' --mount '<volume mount>'
 ~/.local/bin/barge volume status '<name>'
 ```
 

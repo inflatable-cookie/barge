@@ -93,8 +93,8 @@ the reservation until the consumer stops the retained stack and returns it.
 
 ```
 barge container status [--json]
-barge container return <id> [--json]
+barge container release <id> [--json]
 ```
 
-Return releases the reservation after the stack has been stopped. See the
+Stop the stack before releasing its reservation. See the
 [JSON contract](contracts/consumption.md#success-documents).

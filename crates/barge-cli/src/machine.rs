@@ -17,7 +17,8 @@ use crate::args::{expect_no_positionals, Options};
 use crate::human;
 use crate::output::document;
 
-const VERBS: &str = "discover, add, set, list, remove, wake, stop, pair, unpair, clients, revoke, status, hold, release, presence, sleep, restart, shutdown or cancel";
+const VERBS: &str = "discover, add, set, list, remove, wake, stop, pair, unpair, clients, revoke, status, hold, release, presence, approve, deny, sleep, restart, shutdown or cancel";
+const IDLE_STOP_ALIAS: (&str, &str) = ("idle-stop-s", "idle-stop");
 const PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(125);
 
@@ -101,13 +102,13 @@ fn machine_dispatch<S: DatagramSender, B: MdnsBrowser>(
         "stop" => stop(rest, json, env),
         "wake" => wake(rest, json, env),
         "pair" => pair(rest, json, env),
+        "approve" | "deny" => decide_pair(command, rest, json, env),
         "unpair" => unpair(rest, json, env),
         "clients" => clients(rest, json, env),
         "revoke" => revoke(rest, json, env),
         "status" => status(rest, json, env),
         "presence" => presence(rest, json, env),
-        "hold" => hold(rest, json),
-        "release" => release(rest, json),
+        "hold" | "release" => operator_hold(command, rest, json, env),
         "sleep" => machine_power(PowerActionKind::Sleep, rest, json, env),
         "restart" => machine_power(PowerActionKind::Restart, rest, json, env),
         "shutdown" => machine_power(PowerActionKind::Shutdown, rest, json, env),
@@ -125,7 +126,7 @@ fn stop<S: DatagramSender, B: MdnsBrowser>(
 ) -> Result<()> {
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine stop", "name")?;
-    let machine = (env.discover)()?.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&(env.discover)()?, &name)?;
     barge_machine::stop_configured(&machine).map_err(machine_error)?;
     if json {
         document("barge.machine-stop/1", vec![("machine_name", json!(name))])?;
@@ -140,38 +141,53 @@ fn presence<S: DatagramSender, B: MdnsBrowser>(
     json: bool,
     env: &Env<'_, S, B>,
 ) -> Result<()> {
-    const USAGE: &str = "machine presence needs hold, release, allow or auto";
+    const USAGE: &str = "machine presence needs active, allow-runs or auto";
     let (verb, args) = rest.split_first().ok_or_else(|| Error::usage(USAGE))?;
     let (options, command) = match verb.as_str() {
-        "hold" => {
+        "active" => {
             let options = Options::parse(args, &["for", "reason"], &[])?;
             let ttl = Duration::from_secs(presence_ttl(&options, "for", 180, 30..=900, "3m")?);
             let reason = options.get("reason").unwrap_or_default();
-            (options, PresenceCommand::Hold { ttl, reason })
+            (options, PresenceCommand::Active { ttl, reason })
         }
-        "allow" => {
-            let options = Options::parse(args, &["ttl"], &[])?;
+        "allow-runs" => {
+            let options = Options::parse(args, &["for", "ttl"], &[])?;
+            let flag = if options.get("ttl").is_some() {
+                if options.get("for").is_some() {
+                    return Err(Error::usage("--for was given twice"));
+                }
+                "ttl"
+            } else {
+                "for"
+            };
             let ttl = presence_ttl(
                 &options,
-                "ttl",
+                flag,
                 DEFAULT_PRESENCE_ALLOW_TTL_S,
                 PRESENCE_ALLOW_TTL_S,
                 "30m",
             )?;
-            (options, PresenceCommand::Allow(ttl))
+            (options, PresenceCommand::AllowRuns(ttl))
         }
-        "release" => (Options::parse(args, &[], &[])?, PresenceCommand::Release),
-        "auto" => (Options::parse(args, &[], &[])?, PresenceCommand::Auto),
+        "auto" => {
+            let options = Options::parse(args, &[], &["client-only"])?;
+            let command = if options.flag("client-only") {
+                PresenceCommand::AutoClient
+            } else {
+                PresenceCommand::Auto
+            };
+            (options, command)
+        }
         _ => return Err(Error::usage(USAGE)),
     };
     let name = options.single("machine presence", "name")?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let reached = machine_link(&registry, &machine)?
         .run(|client| match &command {
-            PresenceCommand::Hold { ttl, reason } => client.presence_hold(*ttl, reason),
-            PresenceCommand::Release => client.presence_release(),
-            PresenceCommand::Allow(ttl) => client.presence_allow(*ttl),
+            PresenceCommand::Active { ttl, reason } => client.presence_hold(*ttl, reason),
+            PresenceCommand::AutoClient => client.presence_release(),
+            PresenceCommand::AllowRuns(ttl) => client.presence_allow(*ttl),
             PresenceCommand::Auto => client.presence_auto(),
         })
         .map_err(machine_error)?;
@@ -186,9 +202,9 @@ fn presence<S: DatagramSender, B: MdnsBrowser>(
         )?;
     } else {
         let message = match command {
-            PresenceCommand::Hold { .. } => "presence held",
-            PresenceCommand::Release => "presence released",
-            PresenceCommand::Allow(_) => "runs allowed while active",
+            PresenceCommand::Active { .. } => "marked presence active",
+            PresenceCommand::AutoClient => "cleared this client's active presence",
+            PresenceCommand::AllowRuns(_) => "runs allowed while active",
             PresenceCommand::Auto => "automatic presence restored",
         };
         print!("{message} on {}", machine.name());
@@ -201,9 +217,9 @@ fn presence<S: DatagramSender, B: MdnsBrowser>(
 }
 
 enum PresenceCommand {
-    Hold { ttl: Duration, reason: String },
-    Release,
-    Allow(u64),
+    Active { ttl: Duration, reason: String },
+    AutoClient,
+    AllowRuns(u64),
     Auto,
 }
 
@@ -214,17 +230,12 @@ fn presence_ttl(
     range: RangeInclusive<u64>,
     example: &str,
 ) -> Result<u64> {
-    let Some(value) = options.get(flag) else {
+    let Some(text) = options.get(flag) else {
         return Ok(default);
     };
-    let (number, multiplier) = match value.strip_suffix('m') {
-        Some(number) => (number, 60_u64),
-        None => (value.strip_suffix('s').unwrap_or(&value), 1),
-    };
-    number
-        .parse::<u64>()
+    crate::args::parse_duration(flag, &text)
         .ok()
-        .and_then(|number| number.checked_mul(multiplier))
+        .map(|duration| duration.as_secs())
         .filter(|seconds| range.contains(seconds))
         .ok_or_else(|| {
             Error::usage(format!(
@@ -235,35 +246,77 @@ fn presence_ttl(
         })
 }
 
-fn hold(rest: &[String], json: bool) -> Result<()> {
-    let options = Options::parse(rest, &["reason"], &[])?;
-    let machine = options.single("machine hold", "id")?;
-    let reason = options.get("reason");
-    Barge::open()?.machine_hold(&machine, reason.clone())?;
-    if json {
-        document(
-            "barge.machine-held/1",
-            vec![("machine_id", json!(machine)), ("reason", json!(reason))],
-        )?;
+fn operator_hold<S: DatagramSender, B: MdnsBrowser>(
+    command: &str,
+    rest: &[String],
+    json: bool,
+    env: &Env<'_, S, B>,
+) -> Result<()> {
+    let holding = command == "hold";
+    let value_flags: &[_] = if holding { &["reason"] } else { &[] };
+    let options = Options::parse(rest, value_flags, &[])?;
+    let selector = options.single(&format!("machine {command}"), "name")?;
+    let registry = (env.discover)()?;
+    let machines = registry.list().map_err(machine_error)?;
+    let registered = lookup_machine(&machines, &selector)?;
+    let name = registered.map_or(selector.as_str(), Machine::name);
+    let barge = Barge::open()?;
+    if holding {
+        let reason = options.get("reason");
+        barge.machine_hold(name, reason.clone())?;
+        if json {
+            document(
+                "barge.machine-held/1",
+                vec![("machine_id", json!(selector)), ("reason", json!(reason))],
+            )?;
+        } else {
+            println!("held new runs on {name}");
+        }
     } else {
-        println!("held machine {machine} for new runs");
+        // Older versions could write under the ID. Clear both keys in one
+        // update, provided the ID still resolves to this same machine.
+        let legacy_id = registered.and_then(Machine::id).filter(|id| {
+            *id != name
+                && matches!(lookup_machine(&machines, id), Ok(Some(found)) if found.name() == name)
+        });
+        if let Some(id) = legacy_id {
+            barge.machine_release_many(&[name, id])?;
+        } else {
+            barge.machine_release(name)?;
+        }
+        if json {
+            document(
+                "barge.machine-released/1",
+                vec![("machine_id", json!(selector))],
+            )?;
+        } else {
+            println!("cleared the operator hold on {name}");
+        }
     }
     Ok(())
 }
 
-fn release(rest: &[String], json: bool) -> Result<()> {
-    let options = Options::parse(rest, &[], &[])?;
-    let machine = options.single("machine release", "id")?;
-    Barge::open()?.machine_release(&machine)?;
-    if json {
-        document(
-            "barge.machine-released/1",
-            vec![("machine_id", json!(machine))],
-        )?;
-    } else {
-        println!("released machine hold for {machine}");
+pub(crate) fn find_machine(registry: &Registry, selector: &str) -> Result<Machine> {
+    let machines = registry.list().map_err(machine_error)?;
+    lookup_machine(&machines, selector)?
+        .cloned()
+        .ok_or_else(|| Error::not_found(format!("machine {selector:?} is not registered")))
+}
+
+fn lookup_machine<'a>(machines: &'a [Machine], selector: &str) -> Result<Option<&'a Machine>> {
+    if let Some(machine) = machines.iter().find(|machine| machine.name() == selector) {
+        return Ok(Some(machine));
     }
-    Ok(())
+    let mut ids = machines
+        .iter()
+        .filter(|machine| machine.id() == Some(selector));
+    let machine = ids.next();
+    if ids.next().is_some() {
+        return Err(Error::refused(format!(
+            "multiple machines match ID {selector:?}; use a name"
+        )));
+    }
+    Ok(machine)
 }
 
 fn discover_machines<S: DatagramSender, B: MdnsBrowser>(
@@ -328,7 +381,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
     json: bool,
     env: &Env<'_, S, B>,
 ) -> Result<()> {
-    let options = Options::parse(
+    let options = Options::parse_with_aliases(
         rest,
         &[
             "name",
@@ -343,9 +396,10 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             "wake-command",
             "wake-timeout",
             "stop-command",
-            "idle-stop-s",
+            "idle-stop",
         ],
         &[],
+        &[IDLE_STOP_ALIAS],
     )?;
     let manual = options.get("hostname").is_some()
         || options.get("mac").is_some()
@@ -383,12 +437,9 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
         machine_from_options(&options)?
     };
 
-    if let Some(value) = options.get("wake-timeout") {
-        let seconds = value
-            .parse::<u64>()
-            .map_err(|_| Error::usage("--wake-timeout must be between 10 and 600 seconds"))?;
+    if let Some(duration) = options.duration("wake-timeout")? {
         machine = machine
-            .with_wake_timeout_s(Some(seconds))
+            .with_wake_timeout_s(Some(duration.as_secs()))
             .map_err(machine_error)?;
     }
 
@@ -400,12 +451,9 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
             .with_stop_command(Some(argv))
             .map_err(machine_error)?;
     }
-    if let Some(value) = options.get("idle-stop-s") {
-        let seconds = value
-            .parse()
-            .map_err(|_| Error::usage("--idle-stop-s must be 60-86400"))?;
+    if let Some(duration) = options.duration("idle-stop")? {
         machine = machine
-            .with_idle_stop_s(Some(seconds))
+            .with_idle_stop_s(Some(duration.as_secs()))
             .map_err(machine_error)?;
     }
 
@@ -414,11 +462,7 @@ fn add<S: DatagramSender, B: MdnsBrowser>(
     if json {
         document("barge.machine/1", vec![("machine", json!(machine))])?;
     } else {
-        println!(
-            "registered machine {} ({})",
-            machine.name(),
-            machine.hostname()
-        );
+        println!("added machine {} ({})", machine.name(), machine.hostname());
     }
     Ok(())
 }
@@ -557,7 +601,7 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
     json: bool,
     env: &Env<'_, S, B>,
 ) -> Result<()> {
-    let options = Options::parse(
+    let options = Options::parse_with_aliases(
         rest,
         &[
             "hostname",
@@ -566,13 +610,18 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             "wake-command",
             "wake-timeout",
             "stop-command",
-            "idle-stop-s",
+            "idle-stop",
         ],
         &[
-            "no-wake-command",
-            "no-wake-timeout",
+            "clear-wake-command",
+            "clear-wake-timeout",
             "clear-stop-command",
             "clear-idle-stop",
+        ],
+        &[
+            IDLE_STOP_ALIAS,
+            ("no-wake-command", "clear-wake-command"),
+            ("no-wake-timeout", "clear-wake-timeout"),
         ],
     )?;
     let name = options.single("machine set", "name")?;
@@ -583,12 +632,12 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
         "wake-command",
         "wake-timeout",
         "stop-command",
-        "idle-stop-s",
+        "idle-stop",
     ]
     .iter()
     .any(|field| options.get(field).is_some())
-        || options.flag("no-wake-command")
-        || options.flag("no-wake-timeout")
+        || options.flag("clear-wake-command")
+        || options.flag("clear-wake-timeout")
         || options.flag("clear-stop-command")
         || options.flag("clear-idle-stop");
     if !has_field {
@@ -596,14 +645,14 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             "machine set needs at least one field to change",
         ));
     }
-    if options.get("wake-command").is_some() && options.flag("no-wake-command") {
+    if options.get("wake-command").is_some() && options.flag("clear-wake-command") {
         return Err(Error::usage(
-            "--wake-command and --no-wake-command cannot be combined",
+            "--wake-command and --clear-wake-command cannot be combined",
         ));
     }
-    if options.get("wake-timeout").is_some() && options.flag("no-wake-timeout") {
+    if options.get("wake-timeout").is_some() && options.flag("clear-wake-timeout") {
         return Err(Error::usage(
-            "--wake-timeout and --no-wake-timeout cannot be combined",
+            "--wake-timeout and --clear-wake-timeout cannot be combined",
         ));
     }
     let wake_command = options
@@ -617,7 +666,7 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
         })
         .transpose()?;
     if options.get("stop-command").is_some() && options.flag("clear-stop-command")
-        || options.get("idle-stop-s").is_some() && options.flag("clear-idle-stop")
+        || options.get("idle-stop").is_some() && options.flag("clear-idle-stop")
     {
         return Err(Error::usage("cannot set and clear the same field"));
     }
@@ -629,33 +678,22 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             })
         })
         .transpose()?;
-    let idle_stop = options
-        .get("idle-stop-s")
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .map_err(|_| Error::usage("--idle-stop-s must be 60-86400"))
-        })
-        .transpose()?;
+    let idle_stop = options.duration("idle-stop")?.map(|value| value.as_secs());
     let clear_stop = options.flag("clear-stop-command");
     let clear_idle = options.flag("clear-idle-stop");
     let hostname = options.get("hostname");
     let mac = options.get("mac");
     let tailscale_name = options.get("tailscale-name");
-    let no_wake_command = options.flag("no-wake-command");
-    let no_wake_timeout = options.flag("no-wake-timeout");
+    let clear_wake_command = options.flag("clear-wake-command");
+    let clear_wake_timeout = options.flag("clear-wake-timeout");
     let wake_timeout_s = options
-        .get("wake-timeout")
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .map_err(|_| Error::usage("--wake-timeout must be between 10 and 600 seconds"))
-        })
-        .transpose()?;
+        .duration("wake-timeout")?
+        .map(|value| value.as_secs());
 
     let registry = (env.discover)()?;
+    let machine = find_machine(&registry, &name)?;
     let updated = registry
-        .update(&name, |machine| {
+        .update(machine.name(), |machine| {
             // The fluent Machine setters consume their record; stage one copy
             // and publish it to the registry only after validation succeeds.
             let mut edited = machine.clone();
@@ -670,12 +708,12 @@ fn set<S: DatagramSender, B: MdnsBrowser>(
             }
             if let Some(wake_command) = wake_command {
                 edited = edited.with_wake_command(Some(wake_command))?;
-            } else if no_wake_command {
+            } else if clear_wake_command {
                 edited = edited.with_wake_command(None)?;
             }
             if let Some(seconds) = wake_timeout_s {
                 edited = edited.with_wake_timeout_s(Some(seconds))?;
-            } else if no_wake_timeout {
+            } else if clear_wake_timeout {
                 edited = edited.with_wake_timeout_s(None)?;
             }
             if let Some(argv) = stop_command {
@@ -713,7 +751,8 @@ fn remove<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine remove", "name")?;
     let registry = (env.discover)()?;
-    let removed = registry.remove(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
+    let removed = registry.remove(machine.name()).map_err(machine_error)?;
     if json {
         document("barge.machine-removed/1", vec![("removed", json!(removed))])?;
     } else {
@@ -730,7 +769,7 @@ fn wake<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine wake", "name")?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let outcome = barge_machine::wake_configured(&machine, env.sender).map_err(machine_error)?;
     let (method, destination, bytes_sent) = match outcome {
         WakeResult::MagicPacket {
@@ -774,7 +813,8 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
     let name = options.single("machine pair", "name")?;
     let timeout = parse_timeout(&options, DEFAULT_PAIR_TIMEOUT)?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
+    let name = machine.name();
 
     let client_name = options
         .get("client-name")
@@ -843,13 +883,13 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
     };
 
     registry
-        .pair_client(&name, &client_id, derived.key())
+        .pair_client(name, &client_id, derived.key())
         .map_err(machine_error)?;
 
     let authed =
         DaemonClient::for_lan_client(&machine, Some(client_id.clone()), derived.key().to_vec());
     if let Ok(state) = authed.state() {
-        let _ = registry.update(&name, |record| {
+        let _ = registry.update(name, |record| {
             let mut next = record.clone();
             if !state.machine_id.trim().is_empty() {
                 next = next.with_id(Some(state.machine_id.clone()));
@@ -879,6 +919,79 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
     Ok(())
 }
 
+fn decide_pair<S: DatagramSender, B: MdnsBrowser>(
+    verb: &str,
+    rest: &[String],
+    json: bool,
+    env: &Env<'_, S, B>,
+) -> Result<()> {
+    let options = Options::parse(rest, &[], &[])?;
+    let (name, request) = match options.positionals.as_slice() {
+        [name] => (name, None),
+        [name, request] => (name, Some(request.clone())),
+        _ => {
+            return Err(Error::usage(format!(
+                "machine {verb} needs <name> [request]"
+            )))
+        }
+    };
+    let registry = (env.discover)()?;
+    let machine = find_machine(&registry, name)?;
+    let client = lan_client(&registry, &machine)?;
+    let request = match request {
+        Some(id) => id,
+        None => prompt_pair_request(&client, verb)?,
+    };
+    let decision = if verb == "approve" {
+        client.approve_pair(&request).map_err(machine_error)?;
+        "approved"
+    } else {
+        client.deny_pair(&request).map_err(machine_error)?;
+        "denied"
+    };
+    if json {
+        document(
+            "barge.machine-pair-decision/1",
+            vec![
+                ("machine_name", json!(machine.name())),
+                ("request_id", json!(request)),
+                ("decision", json!(decision)),
+            ],
+        )
+    } else {
+        println!("{decision} pairing request {request} on {}", machine.name());
+        Ok(())
+    }
+}
+
+fn prompt_pair_request(client: &DaemonClient, verb: &str) -> Result<String> {
+    let pending = client.pending_pairs().map_err(machine_error)?;
+    if pending.requests.is_empty() {
+        return Err(Error::not_found("no pending pairing requests"));
+    }
+    for request in &pending.requests {
+        eprintln!(
+            "{}  {}  (code {})",
+            request.request_id, request.client_name, request.code
+        );
+    }
+    eprintln!("enter the request ID to {verb}, or press enter to cancel");
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(|error| Error::usage(format!("cannot read pairing request selection: {error}")))?;
+    let id = input.trim();
+    if id.is_empty() {
+        return Err(Error::refused("pairing decision cancelled"));
+    }
+    pending
+        .requests
+        .into_iter()
+        .find(|request| request.request_id == id)
+        .map(|request| request.request_id)
+        .ok_or_else(|| Error::not_found(format!("no pending pairing request {id:?}")))
+}
+
 fn unpair<S: DatagramSender, B: MdnsBrowser>(
     rest: &[String],
     json: bool,
@@ -887,7 +1000,9 @@ fn unpair<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine unpair", "name")?;
     let registry = (env.discover)()?;
-    registry.unpair(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
+    let name = machine.name();
+    registry.unpair(name).map_err(machine_error)?;
     if json {
         document(
             "barge.machine-unpaired/1",
@@ -907,7 +1022,7 @@ fn clients<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine clients", "name")?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let client = lan_client(&registry, &machine)?;
     let list = client.clients().map_err(machine_error)?;
     if json {
@@ -944,7 +1059,7 @@ fn revoke<S: DatagramSender, B: MdnsBrowser>(
         _ => return Err(Error::usage("machine revoke needs <name> <client-id>")),
     };
     let registry = (env.discover)()?;
-    let machine = registry.get(&machine_name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &machine_name)?;
     let local_creds = registry
         .credentials(machine.name())
         .map_err(machine_error)?;
@@ -981,7 +1096,7 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine status", "name")?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let reached = machine_link(&registry, &machine)?
         .run(|client| client.state_with_runs_and_power())
         .map_err(machine_error)?;
@@ -1090,7 +1205,7 @@ fn cancel<S: DatagramSender, B: MdnsBrowser>(
     let options = Options::parse(rest, &[], &[])?;
     let name = options.single("machine cancel", "name")?;
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let reached = machine_link(&registry, &machine)?
         .run(|client| client.cancel())
         .map_err(machine_error)?;
@@ -1122,7 +1237,7 @@ fn machine_link(registry: &Registry, machine: &Machine) -> Result<MachineLink> {
 }
 
 /// The LAN route to a machine's daemon, for the verbs the daemon serves only on
-/// the LAN: listing and revoking paired clients.
+/// the LAN: pairing decisions and client management.
 fn lan_client(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
     Ok(
         match registry
@@ -1140,7 +1255,7 @@ fn remember_route(registry: &Registry, name: &str, path: Path) -> Result<()> {
     remember_path(registry, name, path).map_err(machine_error)
 }
 
-/// `machine sleep|restart|shutdown <name> [--delay SECONDS] [--yes]`.
+/// `machine sleep|restart|shutdown <name> [--delay DUR] [--yes]`.
 ///
 /// Sleep starts its countdown at once; restart and shutdown ask first unless
 /// `--yes` was given (docs/knowledge/machines.md, "Behaviour").
@@ -1152,10 +1267,10 @@ fn machine_power<S: DatagramSender, B: MdnsBrowser>(
 ) -> Result<()> {
     let options = Options::parse(arguments, &["delay"], &["yes"])?;
     let name = options.single(&format!("machine {}", action.as_str()), "name")?;
-    let delay = match options.get("delay") {
-        Some(value) => value
-            .parse::<u32>()
-            .map_err(|_| Error::usage("--delay must be whole seconds"))?,
+    let delay = match options.duration("delay")? {
+        Some(duration) => {
+            u32::try_from(duration.as_secs()).map_err(|_| Error::usage("--delay is too large"))?
+        }
         None => DEFAULT_POWER_DELAY_S,
     };
     if json
@@ -1167,7 +1282,7 @@ fn machine_power<S: DatagramSender, B: MdnsBrowser>(
         ));
     }
     let registry = (env.discover)()?;
-    let machine = registry.get(&name).map_err(machine_error)?;
+    let machine = find_machine(&registry, &name)?;
     let link = machine_link(&registry, &machine)?;
     let reached = if options.flag("yes") {
         link.request_power(machine.name(), action, delay, &AssumeYes)
@@ -1188,7 +1303,7 @@ fn machine_power<S: DatagramSender, B: MdnsBrowser>(
         )?;
     } else {
         println!(
-            "{} of {} will fire at {} local (in {}s); cancel with `barge machine cancel {}`",
+            "scheduled {} of {} for {} local (in {}s), cancellable with `barge machine cancel {}`",
             result.action.as_str(),
             machine.name(),
             human::local_clock(result.deadline_unix_ms),
@@ -1200,16 +1315,11 @@ fn machine_power<S: DatagramSender, B: MdnsBrowser>(
 }
 
 fn parse_timeout(options: &Options, default: Duration) -> Result<Duration> {
-    let Some(raw) = options.get("timeout") else {
-        return Ok(default);
-    };
-    let seconds: f64 = raw
-        .parse()
-        .map_err(|_| Error::usage("--timeout must be non-negative seconds"))?;
-    if !seconds.is_finite() || !(0.0..=3600.0).contains(&seconds) {
+    let timeout = options.duration("timeout")?.unwrap_or(default);
+    if timeout > Duration::from_secs(3600) {
         return Err(Error::usage("--timeout must be 0-3600 seconds"));
     }
-    Ok(Duration::from_secs_f64(seconds))
+    Ok(timeout)
 }
 
 /// The interactive confirmation: one line from stdin, anything but yes is no.
@@ -1403,7 +1513,11 @@ mod tests {
             "60",
         ])
         .unwrap();
+        run(&["set", "vm", "--idle-stop", "1m"]).unwrap();
         assert_eq!(registry.get("vm").unwrap().idle_stop_s(), Some(60));
+        run(&["set", "vm", "--idle-stop-s=2m"]).unwrap();
+        assert_eq!(registry.get("vm").unwrap().idle_stop_s(), Some(120));
+        assert!(run(&["set", "vm", "--idle-stop-s", "60", "--idle-stop", "2m"]).is_err());
         run(&["stop", "vm"]).unwrap();
         run(&["set", "vm", "--clear-stop-command", "--clear-idle-stop"]).unwrap();
         assert!(registry.get("vm").unwrap().stop_command().is_none());
@@ -1468,24 +1582,38 @@ mod tests {
         );
         assert_eq!(registry.credentials("vm").unwrap(), credentials);
 
-        machine_with(
-            &arguments(&["set", "vm", "--no-wake-timeout"]),
-            false,
-            &registry,
-            &sender,
-            &browser,
-        )
-        .unwrap();
-        assert_eq!(registry.get("vm").unwrap().wake_timeout_s(), None);
-
-        machine_with(
-            &arguments(&["set", "vm", "--no-wake-command"]),
-            false,
-            &registry,
-            &sender,
-            &browser,
-        )
-        .unwrap();
+        for (wake, timeout) in [
+            ("--clear-wake-command", "--clear-wake-timeout"),
+            ("--no-wake-command", "--no-wake-timeout"),
+        ] {
+            machine_with(
+                &arguments(&[
+                    "set",
+                    "vm",
+                    "--wake-command",
+                    command,
+                    "--wake-timeout",
+                    "2m",
+                ]),
+                false,
+                &registry,
+                &sender,
+                &browser,
+            )
+            .unwrap();
+            assert_eq!(registry.get("vm").unwrap().wake_timeout_s(), Some(120));
+            machine_with(
+                &arguments(&["set", "vm", wake, timeout]),
+                false,
+                &registry,
+                &sender,
+                &browser,
+            )
+            .unwrap();
+            let cleared = registry.get("vm").unwrap();
+            assert_eq!(cleared.wake_command(), None);
+            assert_eq!(cleared.wake_timeout_s(), None);
+        }
         let cleared = registry.get("vm").unwrap();
         assert_eq!(cleared.wake_command(), None);
         assert_eq!(cleared.mac(), Some("00:11:22:33:44:55"));

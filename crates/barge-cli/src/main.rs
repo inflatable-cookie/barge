@@ -35,7 +35,7 @@ mod usage;
 mod volume;
 
 use crate::output::report_error;
-use crate::usage::{help_for, usage_text};
+use crate::usage::{canonical_arguments, help_for, known_command, usage_text};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -60,12 +60,8 @@ fn main() -> ExitCode {
         }
     }
     if help {
-        // `help_for` falls back to the top-level usage for an unknown
-        // command, so `--help` always prints and never runs anything.
-        if let Some(text) = help_for(&cleaned) {
-            print!("{text}");
-            return ExitCode::SUCCESS;
-        }
+        print!("{}", help_for(&cleaned));
+        return ExitCode::SUCCESS;
     }
     cleaned.extend(after);
     match run(&cleaned, json) {
@@ -84,25 +80,48 @@ fn main() -> ExitCode {
 /// Dispatch one command line. The first argument names the command; the rest
 /// belong to it.
 fn run(arguments: &[String], json: bool) -> Result<ExitCode> {
-    let Some(command) = arguments.first().map(String::as_str) else {
-        return Err(Error::usage(usage_text()));
-    };
-    dispatch(command, &arguments[1..], json)
+    match arguments {
+        [] => return Err(Error::usage(usage_text())),
+        [command, rest @ ..] if command == "help" => {
+            print!("{}", help_for(rest));
+            return Ok(ExitCode::SUCCESS);
+        }
+        [flag] if flag == "--version" => {
+            let version = env!("CARGO_PKG_VERSION");
+            if json {
+                output::document(
+                    "barge.version/1",
+                    vec![("version", serde_json::json!(version))],
+                )?;
+            } else {
+                println!("barge {version}");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
+    // The launchd broker entry is internal and has never been public help.
+    #[cfg(target_os = "macos")]
+    if let [gateway, command, ..] = arguments {
+        if gateway == "gateway" && command == barge_gateway::bind_broker::ENTRY {
+            gateway::gateway(&arguments[1..], json)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let canonical = canonical_arguments(arguments);
+    let arguments = canonical.as_deref().unwrap_or(arguments);
+    // Run accepts flags before its verb, so its parser checks the table
+    // after reading those flags.
+    if arguments[0] != "run" && !known_command(arguments) {
+        return Err(Error::usage(help_for(arguments)));
+    }
+    dispatch(&arguments[0], &arguments[1..], json)
 }
 
 fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
     Ok(match command {
-        "help" => {
-            match help_for(rest) {
-                Some(text) if !rest.is_empty() => {
-                    print!("{text}");
-                }
-                _ => {
-                    println!("{}", usage_text());
-                }
-            }
-            ExitCode::SUCCESS
-        }
         "doctor" => doctor::doctor(rest, json)?,
         "init" => init::init(rest, json)?,
         "status" => {

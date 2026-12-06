@@ -23,14 +23,10 @@ pub(crate) fn scratch(arguments: &[String], json: bool) -> Result<()> {
             let volume = options.required("volume")?;
             let project = options.required("project")?;
             let label = options.required("label")?;
-            let ttl = match options.get("ttl") {
-                Some(text) => text.parse::<u64>().map_err(|_| {
-                    Error::usage(format!("--ttl {text:?} must be a whole number of seconds"))
-                })?,
-                None => 3600,
-            };
+            let ttl = options
+                .duration("ttl")?
+                .unwrap_or(Duration::from_secs(3600));
             let barge = Barge::open()?;
-            let ttl = Duration::from_secs(ttl);
             let (scratch, root) = if let Some(fallback) = options.get("fallback") {
                 barge.scratch_preferred(&[&volume, &fallback], &project, &label, ttl)?
             } else {

@@ -10,7 +10,7 @@ use barge_gateway::{
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::output::{document, write_document};
+use crate::output::write_document;
 
 mod import;
 mod install;
@@ -34,13 +34,28 @@ pub(crate) fn gateway(args: &[String], json: bool) -> Result<()> {
         .enable_all()
         .build()
         .map_err(io_error)?;
-    runtime.block_on(dispatch(command, rest, json))
+    runtime.block_on(dispatch(
+        command,
+        rest,
+        json,
+        paths,
+        production_config,
+        std::io::stdout(),
+    ))
 }
 
-async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
+async fn dispatch(
+    command: &str,
+    rest: &[String],
+    json: bool,
+    paths: impl Fn() -> Result<Paths>,
+    start_config: impl FnOnce(Paths, bool) -> Result<Config>,
+    output: impl Write,
+) -> Result<()> {
     match command {
         "install" | "uninstall" => install::run(command == "install", rest, json).await,
-        "serve" if !json => {
+        "start" if json => Err(Error::usage("gateway start does not support --json")),
+        "start" => {
             let mut replace = false;
             let mut high_ports = false;
             for flag in rest {
@@ -50,13 +65,17 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                     _ => return Err(usage()),
                 }
             }
-            serve(replace, high_ports).await
+            serve(start_config(paths()?, high_ports)?, replace).await
         }
-        "stop" | "down" if rest.is_empty() => stop(json).await,
+        "stop" if rest.is_empty() => stop(json, paths, output).await,
         "status" if rest.is_empty() => {
-            let status = client().await?.status().await.map_err(gateway_error)?;
+            let status = client(paths).await?.status().await.map_err(gateway_error)?;
             if json {
-                document("barge.gateway.status/1", vec![("status", json!(status))])
+                write_document(
+                    output,
+                    "barge.gateway.status/1",
+                    vec![("status", json!(status))],
+                )
             } else {
                 println!(
                     "{} (PID {}) serves DNS {} and HTTP(S) {} / {} · {} routes",
@@ -71,9 +90,9 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             }
         }
         "routes" if rest.is_empty() => {
-            let routes = client().await?.list().await.map_err(gateway_error)?;
+            let routes = client(paths).await?.list().await.map_err(gateway_error)?;
             if json {
-                write_routes_json(std::io::stdout().lock(), &routes)
+                write_routes_json(output, &routes)
             } else {
                 for entry in routes {
                     println!(
@@ -94,35 +113,40 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
             let dry_run = options.flag("dry-run");
             import::run(Path::new(file), dry_run, json, || Ok(paths()?.control)).await
         }
-        "register" => {
+        "add" => {
             let route = parse_route(rest)?;
-            let entry = client()
+            let entry = client(paths)
                 .await?
                 .register(route)
                 .await
                 .map_err(gateway_error)?;
             if json {
-                document("barge.gateway.register/1", vec![("route", json!(entry))])
+                write_document(
+                    output,
+                    "barge.gateway.register/1",
+                    vec![("route", json!(entry))],
+                )
             } else {
                 println!(
-                    "Registered {} → {}",
+                    "added route {} to {}",
                     entry.route.name,
                     route_target(&entry.route)
                 );
                 Ok(())
             }
         }
-        "unregister" => {
+        "remove" => {
             let [name, tool, token] = rest else {
                 return Err(usage());
             };
-            let removed = client()
+            let removed = client(paths)
                 .await?
                 .unregister(name, &Owner::new(tool, token))
                 .await
                 .map_err(gateway_error)?;
             if json {
-                document(
+                write_document(
+                    output,
                     "barge.gateway.unregister/1",
                     vec![("name", json!(name)), ("removed", json!(removed))],
                 )
@@ -130,9 +154,9 @@ async fn dispatch(command: &str, rest: &[String], json: bool) -> Result<()> {
                 println!(
                     "{}",
                     if removed {
-                        format!("Removed {name}")
+                        format!("removed route {name}")
                     } else {
-                        format!("{name} was already absent")
+                        format!("found no route named {name}")
                     }
                 );
                 Ok(())
@@ -179,9 +203,7 @@ fn parse_route(args: &[String]) -> Result<Route> {
                 flags = remaining;
             }
             [flag, duration, remaining @ ..] if flag == "--lease" && lease.is_none() => {
-                lease = Some(Duration::from_secs(crate::args::parse_duration_seconds(
-                    "lease", duration,
-                )?));
+                lease = Some(crate::args::positive_duration("lease", duration)?);
                 flags = remaining;
             }
             _ => return Err(usage()),
@@ -214,8 +236,8 @@ fn route_target(route: &Route) -> &str {
         .unwrap_or("unconfigured")
 }
 
-async fn stop(json: bool) -> Result<()> {
-    let stopped = match client().await {
+async fn stop(json: bool, paths: impl Fn() -> Result<Paths>, output: impl Write) -> Result<()> {
+    let stopped = match client(paths).await {
         Ok(mut client) => {
             client
                 .stop(IDENTITY)
@@ -227,14 +249,18 @@ async fn stop(json: bool) -> Result<()> {
         Err(error) => return Err(error),
     };
     if json {
-        document("barge.gateway.stop/1", vec![("stopped", json!(stopped))])
+        write_document(
+            output,
+            "barge.gateway.stop/1",
+            vec![("stopped", json!(stopped))],
+        )
     } else {
         println!(
             "{}",
             if stopped {
-                "Barge gateway is stopping"
+                "requested gateway stop"
             } else {
-                "No gateway is running"
+                "found no running gateway"
             }
         );
         Ok(())
@@ -242,14 +268,14 @@ async fn stop(json: bool) -> Result<()> {
 }
 
 fn usage() -> Error {
-    Error::usage("usage: barge gateway <serve|install|uninstall|stop|status|routes|import|register|unregister>; see barge gateway --help")
+    Error::usage("see barge gateway --help")
 }
 
 fn paths() -> Result<Paths> {
     Paths::production().map_err(gateway_error)
 }
 
-async fn client() -> Result<Client> {
+async fn client(paths: impl Fn() -> Result<Paths>) -> Result<Client> {
     Client::connect(paths()?.control)
         .await
         .map_err(gateway_error)
@@ -261,11 +287,8 @@ fn init_logging() {
         .try_init();
 }
 
-async fn serve(replace: bool, high_ports: bool) -> Result<()> {
-    init_logging();
-    let mut config = install::configure(Config::new(paths()?))?;
-    config.identity = IDENTITY.to_owned();
-    config.control_shutdown = true;
+fn production_config(paths: Paths, high_ports: bool) -> Result<Config> {
+    let mut config = install::configure(Config::new(paths))?;
     #[cfg(target_os = "macos")]
     {
         config.use_bind_broker = true;
@@ -273,6 +296,13 @@ async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     if high_ports {
         config = config.with_high_ports();
     }
+    Ok(config)
+}
+
+async fn serve(mut config: Config, replace: bool) -> Result<()> {
+    init_logging();
+    config.identity = IDENTITY.to_owned();
+    config.control_shutdown = true;
     let mut terminate = signal(SignalKind::terminate()).map_err(io_error)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(io_error)?;
     let result = if replace {
@@ -283,10 +313,10 @@ async fn serve(replace: bool, high_ports: bool) -> Result<()> {
     .map_err(gateway_error)?;
     let Election::Host(host) = result else {
         return Err(Error::refused(
-            "a gateway is already running; use gateway status or explicit gateway serve --replace",
+            "a gateway is already running; use gateway status or explicit gateway start --replace",
         ));
     };
-    eprintln!("Barge gateway listening at {}", host.endpoints().https);
+    eprintln!("started gateway at {}", host.endpoints().https);
     host.serve(async {
         tokio::select! {
             _ = terminate.recv() => {}
@@ -373,6 +403,111 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
 
     use super::*;
+
+    async fn fixture_command(
+        paths: &Paths,
+        verb: &str,
+        rest: &[&str],
+        json: bool,
+        output: impl Write,
+    ) -> Result<()> {
+        let arguments: Vec<_> = ["gateway", verb]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        let canonical = crate::usage::canonical_arguments(&arguments);
+        let arguments = canonical.as_deref().unwrap_or(&arguments);
+        assert!(crate::usage::known_command(arguments));
+        dispatch(
+            &arguments[1],
+            &arguments[2..],
+            json,
+            || Ok(paths.clone()),
+            |paths, _| Ok(Config::private(paths.state)),
+            output,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn legacy_and_canonical_verbs_control_private_gateway_hosts() {
+        let mut responses = Vec::new();
+        for (start, add, remove, stop) in [
+            ("start", "add", "remove", "stop"),
+            ("serve", "register", "unregister", "down"),
+        ] {
+            let temp = tempfile::Builder::new().prefix("gw-").tempdir().unwrap();
+            let paths = Paths::new(temp.path().join("host"));
+            let host = fixture_command(&paths, start, &[], false, std::io::sink());
+            let commands = async {
+                // The socket is created by the real start handler. The
+                // protocol handshake then confirms the listener is serving.
+                while !paths.control.exists() {
+                    tokio::task::yield_now().await;
+                }
+                let mut client = Client::connect(&paths.control).await.unwrap();
+                let status = client.status().await.unwrap();
+                assert_eq!(status.identity, IDENTITY);
+                assert!(status.endpoints.http.ip().is_loopback());
+                assert!(client.list().await.unwrap().is_empty());
+
+                let mut added = Vec::new();
+                fixture_command(
+                    &paths,
+                    add,
+                    &["alias.test", "127.0.0.1:3000", "test-tool", "test-claim"],
+                    true,
+                    &mut added,
+                )
+                .await?;
+                let routes = client.list().await.unwrap();
+                assert_eq!(routes.len(), 1);
+                assert_eq!(routes[0].route.name, "alias.test");
+                assert_eq!(routes[0].route.upstream.as_deref(), Some("127.0.0.1:3000"));
+                let added: serde_json::Value = serde_json::from_slice(&added).unwrap();
+                assert_eq!(
+                    added,
+                    json!({"schema":"barge.gateway.register/1","data":{"route":routes[0]}})
+                );
+
+                let mut removed = Vec::new();
+                fixture_command(
+                    &paths,
+                    remove,
+                    &["alias.test", "test-tool", "test-claim"],
+                    true,
+                    &mut removed,
+                )
+                .await?;
+                assert!(client.list().await.unwrap().is_empty());
+                let removed: serde_json::Value = serde_json::from_slice(&removed).unwrap();
+                assert_eq!(
+                    removed,
+                    json!({"schema":"barge.gateway.unregister/1","data":{"name":"alias.test","removed":true}})
+                );
+                drop(client);
+
+                let mut stopped = Vec::new();
+                fixture_command(&paths, stop, &[], true, &mut stopped).await?;
+                let stopped: serde_json::Value = serde_json::from_slice(&stopped).unwrap();
+                assert_eq!(
+                    stopped,
+                    json!({"schema":"barge.gateway.stop/1","data":{"stopped":true}})
+                );
+                Ok([added, removed, stopped])
+            };
+            let ((), documents) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::try_join!(host, commands)
+            })
+            .await
+            .expect("gateway started and stopped")
+            .unwrap();
+            assert!(!paths.control.exists(), "{stop} left the gateway running");
+            responses.push(documents);
+        }
+        assert_eq!(responses[0], responses[1]);
+    }
 
     #[test]
     fn register_accepts_checkout_and_lease() {
