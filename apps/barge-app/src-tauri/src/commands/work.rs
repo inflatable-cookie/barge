@@ -55,7 +55,7 @@ pub(crate) async fn work_status_in(
 pub async fn work_status(
     state: tauri::State<'_, super::machines::MachineState>,
 ) -> Result<WorkSnapshot, String> {
-    let skip = crate::machines::offline_names(&state.0);
+    let skip = crate::machines::service_poll_skips(&state.0);
     let (urls, gateway_error) = match barge_gateway::Paths::production() {
         Ok(paths) => match crate::network::service_urls_result(&paths.control).await {
             Ok(urls) => (urls, None),

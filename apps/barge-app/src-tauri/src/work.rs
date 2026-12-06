@@ -241,7 +241,7 @@ pub fn read_services(
         if skip.contains(&name) {
             errors.push(ServiceSourceError {
                 machine: name,
-                error: "Not checked (machine offline)".into(),
+                error: "Not checked (machine asleep or offline)".into(),
             });
             continue;
         }

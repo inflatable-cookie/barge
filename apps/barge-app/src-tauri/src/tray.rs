@@ -181,7 +181,7 @@ fn read_storage() -> Storage {
 }
 
 fn read_work(app: &AppHandle) -> WorkMenuState {
-    let skip = crate::machines::offline_names(&app.state::<MachineState>().0);
+    let skip = crate::machines::service_poll_skips(&app.state::<MachineState>().0);
     let account = barge::Barge::open_read_only().map_err(|error| error.to_string());
     let registry = barge_machine::Registry::discover().map_err(|error| error.to_string());
     work::read_menu_state(

@@ -393,7 +393,7 @@ fn displaced_search_does_not_enter_another_areas_root() {
     }
     fs::remove_dir(&source).unwrap();
     let area = fixture.barge.find_area("oxide/pool").unwrap();
-    assert_eq!(area.status().unwrap().displaced_at, None);
+    assert_eq!(area.displaced_folder().unwrap(), None);
 }
 
 #[test]
