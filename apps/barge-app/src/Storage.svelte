@@ -1,244 +1,526 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import DoctorStatusView from "./DoctorStatus.svelte";
+  import { onMount, untrack } from "svelte";
   import {
     Button,
-    Callout,
-    EmptyState,
     Meter,
-    Pill,
     StatusIndicator,
-    TimeAgo,
   } from "@inflatable-cookie/poodle-svelte";
-  import { formatBytes } from "./format";
+  import { diskIcon } from "./icons";
+  import { countLabel, describeError, formatBytes } from "./format";
+  import { observation } from "./observation.svelte";
+  import { itemSelection } from "./selection.svelte";
+  import DetailFact from "./DetailFact.svelte";
+  import ItemDetail from "./ItemDetail.svelte";
+  import OverviewGroup from "./OverviewGroup.svelte";
+  import OverviewHeader from "./OverviewHeader.svelte";
+  import OverviewRow from "./OverviewRow.svelte";
+  import ReadIssue from "./ReadIssue.svelte";
   import type {
     AppApi,
     DiskVolumeView,
     DoctorStatus,
     RamVolumeView,
-    StorageOverview,
+    ScratchProjectView,
   } from "./types";
 
-  let { api }: { api: AppApi } = $props();
+  let { api, visit }: { api: AppApi; visit: number } = $props();
+  const storage = observation(() => api.storageOverview());
 
-  let overview = $state<StorageOverview>({ volumes: [], ram_volumes: [], scratch: [] });
-  let doctor = $state<DoctorStatus | null>(null);
-  let storageError = $state("");
-  let observedAt = $state<number | null>(null);
-  let loading = $state(true);
-  let reading = $state(false);
-  let readEpoch = 0;
+  type Selected =
+    | { kind: "volume"; value: DiskVolumeView }
+    | { kind: "ram"; value: RamVolumeView }
+    | { kind: "scratch"; value: ScratchProjectView }
+    | { kind: "doctor" };
+  const selection = itemSelection<Selected>();
 
-  /** Tauri rejects with a string; a browser or test rejects with an Error. */
-  function describe(reason: unknown) {
-    return reason instanceof Error ? reason.message : String(reason);
-  }
+  let doctor = $state.raw<DoctorStatus | null>(null);
+  let measuring = $state(false);
+  let measured = $state.raw<Array<ScratchProjectView> | null>(null);
+  let sizeError = $state<string | null>(null);
+  let now = $state(Date.now());
+  let refresh = 0;
 
-  function volumeTone(volume: DiskVolumeView): "success" | "warning" | "danger" | "neutral" {
-    if (volume.presence === "mismatch") {return "danger";}
-    if (volume.presence === "absent") {return "warning";}
-    const free = volume.free_bytes ?? 0;
-    if (volume.floor_bytes > 0 && free <= volume.floor_bytes) {return "danger";}
-    if (volume.reserve_bytes > 0 && free <= volume.reserve_bytes) {return "warning";}
-    return "success";
-  }
+  let volumes = $derived(storage.data?.volumes ?? []);
+  let ramVolumes = $derived(storage.data?.ram_volumes ?? []);
+  let scratch = $derived(measured ?? storage.data?.scratch ?? []);
+  let primary = $derived(volumes.length ? volumes : ramVolumes);
+  let totalFree = $derived(
+    primary.reduce((sum, volume) => sum + (volume.free_bytes ?? 0), 0),
+  );
+  let hasFree = $derived(primary.some((volume) => volume.free_bytes !== null));
+  let loading = $derived(storage.reading && !storage.data);
+  let findings = $derived(doctor?.observation?.findings ?? 0);
+  let worst = $derived.by(() => {
+    const candidates = [...volumes, ...ramVolumes].map((volume) => ({
+      name: volume.name,
+      ...capacityState(volume),
+    }));
+    return candidates.reduce<(typeof candidates)[number] | null>(
+      (current, next) =>
+        next.priority > (current?.priority ?? 0) ? next : current,
+      null,
+    );
+  });
 
-  function volumeStatusLabel(volume: DiskVolumeView): string {
-    if (volume.presence === "absent") {return "Absent";}
-    if (volume.presence === "mismatch") {return "Different volume at mount";}
-    const free = volume.free_bytes ?? 0;
-    if (volume.floor_bytes > 0 && free <= volume.floor_bytes) {return "Below floor";}
-    if (volume.reserve_bytes > 0 && free <= volume.reserve_bytes) {return "Below reserve";}
-    return "Present";
-  }
-
-  function ramStatus(ram: RamVolumeView) {
-    if (ram.presence === "present") {return { label: "Attached", tone: "success" as const };}
-    if (ram.presence === "mismatch") {return { label: "Mismatch", tone: "danger" as const };}
-    return { label: "Detached", tone: "neutral" as const };
-  }
-
-  function ramUsageTone(ram: RamVolumeView): "success" | "warning" | "danger" {
-    if (ram.free_bytes !== null && ram.reserve_bytes > 0 && ram.free_bytes <= ram.reserve_bytes) {
-      return "warning";
+  let diagnostics = $derived([
+    ...(storage.error ? [storage.error] : []),
+    ...(doctor?.error ? [`Doctor: ${doctor.error}`] : []),
+    ...(sizeError ? [`Scratch sizes: ${sizeError}`] : []),
+  ]);
+  let issue = $derived(
+    storage.error
+      ? "Storage could not be read"
+      : doctor?.error
+        ? "Doctor unavailable"
+        : "Scratch sizes unavailable",
+  );
+  let selected = $derived.by(() => {
+    const item = selection.item;
+    if (!item || item.kind === "doctor") {
+      return item;
     }
-    return "success";
+    if (item.kind === "volume") {
+      return {
+        ...item,
+        value: volumes.find((v) => v.name === item.value.name) ?? item.value,
+      };
+    }
+    if (item.kind === "ram") {
+      return {
+        ...item,
+        value: ramVolumes.find((v) => v.name === item.value.name) ?? item.value,
+      };
+    }
+    return {
+      ...item,
+      value:
+        scratch.find((row) => scratchKey(row) === scratchKey(item.value)) ??
+        item.value,
+    };
+  });
+
+  function scratchKey(item: ScratchProjectView) {
+    return JSON.stringify([item.volume, item.namespace, item.project]);
   }
 
-  /**
-   * Reads storage on open, and when the operator asks for a refresh. It is
-   * never polled (app.md, Architecture): a poll only ever covers machine state.
-   */
-  async function readStorage() {
-    const epoch = (readEpoch += 1);
-    reading = true;
+  function capacityState(volume: DiskVolumeView | RamVolumeView) {
+    if (volume.presence === "mismatch") {
+      return { label: "Mount mismatch", tone: "danger" as const, priority: 5 };
+    }
+    if (volume.presence === "absent") {
+      if ("source" in volume) {
+        return { label: "Detached", tone: "neutral" as const, priority: 0 };
+      }
+      return { label: "Absent", tone: "warning" as const, priority: 3 };
+    }
+    const free = volume.free_bytes;
+    if (free === null) {
+      return {
+        label: "Space unavailable",
+        tone: "warning" as const,
+        priority: 1,
+      };
+    }
+    if (
+      "floor_bytes" in volume &&
+      volume.floor_bytes > 0 &&
+      free <= volume.floor_bytes
+    ) {
+      return { label: "Below floor", tone: "danger" as const, priority: 4 };
+    }
+    if (volume.reserve_bytes > 0 && free <= volume.reserve_bytes) {
+      return { label: "Below reserve", tone: "warning" as const, priority: 2 };
+    }
+    return {
+      label: "source" in volume ? "Attached" : "Healthy",
+      tone: "success" as const,
+      priority: 0,
+    };
+  }
+
+  async function readDoctor(request: number) {
     try {
-      const nextOverview = await api.storageOverview();
-      if (epoch !== readEpoch) {return;}
-      overview = nextOverview;
-      observedAt = Date.now();
-      storageError = "";
-      loading = false;
-      try {
-        const nextDoctor = await api.doctorStatus();
-        if (epoch !== readEpoch) {return;}
-        doctor = nextDoctor;
-      } catch (error) {
-        if (epoch !== readEpoch) {return;}
-        doctor = { observation: doctor?.observation ?? null, error: describe(error) };
+      const next = await api.doctorStatus();
+      if (request === refresh) {
+        doctor = next;
       }
     } catch (error) {
-      if (epoch !== readEpoch) {return;}
-      // Keep the last observation and say when it was, rather than implying the
-      // volumes are current.
-      storageError = `Could not read storage: ${describe(error)}`;
-    } finally {
-      if (epoch === readEpoch) {
-        loading = false;
-        reading = false;
+      if (request === refresh) {
+        doctor = {
+          observation: doctor?.observation ?? null,
+          error: describeError(error),
+        };
       }
     }
   }
 
-  onMount(() => {
-    void readStorage();
+  async function readStorage() {
+    const request = ++refresh;
+    measuring = false;
+    void readDoctor(request);
+    await storage.read();
+    if (request !== refresh || storage.error) {
+      return;
+    }
+    now = Date.now();
+    measured = null;
+    sizeError = null;
+    measuring =
+      storage.data?.scratch.some((row) => row.unmeasured_roots > 0) ?? false;
+    if (!measuring) {
+      return;
+    }
+    try {
+      const sizes = await api.storageScratchSizes();
+      if (request === refresh) {
+        measured = sizes;
+      }
+    } catch (error) {
+      if (request === refresh) {
+        sizeError = describeError(error);
+      }
+    } finally {
+      if (request === refresh) {
+        measuring = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    void visit;
+    untrack(() => void readStorage());
   });
+
+  onMount(() => {
+    const clock = setInterval(() => (now = Date.now()), 1000);
+    return () => {
+      clearInterval(clock);
+      refresh += 1;
+    };
+  });
+
+  function scratchState(item: ScratchProjectView) {
+    if (item.unavailable) {
+      return { label: "Unavailable", tone: "warning" as const };
+    }
+    if (item.fallback) {
+      return { label: "Fallback", tone: "warning" as const };
+    }
+    if (item.unmeasured_roots) {
+      return {
+        label: measuring ? "Measuring" : "Partial size",
+        tone: measuring ? ("pending" as const) : ("warning" as const),
+      };
+    }
+    return undefined;
+  }
+
+  function volumeFree(bytes: number | null) {
+    if (bytes === null) {
+      return "—";
+    }
+    const gib = bytes / 1024 ** 3;
+    return `${gib.toFixed(gib >= 10 || Number.isInteger(gib) ? 0 : 1)} GiB free`;
+  }
+
+  function scratchValue(item: ScratchProjectView) {
+    if (
+      item.unavailable ||
+      (item.unmeasured_roots === item.roots &&
+        item.bytes === 0 &&
+        item.roots > 0)
+    ) {
+      return "—";
+    }
+    return `${item.unmeasured_roots ? "≥ " : ""}${formatBytes(item.bytes)}`;
+  }
 </script>
 
-<div class="heading">
-  <h1>Storage</h1>
-  <Button variant="ghost" size="sm" disabled={reading} onClick={() => void readStorage()}>
-    {reading ? "Refreshing…" : "Refresh"}
-  </Button>
-</div>
-
-{#if loading}
-  <p class="muted">Checking storage…</p>
-{:else}
-  {#if storageError}
-    <Callout
-      tone="danger"
-      announceMode="assertive"
-      title="Storage could not be read"
-      message={storageError}
-    />
-  {/if}
-
-  {#if observedAt !== null}
-    <p class="observed">
-      Last read <TimeAgo datetime={observedAt} live={false} />{#if storageError} · showing an earlier observation{/if}
-    </p>
-
-    <section class="area-section" aria-label="Volumes">
-      <h2 class="section-label">Volumes</h2>
-      {#if overview.volumes.length === 0}
-        <EmptyState
-          title="No volumes registered"
-          message="Register a volume with Barge to see free space against its reserve and floor."
-        />
-      {:else}
-        <ul class="data-list">
-          {#each overview.volumes as volume (volume.name)}
-            {@const tone = volumeTone(volume)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{volume.name}</strong>
-                  <StatusIndicator status={tone} label={volumeStatusLabel(volume)} />
-                </div>
-                <p class="muted mono">{volume.mount}</p>
-                <div class="threshold-line">
-                  <span class="tabular">
-                    {#if volume.presence === "present" && volume.free_bytes !== null}
-                      {formatBytes(volume.free_bytes)} free
-                    {:else}
-                      Space unavailable
-                    {/if}
-                  </span>
-                  <span class="muted tabular">Reserve {formatBytes(volume.reserve_bytes)}</span>
-                  <span class="muted tabular">Floor {formatBytes(volume.floor_bytes)}</span>
-                </div>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-
-    <section class="area-section" aria-label="RAM volume">
-      <h2 class="section-label">RAM volume</h2>
-      {#if overview.ram_volumes.length === 0}
-        <p class="muted">No RAM volume configured.</p>
-      {:else}
-        <ul class="data-list">
-          {#each overview.ram_volumes as ram (ram.name)}
-            {@const state = ramStatus(ram)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{ram.name}</strong>
-                  <StatusIndicator status={state.tone} label={state.label} />
-                  <Pill size="sm" tone="neutral">{ram.source === "managed" ? "Managed" : "tmpfs"}</Pill>
-                </div>
-                <div class="threshold-line">
-                  <span class="tabular">Size {formatBytes(ram.size_bytes)}</span>
-                  {#if ram.used_bytes !== null && ram.free_bytes !== null}
-                    <span class="tabular">{formatBytes(ram.used_bytes)} used</span>
-                    <span class="muted tabular">{formatBytes(ram.free_bytes)} free</span>
-                  {:else}
-                    <span class="muted">Not attached</span>
-                  {/if}
-                  <span class="muted tabular">Reserve {formatBytes(ram.reserve_bytes)}</span>
-                </div>
-                {#if ram.used_bytes !== null && ram.size_bytes > 0}
-                  <div class="ram-meter">
-                    <Meter
-                      value={ram.used_bytes}
-                      min={0}
-                      max={ram.size_bytes}
-                      tone={ramUsageTone(ram)}
-                      size="sm"
-                      ariaLabel={`${ram.name} usage`}
-                    />
-                  </div>
-                {/if}
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-
-    <section class="area-section" aria-label="Scratch by project">
-      <h2 class="section-label">Scratch</h2>
-      {#if overview.scratch.length === 0}
-        <p class="muted">No project scratch recorded.</p>
-      {:else}
-        <ul class="data-list">
-          {#each overview.scratch as item (`${item.volume}:${item.project}`)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{item.project}</strong>
-                  <Pill size="sm" tone="neutral">{item.volume}</Pill>
-                  {#if item.fallback}
-                    <Pill size="sm" tone="warning">Fallback</Pill>
-                  {/if}
-                </div>
-                {#if item.unavailable}
-                  <p class="muted">{item.unavailable}</p>
-                {:else}
-                  <p class="muted tabular">
-                    {formatBytes(item.bytes)}{#if item.unmeasured_roots > 0}{" "}recorded · {item.unmeasured_roots} unmeasured{/if} · {item.roots} {item.roots === 1 ? "root" : "roots"}
-                  </p>
-                {/if}
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-  {/if}
-
-  <DoctorStatusView status={doctor} />
+<OverviewHeader
+  title="Storage"
+  at={storage.at}
+  {now}
+  reading={storage.reading}
+  stale={!!storage.error && !!storage.data}
+  retry={diagnostics.length > 0}
+  onRefresh={() => void readStorage()}
+/>
+{#if diagnostics.length}
+  <ReadIssue
+    title={issue}
+    {diagnostics}
+    reading={storage.reading}
+    onRetry={() => void readStorage()}
+  />
 {/if}
+
+{#if hasFree || worst || findings > 0}
+  <div class="overview-summary">
+    {#if hasFree}<strong class="tabular">
+        {formatBytes(totalFree)} free
+      </strong>{/if}
+    {#if worst}<StatusIndicator
+        size="sm"
+        status={worst.tone}
+        label={`${worst.name} · ${worst.label}`}
+      />{/if}
+    {#if findings > 0}
+      <div class="summary-end">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={(event) => {
+            if (event.currentTarget instanceof HTMLButtonElement) {
+              selection.open({ kind: "doctor" }, event.currentTarget);
+            }
+          }}
+        >
+          <StatusIndicator
+            size="sm"
+            status="warning"
+            label={countLabel(findings, "doctor finding")}
+          />
+        </Button>
+      </div>
+    {/if}
+  </div>
+{/if}
+
+{#if loading || storage.data}
+  <OverviewGroup
+    title="Volumes"
+    count={volumes.length}
+    {loading}
+    empty={volumes.length
+      ? undefined
+      : ramVolumes.length
+        ? "No disk volumes registered"
+        : "No volumes registered"}
+  >
+    <ul class="overview-list">
+      {#each volumes as volume (volume.name)}
+        <OverviewRow
+          itemKey={`volume:${volume.name}`}
+          name={volume.name}
+          context={volume.availability === "permanent"
+            ? "Permanent disk"
+            : "Ephemeral disk"}
+          icon={diskIcon}
+          status={capacityState(volume)}
+          value={volumeFree(volume.free_bytes)}
+          selected={selection.key === `volume:${volume.name}`}
+          onSelect={(trigger) =>
+            selection.open({ kind: "volume", value: volume }, trigger)}
+        />
+      {/each}
+    </ul>
+  </OverviewGroup>
+  <OverviewGroup
+    title="Scratch"
+    count={scratch.length}
+    {loading}
+    empty={!scratch.length ? "No project scratch recorded" : undefined}
+  >
+    <ul class="overview-list">
+      {#each scratch as item (scratchKey(item))}
+        <OverviewRow
+          itemKey={scratchKey(item)}
+          name={item.project}
+          context={item.fallback
+            ? `Internal fallback for ${item.volume}`
+            : item.volume}
+          icon="inbox"
+          status={scratchState(item)}
+          value={scratchValue(item)}
+          selected={selection.key === scratchKey(item)}
+          onSelect={(trigger) =>
+            selection.open({ kind: "scratch", value: item }, trigger)}
+        />
+      {/each}
+    </ul>
+  </OverviewGroup>
+  {#if ramVolumes.length}
+    <OverviewGroup title="RAM volume" count={ramVolumes.length}>
+      <ul class="overview-list">
+        {#each ramVolumes as ram (ram.name)}
+          <OverviewRow
+            itemKey={`ram:${ram.name}`}
+            name={ram.name}
+            context={ram.source === "managed" ? "Managed RAM disk" : "tmpfs"}
+            icon={diskIcon}
+            status={capacityState(ram)}
+            value={volumeFree(ram.free_bytes)}
+            selected={selection.key === `ram:${ram.name}`}
+            onSelect={(trigger) =>
+              selection.open({ kind: "ram", value: ram }, trigger)}
+          />
+        {/each}
+      </ul>
+    </OverviewGroup>
+  {/if}
+{/if}
+
+{#snippet capacity(
+  free: number,
+  reserve: number,
+  floor: number,
+  tone: "success" | "warning" | "danger" | "neutral",
+)}
+  {@const maximum = Math.max(1, free, reserve, floor)}
+  <div class="capacity">
+    <strong class="tabular">{formatBytes(free)} free</strong>
+    <div class="capacity-scale">
+      <Meter
+        value={free}
+        min={0}
+        max={maximum}
+        {tone}
+        size="sm"
+        ariaLabel={`Free space, ${formatBytes(free)} on a scale to ${formatBytes(maximum)}`}
+      />
+      {#if floor > 0}<span
+          class="floor-marker"
+          style:left={`${(floor / maximum) * 100}%`}
+        ></span>{/if}
+      {#if reserve > 0}<span
+          class="reserve-marker"
+          style:left={`${(reserve / maximum) * 100}%`}
+        ></span>{/if}
+    </div>
+    <div class="capacity-labels">
+      {#if floor > 0}<span class="floor-label">
+          Floor {formatBytes(floor)}
+        </span>{/if}
+      {#if reserve > 0}<span class="reserve-label">
+          Reserve {formatBytes(reserve)}
+        </span>{/if}
+    </div>
+  </div>
+{/snippet}
+
+<ItemDetail
+  title={selected?.kind === "scratch"
+    ? selected.value.project
+    : selected?.kind === "volume" || selected?.kind === "ram"
+      ? selected.value.name
+      : "Doctor"}
+  open={selected !== null}
+  onClose={() => void selection.close()}
+>
+  {#if selected?.kind === "volume" || selected?.kind === "ram"}
+    {@const volume = selected.value}
+    {@const state = capacityState(volume)}
+    <StatusIndicator status={state.tone} label={state.label} />
+    {#if volume.free_bytes !== null}
+      {@render capacity(
+        volume.free_bytes,
+        volume.reserve_bytes,
+        "floor_bytes" in volume ? volume.floor_bytes : 0,
+        state.tone,
+      )}
+    {/if}
+    <dl class="detail-facts">
+      <DetailFact label="Mount" value={volume.mount} />
+      {#if "durability" in volume}
+        <DetailFact
+          label="Availability"
+          value={volume.availability === "permanent"
+            ? "Permanent"
+            : "Ephemeral"}
+        />
+        <DetailFact
+          label="Durability"
+          value={volume.durability === "kept" ? "Kept" : "Expendable"}
+        />
+        {#if volume.free_bytes === null}<DetailFact
+            label="Floor"
+            value={formatBytes(volume.floor_bytes)}
+          />{/if}
+      {:else}
+        <DetailFact
+          label="Source"
+          value={volume.source === "managed" ? "Managed RAM disk" : "tmpfs"}
+        />
+        <DetailFact label="Size" value={formatBytes(volume.size_bytes)} />
+        {#if volume.used_bytes !== null}<DetailFact
+            label="Used"
+            value={formatBytes(volume.used_bytes)}
+          />{/if}
+      {/if}
+      {#if volume.free_bytes === null}<DetailFact
+          label="Reserve"
+          value={formatBytes(volume.reserve_bytes)}
+        />{/if}
+    </dl>
+  {:else if selected?.kind === "scratch"}
+    {@const item = selected.value}
+    <dl class="detail-facts">
+      <DetailFact label="Volume" value={item.volume} />
+      <DetailFact
+        label="Placement"
+        value={item.fallback
+          ? "Internal fallback"
+          : item.unavailable
+            ? "Unavailable"
+            : "On volume"}
+      />
+      <DetailFact label="Space used" value={scratchValue(item)} />
+      <DetailFact label="Roots" value={String(item.roots)} />
+      {#if item.unmeasured_roots}<DetailFact
+          label="Unmeasured roots"
+          value={String(item.unmeasured_roots)}
+        />{/if}
+      {#if item.unavailable}<DetailFact
+          label="Diagnosis"
+          value={item.unavailable}
+        />{/if}
+    </dl>
+  {:else if selected?.kind === "doctor" && doctor?.observation}
+    <p class="muted">
+      Checked {new Date(
+        doctor.observation.observed_at_unix_ms,
+      ).toLocaleString()}{doctor.error ? " · Stale" : ""}
+    </p>
+    <dl class="detail-facts">
+      {#each doctor.observation.items as item (`${item.kind}:${item.target}:${item.summary}`)}
+        <DetailFact
+          label={item.target}
+          value={item.detail ? `${item.summary}\n${item.detail}` : item.summary}
+        />
+      {/each}
+    </dl>
+  {/if}
+</ItemDetail>
+
+<style>
+  .capacity {
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: var(--poodle-radius-surface);
+    background: var(--poodle-color-background-canvas);
+  }
+  .capacity-scale {
+    position: relative;
+    margin: 10px 0 8px;
+  }
+  .floor-marker,
+  .reserve-marker {
+    position: absolute;
+    inset-block: -2px;
+    border-inline-start: 2px solid;
+  }
+  .floor-marker {
+    color: var(--poodle-color-status-danger);
+  }
+  .reserve-marker {
+    color: var(--poodle-color-status-warning);
+  }
+  .capacity-labels {
+    color: var(--poodle-color-text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+  }
+</style>

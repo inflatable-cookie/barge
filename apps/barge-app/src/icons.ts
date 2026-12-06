@@ -26,3 +26,13 @@ export const offerIcons: Record<Offer, IconProp> = {
   cancel: "x",
   moonlight: "monitor-play",
 };
+
+export const diskIcon: IconProp = [
+  ["path", { d: "M5.45 5h13.1L22 12v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5l3.45-7Z" }],
+  ["path", { d: "M2 12h20M6 15.5h.01M10 15.5h.01" }],
+];
+export const serverIcon: IconProp = [
+  ["rect", { x: "3", y: "3", width: "18", height: "7", rx: "2" }],
+  ["rect", { x: "3", y: "14", width: "18", height: "7", rx: "2" }],
+  ["path", { d: "M7 6.5h.01M7 17.5h.01" }],
+];

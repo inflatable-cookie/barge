@@ -198,6 +198,10 @@ impl Entry {
             || machine_state::status(&input),
             |seconds| machine_state::status_with_wake_timeout(&input, seconds * 1000),
         );
+        if status.phase == machine_state::Phase::Checking && self.last_poll_started_at.is_some() {
+            status.phase = machine_state::Phase::Offline;
+            status.offers.push(machine_state::Offer::Wake);
+        }
         if self
             .state
             .as_ref()
@@ -1315,7 +1319,7 @@ mod tests {
         let view = &observations.lock().unwrap().snapshot(now_ms())[0];
         assert_eq!(view.name, "pc");
         assert_eq!(view.status.phase, machine_state::Phase::Checking);
-        assert_eq!(view.status.offers, vec![machine_state::Offer::Wake]);
+        assert!(view.status.offers.is_empty());
         assert_eq!(view.seen_at_unix_ms, None);
     }
 

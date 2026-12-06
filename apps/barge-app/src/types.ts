@@ -22,7 +22,8 @@ export interface RamVolumeView {
   source: "managed" | "tmpfs";
 }
 
-interface ScratchProjectView {
+export interface ScratchProjectView {
+  namespace: string;
   project: string;
   volume: string;
   roots: number;
@@ -38,7 +39,7 @@ export interface StorageOverview {
   scratch: Array<ScratchProjectView>;
 }
 
-export interface DoctorFinding {
+interface DoctorFinding {
   kind: "volume" | "binding" | "misplaced_area";
   target: string;
   summary: string;
@@ -176,6 +177,7 @@ export interface Preferences {
 
 export interface AppApi {
   storageOverview(): Promise<StorageOverview>;
+  storageScratchSizes(): Promise<Array<ScratchProjectView>>;
   doctorStatus(): Promise<DoctorStatus>;
   workStatus(): Promise<WorkSnapshot>;
   stopService(machine: string, id: string): Promise<void>;

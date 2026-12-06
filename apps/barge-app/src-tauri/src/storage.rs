@@ -1,6 +1,6 @@
 //! Read-only storage projection for the app renderer and menu bar.
 
-use barge::{Availability, Barge, Durability, RamSource, VolumeState};
+use barge::{AreaStatus, Availability, Barge, Durability, RamSource, VolumeState};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -27,6 +27,8 @@ pub struct VolumeSummary {
     pub presence: Presence,
     pub free_bytes: Option<u64>,
     pub is_ram: bool,
+    pub reserve_bytes: u64,
+    pub floor_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,12 +58,54 @@ pub struct RamVolumeView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScratchProjectView {
     pub project: String,
+    pub namespace: String,
     pub volume: String,
     pub roots: usize,
     pub bytes: u64,
     pub unmeasured_roots: usize,
     pub fallback: bool,
     pub unavailable: Option<String>,
+}
+
+impl From<AreaStatus> for ScratchProjectView {
+    fn from(area: AreaStatus) -> Self {
+        Self {
+            project: area.name,
+            namespace: area.namespace,
+            volume: area.volume,
+            roots: area.roots,
+            bytes: area.bytes,
+            unmeasured_roots: area.unmeasured_roots,
+            fallback: area.fallback,
+            unavailable: area.unavailable,
+        }
+    }
+}
+
+fn is_scratch(namespace: &str) -> bool {
+    namespace == "scratch" || namespace.starts_with("scratch-")
+}
+
+fn sort_scratch(scratch: &mut [ScratchProjectView]) {
+    scratch.sort_by(|left, right| {
+        right
+            .bytes
+            .cmp(&left.bytes)
+            .then_with(|| left.project.cmp(&right.project))
+            .then_with(|| left.volume.cmp(&right.volume))
+            .then_with(|| left.namespace.cmp(&right.namespace))
+    });
+}
+
+pub fn scratch_sizes(barge: &Barge) -> barge::Result<Vec<ScratchProjectView>> {
+    let mut scratch = barge
+        .areas()?
+        .into_iter()
+        .filter(|area| is_scratch(&area.record().namespace))
+        .map(|area| area.status_with_sizes().map(ScratchProjectView::from))
+        .collect::<barge::Result<Vec<_>>>()?;
+    sort_scratch(&mut scratch);
+    Ok(scratch)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -87,6 +131,8 @@ pub fn volumes(barge: &Barge) -> barge::Result<Vec<VolumeSummary>> {
                 presence,
                 free_bytes,
                 is_ram: volume.spec().ram.is_some(),
+                reserve_bytes: volume.spec().reserve_bytes,
+                floor_bytes: volume.spec().floor_bytes,
             })
         })
         .collect()
@@ -137,28 +183,11 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
             });
         }
 
-        for area in entry.areas {
-            if area.namespace == "scratch" || area.namespace.starts_with("scratch-") {
-                scratch.push(ScratchProjectView {
-                    project: area.name,
-                    volume: area.volume,
-                    roots: area.roots,
-                    bytes: area.bytes,
-                    unmeasured_roots: area.unmeasured_roots,
-                    fallback: area.fallback,
-                    unavailable: area.unavailable,
-                });
-            }
-        }
+        scratch.extend(entry.areas.into_iter().filter_map(|area| {
+            is_scratch(&area.namespace).then(|| ScratchProjectView::from(area))
+        }));
     }
-
-    scratch.sort_by(|left, right| {
-        right
-            .bytes
-            .cmp(&left.bytes)
-            .then_with(|| left.project.cmp(&right.project))
-            .then_with(|| left.volume.cmp(&right.volume))
-    });
+    sort_scratch(&mut scratch);
 
     Ok(StorageOverview {
         volumes,

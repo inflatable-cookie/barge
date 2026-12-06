@@ -81,6 +81,7 @@ export function tone(status: MachineStatus): Tone {
   switch (status.phase) {
     case "awake":
       return "success";
+    case "checking":
     case "waking":
     case "pending":
     case "going_down":
@@ -113,6 +114,9 @@ export function offerLabel(offer: Offer, kind: MachineKind = "machine"): string 
 
 /** The one most likely action, shown prominently: Wake, Sleep or Cancel. */
 function primaryOffer(status: MachineStatus): Offer | null {
+  if (status.phase === "checking") {
+    return null;
+  }
   return (
     (["wake", "sleep", "cancel"] as const).find((offer) => status.offers.includes(offer)) ?? null
   );

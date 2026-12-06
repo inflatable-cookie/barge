@@ -257,9 +257,9 @@ fn is_awake(observation: Option<&State>) -> bool {
 fn settled(input: &Input) -> Status {
     if !input.reachable {
         // Never observed, and nothing sent: the registry names the machine but
-        // no poll has reported back yet. It offers Wake, which needs no daemon.
+        // no poll has reported back yet.
         if input.observation.is_none() && input.last_action.is_none() {
-            return plain(Phase::Checking, vec![Offer::Wake], input);
+            return plain(Phase::Checking, Vec::new(), input);
         }
         plain(Phase::Offline, vec![Offer::Wake], input)
     } else if is_awake(input.observation) {
@@ -371,7 +371,7 @@ mod tests {
             last_action: None,
         });
         assert_eq!(status.phase, Phase::Checking);
-        assert_eq!(status.offers, vec![Offer::Wake]);
+        assert!(status.offers.is_empty());
         assert_eq!(status.last_seen_unix_ms, None);
         assert_eq!(label(&status, T0), "Checking…");
         assert!(!status.waiting);

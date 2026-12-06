@@ -1,284 +1,390 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { Button, StatusIndicator } from "@inflatable-cookie/poodle-svelte";
   import {
-    Button,
-    Callout,
-    DetailItem,
-    EmptyState,
-    Pill,
-    StatusIndicator,
-    TimeAgo,
-  } from "@inflatable-cookie/poodle-svelte";
-  import { formatRemainingMs, formatUptime } from "./format";
+    countLabel,
+    describeError,
+    formatRemainingMs,
+    formatUptime,
+  } from "./format";
+  import { observation } from "./observation.svelte";
+  import { itemSelection } from "./selection.svelte";
+  import DetailFact from "./DetailFact.svelte";
+  import ItemDetail from "./ItemDetail.svelte";
+  import OverviewGroup from "./OverviewGroup.svelte";
+  import OverviewHeader from "./OverviewHeader.svelte";
+  import OverviewRow from "./OverviewRow.svelte";
+  import ReadIssue from "./ReadIssue.svelte";
   import type { AppApi, GatewayInstallView, NetworkSnapshot } from "./types";
 
-  let { api }: { api: AppApi } = $props();
-
-  let snapshot = $state<NetworkSnapshot | null>(null);
-  let loading = $state(true);
-  let reading = $state(false);
-  let observedAt = $state<number | null>(null);
-  let loadError = $state("");
-  let actionError = $state("");
+  let { api, visit }: { api: AppApi; visit: number } = $props();
+  type Route = NetworkSnapshot["routes"][number];
+  type Forward = NetworkSnapshot["forwards"][number];
+  type RouteRow = { name: string; route?: Route; forward?: Forward };
+  type Selected = { kind: "gateway" } | { kind: "route"; value: RouteRow };
+  type Snapshot = NetworkSnapshot & { routesAt: number | null };
   let now = $state(Date.now());
-  let readEpoch = 0;
-
-  function describe(reason: unknown) {
-    return reason instanceof Error ? reason.message : String(reason);
-  }
-
-  function installTone(state: GatewayInstallView["state"]): "success" | "warning" | "danger" | "neutral" {
-    if (state === "installed") {return "success";}
-    if (state === "partial") {return "warning";}
-    if (state === "error") {return "danger";}
-    return "neutral";
-  }
+  const selection = itemSelection<Selected>();
+  let action = $state<
+    { kind: "working" } | { kind: "error"; message: string } | null
+  >(null);
+  let openRequest = 0;
+  const network = observation<Snapshot>(async (previous) => {
+    const next = await api.networkStatus();
+    now = Date.now();
+    if (!next.gateway.error) {
+      return { ...next, routesAt: now };
+    }
+    return {
+      ...next,
+      routes: previous?.routes ?? [],
+      forwards: previous?.forwards ?? [],
+      routesAt: previous?.routesAt ?? null,
+    };
+  });
+  let snapshot = $derived(network.data);
+  let gateway = $derived(snapshot?.gateway);
+  let install = $derived(snapshot?.install);
+  let loading = $derived(network.reading && !snapshot);
+  let probeError = $derived(network.error ?? gateway?.error);
+  let diagnostics = $derived([
+    ...(probeError ? [probeError] : []),
+    ...(install?.state === "error" && install.detail ? [install.detail] : []),
+  ]);
+  let routes = $derived.by(() => {
+    const rows = new Map<string, RouteRow>();
+    for (const route of snapshot?.routes ?? []) {
+      rows.set(route.name, { name: route.name, route });
+    }
+    for (const forward of snapshot?.forwards ?? []) {
+      const name = forward.route_name;
+      rows.set(name, { ...rows.get(name), name, forward });
+    }
+    return [...rows.values()];
+  });
+  let selectedRoute = $derived.by(() => {
+    const item = selection.item;
+    return item?.kind === "route"
+      ? (routes.find((row) => row.name === item.value.name) ?? item.value)
+      : null;
+  });
+  let gatewayState = $derived(
+    probeError
+      ? { label: "Gateway status unavailable", tone: "warning" as const }
+      : gateway?.running
+        ? { label: "Gateway up", tone: "success" as const }
+        : { label: "Gateway stopped", tone: "neutral" as const },
+  );
+  let gatewayHost = $derived(
+    probeError
+      ? "Local control socket"
+      : gateway?.running
+        ? gateway.hosted_by_barge
+          ? "Hosted by Barge"
+          : `Hosted by ${gateway.identity ?? "external host"}`
+        : "Local control socket",
+  );
 
   function installLabel(state: GatewayInstallView["state"]): string {
     switch (state) {
       case "installed":
         return "Installed";
       case "partial":
-        return "Partial";
+        return "Partial install";
       case "error":
-        return "Error";
-      default:
+        return "Install status unavailable";
+      case "not_installed":
         return "Not installed";
     }
   }
 
-  async function readNetwork() {
-    const epoch = (readEpoch += 1);
-    reading = true;
+  function protocol(row: RouteRow) {
+    if (row.route?.tcp_bind && !row.route.tls) {
+      return "TCP";
+    }
+    if (row.route?.tls || row.forward?.url) {
+      return "HTTPS";
+    }
+    return "HTTP";
+  }
+
+  function context(row: RouteRow) {
+    const owner = row.route?.owner_tool;
+    return [
+      owner,
+      row.forward ? "Service forward" : undefined,
+      owner || row.forward ? undefined : "Registered route",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  function routeValue(row: RouteRow) {
+    const expiry =
+      row.route?.expires_at_ms ?? row.forward?.expires_at_ms ?? null;
+    if (expiry !== null) {
+      return expiry <= now
+        ? "Expired"
+        : `${formatRemainingMs(expiry - now)} left`;
+    }
+    return row.route?.tcp_bind?.split(":").at(-1);
+  }
+
+  async function openInBrowser(url: string) {
+    const request = ++openRequest;
+    action = { kind: "working" };
     try {
-      const next = await api.networkStatus();
-      if (epoch !== readEpoch) {return;}
-      snapshot = next;
-      observedAt = Date.now();
-      now = observedAt;
-      loadError = "";
+      await api.openUrl(url);
+      if (request === openRequest) {
+        action = null;
+      }
     } catch (error) {
-      if (epoch !== readEpoch) {return;}
-      loadError = `Could not read network: ${describe(error)}`;
-    } finally {
-      if (epoch === readEpoch) {
-        loading = false;
-        reading = false;
+      if (request === openRequest) {
+        action = { kind: "error", message: describeError(error) };
       }
     }
   }
 
-  async function openInBrowser(url: string) {
-    actionError = "";
-    try {
-      await api.openUrl(url);
-    } catch (error) {
-      actionError = `Could not open ${url}: ${describe(error)}`;
-    }
-  }
-
+  $effect(() => {
+    void visit;
+    untrack(() => void network.read());
+  });
   onMount(() => {
-    void readNetwork();
     const clock = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(clock);
   });
 </script>
 
-<div class="heading">
-  <h1>Network</h1>
-  <Button variant="ghost" size="sm" disabled={reading} onClick={() => void readNetwork()}>
-    {reading ? "Refreshing…" : "Refresh"}
-  </Button>
-</div>
+{#snippet routeList(rows: RouteRow[])}
+  <ul class="overview-list">
+    {#each rows as row (row.name)}
+      <OverviewRow
+        itemKey={`route:${row.name}`}
+        name={row.name}
+        context={context(row)}
+        icon="link"
+        status={{ label: protocol(row), tone: "neutral" }}
+        value={routeValue(row)}
+        selected={selection.key === `route:${row.name}`}
+        onSelect={(trigger) => {
+          openRequest += 1;
+          action = null;
+          selection.open({ kind: "route", value: row }, trigger);
+        }}
+      />
+    {/each}
+  </ul>
+{/snippet}
 
-{#if loading}
-  <p class="muted">Checking network…</p>
-{:else}
-  {#if loadError}
-    <Callout
-      tone="danger"
-      announceMode="assertive"
-      title="Network could not be read"
-      message={loadError}
-    />
-  {/if}
-  {#if actionError}
-    <Callout
-      tone="danger"
-      announceMode="assertive"
-      title="Browser open failed"
-      message={actionError}
-    />
-  {/if}
-
-  {#if snapshot && observedAt !== null}
-    <p class="observed">
-      Last read <TimeAgo datetime={observedAt} live={false} />{#if loadError} · showing an earlier observation{/if}
-    </p>
-
-    <section class="area-section" aria-label="Gateway">
-      <h2 class="section-label">Gateway</h2>
-      {#if snapshot.gateway.error}
-        <Callout tone="danger" title="Gateway error" message={snapshot.gateway.error} />
-      {/if}
-      <div class="gateway-grid">
-        <div class="gateway-status-row">
-          <StatusIndicator
-            status={snapshot.gateway.running ? "success" : "neutral"}
-            label={snapshot.gateway.running ? "Running" : "Stopped"}
-          />
-          {#if snapshot.gateway.running}
-            <Pill size="sm" tone={snapshot.gateway.hosted_by_barge ? "success" : "neutral"}>
-              {snapshot.gateway.hosted_by_barge
-                ? "Hosted by Barge"
-                : `Hosted by ${snapshot.gateway.identity ?? "external host"}`}
-            </Pill>
-          {/if}
-        </div>
-        {#if snapshot.gateway.running}
-          <div class="facts">
-            <DetailItem presentation="simple" label="PID" value={String(snapshot.gateway.pid ?? "—")} />
-            <DetailItem
-              presentation="simple"
-              label="Uptime"
-              value={snapshot.gateway.uptime_secs !== null ? formatUptime(snapshot.gateway.uptime_secs) : "—"}
-            />
-            <DetailItem presentation="simple" label="DNS listener" value={snapshot.gateway.dns ?? "—"} />
-            <DetailItem presentation="simple" label="HTTP listener" value={snapshot.gateway.http ?? "—"} />
-            <DetailItem presentation="simple" label="HTTPS listener" value={snapshot.gateway.https ?? "—"} />
-            <DetailItem
-              presentation="simple"
-              label="Routes"
-              value={`${snapshot.gateway.route_count} (${snapshot.gateway.tls_route_count} TLS, ${snapshot.gateway.tcp_listener_count} TCP)`}
-            />
-          </div>
-        {:else}
-          <p class="muted">No gateway host is listening on {snapshot.gateway.control}.</p>
-        {/if}
-      </div>
-    </section>
-
-    <section class="area-section" aria-label="Install state">
-      <h2 class="section-label">Install state</h2>
-      <div class="gateway-status-row">
-        <StatusIndicator
-          status={installTone(snapshot.install.state)}
-          label={installLabel(snapshot.install.state)}
-        />
-        {#if snapshot.install.suffixes.length > 0}
-          <Pill size="sm" tone="neutral">
-            {snapshot.install.suffixes.map((suffix) => `.${suffix}`).join(", ")}
-          </Pill>
-        {/if}
-        {#if snapshot.install.state === "installed"}
-          <Pill size="sm" tone="neutral">
-            {snapshot.install.high_ports ? "High ports" : "Standard ports"}
-          </Pill>
-        {/if}
-      </div>
-      {#if snapshot.install.detail}
-        <p class="muted">{snapshot.install.detail}</p>
-      {/if}
-    </section>
-
-    <section class="area-section" aria-label="Service forwards">
-      <h2 class="section-label">Service forwards</h2>
-      {#if snapshot.forwards.length === 0}
-        <EmptyState
-          title="No active service forwards"
-          message="Forwarded remote service ports registered with the gateway appear here."
-        />
-      {:else}
-        <ul class="data-list">
-          {#each snapshot.forwards as forward (forward.route_name)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{forward.route_name}</strong>
-                  <Pill size="sm" tone="neutral">{forward.service_id}</Pill>
-                </div>
-                <div class="threshold-line">
-                  <span class="muted mono">{forward.upstream}</span>
-                  {#if forward.expires_at_ms !== null}
-                    <span class="muted tabular">
-                      Lease {formatRemainingMs(forward.expires_at_ms - now)} left
-                    </span>
-                  {/if}
-                </div>
-              </div>
-              {#if forward.url}
-                <div class="row-actions">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void openInBrowser(forward.url!)}
-                  >
-                    Open in browser
-                  </Button>
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-
-    <section class="area-section" aria-label="Routes">
-      <h2 class="section-label">Routes</h2>
-      {#if snapshot.routes.length === 0}
-        <EmptyState
-          title={snapshot.gateway.running ? "No routes registered" : "Gateway is not running"}
-          message={snapshot.gateway.running
-            ? "Routes registered by Barge, Effigy, and other local tools appear here."
-            : "Start the gateway host to inspect active DNS, HTTPS, and TCP routes."}
-        />
-      {:else}
-        <ul class="data-list">
-          {#each snapshot.routes as route (route.name)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{route.name}</strong>
-                  <Pill size="sm" tone="neutral">{route.owner_tool}</Pill>
-                  {#if route.tls}
-                    <Pill size="sm" tone="success">TLS</Pill>
-                  {/if}
-                  {#if route.tcp_bind}
-                    <Pill size="sm" tone="neutral">TCP alias</Pill>
-                  {/if}
-                </div>
-                <div class="threshold-line">
-                  {#if route.upstream}
-                    <span class="muted mono">{route.upstream}</span>
-                  {/if}
-                  {#if route.tcp_bind && route.tcp_target}
-                    <span class="muted mono">{route.tcp_bind} → {route.tcp_target}</span>
-                  {/if}
-                  {#if route.expires_at_ms !== null}
-                    <span class="muted tabular">
-                      Lease {formatRemainingMs(route.expires_at_ms - now)} left
-                    </span>
-                  {/if}
-                </div>
-                {#if route.checkout}
-                  <p class="muted mono">{route.checkout}</p>
-                {/if}
-              </div>
-              {#if route.tls && route.url}
-                <div class="row-actions">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void openInBrowser(route.url!)}
-                  >
-                    Open in browser
-                  </Button>
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-  {/if}
+<OverviewHeader
+  title="Network"
+  at={snapshot?.routesAt ?? null}
+  {now}
+  reading={network.reading}
+  stale={!!probeError && (snapshot?.routesAt ?? null) !== null}
+  retry={diagnostics.length > 0}
+  onRefresh={() => void network.read()}
+/>
+{#if diagnostics.length}
+  <ReadIssue
+    title={probeError
+      ? "Gateway status unavailable"
+      : "Install status unavailable"}
+    {diagnostics}
+    reading={network.reading}
+    onRetry={() => void network.read()}
+  />
 {/if}
+
+{#if snapshot && install}
+  <div class="overview-summary">
+    {#if !probeError}
+      <StatusIndicator
+        size="sm"
+        status={gatewayState.tone}
+        label={gatewayState.label}
+      />
+    {/if}
+    {#if !probeError || snapshot.routesAt !== null}<strong>
+        {countLabel(routes.length, "route")}
+      </strong>{/if}
+    {#if snapshot.forwards.length}<span>
+        {countLabel(snapshot.forwards.length, "service forward")}
+      </span>{/if}
+    {#if install.state !== "installed" && (install.state !== "error" || !install.detail)}
+      <div class="summary-end">
+        <StatusIndicator
+          size="sm"
+          status="warning"
+          label={installLabel(install.state)}
+        />
+      </div>
+    {/if}
+  </div>
+{/if}
+
+{#if loading || snapshot}
+  {#if !probeError || ((snapshot?.routesAt ?? null) !== null && routes.length)}
+    {@const forwards = routes.filter((row) => row.forward)}
+    {@const registered = routes.filter((row) => !row.forward)}
+    <OverviewGroup
+      title="Routes"
+      count={routes.length}
+      {loading}
+      empty={routes.length ? undefined : "No routes registered"}
+    >
+      {#if forwards.length}
+        <div class="route-subgroup">
+          <h3>Service forwards</h3>
+          {@render routeList(forwards)}
+        </div>
+      {/if}
+      {#if registered.length}
+        <div class="route-subgroup">
+          {#if forwards.length}<h3>Other routes</h3>{/if}
+          {@render routeList(registered)}
+        </div>
+      {/if}
+    </OverviewGroup>
+  {/if}
+  <OverviewGroup title="Gateway" {loading}>
+    {#if install}
+      <ul class="overview-list">
+        <OverviewRow
+          itemKey="gateway"
+          name="Local gateway"
+          context={gatewayHost}
+          icon="link"
+          status={{
+            label: installLabel(install.state),
+            tone: install.state === "installed" ? "success" : "warning",
+          }}
+          selected={selection.key === "gateway"}
+          onSelect={(trigger) => selection.open({ kind: "gateway" }, trigger)}
+        />
+      </ul>
+    {/if}
+  </OverviewGroup>
+{/if}
+
+<ItemDetail
+  title={selectedRoute?.name ?? "Local gateway"}
+  context={selectedRoute ? context(selectedRoute) : gatewayHost}
+  open={selection.item !== null}
+  onClose={() => void selection.close()}
+>
+  {#if selectedRoute}
+    {@const expiry =
+      selectedRoute.route?.expires_at_ms ??
+      selectedRoute.forward?.expires_at_ms ??
+      null}
+    {@const upstream =
+      selectedRoute.route?.upstream ?? selectedRoute.forward?.upstream}
+    {@const url = selectedRoute.route?.url ?? selectedRoute.forward?.url}
+    <dl class="detail-facts">
+      <DetailFact label="Protocol" value={protocol(selectedRoute)} />
+      {#if upstream}<DetailFact label="Upstream" value={upstream} />{/if}
+      {#if selectedRoute.route?.tcp_bind}<DetailFact
+          label="TCP bind"
+          value={selectedRoute.route.tcp_bind}
+        />{/if}
+      {#if selectedRoute.route?.tcp_target}<DetailFact
+          label="TCP target"
+          value={selectedRoute.route.tcp_target}
+        />{/if}
+      {#if selectedRoute.route}
+        <DetailFact
+          label="Owner"
+          value={`${selectedRoute.route.owner_tool} · ${selectedRoute.route.owner_token}`}
+        />
+        {#if selectedRoute.route.checkout}<DetailFact
+            label="Checkout"
+            value={selectedRoute.route.checkout}
+          />{/if}
+      {/if}
+      {#if selectedRoute.forward}<DetailFact
+          label="Service ID"
+          value={selectedRoute.forward.service_id}
+        />{/if}
+      {#if expiry !== null}<DetailFact
+          label="Lease expiry"
+          value={new Date(expiry).toLocaleString()}
+        />{/if}
+      {#if url}<DetailFact label="URL" value={url} />{/if}
+    </dl>
+    {#if url && protocol(selectedRoute) === "HTTPS"}
+      <div class="detail-controls">
+        <Button
+          variant="secondary"
+          disabled={action?.kind === "working"}
+          onClick={() => void openInBrowser(url)}
+        >
+          {action?.kind === "working" ? "Opening…" : "Open in browser"}
+        </Button>
+      </div>
+    {/if}
+    {#if action?.kind === "error"}<p class="note" role="alert">
+        Could not open URL. {action.message}
+      </p>{/if}
+  {:else if gateway && install}
+    <StatusIndicator status={gatewayState.tone} label={gatewayState.label} />
+    <dl class="detail-facts">
+      <DetailFact label="Installation" value={installLabel(install.state)} />
+      {#if install.detail}<DetailFact
+          label="Diagnosis"
+          value={install.detail}
+        />{/if}
+      {#if install.suffixes.length}<DetailFact
+          label="Installed suffixes"
+          value={install.suffixes.map((suffix) => `.${suffix}`).join(", ")}
+        />{/if}
+      {#if install.state === "installed"}<DetailFact
+          label="Port mode"
+          value={install.high_ports ? "High ports" : "Standard ports"}
+        />{/if}
+      <DetailFact label="Control socket" value={gateway.control} />
+      {#if gateway.running && !probeError}
+        <DetailFact label="PID" value={String(gateway.pid ?? "—")} />
+        {#if gateway.uptime_secs !== null}<DetailFact
+            label="Uptime"
+            value={formatUptime(gateway.uptime_secs)}
+          />{/if}
+        {#if gateway.dns}<DetailFact
+            label="DNS listener"
+            value={gateway.dns}
+          />{/if}
+        {#if gateway.http}<DetailFact
+            label="HTTP listener"
+            value={gateway.http}
+          />{/if}
+        {#if gateway.https}<DetailFact
+            label="HTTPS listener"
+            value={gateway.https}
+          />{/if}
+        {#if gateway.local_tlds.length}<DetailFact
+            label="Active suffixes"
+            value={gateway.local_tlds.map((suffix) => `.${suffix}`).join(", ")}
+          />{/if}
+        <DetailFact
+          label="Routes"
+          value={`${gateway.route_count} · ${gateway.tls_route_count} HTTPS · ${gateway.tcp_listener_count} TCP`}
+        />
+      {/if}
+    </dl>
+  {/if}
+</ItemDetail>
+
+<style>
+  .route-subgroup + .route-subgroup {
+    margin-top: 12px;
+  }
+  .route-subgroup h3 {
+    color: var(--poodle-color-text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    margin: 6px 0;
+  }
+  .route-subgroup:only-of-type h3 {
+    display: none;
+  }
+</style>

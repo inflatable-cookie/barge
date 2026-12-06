@@ -38,8 +38,11 @@ pub struct Input<'a> {
     /// Findings from the last doctor result, or `None` when doctor has not run.
     pub findings: Option<usize>,
     pub machines: &'a [MachineView],
+    pub machines_checked: bool,
+    pub machines_failed: bool,
     pub work: &'a WorkMenuState,
     pub network: &'a NetworkSummary,
+    pub install_issue: Option<&'a str>,
     /// The error row's text. Empty hides the row.
     pub error: &'a str,
     pub now_ms: u64,
@@ -48,9 +51,17 @@ pub struct Input<'a> {
 pub fn plan(input: &Input) -> Vec<Entry> {
     let mut entries = vec![
         enabled("area:storage".into(), storage_line(input), true),
-        enabled("area:machines".into(), machines_line(input.machines), true),
-        enabled("area:work".into(), work_line(input.work), true),
-        enabled("area:network".into(), network_line(input.network), true),
+        enabled("area:machines".into(), machines_line(input), true),
+        enabled(
+            "area:work".into(),
+            work_line(input.work, input.now_ms),
+            true,
+        ),
+        enabled(
+            "area:network".into(),
+            network_line(input.network, input.install_issue),
+            true,
+        ),
     ];
     for machine in input.machines {
         let is_vm = machine.kind == "vm";
@@ -64,10 +75,20 @@ pub fn plan(input: &Input) -> Vec<Entry> {
             ),
             false,
         ));
-        entries.extend(machine.status.offers.iter().map(|offer| {
-            let (action, label) = offer_text(*offer, is_vm);
-            enabled(format!("{action}:{}", machine.name), label.into(), true)
-        }));
+        entries.extend(
+            machine
+                .status
+                .offers
+                .iter()
+                .filter(|offer| {
+                    machine.status.phase != Phase::Checking
+                        && (!input.machines_failed || **offer == Offer::Cancel)
+                })
+                .map(|offer| {
+                    let (action, label) = offer_text(*offer, is_vm);
+                    enabled(format!("{action}:{}", machine.name), label.into(), true)
+                }),
+        );
     }
     if !input.error.is_empty() {
         entries.push(Entry::Separator);
@@ -87,48 +108,103 @@ fn storage_line(input: &Input) -> String {
         Some(count) if count > 0 => format!(" · {}", plural(count, "issue", "issues")),
         _ => String::new(),
     };
-    match input.storage {
-        Storage::Checking => "Storage · Checking…".into(),
-        Storage::Unavailable(error) => format!("Storage · Unavailable ({error})"),
+    let volumes = match input.storage {
+        Storage::Checking => return "Storage · Checking…".into(),
+        Storage::Unavailable(_) => return "Storage · Unavailable".into(),
         Storage::Volumes(volumes) if volumes.is_empty() => {
-            format!("Storage · No volumes{issues}")
+            return format!("Storage · No volumes{issues}")
         }
-        Storage::Volumes(volumes) => {
-            let disks: Vec<&VolumeSummary> = volumes.iter().filter(|v| !v.is_ram).collect();
-            let primary = if disks.is_empty() {
-                volumes.iter().collect::<Vec<_>>()
-            } else {
-                disks
-            };
-            let present_free: Vec<u64> = primary
-                .iter()
-                .filter(|v| v.presence == Presence::Present)
-                .filter_map(|v| v.free_bytes)
-                .collect();
-            if !present_free.is_empty() {
-                let total_free: u64 = present_free.into_iter().sum();
-                format!("Storage · {} free{issues}", format_gib(total_free))
-            } else if primary.iter().any(|v| v.presence == Presence::Mismatch) {
-                format!("Storage · Mismatch{issues}")
-            } else {
-                format!("Storage · Absent{issues}")
-            }
-        }
-    }
-}
-
-fn machines_line(machines: &[MachineView]) -> String {
-    if machines.is_empty() {
-        return "Machines · None".into();
-    }
-    let awake = machines
+        Storage::Volumes(volumes) => volumes,
+    };
+    let exception = volumes
         .iter()
-        .filter(|machine| machine.status.phase == Phase::Awake)
-        .count();
-    format!("Machines · {awake} awake")
+        .filter_map(|volume| {
+            let (priority, label) = match (volume.presence, volume.free_bytes) {
+                (Presence::Mismatch, _) => (5, "mount mismatch"),
+                (Presence::Absent, _) if !volume.is_ram => (3, "absent"),
+                (Presence::Present, Some(free))
+                    if volume.floor_bytes > 0 && free <= volume.floor_bytes =>
+                {
+                    (4, "below floor")
+                }
+                (Presence::Present, Some(free))
+                    if volume.reserve_bytes > 0 && free <= volume.reserve_bytes =>
+                {
+                    (2, "below reserve")
+                }
+                (Presence::Present, None) => (1, "space unavailable"),
+                _ => return None,
+            };
+            Some((priority, &volume.name, label))
+        })
+        .max_by_key(|(priority, _, _)| *priority);
+    if let Some((_, name, label)) = exception {
+        return format!("Storage · {name} {label}{issues}");
+    }
+    let has_disk = volumes.iter().any(|volume| !volume.is_ram);
+    let total = volumes
+        .iter()
+        .filter(|volume| !has_disk || !volume.is_ram)
+        .filter(|volume| volume.presence == Presence::Present)
+        .filter_map(|volume| volume.free_bytes)
+        .reduce(u64::saturating_add);
+    match total {
+        Some(bytes) => format!("Storage · {} free{issues}", format_gib(bytes)),
+        None => format!("Storage · RAM detached{issues}"),
+    }
 }
 
-fn work_line(work: &WorkMenuState) -> String {
+fn machines_line(input: &Input) -> String {
+    if input.machines_failed {
+        return "Machines · Status unavailable".into();
+    }
+    if input.machines.is_empty() {
+        return if input.machines_checked {
+            "Machines · None"
+        } else {
+            "Machines · Checking…"
+        }
+        .into();
+    }
+    let count_phase = |phase| {
+        input
+            .machines
+            .iter()
+            .filter(|machine| machine.status.phase == phase)
+            .count()
+    };
+    let awake = count_phase(Phase::Awake) + count_phase(Phase::StillOn);
+    let unknown = count_phase(Phase::Unknown);
+    let failed = count_phase(Phase::DidNotWake) + count_phase(Phase::StillOn);
+    let checking = count_phase(Phase::Checking);
+    if checking == input.machines.len() {
+        return "Machines · Checking…".into();
+    }
+    let cue = if failed > 0 {
+        format!(
+            " · {}",
+            plural(failed, "power action failed", "power actions failed")
+        )
+    } else if unknown > 0 {
+        format!(" · {unknown} unknown")
+    } else if checking > 0 {
+        format!(" · {checking} checking")
+    } else {
+        let waiting = input
+            .machines
+            .iter()
+            .filter(|machine| machine.status.waiting)
+            .count();
+        if waiting > 0 {
+            format!(" · {waiting} waiting")
+        } else {
+            String::new()
+        }
+    };
+    format!("Machines · {awake} awake{cue}")
+}
+
+fn work_line(work: &WorkMenuState, now_ms: u64) -> String {
     match work {
         WorkMenuState::Checking => "Work · Checking…".into(),
         WorkMenuState::Unavailable(_) => "Work · Unavailable".into(),
@@ -137,43 +213,56 @@ fn work_line(work: &WorkMenuState) -> String {
             running_services,
             active_containers,
             partial_error,
+            lease_deadlines_ms,
         } => {
+            let expired = lease_deadlines_ms
+                .iter()
+                .filter(|deadline| **deadline <= now_ms)
+                .count();
+            if expired > 0 {
+                return format!("Work · {} expired", plural(expired, "lease", "leases"));
+            }
+            let expiring = lease_deadlines_ms
+                .iter()
+                .filter(|deadline| **deadline <= now_ms.saturating_add(5 * 60_000))
+                .count();
+            if expiring > 0 {
+                return format!("Work · {} expiring", plural(expiring, "lease", "leases"));
+            }
+
             let mut parts = Vec::new();
-            if *active_runs > 0 {
-                parts.push(plural(*active_runs, "run", "runs"));
+            for (count, singular, plural_label) in [
+                (*running_services, "service", "services"),
+                (*active_runs, "run", "runs"),
+                (*active_containers, "lease", "leases"),
+            ] {
+                if count > 0 {
+                    parts.push(plural(count, singular, plural_label));
+                }
             }
-            if *running_services > 0 {
-                parts.push(plural(*running_services, "service", "services"));
-            }
-            if *active_containers > 0 {
-                parts.push(plural(*active_containers, "container", "containers"));
+            if partial_error.is_some() {
+                parts.push("Services unchecked".into());
             }
             if parts.is_empty() {
-                if partial_error.is_some() {
-                    "Work · Unavailable".into()
-                } else {
-                    "Work · Idle".into()
-                }
-            } else if partial_error.is_some() {
-                format!("Work · {} (incomplete)", parts.join(", "))
-            } else {
-                format!("Work · {}", parts.join(", "))
+                parts.push("Idle".into());
             }
+            format!("Work · {}", parts.join(" · "))
         }
     }
 }
 
-fn network_line(network: &NetworkSummary) -> String {
+fn network_line(network: &NetworkSummary, install_issue: Option<&str>) -> String {
     match network {
         NetworkSummary::Checking => "Network · Checking…".into(),
-        NetworkSummary::Down => "Network · gateway down".into(),
+        NetworkSummary::Down => install_issue.map_or_else(
+            || "Network · Gateway stopped".into(),
+            |issue| format!("Network · Gateway stopped · {issue}"),
+        ),
         NetworkSummary::Up { routes, .. } => {
-            format!(
-                "Network · gateway up, {}",
-                plural(*routes, "route", "routes")
-            )
+            let cue = install_issue.unwrap_or("Gateway up");
+            format!("Network · {cue} · {}", plural(*routes, "route", "routes"))
         }
-        NetworkSummary::Unavailable(_) => "Network · gateway unavailable".into(),
+        NetworkSummary::Unavailable(_) => "Network · Gateway status unavailable".into(),
     }
 }
 
@@ -300,6 +389,8 @@ mod tests {
             presence: Presence::Present,
             free_bytes: Some(857 * 1024 * 1024 * 1024),
             is_ram: false,
+            reserve_bytes: 0,
+            floor_bytes: 0,
         }
     }
 
@@ -310,6 +401,7 @@ mod tests {
             running_services: 2,
             active_containers: 0,
             partial_error: None,
+            lease_deadlines_ms: Vec::new(),
         };
         let network = NetworkSummary::Up {
             hosted_by_barge: true,
@@ -319,8 +411,11 @@ mod tests {
             storage: &storage,
             findings,
             machines,
+            machines_checked: true,
+            machines_failed: false,
             work: &work,
             network: &network,
+            install_issue: None,
             error,
             now_ms: NOW,
         })
@@ -370,7 +465,7 @@ mod tests {
                 "Storage · 857 GiB free",
                 "Machines · 1 awake",
                 "Work · 2 services",
-                "Network · gateway up, 29 routes",
+                "Network · Gateway up · 29 routes",
             ]
         );
     }
@@ -462,14 +557,18 @@ mod tests {
             running_services: 0,
             active_containers: 0,
             partial_error: None,
+            lease_deadlines_ms: Vec::new(),
         };
         let network = NetworkSummary::Down;
         let entries = plan(&Input {
             storage: &storage,
             findings: None,
             machines: &[],
+            machines_checked: true,
+            machines_failed: false,
             work: &work,
             network: &network,
+            install_issue: None,
             error: "",
             now_ms: NOW,
         });
@@ -479,7 +578,7 @@ mod tests {
                 "Storage · No volumes",
                 "Machines · None",
                 "Work · Idle",
-                "Network · gateway down",
+                "Network · Gateway stopped",
             ]
         );
     }
@@ -493,46 +592,146 @@ mod tests {
             running_services: 0,
             active_containers: 0,
             partial_error: Some("registry unreadable".into()),
+            lease_deadlines_ms: Vec::new(),
         };
         let entries = plan(&Input {
             storage: &storage,
             findings: None,
             machines: &[],
+            machines_checked: true,
+            machines_failed: false,
             work: &partial_zero,
             network: &network,
+            install_issue: None,
             error: "",
             now_ms: NOW,
         });
-        assert_eq!(labels(&entries)[2], "Work · Unavailable");
+        assert_eq!(labels(&entries)[2], "Work · Services unchecked");
 
         let partial_nonzero = WorkMenuState::Ready {
             active_runs: 1,
             running_services: 0,
             active_containers: 0,
             partial_error: Some("linux-pc unreachable".into()),
+            lease_deadlines_ms: Vec::new(),
         };
         let entries = plan(&Input {
             storage: &storage,
             findings: None,
             machines: &[],
+            machines_checked: true,
+            machines_failed: false,
             work: &partial_nonzero,
             network: &network,
+            install_issue: None,
             error: "",
             now_ms: NOW,
         });
-        assert_eq!(labels(&entries)[2], "Work · 1 run (incomplete)");
+        assert_eq!(labels(&entries)[2], "Work · 1 run · Services unchecked");
 
         let unavailable = WorkMenuState::Unavailable("account unreadable".into());
         let entries = plan(&Input {
             storage: &storage,
             findings: None,
             machines: &[],
+            machines_checked: true,
+            machines_failed: false,
             work: &unavailable,
             network: &network,
+            install_issue: None,
             error: "",
             now_ms: NOW,
         });
         assert_eq!(labels(&entries)[2], "Work · Unavailable");
+    }
+
+    #[test]
+    fn a_disk_exception_is_visible_beside_a_healthy_disk() {
+        let missing = VolumeSummary {
+            name: "Archive".into(),
+            presence: Presence::Absent,
+            free_bytes: None,
+            ..volume()
+        };
+        let input = Input {
+            storage: &Storage::Volumes(vec![volume(), missing.clone()]),
+            findings: None,
+            machines: &[],
+            machines_checked: false,
+            machines_failed: false,
+            work: &WorkMenuState::Checking,
+            network: &NetworkSummary::Checking,
+            install_issue: None,
+            error: "",
+            now_ms: NOW,
+        };
+        assert_eq!(
+            labels(&plan(&input))[..4],
+            [
+                "Storage · Archive absent",
+                "Machines · Checking…",
+                "Work · Checking…",
+                "Network · Checking…"
+            ]
+        );
+        let low = VolumeSummary {
+            name: "Builds".into(),
+            free_bytes: Some(0),
+            floor_bytes: 1,
+            ..volume()
+        };
+        let storage = Storage::Volumes(vec![volume(), missing, low]);
+        assert_eq!(
+            storage_line(&Input {
+                storage: &storage,
+                ..input
+            }),
+            "Storage · Builds below floor"
+        );
+    }
+
+    #[test]
+    fn a_checking_vm_never_offers_wake_in_the_menu() {
+        let entries = plan_for(
+            &[machine_with_kind("macos-vm", "vm", None, false, None)],
+            None,
+            "",
+        );
+        assert_eq!(labels(&entries)[1], "Machines · Checking…");
+        assert_eq!(machine_ids(&entries), ["header:macos-vm"]);
+    }
+
+    #[test]
+    fn a_service_deadline_changes_the_line_as_the_clock_advances() {
+        let work = WorkMenuState::Ready {
+            active_runs: 1,
+            running_services: 2,
+            active_containers: 1,
+            lease_deadlines_ms: vec![NOW + 360_000],
+            partial_error: None,
+        };
+        assert_eq!(work_line(&work, NOW), "Work · 2 services · 1 run · 1 lease");
+        assert_eq!(work_line(&work, NOW + 60_000), "Work · 1 lease expiring");
+        assert_eq!(work_line(&work, NOW + 360_000), "Work · 1 lease expired");
+    }
+
+    #[test]
+    fn a_failed_network_probe_is_distinct_from_a_stopped_gateway() {
+        assert_eq!(
+            network_line(
+                &NetworkSummary::Unavailable("timed out".into()),
+                Some("Partial install")
+            ),
+            "Network · Gateway status unavailable"
+        );
+        let up = NetworkSummary::Up {
+            hosted_by_barge: true,
+            routes: 3,
+        };
+        assert_eq!(
+            network_line(&up, Some("Partial install")),
+            "Network · Partial install · 3 routes"
+        );
     }
 
     #[test]

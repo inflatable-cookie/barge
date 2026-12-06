@@ -73,6 +73,7 @@ afterEach(() => {
 function createApi(overrides: Partial<AppApi> = {}): AppApi {
   const api: AppApi = {
     storageOverview: vi.fn().mockResolvedValue(emptyStorage),
+    storageScratchSizes: vi.fn().mockResolvedValue([]),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
     workStatus: vi.fn().mockResolvedValue(emptyWork),
     stopService: vi.fn().mockResolvedValue(undefined),
@@ -106,50 +107,95 @@ function createApi(overrides: Partial<AppApi> = {}): AppApi {
   return api;
 }
 
-describe("four-area sidebar", () => {
-  it("lists Storage, Machines, Work, Network and Settings in order", async () => {
-    const api = createApi();
-    render(App, { props: { api, initialView: "storage" } });
-    await screen.findByRole("heading", { name: "Storage" });
-    const nav = screen.getByRole("navigation", { name: "Barge navigation" });
-    const labels = within(nav)
-      .getAllByRole("button")
-      .map((button) => button.textContent?.trim());
-    expect(labels).toEqual(["Storage", "Machines", "Work", "Network", "Settings"]);
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
   });
-});
+  return { promise, resolve };
+}
 
-describe("Storage view", () => {
-  it("shows storage before a slow doctor refresh completes", async () => {
-    let finishDoctor: ((value: DoctorStatus) => void) | undefined;
+async function openDetail(name: RegExp) {
+  const row = await screen.findByRole("button", { name });
+  row.focus();
+  await fireEvent.click(row);
+  return { row, dialog: await screen.findByRole("dialog") };
+}
+
+async function closeDetail(dialog: HTMLElement) {
+  await fireEvent.click(within(dialog).getByRole("button", { name: /Close details for/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+}
+
+function refresh() {
+  return fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+}
+
+const stash = {
+  name: "Stash",
+  mount: "/Volumes/Stash",
+  presence: "present",
+  free_bytes: 85 * GIB,
+  reserve_bytes: 100 * GIB,
+  floor_bytes: 10 * GIB,
+  availability: "permanent",
+  durability: "expendable",
+} satisfies StorageOverview["volumes"][number];
+
+const scratch = {
+  namespace: "scratch",
+  volume: "Stash",
+  project: "effigy",
+  roots: 2,
+  bytes: 256 * MIB,
+  unmeasured_roots: 1,
+  fallback: true,
+  unavailable: null,
+};
+
+describe("Storage", () => {
+  it("shows group placeholders, then an empty overview before doctor completes", async () => {
+    const loading = deferred<StorageOverview>();
+    const doctor = deferred<DoctorStatus>();
     const api = createApi({
-      storageOverview: vi.fn().mockResolvedValue({ volumes: [], ram_volumes: [], scratch: [] }),
-      doctorStatus: vi.fn(
-        () =>
-          new Promise<DoctorStatus>((resolve) => {
-            finishDoctor = resolve;
-          }),
-      ),
+      storageOverview: () => loading.promise,
+      doctorStatus: () => doctor.promise,
     });
     render(App, { props: { api, initialView: "storage" } });
+    expect(screen.getByRole("region", { name: "Volumes" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("Checking storage…")).toBeInTheDocument();
+    loading.resolve(emptyStorage);
     expect(await screen.findByText("No volumes registered")).toBeInTheDocument();
-    expect(screen.queryByText("Checking storage…")).not.toBeInTheDocument();
-    finishDoctor?.({ observation: null, error: null });
+    expect(screen.queryByText(/RAM volume|Doctor/)).not.toBeInTheDocument();
+    doctor.resolve({
+      observation: { findings: 0, observed_at_unix_ms: Date.now(), items: [] },
+      error: null,
+    });
+    await waitFor(() => expect(screen.queryByText("Doctor OK")).not.toBeInTheDocument());
   });
 
-  it("shows loading, then reserve/floor, RAM absence as normal, scratch per project, and doctor findings", async () => {
-    let resolveStorage: ((value: StorageOverview) => void) | undefined;
+  it("leads with disk space and the worst exception and puts thresholds and doctor facts in detail", async () => {
     const api = createApi({
-      storageOverview: vi.fn(
-        () =>
-          new Promise<StorageOverview>((resolve) => {
-            resolveStorage = resolve;
-          }),
-      ),
-      doctorStatus: vi.fn().mockResolvedValue({
+      storageOverview: async () => ({
+        volumes: [stash, { ...stash, name: "Archive", presence: "absent", free_bytes: null }],
+        ram_volumes: [
+          {
+            name: "RAM",
+            mount: "/Volumes/ram",
+            presence: "present",
+            size_bytes: 8 * GIB,
+            free_bytes: 5 * GIB,
+            used_bytes: 3 * GIB,
+            reserve_bytes: 2 * GIB,
+            source: "managed",
+          },
+        ],
+        scratch: [],
+      }),
+      doctorStatus: async () => ({
         observation: {
           findings: 1,
-          observed_at_unix_ms: Date.now() - 5000,
+          observed_at_unix_ms: Date.now(),
           items: [
             {
               kind: "binding",
@@ -162,400 +208,380 @@ describe("Storage view", () => {
         error: null,
       }),
     });
-
     render(App, { props: { api, initialView: "storage" } });
-    expect(screen.getByText("Checking storage…")).toBeInTheDocument();
-
-    resolveStorage?.({
-      volumes: [
-        {
-          name: "Stash",
-          mount: "/Volumes/Stash",
-          presence: "present",
-          free_bytes: 85 * GIB,
-          reserve_bytes: 100 * GIB,
-          floor_bytes: 10 * GIB,
-          availability: "permanent",
-          durability: "expendable",
-        },
-      ],
-      ram_volumes: [],
-      scratch: [
-        {
-          project: "effigy",
-          volume: "Stash",
-          roots: 2,
-          bytes: 256 * MIB,
-          unmeasured_roots: 1,
-          fallback: false,
-          unavailable: null,
-        },
-      ],
-    });
-
     expect(await screen.findByText("85.0 GiB free")).toBeInTheDocument();
-    expect(screen.getByText("Below reserve")).toBeInTheDocument();
-    expect(screen.getByText("Reserve 100 GiB")).toBeInTheDocument();
-    expect(screen.getByText("Floor 10.0 GiB")).toBeInTheDocument();
-    // No RAM volume is a calm, normal state.
-    expect(screen.getByText("No RAM volume configured.")).toBeInTheDocument();
-    // Scratch per project.
-    expect(screen.getByText("effigy")).toBeInTheDocument();
-    expect(screen.getByText("256 MiB recorded · 1 unmeasured · 2 roots")).toBeInTheDocument();
-    // Doctor findings.
-    expect(await screen.findByText("cargo-registry")).toBeInTheDocument();
-    expect(screen.getByText("Binding drifted")).toBeInTheDocument();
+    expect(screen.getByText("Archive · Absent")).toBeInTheDocument();
+    expect(screen.queryByText("/Volumes/Stash")).not.toBeInTheDocument();
+    const { row, dialog } = await openDetail(/^Details for Stash/);
+    expect(dialog).toHaveTextContent("Reserve 100 GiB");
+    expect(dialog).toHaveTextContent("Floor 10.0 GiB");
+    expect(dialog).toHaveTextContent("/Volumes/Stash");
+    expect(dialog).toHaveTextContent("Expendable");
+    await closeDetail(dialog);
+    expect(row).toHaveFocus();
+    const ram = await openDetail(/^Details for RAM/);
+    expect(ram.dialog).toHaveTextContent("8.0 GiB");
+    expect(ram.dialog).toHaveTextContent("3.0 GiB");
+    await closeDetail(ram.dialog);
+    await fireEvent.click(screen.getByRole("button", { name: "1 doctor finding" }));
+    expect(await screen.findByRole("dialog", { name: "Doctor" })).toHaveTextContent(
+      "Binding drifted",
+    );
   });
 
-  it("renders RAM volume size, usage and attached state when present", async () => {
+  it("uses recorded scratch bytes immediately and updates the open detail after measurement", async () => {
+    const sizes = deferred<StorageOverview["scratch"]>();
     const api = createApi({
-      storageOverview: vi.fn().mockResolvedValue({
-        volumes: [],
-        ram_volumes: [
-          {
-            name: "RAM",
-            mount: "/Volumes/barge-ram",
-            presence: "present",
-            size_bytes: 8 * GIB,
-            free_bytes: 5 * GIB,
-            used_bytes: 3 * GIB,
-            reserve_bytes: 2 * GIB,
-            source: "managed",
-          },
-        ],
-        scratch: [],
-      }),
+      storageOverview: async () => ({ ...emptyStorage, volumes: [stash], scratch: [scratch] }),
+      storageScratchSizes: () => sizes.promise,
     });
-
     render(App, { props: { api, initialView: "storage" } });
-    expect(await screen.findByText("RAM")).toBeInTheDocument();
-    expect(screen.getByText("Attached")).toBeInTheDocument();
-    expect(screen.getByText("Size 8.0 GiB")).toBeInTheDocument();
-    expect(screen.getByText("3.0 GiB used")).toBeInTheDocument();
-    expect(screen.getByText("5.0 GiB free")).toBeInTheDocument();
+    expect(await screen.findByText("≥ 256 MiB")).toBeInTheDocument();
+    const { dialog } = await openDetail(/^Details for effigy/);
+    expect(dialog).toHaveTextContent("Internal fallback");
+    expect(dialog).toHaveTextContent("Unmeasured roots");
+    sizes.resolve([{ ...scratch, bytes: 420 * MIB, unmeasured_roots: 0 }]);
+    expect(await within(dialog).findByText("420 MiB")).toBeInTheDocument();
+    expect(dialog).not.toHaveTextContent("Unmeasured roots");
   });
 
-  it("shows an error callout when storage fails to load", async () => {
-    const api = createApi({
-      storageOverview: vi.fn().mockRejectedValue(new Error("account unreadable")),
-    });
+  it("gives a failed first read one retry with diagnostics", async () => {
+    const api = createApi();
+    vi.mocked(api.storageOverview).mockRejectedValueOnce(new Error("account unreadable"));
     render(App, { props: { api, initialView: "storage" } });
-    expect(await screen.findByRole("alert")).toHaveTextContent("account unreadable");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Storage could not be read");
+    expect(screen.queryByText("No volumes registered")).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByText("Diagnostics"));
+    expect(screen.getByText("account unreadable")).toBeVisible();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No volumes registered")).toBeInTheDocument();
+  });
+
+  it("advances the observation time across reads", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(App, { props: { api: createApi(), initialView: "storage" } });
+    expect(await screen.findByText("now")).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(await screen.findByText("6 s ago")).toBeInTheDocument();
+    await refresh();
+    expect(await screen.findByText("now")).toBeInTheDocument();
   });
 });
 
-describe("Work view", () => {
-  it("shows loading, empty states, and error state", async () => {
-    let resolveWork: ((value: WorkSnapshot) => void) | undefined;
-    const api = createApi({
-      workStatus: vi.fn(
-        () =>
-          new Promise<WorkSnapshot>((resolve) => {
-            resolveWork = resolve;
-          }),
-      ),
-    });
+function sampleWork(remaining = 30 * 60_000): WorkSnapshot {
+  return {
+    ...emptyWork,
+    runs: [
+      {
+        id: "run-1",
+        machine: "linux-pc",
+        slot: 1,
+        repo: "https://github.com/inflatable-cookie/barge.git",
+        owner: "worktree ns-1",
+        cwd: "crates/barge",
+        ended: null,
+      },
+      {
+        id: "run-old",
+        machine: "linux-pc",
+        slot: 2,
+        repo: "old-run",
+        owner: "owner",
+        cwd: null,
+        ended: "owner_ended",
+      },
+    ],
+    holds: [{ machine: "linux-pc", reason: "maintenance" }],
+    services: [
+      {
+        id: "svc-1",
+        name: "web",
+        machine: "linux-pc",
+        phase: "running",
+        lease_until_unix_ms: Date.now() + 999_999,
+        lease_remaining_ms: remaining,
+        lease_expired: false,
+        ports: [{ name: "http", port: 3000, address: "127.0.0.1:41000" }],
+        active_tunnels: 1,
+        forward_state: "forwarded",
+        urls: ["https://web.linux-pc.test", "https://api.linux-pc.test"],
+      },
+    ],
+    containers: [
+      {
+        id: "ctr-active",
+        profile: "colima",
+        project: "active-app",
+        owner: "/home/kit/dev/active",
+        class: "interactive",
+        ended: null,
+        remove_volumes: false,
+      },
+      {
+        id: "ctr-1",
+        profile: "colima",
+        project: "effigy",
+        owner: "/home/kit/dev/effigy",
+        class: "worker",
+        ended: "hold_released",
+        remove_volumes: true,
+      },
+    ],
+  };
+}
 
+describe("Work", () => {
+  it("shows loading, then idle groups, and a failed refresh keeps the earlier observation", async () => {
+    const loading = deferred<WorkSnapshot>();
+    const api = createApi({ workStatus: vi.fn(() => loading.promise) });
     render(App, { props: { api, initialView: "work" } });
     expect(screen.getByText("Checking work…")).toBeInTheDocument();
-
-    resolveWork?.(emptyWork);
+    expect(screen.getByRole("region", { name: "Service runs" })).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    loading.resolve(emptyWork);
     expect(await screen.findByText("No active remote runs")).toBeInTheDocument();
     expect(screen.getByText("No service runs")).toBeInTheDocument();
-    expect(screen.getByText("No container leases")).toBeInTheDocument();
-
-    vi.mocked(api.workStatus).mockRejectedValueOnce(new Error("state lock failed"));
-    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("state lock failed");
+    expect(screen.getByText("No active container leases")).toBeInTheDocument();
+    vi.mocked(api.workStatus).mockRejectedValueOnce("state lock failed");
+    await refresh();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Work could not be read");
+    expect(screen.getByText("Stale")).toBeInTheDocument();
+    expect(screen.getByText("No active remote runs")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("renders runs, services with Copy URL/Renew/Stop, and containers with Release", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText },
-    });
-
-    const populated: WorkSnapshot = {
-      runs: [
-        {
-          id: "run-1",
-          machine: "linux-pc",
-          slot: 1,
-          repo: "inflatable-cookie/barge",
-          owner: "worktree ns-1",
-          cwd: "crates/barge",
-          ended: null,
-        },
-      ],
-      holds: [{ machine: "linux-pc", reason: "maintenance" }],
-      services: [
-        {
-          id: "svc-1",
-          name: "web",
-          machine: "linux-pc",
-          phase: "running",
-          lease_until_unix_ms: Date.now() + 30 * 60_000,
-          lease_remaining_ms: 30 * 60_000,
-          lease_expired: false,
-          ports: [{ name: "http", port: 3000, address: "127.0.0.1:41000" }],
-          active_tunnels: 1,
-          forward_state: "forwarded",
-          urls: ["https://web.linux-pc.test"],
-        },
-      ],
-      service_errors: [],
-      registry_error: null,
-      gateway_error: null,
-      containers: [
-        {
-          id: "ctr-active",
-          profile: "colima",
-          project: "active-app",
-          owner: "/Users/tom/dev/active",
-          class: "interactive",
-          ended: null,
-          remove_volumes: false,
-        },
-        {
-          id: "ctr-1",
-          profile: "colima",
-          project: "effigy",
-          owner: "/Users/tom/dev/effigy",
-          class: "worker",
-          ended: "hold_released",
-          remove_volumes: false,
-        },
-      ],
-    };
-
+  it("keeps an unavailable first read distinct from Idle", async () => {
     const api = createApi({
-      workStatus: vi.fn().mockResolvedValue(populated),
+      workStatus: vi.fn().mockRejectedValueOnce("account locked").mockResolvedValue(emptyWork),
     });
+    render(App, { props: { api, initialView: "work" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Work could not be read");
+    expect(screen.queryByText("Idle")).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Idle")).toBeInTheDocument();
+  });
 
+  it("retains affected service rows across partial reads and withholds stale actions", async () => {
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(sampleWork()) });
+    render(App, { props: { api, initialView: "work" } });
+    expect(await screen.findByText("web")).toBeInTheDocument();
+    vi.mocked(api.workStatus).mockResolvedValueOnce({
+      ...emptyWork,
+      service_errors: [{ machine: "linux-pc", error: "timed out" }],
+    });
+    await refresh();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Some services could not be checked",
+    );
+    const { dialog } = await openDetail(/^Details for web/);
+    expect(dialog).toHaveTextContent("Stale");
+    expect(within(dialog).queryByRole("button", { name: "Renew" })).not.toBeInTheDocument();
+    expect(screen.queryByText("No service runs")).not.toBeInTheDocument();
+  });
+
+  it("keeps each URL's action local and shows renew and stop progress and results", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const renew = deferred<void>();
+    const stop = deferred<void>();
+    const api = createApi({
+      workStatus: vi.fn().mockResolvedValue(sampleWork()),
+      renewService: vi.fn(() => renew.promise),
+      stopService: vi.fn(() => stop.promise),
+    });
     render(App, { props: { api, initialView: "work" } });
     expect(await screen.findByText("inflatable-cookie/barge")).toBeInTheDocument();
     expect(screen.getByText("linux-pc is held")).toBeInTheDocument();
-    expect(screen.getByText("web")).toBeInTheDocument();
-    expect(screen.getByText("Forwarded")).toBeInTheDocument();
-    expect(screen.getByText("colima / active-app")).toBeInTheDocument();
-    expect(screen.getByText("colima / effigy")).toBeInTheDocument();
-
-    // Active container lease keeps Release disabled until the owning stack stops.
-    const releaseButtons = screen.getAllByRole("button", { name: "Release" });
-    expect(releaseButtons).toHaveLength(2);
-    expect(releaseButtons[0]).toBeDisabled();
-    expect(releaseButtons[1]).toBeEnabled();
-
-    // Copy URL
-    await fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://web.linux-pc.test"));
-
-    // Renew service
-    await fireEvent.click(screen.getByRole("button", { name: "Renew" }));
-    await waitFor(() => expect(api.renewService).toHaveBeenCalledWith("linux-pc", "svc-1"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled());
-
-    // Stop service with confirmation
-    await fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    const stopDialog = await screen.findByRole("alertdialog");
-    expect(stopDialog).toHaveTextContent("Stop web on linux-pc?");
-    await fireEvent.click(within(stopDialog).getByRole("button", { name: "Stop" }));
-    await waitFor(() => expect(api.stopService).toHaveBeenCalledWith("linux-pc", "svc-1"));
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
-
-    // Release ended container lease with confirmation explaining coordinated teardown
-    await fireEvent.click(releaseButtons[1]!);
-    const releaseDialog = await screen.findByRole("alertdialog");
-    expect(releaseDialog).toHaveTextContent("Release colima / effigy?");
-    expect(releaseDialog).toHaveTextContent("tears down the ended stack");
-    expect(releaseDialog).toHaveTextContent(
-      "If teardown fails or the profile is stopped, the reservation is kept.",
+    expect(screen.queryByText("127.0.0.1:41000")).not.toBeInTheDocument();
+    const { dialog } = await openDetail(/^Details for web/);
+    await fireEvent.click(
+      within(dialog).getByRole("button", { name: "Copy URL https://api.linux-pc.test" }),
     );
-    await fireEvent.click(within(releaseDialog).getByRole("button", { name: "Release" }));
-    await waitFor(() => expect(api.releaseContainer).toHaveBeenCalledWith("ctr-1"));
+    expect(writeText).toHaveBeenCalledWith("https://api.linux-pc.test");
+    expect(await within(dialog).findByText("URL copied")).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Renew" }));
+    expect(await within(dialog).findByText("Renew in progress…")).toBeInTheDocument();
+    expect(api.renewService).toHaveBeenCalledWith("linux-pc", "svc-1");
+    renew.resolve(undefined);
+    expect(await within(dialog).findByText("Lease renewed")).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Stop…" }));
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("Stop web on linux-pc?");
+    expect(confirmation).toHaveTextContent("closes any active tunnels");
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Stop" }));
+    expect(await within(dialog).findByText("Stop in progress…")).toBeInTheDocument();
+    expect(api.stopService).toHaveBeenCalledWith("linux-pc", "svc-1");
+    vi.mocked(api.workStatus).mockResolvedValueOnce(emptyWork);
+    stop.resolve(undefined);
+    expect(await within(dialog).findByText("Service stopped")).toBeInTheDocument();
+    await closeDetail(dialog);
   });
 
-  it("decrements lease_remaining_ms on the local clock until it expires", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const api = createApi({
-      workStatus: vi.fn().mockResolvedValue({
-        ...emptyWork,
-        services: [
-          {
-            id: "svc-exp",
-            name: "api",
-            machine: "linux-pc",
-            phase: "running",
-            lease_until_unix_ms: Date.now() + 999_999,
-            lease_remaining_ms: 5000,
-            lease_expired: false,
-            ports: [],
-            active_tunnels: 0,
-            forward_state: "not_forwarded",
-            urls: [],
-          },
-        ],
-      }),
-    });
-
+  it("keeps release in ended history and names the effect on volumes before and after the action", async () => {
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(sampleWork()) });
     render(App, { props: { api, initialView: "work" } });
-    expect(await screen.findByText("Lease 5s left")).toBeInTheDocument();
+    const active = await openDetail(/^Details for active-app/);
+    expect(
+      within(active.dialog).queryByRole("button", { name: "Release…" }),
+    ).not.toBeInTheDocument();
+    await closeDetail(active.dialog);
+    const history = screen.getByText("History · 2");
+    const disclosure = history.closest("details");
+    if (disclosure) {
+      disclosure.open = true;
+    }
+    const { dialog } = await openDetail(/^Details for effigy/);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    let confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("Release colima / effigy?");
+    expect(confirmation).toHaveTextContent("including its volumes");
+    expect(confirmation).toHaveTextContent(
+      "If teardown fails or the profile is stopped, the reservation is kept.",
+    );
+    vi.mocked(api.releaseContainer).mockRejectedValueOnce("profile stopped");
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("profile stopped");
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    confirmation = await screen.findByRole("alertdialog");
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
+    expect(api.releaseContainer).toHaveBeenCalledWith("ctr-1");
+  });
 
+  it("counts down a monotonic lease and shows expiry on the row", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = createApi({ workStatus: async () => sampleWork(5000) });
+    render(App, { props: { api, initialView: "work" } });
+    expect(await screen.findByText("5s left")).toBeInTheDocument();
+    expect(screen.getByText("Lease expiring")).toBeInTheDocument();
     await vi.advanceTimersByTimeAsync(6000);
     expect(await screen.findByText("Lease expired")).toBeInTheDocument();
   });
-
-  it("shows registry, daemon, and gateway errors without falsely claiming absence or not-forwarded", async () => {
-    const api = createApi({
-      workStatus: vi.fn().mockResolvedValue({
-        ...emptyWork,
-        registry_error: "machines.json unreadable",
-        gateway_error: "gateway socket timed out",
-      }),
-    });
-
-    const { unmount } = render(App, { props: { api, initialView: "work" } });
-    expect(await screen.findByText("Could not read machine registry")).toBeInTheDocument();
-    expect(screen.getByText("machines.json unreadable")).toBeInTheDocument();
-    expect(screen.getByText("Gateway status unavailable")).toBeInTheDocument();
-    expect(screen.queryByText("No service runs")).not.toBeInTheDocument();
-    unmount();
-
-    const partialApi = createApi({
-      workStatus: vi.fn().mockResolvedValue({
-        ...emptyWork,
-        gateway_error: "gateway socket timed out",
-        service_errors: [{ machine: "offline-pc", error: "connection refused" }],
-        services: [
-          {
-            id: "svc-unk",
-            name: "worker",
-            machine: "awake-pc",
-            phase: "running",
-            lease_until_unix_ms: Date.now() + 60_000,
-            lease_remaining_ms: 60_000,
-            lease_expired: false,
-            ports: [],
-            active_tunnels: 0,
-            forward_state: "unknown",
-            urls: [],
-          },
-        ],
-      }),
-    });
-
-    render(App, { props: { api: partialApi, initialView: "work" } });
-    expect(await screen.findByText("Could not list services on offline-pc")).toBeInTheDocument();
-    expect(screen.getByText("Forward unknown")).toBeInTheDocument();
-    expect(screen.queryByText("Not forwarded")).not.toBeInTheDocument();
-  });
 });
 
-describe("Network view", () => {
-  it("shows loading, stopped/not-installed empty state, and error state", async () => {
-    let resolveNetwork: ((value: NetworkSnapshot) => void) | undefined;
-    const api = createApi({
-      networkStatus: vi.fn(
-        () =>
-          new Promise<NetworkSnapshot>((resolve) => {
-            resolveNetwork = resolve;
-          }),
-      ),
-    });
+const forward = {
+  route_name: "web.linux-pc.test",
+  service_id: "svc-1",
+  upstream: "127.0.0.1:51842",
+  url: "https://web.linux-pc.test",
+  expires_at_ms: Date.now() + 60_000,
+};
 
-    render(App, { props: { api, initialView: "network" } });
+const network: NetworkSnapshot = {
+  gateway: {
+    ...emptyNetwork.gateway,
+    running: true,
+    identity: "barge",
+    hosted_by_barge: true,
+    pid: 4242,
+    dns: "127.0.0.1:15353",
+    route_count: 2,
+    tls_route_count: 1,
+    tcp_listener_count: 1,
+    local_tlds: ["test"],
+  },
+  install: {
+    state: "installed",
+    suffixes: ["test", "very.long.fixture.suffix.test"],
+    high_ports: false,
+    detail: null,
+  },
+  forwards: [forward],
+  routes: [
+    {
+      name: forward.route_name,
+      upstream: forward.upstream,
+      url: forward.url,
+      expires_at_ms: forward.expires_at_ms,
+      tls: true,
+      tcp_bind: null,
+      tcp_target: null,
+      owner_tool: "barge",
+      owner_token: "service-token",
+      checkout: null,
+    },
+    {
+      name: "pg.effigy.test",
+      upstream: null,
+      url: null,
+      expires_at_ms: null,
+      tls: false,
+      tcp_bind: "127.0.0.1:5432",
+      tcp_target: "127.0.0.1:15432",
+      owner_tool: "effigy",
+      owner_token: "effigy-pg",
+      checkout: "/home/kit/dev/effigy",
+    },
+  ],
+};
+
+describe("Network", () => {
+  it("shows placeholders through the first read, then stopped and empty", async () => {
+    const loading = deferred<NetworkSnapshot>();
+    render(App, {
+      props: { api: createApi({ networkStatus: () => loading.promise }), initialView: "network" },
+    });
     expect(screen.getByText("Checking network…")).toBeInTheDocument();
-
-    resolveNetwork?.(emptyNetwork);
-    expect(await screen.findByText("Stopped")).toBeInTheDocument();
-    expect(screen.getByText("Not installed")).toBeInTheDocument();
-    expect(screen.getByText("No active service forwards")).toBeInTheDocument();
-    expect(screen.getByText("Gateway is not running")).toBeInTheDocument();
-
-    vi.mocked(api.networkStatus).mockRejectedValueOnce(new Error("socket permission denied"));
-    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("socket permission denied");
+    expect(screen.getByRole("region", { name: "Routes" })).toHaveAttribute("aria-busy", "true");
+    loading.resolve(emptyNetwork);
+    expect(await screen.findByText("Gateway stopped")).toBeInTheDocument();
+    expect(screen.getByText("No routes registered")).toBeInTheDocument();
   });
 
-  it("renders gateway state, install state, routes with Open in browser, and service forwards", async () => {
-    const populated: NetworkSnapshot = {
-      gateway: {
-        running: true,
-        identity: "barge",
-        hosted_by_barge: true,
-        pid: 4242,
-        uptime_secs: 3660,
-        dns: "127.0.0.1:15353",
-        http: "127.0.0.1:80",
-        https: "127.0.0.1:443",
-        control: "/tmp/control.sock",
-        local_tlds: ["test"],
-        route_count: 2,
-        tls_route_count: 1,
-        tcp_listener_count: 1,
-        error: null,
-      },
-      install: { state: "installed", suffixes: ["test"], high_ports: false, detail: null },
-      forwards: [
-        {
-          route_name: "web.linux-pc.test",
-          service_id: "svc-1",
-          upstream: "127.0.0.1:51842",
-          url: "https://web.linux-pc.test",
-          expires_at_ms: Date.now() + 60_000,
-        },
-      ],
-      routes: [
-        {
-          name: "effigy.test",
-          upstream: "127.0.0.1:4173",
-          tls: true,
-          url: "https://effigy.test",
-          tcp_bind: null,
-          tcp_target: null,
-          owner_tool: "effigy",
-          owner_token: "effigy-main",
-          checkout: "/Users/tom/dev/effigy",
-          expires_at_ms: null,
-        },
-        {
-          name: "pg.effigy.test",
-          upstream: null,
-          tls: false,
-          url: null,
-          tcp_bind: "127.0.0.1:5432",
-          tcp_target: "127.0.0.1:15432",
-          owner_tool: "effigy",
-          owner_token: "effigy-pg",
-          checkout: null,
-          expires_at_ms: null,
-        },
-      ],
-    };
-
+  it("shows an unavailable probe without asserting stopped or empty", async () => {
     const api = createApi({
-      networkStatus: vi.fn().mockResolvedValue(populated),
+      networkStatus: async () => ({
+        ...emptyNetwork,
+        gateway: { ...emptyNetwork.gateway, error: "permission denied" },
+      }),
     });
-
     render(App, { props: { api, initialView: "network" } });
-    expect(await screen.findByText("Hosted by Barge")).toBeInTheDocument();
-    expect(screen.getByText("4242")).toBeInTheDocument();
-    expect(screen.getByText("127.0.0.1:15353")).toBeInTheDocument();
-    expect(screen.getByText("Installed")).toBeInTheDocument();
-    expect(screen.getByText("web.linux-pc.test")).toBeInTheDocument();
-    expect(screen.getByText("effigy.test")).toBeInTheDocument();
-    expect(screen.getByText("/Users/tom/dev/effigy")).toBeInTheDocument();
-    expect(screen.getByText("pg.effigy.test")).toBeInTheDocument();
-    expect(screen.getByText("TCP alias")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gateway status unavailable");
+    expect(screen.queryByText("Gateway stopped")).not.toBeInTheDocument();
+    expect(screen.queryByText("No routes registered")).not.toBeInTheDocument();
+  });
 
-    const openButtons = screen.getAllByRole("button", { name: "Open in browser" });
-    expect(openButtons).toHaveLength(2);
-    await fireEvent.click(openButtons[1]!);
-    await waitFor(() => expect(api.openUrl).toHaveBeenCalledWith("https://effigy.test"));
+  it("deduplicates forwards and opens route and gateway facts with full values", async () => {
+    const api = createApi({ networkStatus: async () => network });
+    render(App, { props: { api, initialView: "network" } });
+    expect(await screen.findByText("Gateway up")).toBeInTheDocument();
+    expect(screen.getAllByText("web.linux-pc.test")).toHaveLength(1);
+    expect(screen.getByText("TCP")).toBeInTheDocument();
+    expect(
+      screen.queryByText(".very.long.fixture.suffix.test", { exact: false }),
+    ).not.toBeInTheDocument();
+    const route = await openDetail(/^Details for web.linux-pc.test/);
+    expect(route.dialog).toHaveTextContent("service-token");
+    expect(route.dialog).toHaveTextContent(forward.upstream);
+    await fireEvent.click(within(route.dialog).getByRole("button", { name: "Open in browser" }));
+    expect(api.openUrl).toHaveBeenCalledWith(forward.url);
+    await closeDetail(route.dialog);
+    const gateway = await openDetail(/^Details for Local gateway/);
+    expect(gateway.dialog).toHaveTextContent(".test, .very.long.fixture.suffix.test");
+    expect(gateway.dialog).toHaveTextContent("4242");
+    expect(gateway.dialog).toHaveTextContent("127.0.0.1:15353");
+  });
+
+  it("keeps earlier routes across probe failure and replaces them after retry", async () => {
+    const api = createApi({ networkStatus: vi.fn().mockResolvedValue(network) });
+    render(App, { props: { api, initialView: "network" } });
+    await screen.findByText("web.linux-pc.test");
+    vi.mocked(api.networkStatus).mockResolvedValueOnce({
+      ...emptyNetwork,
+      gateway: { ...emptyNetwork.gateway, error: "socket timed out" },
+    });
+    await refresh();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Gateway status unavailable");
+    expect(screen.getByText("Stale")).toBeInTheDocument();
+    expect(screen.getByText("web.linux-pc.test")).toBeInTheDocument();
+    vi.mocked(api.networkStatus).mockResolvedValueOnce(emptyNetwork);
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Gateway stopped")).toBeInTheDocument();
+    expect(screen.queryByText("web.linux-pc.test")).not.toBeInTheDocument();
   });
 });
-
 describe("VM surface wording", () => {
   it("labels shutdown as Stop on a VM card and confirmation dialog", async () => {
     const vm: MachineView = {

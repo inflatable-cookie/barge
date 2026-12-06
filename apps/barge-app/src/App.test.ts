@@ -83,6 +83,7 @@ function toStorageOverview(volumes: Array<SimpleVolume>): StorageOverview {
 function fixture(volumes: Array<SimpleVolume> = []): AppApi {
   const api: AppApi = {
     storageOverview: vi.fn().mockResolvedValue(toStorageOverview(volumes)),
+    storageScratchSizes: vi.fn().mockResolvedValue([]),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
     workStatus: vi.fn().mockResolvedValue(emptyWork),
     stopService: vi.fn().mockResolvedValue(undefined),
@@ -192,8 +193,8 @@ describe("window navigation", () => {
     vi.mocked(api.storageOverview).mockRejectedValue(new Error("the volume is not mounted"));
     await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("the volume is not mounted");
-    expect(screen.getByText(/showing an earlier observation/)).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Storage could not be read");
+    expect(screen.getByText("Stale")).toBeInTheDocument();
     // The last observation stays on screen, marked, rather than looking current.
     expect(screen.getByText("1.0 GiB free")).toBeInTheDocument();
     expect(document.querySelector("time[datetime]")).not.toBeNull();
@@ -201,12 +202,26 @@ describe("window navigation", () => {
 });
 
 describe("settings", () => {
+  it("groups controls and waits for saved preferences before enabling them", async () => {
+    const pending = deferred<Preferences>();
+    const api = fixture();
+    vi.mocked(api.preferences).mockReturnValue(pending.promise);
+    render(App, { props: { api, initialView: "settings" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Loading settings…");
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    pending.finish({ ...preferences, launch_at_login: true });
+    expect(await screen.findByRole("switch", { name: "Launch at login" })).toBeChecked();
+    expect(screen.getByRole("region", { name: "Refresh" })).toHaveTextContent(
+      "Applies to Machines and the menu bar.",
+    );
+  });
+
   it("says when settings could not be loaded", async () => {
     const api = fixture();
     vi.mocked(api.preferences).mockRejectedValue(new Error("the config store is unreadable"));
     render(App, { props: { api } });
     await settingsView();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load settings");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Settings could not be loaded");
   });
 
   it("saves a changed setting and adopts what the store reports", async () => {
@@ -235,11 +250,29 @@ describe("settings", () => {
     const login = await screen.findByRole("switch", { name: "Launch at login" });
     await fireEvent.click(login);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not save settings");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not save launch at login");
     await waitFor(() =>
       expect(screen.getByRole("switch", { name: "Launch at login" })).not.toBeChecked(),
     );
     expect(api.savePreferences).toHaveBeenCalledOnce();
+  });
+
+  it("places save progress and retry beside the affected control", async () => {
+    const api = fixture();
+    const firstSave = deferred<Preferences>();
+    vi.mocked(api.savePreferences).mockReturnValueOnce(firstSave.promise);
+    render(App, { props: { api, initialView: "settings" } });
+    const login = await screen.findByRole("switch", { name: "Launch at login" });
+    await fireEvent.click(login);
+    const general = screen.getByRole("region", { name: "General" });
+    expect(within(general).getByRole("status")).toHaveTextContent("Saving…");
+    expect(login).toBeDisabled();
+    firstSave.fail("write failed");
+    expect(await within(general).findByRole("alert")).toHaveTextContent("write failed");
+    expect(login).not.toBeChecked();
+    await fireEvent.click(within(general).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(login).toBeChecked());
+    expect(within(general).queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("changes the theme through Poodle's Select and saves it", async () => {
@@ -270,18 +303,21 @@ describe("doctor in Storage", () => {
         error: null,
       });
     render(App, { props: { api, initialView: "storage" } });
-    expect(await screen.findByText("layout unreadable")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Doctor unavailable");
     expect(screen.getByText("1.0 GiB free")).toBeInTheDocument();
-    expect(screen.getByText("Doctor OK")).toBeInTheDocument();
-    expect(screen.getByText(/earlier result/)).toBeInTheDocument();
+    expect(screen.queryByText("Doctor OK")).not.toBeInTheDocument();
     expect(document.querySelector("time[datetime]")).not.toBeNull();
-    await fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("2 findings")).toBeInTheDocument();
-    expect(screen.queryByText("layout unreadable")).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("2 doctor findings")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
 
 const now = () => Date.now();
+
+function powerName(label: string) {
+  return label === "Cancel" ? "Cancel the sleep on linux-pc" : `${label} linux-pc`;
+}
 function status(fields: Partial<MachineStatus> & Pick<MachineStatus, "phase">): MachineStatus {
   return {
     action: null,
@@ -342,7 +378,7 @@ const checking = () =>
     reachable: false,
     error: null,
     seen_at_unix_ms: null,
-    status: status({ phase: "checking", offers: ["wake"] }),
+    status: status({ phase: "checking" }),
   });
 const waking = () =>
   machine({
@@ -517,13 +553,13 @@ describe("Machines", () => {
 
   it("shows an empty state with Add by address when nothing is registered or discovered", async () => {
     render(App, { props: { api: fixture() } });
-    expect(await screen.findByText(/No machines found on the network/)).toBeInTheDocument();
+    expect(await screen.findByText(/No registered or discovered machines/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add by address" })).toBeInTheDocument();
     expect(screen.queryByText("This Mac")).not.toBeInTheDocument();
   });
 
   it.each([
-    ["checking", checking(), "Checking…", "Wake", ["Details"]],
+    ["checking", checking(), "Checking…", "Checking…", ["Details"]],
     ["offline", offline(), "Offline for 12 min", "Wake", ["Details"]],
     ["waking", waking(), "Waking…", "Waking…", ["Details"]],
     ["awake", awake(), "Awake", "Sleep", AWAKE],
@@ -542,7 +578,7 @@ describe("Machines", () => {
       const region = await card();
       expect(within(region).getByText(label)).toBeInTheDocument();
       // One what-I-can-do-now control in the avatar position, one menu beside it.
-      expect(within(region).getByRole("button", { name: power })).toBeInTheDocument();
+      expect(within(region).getByRole("button", { name: powerName(power) })).toBeInTheDocument();
       const menu = await openActions(region);
       expect(
         within(menu)
@@ -571,7 +607,7 @@ describe("Machines", () => {
     vi.mocked(api.machineAction).mockReturnValue(sent.promise);
     render(App, { props: { api } });
     const region = await card();
-    await fireEvent.click(within(region).getByRole("button", { name: "Wake" }));
+    await fireEvent.click(within(region).getByRole("button", { name: "Wake linux-pc" }));
 
     // The click is recorded in the shared state, so the card shows the wait
     // while the daemon is still being asked.
@@ -579,7 +615,7 @@ describe("Machines", () => {
     expect(await within(region).findByText("Waking…")).toBeInTheDocument();
     expect(region.querySelector('.power[data-waiting="true"]')).not.toBeNull();
     expect(api.machineAction).toHaveBeenCalledWith("linux-pc", "wake");
-    expect(within(region).getByRole("button", { name: "Waking…" })).toBeDisabled();
+    expect(within(region).getByRole("button", { name: "Waking… linux-pc" })).toBeDisabled();
 
     // The poll owns the state afterwards, not the renderer's copy.
     sent.finish();
@@ -593,11 +629,11 @@ describe("Machines", () => {
     vi.mocked(api.machineAction).mockRejectedValue(new Error("the wake packet was refused"));
     render(App, { props: { api } });
     const region = await card();
-    await fireEvent.click(within(region).getByRole("button", { name: "Wake" }));
+    await fireEvent.click(within(region).getByRole("button", { name: "Wake linux-pc" }));
 
     expect(await screen.findByText("Wake failed: the wake packet was refused")).toBeInTheDocument();
     expect(await within(region).findByText("Offline for 12 min")).toBeInTheDocument();
-    expect(within(region).getByRole("button", { name: "Wake" })).toBeEnabled();
+    expect(within(region).getByRole("button", { name: "Wake linux-pc" })).toBeEnabled();
   });
 
   it("shows the countdown once, in the state label", async () => {
@@ -609,7 +645,9 @@ describe("Machines", () => {
     expect(within(region).getAllByText(/\b\d+ s\b/)).toHaveLength(1);
     expect(region.querySelector(".countdown")).toBeNull();
     // The ring carries the progress and the button keeps the cancel glyph.
-    expect(within(region).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(
+      within(region).getByRole("button", { name: "Cancel the sleep on linux-pc" }),
+    ).toBeInTheDocument();
     expect(region.querySelector('.power[data-waiting="true"]')).not.toBeNull();
   });
 
@@ -680,7 +718,7 @@ describe("Machines", () => {
     vi.mocked(api.machines).mockResolvedValue([value]);
     render(App, { props: { api } });
     const region = await card();
-    const power = within(region).getByRole("button", { name: label });
+    const power = within(region).getByRole("button", { name: powerName(label) });
     expect(power).toBeEnabled();
     await fireEvent.click(power);
     await waitFor(() => expect(api.machineAction).toHaveBeenCalledWith("linux-pc", offer));
@@ -696,7 +734,7 @@ describe("Machines", () => {
     vi.mocked(api.machines).mockResolvedValue([value]);
     render(App, { props: { api } });
     const region = await card();
-    const power = within(region).getByRole("button", { name: label });
+    const power = within(region).getByRole("button", { name: powerName(label) });
     expect(power).toBeDisabled();
     expect(region.querySelector('.power[data-waiting="true"]')).not.toBeNull();
   });
@@ -773,10 +811,37 @@ describe("Machines", () => {
     // The card shows from the local snapshot while the poll is still in flight.
     const region = await card();
     expect(within(region).getByText("Checking…")).toBeInTheDocument();
-    expect(within(region).getByRole("button", { name: "Wake" })).toBeEnabled();
-    expect(screen.queryByText(/No machines yet/)).not.toBeInTheDocument();
+    expect(within(region).getByRole("button", { name: "Checking… linux-pc" })).toBeDisabled();
+    expect(screen.queryByText(/No registered or discovered machines/)).not.toBeInTheDocument();
     refresh.finish([offline()]);
     expect(await within(region).findByText("Offline for 12 min")).toBeInTheDocument();
+  });
+
+  it("keeps a registered card on failed refresh and retries its observation", async () => {
+    const api = fixture();
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    vi.mocked(api.refreshMachines).mockRejectedValueOnce("registry locked");
+    render(App, { props: { api } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Machine status is stale");
+    const power = within(await card()).getByRole("button", { name: "Sleep linux-pc" });
+    expect(power).toBeDisabled();
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(power).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("waits for discovery before showing empty and recovers from a failed discovery", async () => {
+    const api = fixture();
+    const discovery = deferred<Awaited<ReturnType<AppApi["discoverMachines"]>>>();
+    vi.mocked(api.discoverMachines).mockReturnValueOnce(discovery.promise);
+    render(App, { props: { api } });
+    await waitFor(() => expect(api.discoverMachines).toHaveBeenCalled());
+    expect(screen.getByText("Checking machines…")).toBeInTheDocument();
+    expect(screen.queryByText("No registered or discovered machines.")).not.toBeInTheDocument();
+    discovery.fail("network unavailable");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Discovery unavailable");
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No registered or discovered machines.")).toBeInTheDocument();
   });
 
   it("never shows the empty state while the first snapshot is loading", async () => {
@@ -786,11 +851,11 @@ describe("Machines", () => {
     render(App, { props: { api } });
     await waitFor(() => expect(api.machines).toHaveBeenCalled());
     // Loading: neither cards nor the empty state.
-    expect(screen.queryByText(/No machines found/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No registered or discovered machines/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add by address" })).not.toBeInTheDocument();
     snapshot.finish([]);
     // An actually empty registry does show it.
-    expect(await screen.findByText(/No machines found on the network/)).toBeInTheDocument();
+    expect(await screen.findByText(/No registered or discovered machines/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add by address" })).toBeInTheDocument();
   });
 
@@ -800,7 +865,9 @@ describe("Machines", () => {
     vi.mocked(api.machineAction).mockRejectedValue(new Error("timeout"));
     render(App, { props: { api } });
     const region = await card();
-    await fireEvent.click(within(region).getByRole("button", { name: "Cancel" }));
+    await fireEvent.click(
+      within(region).getByRole("button", { name: "Cancel the sleep on linux-pc" }),
+    );
     expect(await screen.findByText(/Cancel could not be confirmed/)).toBeInTheDocument();
     expect(within(region).getByText(/Sleeping in/)).toBeInTheDocument();
   });
@@ -819,7 +886,9 @@ describe("Machines", () => {
     await vi.waitFor(() =>
       expect(screen.queryByText(/registry unreadable/)).not.toBeInTheDocument(),
     );
-    await fireEvent.click(within(await card()).getByRole("button", { name: "Cancel" }));
+    await fireEvent.click(
+      within(await card()).getByRole("button", { name: "Cancel the sleep on linux-pc" }),
+    );
     await vi.waitFor(() => expect(screen.getByText(/cancel timeout/)).toBeInTheDocument());
     await vi.advanceTimersByTimeAsync(10_000);
     expect(screen.getByText(/cancel timeout/)).toBeInTheDocument();
@@ -849,7 +918,7 @@ describe("Machines", () => {
     const foundCard = await screen.findByLabelText("Linux PC discovered machine");
     expect(within(foundCard).getByText("Found on network")).toBeInTheDocument();
     expect(within(foundCard).getByText("LAN · 192.0.2.42:9777")).toBeInTheDocument();
-    expect(screen.queryByText(/No machines found on the network/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No registered or discovered machines/)).not.toBeInTheDocument();
 
     await fireEvent.click(within(foundCard).getByRole("button", { name: "Add" }));
     expect(api.startPair).toHaveBeenCalledWith({

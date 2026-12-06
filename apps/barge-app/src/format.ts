@@ -55,3 +55,12 @@ export function formatUptime(secs: number): string {
   const remHours = hours % 24;
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
+
+/** Tauri rejects with strings; browser APIs can reject with Error objects. */
+export function describeError(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+export function countLabel(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
