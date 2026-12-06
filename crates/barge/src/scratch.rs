@@ -1,16 +1,17 @@
 //! Barge's own scratch: one area per project with an expiry per root, so test
 //! runs never scatter folders across a drive root or a home folder.
 //!
-//! Layout: `<volume base>/scratch/<project>/<label>-<id>/`.
+//! Ordered placement uses separate areas so each volume's roots remain
+//! addressable through their own holds and expiry sweeps.
 
 use std::time::Duration;
 
-use crate::area::{Absent, Area, AreaSpec, Location};
-use crate::error::{Error, Result};
+use crate::area::{Absent, Area, AreaRecord, AreaSpec, Location};
+use crate::error::{Error, ErrorKind, Result};
 use crate::root::{Listing, Root};
 use crate::space::SweepReport;
-use crate::state::validate_name;
-use crate::Core;
+use crate::state::{validate_name, validate_volume_name};
+use crate::{Barge, Core, Mode, Volume};
 
 /// The namespace every scratch area uses.
 pub const NAMESPACE: &str = "scratch";
@@ -24,6 +25,10 @@ pub struct Scratch {
 impl Scratch {
     pub(crate) fn open(core: Core, volume_name: &str, project: &str) -> Result<Self> {
         validate_name("scratch project", project)?;
+        let volume = core.volume(volume_name)?;
+        if volume.spec().ram.is_some() {
+            return Self::open_scoped(core, &volume, project);
+        }
         let placement = core
             .account_layout()?
             .classes
@@ -56,6 +61,15 @@ impl Scratch {
         })
     }
 
+    fn open_scoped(core: Core, volume: &Volume, project: &str) -> Result<Self> {
+        let spec = AreaSpec::new(scoped_namespace(volume), project, volume.name())
+            .folder(scoped_folder(volume, project))
+            .counts_toward_reserve(volume.spec().ram.is_none());
+        Ok(Self {
+            area: core.declare_area(spec.into_record())?,
+        })
+    }
+
     /// The scratch area behind this project.
     pub fn area(&self) -> &Area {
         &self.area
@@ -68,12 +82,21 @@ impl Scratch {
 
     /// Create a scratch root that expires after `ttl`.
     pub fn create(&self, label: &str, ttl: Duration) -> Result<Root> {
-        let now = self.area.now_unix_ms();
-        let millis = u64::try_from(ttl.as_millis())
-            .map_err(|_| Error::usage(format!("scratch lifetime {ttl:?} is too long")))?;
-        let expires = now
-            .checked_add(millis)
-            .ok_or_else(|| Error::usage(format!("scratch lifetime {ttl:?} overflows the clock")))?;
+        crate::root::validate_label(label)?;
+        expiry(self.area.now_unix_ms(), ttl)?;
+        let volume = self.area.volume();
+        if volume.spec().ram.is_some() {
+            volume.ensure_ram_mounted()?;
+            let _lock = volume.ram_lock(Mode::Shared)?;
+            let _mount = volume.open_mount()?;
+            check_ram_space(volume)?;
+            return self.create_expiring(label, ttl);
+        }
+        self.create_expiring(label, ttl)
+    }
+
+    fn create_expiring(&self, label: &str, ttl: Duration) -> Result<Root> {
+        let expires = expiry(self.area.now_unix_ms(), ttl)?;
         self.area.create_root_with_expiry(label, Some(expires))
     }
 
@@ -86,4 +109,128 @@ impl Scratch {
     pub fn sweep(&self) -> Result<SweepReport> {
         self.area.sweep_expired()
     }
+}
+
+impl Barge {
+    /// Create scratch on the first available registered volume, in order.
+    /// Each candidate uses its own area. This request only uses volume-backed
+    /// paths and never resolves an area's host-path fallback.
+    pub fn scratch_preferred(
+        &self,
+        volumes: &[&str],
+        project: &str,
+        label: &str,
+        ttl: Duration,
+    ) -> Result<(Scratch, Root)> {
+        self.core.ensure_writable()?;
+        validate_name("scratch project", project)?;
+        crate::root::validate_label(label)?;
+        expiry(self.core.clock.now_unix_ms(), ttl)?;
+        if volumes.is_empty() {
+            return Err(Error::usage("scratch needs at least one preferred volume"));
+        }
+        for name in volumes {
+            validate_volume_name("scratch volume", name)?;
+        }
+        let mut reasons = Vec::new();
+        for name in volumes {
+            match self.create_preferred_on(name, project, label, ttl) {
+                Ok(created) => return Ok(created),
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::Usage | ErrorKind::UnknownState) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => reasons.push(format!("{name}: {error}")),
+            }
+        }
+        Err(Error::refused(format!(
+            "no preferred scratch volume is usable ({})",
+            reasons.join("; ")
+        )))
+    }
+
+    fn create_preferred_on(
+        &self,
+        name: &str,
+        project: &str,
+        label: &str,
+        ttl: Duration,
+    ) -> Result<(Scratch, Root)> {
+        let volume = self.volume(name)?;
+        volume.ensure_ram_mounted()?;
+        let _lock = volume.ram_lock(Mode::Shared)?;
+        let _mount = volume.open_mount()?;
+        if volume.spec().ram.is_some() {
+            check_ram_space(&volume)?;
+        }
+        let scratch = Scratch::open_scoped(self.core.clone(), &volume, project)?;
+        let root = scratch.create_expiring(label, ttl)?;
+        Ok((scratch, root))
+    }
+}
+
+fn expiry(now: u64, ttl: Duration) -> Result<u64> {
+    let millis = u64::try_from(ttl.as_millis())
+        .map_err(|_| Error::usage(format!("scratch lifetime {ttl:?} is too long")))?;
+    now.checked_add(millis)
+        .ok_or_else(|| Error::usage(format!("scratch lifetime {ttl:?} overflows the clock")))
+}
+
+fn check_ram_space(volume: &Volume) -> Result<()> {
+    let barge = Barge {
+        core: volume.core.clone(),
+    };
+    barge.sweep_scratch(volume.name(), None)?;
+    let free = volume.free_bytes()?;
+    let reserve = volume.spec().reserve_bytes;
+    if free < reserve {
+        return Err(Error::refused(format!(
+            "RAM volume {} has {free} bytes free, below its {reserve}-byte reserve",
+            volume.name(),
+        )));
+    }
+    Ok(())
+}
+
+fn scoped_namespace(volume: &Volume) -> String {
+    let identity = volume
+        .spec()
+        .uuid
+        .to_ascii_lowercase()
+        .replace('-', "")
+        .replace(":subvol=", "-");
+    format!("{NAMESPACE}-{identity}")
+}
+
+fn scoped_folder(volume: &Volume, project: &str) -> String {
+    if volume.spec().ram.is_some() {
+        format!("{NAMESPACE}/{project}")
+    } else {
+        format!("{NAMESPACE}/.preferred/{project}")
+    }
+}
+
+pub(crate) fn is_scoped(volume: &Volume, record: &AreaRecord) -> bool {
+    record.namespace.starts_with("scratch-") && record.namespace == scoped_namespace(volume)
+}
+
+pub(crate) fn is_scratch(area: &Area) -> bool {
+    area.record().namespace == NAMESPACE || is_scoped(area.volume(), area.record())
+}
+
+pub(crate) fn validate_ram_area(volume: &Volume, record: &AreaRecord) -> Result<()> {
+    if volume.spec().ram.is_some()
+        && (!is_scoped(volume, record)
+            || record.folder.as_deref() != Some(&scoped_folder(volume, &record.name))
+            || record.absent != Absent::Fail
+            || record.counts_toward_reserve
+            || record.soft_cap_bytes.is_some())
+    {
+        return Err(Error::refused(format!(
+            "RAM volume {} only accepts Barge-managed scratch areas",
+            volume.name()
+        )));
+    }
+    Ok(())
 }

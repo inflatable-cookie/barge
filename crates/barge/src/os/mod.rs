@@ -23,7 +23,7 @@ pub(crate) mod tree;
 use std::fmt;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -151,6 +151,12 @@ pub(crate) fn path_device(path: &Path) -> std::io::Result<u64> {
     std::fs::metadata(path).map(|metadata| metadata.dev())
 }
 
+pub(crate) fn directory_on_device(metadata: &std::fs::Metadata, device: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.is_dir() && metadata.dev() == device
+}
+
 /// Whether the test process runs as root, which ignores file modes. A test that
 /// relies on a mode denying access has nothing to test there and skips.
 #[cfg(test)]
@@ -215,6 +221,26 @@ pub trait Os: fmt::Debug + Send + Sync {
     /// Free bytes available to the current user at `path`.
     fn free_bytes(&self, path: &Path) -> Result<u64>;
 
+    /// Whether `mount` is the root of an operator-provisioned tmpfs or ramfs.
+    fn is_ram_mount(&self, _mount: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The mount point the platform assigns to a managed RAM disk label.
+    fn managed_ram_mount(&self, label: &str) -> PathBuf {
+        Path::new("/Volumes").join(label)
+    }
+
+    /// Create and mark a new managed RAM disk at the expected mount.
+    fn create_ram_disk(&self, _mount: &Path, _size: u64, _id: &str) -> Result<()> {
+        Err(Error::unsupported("managed RAM disks require macOS"))
+    }
+
+    /// Detach the verified RAM disk without forcing an unmount.
+    fn eject_ram_disk(&self, _mount: &Path, _uuid: &str) -> Result<()> {
+        Err(Error::unsupported("managed RAM disks require macOS"))
+    }
+
     /// Live memory, pressure and CPU load of the host machine.
     fn host_load(&self) -> HostLoad {
         host_load()
@@ -252,6 +278,21 @@ impl Os for PlatformOs {
 
     fn free_bytes(&self, path: &Path) -> Result<u64> {
         free_space(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_ram_mount(&self, mount: &Path) -> Result<bool> {
+        linux::is_ram_mount(mount)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_ram_disk(&self, mount: &Path, size: u64, id: &str) -> Result<()> {
+        macos::ram::create(mount, size, id)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn eject_ram_disk(&self, mount: &Path, uuid: &str) -> Result<()> {
+        macos::ram::eject(mount, uuid)
     }
 }
 

@@ -82,7 +82,8 @@ below read `_name`, `_key` and `_state`.
 | Schema | `data` fields | Commands |
 | --- | --- | --- |
 | `barge.status/1` | `volumes: [volume-status]` | status |
-| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume register |
+| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume register, volume add-ram |
+| `barge.volume-ejected/1` | `volume_name: string` | volume eject |
 | `barge.volume-list/1` | `volumes: [volume-status]` | volume list |
 | `barge.volume/1` | `volume: volume-spec`, `state: volume-state`, `free_bytes: int?` | volume status |
 | `barge.area-declared/1` | `area: area-status` | area declare |
@@ -91,7 +92,7 @@ below read `_name`, `_key` and `_state`.
 | `barge.root-action/1` | `area_key: string`, `id: string`, `action: string` | root pin, root unpin |
 | `barge.root-evicted/1` | `action: string`, `eviction: eviction` | root evict |
 | `barge.prune/1` | `prune: prune-report` | prune |
-| `barge.scratch/1` | `area_key: string`, `root: root` | scratch new |
+| `barge.scratch/1` | `area_key: string`, `root: root`, `volume_name: string` | scratch new |
 | `barge.sweep/1` | `sweep: sweep-report` | scratch sweep |
 | `barge.layout-show/1` | `layout: layout`, `disagreements: [string]` | layout show |
 | `barge.layout-updated/1` | `layout: layout` | layout set |
@@ -301,7 +302,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 
 | Shape | Fields |
 | --- | --- |
-| `volume-spec` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int` |
+| `volume-spec` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec` |
+| `ram-spec` | `size_bytes: int`, `source: string` |
 | `volume-state` | `state: string`, `registered?: string`, `found?: string` |
 | `volume-status` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `state: volume-state`, `free_bytes: int?`, `areas: [area-status]` |
 | `area-status` | `namespace: string`, `name: string`, `volume: string`, `folder: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool`, `location?: string`, `fallback: bool`, `roots: int`, `bytes: int`, `stragglers: int`, `unavailable?: string`, `displaced_at?: string` |

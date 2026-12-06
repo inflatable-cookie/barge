@@ -149,6 +149,11 @@ impl Area {
     /// contents.
     pub fn adopt_root(&self, folder: &str, label: &str, id: &str) -> Result<Root> {
         self.core.ensure_writable()?;
+        if self.volume.spec().ram.is_some() {
+            return Err(Error::refused(
+                "RAM scratch roots must be created with an expiry",
+            ));
+        }
         root::validate_label(label)?;
         root::validate_id(id)?;
         if !root::valid_folder(folder) {
@@ -257,6 +262,12 @@ impl Area {
     ) -> Result<Root> {
         self.core.ensure_writable()?;
         root::validate_label(label)?;
+        if self.volume.spec().ram.is_some() && expires_unix_ms.is_none() {
+            return Err(Error::refused(
+                "RAM scratch roots must be created with an expiry",
+            ));
+        }
+        let _ram = self.volume.ram_lock(Mode::Shared)?;
         let directory = self.available_dir()?;
         self.ensure_layout(&directory)?;
         let _area_lock = AreaLock::acquire(&directory)?;
@@ -484,6 +495,7 @@ impl Area {
     /// Hold a root, waiting for another holder to finish.
     pub fn hold(&self, id: &str, mode: Mode) -> Result<Hold> {
         self.core.ensure_writable()?;
+        let _ram = self.volume.ram_lock(Mode::Shared)?;
         let root = self.resolve(id)?;
         let directory = self.hold_directory(&root)?;
         let lock_path = hold::hold_lock_path(&directory, &root.id);
@@ -526,6 +538,7 @@ impl Area {
         retry_replaced_lock: bool,
     ) -> Result<Option<Hold>> {
         self.core.ensure_writable()?;
+        let _ram = self.volume.ram_lock(Mode::Shared)?;
         for attempt in 1..=attempt_count {
             let root = self.resolve(id)?;
             let directory = self.hold_directory(&root)?;
@@ -610,6 +623,10 @@ impl Area {
     }
 
     fn evict_resolved(&self, root: Root) -> Result<Eviction> {
+        let _ram = self.volume.ram_lock(Mode::Shared)?;
+        if self.volume.spec().ram.is_some() {
+            self.volume.require_present()?;
+        }
         let key = self.key().label();
         let id = root.id.clone();
         #[cfg(test)]
@@ -847,10 +864,11 @@ impl Area {
     pub(crate) fn search_dirs(&self) -> Result<Vec<(PathBuf, bool)>> {
         let mut directories = Vec::new();
         if self.volume.state()? == VolumeState::Present {
-            directories.push((
-                self.volume.base().join(self.record.effective_folder()),
-                true,
-            ));
+            let directory = self.volume.base().join(self.record.effective_folder());
+            if crate::scratch::is_scoped(&self.volume, &self.record) {
+                self.volume.check_scratch_directory(&directory)?;
+            }
+            directories.push((directory, true));
         }
         if let Absent::Fallback { path } = &self.record.absent {
             directories.push((path.clone(), false));
@@ -860,11 +878,19 @@ impl Area {
 
     pub(crate) fn ensure_layout(&self, directory: &Path) -> Result<()> {
         let barge = directory.join(BARGE_DIR);
+        let scoped = crate::scratch::is_scoped(&self.volume, &self.record);
+        if scoped {
+            self.volume
+                .check_scratch_directory(&directory.join(TRASH_DIR))?;
+        }
         for folder in [
             barge.join(LOCKS_DIR),
             barge.join(PINS_DIR),
             barge.join(ACTIVITY_DIR),
         ] {
+            if scoped {
+                self.volume.check_scratch_directory(&folder)?;
+            }
             fs::create_dir_all(&folder)
                 .map_err(|source| Error::io("cannot create", &folder, &source))?;
         }

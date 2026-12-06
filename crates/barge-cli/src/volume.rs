@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use barge::{
-    Availability, Barge, Durability, Error, Result, VolumeRegistration, VolumeState, VolumeStatus,
+    Availability, Barge, Durability, Error, RamRegistration, Result, VolumeRegistration,
+    VolumeState, VolumeStatus,
 };
 use serde_json::json;
 
@@ -11,7 +12,9 @@ use crate::output::document;
 
 pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
     let Some(subcommand) = arguments.first().map(String::as_str) else {
-        return Err(Error::usage("volume needs register, list or status"));
+        return Err(Error::usage(
+            "volume needs register, add-ram, eject, list or status",
+        ));
     };
     let rest = &arguments[1..];
     match subcommand {
@@ -91,6 +94,47 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             }
             Ok(())
         }
+        "add-ram" => {
+            let options = Options::parse(rest, &["name", "size", "mount", "reserve"], &[])?;
+            expect_no_positionals(&options)?;
+            let registration = RamRegistration {
+                name: options.required("name")?,
+                size_bytes: parse_size(&options.required("size")?)?,
+                mount: options.get("mount").map(PathBuf::from),
+                reserve_bytes: options
+                    .get("reserve")
+                    .as_deref()
+                    .map(parse_size)
+                    .transpose()?,
+            };
+            let volume = Barge::open()?.register_ram_volume(registration)?;
+            let state = volume.state()?;
+            if json {
+                document(
+                    "barge.volume-registered/1",
+                    vec![("volume", json!(volume.spec())), ("state", json!(state))],
+                )?;
+            } else {
+                println!(
+                    "registered RAM volume {} at {} ({})",
+                    volume.name(),
+                    volume.spec().mount.display(),
+                    describe_state(&state)
+                );
+            }
+            Ok(())
+        }
+        "eject" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let name = options.single("volume eject", "volume name")?;
+            Barge::open()?.eject_ram_volume(&name)?;
+            if json {
+                document("barge.volume-ejected/1", vec![("volume_name", json!(name))])?;
+            } else {
+                println!("RAM volume {name} is ejected");
+            }
+            Ok(())
+        }
         "list" => {
             let options = Options::parse(rest, &[], &[])?;
             expect_no_positionals(&options)?;
@@ -155,7 +199,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             Ok(())
         }
         other => Err(Error::usage(format!(
-            "unknown volume command {other:?}; use register, list or status"
+            "unknown volume command {other:?}; use register, add-ram, eject, list or status"
         ))),
     }
 }

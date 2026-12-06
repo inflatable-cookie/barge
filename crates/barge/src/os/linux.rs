@@ -95,6 +95,43 @@ pub(super) fn volume_uuid(mount: &Path) -> Result<Option<String>> {
         .map(|uuid| volume_identity(uuid, subvol_id)))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn is_ram_mount(mount: &Path) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let directory = match super::open_directory(mount) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::io("cannot open RAM mount", mount, &error)),
+    };
+    // SAFETY: fstatfs writes into a valid statfs buffer and the fd stays open.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        let mut status: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(directory.as_raw_fd(), &mut status) != 0 {
+            return Err(Error::io(
+                "cannot inspect RAM filesystem at",
+                mount,
+                &std::io::Error::last_os_error(),
+            ));
+        }
+        status
+    };
+    // Linux <linux/magic.h>: RAMFS_MAGIC.
+    const TMPFS_MAGIC: u32 = libc::TMPFS_MAGIC as u32;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    if !matches!(status.f_type as u32, TMPFS_MAGIC | RAMFS_MAGIC) {
+        return Ok(false);
+    }
+    let mountinfo = Path::new("/proc/self/mountinfo");
+    let info = std::fs::read(mountinfo)
+        .map_err(|error| Error::io("cannot read mount information at", mountinfo, &error))?;
+    // A directory inside a tmpfs (or a bind of a subfolder) isn't a mount root.
+    let canonical = std::fs::canonicalize(mount)
+        .map_err(|error| Error::io("cannot resolve RAM mount", mount, &error))?;
+    Ok(mount_source(&info, &canonical).is_some())
+}
+
 // Mountinfo escapes whitespace and backslashes as octal bytes. Paths need not
 // be UTF-8. Reject malformed escapes instead of guessing a path.
 fn unescape(field: &[u8]) -> Option<PathBuf> {

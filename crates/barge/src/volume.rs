@@ -39,17 +39,19 @@ pub enum Durability {
 #[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     pub name: String,
-    /// Canonical uppercase UUID of the volume expected at `mount`.
+    /// The filesystem UUID for a disk, or Barge's stable identity for RAM.
     pub uuid: String,
     pub mount: PathBuf,
     /// Folder inside the mount that holds Barge's areas; `""` is the mount root.
     pub root_dir: String,
     pub availability: Availability,
     pub durability: Durability,
-    /// Below this, prune evicts least-recently-used idle unpinned roots.
+    /// Disk prune target, or minimum free bytes for RAM scratch placement.
     pub reserve_bytes: u64,
     /// Below this, `admit` refuses once nothing idle is left.
     pub floor_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram: Option<crate::ram::RamSpec>,
 }
 
 impl VolumeSpec {
@@ -57,6 +59,9 @@ impl VolumeSpec {
     pub fn validate(&self) -> Result<()> {
         self.validate_common()?;
         canonical_identity(&self.uuid)?;
+        if let Some(ram) = &self.ram {
+            ram.validate(self)?;
+        }
         Ok(())
     }
 
@@ -171,6 +176,7 @@ impl VolumeRegistration {
             durability: self.durability,
             reserve_bytes: self.reserve_bytes,
             floor_bytes: self.floor_bytes,
+            ram: None,
         };
         spec.validate_pending()?;
         Ok(spec)
@@ -192,7 +198,7 @@ pub enum VolumeState {
 /// A registered volume with the platform seam Barge checks it through.
 #[derive(Debug, Clone)]
 pub struct Volume {
-    core: Core,
+    pub(crate) core: Core,
     spec: VolumeSpec,
 }
 
@@ -216,6 +222,9 @@ impl Volume {
 
     /// Check the volume identity at the registered mount.
     pub fn state(&self) -> Result<VolumeState> {
+        if let Some(ram) = &self.spec.ram {
+            return crate::ram::state(&*self.core.os, &self.spec, ram);
+        }
         let found = self.core.os.volume_identity(&self.spec.mount)?;
         Ok(match found {
             Some(found) if found.eq_ignore_ascii_case(&self.spec.uuid) => VolumeState::Present,
@@ -247,6 +256,13 @@ impl Volume {
 
 /// The refusal for a volume that is attached somewhere else, or not at all.
 pub(crate) fn absent_refusal(spec: &VolumeSpec) -> Error {
+    if spec.ram.is_some() {
+        return Error::refused(format!(
+            "RAM volume {} is absent at {}",
+            spec.name,
+            spec.mount.display()
+        ));
+    }
     Error::refused(format!(
         "volume {} is absent; attach it at {}",
         spec.name,
@@ -280,6 +296,15 @@ impl Barge {
         let mut spec = registration.into_spec()?;
         let _lock = self.core.state.lock()?;
         let mut stored = self.core.state.read_volumes()?;
+        if let Some(ram) = stored.iter().find(|existing| {
+            existing.ram.is_some() && (existing.name == spec.name || existing.mount == spec.mount)
+        }) {
+            return Err(Error::refused(format!(
+                "RAM volume {} is already registered at {}",
+                ram.name,
+                ram.mount.display()
+            )));
+        }
         let found = match self.core.os.volume_identity(&spec.mount)? {
             Some(found) => found,
             None => {

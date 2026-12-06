@@ -26,6 +26,7 @@ mod lease_owner;
 pub mod move_plan;
 pub mod os;
 pub mod pin;
+mod ram;
 pub mod root;
 pub mod run;
 pub mod scratch;
@@ -58,6 +59,7 @@ pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,
 };
 pub use os::{FakeOs, Os};
+pub use ram::{RamRegistration, RamSource, RamSpec};
 pub use root::{Listing, Root, RootInfo, Straggler};
 pub use scratch::Scratch;
 pub use space::{
@@ -121,6 +123,7 @@ impl Core {
     pub(crate) fn declare_area(&self, proposed: AreaRecord) -> Result<Area> {
         proposed.validate()?;
         let volume = self.volume(&proposed.volume)?;
+        scratch::validate_ram_area(&volume, &proposed)?;
         let _lock = if self.read_only {
             None
         } else {
@@ -348,7 +351,7 @@ impl Barge {
         let mut report = SweepReport::default();
         for area in self.areas()? {
             let record = area.record();
-            if record.namespace != scratch::NAMESPACE || record.volume != volume_name {
+            if record.volume != volume_name || !scratch::is_scratch(&area) {
                 continue;
             }
             if project.is_some_and(|name| name != record.name) {
@@ -392,6 +395,7 @@ impl Barge {
 
     pub(crate) fn area_from_record(&self, record: AreaRecord) -> Result<Area> {
         let volume = self.volume(&record.volume)?;
+        scratch::validate_ram_area(&volume, &record)?;
         Ok(Area::new(self.core.clone(), record, volume))
     }
 }

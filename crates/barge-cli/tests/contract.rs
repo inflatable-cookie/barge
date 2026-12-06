@@ -1007,6 +1007,51 @@ fn every_documented_success_document_matches_its_commands_output() {
     assert!(unseen.is_empty(), "no command produced {unseen:?}");
 }
 
+#[test]
+fn ram_volume_contract_and_scratch_fallback() {
+    let fixture = fixture();
+    let absent_mount = fixture.state.join("absent-tmpfs");
+    let absent_mount = absent_mount.to_str().unwrap();
+    let ram = fixture.json(&[
+        "volume",
+        "add-ram",
+        "--name",
+        "RAM",
+        "--size",
+        "2GiB",
+        "--mount",
+        absent_mount,
+    ]);
+    assert!(ram.status.success(), "{}", stderr(&ram));
+    let ram = parse_document(&ram);
+    assert_eq!(ram["data"]["volume"]["ram"]["source"], "tmpfs");
+    assert_eq!(ram["data"]["state"]["state"], "absent");
+
+    let root = fixture.json(&[
+        "scratch",
+        "new",
+        "--volume",
+        "RAM",
+        "--fallback",
+        "Builds",
+        "--project",
+        "tests",
+        "--label",
+        "run",
+    ]);
+    assert!(root.status.success(), "{}", stderr(&root));
+    let root = parse_document(&root);
+    assert_eq!(root["data"]["volume_name"], "Builds");
+    assert!(!PathBuf::from(absent_mount).exists());
+
+    let managed = fixture.json(&["volume", "add-ram", "--name", "Managed", "--size", "2GiB"]);
+    assert!(managed.status.success(), "{}", stderr(&managed));
+    parse_document(&managed);
+    let ejected = fixture.json(&["volume", "eject", "Managed"]);
+    assert!(ejected.status.success(), "{}", stderr(&ejected));
+    assert_eq!(parse_document(&ejected)["data"]["volume_name"], "Managed");
+}
+
 fn check_container_documents(fixture: &Fixture) {
     use std::sync::Arc;
 

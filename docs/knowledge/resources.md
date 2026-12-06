@@ -59,6 +59,28 @@ The six resource classes:
 | `vms` | kept | the tool | Colima disks, Tart's home, Parallels VMs |
 | `archives` | kept | the operator | archives and old projects |
 
+### RAM-backed scratch
+
+Register a RAM volume alongside the disk volumes with `volume add-ram`.
+The same registry gives scratch, status and sweep one name for the volume even
+after a reboot. A RAM volume is dedicated to scratch. The
+[setup guide](../install-scratch.md) covers macOS and Linux.
+
+`scratch new --volume RAM --fallback Stash` tries RAM first, then the named
+scratch drive. The library takes the same ordered preference through
+`Barge::scratch_preferred`. Each candidate uses its own area, so a fallback
+root stays holdable and sweepable when RAM becomes available again. Ordered
+requests keep disk roots under `<volume base>/scratch/.preferred/<project>`
+and use only the named registered volumes. The JSON response names the
+selected volume.
+
+Barge sweeps expired idle RAM scratch before checking free space. The reserve
+defaults to 25% of the declared size or 256 MiB, whichever is larger.
+`--reserve` overrides it. Barge tries the next volume when RAM is unavailable
+or free space is below the reserve. A run that fills its disk receives the
+filesystem's normal `ENOSPC` error. Use `scratch sweep --volume <name>`
+to sweep either location directly.
+
 **Run evidence is scratch** (Tom, 2026-11-18). A tool's run evidence is placed
 under the `scratch` class, `scratch/<tool>/…`, with that tool's own expiry;
 there is no separate class for it. A stored layout that still names `evidence`
