@@ -1026,6 +1026,15 @@ fn ram_volume_contract_and_scratch_fallback() {
     let ram = parse_document(&ram);
     assert_eq!(ram["data"]["volume"]["ram"]["source"], "tmpfs");
     assert_eq!(ram["data"]["state"]["state"], "absent");
+    for command in [&["volume", "list"][..], &["status"][..]] {
+        let document = parse_document(&fixture.json(command));
+        let volumes = document["data"]["volumes"].as_array().unwrap();
+        let volume = volumes
+            .iter()
+            .find(|volume| volume["name"] == "RAM")
+            .unwrap();
+        assert_eq!(volume["ram"], ram["data"]["volume"]["ram"]);
+    }
 
     let root = fixture.json(&[
         "scratch",

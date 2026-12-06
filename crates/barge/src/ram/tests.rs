@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::testing::TempDir;
-use crate::{Absent, Class, FakeOs, ManualClock, Placement, Root, Scratch, VolumeRegistration};
+use crate::{
+    Absent, Class, ErrorKind, FakeOs, ManualClock, Placement, Root, Scratch, VolumeRegistration,
+};
 
 const GIB: u64 = 1 << 30;
 const RAM_UUID: &str = "CAFEBABE-1111-2222-3333-111111111111";
@@ -101,6 +103,123 @@ impl Fixture {
         self.barge
             .scratch_preferred(&["RAM", "Stash"], project, "test", Duration::from_secs(60))
     }
+}
+
+#[test]
+fn refuses_conflicting_ram_declarations_without_changing_the_registry() {
+    let fixture = Fixture::new();
+    let registration = RamRegistration {
+        name: "RAM".into(),
+        size_bytes: GIB,
+        mount: None,
+        reserve_bytes: None,
+    };
+    let specs = || {
+        fixture
+            .barge
+            .volumes()
+            .unwrap()
+            .iter()
+            .map(|volume| volume.spec().clone())
+            .collect::<Vec<_>>()
+    };
+    let before = specs();
+    for (request, kind, message) in [
+        (
+            RamRegistration {
+                reserve_bytes: Some(GIB),
+                ..registration.clone()
+            },
+            ErrorKind::Usage,
+            "greater than its",
+        ),
+        (
+            RamRegistration {
+                size_bytes: 2 * GIB,
+                ..registration.clone()
+            },
+            ErrorKind::Refused,
+            "different size or mount",
+        ),
+        (
+            RamRegistration {
+                mount: Some(fixture.disk.with_file_name("other")),
+                ..registration.clone()
+            },
+            ErrorKind::Refused,
+            "different size or mount",
+        ),
+        (
+            RamRegistration {
+                name: "Stash".into(),
+                ..registration.clone()
+            },
+            ErrorKind::Refused,
+            "registered as a disk",
+        ),
+        (
+            RamRegistration {
+                name: "Other".into(),
+                mount: Some(fixture.disk.clone()),
+                ..registration
+            },
+            ErrorKind::Refused,
+            "already registered as Stash",
+        ),
+    ] {
+        let error = fixture.barge.register_ram_volume(request).unwrap_err();
+        assert_eq!(error.kind(), kind, "{error}");
+        assert!(error.message().contains(message), "{error}");
+        assert_eq!(specs(), before);
+    }
+}
+
+#[test]
+fn ram_scratch_refuses_layout_relocation_and_adoption() {
+    let fixture = Fixture::new();
+    let (scratch, root) = fixture.preferred("repo").unwrap();
+    assert_eq!(scratch.area().volume().name(), "RAM");
+    let error = fixture
+        .barge
+        .set_layout(
+            Class::Builds,
+            Placement {
+                volume: "RAM".into(),
+                path: "builds".into(),
+                absent: Absent::Fail,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        error.message().contains("reserved for scratch requests"),
+        "{error}"
+    );
+    assert!(!fixture
+        .barge
+        .layout()
+        .unwrap()
+        .classes
+        .contains_key(&Class::Builds));
+
+    let error = fixture
+        .barge
+        .relocate_area(&scratch.area().key(), "elsewhere/repo")
+        .unwrap_err();
+    assert!(error.message().contains("fixed folders"), "{error}");
+    assert!(root.path.is_dir());
+    assert!(!fixture.ram.base().join("elsewhere").exists());
+
+    let unowned = root.path.with_file_name("unowned");
+    fs::create_dir(&unowned).unwrap();
+    let error = scratch
+        .area()
+        .adopt_root("unowned", "adopted", "adopted-id")
+        .unwrap_err();
+    assert!(
+        error.message().contains("created with an expiry"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(unowned).unwrap().count(), 0);
 }
 
 #[test]

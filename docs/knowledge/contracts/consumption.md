@@ -305,7 +305,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `volume-spec` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec` |
 | `ram-spec` | `size_bytes: int`, `source: string` |
 | `volume-state` | `state: string`, `registered?: string`, `found?: string` |
-| `volume-status` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `state: volume-state`, `free_bytes: int?`, `areas: [area-status]` |
+| `volume-status` | `name: string`, `uuid: string`, `mount: string`, `root_dir: string`, `availability: string`, `durability: string`, `reserve_bytes: int`, `floor_bytes: int`, `ram?: ram-spec`, `state: volume-state`, `free_bytes: int?`, `areas: [area-status]` |
 | `area-status` | `namespace: string`, `name: string`, `volume: string`, `folder: string`, `absent: absent`, `soft_cap_bytes?: int`, `counts_toward_reserve: bool`, `location?: string`, `fallback: bool`, `roots: int`, `bytes: int`, `stragglers: int`, `unavailable?: string`, `displaced_at?: string` |
 | `absent` | `kind: string`, `path?: string` |
 | `root` | `id: string`, `label: string`, `path: string`, `folder: string`, `created_unix_ms: int`, `expires_unix_ms?: int` |
