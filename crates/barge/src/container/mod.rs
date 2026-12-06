@@ -59,7 +59,9 @@ pub enum ContainerLeaseOutcome {
 #[derive(Debug)]
 pub struct ContainerLease {
     state: StateDir,
-    record: LeaseRecord,
+    /// Boxed so returning a lease by value stays cheap: the record carries the
+    /// kept unknown fields of a file a newer Barge may have written.
+    record: Box<LeaseRecord>,
     hold: Option<File>,
 }
 
@@ -212,7 +214,7 @@ impl Barge {
         }
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
             state: self.core.state.clone(),
-            record,
+            record: Box::new(record),
             hold,
         }))
     }
@@ -247,7 +249,7 @@ impl Barge {
         let hold = request.hold.then(|| record.take_hold(state)).transpose()?;
         Ok(ContainerLeaseOutcome::Leased(ContainerLease {
             state: self.core.state.clone(),
-            record,
+            record: Box::new(record),
             hold,
         }))
     }

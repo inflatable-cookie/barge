@@ -303,12 +303,14 @@ impl Barge {
             checkout_location: CheckoutLocation::capture(&request.owner)?,
             display: true,
             cwd,
+            extra: crate::Extra::new(),
         };
         let hold = record.take_hold(state)?;
         let id = record.id.clone();
         records.host_display = Some(SlotRecord {
             repo: request.source.repo.clone(),
             lease: Some(record),
+            extra: crate::Extra::new(),
         });
         if let Err(error) = records.write(state) {
             machine_state::remove_hold(state, &id);

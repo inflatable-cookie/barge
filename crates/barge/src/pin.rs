@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 /// The schema name of a pin record.
 pub const PIN_SCHEMA: &str = "barge.pin/1";
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PinRecord {
     schema: String,
     root_id: String,
     reason: String,
     pinned_unix_ms: u64,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    extra: crate::Extra,
 }
 
 pub(crate) fn pin_path(directory: &Path, id: &str) -> PathBuf {
@@ -66,6 +68,7 @@ impl Area {
             root_id: id.to_string(),
             reason: reason.to_string(),
             pinned_unix_ms: self.core.clock.now_unix_ms(),
+            extra: crate::Extra::new(),
         };
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|source| Error::unknown_state(format!("cannot encode a pin: {source}")))?;

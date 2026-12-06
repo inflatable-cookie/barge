@@ -19,6 +19,7 @@ pub mod clock;
 pub mod container;
 pub mod doctor;
 pub mod error;
+pub mod extra;
 pub mod hold;
 pub mod known_links;
 pub mod layout;
@@ -52,6 +53,7 @@ pub use doctor::{
     BindingReport, BindingState, ClassFolder, DoctorReport, LayoutReport, VolumeReport,
 };
 pub use error::{Error, ErrorKind, Result};
+pub use extra::Extra;
 pub use hold::{Hold, Mode};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
@@ -67,7 +69,8 @@ pub use space::{
     SweptRoot,
 };
 pub use volume::{
-    Availability, Durability, Volume, VolumeRegistration, VolumeSpec, VolumeState, VolumeStatus,
+    Availability, Durability, Volume, VolumeRegistration, VolumeRemoval, VolumeSpec, VolumeState,
+    VolumeStatus,
 };
 pub use workflow::{BlockState, ExcludeState, InitAction, InitCheck, InitReport, WorkflowBlock};
 

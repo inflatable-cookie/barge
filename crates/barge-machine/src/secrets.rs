@@ -91,8 +91,10 @@ impl SecretPresentation {
 }
 
 /// One operator-configured secret entry in `secrets.json`.
+///
+/// A field this build does not know is ignored: the file is the operator's, a
+/// client pinned to an older Barge reads it, and a newer Barge may add to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SecretEntry {
     /// Where to read the secret value on the initiator.
     pub source: SecretSource,
@@ -126,7 +128,7 @@ fn default_secret_phases() -> Vec<RunPhase> {
 
 /// Account-level `secrets.json` document stored beside `run-targets.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SecretsConfig {
     /// Named secret definitions keyed by secret name.
     pub secrets: BTreeMap<String, SecretEntry>,
@@ -878,6 +880,37 @@ mod tests {
         assert_eq!(resolved[0].phases, vec![RunPhase::Prepare]);
         assert_eq!(resolved[0].value.as_str(), "sentinel-val");
         assert!(!format!("{:?}", resolved[0]).contains("sentinel-val"));
+    }
+
+    /// `secrets.json` is the operator's to write and every Barge version reads
+    /// it, so a field a newer writer adds must not stop this one.
+    #[test]
+    fn unknown_fields_in_secrets_json_are_ignored_and_the_secret_resolves() {
+        let temp = TempDir::new("barge-secrets-compat").unwrap();
+        fs::write(
+            temp.child("secrets.json"),
+            r#"{
+                "future_document": { "written_by": "barge/9" },
+                "secrets": {
+                    "tok": {
+                        "source": { "env": "TOK" },
+                        "machines": ["bazzite"],
+                        "present": { "env": "API_TOKEN" },
+                        "future_entry": { "rotation": "weekly" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = SecretsConfig::read(temp.path()).expect("a newer secrets.json still reads");
+        let resolver = FakeResolver(BTreeMap::from([("tok".into(), "sentinel-val".into())]));
+        let resolved = config
+            .resolve_for_machine("bazzite", &["tok".into()], &resolver)
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "tok");
+        assert_eq!(resolved[0].value.as_str(), "sentinel-val");
     }
 
     #[test]

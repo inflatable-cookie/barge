@@ -622,6 +622,7 @@ mod tests {
             created_unix_ms: 1,
             expires_unix_ms: None,
             folder: None,
+            extra: Default::default(),
         }
     }
 

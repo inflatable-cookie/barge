@@ -26,7 +26,6 @@ const MAX_LABEL: usize = 32;
 /// A root's marker: the area it belongs to, its ID, its label and when it was
 /// created. It is the only claim Barge accepts as ownership.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RootMarker {
     pub schema: String,
     /// `<namespace>/<area>`.
@@ -38,6 +37,9 @@ pub(crate) struct RootMarker {
     pub expires_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 /// A root Barge created.
@@ -358,6 +360,7 @@ mod tests {
             created_unix_ms: 0,
             expires_unix_ms: None,
             folder: None,
+            extra: crate::Extra::new(),
         };
         for field in 0..4 {
             let mut invalid = marker.clone();

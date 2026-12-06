@@ -14,6 +14,7 @@ fn placement(path: &str, absent: Absent) -> Placement {
         volume: "Builds".into(),
         path: path.into(),
         absent,
+        extra: Default::default(),
     }
 }
 

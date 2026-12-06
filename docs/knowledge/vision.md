@@ -98,6 +98,17 @@ remain independent. See [architecture](architecture.md#boundary-with-effigy).
   meaning per verb. The map and the wording rules are in
   [surface](contracts/surface.md).
 
+- **One storage registry, forward compatible** (Tom, 2026-12-06). RAM
+  declarations stay in `volumes.json` beside the disk volumes. Tom rejected a
+  separate RAM registry file: splitting the registry makes Barge brittle. Every
+  version from now on tolerates the fields and entries it does not understand,
+  reading past them and writing them back, so a consumer pinned to an older
+  commit keeps starting and an older writer never drops newer data. The rollout
+  is the planner's: Oxide, Effigy and Nucleus pin a commit containing the
+  tolerant readers before RAM is declared again. See
+  [consumption](contracts/consumption.md#forward-compatibility) and
+  [resources](resources.md#ram-backed-scratch).
+
 ## Authority
 
 Tom approved Barge as a separate product on 2026-10-26, split out of Oxide's

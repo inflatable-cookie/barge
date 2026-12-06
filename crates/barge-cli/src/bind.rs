@@ -4,7 +4,7 @@ use barge::{
 use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
-use crate::output::document;
+use crate::output::{document, documented_binding};
 
 fn describe_identity(identity: Option<EntryIdentity>) -> String {
     match identity {
@@ -83,7 +83,10 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document(
                     "barge.binding/1",
-                    vec![("action", json!("applied")), ("binding", json!(record))],
+                    vec![
+                        ("action", json!("applied")),
+                        ("binding", documented_binding(record)),
+                    ],
                 )?;
             } else {
                 println!(
@@ -104,7 +107,9 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
             let bindings = Barge::open()?.bindings();
             let previous = bindings.get(binding.consumer())?;
             let record = bindings.adopt(&binding)?;
-            let previous_identity = previous.as_ref().and_then(|record| record.applied.identity);
+            let previous_identity = previous
+                .as_ref()
+                .and_then(|record| record.applied.identity.clone());
             let action = if previous.is_some() {
                 "refreshed"
             } else {
@@ -116,7 +121,7 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
                     vec![
                         ("action", json!(action)),
                         ("previous_identity", json!(previous_identity)),
-                        ("binding", json!(record)),
+                        ("binding", documented_binding(record)),
                     ],
                 )?;
             } else {
@@ -154,7 +159,10 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document(
                     "barge.binding/1",
-                    vec![("action", json!(action)), ("binding", json!(record))],
+                    vec![
+                        ("action", json!(action)),
+                        ("binding", documented_binding(record)),
+                    ],
                 )?;
             } else if record.kind == barge::BindingKind::Workflow {
                 println!(

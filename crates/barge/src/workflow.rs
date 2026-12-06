@@ -396,7 +396,7 @@ impl Barge {
     /// the committed `AGENTS.md` is replaced by this one.
     fn record_workflow(&self, resolved: &Resolved) -> Result<()> {
         let consumer = resolved.repository.to_string_lossy().into_owned();
-        let fresh = BindingRecord {
+        let mut fresh = BindingRecord {
             consumer: consumer.clone(),
             class: Class::Scratch,
             kind: BindingKind::Workflow,
@@ -404,13 +404,16 @@ impl Barge {
                 repository: resolved.repository.clone(),
                 project: resolved.project.clone(),
                 file: LOCAL_FILE.to_string(),
+                extra: crate::Extra::new(),
             },
             applied: Applied {
                 value: resolved.rendered.scratch.clone(),
                 at_unix_ms: self.core.clock.now_unix_ms(),
                 identity: None,
+                extra: crate::Extra::new(),
             },
-            prior: Prior::InPlace,
+            prior: Prior::in_place(),
+            extra: crate::Extra::new(),
         };
         let mut records = bindings::read(&self.core)?;
         match records
@@ -425,7 +428,10 @@ impl Barge {
             {
                 return Ok(())
             }
-            Some(existing) => *existing = fresh,
+            Some(existing) => {
+                fresh.keep_unknown_from(existing);
+                *existing = fresh;
+            }
             None => records.push(fresh),
         }
         bindings::write(&self.core, &records)

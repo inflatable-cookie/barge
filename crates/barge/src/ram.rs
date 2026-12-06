@@ -23,10 +23,12 @@ pub enum RamSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RamSpec {
     pub size_bytes: u64,
     pub source: RamSource,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 /// A RAM scratch volume. An omitted mount requests managed macOS storage.
@@ -104,12 +106,17 @@ impl Barge {
             ram: Some(RamSpec {
                 size_bytes: registration.size_bytes,
                 source,
+                extra: crate::Extra::new(),
             }),
+            extra: crate::Extra::new(),
         };
         spec.validate()?;
         if let Some(index) = index {
             let existing = &volumes[index];
-            if existing.ram != spec.ram || existing.mount != spec.mount {
+            // The kept unknown fields of each declaration are not part of it.
+            let declared =
+                |spec: &VolumeSpec| spec.ram.as_ref().map(|ram| (ram.size_bytes, ram.source));
+            if declared(existing) != declared(&spec) || existing.mount != spec.mount {
                 return Err(Error::refused(format!(
                     "RAM volume {} already has a different size or mount",
                     spec.name
@@ -118,7 +125,14 @@ impl Barge {
             if existing.reserve_bytes == spec.reserve_bytes {
                 return Ok(Volume::new(self.core.clone(), spec));
             }
-            volumes[index] = spec.clone();
+            let mut kept = spec.clone();
+            kept.extra = existing.extra.clone();
+            if let Some(ram) = &mut kept.ram {
+                if let Some(stored) = &existing.ram {
+                    ram.extra = stored.extra.clone();
+                }
+            }
+            volumes[index] = kept;
         } else {
             if let Some(other) = volumes.iter().find(|other| other.mount == spec.mount) {
                 return Err(Error::refused(format!(
@@ -139,12 +153,23 @@ impl Barge {
     pub fn eject_ram_volume(&self, name: &str) -> Result<()> {
         self.core.ensure_writable()?;
         let volume = self.volume(name)?;
+        let _lock = volume.ram_lock(Mode::Exclusive)?;
+        self.eject_ram_locked(&volume)
+    }
+
+    /// Eject with the RAM lock already held.
+    ///
+    /// An absent disk is already ejected, a held or pinned root refuses it, and
+    /// the ownership marker must still name this volume. A caller that needs its
+    /// own check to hold against a root appearing takes the lock first, because
+    /// a root is created under the same lock.
+    pub(crate) fn eject_ram_locked(&self, volume: &Volume) -> Result<()> {
+        let name = volume.name();
         if !matches!(volume.spec().ram.as_ref(), Some(ram) if ram.source == RamSource::Managed) {
             return Err(Error::refused(format!(
                 "volume {name} is not a Barge-managed RAM disk"
             )));
         }
-        let _lock = volume.ram_lock(Mode::Exclusive)?;
         match volume.state()? {
             VolumeState::Absent => return Ok(()),
             VolumeState::Present => {}

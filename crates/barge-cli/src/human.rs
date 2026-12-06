@@ -439,10 +439,14 @@ mod tests {
 
     #[test]
     fn an_identity_note_names_both_volumes_when_they_differ() {
-        let identity = EntryIdentity { dev: 7, ino: 42 };
+        let identity = EntryIdentity {
+            dev: 7,
+            ino: 42,
+            extra: Default::default(),
+        };
         let note = describe_binding(&BindingState::IdentityChanged {
-            expected_identity: identity,
-            observed_identity: identity,
+            expected_identity: identity.clone(),
+            observed_identity: identity.clone(),
             expected_volume: Some("99999999-8888-7777-6666-555555555555".to_string()),
             observed_volume: Some("11111111-2222-3333-4444-555555555555".to_string()),
         });
@@ -452,7 +456,11 @@ mod tests {
         ));
         let device_only = describe_binding(&BindingState::IdentityChanged {
             expected_identity: identity,
-            observed_identity: EntryIdentity { dev: 7, ino: 43 },
+            observed_identity: EntryIdentity {
+                dev: 7,
+                ino: 43,
+                extra: Default::default(),
+            },
             expected_volume: None,
             observed_volume: None,
         });

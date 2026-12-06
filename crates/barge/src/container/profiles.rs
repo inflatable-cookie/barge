@@ -9,15 +9,17 @@ use serde::Deserialize;
 use crate::state::validate_name;
 use crate::{Error, Result};
 
+/// One declared profile. A field this build does not know is ignored: the file
+/// is the operator's and a newer Barge may add to it.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Profile {
     name: String,
     max: u32,
 }
 
+/// The `container-profiles.json` document. A field this build does not know is
+/// ignored, and the file is read-only here, so nothing needs writing back.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Document {
     profiles: Vec<Profile>,
 }

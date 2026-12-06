@@ -249,6 +249,7 @@ impl Area {
             created_unix_ms: self.core.clock.now_unix_ms(),
             expires_unix_ms: None,
             folder: Some(folder.to_string()),
+            extra: crate::Extra::new(),
         };
         root::write_marker(&path, &marker)?;
         Ok(root_from_marker(path, marker))
@@ -286,6 +287,7 @@ impl Area {
                         created_unix_ms: now,
                         expires_unix_ms,
                         folder: None,
+                        extra: crate::Extra::new(),
                     };
                     if let Err(error) = root::write_marker(&path, &marker) {
                         // The folder was created a moment ago and holds nothing

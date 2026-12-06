@@ -55,27 +55,38 @@ impl Class {
 impl std::str::FromStr for Class {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|class| class.name() == value)
-            .ok_or_else(|| match value {
-                // Retired 2026-11-18: run evidence is scratch, `scratch/<tool>/…`.
-                "evidence" => Error::usage(
-                    "resource class \"evidence\" was retired; run evidence is placed as scratch",
-                ),
-                other => Error::usage(format!("unknown resource class {other:?}")),
-            })
+        Self::stored(value)?
+            .ok_or_else(|| Error::usage(format!("unknown resource class {value:?}")))
+    }
+}
+
+impl Class {
+    /// The class a stored entry names, or `None` for a class this build does not
+    /// know.
+    ///
+    /// A class retired here is still refused rather than read as unknown: a
+    /// stored `evidence` placement must be reported, not silently ignored.
+    pub(crate) fn stored(value: &str) -> Result<Option<Self>> {
+        if value == "evidence" {
+            // Retired 2026-11-18: run evidence is scratch, `scratch/<tool>/…`.
+            return Err(Error::usage(
+                "resource class \"evidence\" was retired; run evidence is placed as scratch",
+            ));
+        }
+        Ok(Self::ALL.into_iter().find(|class| class.name() == value))
     }
 }
 
 /// Placement and absent policy of a class. Missing policy defaults to Fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Placement {
     pub volume: String,
     pub path: String,
     #[serde(default = "fail", skip_serializing_if = "is_fail")]
     pub absent: Absent,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 fn fail() -> Absent {
@@ -96,11 +107,19 @@ fn reject_ram_layout(volume: &crate::Volume) -> Result<()> {
 }
 
 /// Account authority, or the subset recorded on one volume.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// The reader ignores a field it does not know and the writer puts it back, so a
+/// consumer pinned to an older Barge keeps working across an additive change
+/// ([`crate::extra`]). A class entry this build cannot name is kept verbatim and
+/// never placed, rather than failing the whole record.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub schema: String,
     pub classes: BTreeMap<Class, Placement>,
+    /// Class entries from a newer Barge, kept verbatim so a write puts them back.
+    pub unknown_classes: crate::Extra,
+    /// Fields this build does not know, kept so a write puts them back.
+    pub extra: crate::Extra,
 }
 
 impl Default for Layout {
@@ -108,7 +127,76 @@ impl Default for Layout {
         Self {
             schema: SCHEMA.to_string(),
             classes: BTreeMap::new(),
+            unknown_classes: crate::Extra::new(),
+            extra: crate::Extra::new(),
         }
+    }
+}
+
+impl Serialize for Layout {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut classes =
+            serde_json::Map::with_capacity(self.classes.len() + self.unknown_classes.len());
+        for (class, placement) in &self.classes {
+            let placement = serde_json::to_value(placement).map_err(serde::ser::Error::custom)?;
+            classes.insert(class.name().to_string(), placement);
+        }
+        for (name, entry) in &self.unknown_classes {
+            classes.insert(name.clone(), entry.clone());
+        }
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            schema: &'a str,
+            classes: serde_json::Map<String, serde_json::Value>,
+            /// A flattened, empty map writes no field.
+            #[serde(flatten)]
+            extra: &'a crate::Extra,
+        }
+        Wire {
+            schema: &self.schema,
+            classes,
+            extra: &self.extra,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            schema: String,
+            #[serde(default)]
+            classes: BTreeMap<String, serde_json::Value>,
+            #[serde(default, flatten)]
+            extra: crate::Extra,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let mut known = BTreeMap::new();
+        let mut unknown_classes = crate::Extra::new();
+        for (name, entry) in wire.classes {
+            match Class::stored(&name).map_err(serde::de::Error::custom)? {
+                Some(class) => {
+                    let placement =
+                        serde_json::from_value(entry).map_err(serde::de::Error::custom)?;
+                    known.insert(class, placement);
+                }
+                None => {
+                    unknown_classes.insert(name, entry);
+                }
+            }
+        }
+        Ok(Self {
+            schema: wire.schema,
+            classes: known,
+            unknown_classes,
+            extra: wire.extra,
+        })
     }
 }
 
@@ -143,7 +231,24 @@ impl Layout {
                 .filter(|(_, p)| p.volume == volume)
                 .map(|(c, p)| (*c, p.clone()))
                 .collect(),
+            unknown_classes: self
+                .unknown_classes
+                .iter()
+                .filter(|(_, entry)| crate::extra::string_field(entry, "volume") == Some(volume))
+                .map(|(name, entry)| (name.clone(), entry.clone()))
+                .collect(),
+            // A file's own unknown top-level fields stay in that file: the
+            // account copy and the volume's copy are separate documents.
+            extra: crate::Extra::new(),
         }
+    }
+
+    /// Whether two records place the same classes, ignoring the top-level
+    /// fields each file keeps for itself.
+    pub(crate) fn same_placements(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.classes == other.classes
+            && self.unknown_classes == other.unknown_classes
     }
 }
 
@@ -159,6 +264,18 @@ fn read(path: &Path) -> Result<Option<Layout>> {
         .validate()
         .map_err(|e| Error::unknown_state(format!("invalid {}: {e}", path.display())))?;
     Ok(Some(layout))
+}
+
+/// Write one volume's copy, keeping the top-level fields a newer writer put in
+/// that copy. The account's own copy is written as it was read.
+fn write_volume_record(volume: &crate::Volume, layout: &Layout) -> Result<()> {
+    let mount = volume.require_present()?;
+    let path = mount.join(VOLUME_LAYOUT_FILE);
+    let mut record = layout.clone();
+    record.extra = read(&path)?
+        .map(|existing| existing.extra)
+        .unwrap_or_default();
+    write(&path, &record)
 }
 
 pub(crate) fn write(path: &Path, layout: &Layout) -> Result<()> {
@@ -198,7 +315,7 @@ impl Barge {
     pub fn layout_disagrees(&self, volume: &str) -> Result<bool> {
         let expected = self.layout()?.for_volume(volume);
         Ok(match self.volume_layout(volume)? {
-            Some(record) => record != expected,
+            Some(record) => !record.same_placements(&expected),
             None => !expected.classes.is_empty(),
         })
     }
@@ -249,6 +366,11 @@ impl Barge {
             }
             account.classes.insert(class, placement);
         }
+        // A class entry this build cannot name is imported too, so the two
+        // records still agree and neither copy drops it.
+        for (name, entry) in record.unknown_classes {
+            account.unknown_classes.entry(name).or_insert(entry);
+        }
         write(&self.state_dir().join(ACCOUNT_LAYOUT_FILE), &account)?;
         Ok(account)
     }
@@ -272,7 +394,9 @@ impl Barge {
             let record = read(&volume.spec().mount.join(VOLUME_LAYOUT_FILE))?;
             if record
                 .as_ref()
-                .map_or(!expected.classes.is_empty(), |record| record != &expected)
+                .map_or(!expected.classes.is_empty(), |record| {
+                    !record.same_placements(&expected)
+                })
             {
                 return Err(Error::refused(format!("layout record on {name} disagrees with account; resolve it before changing layout")));
             }
@@ -288,8 +412,7 @@ impl Barge {
             }
         });
         for name in affected {
-            let mount = self.volume(&name)?.require_present()?;
-            write(&mount.join(VOLUME_LAYOUT_FILE), &account.for_volume(&name))?;
+            write_volume_record(&self.volume(&name)?, &account.for_volume(&name))?;
         }
         Ok(account)
     }
@@ -300,8 +423,7 @@ impl Barge {
         reject_ram_layout(&self.volume(name)?)?;
         let _lock = self.core.state.lock()?;
         let account = self.layout()?;
-        let mount = self.volume(name)?.require_present()?;
-        write(&mount.join(VOLUME_LAYOUT_FILE), &account.for_volume(name))
+        write_volume_record(&self.volume(name)?, &account.for_volume(name))
     }
 
     /// Resolve a class on its volume or its explicit fallback.
@@ -558,7 +680,8 @@ mod tests {
                 Placement {
                     volume: "Builds".into(),
                     path: "scratch".into(),
-                    absent: Absent::Fail
+                    absent: Absent::Fail,
+                    extra: Default::default(),
                 }
             )
             .is_err());
@@ -573,6 +696,7 @@ mod tests {
                     volume: "Builds".into(),
                     path: "new".into(),
                     absent: Absent::Fail,
+                    extra: Default::default(),
                 },
             )
             .unwrap();

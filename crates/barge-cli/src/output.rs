@@ -4,8 +4,46 @@
 
 use std::io::Write;
 
-use barge::{Error, ErrorKind, Result};
+use barge::{BindingRecord, Error, ErrorKind, Layout, Result, VolumeSpec, VolumeStatus};
 use serde_json::{json, Value};
+
+/// A stored record in its documented shape: the fields this build understands.
+///
+/// The file keeps the fields it does not ([`barge::Extra`]), so a consumer's own
+/// data never leaks into a documented output document. A layout's unknown class
+/// entries do stay: the documented shape allows any class name.
+pub(crate) fn documented_volume(mut spec: VolumeSpec) -> Value {
+    spec.extra.clear();
+    if let Some(ram) = &mut spec.ram {
+        ram.extra.clear();
+    }
+    json!(spec)
+}
+
+/// A volume, its state and its areas in the documented shape.
+pub(crate) fn documented_status(mut status: VolumeStatus) -> Value {
+    status.spec.extra.clear();
+    if let Some(ram) = &mut status.spec.ram {
+        ram.extra.clear();
+    }
+    json!(status)
+}
+
+/// A layout in the documented shape.
+pub(crate) fn documented_layout(mut layout: Layout) -> Value {
+    layout.extra.clear();
+    for placement in layout.classes.values_mut() {
+        placement.extra.clear();
+    }
+    json!(layout)
+}
+
+/// A binding record in the documented shape.
+pub(crate) fn documented_binding(mut record: BindingRecord) -> Value {
+    record.extra.clear();
+    record.applied.extra.clear();
+    json!(record)
+}
 
 /// Print one success document: `{"schema": ..., "data": {...}}` on stdout.
 pub(crate) fn document(schema: &str, fields: Vec<(&str, Value)>) -> Result<()> {

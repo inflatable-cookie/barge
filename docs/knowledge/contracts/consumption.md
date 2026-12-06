@@ -10,10 +10,70 @@ barge = { git = "https://github.com/inflatable-cookie/barge", rev = "<40-hex-com
 Commit the consumer's lockfile. Offline builds need the locked Git commit and
 its locked dependencies seeded in the consumer's Cargo cache in advance. A
 missing candidate is an offline failure, not permission to resolve a moving
-ref. Tags and releases are operator-gated. Consumers pinned to older commits
-skip `run-targets.json` entries they cannot read, so new target fields must be
-safe to skip. Machine registry fields must also be safe for older clients to
-ignore; this client preserves unknown fields when it rewrites `machines.json`.
+ref. Tags and releases are operator-gated.
+
+## Forward compatibility
+
+A consumer pinned to an older commit reads the same operator and state files a
+newer Barge writes. Every one of them is read leniently and written back whole:
+
+- **Readers ignore unknown fields.** A field this build does not know is
+  skipped, never refused, so `barge volume add-ram` writing a new `ram` object
+  cannot stop a consumer pinned before RAM existed from starting.
+- **Writers preserve unknown fields.** Each shared record keeps the fields it
+  did not understand and writes them again, so an older writer never drops a
+  newer writer's data. That includes the parts of a record: a binding's target,
+  its applied value, the identity inside it and what was there before, a
+  layout's placement, a machine lease's slot. A record a build replaces rather
+  than updates (an `init` that rewrites its workflow block) carries them across
+  too. A variant with no fields of its own (an area's `fail` absent policy) has
+  nothing to put a field beside: a refinement there is a new policy value, which
+  is refused by name like any other value this build does not know.
+
+That covers `volumes.json` (a volume record and its `ram` object), `layout.json`
+and the copy each volume carries at `.barge/layout.json`, area records,
+`bindings.json`, root markers, pins, activity records, `machines.json`,
+`machine-leases.json`, `container-leases/`, `container-profiles.json`,
+`run-targets.json` and `secrets.json`. Native code does it with a flattened
+extra map (`barge::Extra`). A CLI document that projects stored state (`status`,
+`volume list`, `layout show`, `bind list`) carries only the fields its shape
+lists, so an operator's own data never appears there; a move or bind plan is the
+reviewed state itself and keeps the records as stored. `run-targets.json`,
+`container-profiles.json` and `secrets.json` are the operator's to write, so
+there the reader's leniency is all that applies.
+
+Two rules follow for a change that adds to a shared file:
+
+- A new field in a file a pinned consumer reads waits until every consumer pins
+  a tolerant commit, or goes in a new file that only the new build reads.
+  Consumers become tolerant only at the commit they pin; until then they still
+  refuse the file.
+- A new **value** of an existing field is a schema change, not an additive one.
+  A volume's `availability` or `durability`, an area's absent policy and a RAM
+  `source` still refuse a value this build does not know, because guessing one
+  could mean pruning kept data or using a volume that is not there. A layout
+  entry naming a class this build does not know is kept verbatim and not
+  placed.
+
+Strict parsing stays where strictness is a safety property:
+
+- `barge.move-plan/2` and `barge.bind-plan/2`. Their own fields are refused when
+  unknown, because a plan is applied exactly as it was reviewed. The shared
+  records they carry (volume, area, placement, binding, observed state) are read
+  leniently like the files they come from.
+- A remote target's own fields in `run-targets.json`. The file is read
+  leniently, but a target carrying a field this build does not know is skipped
+  for placement and reported under `skipped_remote` rather than used: sending
+  work to a machine whose declaration cannot be read is not safe. The rest of
+  the file stays usable.
+- The owner-only credential files: `machine-keys/<name>.key` and the
+  paired-client records in it. A field there is key material, not an extension
+  point.
+- `barged`'s own `config.json`, daemon state and `sealing.key`, and the daemon's
+  request and sealed-payload messages. Only `barged` reads them, at the version
+  it was installed with, and a mistyped config key must be refused by name.
+- The `barge.gateway.import/1` input document, which is an operator's reviewed
+  input rather than reader state.
 
 Non-Rust consumers use the CLI's `barge.<kind>/<n>` JSON documents. The
 document schema name and integer version identify the contract; consumers must
@@ -86,6 +146,7 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.status/1` | `volumes: [volume-status]`, `machines: overview-machines`, `work: overview-work`, `network: overview-network` | status |
 | `barge.version/1` | `version: string` | --version |
 | `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
+| `barge.volume-removed/1` | `volume_name: string`, `ejected: bool`, `forgotten_areas: [string]` | volume remove |
 | `barge.volume-ejected/1` | `volume_name: string` | volume eject |
 | `barge.volume-list/1` | `volumes: [volume-status]` | volume list |
 | `barge.volume/1` | `volume: volume-spec`, `state: volume-state`, `free_bytes: int?` | volume status |

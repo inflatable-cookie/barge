@@ -8,12 +8,12 @@ use serde_json::json;
 
 use crate::args::{expect_no_positionals, parse_size, Options};
 use crate::human::{describe_state, format_size};
-use crate::output::document;
+use crate::output::{document, documented_status, documented_volume};
 
 pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
     let Some(subcommand) = arguments.first().map(String::as_str) else {
         return Err(Error::usage(
-            "volume needs add, add-ram, eject, list or status",
+            "volume needs add, add-ram, eject, remove, list or status",
         ));
     };
     let rest = &arguments[1..];
@@ -82,7 +82,10 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document(
                     "barge.volume-registered/1",
-                    vec![("volume", json!(volume.spec())), ("state", json!(state))],
+                    vec![
+                        ("volume", documented_volume(volume.spec().clone())),
+                        ("state", json!(state)),
+                    ],
                 )?;
             } else {
                 println!(
@@ -112,7 +115,10 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             if json {
                 document(
                     "barge.volume-registered/1",
-                    vec![("volume", json!(volume.spec())), ("state", json!(state))],
+                    vec![
+                        ("volume", documented_volume(volume.spec().clone())),
+                        ("state", json!(state)),
+                    ],
                 )?;
             } else {
                 println!(
@@ -121,6 +127,33 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                     volume.spec().mount.display(),
                     describe_state(&state)
                 );
+            }
+            Ok(())
+        }
+        "remove" => {
+            let options = Options::parse(rest, &[], &[])?;
+            let name = options.single("volume remove", "volume name")?;
+            let removal = Barge::open()?.remove_volume(&name)?;
+            if json {
+                document(
+                    "barge.volume-removed/1",
+                    vec![
+                        ("volume_name", json!(removal.name)),
+                        ("ejected", json!(removal.ejected)),
+                        ("forgotten_areas", json!(removal.areas)),
+                    ],
+                )?;
+            } else {
+                let areas = match removal.areas.len() {
+                    0 => String::new(),
+                    count => format!(" and {count} area{}", if count == 1 { "" } else { "s" }),
+                };
+                let ejected = if removal.ejected {
+                    ", RAM disk ejected"
+                } else {
+                    ""
+                };
+                println!("removed volume {}{areas}{ejected}", removal.name);
             }
             Ok(())
         }
@@ -142,6 +175,10 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             let entries = barge.status()?;
             if json {
                 let volumes: Vec<VolumeStatus> = entries;
+                let volumes = volumes
+                    .into_iter()
+                    .map(documented_status)
+                    .collect::<Vec<_>>();
                 document("barge.volume-list/1", vec![("volumes", json!(volumes))])?;
             } else if entries.is_empty() {
                 println!("no volumes registered");
@@ -175,7 +212,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                 document(
                     "barge.volume/1",
                     vec![
-                        ("volume", json!(volume.spec())),
+                        ("volume", documented_volume(volume.spec().clone())),
                         ("state", json!(state)),
                         ("free_bytes", json!(free_bytes)),
                     ],
@@ -199,7 +236,7 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             Ok(())
         }
         other => Err(Error::usage(format!(
-            "unknown volume command {other:?}; use add, add-ram, eject, list or status"
+            "unknown volume command {other:?}; use add, add-ram, eject, remove, list or status"
         ))),
     }
 }

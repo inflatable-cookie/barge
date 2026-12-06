@@ -141,13 +141,17 @@ impl AreaSpec {
             absent: self.absent,
             soft_cap_bytes: self.soft_cap_bytes,
             counts_toward_reserve: self.counts_toward_reserve,
+            extra: crate::Extra::new(),
         }
     }
 }
 
 /// A stored area declaration.
+///
+/// The reader ignores a field it does not know and the writer puts it back, so a
+/// consumer pinned to an older Barge keeps working across an additive change
+/// ([`crate::extra`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AreaRecord {
     pub schema: String,
     pub namespace: String,
@@ -159,6 +163,9 @@ pub struct AreaRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_cap_bytes: Option<u64>,
     pub counts_toward_reserve: bool,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 impl AreaRecord {

@@ -1,0 +1,1 @@
+Read every shared operator and state file leniently and write unknown fields back, nested records included, so a consumer pinned to an older Barge keeps working across an additive change. Adds `barge volume remove <name>`, which refuses while any root or a placed class is on the volume and names it, then forgets the volume and its rootless areas.

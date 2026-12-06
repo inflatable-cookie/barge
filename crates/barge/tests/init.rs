@@ -30,6 +30,7 @@ fn layout(fixture: &Fixture) {
                 volume: "Builds".into(),
                 path: "scratch".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -541,7 +542,7 @@ fn init_records_a_workflow_binding_that_undo_can_forget() {
     let record = fixture.barge.bindings().get(&consumer).unwrap().unwrap();
     assert_eq!(record.kind, BindingKind::Workflow);
     assert_eq!(record.class, Class::Scratch);
-    assert_eq!(record.prior, Prior::InPlace);
+    assert_eq!(record.prior, Prior::in_place());
     assert_eq!(record.owned_path(), local(&repo));
     assert_eq!(record.applied.value, fixture.base().join("scratch/repo"));
     assert_eq!(fixture.barge.bindings().list().unwrap().len(), 1);

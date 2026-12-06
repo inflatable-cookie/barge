@@ -88,6 +88,31 @@ or free space is below the reserve. A run that fills its disk receives the
 filesystem's normal `ENOSPC` error. Use `scratch sweep --volume <name>`
 to sweep either location directly.
 
+`volume remove <name>` forgets a volume and the area declarations that name it.
+It never leaves a record pointing at a volume that is gone: an area record left
+behind made `volume list` and `status` refuse the whole account on 2026-12-06.
+
+- It refuses, naming them, while any root exists in an area on the volume,
+  whether held, pinned or idle: evict or prune them first. A forgotten idle
+  root would be untracked data.
+- It refuses while the layout still places a class on the volume, naming the
+  classes: a placement naming a forgotten volume is drift every later status
+  reports, so the class moves first.
+- The areas on the volume hold no roots at that point, so their declarations go
+  with the volume record.
+- A managed RAM disk is ejected first, under the same rules; a tmpfs mount
+  belongs to the operator and stays attached.
+
+Removal never deletes data: a root's folder stays where it is until it is
+evicted.
+
+The declaration lives in `volumes.json` beside the disk volumes, with the
+`ram` object that names its size and source: one registry, by Tom's
+[2026-12-06 ruling](vision.md#direction) against a separate RAM file. A consumer
+pinned to an older Barge may not know that object, so the file is read leniently
+and every writer keeps the fields it does not understand
+([consumption](contracts/consumption.md#forward-compatibility)).
+
 **Run evidence is scratch** (Tom, 2026-11-18). A tool's run evidence is placed
 under the `scratch` class, `scratch/<tool>/…`, with that tool's own expiry;
 there is no separate class for it. A stored layout that still names `evidence`

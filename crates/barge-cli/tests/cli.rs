@@ -33,6 +33,172 @@ fn register(fixture: &Fixture) -> Output {
     ])
 }
 
+/// A `volumes.json` a newer Barge wrote must not break this build: the reader
+/// ignores what it does not know, `list` and `status` still report every volume,
+/// and a write puts the unknown fields back.
+/// A removed volume leaves no record behind: an area still naming it used to
+/// make `volume list` and `status` refuse the whole account.
+#[test]
+fn volume_list_and_status_still_work_after_a_volume_is_removed() {
+    let fixture = Fixture::new();
+    let added = register(&fixture);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let declared = fixture.json(&[
+        "area",
+        "add",
+        "--namespace",
+        "test",
+        "--name",
+        "pool",
+        "--volume",
+        "Builds",
+    ]);
+    assert!(declared.status.success(), "{}", stderr(&declared));
+
+    let removed = fixture.json(&["volume", "remove", "Builds"]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let removed = parse_document(&removed);
+    assert_eq!(removed["data"]["volume_name"], "Builds");
+    assert_eq!(removed["data"]["ejected"], false);
+    assert_eq!(
+        removed["data"]["forgotten_areas"],
+        serde_json::json!(["test/pool"])
+    );
+
+    for command in [
+        &["volume", "list"][..],
+        &["status"][..],
+        &["area", "list"][..],
+    ] {
+        let document = fixture.json(command);
+        assert!(
+            document.status.success(),
+            "{command:?}: {}",
+            stderr(&document)
+        );
+        let document = parse_document(&document);
+        if let Some(volumes) = document["data"]["volumes"].as_array() {
+            assert!(volumes.is_empty(), "{command:?}: {volumes:?}");
+        }
+        if let Some(areas) = document["data"]["areas"].as_array() {
+            assert!(areas.is_empty(), "{command:?}: {areas:?}");
+        }
+    }
+
+    // The human summary reads after the removal too.
+    let human = fixture.run(&["status"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("no volumes registered"),
+        "{}",
+        stdout(&human)
+    );
+}
+
+#[test]
+fn a_volumes_file_from_a_newer_barge_still_lists_and_reports() {
+    let fixture = Fixture::new();
+    let ram_mount = fixture.temp.folder("ram-mount").unwrap();
+    let document = serde_json::json!({
+        "schema": "barge.volumes/1",
+        "future_document": {"written_by": "barge/9"},
+        "volumes": [
+            {
+                "name": "Builds",
+                "uuid": TEST_UUID,
+                "mount": fixture.mount(),
+                "root_dir": "",
+                "availability": "permanent",
+                "durability": "expendable",
+                "reserve_bytes": 21474836480_u64,
+                "floor_bytes": 0,
+                "future_volume": {"tier": "fast", "shards": [{"name": "one"}]},
+            },
+            {
+                "name": "RAM",
+                "uuid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                "mount": ram_mount,
+                "root_dir": "barge-ram-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "availability": "ephemeral",
+                "durability": "expendable",
+                "reserve_bytes": 268435456_u64,
+                "floor_bytes": 0,
+                "ram": {
+                    "size_bytes": 1073741824_u64,
+                    "source": "tmpfs",
+                    "future_ram": {"prefetch": true},
+                },
+                "future_volume": {"tier": "memory"},
+            }
+        ],
+    });
+    std::fs::write(
+        fixture.state.join("volumes.json"),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
+
+    let list = fixture.json(&["volume", "list"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let list = parse_document(&list);
+    let names = list["data"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|volume| volume["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Builds", "RAM"]);
+    // The documented document carries only the fields this build understands.
+    assert_eq!(list["data"]["volumes"][1]["ram"]["source"], "tmpfs");
+    assert!(list["data"]["volumes"][1]["ram"]["future_ram"].is_null());
+    assert!(list["data"]["volumes"][0]["future_volume"].is_null());
+
+    let status = fixture.json(&["status"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(
+        parse_document(&status)["data"]["volumes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let ram = fixture.json(&["volume", "status", "RAM"]);
+    assert!(ram.status.success(), "{}", stderr(&ram));
+    assert_eq!(parse_document(&ram)["data"]["state"]["state"], "absent");
+
+    // A write by this build keeps what a newer one stored. (The test seam gives
+    // every mount one identity, so the written volume is a tmpfs RAM one.)
+    let spare = fixture.temp.folder("spare-mount").unwrap();
+    let registered = fixture.json(&[
+        "volume",
+        "add-ram",
+        "--name",
+        "Spare",
+        "--size",
+        "64MiB",
+        "--reserve",
+        "16MiB",
+        "--mount",
+        spare.to_str().unwrap(),
+    ]);
+    assert!(registered.status.success(), "{}", stderr(&registered));
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(fixture.state.join("volumes.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        stored["future_document"],
+        serde_json::json!({"written_by": "barge/9"})
+    );
+    assert_eq!(
+        stored["volumes"][0]["future_volume"],
+        serde_json::json!({"tier": "fast", "shards": [{"name": "one"}]})
+    );
+    assert_eq!(
+        stored["volumes"][1]["ram"]["future_ram"],
+        serde_json::json!({"prefetch": true})
+    );
+}
+
 #[test]
 fn the_cli_registers_reports_and_manages_roots() {
     let fixture = Fixture::new();

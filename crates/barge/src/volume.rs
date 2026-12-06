@@ -35,8 +35,11 @@ pub enum Durability {
 }
 
 /// A registered volume as it is stored in `volumes.json`.
+///
+/// The reader ignores a field it does not know and the writer puts it back, so a
+/// consumer pinned to an older Barge keeps working across an additive change
+/// ([`crate::extra`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     pub name: String,
     /// The filesystem UUID for a disk, or Barge's stable identity for RAM.
@@ -52,6 +55,9 @@ pub struct VolumeSpec {
     pub floor_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram: Option<crate::ram::RamSpec>,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 impl VolumeSpec {
@@ -177,6 +183,7 @@ impl VolumeRegistration {
             reserve_bytes: self.reserve_bytes,
             floor_bytes: self.floor_bytes,
             ram: None,
+            extra: crate::Extra::new(),
         };
         spec.validate_pending()?;
         Ok(spec)
@@ -278,6 +285,17 @@ pub(crate) fn identity_refusal(spec: &VolumeSpec, registered: &str, found: &str)
     ))
 }
 
+/// What forgetting a volume registration forgot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeRemoval {
+    /// The volume's registered name.
+    pub name: String,
+    /// Whether a managed RAM disk was ejected before the record was forgotten.
+    pub ejected: bool,
+    /// Area declarations forgotten with the volume, as `<namespace>/<area>`.
+    pub areas: Vec<String>,
+}
+
 /// One volume in the status document.
 #[derive(Debug, Clone, Serialize)]
 pub struct VolumeStatus {
@@ -341,6 +359,9 @@ impl Barge {
                         spec.name, stored[index].uuid, spec.uuid
                     )));
                 }
+                // Re-registering a volume refreshes the fields this call knows and
+                // keeps the ones a newer writer added.
+                spec.extra = stored[index].extra.clone();
                 stored[index] = spec.clone();
             }
             None => stored.push(spec.clone()),
@@ -348,5 +369,168 @@ impl Barge {
         stored.sort_by(|left, right| left.name.cmp(&right.name));
         self.core.state.write_volumes(&stored)?;
         Ok(Volume::new(self.core.clone(), spec))
+    }
+
+    /// The classes the account layout places on `volume`, in name order.
+    fn classes_on(&self, volume: &str) -> Result<Vec<String>> {
+        let layout = self.layout()?;
+        let mut classes = layout
+            .classes
+            .iter()
+            .filter(|(_, placement)| placement.volume == volume)
+            .map(|(class, _)| class.name().to_string())
+            .collect::<Vec<_>>();
+        // A class this build cannot name is placed by the field a newer writer
+        // put in its entry, which is how `for_volume` reads one too.
+        classes.extend(
+            layout
+                .unknown_classes
+                .iter()
+                .filter(|(_, entry)| crate::extra::string_field(entry, "volume") == Some(volume))
+                .map(|(class, _)| class.clone()),
+        );
+        classes.sort();
+        Ok(classes)
+    }
+
+    /// Every root in an area on `volume`, with the area that owns it.
+    fn roots_on(&self, volume: &str) -> Result<Vec<(String, crate::RootInfo)>> {
+        let mut roots = Vec::new();
+        for area in self.areas()? {
+            if area.record().volume != volume {
+                continue;
+            }
+            let label = area.key().label();
+            for root in area.list_without_bytes()?.roots {
+                roots.push((label.clone(), root));
+            }
+        }
+        Ok(roots)
+    }
+
+    /// Refuse a removal while any root exists on `volume`, naming each one.
+    fn refuse_roots_on(&self, volume: &str) -> Result<()> {
+        let roots = self.roots_on(volume)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        Err(Error::refused(format!(
+            "volume {volume} holds {}; evict or prune {} before removing the volume",
+            root_list(&roots),
+            if roots.len() == 1 { "it" } else { "them" },
+        )))
+    }
+
+    /// Forget a registered volume and the declarations that name it.
+    ///
+    /// It refuses, naming what is there, while the layout places a class on the
+    /// volume and while any root exists in an area on it, held, pinned or idle.
+    /// A forgotten idle root would be untracked data, and an area record left
+    /// naming a volume that is gone makes `volume list` and `status` refuse the
+    /// whole account, so evict or prune the roots first and move the classes.
+    ///
+    /// The areas on the volume hold no roots at that point, so their
+    /// declarations are forgotten with the volume record. A managed RAM disk is
+    /// ejected before the record goes, with the RAM lock held across the final
+    /// root check so no root can appear on the disk it discards; a tmpfs mount
+    /// belongs to the operator and stays attached. Removal never deletes data.
+    pub fn remove_volume(&self, name: &str) -> Result<VolumeRemoval> {
+        self.core.ensure_writable()?;
+        let volume = self.volume(name)?;
+        // Nothing is touched until the record can actually go.
+        let placed = self.classes_on(name)?;
+        if !placed.is_empty() {
+            return Err(Error::refused(format!(
+                "volume {name} still holds {}; place it on another volume before removing this one",
+                class_list(&placed)
+            )));
+        }
+        self.refuse_roots_on(name)?;
+        let mut ejected = false;
+        if matches!(
+            volume.spec().ram.as_ref(),
+            Some(ram) if ram.source == crate::RamSource::Managed
+        ) {
+            // Hold the RAM lock across the check and the eject: a root is
+            // created under this same lock, so none can appear on the disk the
+            // eject discards. A tmpfs mount belongs to the operator, so only
+            // the record is forgotten for one of those.
+            let _ram = volume.ram_lock(crate::Mode::Exclusive)?;
+            self.refuse_roots_on(name)?;
+            self.eject_ram_locked(&volume)?;
+            ejected = true;
+        }
+        let _lock = self.core.state.lock()?;
+        // An area could have been declared and given a root while this ran, so
+        // the refusal is repeated under the account lock before anything is
+        // written.
+        self.refuse_roots_on(name)?;
+        let areas: Vec<crate::Area> = self
+            .areas()?
+            .into_iter()
+            .filter(|area| area.record().volume == name)
+            .collect();
+        let mut stored = self.core.state.read_volumes()?;
+        let Some(index) = stored.iter().position(|spec| spec.name == name) else {
+            return Err(Error::not_found(format!("volume {name} is not registered")));
+        };
+        let spec = stored.remove(index);
+        // The volume record first: a reader then sees the areas gone with the
+        // volume that gave them meaning, never the other way round.
+        self.core.state.write_volumes(&stored)?;
+        let mut forgotten = Vec::with_capacity(areas.len());
+        for area in &areas {
+            self.core.state.remove_area(&area.key())?;
+            forgotten.push(area.key().label());
+        }
+        Ok(VolumeRemoval {
+            name: spec.name,
+            ejected,
+            areas: forgotten,
+        })
+    }
+}
+
+/// A refusal names up to three roots and counts the rest.
+fn root_list(roots: &[(String, crate::RootInfo)]) -> String {
+    /// How many roots a refusal names before it counts the rest.
+    const SHOWN: usize = 3;
+
+    let count = roots.len();
+    let noun = if count == 1 { "root" } else { "roots" };
+    let shown = roots
+        .iter()
+        .take(SHOWN)
+        .map(|(area, root)| {
+            format!(
+                "{} at {} in area {area}",
+                root_state(root),
+                root.path.display()
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut list = format!("{count} {noun}: {}", shown.join(", "));
+    if count > SHOWN {
+        list.push_str(&format!(" and {} more", count - SHOWN));
+    }
+    list
+}
+
+/// What kind of root is in the way: held, pinned or idle.
+fn root_state(root: &crate::RootInfo) -> &'static str {
+    match (root.held, root.pinned) {
+        (true, true) => "a held and pinned root",
+        (true, false) => "a held root",
+        (false, true) => "a pinned root",
+        (false, false) => "an idle root",
+    }
+}
+
+/// `class caches`, `classes caches and vms`, or a comma-separated list.
+fn class_list(classes: &[String]) -> String {
+    match classes {
+        [one] => format!("class {one}"),
+        [first, second] => format!("classes {first} and {second}"),
+        many => format!("classes {}", many.join(", ")),
     }
 }

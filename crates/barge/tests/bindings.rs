@@ -28,6 +28,7 @@ fn layout(fixture: &Fixture) {
                 volume: "Builds".into(),
                 path: "caches".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -50,6 +51,7 @@ fn vms_layout(fixture: &Fixture) -> PathBuf {
                 volume: "Builds".into(),
                 path: "vms".into(),
                 absent: Absent::Fail,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -66,6 +68,7 @@ fn identity(path: &Path) -> EntryIdentity {
     EntryIdentity {
         dev: metadata.dev(),
         ino: metadata.ino(),
+        extra: Default::default(),
     }
 }
 
@@ -90,6 +93,7 @@ fn edit_bindings(fixture: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
 fn registered(uuid: &str) -> RecordedVolume {
     RecordedVolume::Registered {
         uuid: uuid.to_string(),
+        extra: Default::default(),
     }
 }
 
@@ -157,7 +161,7 @@ fn plan_and_apply_a_new_link() {
     assert_eq!(record.consumer, "cargo-registry");
     assert_eq!(record.class, Class::Caches);
     assert_eq!(record.owned_path(), link);
-    assert_eq!(record.prior, Prior::Absent);
+    assert_eq!(record.prior, Prior::absent());
     assert_eq!(record.applied.value, canonical(&destination));
     assert!(record.applied.at_unix_ms > 0);
 
@@ -201,7 +205,8 @@ fn undo_adopts_a_link_written_as_a_relative_path() {
     assert_eq!(
         adopt.prior,
         Prior::Link {
-            destination: relative.clone()
+            destination: relative.clone(),
+            extra: Default::default(),
         }
     );
     assert_eq!(adopt.applied.value, canonical(&destination));
@@ -243,7 +248,8 @@ fn undo_adopts_a_link_through_a_symlinked_folder() {
     assert_eq!(
         adopt.prior,
         Prior::Link {
-            destination: through_alias.clone()
+            destination: through_alias.clone(),
+            extra: Default::default(),
         }
     );
     assert_eq!(adopt.applied.value, canonical(&destination));
@@ -280,7 +286,8 @@ fn adopt_records_an_existing_link_without_changing_it() {
     assert_eq!(
         record.prior,
         Prior::Link {
-            destination: before.clone()
+            destination: before.clone(),
+            extra: Default::default(),
         }
     );
     assert_eq!(record.applied.value, canonical(&destination));
@@ -341,7 +348,8 @@ fn undo_restores_an_old_link() {
     assert_eq!(
         record.prior,
         Prior::Link {
-            destination: old.clone()
+            destination: old.clone(),
+            extra: Default::default(),
         }
     );
     assert_eq!(canonical(&link), canonical(&destination));
@@ -836,7 +844,8 @@ fn a_file_destination_plans_applies_adopts_undoes_and_reports_ok() {
     assert_eq!(
         adopted.prior,
         Prior::Link {
-            destination: disk.clone()
+            destination: disk.clone(),
+            extra: Default::default(),
         }
     );
     assert!(fixture.barge.doctor().unwrap().ok);

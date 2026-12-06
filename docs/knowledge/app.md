@@ -253,6 +253,9 @@ The Details dialog shows a configured host stop command and idle interval. When 
     steps), and apply it.
   - **Prune (deferred):** dry-run preview is deferred to a later release;
     applying a prune stays a CLI action until there's a reason to add it.
+  - **Changing volumes stays a CLI action:** adding, ejecting and removing a
+    volume are `barge volume add|add-ram|eject|remove`. The Volumes view reads
+    them and reports their state.
 
 ### Work
 

@@ -117,7 +117,13 @@ impl Barge {
         let _lock = self.core.state.lock()?;
         let state = self.state_dir();
         let mut records = MachineState::read(state)?;
-        records.machines.entry(machine.to_owned()).or_default().hold = Some(HoldRecord { reason });
+        let record = records.machines.entry(machine.to_owned()).or_default();
+        let extra = record
+            .hold
+            .take()
+            .map(|hold| hold.extra)
+            .unwrap_or_default();
+        record.hold = Some(HoldRecord { reason, extra });
         records.write(state)
     }
 
@@ -140,7 +146,9 @@ impl Barge {
             if let Some(record) = records.machines.get_mut(*machine) {
                 if record.hold.take().is_some() {
                     changed = true;
-                    if record.slots.is_empty() {
+                    // An empty record is cleaned up, unless it still carries a
+                    // field a newer Barge wrote: that record is data to keep.
+                    if record.slots.is_empty() && record.extra.is_empty() {
                         records.machines.remove(*machine);
                     }
                 }
@@ -199,6 +207,7 @@ impl Barge {
         if let Some(super::machine_state::SlotRecord {
             repo,
             lease: Some(lease),
+            ..
         }) = records.host_display
         {
             let ended = ending(self, &lease);
@@ -433,21 +442,24 @@ impl Barge {
             checkout_location: CheckoutLocation::capture(&request.owner)?,
             display: request.needs.display,
             cwd,
+            extra: crate::Extra::new(),
         };
         let hold = lease.take_hold(state)?;
         let id = lease.id.clone();
-        records
-            .machines
-            .entry(machine.to_owned())
-            .or_default()
+        let record = records.machines.entry(machine.to_owned()).or_default();
+        let extra = record
             .slots
-            .insert(
-                slot,
-                SlotRecord {
-                    repo: request.source.repo.clone(),
-                    lease: Some(lease),
-                },
-            );
+            .get(&slot)
+            .map(|previous| previous.extra.clone())
+            .unwrap_or_default();
+        record.slots.insert(
+            slot,
+            SlotRecord {
+                repo: request.source.repo.clone(),
+                lease: Some(lease),
+                extra,
+            },
+        );
         if let Err(error) = records.write(state) {
             machine_state::remove_hold(state, &id);
             return Err(error);
