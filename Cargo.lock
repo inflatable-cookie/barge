@@ -258,6 +258,7 @@ dependencies = [
  "barge-gateway",
  "barge-machine",
  "libc",
+ "rcgen",
  "serde",
  "serde_json",
  "tempfile",

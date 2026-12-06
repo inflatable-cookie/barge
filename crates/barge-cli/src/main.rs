@@ -29,6 +29,7 @@ mod root;
 mod run;
 mod scratch;
 mod service;
+mod service_gateway;
 mod status;
 mod survey;
 mod usage;

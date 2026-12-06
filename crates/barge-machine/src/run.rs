@@ -6,7 +6,7 @@ mod source;
 mod upload;
 mod wake;
 
-pub use service::start_service;
+pub use service::{start_service, start_service_named};
 pub use source::source_from_checkout;
 
 use std::path::{Path, PathBuf};

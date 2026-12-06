@@ -1,0 +1,1 @@
+Add `--name` to `barge service start` and register `.test` TLS routes with a running gateway host when forwarding service ports, renewing leases at half TTL and removing routes on exit (`--no-names` disables registration).

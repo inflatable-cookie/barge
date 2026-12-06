@@ -660,7 +660,7 @@ Use a service for a development process that should outlive the command that
 started it. The start command takes the machine name.
 
 ```sh
-barge service start bazzite --port http=4173 --ttl 1h -- python3 -m http.server 4173
+barge service start bazzite --name app --port http=4173 --ttl 1h -- python3 -m http.server 4173
 barge service list bazzite
 barge service status bazzite SERVICE_ID
 barge service forward bazzite SERVICE_ID
@@ -670,7 +670,9 @@ barge service stop bazzite SERVICE_ID
 ```
 
 Start syncs the current Git checkout's committed `HEAD` by default.
-`--request FILE` reads a [version 2 run request](#request-versions) for custom
+`--name NAME` sets a DNS-label service name stored on the service and shown in
+`status` and `list`; when omitted, it defaults to the checkout directory's name
+sanitised to a DNS label. `--request FILE` reads a [version 2 run request](#request-versions) for custom
 source, prepare, environment, submodules or secrets. CLI argv replaces the
 request's command. `--cwd` and `--image` override the corresponding request
 fields. Service execution uses the same places and credential relay.
@@ -713,7 +715,26 @@ starts the service and opens a local listener for every declared port. Each
 local connection opens one authenticated tunnel. It carries raw TCP, including
 HTTP and WebSocket traffic. See [transport and trust](machines.md#protocol-and-trust).
 
-The forward exits with a reason on Ctrl-C or when the service stops. Ctrl-C
+Once the local listeners bind, the forward connects to a running
+[local gateway](gateway.md) host through the production `Client` paths (never
+starting or installing one). If a host answers, it registers one TLS route per
+forwarded port with `127.0.0.1:<local port>` as the upstream, owning tool
+`barge`, owner token equal to the service ID, and a leased claim renewed at half
+its TTL:
+
+- `<name>.<machine>.<tld>` for the service's only declared port, or for the port
+  named `http` when there are several;
+- `<port>.<name>.<machine>.<tld>` for every other port;
+- `<tld>` from the host's first configured suffix, normally `test`.
+
+Registered HTTPS URLs are printed alongside the local addresses and included in
+the `--json` forward document. Takeover follows the gateway's rules: a refusal
+is printed to stderr while forwarding continues on `localhost`. When no gateway
+host answers, only localhost URLs are printed. Pass `--no-names` to disable
+gateway registration.
+
+The forward exits with a reason on Ctrl-C or when the service stops, removing
+every route it registered before exit. Ctrl-C
 closes the local listeners and their connections. The service keeps its lease.
 Add `--renew` to either forwarding command to renew the current lease halfway
 through each term while forwarding. The daemon closes every tunnel when the
@@ -733,7 +754,7 @@ Use a paired signature or an allowlisted Tailscale identity for these endpoints.
 
 | Method and path | Result |
 |---|---|
-| `POST /v1/services/start` | Accept a `barge.service-start/1` document with a v2 `run`, optional `ttl_s` and optional `ports`. Returns HTTP 202 and status. |
+| `POST /v1/services/start` | Accept a `barge.service-start/1` document with a v2 `run`, optional `name`, optional `ttl_s` and optional `ports`. Returns HTTP 202 and status. |
 | `GET /v1/services` | List live services and their capacity. |
 | `GET /v1/services/<id>` | Read status, including assigned ports and the outcome after cleanup. |
 | `POST /v1/services/<id>/renew` | Reset the lease with a `barge.service-renew/1` document and optional `ttl_s`. |

@@ -567,8 +567,9 @@ Designed separately, not yet built:
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.
-- **Gateway adoption:** names for [forwarded service ports](runs.md#forward-a-service-port) and
-  Effigy's move onto the [gateway library](gateway.md).
+- **Gateway adoption:** Effigy's move onto the [gateway library](gateway.md).
+  Barge hosting, privileged listener integration, and names for
+  [forwarded service ports](runs.md#forward-a-service-port) are built.
 - **Shared container adoption:** Effigy integrates the completed
   [container mechanics](#container-crate) and removes its duplicate
   implementations. The ownership boundary is [above](#boundary-with-effigy).

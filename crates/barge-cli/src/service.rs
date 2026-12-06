@@ -8,11 +8,12 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use barge::run::{Fallback, PlatformConstraint, RunOutcome, RunRequest, RunVersion};
+use barge::run::{Fallback, PlatformConstraint, RunOutcome, RunOwner, RunRequest, RunVersion};
 use barge::{Error, ErrorKind, Result};
 use barge_machine::{
-    base64, source_from_checkout, start_service, DaemonClient, MachineLink, Registry,
-    ServiceForward, ServicePhase, ServicePort, ServiceStatus,
+    base64, sanitize_service_name, source_from_checkout, start_service_named,
+    validate_service_name, DaemonClient, ForwardedPort, MachineLink, Registry, ServiceForward,
+    ServicePhase, ServicePort, ServiceStatus,
 };
 use serde_json::json;
 
@@ -20,6 +21,7 @@ use crate::args::Options;
 use crate::machine::machine_error;
 use crate::output::document;
 use crate::run::write_event;
+use crate::service_gateway::{GatewaySession, GATEWAY_ROUTE_LEASE};
 
 pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     let Some((verb, rest)) = arguments.split_first() else {
@@ -34,7 +36,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
         "list" => {
             let options = Options::parse(rest, &[], &[])?;
             let machine = options.single("service list", "machine")?;
-            let link = machine_link(&registry, &machine)?;
+            let (_, link) = machine_link(&registry, &machine)?;
             let list = link
                 .run(DaemonClient::service_list)
                 .map_err(machine_error)?
@@ -66,7 +68,7 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
             let [machine, id] = options.positionals.as_slice() else {
                 return Err(Error::usage(format!("service {verb} needs <machine> <id>")));
             };
-            let link = machine_link(&registry, machine)?;
+            let (_, link) = machine_link(&registry, machine)?;
             match verb.as_str() {
                 "logs" => logs(&link, id, options.flag("follow"), json),
                 "stop" => show_status(&stop(&link, id)?, json),
@@ -91,12 +93,15 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
     }
 }
 
-fn machine_link(registry: &Registry, name: &str) -> Result<MachineLink> {
+fn machine_link(registry: &Registry, name: &str) -> Result<(String, MachineLink)> {
     let machine = registry.get(name).map_err(machine_error)?;
     let credentials = registry
         .credentials(machine.name())
         .map_err(machine_error)?;
-    Ok(MachineLink::for_machine(&machine, credentials))
+    Ok((
+        machine.name().to_owned(),
+        MachineLink::for_machine(&machine, credentials),
+    ))
 }
 
 fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
@@ -107,8 +112,8 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
         .ok_or_else(|| Error::usage("service start needs -- followed by command argv"))?;
     let options = Options::parse_repeated(
         &arguments[..separator],
-        &["ttl", "request", "image", "cwd"],
-        &["forward", "renew"],
+        &["ttl", "request", "image", "cwd", "name"],
+        &["forward", "renew", "no-names"],
         Some("port"),
     )?;
     let machine = options.single("service start", "machine")?;
@@ -120,6 +125,7 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
         .collect::<Result<_>>()?;
     let forward = options.flag("forward");
     let renew = options.flag("renew");
+    let no_names = options.flag("no-names");
     if forward && ports.is_empty() {
         return Err(Error::usage(
             "service start --forward requires at least one --port",
@@ -128,6 +134,15 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
     if renew && !forward {
         return Err(Error::usage("service start --renew requires --forward"));
     }
+    if no_names && !forward {
+        return Err(Error::usage("service start --no-names requires --forward"));
+    }
+    let explicit_name = options
+        .get("name")
+        .as_deref()
+        .map(validate_service_name)
+        .transpose()
+        .map_err(machine_error)?;
     let mut request = match options.get("request") {
         Some(path) => {
             let file = File::open(&path).map_err(|error| {
@@ -147,8 +162,20 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
     if let Some(image) = options.get("image") {
         request.image = Some(image);
     }
-    let status = start_service(registry, &machine, &request, ttl, ports, &mut write_event)
-        .map_err(machine_error)?;
+    let service_name = match explicit_name {
+        Some(name) => name,
+        None => default_service_name(&request.owner),
+    };
+    let status = start_service_named(
+        registry,
+        &machine,
+        &request,
+        ttl,
+        ports,
+        Some(&service_name),
+        &mut write_event,
+    )
+    .map_err(machine_error)?;
     if forward {
         let bindings = status
             .ports
@@ -160,19 +187,34 @@ fn start(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
                 )
             })
             .collect();
+        let (machine_name, link) = machine_link(registry, &machine)?;
         return run_forward(
-            machine_link(registry, &machine)?,
+            link,
+            &machine_name,
             status,
+            Some(&service_name),
             bindings,
             renew,
+            no_names,
             json,
         );
     }
     show_status(&status, json)
 }
 
+fn default_service_name(owner: &RunOwner) -> String {
+    match owner {
+        RunOwner::Checkout(path) => path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(sanitize_service_name)
+            .unwrap_or_else(|| "service".to_owned()),
+        _ => "service".to_owned(),
+    }
+}
+
 fn forward(registry: &Registry, arguments: &[String], json: bool) -> Result<()> {
-    let options = Options::parse(arguments, &["port", "local"], &["renew"])?;
+    let options = Options::parse(arguments, &["port", "local"], &["renew", "no-names"])?;
     let [machine, id] = options.positionals.as_slice() else {
         return Err(Error::usage("service forward needs <machine> <service-id>"));
     };
@@ -184,7 +226,7 @@ fn forward(registry: &Registry, arguments: &[String], json: bool) -> Result<()> 
             .ok_or_else(|| Error::usage("--local must be 127.0.0.1:PORT"))?,
         None => SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
     };
-    let link = machine_link(registry, machine)?;
+    let (machine_name, link) = machine_link(registry, machine)?;
     let status = link
         .run(|client| client.service_status(id))
         .map_err(machine_error)?
@@ -201,18 +243,28 @@ fn forward(registry: &Registry, arguments: &[String], json: bool) -> Result<()> 
     };
     run_forward(
         link,
+        &machine_name,
         status,
+        None,
         vec![(port, local)],
         options.flag("renew"),
+        options.flag("no-names"),
         json,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper separating CLI flags from runtime dispatch"
+)]
 fn run_forward(
     link: MachineLink,
+    machine_name: &str,
     status: ServiceStatus,
+    fallback_name: Option<&str>,
     bindings: Vec<(String, SocketAddrV4)>,
     renew: bool,
+    no_names: bool,
     json: bool,
 ) -> Result<()> {
     let io_error = |error| Error::new(ErrorKind::Io, format!("service forward: {error}"));
@@ -224,25 +276,116 @@ fn run_forward(
         use tokio::signal::unix::{signal, SignalKind};
 
         let mut interrupt = signal(SignalKind::interrupt()).map_err(io_error)?;
-        let id = status.id.clone();
-        let forward = ServiceForward::bind(link, status, bindings).await.map_err(machine_error)?;
-        let ports: Vec<_> = forward.ports().collect();
-        if json {
-            document("barge.service-forward/1", vec![("service", json!(id)), ("forwards", json!(ports))])?;
-        } else {
-            let mut stdout = io::stdout().lock();
-            for port in ports {
-                writeln!(stdout, "{id} {}  http://{}", port.port, port.local_address).map_err(io_error)?;
-            }
-            stdout.flush().map_err(io_error)?;
-        }
-        tokio::select! {
-            _ = interrupt.recv() => Err(Error::refused("service forward interrupted")),
-            result = forward.run(renew, |port, error| eprintln!("barge: service port {port}: {error}")) => {
-                result.map_err(machine_error)
-            }
-        }
+        let mut terminate = signal(SignalKind::terminate()).map_err(io_error)?;
+        run_forward_async(
+            link,
+            machine_name,
+            status,
+            fallback_name,
+            bindings,
+            renew,
+            no_names,
+            None,
+            GATEWAY_ROUTE_LEASE,
+            |id, ports| print_forwards(id, ports, json),
+            async move {
+                tokio::select! {
+                    _ = interrupt.recv() => Error::refused("service forward interrupted"),
+                    _ = terminate.recv() => Error::refused("service forward terminated"),
+                }
+            },
+        )
+        .await
     })
+}
+
+fn print_forwards(id: &str, ports: &[ForwardedPort], json: bool) -> Result<()> {
+    let io_error = |error| Error::new(ErrorKind::Io, format!("service forward: {error}"));
+    if json {
+        return document(
+            "barge.service-forward/1",
+            vec![("service", json!(id)), ("forwards", json!(ports))],
+        );
+    }
+    let mut stdout = io::stdout().lock();
+    for port in ports {
+        writeln!(stdout, "{}", format_forward_line(id, port)).map_err(io_error)?;
+    }
+    stdout.flush().map_err(io_error)
+}
+
+fn format_forward_line(id: &str, port: &ForwardedPort) -> String {
+    if let Some(url) = &port.url {
+        format!("{id} {}  {url}  http://{}", port.port, port.local_address)
+    } else {
+        format!("{id} {}  http://{}", port.port, port.local_address)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared test and production forward runner with injected gateway and stop signal"
+)]
+pub(crate) async fn run_forward_async(
+    link: MachineLink,
+    machine_name: &str,
+    status: ServiceStatus,
+    fallback_name: Option<&str>,
+    bindings: Vec<(String, SocketAddrV4)>,
+    renew: bool,
+    no_names: bool,
+    gateway_control: Option<&Path>,
+    lease: Duration,
+    on_ready: impl FnOnce(&str, &[ForwardedPort]) -> Result<()>,
+    stop: impl std::future::Future<Output = Error>,
+) -> Result<()> {
+    let id = status.id.clone();
+    let total_ports = status.ports.len();
+    let service_name = status
+        .name
+        .clone()
+        .or_else(|| fallback_name.map(ToOwned::to_owned))
+        .unwrap_or_else(|| sanitize_service_name(&id));
+    let forward = ServiceForward::bind(link, status, bindings)
+        .await
+        .map_err(machine_error)?;
+    let bound_ports: Vec<ForwardedPort> = forward.ports().cloned().collect();
+    let (ports, mut gateway) = if no_names {
+        (bound_ports, None)
+    } else {
+        GatewaySession::register_for_forward(
+            gateway_control,
+            bound_ports,
+            &id,
+            &service_name,
+            machine_name,
+            total_ports,
+            lease,
+        )
+        .await
+    };
+    if let Err(error) = on_ready(&id, &ports) {
+        if let Some(session) = gateway {
+            session.unregister_all().await;
+        }
+        return Err(error);
+    }
+    let outcome = tokio::select! {
+        reason = stop => Err(reason),
+        result = forward.run(renew, |port, error| eprintln!("barge: service port {port}: {error}")) => {
+            result.map_err(machine_error)
+        }
+        () = async {
+            match gateway.as_mut() {
+                Some(session) => session.renew_loop().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => unreachable!("renew_loop never returns"),
+    };
+    if let Some(session) = gateway {
+        session.unregister_all().await;
+    }
+    outcome
 }
 
 fn default_request() -> Result<RunRequest> {
@@ -341,25 +484,33 @@ fn stop(link: &MachineLink, id: &str) -> Result<ServiceStatus> {
 
 fn show_status(status: &ServiceStatus, json: bool) -> Result<()> {
     if json {
-        return document(
-            "barge.service-status/1",
-            vec![
-                ("id", json!(status.id)),
-                ("phase", json!(status.phase)),
-                ("lease_until_unix_ms", json!(status.lease_until_unix_ms)),
-                ("lease_ttl_s", json!(status.lease_ttl_s)),
-                ("lease_remaining_ms", json!(status.lease_remaining_ms)),
-                ("ports", json!(status.ports)),
-                ("active_tunnels", json!(status.active_tunnels)),
-                ("lease_expired", json!(status.lease_expired)),
-                ("outcome", json!(status.outcome)),
-            ],
+        let mut fields = vec![("id", json!(status.id))];
+        if let Some(name) = &status.name {
+            fields.push(("name", json!(name)));
+        }
+        fields.extend([
+            ("phase", json!(status.phase)),
+            ("lease_until_unix_ms", json!(status.lease_until_unix_ms)),
+            ("lease_ttl_s", json!(status.lease_ttl_s)),
+            ("lease_remaining_ms", json!(status.lease_remaining_ms)),
+            ("ports", json!(status.ports)),
+            ("active_tunnels", json!(status.active_tunnels)),
+            ("lease_expired", json!(status.lease_expired)),
+            ("outcome", json!(status.outcome)),
+        ]);
+        return document("barge.service-status/1", fields);
+    }
+    if let Some(name) = &status.name {
+        println!(
+            "{}  {name}  {:?}  lease until {}",
+            status.id, status.phase, status.lease_until_unix_ms
+        );
+    } else {
+        println!(
+            "{}  {:?}  lease until {}",
+            status.id, status.phase, status.lease_until_unix_ms
         );
     }
-    println!(
-        "{}  {:?}  lease until {}",
-        status.id, status.phase, status.lease_until_unix_ms
-    );
     if let Some(count) = status.active_tunnels {
         println!("  {count} active tunnels");
     }
@@ -417,5 +568,77 @@ fn logs(link: &MachineLink, id: &str, follow: bool, json: bool) -> Result<()> {
             "barge.service-log/1",
             vec![("content_base64", json!(base64::encode(&chunk[..count])))],
         )?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn default_service_name_uses_sanitized_checkout_dir_name() {
+        assert_eq!(
+            default_service_name(&RunOwner::Checkout(PathBuf::from("/Users/tom/My_App.v2"))),
+            "my-app-v2"
+        );
+        assert_eq!(
+            default_service_name(&RunOwner::Checkout(PathBuf::from("/"))),
+            "service"
+        );
+    }
+
+    #[test]
+    fn service_start_rejects_invalid_name_and_no_names_without_forward() {
+        let registry = Registry::open_read_only(Path::new("/nonexistent-state")).unwrap();
+        let err = start(
+            &registry,
+            &[
+                "bazzite".to_owned(),
+                "--name".to_owned(),
+                "bad.name".to_owned(),
+                "--".to_owned(),
+                "true".to_owned(),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+
+        let err = start(
+            &registry,
+            &[
+                "bazzite".to_owned(),
+                "--no-names".to_owned(),
+                "--".to_owned(),
+                "true".to_owned(),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+    }
+
+    #[test]
+    fn forward_line_formats_with_and_without_gateway_url() {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 41234);
+        let plain = ForwardedPort {
+            port: "http".to_owned(),
+            local_address: addr,
+            url: None,
+        };
+        assert_eq!(
+            format_forward_line("svc-1", &plain),
+            "svc-1 http  http://127.0.0.1:41234"
+        );
+        let named = ForwardedPort {
+            port: "http".to_owned(),
+            local_address: addr,
+            url: Some("https://proof.bazzite.test".to_owned()),
+        };
+        assert_eq!(
+            format_forward_line("svc-1", &named),
+            "svc-1 http  https://proof.bazzite.test  http://127.0.0.1:41234"
+        );
     }
 }

@@ -22,6 +22,9 @@ pub struct ForwardedPort {
     pub port: String,
     /// The bound IPv4 loopback address, including a kernel-selected port.
     pub local_address: SocketAddrV4,
+    /// Registered HTTPS gateway URL, when published by a running gateway host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Owns the listeners and their connection tasks. Dropping the running
@@ -78,6 +81,7 @@ impl ServiceForward {
                 ForwardedPort {
                     port,
                     local_address,
+                    url: None,
                 },
                 listener,
             ));

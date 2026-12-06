@@ -56,6 +56,9 @@ pub struct ServiceStart {
     /// The service’s port declarations or their assigned bindings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<ServicePort>,
+    /// Optional DNS-label name for gateway route registration and display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl ServiceStart {
@@ -66,7 +69,15 @@ impl ServiceStart {
             run,
             ttl_s,
             ports,
+            name: None,
         }
+    }
+
+    /// Attach a DNS-label service name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// SHA-256 digest binding sealed credentials to this request's service
@@ -103,6 +114,9 @@ pub struct ServiceStatus {
     pub schema: String,
     /// The service ID, shared with the underlying run.
     pub id: String,
+    /// Optional DNS-label service name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The current lifecycle phase.
     pub phase: ServicePhase,
     /// Lease deadline expressed as Unix milliseconds.
@@ -215,4 +229,119 @@ fn checked_status(id: &str, status: ServiceStatus) -> Result<ServiceStatus> {
 fn path(id: &str, suffix: &str) -> Result<String> {
     crate::daemon::validate_path_segment(id, "service id")?;
     Ok(format!("/v1/services/{id}{suffix}"))
+}
+
+/// Validate an explicit service name as a single DNS label and return its
+/// lowercase form.
+pub fn validate_service_name(raw: &str) -> Result<String> {
+    let valid = (1..=63).contains(&raw.len())
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if valid {
+        Ok(raw.to_ascii_lowercase())
+    } else {
+        Err(crate::Error::usage(format!(
+            "invalid service name {raw:?}: expected a DNS label (1-63 letters, digits or hyphens, not starting or ending with a hyphen)"
+        )))
+    }
+}
+
+/// Sanitize a checkout directory, machine or port name into a valid DNS label.
+pub fn sanitize_service_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "service".to_owned()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn service_name_validation_and_sanitization() {
+        assert_eq!(validate_service_name("proof").unwrap(), "proof");
+        assert_eq!(validate_service_name("My-App-2").unwrap(), "my-app-2");
+        assert_eq!(
+            validate_service_name(&"a".repeat(63)).unwrap(),
+            "a".repeat(63)
+        );
+        for bad in [
+            "",
+            "-bad",
+            "bad-",
+            "bad.name",
+            "bad_name",
+            "bad/name",
+            &"a".repeat(64),
+        ] {
+            assert!(
+                validate_service_name(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        assert_eq!(sanitize_service_name("My_Repo.v2"), "my-repo-v2");
+        assert_eq!(sanitize_service_name("  Foo  Bar! "), "foo-bar");
+        assert_eq!(sanitize_service_name("---"), "service");
+        let long = format!("{}-{}", "a".repeat(62), "b");
+        assert_eq!(sanitize_service_name(&long), "a".repeat(62));
+        assert!(validate_service_name(&sanitize_service_name(&long)).is_ok());
+    }
+
+    #[test]
+    fn older_service_start_and_status_wire_compatibility() {
+        let legacy_start = serde_json::json!({
+            "schema": SERVICE_START_SCHEMA,
+            "run": {
+                "schema": crate::RUN_START_REQUEST_SCHEMA,
+                "request_id": "req-1",
+                "repo": "https://example.invalid/repo.git",
+                "base": "deadbeef",
+                "expected_tree": "cafebabe",
+                "command": ["true"],
+                "env": BTreeMap::<String, String>::new(),
+                "budget_ms": 0,
+                "slot": 0,
+                "owner": {"checkout": "/tmp/repo"}
+            }
+        });
+        let parsed: ServiceStart = serde_json::from_value(legacy_start).unwrap();
+        assert_eq!(parsed.name, None);
+
+        let named = parsed.clone().with_name("proof");
+        assert_ne!(parsed.request_digest(), named.request_digest());
+
+        let legacy_status = serde_json::json!({
+            "schema": SERVICE_STATUS_SCHEMA,
+            "id": "svc-1",
+            "phase": "running",
+            "lease_until_unix_ms": 1000,
+            "ports": []
+        });
+        let status: ServiceStatus = serde_json::from_value(legacy_status).unwrap();
+        assert_eq!(status.name, None);
+    }
 }
