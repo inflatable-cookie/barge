@@ -36,6 +36,8 @@ const emptyWork: WorkSnapshot = {
   holds: [],
   services: [],
   service_errors: [],
+  registry_error: null,
+  gateway_error: null,
   containers: [],
 };
 

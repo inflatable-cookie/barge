@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.svelte";
 import type {
   AppApi,
@@ -31,6 +31,8 @@ const emptyWork: WorkSnapshot = {
   holds: [],
   services: [],
   service_errors: [],
+  registry_error: null,
+  gateway_error: null,
   containers: [],
 };
 
@@ -61,6 +63,10 @@ beforeEach(() => {
     configurable: true,
     value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
   });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 function createApi(overrides: Partial<AppApi> = {}): AppApi {
@@ -275,19 +281,30 @@ describe("Work view", () => {
           lease_expired: false,
           ports: [{ name: "http", port: 3000, address: "127.0.0.1:41000" }],
           active_tunnels: 1,
-          forwarded: true,
+          forward_state: "forwarded",
           urls: ["https://web.linux-pc.test"],
         },
       ],
       service_errors: [],
+      registry_error: null,
+      gateway_error: null,
       containers: [
+        {
+          id: "ctr-active",
+          profile: "colima",
+          project: "active-app",
+          owner: "/Users/tom/dev/active",
+          class: "interactive",
+          ended: null,
+          remove_volumes: false,
+        },
         {
           id: "ctr-1",
           profile: "colima",
           project: "effigy",
           owner: "/Users/tom/dev/effigy",
-          class: "interactive",
-          ended: null,
+          class: "worker",
+          ended: "hold_released",
           remove_volumes: false,
         },
       ],
@@ -302,7 +319,14 @@ describe("Work view", () => {
     expect(screen.getByText("linux-pc is held")).toBeInTheDocument();
     expect(screen.getByText("web")).toBeInTheDocument();
     expect(screen.getByText("Forwarded")).toBeInTheDocument();
+    expect(screen.getByText("colima / active-app")).toBeInTheDocument();
     expect(screen.getByText("colima / effigy")).toBeInTheDocument();
+
+    // Active container lease keeps Release disabled until the owning stack stops.
+    const releaseButtons = screen.getAllByRole("button", { name: "Release" });
+    expect(releaseButtons).toHaveLength(2);
+    expect(releaseButtons[0]).toBeDisabled();
+    expect(releaseButtons[1]).toBeEnabled();
 
     // Copy URL
     await fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
@@ -321,12 +345,88 @@ describe("Work view", () => {
     await waitFor(() => expect(api.stopService).toHaveBeenCalledWith("linux-pc", "svc-1"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
 
-    // Release container lease with confirmation
-    await fireEvent.click(screen.getByRole("button", { name: "Release" }));
+    // Release ended container lease with confirmation explaining the effect
+    await fireEvent.click(releaseButtons[1]!);
     const releaseDialog = await screen.findByRole("alertdialog");
     expect(releaseDialog).toHaveTextContent("Release colima / effigy?");
+    expect(releaseDialog).toHaveTextContent("does not stop containers itself");
     await fireEvent.click(within(releaseDialog).getByRole("button", { name: "Release" }));
     await waitFor(() => expect(api.releaseContainer).toHaveBeenCalledWith("ctr-1"));
+  });
+
+  it("decrements lease_remaining_ms on the local clock until it expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = createApi({
+      workStatus: vi.fn().mockResolvedValue({
+        ...emptyWork,
+        services: [
+          {
+            id: "svc-exp",
+            name: "api",
+            machine: "linux-pc",
+            phase: "running",
+            lease_until_unix_ms: Date.now() + 999_999,
+            lease_remaining_ms: 5000,
+            lease_expired: false,
+            ports: [],
+            active_tunnels: 0,
+            forward_state: "not_forwarded",
+            urls: [],
+          },
+        ],
+      }),
+    });
+
+    render(App, { props: { api, initialView: "work" } });
+    expect(await screen.findByText("Lease 5s left")).toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(await screen.findByText("Lease expired")).toBeInTheDocument();
+  });
+
+  it("shows registry, daemon, and gateway errors without falsely claiming absence or not-forwarded", async () => {
+    const api = createApi({
+      workStatus: vi.fn().mockResolvedValue({
+        ...emptyWork,
+        registry_error: "machines.json unreadable",
+        gateway_error: "gateway socket timed out",
+      }),
+    });
+
+    const { unmount } = render(App, { props: { api, initialView: "work" } });
+    expect(await screen.findByText("Could not read machine registry")).toBeInTheDocument();
+    expect(screen.getByText("machines.json unreadable")).toBeInTheDocument();
+    expect(screen.getByText("Gateway status unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("No service runs")).not.toBeInTheDocument();
+    unmount();
+
+    const partialApi = createApi({
+      workStatus: vi.fn().mockResolvedValue({
+        ...emptyWork,
+        gateway_error: "gateway socket timed out",
+        service_errors: [{ machine: "offline-pc", error: "connection refused" }],
+        services: [
+          {
+            id: "svc-unk",
+            name: "worker",
+            machine: "awake-pc",
+            phase: "running",
+            lease_until_unix_ms: Date.now() + 60_000,
+            lease_remaining_ms: 60_000,
+            lease_expired: false,
+            ports: [],
+            active_tunnels: 0,
+            forward_state: "unknown",
+            urls: [],
+          },
+        ],
+      }),
+    });
+
+    render(App, { props: { api: partialApi, initialView: "work" } });
+    expect(await screen.findByText("Could not list services on offline-pc")).toBeInTheDocument();
+    expect(screen.getByText("Forward unknown")).toBeInTheDocument();
+    expect(screen.queryByText("Not forwarded")).not.toBeInTheDocument();
   });
 });
 

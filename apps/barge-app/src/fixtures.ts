@@ -144,7 +144,7 @@ const workPopulated: WorkSnapshot = {
       lease_expired: false,
       ports: [{ name: "http", port: 3000, address: "127.0.0.1:41022" }],
       active_tunnels: 1,
-      forwarded: true,
+      forward_state: "forwarded",
       urls: ["https://web.linux-pc.test"],
     },
     {
@@ -157,11 +157,13 @@ const workPopulated: WorkSnapshot = {
       lease_expired: false,
       ports: [{ name: "pg", port: 5432, address: "127.0.0.1:41023" }],
       active_tunnels: 0,
-      forwarded: false,
+      forward_state: "not_forwarded",
       urls: [],
     },
   ],
   service_errors: [],
+  registry_error: null,
+  gateway_error: null,
   containers: [
     {
       id: "ctr-9a01b2",
@@ -170,6 +172,15 @@ const workPopulated: WorkSnapshot = {
       owner: "/Users/tom/dev/effigy",
       class: "interactive",
       ended: null,
+      remove_volumes: false,
+    },
+    {
+      id: "ctr-4d8e91",
+      profile: "colima-default",
+      project: "barge",
+      owner: "worktree ns-old",
+      class: "worker",
+      ended: "hold_released",
       remove_volumes: false,
     },
   ],
@@ -395,7 +406,15 @@ const api: AppApi = {
       throw new Error("could not read account state");
     }
     if (scenario === "empty") {
-      return { runs: [], holds: [], services: [], service_errors: [], containers: [] };
+      return {
+        runs: [],
+        holds: [],
+        services: [],
+        service_errors: [],
+        registry_error: null,
+        gateway_error: null,
+        containers: [],
+      };
     }
     return workPopulated;
   },

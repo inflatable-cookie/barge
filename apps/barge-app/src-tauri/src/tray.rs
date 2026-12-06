@@ -17,7 +17,7 @@ use crate::{
     network::{self, NetworkSummary},
     preferences::Store,
     storage,
-    work::{self, WorkSummary},
+    work::{self, WorkMenuState},
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -28,7 +28,7 @@ use tauri::{
 /// What the background loops last saw. The menu reads it each second.
 struct Shared {
     storage: Storage,
-    work: WorkSummary,
+    work: WorkMenuState,
     network: NetworkSummary,
     poll_error: String,
     action_error: String,
@@ -38,7 +38,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             storage: Storage::Checking,
-            work: WorkSummary::default(),
+            work: WorkMenuState::Checking,
             network: NetworkSummary::Checking,
             poll_error: String::new(),
             action_error: String::new(),
@@ -180,17 +180,19 @@ fn read_storage() -> Storage {
         .map_or_else(Storage::Unavailable, Storage::Volumes)
 }
 
-fn read_work() -> WorkSummary {
-    let Ok(account) = barge::Barge::open_read_only() else {
-        return WorkSummary::default();
-    };
-    let registry = barge_machine::Registry::discover().ok();
-    work::read_summary(&account, registry.as_ref())
+fn read_work() -> WorkMenuState {
+    let account = barge::Barge::open_read_only().map_err(|error| error.to_string());
+    let registry = barge_machine::Registry::discover().map_err(|error| error.to_string());
+    work::read_menu_state(
+        account.as_ref().map_err(Clone::clone),
+        registry.as_ref().map_err(Clone::clone),
+    )
 }
 
 fn read_network() -> NetworkSummary {
-    let Ok(paths) = barge_gateway::Paths::production() else {
-        return NetworkSummary::Down;
+    let paths = match barge_gateway::Paths::production() {
+        Ok(paths) => paths,
+        Err(error) => return NetworkSummary::Unavailable(error.to_string()),
     };
     tauri::async_runtime::block_on(network::read_summary(&paths.control))
 }
@@ -209,7 +211,7 @@ fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
         ),
         Err(_) => (
             Storage::Checking,
-            WorkSummary::default(),
+            WorkMenuState::Checking,
             NetworkSummary::Checking,
             String::new(),
             String::new(),

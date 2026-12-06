@@ -84,7 +84,7 @@ export interface ServiceRunView {
   lease_expired: boolean;
   ports: Array<ServicePortView>;
   active_tunnels: number | null;
-  forwarded: boolean;
+  forward_state: "forwarded" | "not_forwarded" | "unknown";
   urls: Array<string>;
 }
 
@@ -108,6 +108,8 @@ export interface WorkSnapshot {
   holds: Array<MachineHoldView>;
   services: Array<ServiceRunView>;
   service_errors: Array<ServiceSourceError>;
+  registry_error: string | null;
+  gateway_error: string | null;
   containers: Array<ContainerLeaseView>;
 }
 

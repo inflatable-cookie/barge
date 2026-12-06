@@ -25,6 +25,8 @@
     holds: [],
     services: [],
     service_errors: [],
+    registry_error: null,
+    gateway_error: null,
     containers: [],
   });
   let loading = $state(true);
@@ -69,11 +71,32 @@
     }
   }
 
-  function leaseExpiryLabel(service: ServiceRunView, currentMs: number): string {
+  function forwardPill(state: ServiceRunView["forward_state"]) {
+    if (state === "forwarded") {
+      return { label: "Forwarded", tone: "success" as const };
+    }
+    if (state === "unknown") {
+      return { label: "Forward unknown", tone: "warning" as const };
+    }
+    return { label: "Not forwarded", tone: "neutral" as const };
+  }
+
+  /**
+   * Anchors the daemon's monotonic `lease_remaining_ms` to receipt time
+   * (`observedAt`) so the displayed expiry ticks down on this Mac's clock and
+   * transitions to "Lease expired" even when the view does not poll.
+   */
+  function leaseExpiryLabel(
+    service: ServiceRunView,
+    receivedAtMs: number,
+    currentMs: number,
+  ): string {
     if (service.lease_expired) {return "Lease expired";}
-    const remaining =
-      service.lease_remaining_ms ??
-      Math.max(0, service.lease_until_unix_ms - currentMs);
+    const deadlineMs =
+      service.lease_remaining_ms !== null
+        ? receivedAtMs + service.lease_remaining_ms
+        : service.lease_until_unix_ms;
+    const remaining = deadlineMs - currentMs;
     if (remaining <= 0) {return "Lease expired";}
     return `Lease ${formatRemainingMs(remaining)} left`;
   }
@@ -253,6 +276,24 @@
 
     <section class="area-section" aria-label="Service runs">
       <h2 class="section-label">Service runs</h2>
+      {#if snapshot.registry_error}
+        <div class="holds-list">
+          <Callout
+            tone="danger"
+            title="Could not read machine registry"
+            message={snapshot.registry_error}
+          />
+        </div>
+      {/if}
+      {#if snapshot.gateway_error}
+        <div class="holds-list">
+          <Callout
+            tone="warning"
+            title="Gateway status unavailable"
+            message={`Service forward URLs may be incomplete: ${snapshot.gateway_error}`}
+          />
+        </div>
+      {/if}
       {#if snapshot.service_errors.length > 0}
         <div class="holds-list">
           {#each snapshot.service_errors as sourceError (sourceError.machine)}
@@ -265,16 +306,21 @@
         </div>
       {/if}
       {#if snapshot.services.length === 0}
-        <EmptyState
-          title="No service runs"
-          message="Long-running services started on remote machines appear here with ports, lease expiry, and forward state."
-        />
+        {#if snapshot.registry_error || snapshot.service_errors.length > 0}
+          <p class="muted">Service status is unavailable for one or more machines.</p>
+        {:else}
+          <EmptyState
+            title="No service runs"
+            message="Long-running services started on remote machines appear here with ports, lease expiry, and forward state."
+          />
+        {/if}
       {:else}
         <ul class="data-list">
           {#each snapshot.services as service (`${service.machine}:${service.id}`)}
             {@const key = `service:${service.machine}:${service.id}`}
             {@const isBusy = busyKeys.has(key)}
             {@const copied = copiedKey === `${service.machine}:${service.id}`}
+            {@const forward = forwardPill(service.forward_state)}
             <li class="data-row">
               <div class="row-main">
                 <div class="row-title">
@@ -284,12 +330,10 @@
                     status={serviceTone(service.phase)}
                     label={servicePhaseLabel(service.phase)}
                   />
-                  <Pill size="sm" tone={service.forwarded ? "success" : "neutral"}>
-                    {service.forwarded ? "Forwarded" : "Not forwarded"}
-                  </Pill>
+                  <Pill size="sm" tone={forward.tone}>{forward.label}</Pill>
                 </div>
                 <div class="threshold-line">
-                  <span class="muted tabular">{leaseExpiryLabel(service, now)}</span>
+                  <span class="muted tabular">{leaseExpiryLabel(service, observedAt, now)}</span>
                   {#if service.ports.length > 0}
                     <span class="muted mono">
                       {service.ports
@@ -342,31 +386,35 @@
       {#if snapshot.containers.length === 0}
         <EmptyState
           title="No container leases"
-          message="Active container reservations appear here so you can inspect or release them."
+          message="Active container reservations appear here so you can inspect them and release ended leases."
         />
       {:else}
         <ul class="data-list">
           {#each snapshot.containers as lease (lease.id)}
             {@const key = `container:${lease.id}`}
             {@const isBusy = busyKeys.has(key)}
+            {@const active = lease.ended === null}
             <li class="data-row">
               <div class="row-main">
                 <div class="row-title">
                   <strong>{lease.profile} / {lease.project}</strong>
                   <Pill size="sm" tone="neutral">{lease.class}</Pill>
                   <StatusIndicator
-                    status={lease.ended === null ? "success" : "warning"}
+                    status={active ? "success" : "warning"}
                     label={endedLabel(lease.ended)}
                   />
                 </div>
                 <p class="muted mono">{lease.id} · {lease.owner}</p>
+                {#if active}
+                  <p class="muted">Stop the owning stack before releasing this reservation.</p>
+                {/if}
               </div>
               <div class="row-actions">
                 <Button
                   variant="ghost"
                   tone="danger"
                   size="sm"
-                  disabled={isBusy}
+                  disabled={isBusy || active}
                   onClick={() => (confirm = { kind: "release-container", lease })}
                 >
                   Release
@@ -393,7 +441,7 @@
   description={confirm?.kind === "stop-service"
     ? "This stops the running service and closes any active tunnels."
     : confirm?.kind === "release-container"
-      ? `This releases container lease ${confirm.lease.id} so its slot can be reused.`
+      ? `This removes the ended reservation record ${confirm.lease.id} from Barge so its slot can be reused. It does not stop containers itself — make sure the stack is already stopped.`
       : ""}
   confirmLabel={confirm?.kind === "stop-service" ? "Stop" : "Release"}
   tone="danger"

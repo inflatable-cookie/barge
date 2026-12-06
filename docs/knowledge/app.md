@@ -263,7 +263,8 @@ placeholder:
   state, with **Copy URL** (when forwarded via the gateway), **Renew**, and
   **Stop** (confirmed).
 - **Container leases:** profile, project, class, owner and state, with
-  **Release** (confirmed).
+  **Release** (confirmed) for ended leases; active leases cannot be released
+  until the owning stack stops.
 
 ### Network
 

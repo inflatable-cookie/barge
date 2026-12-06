@@ -367,9 +367,12 @@ pub async fn read_snapshot(paths: &Paths, root: &Path) -> NetworkSnapshot {
 }
 
 /// Map `service_id -> Vec<HTTPS URL>` from live gateway routes owned by Barge.
-pub async fn service_urls(control: &Path) -> HashMap<String, Vec<String>> {
+///
+/// Returns `Ok(empty)` when no gateway host is running, and `Err` when the
+/// gateway socket exists but could not be queried.
+pub async fn service_urls_result(control: &Path) -> Result<HashMap<String, Vec<String>>, String> {
     if !control.exists() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let probe = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let mut client = Client::connect(control).await?;
@@ -379,8 +382,11 @@ pub async fn service_urls(control: &Path) -> HashMap<String, Vec<String>> {
     })
     .await;
 
-    let Ok(Ok((https_port, entries))) = probe else {
-        return HashMap::new();
+    let (https_port, entries) = match probe {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) if is_not_running(&error) => return Ok(HashMap::new()),
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(_) => return Err("Timed out waiting for the gateway host to answer".into()),
     };
     let mut urls: HashMap<String, Vec<String>> = HashMap::new();
     for entry in entries {
@@ -390,7 +396,7 @@ pub async fn service_urls(control: &Path) -> HashMap<String, Vec<String>> {
                 .push(https_url(&entry.route.name, https_port));
         }
     }
-    urls
+    Ok(urls)
 }
 
 /// Lightweight gateway summary for the menu bar.

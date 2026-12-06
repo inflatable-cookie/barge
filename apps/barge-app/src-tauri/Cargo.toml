@@ -49,6 +49,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 barge = { workspace = true, features = ["testing"] }
 # Unlocks tauri::test (mock app and runtime) for the command-level tests below.
 tauri = { workspace = true, features = ["test"] }
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

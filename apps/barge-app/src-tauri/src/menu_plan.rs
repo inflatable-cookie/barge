@@ -9,7 +9,7 @@ use crate::machine_state::{self, Offer, Phase};
 use crate::machines::MachineView;
 use crate::network::NetworkSummary;
 use crate::storage::{Presence, VolumeSummary};
-use crate::work::WorkSummary;
+use crate::work::WorkMenuState;
 
 /// What the storage read last returned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub struct Input<'a> {
     /// Findings from the last doctor result, or `None` when doctor has not run.
     pub findings: Option<usize>,
     pub machines: &'a [MachineView],
-    pub work: &'a WorkSummary,
+    pub work: &'a WorkMenuState,
     pub network: &'a NetworkSummary,
     /// The error row's text. Empty hides the row.
     pub error: &'a str,
@@ -128,21 +128,38 @@ fn machines_line(machines: &[MachineView]) -> String {
     format!("Machines · {awake} awake")
 }
 
-fn work_line(work: &WorkSummary) -> String {
-    let mut parts = Vec::new();
-    if work.active_runs > 0 {
-        parts.push(plural(work.active_runs, "run", "runs"));
-    }
-    if work.running_services > 0 {
-        parts.push(plural(work.running_services, "service", "services"));
-    }
-    if work.active_containers > 0 {
-        parts.push(plural(work.active_containers, "container", "containers"));
-    }
-    if parts.is_empty() {
-        "Work · Idle".into()
-    } else {
-        format!("Work · {}", parts.join(", "))
+fn work_line(work: &WorkMenuState) -> String {
+    match work {
+        WorkMenuState::Checking => "Work · Checking…".into(),
+        WorkMenuState::Unavailable(_) => "Work · Unavailable".into(),
+        WorkMenuState::Ready {
+            active_runs,
+            running_services,
+            active_containers,
+            partial_error,
+        } => {
+            let mut parts = Vec::new();
+            if *active_runs > 0 {
+                parts.push(plural(*active_runs, "run", "runs"));
+            }
+            if *running_services > 0 {
+                parts.push(plural(*running_services, "service", "services"));
+            }
+            if *active_containers > 0 {
+                parts.push(plural(*active_containers, "container", "containers"));
+            }
+            if parts.is_empty() {
+                if partial_error.is_some() {
+                    "Work · Unavailable".into()
+                } else {
+                    "Work · Idle".into()
+                }
+            } else if partial_error.is_some() {
+                format!("Work · {} (incomplete)", parts.join(", "))
+            } else {
+                format!("Work · {}", parts.join(", "))
+            }
+        }
     }
 }
 
@@ -288,10 +305,11 @@ mod tests {
 
     fn plan_for(machines: &[MachineView], findings: Option<usize>, error: &str) -> Vec<Entry> {
         let storage = Storage::Volumes(vec![volume()]);
-        let work = WorkSummary {
+        let work = WorkMenuState::Ready {
             active_runs: 0,
             running_services: 2,
             active_containers: 0,
+            partial_error: None,
         };
         let network = NetworkSummary::Up {
             hosted_by_barge: true,
@@ -439,7 +457,12 @@ mod tests {
     #[test]
     fn work_and_network_idle_and_down_states_render_cleanly() {
         let storage = Storage::Volumes(Vec::new());
-        let work = WorkSummary::default();
+        let work = WorkMenuState::Ready {
+            active_runs: 0,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: None,
+        };
         let network = NetworkSummary::Down;
         let entries = plan(&Input {
             storage: &storage,
@@ -459,6 +482,57 @@ mod tests {
                 "Network · gateway down",
             ]
         );
+    }
+
+    #[test]
+    fn work_errors_never_render_as_idle() {
+        let storage = Storage::Volumes(Vec::new());
+        let network = NetworkSummary::Down;
+        let partial_zero = WorkMenuState::Ready {
+            active_runs: 0,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: Some("registry unreadable".into()),
+        };
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &partial_zero,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · Unavailable");
+
+        let partial_nonzero = WorkMenuState::Ready {
+            active_runs: 1,
+            running_services: 0,
+            active_containers: 0,
+            partial_error: Some("linux-pc unreachable".into()),
+        };
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &partial_nonzero,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · 1 run (incomplete)");
+
+        let unavailable = WorkMenuState::Unavailable("account unreadable".into());
+        let entries = plan(&Input {
+            storage: &storage,
+            findings: None,
+            machines: &[],
+            work: &unavailable,
+            network: &network,
+            error: "",
+            now_ms: NOW,
+        });
+        assert_eq!(labels(&entries)[2], "Work · Unavailable");
     }
 
     #[test]

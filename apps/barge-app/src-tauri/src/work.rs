@@ -44,7 +44,8 @@ pub struct ServiceRunView {
     pub lease_expired: bool,
     pub ports: Vec<ServicePortView>,
     pub active_tunnels: Option<usize>,
-    pub forwarded: bool,
+    /// `"forwarded"`, `"not_forwarded"`, or `"unknown"` when the gateway probe failed.
+    pub forward_state: &'static str,
     pub urls: Vec<String>,
 }
 
@@ -71,14 +72,22 @@ pub struct WorkSnapshot {
     pub holds: Vec<MachineHoldView>,
     pub services: Vec<ServiceRunView>,
     pub service_errors: Vec<ServiceSourceError>,
+    pub registry_error: Option<String>,
+    pub gateway_error: Option<String>,
     pub containers: Vec<ContainerLeaseView>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkSummary {
-    pub active_runs: usize,
-    pub running_services: usize,
-    pub active_containers: usize,
+/// What the tray poller last observed for the Work area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkMenuState {
+    Checking,
+    Ready {
+        active_runs: usize,
+        running_services: usize,
+        active_containers: usize,
+        partial_error: Option<String>,
+    },
+    Unavailable(String),
 }
 
 fn format_run_owner(owner: &RunOwner) -> String {
@@ -109,9 +118,16 @@ fn map_service(
     machine: &str,
     status: ServiceStatus,
     urls_by_id: &HashMap<String, Vec<String>>,
+    gateway_failed: bool,
 ) -> ServiceRunView {
     let urls = urls_by_id.get(&status.id).cloned().unwrap_or_default();
-    let forwarded = !urls.is_empty() || status.active_tunnels.unwrap_or(0) > 0;
+    let forward_state = if !urls.is_empty() || status.active_tunnels.unwrap_or(0) > 0 {
+        "forwarded"
+    } else if gateway_failed {
+        "unknown"
+    } else {
+        "not_forwarded"
+    };
     let name = status.name.unwrap_or_else(|| status.id.clone());
     let ports = status
         .ports
@@ -132,7 +148,7 @@ fn map_service(
         lease_expired: status.lease_expired,
         ports,
         active_tunnels: status.active_tunnels,
-        forwarded,
+        forward_state,
         urls,
     }
 }
@@ -198,6 +214,7 @@ pub fn read_local(
 pub fn read_services(
     registry: &Registry,
     urls_by_id: &HashMap<String, Vec<String>>,
+    gateway_failed: bool,
 ) -> Result<(Vec<ServiceRunView>, Vec<ServiceSourceError>), String> {
     let machines = registry.list().map_err(|error| error.to_string())?;
     let mut results = Vec::new();
@@ -223,7 +240,7 @@ pub fn read_services(
             match handle.join() {
                 Ok(Ok(list)) => {
                     for item in list {
-                        results.push(map_service(&machine, item, urls_by_id));
+                        results.push(map_service(&machine, item, urls_by_id, gateway_failed));
                     }
                 }
                 Ok(Err(error)) => errors.push(ServiceSourceError { machine, error }),
@@ -269,40 +286,76 @@ pub fn renew_service(registry: &Registry, machine: &str, id: &str) -> Result<(),
         .map_err(|error| error.to_string())
 }
 
-/// Release a container lease in the local Barge account.
+/// Release an ended container lease in the local Barge account.
+///
+/// Refuses active leases because `Barge::container_return` deletes the
+/// reservation record without stopping the consumer's running stack.
 pub fn release_container(account: &Barge, id: &str) -> Result<(), String> {
+    let leases = account
+        .container_status()
+        .map_err(|error| error.to_string())?;
+    let Some(lease) = leases.into_iter().find(|entry| entry.id == id) else {
+        return Err(format!("Container lease {id} was not found"));
+    };
+    if lease.ended.is_none() {
+        return Err(format!(
+            "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
+        ));
+    }
     account
         .container_return(id)
         .map_err(|error| error.to_string())
 }
 
-/// Lightweight summary for the menu bar.
-pub fn read_summary(account: &Barge, registry: Option<&Registry>) -> WorkSummary {
-    let (active_runs, active_containers) = match read_local(account) {
-        Ok((runs, _, containers)) => (
-            runs.iter().filter(|run| run.ended.is_none()).count(),
-            containers
-                .iter()
-                .filter(|lease| lease.ended.is_none())
-                .count(),
-        ),
-        Err(_) => (0, 0),
+/// Lightweight work state for the menu bar, preserving errors instead of
+/// reporting a false idle state.
+pub fn read_menu_state(
+    account: Result<&Barge, String>,
+    registry: Result<&Registry, String>,
+) -> WorkMenuState {
+    let account = match account {
+        Ok(account) => account,
+        Err(error) => return WorkMenuState::Unavailable(error),
     };
-    let running_services = match registry {
-        Some(registry) => read_services(registry, &HashMap::new())
-            .map(|(services, _)| {
-                services
+    let (runs, _, containers) = match read_local(account) {
+        Ok(local) => local,
+        Err(error) => return WorkMenuState::Unavailable(error.to_string()),
+    };
+    let active_runs = runs.iter().filter(|run| run.ended.is_none()).count();
+    let active_containers = containers
+        .iter()
+        .filter(|lease| lease.ended.is_none())
+        .count();
+
+    let (running_services, partial_error) = match registry {
+        Ok(registry) => match read_services(registry, &HashMap::new(), false) {
+            Ok((services, errors)) => {
+                let count = services
                     .iter()
                     .filter(|service| matches!(service.phase, "starting" | "running"))
-                    .count()
-            })
-            .unwrap_or(0),
-        None => 0,
+                    .count();
+                let partial = if errors.is_empty() {
+                    None
+                } else {
+                    let names = errors
+                        .iter()
+                        .map(|item| item.machine.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Some(format!("Could not read services on {names}"))
+                };
+                (count, partial)
+            }
+            Err(error) => (0, Some(error)),
+        },
+        Err(error) => (0, Some(error)),
     };
-    WorkSummary {
+
+    WorkMenuState::Ready {
         active_runs,
         running_services,
         active_containers,
+        partial_error,
     }
 }
 
@@ -352,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn map_service_marks_forwarded_when_gateway_url_matches() {
+    fn map_service_marks_forwarded_or_unknown_on_gateway_failure() {
         let status = ServiceStatus {
             schema: barge_machine::SERVICE_STATUS_SCHEMA.into(),
             id: "svc-123".into(),
@@ -368,7 +421,7 @@ mod tests {
                 },
                 address: Some("127.0.0.1:41000".parse().unwrap()),
             }],
-            active_tunnels: Some(1),
+            active_tunnels: Some(0),
             lease_expired: false,
             outcome: None,
         };
@@ -377,13 +430,40 @@ mod tests {
             "svc-123".to_owned(),
             vec!["https://web.linux-pc.test".to_owned()],
         );
-        let mapped = map_service("linux-pc", status, &urls);
-        assert_eq!(mapped.name, "web");
-        assert_eq!(mapped.machine, "linux-pc");
-        assert_eq!(mapped.phase, "running");
-        assert!(mapped.forwarded);
-        assert_eq!(mapped.urls, vec!["https://web.linux-pc.test"]);
-        assert_eq!(mapped.ports.len(), 1);
-        assert_eq!(mapped.ports[0].address.as_deref(), Some("127.0.0.1:41000"));
+        let forwarded = map_service("linux-pc", status.clone(), &urls, false);
+        assert_eq!(forwarded.forward_state, "forwarded");
+        assert_eq!(forwarded.urls, vec!["https://web.linux-pc.test"]);
+
+        let unknown = map_service("linux-pc", status.clone(), &HashMap::new(), true);
+        assert_eq!(unknown.forward_state, "unknown");
+
+        let not_forwarded = map_service("linux-pc", status, &HashMap::new(), false);
+        assert_eq!(not_forwarded.forward_state, "not_forwarded");
+    }
+
+    #[test]
+    fn read_menu_state_preserves_account_and_registry_errors() {
+        assert_eq!(
+            read_menu_state(Err("account locked".into()), Err("reg failed".into())),
+            WorkMenuState::Unavailable("account locked".into())
+        );
+
+        let fixture = TempDir::new("work-menu-reg-err").unwrap();
+        let state = fixture.child("missing");
+        let account = Barge::open_read_only_with(
+            &state,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        assert_eq!(
+            read_menu_state(Ok(&account), Err("registry unreadable".into())),
+            WorkMenuState::Ready {
+                active_runs: 0,
+                running_services: 0,
+                active_containers: 0,
+                partial_error: Some("registry unreadable".into()),
+            }
+        );
     }
 }
