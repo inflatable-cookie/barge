@@ -222,6 +222,7 @@ version = "0.1.0"
 dependencies = [
  "barge",
  "libc",
+ "plist",
  "serde",
  "serde_json",
 ]

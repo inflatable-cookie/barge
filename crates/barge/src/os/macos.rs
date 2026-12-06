@@ -2,6 +2,8 @@
 
 #![allow(unsafe_code)]
 
+pub(super) mod ram;
+
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

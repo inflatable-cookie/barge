@@ -14,7 +14,11 @@ pub(crate) fn scratch(arguments: &[String], json: bool) -> Result<()> {
     let rest = &arguments[1..];
     match subcommand {
         "new" => {
-            let options = Options::parse(rest, &["volume", "project", "label", "ttl"], &[])?;
+            let options = Options::parse(
+                rest,
+                &["volume", "fallback", "project", "label", "ttl"],
+                &[],
+            )?;
             expect_no_positionals(&options)?;
             let volume = options.required("volume")?;
             let project = options.required("project")?;
@@ -26,13 +30,20 @@ pub(crate) fn scratch(arguments: &[String], json: bool) -> Result<()> {
                 None => 3600,
             };
             let barge = Barge::open()?;
-            let scratch = barge.scratch(&volume, &project)?;
-            let root = scratch.create(&label, Duration::from_secs(ttl))?;
+            let ttl = Duration::from_secs(ttl);
+            let (scratch, root) = if let Some(fallback) = options.get("fallback") {
+                barge.scratch_preferred(&[&volume, &fallback], &project, &label, ttl)?
+            } else {
+                let scratch = barge.scratch(&volume, &project)?;
+                let root = scratch.create(&label, ttl)?;
+                (scratch, root)
+            };
             if json {
                 document(
                     "barge.scratch/1",
                     vec![
                         ("area_key", json!(scratch.area().key().label())),
+                        ("volume_name", json!(scratch.area().volume().name())),
                         ("root", json!(root)),
                     ],
                 )?;

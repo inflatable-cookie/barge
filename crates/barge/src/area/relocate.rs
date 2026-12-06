@@ -80,6 +80,9 @@ impl Barge {
         }
 
         let volume = self.core.volume(&stored.volume)?;
+        if volume.spec().ram.is_some() {
+            return Err(Error::refused("RAM scratch areas have fixed folders"));
+        }
         volume.require_present()?;
         let base = volume.base();
         let source = base.join(&old_folder);

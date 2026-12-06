@@ -41,6 +41,7 @@ impl Area {
     /// Protect a root from prune and eviction until it is unpinned.
     pub fn pin(&self, id: &str, reason: &str) -> Result<()> {
         self.core.ensure_writable()?;
+        let _ram = self.volume().ram_lock(crate::Mode::Shared)?;
         let root = self.resolve(id)?;
         #[cfg(test)]
         PIN_HOOK.with(|hook| {
@@ -74,6 +75,7 @@ impl Area {
     /// Remove a root's pin.
     pub fn unpin(&self, id: &str) -> Result<()> {
         self.core.ensure_writable()?;
+        let _ram = self.volume().ram_lock(crate::Mode::Shared)?;
         root::validate_id(id)?;
         let mut removed = false;
         for (directory, _) in self.search_dirs()? {

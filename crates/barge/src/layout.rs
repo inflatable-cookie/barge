@@ -85,6 +85,16 @@ fn is_fail(value: &Absent) -> bool {
     *value == Absent::Fail
 }
 
+fn reject_ram_layout(volume: &crate::Volume) -> Result<()> {
+    if volume.spec().ram.is_some() {
+        return Err(Error::refused(format!(
+            "RAM volume {} is reserved for scratch requests",
+            volume.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Account authority, or the subset recorded on one volume.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +230,7 @@ impl Barge {
     pub fn import_volume_layout(&self, volume: &str) -> Result<Layout> {
         self.core.ensure_writable()?;
         let _lock = self.core.state.lock()?;
+        reject_ram_layout(&self.volume(volume)?)?;
         let mut account = self.layout()?;
         if !account.for_volume(volume).classes.is_empty() {
             return Err(Error::refused(format!(
@@ -255,6 +266,7 @@ impl Barge {
         }
         for name in &affected {
             let volume = self.volume(name)?;
+            reject_ram_layout(&volume)?;
             volume.require_present()?;
             let expected = account.for_volume(name);
             let record = read(&volume.spec().mount.join(VOLUME_LAYOUT_FILE))?;
@@ -285,6 +297,7 @@ impl Barge {
     /// Rewrite one volume record from this account's authoritative layout.
     pub fn repair_volume_layout(&self, name: &str) -> Result<()> {
         self.core.ensure_writable()?;
+        reject_ram_layout(&self.volume(name)?)?;
         let _lock = self.core.state.lock()?;
         let account = self.layout()?;
         let mount = self.volume(name)?.require_present()?;

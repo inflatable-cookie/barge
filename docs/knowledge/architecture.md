@@ -212,6 +212,8 @@ barge.admit("Builds")?;                           // prune to the floor; refuse 
 barge.sweep_trash("Builds")?;
 
 let run = barge.scratch("Builds", "effigy")?.create("test-run", ttl)?;
+let (scratch, run) = barge.scratch_preferred(&["RAM", "Stash"], "effigy", "test-run", ttl)?;
+scratch.area().volume().name();                 // selected volume
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
 ```
 
@@ -366,7 +368,7 @@ See [gateway](gateway.md) for the API, route ownership and private mode.
 
 ## Space policy
 
-- A volume's **reserve** triggers pruning, it doesn't stop work. Below it,
+- A disk volume's **reserve** triggers pruning. Below it,
   Barge evicts the least-recently-used idle, unpinned roots, from areas that
   count toward the reserve, until free space is back above it. The reserve is
   about one volume's free space, so only roots on that volume count toward it,
@@ -399,7 +401,7 @@ See [gateway](gateway.md) for the API, route ownership and private mode.
   reported with the reason it stayed when deletion skips a boundary. A deletion
   error fails the operation and names the trash path; retained trash is not
   counted as freed.
-- Only the **floor** (default 10 GiB) refuses work, and only once nothing idle
+- On disk, only the **floor** (default 10 GiB) refuses work, once nothing idle
   is left to evict.
 - Low space never moves work to the internal drive. The drive-absent fallback
   is a separate policy, declared per area.
@@ -419,18 +421,26 @@ where *new* roots go. Listing, holds, pins and eviction resolve an existing
 root on the volume or in the fallback, so a fallback root that a consumer
 still uses or wants to reuse stays visible after the volume returns.
 
+An ordered [scratch request](resources.md#ram-backed-scratch) selects among
+registered volumes. A RAM declaration in `volumes.json` has a stable Barge
+identity across mounts. The macOS ownership marker binds that identity to the
+current APFS UUID. Attachment and ejection share an account-local lock with
+RAM area writes and hold acquisition. Ejection checks existing root locks
+before requesting an ordinary disk eject.
+
 Kept data (VMs, archives) is simply unavailable while its volume is away.
 
 ## CLI
 
 `barge` wraps the library. Every current verb:
 
-- `volume register [--import-layout] | volume list | volume status <name>`;
+- `volume register [--import-layout] | volume add-ram | volume eject <name> |
+  volume list | volume status <name>`;
 - `area declare | area list [--volume v]`;
 - `root list <namespace>/<area> [--bytes]`, and
   `root pin|unpin|evict <namespace>/<area> <id>`;
 - `prune --volume v [--dry-run]`;
-- `scratch new | scratch sweep`;
+- `scratch new [--fallback <volume>] | scratch sweep`;
 - `container status | return <id>` ([containers](containers.md#cli));
 - `run resolve | remote | targets | log | output | status` ([runs](runs.md));
 - `status`;
@@ -573,3 +583,6 @@ Designed separately, not yet built:
 - **Shared container adoption:** Effigy integrates the completed
   [container mechanics](#container-crate) and removes its duplicate
   implementations. The ownership boundary is [above](#boundary-with-effigy).
+- **Remote run scratch on tmpfs:** a future `runs.scratch_tmpfs` option could
+  select a Podman `--tmpfs` mount. Remote runs receive their own
+  `BARGE_SCRATCH_DIR` today.

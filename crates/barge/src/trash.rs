@@ -202,6 +202,7 @@ impl Area {
     /// what a claim needs.
     pub fn sweep_trash(&self) -> Result<SweepReport> {
         self.core.ensure_writable()?;
+        let _ram = self.volume().ram_lock(Mode::Shared)?;
         let key = self.key().label();
         let mut report = SweepReport::default();
         for (directory, _) in self.search_dirs()? {

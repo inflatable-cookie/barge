@@ -424,6 +424,7 @@ mod tests {
             durability: crate::Durability::Expendable,
             reserve_bytes: 0,
             floor_bytes: 0,
+            ram: None,
         };
         state.write_volumes(&[volume]).unwrap();
         assert_eq!(

@@ -25,6 +25,8 @@ usage: barge volume [--json] <command>
   volume register --name N --mount PATH   register a volume (reads its UUID)
     [--uuid U] [--root-dir DIR] [--availability permanent|ephemeral]
     [--durability expendable|kept] [--reserve SIZE] [--floor SIZE] [--import-layout]
+  volume add-ram --name N --size SIZE [--mount PATH] [--reserve SIZE]
+  volume eject <name>                     detach a managed RAM disk
   volume list                             registered volumes and their state
   volume status <name>                    one volume's identity and space
 usage: barge area [--json] <command>
@@ -103,7 +105,7 @@ usage: barge run output [--json] <ref> <path> <dest>
 usage: barge run status [--json]
   run status                            show machine leases and operator holds
 usage: barge scratch <command>
-  scratch new --volume V --project P --label L [--ttl SECONDS]
+  scratch new --volume V [--fallback V] --project P --label L [--ttl SECONDS]
   scratch sweep --volume V [--project P]  delete expired idle scratch roots
 usage: barge machine <command>
   machine discover [--timeout SECONDS]
