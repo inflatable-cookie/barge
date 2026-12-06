@@ -1,7 +1,7 @@
 //! Work projection and safe actions: active remote runs, service runs, and
 //! container leases.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +14,6 @@ use barge_containers::leases::{
     acquire_profile_sweep_lock, default_sweep_lock_dir, LeaseError, LeaseRuntime,
     ObservedContainer, SweepLockMode, TeardownFailure, TeardownOutcome,
 };
-use barge_containers::parse::InspectMode;
 use barge_containers::Nerdctl;
 use barge_machine::{DaemonClient, MachineLink, Registry, ServicePhase, ServiceStatus};
 use serde::Serialize;
@@ -336,28 +335,11 @@ impl LeaseRuntime for ColimaLeaseRuntime {
     ) -> Result<TeardownOutcome, LeaseError> {
         let nerdctl = Nerdctl::colima(host_colima()?, profile)
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
-        let compose = Compose::new(ComposeSpec::new(nerdctl.clone(), project, Vec::new()))
+        let compose = Compose::new(ComposeSpec::new(nerdctl, project, Vec::new()))
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
         let containers = compose
             .ps(PsScope::All, TEARDOWN_TIMEOUT)
             .map_err(|error| LeaseError::runtime(error.to_string()))?;
-
-        let mut volume_names = BTreeSet::new();
-        if remove_volumes && !containers.is_empty() {
-            let ids: Vec<&str> = containers.iter().map(|c| c.id.as_str()).collect();
-            let inspected = nerdctl
-                .inspect_many(&ids, InspectMode::AllowNerdctlNeverStarted)
-                .map_err(|error| LeaseError::runtime(error.to_string()))?;
-            for entry in inspected {
-                for mount in entry.mounts {
-                    if mount.mount_type.as_deref() == Some("volume") {
-                        if let Some(name) = mount.name.filter(|name| !name.is_empty()) {
-                            volume_names.insert(name);
-                        }
-                    }
-                }
-            }
-        }
 
         let mut removed = 0usize;
         let mut failures = Vec::new();
@@ -375,8 +357,15 @@ impl LeaseRuntime for ColimaLeaseRuntime {
             }
         }
 
+        // Discover project-owned volumes directly from the engine rather than
+        // from currently present containers, so retries after container removal
+        // (or leases whose containers were already gone) still remove and verify
+        // every owned volume before returning the lease.
         if remove_volumes && failures.is_empty() {
-            for volume in volume_names {
+            let volumes = compose
+                .list_retained_volumes(TEARDOWN_TIMEOUT)
+                .map_err(|error| LeaseError::runtime(error.to_string()))?;
+            for volume in volumes {
                 match compose.remove_retained_volume(&volume, TEARDOWN_TIMEOUT) {
                     Ok(()) => removed += 1,
                     Err(error) => failures.push(TeardownFailure::new(volume, error.to_string())),
@@ -393,6 +382,17 @@ impl LeaseRuntime for ColimaLeaseRuntime {
                     survivor.name,
                     "container remained present after teardown",
                 ));
+            }
+            if remove_volumes {
+                let remaining_volumes = compose
+                    .list_retained_volumes(TEARDOWN_TIMEOUT)
+                    .map_err(|error| LeaseError::runtime(error.to_string()))?;
+                for survivor in remaining_volumes {
+                    failures.push(TeardownFailure::new(
+                        survivor,
+                        "volume remained present after teardown",
+                    ));
+                }
             }
         }
 
@@ -432,11 +432,19 @@ pub fn release_container_with_runtime(
         .map_err(|error| error.to_string())?;
 
     // Re-read under the profile sweep lock so a concurrent sweeper's cleanup
-    // is observed before tearing down or returning.
+    // or a returning consumer's lease renewal is observed before tearing down.
     let current = account
         .container_status()
         .map_err(|error| error.to_string())?;
-    let Some(lease) = current.into_iter().find(|entry| entry.id == id) else {
+    let Some(lease) = current.iter().find(|entry| entry.id == id).cloned() else {
+        if current
+            .iter()
+            .any(|entry| entry.profile == found.profile && entry.project == found.project)
+        {
+            return Err(format!(
+                "Container lease {id} was renewed by its owner and is now active"
+            ));
+        }
         return Ok(());
     };
     let Some(ending) = lease.ended else {

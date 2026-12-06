@@ -510,4 +510,316 @@ mod tests {
             release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id).is_err()
         );
     }
+
+    #[test]
+    fn container_release_coordinates_with_concurrent_consumer_renewal() {
+        use std::sync::{Arc, Barrier, Mutex};
+        use std::time::Duration;
+
+        use barge_containers::leases::{
+            acquire_container_lease, default_sweep_lock_dir, LeaseAcquireOptions,
+            LeaseAcquireOutcome, LeaseError, LeaseRuntime, ObservedContainer, TeardownOutcome,
+        };
+
+        use crate::work::release_container_with_runtime;
+
+        struct BlockingTeardownRuntime {
+            in_teardown: Arc<Barrier>,
+            allow_finish: Arc<Barrier>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl LeaseRuntime for BlockingTeardownRuntime {
+            fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                Ok(vec!["colima".into()])
+            }
+            fn list_containers(
+                &self,
+                _profile: &str,
+            ) -> Result<Vec<ObservedContainer>, LeaseError> {
+                Ok(Vec::new())
+            }
+            fn teardown_project(
+                &self,
+                _profile: &str,
+                _project: &str,
+                _remove_volumes: bool,
+            ) -> Result<TeardownOutcome, LeaseError> {
+                self.events.lock().unwrap().push("teardown_start");
+                self.in_teardown.wait();
+                self.allow_finish.wait();
+                self.events.lock().unwrap().push("teardown_end");
+                Ok(TeardownOutcome::ok(1))
+            }
+        }
+
+        let fixture = TempDir::new("work-cmd-concurrent-renew").unwrap();
+        let state = fixture.child("state");
+        let checkout = fixture.folder("repo").unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("container-profiles.json"),
+            r#"{"profiles":[{"name":"colima","max":2}]}"#,
+        )
+        .unwrap();
+
+        let account = Barge::open_with(
+            &state,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap();
+        let lock_dir = default_sweep_lock_dir(&state);
+        let request = ContainerLeaseRequest {
+            profile: "colima".into(),
+            project: "effigy".into(),
+            owner: ContainerOwner::Checkout(checkout),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        };
+
+        // Case A: Release holds the per-profile sweep lock during teardown while
+        // the returning consumer tries to renew concurrently. Renewal must wait
+        // until teardown finishes and never run while teardown is in progress.
+        let ContainerLeaseOutcome::Leased(initial) = account.container_lease(&request).unwrap()
+        else {
+            panic!("expected initial lease");
+        };
+        let old_id = initial.id().to_owned();
+        drop(initial);
+
+        let in_teardown = Arc::new(Barrier::new(2));
+        let allow_finish = Arc::new(Barrier::new(2));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let runtime = BlockingTeardownRuntime {
+            in_teardown: Arc::clone(&in_teardown),
+            allow_finish: Arc::clone(&allow_finish),
+            events: Arc::clone(&events),
+        };
+
+        let release_state = state.clone();
+        let release_lock_dir = lock_dir.clone();
+        let release_id = old_id.clone();
+        let release_thread = std::thread::spawn(move || {
+            let acc = Barge::open_with(
+                &release_state,
+                Arc::new(FakeOs::new()),
+                Arc::new(ManualClock::new(1000)),
+            )
+            .unwrap();
+            release_container_with_runtime(&acc, &runtime, &release_lock_dir, &release_id)
+        });
+
+        // Wait until release is inside teardown_project holding the sweep lock.
+        in_teardown.wait();
+
+        let renew_state = state.clone();
+        let renew_lock_dir = lock_dir.clone();
+        let renew_req = request.clone();
+        let renew_events = Arc::clone(&events);
+        let renew_thread = std::thread::spawn(move || {
+            let acc = Barge::open_with(
+                &renew_state,
+                Arc::new(FakeOs::new()),
+                Arc::new(ManualClock::new(1000)),
+            )
+            .unwrap();
+            struct IdleRuntime;
+            impl LeaseRuntime for IdleRuntime {
+                fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                    Ok(vec!["colima".into()])
+                }
+                fn list_containers(&self, _: &str) -> Result<Vec<ObservedContainer>, LeaseError> {
+                    Ok(Vec::new())
+                }
+                fn teardown_project(
+                    &self,
+                    _: &str,
+                    _: &str,
+                    _: bool,
+                ) -> Result<TeardownOutcome, LeaseError> {
+                    Ok(TeardownOutcome::ok(0))
+                }
+            }
+            let opts = LeaseAcquireOptions::new(Duration::from_secs(5), Duration::from_millis(50))
+                .with_lock_dir(renew_lock_dir);
+            let outcome =
+                acquire_container_lease(Some(&acc), &IdleRuntime, &renew_req, &opts).unwrap();
+            renew_events.lock().unwrap().push("renew_acquired");
+            outcome
+        });
+
+        // Let release finish teardown and drop the sweep lock.
+        allow_finish.wait();
+        release_thread.join().unwrap().unwrap();
+        let LeaseAcquireOutcome::Leased(renewed_lease) = renew_thread.join().unwrap() else {
+            panic!("expected fresh lease after release");
+        };
+        assert_ne!(renewed_lease.id(), old_id);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["teardown_start", "teardown_end", "renew_acquired"]
+        );
+        drop(renewed_lease);
+
+        // Case B: Consumer renews the HoldReleased lease first; a stale release
+        // for the old ID must see the renewal under the lock and skip teardown.
+        let stale_id = account.container_status().unwrap()[0].id.clone();
+        struct NoopRuntime {
+            teardowns: Mutex<usize>,
+        }
+        impl LeaseRuntime for NoopRuntime {
+            fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                Ok(vec!["colima".into()])
+            }
+            fn list_containers(&self, _: &str) -> Result<Vec<ObservedContainer>, LeaseError> {
+                Ok(Vec::new())
+            }
+            fn teardown_project(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<TeardownOutcome, LeaseError> {
+                *self.teardowns.lock().unwrap() += 1;
+                Ok(TeardownOutcome::ok(0))
+            }
+        }
+        let noop = NoopRuntime {
+            teardowns: Mutex::new(0),
+        };
+        let opts = LeaseAcquireOptions::new(Duration::from_secs(1), Duration::from_millis(50))
+            .with_lock_dir(lock_dir.clone());
+        let LeaseAcquireOutcome::Leased(live_again) =
+            acquire_container_lease(Some(&account), &noop, &request, &opts).unwrap()
+        else {
+            panic!("expected renewed lease");
+        };
+        let err =
+            release_container_with_runtime(&account, &noop, &lock_dir, &stale_id).unwrap_err();
+        assert!(err.contains("was not found") || err.contains("renewed"));
+        assert_eq!(*noop.teardowns.lock().unwrap(), 0);
+        // Live lease remains untouched.
+        assert_eq!(account.container_status().unwrap().len(), 1);
+        assert_eq!(account.container_status().unwrap()[0].id, live_again.id());
+        drop(live_again);
+    }
+
+    #[test]
+    fn container_release_retries_volume_cleanup_after_containers_are_removed() {
+        use std::sync::Mutex;
+
+        use barge_containers::leases::{
+            default_sweep_lock_dir, LeaseError, LeaseRuntime, ObservedContainer, TeardownFailure,
+            TeardownOutcome,
+        };
+
+        use crate::work::release_container_with_runtime;
+
+        /// Simulates a project whose container is removed on attempt 1 while its
+        /// volume fails to remove, then on attempt 2 (with 0 containers left)
+        /// independently discovers and removes the remaining volume.
+        struct StatefulVolumeRuntime {
+            containers: Mutex<Vec<String>>,
+            volumes: Mutex<Vec<String>>,
+            fail_first_volume_rm: Mutex<bool>,
+        }
+
+        impl LeaseRuntime for StatefulVolumeRuntime {
+            fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                Ok(vec!["colima".into()])
+            }
+            fn list_containers(
+                &self,
+                _profile: &str,
+            ) -> Result<Vec<ObservedContainer>, LeaseError> {
+                Ok(Vec::new())
+            }
+            fn teardown_project(
+                &self,
+                _profile: &str,
+                _project: &str,
+                remove_volumes: bool,
+            ) -> Result<TeardownOutcome, LeaseError> {
+                let mut removed = 0;
+                let mut containers = self.containers.lock().unwrap();
+                removed += containers.len();
+                containers.clear();
+                drop(containers);
+
+                if remove_volumes {
+                    let mut fail_once = self.fail_first_volume_rm.lock().unwrap();
+                    let mut volumes = self.volumes.lock().unwrap();
+                    if !volumes.is_empty() {
+                        if *fail_once {
+                            *fail_once = false;
+                            return Ok(TeardownOutcome::with_failures(
+                                removed,
+                                vec![TeardownFailure::new(
+                                    volumes[0].clone(),
+                                    "volume busy on first attempt",
+                                )],
+                            ));
+                        }
+                        removed += volumes.len();
+                        volumes.clear();
+                    }
+                }
+                Ok(TeardownOutcome::ok(removed))
+            }
+        }
+
+        let fixture = TempDir::new("work-cmd-vol-retry").unwrap();
+        let state = fixture.child("state");
+        let checkout = fixture.folder("gone-repo").unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("container-profiles.json"),
+            r#"{"profiles":[{"name":"colima","max":2}]}"#,
+        )
+        .unwrap();
+
+        let account = Barge::open_with(
+            &state,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap();
+        let lock_dir = default_sweep_lock_dir(&state);
+        let request = ContainerLeaseRequest {
+            profile: "colima".into(),
+            project: "vol-proj".into(),
+            owner: ContainerOwner::Checkout(checkout.clone()),
+            class: ContainerClass::Worker,
+            hold: false,
+            wait: None,
+        };
+        let ContainerLeaseOutcome::Leased(lease) = account.container_lease(&request).unwrap()
+        else {
+            panic!("expected lease");
+        };
+        let lease_id = lease.id().to_owned();
+        drop(lease);
+        std::fs::remove_dir_all(&checkout).unwrap();
+
+        let runtime = StatefulVolumeRuntime {
+            containers: Mutex::new(vec!["vol-proj-db-1".into()]),
+            volumes: Mutex::new(vec!["vol-proj_pgdata".into()]),
+            fail_first_volume_rm: Mutex::new(true),
+        };
+
+        // Attempt 1: container is removed, volume removal fails -> reservation retained.
+        let err =
+            release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
+        assert!(err.contains("volume busy on first attempt"));
+        assert!(runtime.containers.lock().unwrap().is_empty());
+        assert_eq!(runtime.volumes.lock().unwrap().len(), 1);
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // Attempt 2: 0 containers remain, volume is rediscovered and removed -> reservation returned.
+        release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap();
+        assert!(runtime.volumes.lock().unwrap().is_empty());
+        assert!(account.container_status().unwrap().is_empty());
+    }
 }

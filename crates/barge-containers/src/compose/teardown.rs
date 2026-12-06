@@ -187,6 +187,60 @@ impl Compose {
         self.remove_owned_container(&container, grace_secs, budget)
     }
 
+    /// List retained named volumes owned by this Compose project, independently
+    /// of whether any containers are currently present.
+    pub fn list_retained_volumes(&self, timeout: Duration) -> Result<Vec<String>, Error> {
+        const OP: &str = "list retained Compose volumes";
+        let budget = Budget::new(timeout, OP)?;
+        let output = checked_output(self.runtime(&["volume", "ls", "--quiet"], budget, OP)?, OP)?;
+        let names = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::InvalidOutput("invalid Compose volume listing"))?;
+        let mut owned = BTreeSet::new();
+        for listed in names.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            validate_name(listed)
+                .map_err(|_| Error::InvalidOutput("invalid Compose volume name in listing"))?;
+            let inspect = self
+                .runtime(&["volume", "inspect", listed], budget, OP)?
+                .output()?;
+            if !inspect.status.success() {
+                continue;
+            }
+            let Ok(rows) = serde_json::from_slice::<Vec<Volume>>(&inspect.stdout) else {
+                continue;
+            };
+            let [row] = rows.as_slice() else {
+                continue;
+            };
+            if row.name != listed {
+                continue;
+            }
+            let Some(labels) = row.labels.as_ref() else {
+                continue;
+            };
+            if self.require_owned(labels).is_err() {
+                continue;
+            }
+            if self.is_nerdctl()
+                && self
+                    .spec
+                    .ownership_labels
+                    .keys()
+                    .all(|key| key == COMPOSE_PROJECT_LABEL)
+                && labels
+                    .get("com.docker.compose.volume")
+                    .is_none_or(String::is_empty)
+                && !listed
+                    .strip_prefix(&self.spec.project)
+                    .and_then(|rest| rest.strip_prefix(['-', '_']))
+                    .is_some_and(|suffix| !suffix.is_empty())
+            {
+                continue;
+            }
+            owned.insert(listed.to_owned());
+        }
+        Ok(owned.into_iter().collect())
+    }
+
     /// Remove an explicitly named retained volume after inspecting its project
     /// and caller labels. The engine may refuse a volume that is in use.
     /// Serialize volume creation and removal with other project writers.

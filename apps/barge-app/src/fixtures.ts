@@ -526,3 +526,10 @@ if (params.has("menu")) {
     150,
   );
 }
+if (params.has("release")) {
+  setTimeout(() => {
+    [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((node) => node.textContent?.trim() === "Release" && !node.disabled)
+      ?.click();
+  }, 150);
+}
