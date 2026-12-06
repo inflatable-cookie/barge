@@ -441,7 +441,9 @@
   description={confirm?.kind === "stop-service"
     ? "This stops the running service and closes any active tunnels."
     : confirm?.kind === "release-container"
-      ? `This removes the ended reservation record ${confirm.lease.id} from Barge so its slot can be reused. It does not stop containers itself — make sure the stack is already stopped.`
+      ? confirm.lease.remove_volumes
+        ? `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project}, including its volumes, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
+        : `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
       : ""}
   confirmLabel={confirm?.kind === "stop-service" ? "Stop" : "Release"}
   tone="danger"

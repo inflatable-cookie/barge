@@ -345,11 +345,14 @@ describe("Work view", () => {
     await waitFor(() => expect(api.stopService).toHaveBeenCalledWith("linux-pc", "svc-1"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
 
-    // Release ended container lease with confirmation explaining the effect
+    // Release ended container lease with confirmation explaining coordinated teardown
     await fireEvent.click(releaseButtons[1]!);
     const releaseDialog = await screen.findByRole("alertdialog");
     expect(releaseDialog).toHaveTextContent("Release colima / effigy?");
-    expect(releaseDialog).toHaveTextContent("does not stop containers itself");
+    expect(releaseDialog).toHaveTextContent("tears down the ended stack");
+    expect(releaseDialog).toHaveTextContent(
+      "If teardown fails or the profile is stopped, the reservation is kept.",
+    );
     await fireEvent.click(within(releaseDialog).getByRole("button", { name: "Release" }));
     await waitFor(() => expect(api.releaseContainer).toHaveBeenCalledWith("ctr-1"));
   });

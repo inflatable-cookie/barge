@@ -321,7 +321,60 @@ mod tests {
     }
 
     #[test]
-    fn container_release_refuses_active_lease_and_releases_ended_lease() {
+    fn container_release_enforces_teardown_and_retains_lease_on_failure_or_active_stack() {
+        use std::sync::Mutex;
+
+        use barge_containers::leases::{
+            default_sweep_lock_dir, LeaseError, LeaseRuntime, ObservedContainer, TeardownFailure,
+            TeardownOutcome,
+        };
+
+        use crate::work::release_container_with_runtime;
+
+        enum TeardownBehavior {
+            Ok,
+            PartialFailure,
+            Error,
+        }
+
+        struct FakeRuntime {
+            running: Vec<String>,
+            behavior: TeardownBehavior,
+            calls: Mutex<Vec<(String, String, bool)>>,
+        }
+
+        impl LeaseRuntime for FakeRuntime {
+            fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+                Ok(self.running.clone())
+            }
+            fn list_containers(
+                &self,
+                _profile: &str,
+            ) -> Result<Vec<ObservedContainer>, LeaseError> {
+                Ok(Vec::new())
+            }
+            fn teardown_project(
+                &self,
+                profile: &str,
+                project: &str,
+                remove_volumes: bool,
+            ) -> Result<TeardownOutcome, LeaseError> {
+                self.calls.lock().unwrap().push((
+                    profile.to_owned(),
+                    project.to_owned(),
+                    remove_volumes,
+                ));
+                match self.behavior {
+                    TeardownBehavior::Ok => Ok(TeardownOutcome::ok(1)),
+                    TeardownBehavior::PartialFailure => Ok(TeardownOutcome::with_failures(
+                        0,
+                        vec![TeardownFailure::new("web-1", "container still running")],
+                    )),
+                    TeardownBehavior::Error => Err(LeaseError::runtime("nerdctl timed out")),
+                }
+            }
+        }
+
         let fixture = TempDir::new("work-cmd-container").unwrap();
         let state = fixture.child("state");
         let checkout = fixture.folder("repo").unwrap();
@@ -338,10 +391,11 @@ mod tests {
             Arc::new(ManualClock::new(1000)),
         )
         .unwrap();
+        let lock_dir = default_sweep_lock_dir(&state);
         let request = ContainerLeaseRequest {
             profile: "colima".into(),
             project: "effigy".into(),
-            owner: ContainerOwner::Checkout(checkout),
+            owner: ContainerOwner::Checkout(checkout.clone()),
             class: ContainerClass::Worker,
             hold: true,
             wait: None,
@@ -352,21 +406,108 @@ mod tests {
         };
         let lease_id = lease.id().to_owned();
 
-        // Active lease must be refused and kept intact.
-        let refusal = release_container(&account, &lease_id).unwrap_err();
+        // 1. Active lease must be refused without touching the runtime.
+        let runtime_ok = FakeRuntime {
+            running: vec!["colima".into()],
+            behavior: TeardownBehavior::Ok,
+            calls: Mutex::new(Vec::new()),
+        };
+        let refusal = release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id)
+            .unwrap_err();
         assert!(refusal.contains("still running"), "unexpected: {refusal}");
+        assert!(runtime_ok.calls.lock().unwrap().is_empty());
         assert_eq!(account.container_status().unwrap().len(), 1);
 
-        // Once the hold is dropped, the lease is ended and can be released.
+        // Drop the hold: lease is now ended (HoldReleased, remove_volumes = false),
+        // representing a worker that lost its hold while its stack may still be running.
         drop(lease);
-        let status = account.container_status().unwrap();
-        assert_eq!(status.len(), 1);
-        assert!(status[0].ended.is_some());
+        assert!(account.container_status().unwrap()[0].ended.is_some());
 
-        release_container(&account, &lease_id).unwrap();
+        // 2. Stopped profile refuses release and retains the reservation.
+        let runtime_stopped = FakeRuntime {
+            running: Vec::new(),
+            behavior: TeardownBehavior::Ok,
+            calls: Mutex::new(Vec::new()),
+        };
+        let stopped_err =
+            release_container_with_runtime(&account, &runtime_stopped, &lock_dir, &lease_id)
+                .unwrap_err();
+        assert!(
+            stopped_err.contains("not running"),
+            "unexpected: {stopped_err}"
+        );
+        assert!(runtime_stopped.calls.lock().unwrap().is_empty());
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // 3. Teardown partial failure retains the reservation.
+        let runtime_partial = FakeRuntime {
+            running: vec!["colima".into()],
+            behavior: TeardownBehavior::PartialFailure,
+            calls: Mutex::new(Vec::new()),
+        };
+        let partial_err =
+            release_container_with_runtime(&account, &runtime_partial, &lock_dir, &lease_id)
+                .unwrap_err();
+        assert!(partial_err.contains("container still running"));
+        assert_eq!(
+            *runtime_partial.calls.lock().unwrap(),
+            vec![("colima".into(), "effigy".into(), false)]
+        );
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // 4. Teardown runtime error also retains the reservation.
+        let runtime_err = FakeRuntime {
+            running: vec!["colima".into()],
+            behavior: TeardownBehavior::Error,
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = release_container_with_runtime(&account, &runtime_err, &lock_dir, &lease_id)
+            .unwrap_err();
+        assert!(err.contains("nerdctl timed out"));
+        assert_eq!(account.container_status().unwrap().len(), 1);
+
+        // 5. Clean teardown removes the stack with remove_volumes = false and returns the lease.
+        release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id).unwrap();
+        assert_eq!(
+            *runtime_ok.calls.lock().unwrap(),
+            vec![("colima".into(), "effigy".into(), false)]
+        );
         assert!(account.container_status().unwrap().is_empty());
 
-        // Unknown lease returns an error.
-        assert!(release_container(&account, &lease_id).is_err());
+        // 6. OwnerEnded lease passes remove_volumes = true to teardown before returning.
+        let owner_checkout = fixture.folder("gone-repo").unwrap();
+        let owner_request = ContainerLeaseRequest {
+            profile: "colima".into(),
+            project: "gone-proj".into(),
+            owner: ContainerOwner::Checkout(owner_checkout.clone()),
+            class: ContainerClass::Worker,
+            hold: false,
+            wait: None,
+        };
+        let ContainerLeaseOutcome::Leased(owner_lease) =
+            account.container_lease(&owner_request).unwrap()
+        else {
+            panic!("expected owner lease");
+        };
+        let owner_id = owner_lease.id().to_owned();
+        drop(owner_lease);
+        std::fs::remove_dir_all(&owner_checkout).unwrap();
+
+        let runtime_owner = FakeRuntime {
+            running: vec!["colima".into()],
+            behavior: TeardownBehavior::Ok,
+            calls: Mutex::new(Vec::new()),
+        };
+        release_container_with_runtime(&account, &runtime_owner, &lock_dir, &owner_id).unwrap();
+        assert_eq!(
+            *runtime_owner.calls.lock().unwrap(),
+            vec![("colima".into(), "gone-proj".into(), true)]
+        );
+        assert!(account.container_status().unwrap().is_empty());
+
+        // 7. Unknown lease returns an error.
+        assert!(
+            release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id).is_err()
+        );
     }
 }

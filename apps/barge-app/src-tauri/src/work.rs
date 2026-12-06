@@ -1,13 +1,26 @@
 //! Work projection and safe actions: active remote runs, service runs, and
 //! container leases.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::time::Duration;
 
 use barge::container::{ContainerClass, ContainerEndReason, ContainerOwner};
 use barge::run::{MachineEndReason, RunOwner};
 use barge::Barge;
+use barge_containers::colima::Colima;
+use barge_containers::compose::{Compose, ComposeSpec, PsScope};
+use barge_containers::leases::{
+    acquire_profile_sweep_lock, default_sweep_lock_dir, LeaseError, LeaseRuntime,
+    ObservedContainer, SweepLockMode, TeardownFailure, TeardownOutcome,
+};
+use barge_containers::parse::InspectMode;
+use barge_containers::Nerdctl;
 use barge_machine::{DaemonClient, MachineLink, Registry, ServicePhase, ServiceStatus};
 use serde::Serialize;
+
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+const STOP_GRACE_SECS: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RemoteRunView {
@@ -286,25 +299,188 @@ pub fn renew_service(registry: &Registry, machine: &str, id: &str) -> Result<(),
         .map_err(|error| error.to_string())
 }
 
-/// Release an ended container lease in the local Barge account.
+/// Colima-backed container runtime used by the desktop app to coordinate
+/// stack teardown before returning an ended container lease.
+#[derive(Debug, Default)]
+pub struct ColimaLeaseRuntime;
+
+fn host_colima() -> Result<Colima, LeaseError> {
+    let home = std::env::var_os("COLIMA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".colima"))
+        })
+        .ok_or_else(|| LeaseError::runtime("cannot determine Colima home directory"))?;
+    Ok(Colima::new(home, "containerd"))
+}
+
+impl LeaseRuntime for ColimaLeaseRuntime {
+    fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
+        host_colima()?
+            .running_nerdctl_profiles()
+            .map_err(|error| LeaseError::runtime(error.to_string()))
+    }
+
+    fn list_containers(&self, _profile: &str) -> Result<Vec<ObservedContainer>, LeaseError> {
+        Ok(Vec::new())
+    }
+
+    fn teardown_project(
+        &self,
+        profile: &str,
+        project: &str,
+        remove_volumes: bool,
+    ) -> Result<TeardownOutcome, LeaseError> {
+        let nerdctl = Nerdctl::colima(host_colima()?, profile)
+            .map_err(|error| LeaseError::runtime(error.to_string()))?;
+        let compose = Compose::new(ComposeSpec::new(nerdctl.clone(), project, Vec::new()))
+            .map_err(|error| LeaseError::runtime(error.to_string()))?;
+        let containers = compose
+            .ps(PsScope::All, TEARDOWN_TIMEOUT)
+            .map_err(|error| LeaseError::runtime(error.to_string()))?;
+
+        let mut volume_names = BTreeSet::new();
+        if remove_volumes && !containers.is_empty() {
+            let ids: Vec<&str> = containers.iter().map(|c| c.id.as_str()).collect();
+            let inspected = nerdctl
+                .inspect_many(&ids, InspectMode::AllowNerdctlNeverStarted)
+                .map_err(|error| LeaseError::runtime(error.to_string()))?;
+            for entry in inspected {
+                for mount in entry.mounts {
+                    if mount.mount_type.as_deref() == Some("volume") {
+                        if let Some(name) = mount.name.filter(|name| !name.is_empty()) {
+                            volume_names.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for container in &containers {
+            match compose.remove_retained_container(
+                &container.id,
+                STOP_GRACE_SECS,
+                TEARDOWN_TIMEOUT,
+            ) {
+                Ok(()) => removed += 1,
+                Err(error) => failures.push(TeardownFailure::new(
+                    container.name.clone(),
+                    error.to_string(),
+                )),
+            }
+        }
+
+        if remove_volumes && failures.is_empty() {
+            for volume in volume_names {
+                match compose.remove_retained_volume(&volume, TEARDOWN_TIMEOUT) {
+                    Ok(()) => removed += 1,
+                    Err(error) => failures.push(TeardownFailure::new(volume, error.to_string())),
+                }
+            }
+        }
+
+        if failures.is_empty() {
+            let remaining = compose
+                .ps(PsScope::All, TEARDOWN_TIMEOUT)
+                .map_err(|error| LeaseError::runtime(error.to_string()))?;
+            for survivor in remaining {
+                failures.push(TeardownFailure::new(
+                    survivor.name,
+                    "container remained present after teardown",
+                ));
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(TeardownOutcome::ok(removed))
+        } else {
+            Ok(TeardownOutcome::with_failures(removed, failures))
+        }
+    }
+}
+
+/// Tear down an ended container lease's stack under the per-profile sweep lock,
+/// following its recorded `remove_volumes` policy, and return the reservation
+/// only when teardown completes cleanly.
 ///
-/// Refuses active leases because `Barge::container_return` deletes the
-/// reservation record without stopping the consumer's running stack.
-pub fn release_container(account: &Barge, id: &str) -> Result<(), String> {
-    let leases = account
+/// Active leases, stopped profiles, and failed teardowns all keep the
+/// reservation intact so capacity is never reassigned while containers remain.
+pub fn release_container_with_runtime(
+    account: &Barge,
+    runtime: &dyn LeaseRuntime,
+    lock_dir: &Path,
+    id: &str,
+) -> Result<(), String> {
+    let initial = account
         .container_status()
         .map_err(|error| error.to_string())?;
-    let Some(lease) = leases.into_iter().find(|entry| entry.id == id) else {
+    let Some(found) = initial.into_iter().find(|entry| entry.id == id) else {
         return Err(format!("Container lease {id} was not found"));
     };
-    if lease.ended.is_none() {
+    if found.ended.is_none() {
         return Err(format!(
             "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
         ));
     }
+
+    let _lock = acquire_profile_sweep_lock(lock_dir, &found.profile, SweepLockMode::Blocking)
+        .map_err(|error| error.to_string())?;
+
+    // Re-read under the profile sweep lock so a concurrent sweeper's cleanup
+    // is observed before tearing down or returning.
+    let current = account
+        .container_status()
+        .map_err(|error| error.to_string())?;
+    let Some(lease) = current.into_iter().find(|entry| entry.id == id) else {
+        return Ok(());
+    };
+    let Some(ending) = lease.ended else {
+        return Err(format!(
+            "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
+        ));
+    };
+
+    let running = runtime
+        .running_profiles()
+        .map_err(|error| format!("Could not check running container profiles: {error}"))?;
+    if !running.iter().any(|profile| profile == &lease.profile) {
+        return Err(format!(
+            "Cannot release container lease {id}: profile {} is not running, so its stack cannot be verified or torn down",
+            lease.profile
+        ));
+    }
+
+    let outcome = runtime
+        .teardown_project(&lease.profile, &lease.project, ending.remove_volumes)
+        .map_err(|error| {
+            format!(
+                "Could not tear down stack {} / {} (reservation kept): {error}",
+                lease.profile, lease.project
+            )
+        })?;
+    if !outcome.is_ok() {
+        return Err(format!(
+            "Could not tear down stack {} / {} (reservation kept): {}",
+            lease.profile,
+            lease.project,
+            outcome.failure_summary()
+        ));
+    }
+
     account
         .container_return(id)
         .map_err(|error| error.to_string())
+}
+
+/// Release an ended container lease using the host Colima runtime.
+pub fn release_container(account: &Barge, id: &str) -> Result<(), String> {
+    let lock_dir = default_sweep_lock_dir(account.state_dir());
+    release_container_with_runtime(account, &ColimaLeaseRuntime, &lock_dir, id)
 }
 
 /// Lightweight work state for the menu bar, preserving errors instead of

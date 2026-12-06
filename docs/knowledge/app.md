@@ -263,8 +263,11 @@ placeholder:
   state, with **Copy URL** (when forwarded via the gateway), **Renew**, and
   **Stop** (confirmed).
 - **Container leases:** profile, project, class, owner and state, with
-  **Release** (confirmed) for ended leases; active leases cannot be released
-  until the owning stack stops.
+  **Release** (confirmed) for ended leases. Release coordinates under the
+  profile's sweep lock, tears down the ended stack through `barge-containers`
+  following the lease's recorded `remove_volumes` policy, and returns the
+  reservation only when teardown succeeds; active leases, stopped profiles, and
+  failed teardowns keep the reservation intact.
 
 ### Network
 
@@ -318,12 +321,13 @@ Agent control, app updates, applying prune, and machine metrics beyond power sta
 Svelte + Poodle (renderer)
         │  typed Tauri commands, registered by qualified path
 Tauri Rust host (apps/barge-app/src-tauri)
-  ├── barge          storage, runs, container leases: read-only opener for
-  │                  reads; a writable open only inside an explicit action
-  ├── barge-machine  registry, Wake-on-LAN, barged client, service actions
-  ├── barge-gateway  gateway control client and read-only resolver verification
-  └── Longhorn       config, settings, notifications, operation,
-                     credential keyring
+  ├── barge             storage, runs, container leases: read-only opener for
+  │                     reads; a writable open only inside an explicit action
+  ├── barge-containers  coordinated stack teardown for ended container lease release
+  ├── barge-machine     registry, Wake-on-LAN, barged client, service actions
+  ├── barge-gateway     gateway control client and read-only resolver verification
+  └── Longhorn          config, settings, notifications, operation,
+                        credential keyring
 ```
 
 - **Library, not CLI:** the Rust side calls `barge`, `barge-machine` and
