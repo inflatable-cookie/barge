@@ -404,6 +404,7 @@ impl Barge {
                 repository: resolved.repository.clone(),
                 project: resolved.project.clone(),
                 file: LOCAL_FILE.to_string(),
+                extra: crate::Extra::new(),
             },
             applied: Applied {
                 value: resolved.rendered.scratch.clone(),
@@ -411,7 +412,7 @@ impl Barge {
                 identity: None,
                 extra: crate::Extra::new(),
             },
-            prior: Prior::InPlace,
+            prior: Prior::in_place(),
             extra: crate::Extra::new(),
         };
         let mut records = bindings::read(&self.core)?;
@@ -428,7 +429,7 @@ impl Barge {
                 return Ok(())
             }
             Some(existing) => {
-                fresh.extra = existing.extra.clone();
+                fresh.keep_unknown_from(existing);
                 *existing = fresh;
             }
             None => records.push(fresh),

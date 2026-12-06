@@ -76,18 +76,43 @@ impl BindingKind {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RecordedVolume {
     /// The destination was on the registered volume with this UUID.
-    Registered { uuid: String },
+    Registered {
+        uuid: String,
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
     /// The destination was off every registered volume's filesystem, so only its
     /// device and inode identify it.
-    Unregistered,
+    Unregistered {
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
 }
 
 impl RecordedVolume {
+    /// A destination that was off every registered volume's filesystem.
+    pub fn unregistered() -> Self {
+        Self::Unregistered {
+            extra: crate::Extra::new(),
+        }
+    }
+
     /// The registered volume's UUID, when the destination was on one.
     pub(crate) fn uuid(&self) -> Option<&str> {
         match self {
-            Self::Registered { uuid } => Some(uuid),
-            Self::Unregistered => None,
+            Self::Registered { uuid, .. } => Some(uuid),
+            Self::Unregistered { .. } => None,
+        }
+    }
+
+    /// Keep the fields a newer writer added to the same variant.
+    fn keep_unknown_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (Self::Registered { extra, .. }, Self::Registered { extra: old, .. })
+            | (Self::Unregistered { extra }, Self::Unregistered { extra: old }) => {
+                *extra = old.clone();
+            }
+            _ => {}
         }
     }
 }
@@ -106,6 +131,8 @@ pub enum BindingTarget {
         /// identity was captured.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<RecordedVolume>,
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
     },
     Workflow {
         repository: PathBuf,
@@ -114,7 +141,35 @@ pub enum BindingTarget {
         /// written before this field existed named the committed `AGENTS.md`.
         #[serde(default = "legacy_workflow_file")]
         file: String,
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
     },
+}
+
+impl BindingTarget {
+    /// Keep the fields a newer writer added to the same variant of this target.
+    /// A replacement that changes the variant has no field to carry.
+    fn keep_unknown_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (
+                Self::Link { extra, volume, .. },
+                Self::Link {
+                    extra: old,
+                    volume: old_volume,
+                    ..
+                },
+            ) => {
+                *extra = old.clone();
+                if let (Some(volume), Some(old_volume)) = (volume, old_volume) {
+                    volume.keep_unknown_from(old_volume);
+                }
+            }
+            (Self::Workflow { extra, .. }, Self::Workflow { extra: old, .. }) => {
+                *extra = old.clone();
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The file a workflow record names when it predates the `file` field.
@@ -133,10 +188,13 @@ pub enum EntryKind {
 /// The filesystem identity of a link's destination: the device and inode Barge
 /// pointed the link at. A record kept before identities were captured has none,
 /// and is then compared by path alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryIdentity {
     pub dev: u64,
     pub ino: u64,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
 }
 
 /// What was at the target before Barge applied the link. Undo restores it.
@@ -144,23 +202,69 @@ pub struct EntryIdentity {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Prior {
     /// Nothing was there; undo removes the link.
-    Absent,
+    Absent {
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
     /// A symlink with this exact target was there; undo recreates it.
-    Link { destination: PathBuf },
+    Link {
+        destination: PathBuf,
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
     /// A real directory or file was there; it was renamed aside and undo renames
     /// it back.
-    Preserved { path: PathBuf, entry: EntryKind },
+    Preserved {
+        path: PathBuf,
+        entry: EntryKind,
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
     /// The file was merged into in place, as a workflow block is, so the record
     /// keeps no earlier copy. Undo refuses it.
-    InPlace,
+    InPlace {
+        #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+        extra: crate::Extra,
+    },
+}
+
+impl Prior {
+    /// Nothing was there.
+    pub fn absent() -> Self {
+        Self::Absent {
+            extra: crate::Extra::new(),
+        }
+    }
+
+    /// The entry was merged into in place, as a workflow block is.
+    pub fn in_place() -> Self {
+        Self::InPlace {
+            extra: crate::Extra::new(),
+        }
+    }
+
+    /// Keep the fields a newer writer added to the same variant.
+    fn keep_unknown_from(&mut self, existing: &Self) {
+        match (self, existing) {
+            (Self::Absent { extra }, Self::Absent { extra: old })
+            | (Self::Link { extra, .. }, Self::Link { extra: old, .. })
+            | (Self::Preserved { extra, .. }, Self::Preserved { extra: old, .. })
+            | (Self::InPlace { extra }, Self::InPlace { extra: old }) => {
+                *extra = old.clone();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl fmt::Display for Prior {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Absent => formatter.write_str("absent"),
-            Self::Link { destination } => write!(formatter, "a link to {}", destination.display()),
-            Self::Preserved { path, entry } => write!(
+            Self::Absent { .. } => formatter.write_str("absent"),
+            Self::Link { destination, .. } => {
+                write!(formatter, "a link to {}", destination.display())
+            }
+            Self::Preserved { path, entry, .. } => write!(
                 formatter,
                 "a preserved {} at {}",
                 match entry {
@@ -169,7 +273,7 @@ impl fmt::Display for Prior {
                 },
                 path.display()
             ),
-            Self::InPlace => formatter.write_str("edited in place"),
+            Self::InPlace { .. } => formatter.write_str("edited in place"),
         }
     }
 }
@@ -226,6 +330,24 @@ impl BindingRecord {
             BindingTarget::Link { volume, .. } => volume.as_ref(),
             BindingTarget::Workflow { .. } => None,
         }
+    }
+
+    /// Keep the fields a newer writer put in this record and in the parts of it
+    /// this build understands, before replacing the record's own fields.
+    ///
+    /// A rewrite of a record it already has (`init` refreshing a workflow block)
+    /// runs in an older build too, and must not drop what a newer one stored.
+    pub(crate) fn keep_unknown_from(&mut self, existing: &Self) {
+        self.extra = existing.extra.clone();
+        self.applied.extra = existing.applied.extra.clone();
+        if let (Some(identity), Some(old)) = (
+            self.applied.identity.as_mut(),
+            existing.applied.identity.as_ref(),
+        ) {
+            identity.extra = old.extra.clone();
+        }
+        self.target.keep_unknown_from(&existing.target);
+        self.prior.keep_unknown_from(&existing.prior);
     }
 }
 
@@ -485,6 +607,7 @@ impl Bindings {
             target: BindingTarget::Link {
                 path: binding.link.clone(),
                 volume: Some(volume),
+                extra: crate::Extra::new(),
             },
             applied: Applied {
                 value: destination,
@@ -613,6 +736,7 @@ impl Bindings {
             target: BindingTarget::Link {
                 path: binding.link.clone(),
                 volume: Some(self.volume_for(binding.class, &resolved)?),
+                extra: crate::Extra::new(),
             },
             applied: Applied {
                 value: resolved.clone(),
@@ -620,7 +744,10 @@ impl Bindings {
                 identity: Some(entry_identity(&resolved)?),
                 extra: crate::Extra::new(),
             },
-            prior: Prior::Link { destination },
+            prior: Prior::Link {
+                destination,
+                extra: crate::Extra::new(),
+            },
             extra: crate::Extra::new(),
         };
         records.push(record.clone());
@@ -666,7 +793,7 @@ impl Bindings {
                 let resolved = fs::canonicalize(&link).ok();
                 let still_ours = resolved.as_deref() == Some(record.applied.value.as_path())
                     || destination == record.applied.value
-                    || matches!(&record.prior, Prior::Link { destination: prior } if prior == &destination);
+                    || matches!(&record.prior, Prior::Link { destination: prior, .. } if prior == &destination);
                 if !still_ours {
                     return Err(Error::refused(format!(
                         "the link at {} now points at {}, not the applied {}; refusing to undo it",
@@ -756,8 +883,11 @@ impl Bindings {
         let (volume, _) = self.class_place(class)?;
         let spec = volume.spec();
         Ok(match volume_uuid_of(&spec.mount, &spec.uuid, destination) {
-            Some(uuid) => RecordedVolume::Registered { uuid },
-            None => RecordedVolume::Unregistered,
+            Some(uuid) => RecordedVolume::Registered {
+                uuid,
+                extra: crate::Extra::new(),
+            },
+            None => RecordedVolume::unregistered(),
         })
     }
 
@@ -852,17 +982,20 @@ fn failed_undo(error: Error, reapplied: Result<()>) -> Error {
 /// renamed to.
 fn prior_for(link: &Path, observed: &Observed) -> Result<Prior> {
     Ok(match observed {
-        Observed::Absent => Prior::Absent,
+        Observed::Absent => Prior::absent(),
         Observed::Link { destination } => Prior::Link {
             destination: destination.clone(),
+            extra: crate::Extra::new(),
         },
         Observed::Directory { .. } => Prior::Preserved {
             path: preserved_path(link)?,
             entry: EntryKind::Directory,
+            extra: crate::Extra::new(),
         },
         Observed::File { .. } => Prior::Preserved {
             path: preserved_path(link)?,
             entry: EntryKind::File,
+            extra: crate::Extra::new(),
         },
     })
 }
@@ -870,11 +1003,11 @@ fn prior_for(link: &Path, observed: &Observed) -> Result<Prior> {
 /// Move the observed entry out of the way so the link can be created.
 fn make_way(link: &Path, prior: &Prior) -> Result<()> {
     match prior {
-        Prior::Absent => Ok(()),
+        Prior::Absent { .. } => Ok(()),
         Prior::Link { .. } => remove_link(link),
         Prior::Preserved { path, .. } => crate::os::rename_no_replace(link, path)
             .map_err(|source| Error::io("cannot preserve the entry at", link, &source)),
-        Prior::InPlace => Err(Error::refused(
+        Prior::InPlace { .. } => Err(Error::refused(
             "an in-place change has no entry to move aside",
         )),
     }
@@ -883,8 +1016,8 @@ fn make_way(link: &Path, prior: &Prior) -> Result<()> {
 /// Restore the prior state after the link has been removed.
 fn restore_prior(link: &Path, prior: &Prior) -> Result<()> {
     match prior {
-        Prior::Absent => Ok(()),
-        Prior::Link { destination } => symlink(destination, link)
+        Prior::Absent { .. } => Ok(()),
+        Prior::Link { destination, .. } => symlink(destination, link)
             .map_err(|source| Error::io("cannot restore the prior link at", link, &source)),
         Prior::Preserved { path, .. } => {
             match fs::symlink_metadata(path) {
@@ -900,7 +1033,7 @@ fn restore_prior(link: &Path, prior: &Prior) -> Result<()> {
             crate::os::rename_no_replace(path, link)
                 .map_err(|source| Error::io("cannot restore the preserved entry to", link, &source))
         }
-        Prior::InPlace => Err(Error::refused(
+        Prior::InPlace { .. } => Err(Error::refused(
             "an in-place change has no earlier entry to restore",
         )),
     }
@@ -1036,6 +1169,7 @@ pub(crate) fn entry_identity(path: &Path) -> Result<EntryIdentity> {
     Ok(EntryIdentity {
         dev: metadata.dev(),
         ino: metadata.ino(),
+        extra: crate::Extra::new(),
     })
 }
 
@@ -1066,7 +1200,7 @@ pub(crate) fn same_entry(
     live_volume: Option<&str>,
 ) -> bool {
     match (recorded_volume, live_volume) {
-        (Some(RecordedVolume::Registered { uuid }), Some(live)) => {
+        (Some(RecordedVolume::Registered { uuid, .. }), Some(live)) => {
             uuid.eq_ignore_ascii_case(live) && recorded.ino == observed.ino
         }
         (None, Some(_)) => recorded.ino == observed.ino,
@@ -1201,6 +1335,7 @@ pub(crate) fn validate_record(record: &BindingRecord) -> Result<()> {
                 repository,
                 project,
                 file,
+                ..
             },
         ) => {
             if file != crate::workflow::LOCAL_FILE && file != crate::workflow::COMMITTED_FILE {
@@ -1253,8 +1388,8 @@ pub(crate) fn validate_record(record: &BindingRecord) -> Result<()> {
         )));
     }
     match &record.prior {
-        Prior::Absent => {}
-        Prior::Link { destination } => {
+        Prior::Absent { .. } => {}
+        Prior::Link { destination, .. } => {
             if destination.as_os_str().is_empty() {
                 return Err(Error::unknown_state(format!(
                     "binding {} records an empty prior link",
@@ -1271,7 +1406,7 @@ pub(crate) fn validate_record(record: &BindingRecord) -> Result<()> {
                 )));
             }
         }
-        Prior::InPlace => {
+        Prior::InPlace { .. } => {
             if record.kind != BindingKind::Workflow {
                 return Err(Error::unknown_state(format!(
                     "binding {} records an in-place change for a {} binding",
@@ -1318,13 +1453,22 @@ mod identity_tests {
     const OTHER: &str = "99999999-8888-7777-6666-555555555555";
 
     fn id(dev: u64, ino: u64) -> EntryIdentity {
-        EntryIdentity { dev, ino }
+        EntryIdentity {
+            dev,
+            ino,
+            extra: Default::default(),
+        }
     }
 
     fn registered(uuid: &str) -> RecordedVolume {
         RecordedVolume::Registered {
             uuid: uuid.to_string(),
+            extra: Default::default(),
         }
+    }
+
+    fn unregistered() -> RecordedVolume {
+        RecordedVolume::unregistered()
     }
 
     #[test]
@@ -1391,13 +1535,13 @@ mod identity_tests {
         // registered volume under a different device: that is a change.
         assert!(!same_entry(
             id(1, 9),
-            Some(&RecordedVolume::Unregistered),
+            Some(&unregistered()),
             id(2, 9),
             Some(UUID)
         ));
         assert!(same_entry(
             id(1, 9),
-            Some(&RecordedVolume::Unregistered),
+            Some(&unregistered()),
             id(1, 9),
             Some(UUID)
         ));
@@ -1498,6 +1642,7 @@ mod rollback_kind_tests {
         let prior = Prior::Preserved {
             path: preserved.clone(),
             entry: EntryKind::File,
+            extra: Default::default(),
         };
         assert!(make_way(&link, &prior).is_err());
         assert_eq!(std::fs::read(&preserved).unwrap(), b"concurrent");
@@ -1517,6 +1662,7 @@ mod rollback_kind_tests {
         let prior = Prior::Preserved {
             path: preserved.clone(),
             entry: EntryKind::File,
+            extra: Default::default(),
         };
         assert!(restore_prior(&link, &prior).is_err());
         assert_eq!(fs::read_link(&link).unwrap(), temp.child("elsewhere"));

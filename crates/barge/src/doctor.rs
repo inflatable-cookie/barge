@@ -345,12 +345,17 @@ fn binding_report(
 /// here, so its UUID names the destination when the destination sits on its
 /// filesystem.
 fn changed_identity(record: &BindingRecord, volume: &Facts) -> Option<BindingState> {
-    let expected = record.applied.identity?;
+    let expected = record.applied.identity.clone()?;
     let destination = &record.applied.value;
     let observed = entry_identity(destination).ok()?;
     let live_volume = volume_uuid_of(&volume.mount, &volume.uuid, destination);
     let recorded_volume = record.recorded_volume();
-    if same_entry(expected, recorded_volume, observed, live_volume.as_deref()) {
+    if same_entry(
+        expected.clone(),
+        recorded_volume,
+        observed.clone(),
+        live_volume.as_deref(),
+    ) {
         return None;
     }
     Some(BindingState::IdentityChanged {
@@ -370,6 +375,7 @@ fn workflow_state(layout: &Layout, volume: &Facts, record: &BindingRecord) -> Re
         repository,
         project,
         file,
+        ..
     } = &record.target
     else {
         return Ok(BindingState::Drifted {

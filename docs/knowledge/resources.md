@@ -89,8 +89,10 @@ filesystem's normal `ENOSPC` error. Use `scratch sweep --volume <name>`
 to sweep either location directly.
 
 `volume remove <name>` forgets a volume and the area declarations that name it.
-It refuses, naming it, while any root on the volume is held or pinned. A managed
-RAM disk is ejected first under the same rule; a tmpfs mount belongs to the
+It refuses, naming it, while any root on the volume is held or pinned, and while
+the layout still places a class on the volume: a placement naming a forgotten
+volume is drift every later status reports, so the class moves first. A managed
+RAM disk is ejected first under the same root rule; a tmpfs mount belongs to the
 operator and stays attached. Removal forgets the record and never deletes data:
 an idle root's folder stays where it is, unmanaged.
 

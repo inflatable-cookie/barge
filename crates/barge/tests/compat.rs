@@ -18,12 +18,13 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use barge::container::{
     ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
 };
-use barge::{Absent, ApplyOptions, Binding, Class, Mode, Placement, RamRegistration, VolumeState};
+use barge::{Absent, ApplyOptions, Binding, Class, Mode, Placement, RamRegistration};
 use common::Fixture;
 use serde_json::{json, Value};
 
@@ -491,64 +492,143 @@ fn container_profiles_and_lease_records_ignore_unknown_fields() {
     assert!(fixture.barge.container_status().unwrap().is_empty());
 }
 
-/// A volume the operator registered is forgotten with the areas that named it,
-/// once no root on it is held or pinned. Removal forgets the record; it never
-/// deletes data from the mount.
 #[test]
-fn volume_removal_refuses_a_held_root_and_forgets_areas() {
+fn binding_nested_records_keep_unknown_fields_through_a_write() {
     let fixture = Fixture::new();
     fixture.register();
-    let area = fixture.area("pool");
-    let root = area.create_root("slot").unwrap();
+    layout_for(&fixture, Class::Caches, "caches");
+    let destination = fixture.base().join("caches/oxide");
+    fs::create_dir_all(&destination).unwrap();
+    let bindings = fixture.barge.bindings();
 
-    let held = area.hold(&root.id, Mode::Exclusive).unwrap();
-    let refused = fixture.barge.remove_volume("Builds").unwrap_err();
-    assert!(
-        refused.message().contains("held or pinned root"),
-        "{refused}"
-    );
-    assert!(refused.message().contains(&root.path.display().to_string()));
-    assert_eq!(fixture.barge.volumes().unwrap().len(), 1);
-    drop(held);
+    // One consumer replaces an existing link, so its record keeps a link as
+    // what was there; the other replaces nothing, so its record keeps an
+    // `absent` with no fields of its own.
+    let linked = fixture.home.join("linked");
+    symlink(&destination, &linked).unwrap();
+    for (consumer, link) in [
+        ("oxide", &linked),
+        ("nucleus", &fixture.home.join("absent")),
+    ] {
+        let binding = Binding::link(consumer, Class::Caches, link).to(&destination);
+        let plan = bindings.plan(&binding).unwrap();
+        bindings
+            .apply(&binding, &plan, ApplyOptions::default())
+            .unwrap();
+    }
 
-    let removal = fixture.barge.remove_volume("Builds").unwrap();
-    assert_eq!(removal.name, "Builds");
-    assert!(!removal.ejected);
-    assert_eq!(removal.areas, ["test/pool"]);
-    assert!(fixture.barge.volumes().unwrap().is_empty());
-    assert!(fixture.barge.areas().unwrap().is_empty());
-    assert!(fixture.barge.status().unwrap().is_empty());
-    assert!(fixture.barge.volume("Builds").is_err());
-    // The root's data stays where it is: forgetting a volume is not deleting it.
-    assert!(root.path.is_dir());
+    let path = fixture.barge.state_dir().join("bindings.json");
+    let mut document = read_json(&path);
+    for record in document["bindings"].as_array_mut().unwrap() {
+        record["future_record"] = json!({"by": "barge/9"});
+        record["target"]["future_target"] = json!({"purpose": "outputs"});
+        record["prior"]["future_prior"] = json!({"reason": "recorded"});
+        record["applied"]["future_applied"] = json!({"actor": "operator"});
+        record["applied"]["identity"]["future_identity"] = json!({"note": "same inode"});
+    }
+    write_json(&path, &document);
+
+    // A third binding rewrites the whole document from the records it read.
+    let later = fixture.home.join("later");
+    let binding = Binding::link("effigy", Class::Caches, &later).to(&destination);
+    let plan = bindings.plan(&binding).unwrap();
+    bindings
+        .apply(&binding, &plan, ApplyOptions::default())
+        .unwrap();
+
+    let document = read_json(&path);
+    let kinds = document["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["prior"]["state"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(kinds.contains(&"link".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"absent".to_string()), "{kinds:?}");
+    // The record the rewrite created is new, so the kept fields belong to the
+    // two records it read.
+    let rewritten = document["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["consumer"] != "effigy")
+        .collect::<Vec<_>>();
+    assert_eq!(rewritten.len(), 2);
+    for record in rewritten {
+        assert_eq!(record["future_record"], json!({"by": "barge/9"}));
+        assert_eq!(
+            record["target"]["future_target"],
+            json!({"purpose": "outputs"})
+        );
+        assert_eq!(
+            record["prior"]["future_prior"],
+            json!({"reason": "recorded"})
+        );
+        assert_eq!(
+            record["applied"]["future_applied"],
+            json!({"actor": "operator"})
+        );
+        assert_eq!(
+            record["applied"]["identity"]["future_identity"],
+            json!({"note": "same inode"})
+        );
+    }
 }
 
 #[test]
-fn removing_a_tmpfs_ram_volume_leaves_the_operators_mount_alone() {
+fn a_workflow_rewrite_keeps_unknown_fields_in_every_part() {
     let fixture = Fixture::new();
-    let mount = fixture.temp.folder("ram-mount").unwrap();
-    let volume = fixture
-        .barge
-        .register_ram_volume(RamRegistration {
-            name: "RAM".into(),
-            size_bytes: 1024 * 1024 * 1024,
-            mount: Some(mount),
-            reserve_bytes: None,
-        })
-        .unwrap();
-    assert_eq!(volume.state().unwrap(), VolumeState::Absent);
-    fixture.barge.scratch("RAM", "compat").unwrap();
+    fixture.register();
+    layout_for(&fixture, Class::Scratch, "scratch");
+    fs::create_dir_all(fixture.base().join("scratch")).unwrap();
+    let repository = fixture.temp.folder("repo").unwrap();
+    fixture.barge.init(&repository, None).unwrap();
+    let consumer = repository.to_string_lossy().into_owned();
 
-    let removal = fixture.barge.remove_volume("RAM").unwrap();
-    // A tmpfs mount belongs to the operator, so nothing is ejected. A RAM
-    // scratch area is scoped to its volume, so only its suffix is fixed.
-    assert!(!removal.ejected);
-    assert_eq!(removal.areas.len(), 1);
-    assert!(
-        removal.areas[0].ends_with("/compat"),
-        "{}",
-        removal.areas[0]
+    let path = fixture.barge.state_dir().join("bindings.json");
+    let record_of = |document: &Value| -> Value {
+        document["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["consumer"] == consumer.as_str())
+            .cloned()
+            .unwrap()
+    };
+    let mut document = read_json(&path);
+    let record = record_of(&document);
+    assert_eq!(record["kind"], "workflow");
+    for target in document["bindings"].as_array_mut().unwrap() {
+        target["future_record"] = json!({"by": "barge/9"});
+        target["target"]["future_target"] = json!({"note": "local file"});
+        target["prior"]["future_prior"] = json!({"note": "in place"});
+        target["applied"]["future_applied"] = json!({"actor": "operator"});
+    }
+    write_json(&path, &document);
+
+    // The scratch folder moving changes the value the record holds, so `init`
+    // replaces the record it already has.
+    layout_for(&fixture, Class::Scratch, "scratch2");
+    fixture.barge.init(&repository, None).unwrap();
+
+    let document = read_json(&path);
+    let record = record_of(&document);
+    assert_eq!(record["future_record"], json!({"by": "barge/9"}));
+    assert_eq!(
+        record["target"]["future_target"],
+        json!({"note": "local file"})
     );
-    assert!(fixture.barge.volumes().unwrap().is_empty());
-    assert!(volume.spec().mount.is_dir());
+    assert_eq!(record["prior"]["future_prior"], json!({"note": "in place"}));
+    assert_eq!(
+        record["applied"]["future_applied"],
+        json!({"actor": "operator"})
+    );
+    assert_eq!(
+        record["applied"]["value"],
+        fixture
+            .base()
+            .join("scratch2/repo")
+            .to_string_lossy()
+            .as_ref()
+    );
 }

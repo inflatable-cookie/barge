@@ -107,7 +107,9 @@ pub(crate) fn bind(arguments: &[String], json: bool) -> Result<()> {
             let bindings = Barge::open()?.bindings();
             let previous = bindings.get(binding.consumer())?;
             let record = bindings.adopt(&binding)?;
-            let previous_identity = previous.as_ref().and_then(|record| record.applied.identity);
+            let previous_identity = previous
+                .as_ref()
+                .and_then(|record| record.applied.identity.clone());
             let action = if previous.is_some() {
                 "refreshed"
             } else {

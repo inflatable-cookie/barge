@@ -376,10 +376,45 @@ impl Barge {
     /// A managed RAM disk is ejected first, under the same rule: the removal
     /// refuses while a root on the volume is held or pinned, and names it. An
     /// idle root's data is left on the mount untouched; removal forgets the
-    /// record, it never deletes the data.
+    /// record, it never deletes the data. A class the layout places on the
+    /// volume refuses it too, because a placement naming a forgotten volume is
+    /// drift every later status reports.
+    ///
+    /// The classes the account layout places on `volume`, in name order.
+    fn classes_on(&self, volume: &str) -> Result<Vec<String>> {
+        let layout = self.layout()?;
+        let mut classes = layout
+            .classes
+            .iter()
+            .filter(|(_, placement)| placement.volume == volume)
+            .map(|(class, _)| class.name().to_string())
+            .collect::<Vec<_>>();
+        // A class this build cannot name is placed by the field a newer writer
+        // put in its entry, which is how `for_volume` reads one too.
+        classes.extend(
+            layout
+                .unknown_classes
+                .iter()
+                .filter(|(_, entry)| crate::extra::string_field(entry, "volume") == Some(volume))
+                .map(|(class, _)| class.clone()),
+        );
+        classes.sort();
+        Ok(classes)
+    }
+
+    /// Forget a registered volume and the area declarations that name it.
     pub fn remove_volume(&self, name: &str) -> Result<VolumeRemoval> {
         self.core.ensure_writable()?;
         let volume = self.volume(name)?;
+        // A class placed here would be left naming a volume that is gone, which
+        // doctor would then report as drift. The placement moves first.
+        let placed = self.classes_on(name)?;
+        if !placed.is_empty() {
+            return Err(Error::refused(format!(
+                "volume {name} still holds {}; place it on another volume before removing this one",
+                class_list(&placed)
+            )));
+        }
         let mut ejected = false;
         if matches!(
             volume.spec().ram.as_ref(),
@@ -429,5 +464,14 @@ impl Barge {
             ejected,
             areas: forgotten,
         })
+    }
+}
+
+/// `class caches`, `classes caches and vms`, or a comma-separated list.
+fn class_list(classes: &[String]) -> String {
+    match classes {
+        [one] => format!("class {one}"),
+        [first, second] => format!("classes {first} and {second}"),
+        many => format!("classes {}", many.join(", ")),
     }
 }

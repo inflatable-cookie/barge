@@ -22,7 +22,13 @@ newer Barge writes. Every one of them is read leniently and written back whole:
   cannot stop a consumer pinned before RAM existed from starting.
 - **Writers preserve unknown fields.** Each shared record keeps the fields it
   did not understand and writes them again, so an older writer never drops a
-  newer writer's data.
+  newer writer's data. That includes the parts of a record: a binding's target,
+  its applied value, the identity inside it and what was there before, a
+  layout's placement, a machine lease's slot. A record a build replaces rather
+  than updates (an `init` that rewrites its workflow block) carries them across
+  too. A variant with no fields of its own (an area's `fail` absent policy) has
+  nothing to put a field beside: a refinement there is a new policy value, which
+  is refused by name like any other value this build does not know.
 
 That covers `volumes.json` (a volume record and its `ram` object), `layout.json`
 and the copy each volume carries at `.barge/layout.json`, area records,
@@ -49,17 +55,17 @@ Two rules follow for a change that adds to a shared file:
   entry naming a class this build does not know is kept verbatim and not
   placed.
 
-`run-targets.json` keeps its own rule: a remote target carrying a field this
-build does not know is skipped for placement and reported under
-`skipped_remote`, because sending work to a machine whose declaration cannot be
-read is not safe. The rest of the file stays usable.
-
 Strict parsing stays where strictness is a safety property:
 
 - `barge.move-plan/2` and `barge.bind-plan/2`. Their own fields are refused when
   unknown, because a plan is applied exactly as it was reviewed. The shared
   records they carry (volume, area, placement, binding, observed state) are read
   leniently like the files they come from.
+- A remote target's own fields in `run-targets.json`. The file is read
+  leniently, but a target carrying a field this build does not know is skipped
+  for placement and reported under `skipped_remote` rather than used: sending
+  work to a machine whose declaration cannot be read is not safe. The rest of
+  the file stays usable.
 - The owner-only credential files: `machine-keys/<name>.key` and the
   paired-client records in it. A field there is key material, not an extension
   point.
