@@ -323,64 +323,61 @@ pub(crate) fn sweep_trash_bounded(
     area.ensure_layout(directory)?;
     let key = area.key().label();
     let mut reported_kept = HashSet::new();
-    let mut skipped_names: HashSet<String> = HashSet::new();
-    loop {
-        let mut paused = false;
+    let mut attempted_names: HashSet<String> = HashSet::new();
+    let entries = {
+        let _lock = AreaLock::acquire(directory)?;
+        sorted_trash_entries(&trash)?
+    };
+    for path in entries {
+        let name = entry_name(&path);
+        if after_entry.is_some_and(|cursor| name.as_str() <= cursor)
+            || !attempted_names.insert(name.clone())
+        {
+            continue;
+        }
+        if sweep.expired() {
+            return Ok(true);
+        }
         let claimed = {
             let _lock = AreaLock::acquire(directory)?;
-            let mut next_claim = None;
-            for path in sorted_trash_entries(&trash)? {
-                let name = entry_name(&path);
-                if after_entry.is_some_and(|cursor| name.as_str() <= cursor)
-                    || skipped_names.contains(&name)
-                {
-                    continue;
+            match inspect_trash_entry(&path, &key)? {
+                EntryAction::Gone => None,
+                EntryAction::Keep(reason) => {
+                    kept(&mut sweep.report, &mut reported_kept, path, &reason);
+                    *last_entry = Some(name.clone());
+                    sweep.did_work = true;
+                    None
                 }
-                if sweep.expired() {
-                    paused = true;
-                    break;
-                }
-                let opened = match inspect_trash_entry(&path, &key)? {
-                    EntryAction::Gone => continue,
-                    EntryAction::Keep(reason) => {
-                        kept(&mut sweep.report, &mut reported_kept, path, &reason);
-                        skipped_names.insert(name.clone());
-                        *last_entry = Some(name);
-                        sweep.did_work = true;
-                        continue;
-                    }
-                    EntryAction::Opened(opened) => opened,
-                };
-                match handle_opened_trash(
-                    opened,
-                    &path,
-                    &trash,
-                    &mut sweep.report,
-                    &mut reported_kept,
-                )? {
-                    Some(claimed) => {
-                        next_claim = Some((name, claimed));
-                        break;
-                    }
-                    None => {
-                        skipped_names.insert(name.clone());
-                        *last_entry = Some(name);
-                        sweep.did_work = true;
+                EntryAction::Opened(opened) => {
+                    match handle_opened_trash(
+                        opened,
+                        &path,
+                        &trash,
+                        &mut sweep.report,
+                        &mut reported_kept,
+                    )? {
+                        Some(claimed) => {
+                            // Remember the post-claim name too so a partially removed tree
+                            // (.barge-claim-*) is never re-claimed in the same pass.
+                            attempted_names.insert(entry_name(claimed.tree.path()));
+                            Some(claimed)
+                        }
+                        None => {
+                            *last_entry = Some(name.clone());
+                            sweep.did_work = true;
+                            None
+                        }
                     }
                 }
             }
-            next_claim
         };
-        if paused {
-            return Ok(true);
+        if let Some(claim) = claimed {
+            delete_claimed(claim, &mut sweep.report)?;
+            sweep.did_work = true;
+            *last_entry = Some(name);
         }
-        let Some((name, claim)) = claimed else {
-            return Ok(false);
-        };
-        delete_claimed(claim, &mut sweep.report)?;
-        sweep.did_work = true;
-        *last_entry = Some(name);
     }
+    Ok(false)
 }
 
 /// Handle an opened trash entry under the area lock: claim an owned tree for

@@ -164,8 +164,10 @@ pub(crate) fn maintain(core: &Core, options: MaintainOptions) -> Result<Maintain
     };
     let _io_guard = (!options.dry_run).then(crate::os::low_io_priority);
 
-    let prior = core.state.read_maintain_state()?;
-    let resume_cursor = prior.as_ref().and_then(|state| state.cursor.as_ref());
+    let (resume_cursor, state_extra) = match core.state.read_maintain_state()? {
+        Some(state) => (state.cursor, state.extra),
+        None => (None, Extra::new()),
+    };
     let resumed = resume_cursor.is_some();
     let started_unix_ms = core.clock.now_unix_ms();
     let deadline = core
@@ -175,32 +177,35 @@ pub(crate) fn maintain(core: &Core, options: MaintainOptions) -> Result<Maintain
         .unwrap_or_else(|| core.clock.now_monotonic() + Duration::from_secs(3600));
 
     let mut sweep = BoundedSweep::new(deadline, &*core.clock);
-    let result = run_pass(core, options.dry_run, resume_cursor, &mut sweep);
+    let result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut sweep);
     let finished_unix_ms = core.clock.now_unix_ms();
     let reclaimed_bytes = sweep.report.deleted_bytes();
     let reclaimed_entries = sweep.report.deleted.len();
     let kept_entries = sweep.report.kept.len();
 
+    let persist =
+        |complete: bool, error: Option<String>, cursor: Option<MaintainCursor>| MaintainState {
+            schema: MAINTAIN_STATE_SCHEMA.to_string(),
+            last_run: Some(MaintainRun {
+                started_unix_ms,
+                finished_unix_ms,
+                reclaimed_bytes,
+                reclaimed_entries,
+                kept_entries,
+                complete,
+                error,
+                extra: Extra::new(),
+            }),
+            cursor,
+            extra: state_extra,
+        };
+
     match result {
-        Ok(next_cursor) => {
+        Ok((next_cursor, None)) => {
             let complete = next_cursor.is_none();
             if !options.dry_run {
-                let state = MaintainState {
-                    schema: MAINTAIN_STATE_SCHEMA.to_string(),
-                    last_run: Some(MaintainRun {
-                        started_unix_ms,
-                        finished_unix_ms,
-                        reclaimed_bytes,
-                        reclaimed_entries,
-                        kept_entries,
-                        complete,
-                        error: None,
-                        extra: Extra::new(),
-                    }),
-                    cursor: next_cursor,
-                    extra: prior.map(|s| s.extra).unwrap_or_default(),
-                };
-                core.state.write_maintain_state(&state)?;
+                core.state
+                    .write_maintain_state(&persist(complete, None, next_cursor))?;
             }
             Ok(MaintainReport {
                 dry_run: options.dry_run,
@@ -215,27 +220,32 @@ pub(crate) fn maintain(core: &Core, options: MaintainOptions) -> Result<Maintain
                 kept: sweep.report.kept,
             })
         }
-        Err(error) => {
+        Ok((next_cursor, Some(error))) => {
             if !options.dry_run {
-                let state = MaintainState {
-                    schema: MAINTAIN_STATE_SCHEMA.to_string(),
-                    last_run: Some(MaintainRun {
-                        started_unix_ms,
-                        finished_unix_ms,
-                        reclaimed_bytes,
-                        reclaimed_entries,
-                        kept_entries,
-                        complete: false,
-                        error: Some(error.to_string()),
-                        extra: Extra::new(),
-                    }),
-                    cursor: resume_cursor.cloned(),
-                    extra: prior.map(|s| s.extra).unwrap_or_default(),
-                };
-                let _ = core.state.write_maintain_state(&state);
+                let _ = core.state.write_maintain_state(&persist(
+                    false,
+                    Some(error.to_string()),
+                    next_cursor,
+                ));
             }
             Err(error)
         }
+        Err(error) => {
+            if !options.dry_run {
+                let _ = core.state.write_maintain_state(&persist(
+                    false,
+                    Some(error.to_string()),
+                    resume_cursor,
+                ));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn record_error(slot: &mut Option<Error>, error: Error) {
+    if slot.is_none() {
+        *slot = Some(error);
     }
 }
 
@@ -244,7 +254,7 @@ fn run_pass(
     dry_run: bool,
     cursor: Option<&MaintainCursor>,
     sweep: &mut BoundedSweep<'_>,
-) -> Result<Option<MaintainCursor>> {
+) -> Result<(Option<MaintainCursor>, Option<Error>)> {
     let volumes = core.state.read_volumes()?;
     let mut area_records = core.state.read_areas()?;
     area_records.sort_by(|left, right| {
@@ -259,16 +269,29 @@ fn run_pass(
             c.area.split_once('/').unwrap_or((c.area.as_str(), "")),
         )
     });
+    let mut first_error = None;
 
     for spec in &volumes {
         if cursor.is_some_and(|c| spec.name.as_str() < c.volume.as_str()) {
             continue;
         }
         let volume = crate::Volume::new(core.clone(), spec.clone());
-        let volume_state = volume.state()?;
+        let volume_state = match volume.state() {
+            Ok(state) => state,
+            Err(error) => {
+                record_error(&mut first_error, error);
+                continue;
+            }
+        };
         // Coordinate with RAM eject only when the RAM volume is actually attached.
         let _ram_lock = if !dry_run && spec.ram.is_some() && volume_state == VolumeState::Present {
-            volume.ram_lock(Mode::Shared)?
+            match volume.ram_lock(Mode::Shared) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    record_error(&mut first_error, error);
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -284,28 +307,39 @@ fn run_pass(
             }) {
                 continue;
             }
-            let area = barge.area_from_record(record.clone())?;
+            let area = match barge.area_from_record(record.clone()) {
+                Ok(area) => area,
+                Err(error) => {
+                    record_error(&mut first_error, error);
+                    continue;
+                }
+            };
             let area_label = area.key().label();
             let area_cursor = cursor.filter(|c| c.volume == spec.name && c.area == area_label);
             if area_cursor.is_some_and(|c| c.phase == MaintainPhase::Done) {
                 continue;
             }
             if sweep.expired() {
-                return Ok(Some(MaintainCursor {
-                    volume: spec.name.clone(),
-                    area: area_label,
-                    phase: MaintainPhase::Trash,
-                    dir_index: None,
-                    entry: None,
-                }));
+                return Ok((
+                    Some(MaintainCursor {
+                        volume: spec.name.clone(),
+                        area: area_label,
+                        phase: MaintainPhase::Trash,
+                        dir_index: None,
+                        entry: None,
+                    }),
+                    first_error,
+                ));
             }
 
-            if let Some(paused) = maintain_area(&area, dry_run, area_cursor, sweep)? {
-                return Ok(Some(paused));
+            if let Some(paused) =
+                maintain_area(&area, dry_run, area_cursor, sweep, &mut first_error)
+            {
+                return Ok((Some(paused), first_error));
             }
         }
     }
-    Ok(None)
+    Ok((None, first_error))
 }
 
 fn maintain_area(
@@ -313,40 +347,50 @@ fn maintain_area(
     dry_run: bool,
     area_cursor: Option<&MaintainCursor>,
     sweep: &mut BoundedSweep<'_>,
-) -> Result<Option<MaintainCursor>> {
+    first_error: &mut Option<Error>,
+) -> Option<MaintainCursor> {
     let volume_name = area.volume().name().to_string();
     let area_label = area.key().label();
 
     let run_trash = area_cursor.is_none_or(|c| c.phase == MaintainPhase::Trash);
     if run_trash {
-        for (dir_index, (directory, _on_volume)) in area.search_dirs()?.into_iter().enumerate() {
-            if area_cursor
-                .and_then(|c| c.dir_index)
-                .is_some_and(|c| dir_index < c)
-            {
-                continue;
+        match area.search_dirs() {
+            Ok(dirs) => {
+                for (dir_index, (directory, _on_volume)) in dirs.into_iter().enumerate() {
+                    if area_cursor
+                        .and_then(|c| c.dir_index)
+                        .is_some_and(|c| dir_index < c)
+                    {
+                        continue;
+                    }
+                    if !directory.exists() {
+                        continue;
+                    }
+                    let after_entry = area_cursor
+                        .filter(|c| c.dir_index == Some(dir_index))
+                        .and_then(|c| c.entry.as_deref());
+                    let mut last_entry = None;
+                    let res = if dry_run {
+                        dry_run_trash(area, &directory, after_entry, sweep, &mut last_entry)
+                    } else {
+                        sweep_trash_bounded(area, &directory, after_entry, sweep, &mut last_entry)
+                    };
+                    match res {
+                        Ok(true) => {
+                            return Some(MaintainCursor {
+                                volume: volume_name,
+                                area: area_label,
+                                phase: MaintainPhase::Trash,
+                                dir_index: Some(dir_index),
+                                entry: last_entry.or_else(|| after_entry.map(str::to_string)),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(error) => record_error(first_error, error),
+                    }
+                }
             }
-            if !directory.exists() {
-                continue;
-            }
-            let after_entry = area_cursor
-                .filter(|c| c.dir_index == Some(dir_index))
-                .and_then(|c| c.entry.as_deref());
-            let mut last_entry = None;
-            let paused = if dry_run {
-                dry_run_trash(area, &directory, after_entry, sweep, &mut last_entry)?
-            } else {
-                sweep_trash_bounded(area, &directory, after_entry, sweep, &mut last_entry)?
-            };
-            if paused {
-                return Ok(Some(MaintainCursor {
-                    volume: volume_name,
-                    area: area_label,
-                    phase: MaintainPhase::Trash,
-                    dir_index: Some(dir_index),
-                    entry: last_entry.or_else(|| after_entry.map(str::to_string)),
-                }));
-            }
+            Err(error) => record_error(first_error, error),
         }
     }
 
@@ -355,18 +399,22 @@ fn maintain_area(
             .filter(|c| c.phase == MaintainPhase::Scratch)
             .and_then(|c| c.entry.as_deref());
         let mut last_entry = None;
-        if sweep_scratch_bounded(area, dry_run, after_entry, sweep, &mut last_entry)? {
-            return Ok(Some(MaintainCursor {
-                volume: volume_name,
-                area: area_label,
-                phase: MaintainPhase::Scratch,
-                dir_index: None,
-                entry: last_entry.or_else(|| after_entry.map(str::to_string)),
-            }));
+        match sweep_scratch_bounded(area, dry_run, after_entry, sweep, &mut last_entry) {
+            Ok(true) => {
+                return Some(MaintainCursor {
+                    volume: volume_name,
+                    area: area_label,
+                    phase: MaintainPhase::Scratch,
+                    dir_index: None,
+                    entry: last_entry.or_else(|| after_entry.map(str::to_string)),
+                });
+            }
+            Ok(false) => {}
+            Err(error) => record_error(first_error, error),
         }
     }
 
-    Ok(None)
+    None
 }
 
 fn sweep_scratch_bounded(

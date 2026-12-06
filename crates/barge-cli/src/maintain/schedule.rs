@@ -23,9 +23,9 @@ const LAUNCHD_LABEL: &str = "dev.barge.maintain";
 #[cfg(target_os = "macos")]
 const LAUNCHCTL: &str = "/bin/launchctl";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const SERVICE_UNIT: &str = "barge-maintain.service";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const TIMER_UNIT: &str = "barge-maintain.timer";
 #[cfg(target_os = "linux")]
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -295,7 +295,7 @@ fn linux_units(installed: &Installation) -> Result<Vec<ManagedFile>> {
     let executable = systemd_value(&installed.executable)?;
     let state_dir = systemd_value(&installed.state_dir)?;
     let service = ManagedFile {
-        path: installed.service_dir.join("barge-maintain.service"),
+        path: installed.service_dir.join(SERVICE_UNIT),
         contents: format!(
             "# {MANAGED_MARKER}\n\
             [Unit]\n\
@@ -308,7 +308,7 @@ fn linux_units(installed: &Installation) -> Result<Vec<ManagedFile>> {
         ),
     };
     let timer = ManagedFile {
-        path: installed.service_dir.join("barge-maintain.timer"),
+        path: installed.service_dir.join(TIMER_UNIT),
         contents: format!(
             "# {MANAGED_MARKER}\n\
             [Unit]\n\
@@ -403,22 +403,28 @@ fn build_plan(
             false
         };
         if install {
+            let mut changed = false;
             for (file, state) in files.iter().zip(&states) {
                 if *state != FileState::Exact {
+                    changed = true;
                     steps.push(Step::UserFile {
                         file: file.clone(),
                         create: true,
                     });
                 }
             }
-            steps.push(Step::UserCommand(Command::new(
-                SYSTEMCTL,
-                ["--user", "daemon-reload"],
-            )));
-            steps.push(Step::UserCommand(Command::new(
-                SYSTEMCTL,
-                ["--user", "enable", "--now", TIMER_UNIT],
-            )));
+            if changed {
+                steps.push(Step::UserCommand(Command::new(
+                    SYSTEMCTL,
+                    ["--user", "daemon-reload"],
+                )));
+            }
+            if changed || !active {
+                steps.push(Step::UserCommand(Command::new(
+                    SYSTEMCTL,
+                    ["--user", "enable", "--now", TIMER_UNIT],
+                )));
+            }
         } else {
             let any_present = states.iter().any(|state| *state != FileState::Absent);
             if active || any_present {
@@ -442,7 +448,6 @@ fn build_plan(
                 )));
             }
         }
-        let _ = SERVICE_UNIT;
     }
 
     Ok(steps)

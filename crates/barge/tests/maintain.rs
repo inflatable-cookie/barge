@@ -375,3 +375,106 @@ fn maintain_pauses_and_resumes_mid_trash_and_rejects_zero_budget() {
     assert_eq!(r3.reclaimed_entries, 1);
     assert!(!trashed[2].exists());
 }
+
+#[test]
+fn maintain_walks_undeletable_trash_entry_once_and_reclaims_following_entries() {
+    let temp = TempDir::new("maintain-stuck-trash").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    // Each monotonic check advances 10s against a 60s budget: looping on an
+    // undeletable entry would burn the whole budget on repeats before moving on.
+    let clock = Arc::new(SteppingClock::new(1_000_000, 10_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    let first_area = barge.area(AreaSpec::new("ns", "alpha", "Stash")).unwrap();
+    let deep_root = first_area.create_root("deep").unwrap();
+    let mut nested = deep_root.path.clone();
+    for _ in 0..132 {
+        nested = nested.join("d");
+        fs::create_dir(&nested).unwrap();
+    }
+    fs::write(nested.join("leaf.bin"), vec![1_u8; 64]).unwrap();
+
+    let trash_dir = deep_root.path.parent().unwrap().join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let deep_trash = trash_dir.join(format!("00-deep-{}", deep_root.folder));
+    fs::rename(&deep_root.path, &deep_trash).unwrap();
+
+    let clean_root = first_area.create_root("clean").unwrap();
+    fs::write(clean_root.path.join("payload.bin"), vec![2_u8; 1024]).unwrap();
+    let clean_trash = trash_dir.join(format!("01-clean-{}", clean_root.folder));
+    fs::rename(&clean_root.path, &clean_trash).unwrap();
+
+    // A later area with expired scratch must still run in the same pass.
+    let later_scratch = barge.scratch("Stash", "zeta").unwrap();
+    let expired = later_scratch
+        .create("old", Duration::from_secs(60))
+        .unwrap();
+    fs::write(expired.path.join("old.bin"), vec![3_u8; 512]).unwrap();
+    clock.unix_ms.store(2_000_000, Ordering::SeqCst);
+
+    let opts = MaintainOptions::new().budget(Duration::from_secs(60));
+    let run1 = barge.maintain(opts).unwrap();
+    assert!(
+        run1.complete,
+        "stuck entry must not burn budget or prevent completion"
+    );
+    assert_eq!(run1.kept_entries, 1, "kept entries: {:?}", run1.kept);
+    assert_eq!(run1.reclaimed_entries, 2);
+    assert!(!clean_trash.exists());
+    assert!(!expired.path.exists());
+    let claim_kept_path = run1.kept[0].path.clone();
+    assert!(claim_kept_path.exists());
+
+    // A fresh pass visits that stuck claim once too, without inflating kept count.
+    let run2 = barge.maintain(opts).unwrap();
+    assert!(run2.complete);
+    assert_eq!(run2.kept_entries, 1);
+    assert_eq!(run2.reclaimed_entries, 0);
+    assert_eq!(run2.kept[0].path, claim_kept_path);
+}
+
+#[test]
+fn maintain_isolates_area_errors_without_starving_later_areas() {
+    let temp = TempDir::new("maintain-error-isolation").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    // First area in sorted order fails when `.trash` is a regular file instead of a directory.
+    let failing = barge.area(AreaSpec::new("ns", "alpha", "Stash")).unwrap();
+    let seed = failing.create_root("seed").unwrap();
+    let failing_base = seed.path.parent().unwrap().to_path_buf();
+    let bad_trash = failing_base.join(".trash");
+    let _ = fs::remove_dir_all(&bad_trash);
+    fs::write(&bad_trash, b"not-a-dir").unwrap();
+
+    // Second area still has valid expired scratch that must be reclaimed.
+    let healthy = barge.scratch("Stash", "beta").unwrap();
+    let expired = healthy.create("old", Duration::from_secs(60)).unwrap();
+    fs::write(expired.path.join("data.bin"), vec![4_u8; 1024]).unwrap();
+    clock.set(2_000_000);
+
+    let err = barge.maintain(MaintainOptions::new()).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(
+        !expired.path.exists(),
+        "later area should still be maintained despite earlier area error"
+    );
+
+    let recorded = barge.last_maintain().unwrap().unwrap();
+    assert!(!recorded.complete);
+    assert!(recorded.error.is_some());
+    assert_eq!(recorded.reclaimed_entries, 1);
+}
