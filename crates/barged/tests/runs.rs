@@ -43,6 +43,9 @@ use barged::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+#[path = "runs/tunnels.rs"]
+mod tunnels;
+
 #[derive(Debug)]
 struct FixedPeer(Option<PeerNode>);
 
@@ -251,10 +254,20 @@ impl TestServer {
     }
 
     fn start_with_run_config(
+        runs_cfg: RunsConfig,
+        host_env: Option<HostEnv>,
+        power: Arc<dyn PowerBackend>,
+        audit_log: Option<AuditLogger>,
+    ) -> Self {
+        Self::start_with_auth(runs_cfg, host_env, power, audit_log, None)
+    }
+
+    fn start_with_auth(
         mut runs_cfg: RunsConfig,
         host_env: Option<HostEnv>,
         power: Arc<dyn PowerBackend>,
         audit_log: Option<AuditLogger>,
+        lan_key: Option<&[u8]>,
     ) -> Self {
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
@@ -278,20 +291,31 @@ impl TestServer {
             .unwrap();
 
         runs_cfg.barge_state_dir = Some(barge_state);
-        let config_json = serde_json::json!({
+        let mut config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
             "allowed_nodes": ["mac.tailnet.ts.net"],
             "state_dir": state_dir,
             "runs": runs_cfg,
         });
+        if let Some(key) = lan_key {
+            let path = temp.child("lan.key");
+            auth::write_key(&path, &auth::hex(key)).unwrap();
+            config_json["mode"] = serde_json::json!("lan");
+            config_json["key_file"] = serde_json::json!(path);
+        }
         let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
         let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
         let controller = PowerController::new(power, clock.clone());
+        let auth_clock: Arc<dyn Clock> = if lan_key.is_some() {
+            Arc::new(barged::SystemClock)
+        } else {
+            clock.clone()
+        };
         let daemon = Daemon::new(
             &config,
             controller.clone(),
             Arc::new(FixedPeer(Some(PeerNode::new("n1", "mac.tailnet.ts.net")))),
-            clock.clone(),
+            auth_clock,
         )
         .unwrap();
         let machine_id = daemon.state_store().machine_id().to_string();
@@ -445,6 +469,262 @@ impl TestServer {
     fn expire_run(&self, request_id: &str, budget_ms: u64) -> RunResult {
         self.clock.advance_run_ms(budget_ms);
         self.wait_for_result(request_id)
+    }
+}
+
+#[test]
+fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
+    use barge_machine::{DaemonClient, ServicePhase, ServicePort, ServiceStart};
+
+    let held = Arc::new(AtomicUsize::new(0));
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_owned()),
+            max_services: 1,
+            max_service_ttl_s: 5,
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(SleepLocks {
+            held: Arc::clone(&held),
+            refuse: false,
+        }),
+        None,
+    );
+    let fixture = GitFixture::new(&[("a.txt", "service fixture")]);
+    let repo = "https://example.invalid/service.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-service",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None
+                ),
+            )
+            .0,
+        200
+    );
+
+    let client = DaemonClient::at(format!("http://{}", server.addr));
+    with_loopback_completion(server.addr, || {
+        let mut run = sleep_run("service-test", repo, &fixture, 0, 0);
+        run.version = RunVersion::V2;
+        run.env
+            .insert("RUN_SERVICE_TEST_FIXTURE".to_owned(), "1".to_owned());
+        run.command = vec![
+            std::env::current_exe()
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            "--exact".to_owned(),
+            "service_listener_fixture".to_owned(),
+            "--nocapture".to_owned(),
+        ];
+        let request = ServiceStart::new(
+            run.clone(),
+            Some(1),
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 4173,
+            }],
+        );
+        let receipt = client.service_start(&request).unwrap();
+        assert_eq!(receipt.id, "service-test");
+        let mut control = wait_for_stream_event(server.addr, "service-test", |event| {
+            matches!(
+                event,
+                RunStreamEventKind::Stage {
+                    stage: RunStage::Running
+                }
+            )
+        });
+
+        // Read through EOF to observe the daemon processing the disconnect.
+        control
+            .get_ref()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        control.read_to_end(&mut Vec::new()).unwrap();
+        let status = client.service_status("service-test").unwrap();
+        assert_eq!(status.phase, ServicePhase::Running);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        let address = status.ports[0].address.unwrap();
+        assert!(address.ip().is_loopback());
+        let mut follow = BufReader::new(client.service_follow_logs("service-test").unwrap());
+        let mut line = String::new();
+        let ready = loop {
+            line.clear();
+            assert_ne!(follow.read_line(&mut line).unwrap(), 0);
+            if let Some((_, ready)) = line.split_once("listening ") {
+                break ready;
+            }
+        };
+        let parts: Vec<_> = ready.split_whitespace().collect();
+        let port = address.port().to_string();
+        assert_eq!(parts[1..], [port.as_str(), port.as_str()]);
+        let pid = parts[0];
+        let mut reply = [0; 5];
+        TcpStream::connect(address)
+            .unwrap()
+            .read_exact(&mut reply)
+            .unwrap();
+        assert_eq!(&reply, b"ready");
+        assert!(Command::new("/bin/kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success());
+
+        assert_eq!(client.service_list().unwrap().services, vec![status]);
+        let ordinary = client.state().unwrap();
+        assert_eq!(ordinary.max_services, None);
+        assert!(ordinary.services.is_empty());
+        let opted_in = client.state_with_runs().unwrap();
+        assert_eq!(opted_in.max_services, Some(1));
+        assert_eq!(opted_in.services.len(), 1);
+        assert_eq!(opted_in.active_runs, Some(1));
+
+        // A service cannot win a second service slot, but a batch for the
+        // very same repo and slot can start while it is running.
+        run.request_id = "other-service".to_owned();
+        let error = client
+            .service_start(&ServiceStart::new(run, None, Vec::new()))
+            .unwrap_err();
+        assert!(error.message().contains("service slot"), "{error}");
+        let mut batch = sleep_run("batch-with-service", repo, &fixture, 0, 30_000);
+        batch.version = RunVersion::V2;
+        batch.command = ["/bin/sh", "-c", "exit 0"].map(str::to_owned).to_vec();
+        assert_eq!(server.post_json("/v1/runs/start", &batch).0, 202);
+        assert_eq!(
+            server.wait_for_result("batch-with-service").outcome,
+            RunOutcome::Exited { code: 0 }
+        );
+        assert!(client
+            .state_with_runs_and_power()
+            .unwrap()
+            .keep_awake_until_unix_ms
+            .is_none());
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+
+        server.clock.advance_ms(900);
+        server.clock.advance_run_ms(900);
+        let renewed = client.service_renew("service-test", Some(2)).unwrap();
+        assert_eq!(
+            renewed.lease_until_unix_ms,
+            server.clock.now_unix_ms() + 2_000
+        );
+        server.clock.advance_ms(100);
+        server.clock.advance_run_ms(100);
+        assert_eq!(
+            client.service_status("service-test").unwrap().phase,
+            ServicePhase::Running
+        );
+        // The same upgrade is available to an allowlisted tailnet caller,
+        // without a paired LAN signature.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut tunnel = runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut tunnel = client
+                .service_connect("service-test", "http")
+                .await
+                .unwrap();
+            let mut ready = [0; 5];
+            tunnel.read_exact(&mut ready).await.unwrap();
+            assert_eq!(&ready, b"ready");
+            tunnel
+        });
+        server.clock.advance_ms(1_900);
+        server.clock.advance_run_ms(1_900);
+        assert_eq!(
+            server.wait_for_result("service-test").outcome,
+            RunOutcome::Cancelled
+        );
+        follow.read_to_end(&mut Vec::new()).unwrap();
+        runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        });
+        let ended = client.service_status("service-test").unwrap();
+        assert_eq!(ended.phase, ServicePhase::Finished);
+        assert!(ended.lease_expired);
+        assert!(!Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        assert!(TcpStream::connect(address).is_err());
+        let tail = client.service_logs("service-test").unwrap();
+        assert!(
+            String::from_utf8(base64::decode(&tail.content_base64).unwrap())
+                .unwrap()
+                .contains(&line)
+        );
+        assert!(client.service_list().unwrap().services.is_empty());
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client
+                .state_with_runs_and_power()
+                .unwrap()
+                .keep_awake_until_unix_ms,
+            Some(server.clock.now_unix_ms() + 600_000)
+        );
+        assert!(client.service_renew("service-test", Some(1)).is_err());
+    });
+}
+
+// The integration test relaunches this one test as its host service, using
+// a real loopback listener and only the ports supplied by the daemon.
+#[test]
+fn service_listener_fixture() {
+    if std::env::var_os("RUN_SERVICE_TEST_FIXTURE").is_none() {
+        return;
+    }
+    let port: u16 = std::env::var("PORT").unwrap().parse().unwrap();
+    let named = std::env::var("BARGE_PORT_HTTP").unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    println!("listening {} {port} {named}", std::process::id());
+    for connection in listener.incoming() {
+        let mut connection = connection.unwrap();
+        connection.write_all(b"ready").unwrap();
+        std::io::copy(&mut connection, &mut std::io::sink()).unwrap();
+    }
+}
+
+#[test]
+fn service_routes_are_disabled_with_runs() {
+    let server = TestServer::start(false, 604_800, None);
+    for (method, path) in [
+        ("POST", "/v1/services/start"),
+        ("GET", "/v1/services"),
+        ("GET", "/v1/services/id"),
+        ("POST", "/v1/services/id/renew"),
+        ("POST", "/v1/services/id/stop"),
+        ("GET", "/v1/services/id/logs"),
+        ("GET", "/v1/services/id/logs/follow"),
+        ("GET", "/v1/services/id/ports/http/connect"),
+    ] {
+        let (status, body) = server.request(method, path, None);
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<DaemonError>(&body).unwrap().error,
+            "runs_disabled"
+        );
     }
 }
 

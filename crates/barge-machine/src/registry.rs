@@ -443,6 +443,10 @@ impl Registry {
         })
     }
 
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        &self.state_dir
+    }
+
     /// Store a legacy shared LAN key separately from the public registry.
     pub fn pair(&self, name: &str, key: &str) -> Result<()> {
         let _lock = StateLock::acquire(&self.state_dir)?;

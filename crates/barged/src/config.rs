@@ -137,6 +137,23 @@ fn default_keep_awake_after_s() -> u64 {
     DEFAULT_KEEP_AWAKE_AFTER_S
 }
 
+pub(crate) const DEFAULT_MAX_SERVICES: u32 = 2;
+pub(crate) const DEFAULT_SERVICE_TTL_S: u64 = 3600;
+const DEFAULT_MAX_SERVICE_TTL_S: u64 = 24 * 3600;
+const DEFAULT_MAX_SERVICE_TUNNELS: u16 = 64;
+
+const fn default_max_services() -> u32 {
+    DEFAULT_MAX_SERVICES
+}
+
+const fn default_max_service_ttl_s() -> u64 {
+    DEFAULT_MAX_SERVICE_TTL_S
+}
+
+const fn default_max_service_tunnels() -> u16 {
+    DEFAULT_MAX_SERVICE_TUNNELS
+}
+
 /// Configuration for remote platform runs (`runs` block in `config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +175,15 @@ pub struct RunsConfig {
     /// Declared outputs are retained and pruned with their run's log.
     #[serde(default = "default_run_log_retention_s")]
     pub log_retention_s: u64,
+    /// Concurrent services. Zero disables services.
+    #[serde(default = "default_max_services")]
+    pub max_services: u32,
+    /// Maximum service lease in seconds. The default lease is capped by it.
+    #[serde(default = "default_max_service_ttl_s")]
+    pub max_service_ttl_s: u64,
+    /// Concurrent TCP tunnels per service. Zero disables tunnelling.
+    #[serde(default = "default_max_service_tunnels")]
+    pub max_service_tunnels: u16,
     /// The largest total of collected output bytes one run may declare, in
     /// bytes (default 1 GiB). A request asking for more is refused.
     #[serde(default = "default_run_outputs_max_bytes")]
@@ -197,6 +223,9 @@ impl Default for RunsConfig {
             volume: None,
             barge_state_dir: None,
             log_retention_s: DEFAULT_RUN_LOG_RETENTION_S,
+            max_services: DEFAULT_MAX_SERVICES,
+            max_service_ttl_s: DEFAULT_MAX_SERVICE_TTL_S,
+            max_service_tunnels: DEFAULT_MAX_SERVICE_TUNNELS,
             outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
             max_seed_bytes: DEFAULT_RUN_MAX_SEED_BYTES,
             max_submodule_bytes: DEFAULT_RUN_MAX_SUBMODULE_BYTES,
@@ -606,6 +635,11 @@ impl RunsConfig {
         }
         if !self.enabled {
             return Ok(());
+        }
+        if self.max_services > 0 && self.max_service_ttl_s == 0 {
+            return Err(Error::new(
+                "runs.max_service_ttl_s must be positive when services are enabled",
+            ));
         }
         match self.mode {
             None => Err(Error::new(

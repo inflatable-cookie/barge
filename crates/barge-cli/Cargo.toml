@@ -17,11 +17,11 @@ barge = { workspace = true }
 barge-gateway.workspace = true
 serde.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt", "signal", "time"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 barge-machine = { workspace = true }
 # The JSON envelope: the CLI encodes one document per command.
 serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "time"] }
 # The local time-zone offset for human output and the terminal's echo for
 # `machine pair`: the CLI's only platform calls (src/human.rs, src/console.rs).
 libc.workspace = true

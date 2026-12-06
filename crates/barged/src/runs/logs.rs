@@ -3,19 +3,25 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind as IoErrorKind, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::time::UNIX_EPOCH;
 
 use barge::run::{LogRef, OutputRecord, OutputStatus};
+use barge::Hold;
 use barge_machine::{auth, base64, RunLogResponse};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::registry::RunRegistry;
 use crate::{Error, Result};
 
 const META_SUFFIX: &str = ".meta.json";
 const LOG_SUFFIX: &str = ".log";
 const OUTPUT_SUFFIX: &str = ".output";
+const SERVICE_LOG_CAP: usize = 1024 * 1024;
+pub(super) const SERVICE_LOG_TAIL_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +30,9 @@ struct LogMeta {
     digest: String,
     location: String,
     created_unix_ms: u64,
+    /// Logical end offset of a service's circular log, if this is a service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ring_end: Option<u64>,
     /// One record per declared output, in declaration order. Each collected
     /// output's bytes sit in their own file, pruned with this record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -42,13 +51,15 @@ pub(crate) struct RetainedOutput {
 pub(crate) struct LogStore {
     dir: PathBuf,
     retention_ms: u64,
+    registry: Weak<RunRegistry>,
 }
 
 impl LogStore {
-    pub(crate) fn new(dir: PathBuf, retention_s: u64) -> Self {
+    pub(crate) fn new(dir: PathBuf, retention_s: u64, registry: Weak<RunRegistry>) -> Self {
         Self {
             dir,
             retention_ms: retention_s.saturating_mul(1000),
+            registry,
         }
     }
 
@@ -65,7 +76,13 @@ impl LogStore {
 
     /// Open a streaming writer for `request_id`'s raw log bytes. Refuses to
     /// overwrite an existing log whose metadata is already recorded.
-    pub(crate) fn create_writer(&self, request_id: &str, now_unix_ms: u64) -> Result<LogWriter> {
+    pub(crate) fn create_writer(
+        &self,
+        request_id: &str,
+        now_unix_ms: u64,
+        service: bool,
+        hold: Hold,
+    ) -> Result<LogWriter> {
         self.prune_expired(now_unix_ms);
         fs::create_dir_all(&self.dir).map_err(|error| {
             Error::new(format!(
@@ -82,6 +99,7 @@ impl LogStore {
         let file = OpenOptions::new()
             .create(true)
             .truncate(true)
+            .read(true)
             .write(true)
             .open(&path)
             .map_err(|error| {
@@ -89,9 +107,11 @@ impl LogStore {
             })?;
         Ok(LogWriter {
             store: self.clone(),
+            _hold: hold,
             request_id: request_id.to_string(),
             file,
             hasher: Sha256::new(),
+            ring_end: service.then_some(0),
             write_failed: false,
         })
     }
@@ -107,7 +127,13 @@ impl LogStore {
             return Ok(None);
         };
         let log_path = self.log_path(request_id);
-        let bytes = match fs::read(&log_path) {
+        let read = match meta.ring_end {
+            Some(end) => File::open(&log_path).and_then(|file| {
+                read_ring(&file, end, Some(0), SERVICE_LOG_CAP).map(|chunk| chunk.bytes)
+            }),
+            None => fs::read(&log_path),
+        };
+        let bytes = match read {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == IoErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -124,6 +150,22 @@ impl LogStore {
             },
             base64::encode(&bytes),
         )))
+    }
+
+    pub(super) fn read_service_chunk(
+        &self,
+        id: &str,
+        now: u64,
+        cursor: Option<u64>,
+    ) -> Result<Option<LogChunk>> {
+        self.prune_expired(now);
+        let Some(end) = self.read_meta(id)?.and_then(|meta| meta.ring_end) else {
+            return Ok(None);
+        };
+        File::open(self.log_path(id))
+            .and_then(|file| read_ring(&file, end, cursor, SERVICE_LOG_TAIL_BYTES))
+            .map(Some)
+            .map_err(|error| Error::new(format!("cannot read service log {id:?}: {error}")))
     }
 
     /// Open collected output `index` of `request_id` for streaming. `None` when
@@ -201,7 +243,8 @@ impl LogStore {
     /// Remove logs older than `retention_ms` relative to `now_unix_ms`,
     /// including orphan `.log` files that have no `.meta.json`.
     pub(crate) fn prune_expired(&self, now_unix_ms: u64) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
+        let (Some(registry), Ok(entries)) = (self.registry.upgrade(), fs::read_dir(&self.dir))
+        else {
             return;
         };
         let mut orphans = Vec::new();
@@ -226,21 +269,27 @@ impl LogStore {
                 }
             } else if let Some(request_id) = name.strip_suffix(LOG_SUFFIX) {
                 if !self.meta_path(request_id).exists() {
-                    orphans.push(path);
+                    orphans.push((request_id.to_owned(), path));
                 }
             } else if let Some(stem) = name.strip_suffix(OUTPUT_SUFFIX) {
                 // `<request id>.<index>.output`; a request ID has no dots.
-                let owner = stem.split_once('.').map(|(request_id, _)| request_id);
-                if owner.is_some_and(|request_id| !self.meta_path(request_id).exists()) {
-                    orphans.push(path);
+                if let Some((owner, _)) = stem.split_once('.') {
+                    if !self.meta_path(owner).exists() {
+                        orphans.push((owner.to_owned(), path));
+                    }
                 }
             }
         }
-        for path in orphans {
-            if let Some(mtime_ms) = file_mtime_unix_ms(&path) {
-                if now_unix_ms.saturating_sub(mtime_ms) >= self.retention_ms {
-                    let _ = fs::remove_file(&path);
-                }
+        for (id, path) in orphans {
+            if file_mtime_unix_ms(&path)
+                .is_some_and(|mtime| now_unix_ms.saturating_sub(mtime) >= self.retention_ms)
+            {
+                registry.with_inactive_run(&id, || {
+                    // An active writer may have published metadata since the scan.
+                    if !self.meta_path(&id).exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                });
             }
         }
     }
@@ -263,9 +312,11 @@ impl LogStore {
 #[derive(Debug)]
 pub(crate) struct LogWriter {
     store: LogStore,
+    _hold: Hold,
     request_id: String,
     file: File,
     hasher: Sha256,
+    ring_end: Option<u64>,
     write_failed: bool,
 }
 
@@ -274,11 +325,25 @@ impl LogWriter {
         if self.write_failed {
             return;
         }
-        if self.file.write_all(bytes).is_ok() {
+        if let Some(end) = &mut self.ring_end {
+            self.write_failed = write_ring(&self.file, end, bytes).is_err();
+        } else if self.file.write_all(bytes).is_ok() {
             self.hasher.update(bytes);
         } else {
             self.write_failed = true;
         }
+    }
+
+    pub(super) fn read_service_chunk(&self, cursor: Option<u64>) -> std::io::Result<LogChunk> {
+        if self.write_failed {
+            return Err(std::io::Error::other("cannot write service log"));
+        }
+        read_ring(
+            &self.file,
+            self.ring_end.unwrap_or_default(),
+            cursor,
+            SERVICE_LOG_TAIL_BYTES,
+        )
     }
 
     /// The store the run's log and outputs are kept in.
@@ -295,6 +360,12 @@ impl LogWriter {
         if self.file.flush().is_err() {
             self.write_failed = true;
         }
+        if let Some(end) = self.ring_end {
+            match read_ring(&self.file, end, Some(0), SERVICE_LOG_CAP) {
+                Ok(chunk) => self.hasher.update(chunk.bytes),
+                Err(_) => self.write_failed = true,
+            }
+        }
         let digest = format!("sha256:{}", auth::hex(&self.hasher.finalize()));
         let location = LogStore::location_for(&self.request_id);
         if !self.write_failed {
@@ -303,6 +374,7 @@ impl LogWriter {
                 digest: digest.clone(),
                 location: location.clone(),
                 created_unix_ms: finished_unix_ms,
+                ring_end: self.ring_end,
                 outputs,
             };
             if let Ok(encoded) = serde_json::to_vec(&meta) {
@@ -318,6 +390,51 @@ impl LogWriter {
         self.store.prune_expired(finished_unix_ms);
         LogRef { digest, location }
     }
+}
+
+pub(crate) struct LogChunk {
+    pub(crate) next: u64,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) finished: bool,
+}
+
+fn read_ring(
+    file: &File,
+    end: u64,
+    cursor: Option<u64>,
+    limit: usize,
+) -> std::io::Result<LogChunk> {
+    let cap = SERVICE_LOG_CAP as u64;
+    let start = cursor
+        .unwrap_or_else(|| end.saturating_sub(limit as u64))
+        .clamp(end.saturating_sub(cap), end);
+    let size = (end - start).min(limit as u64) as usize;
+    let offset = start % cap;
+    let split = size.min(SERVICE_LOG_CAP - offset as usize);
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes[..split], offset)?;
+    file.read_exact_at(&mut bytes[split..], 0)?;
+    let next = start + size as u64;
+    Ok(LogChunk {
+        next,
+        bytes,
+        finished: next == end,
+    })
+}
+
+fn write_ring(file: &File, end: &mut u64, mut bytes: &[u8]) -> std::io::Result<()> {
+    let cap = SERVICE_LOG_CAP as u64;
+    if bytes.len() > SERVICE_LOG_CAP {
+        let skip = bytes.len() - SERVICE_LOG_CAP;
+        *end += skip as u64;
+        bytes = &bytes[skip..];
+    }
+    let offset = *end % cap;
+    let split = bytes.len().min(SERVICE_LOG_CAP - offset as usize);
+    file.write_all_at(&bytes[..split], offset)?;
+    file.write_all_at(&bytes[split..], 0)?;
+    *end += bytes.len() as u64;
+    Ok(())
 }
 
 fn file_mtime_unix_ms(path: &Path) -> Option<u64> {
@@ -338,4 +455,89 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barge::testing::TempDir;
+
+    #[test]
+    fn pruning_preserves_an_old_live_log_until_its_handle_is_gone() {
+        use std::fs::FileTimes;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::service::Service;
+        use crate::SystemClock;
+
+        let temp = TempDir::new("live-service-log").unwrap();
+        let retention = 7 * 24 * 3600;
+        let registry = Arc::new(RunRegistry::new(retention, 1));
+        let service = Service::new(
+            "quiet".to_owned(),
+            Vec::new(),
+            &SystemClock,
+            Duration::from_secs(3600),
+            0,
+        )
+        .unwrap();
+        let (handle, _) = registry
+            .register_run(
+                "quiet",
+                "digest".to_owned(),
+                "repo",
+                "hash",
+                0,
+                0,
+                Some(service),
+            )
+            .unwrap();
+        let store = LogStore::new(
+            temp.path().to_path_buf(),
+            retention,
+            Arc::downgrade(&registry),
+        );
+        for id in ["quiet", "orphan"] {
+            let file = File::create(store.log_path(id)).unwrap();
+            file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+                .unwrap();
+        }
+        let now = (retention + 2) * 1000;
+        handle.cancel();
+        store.prune_expired(now);
+        assert!(
+            store.log_path("quiet").exists(),
+            "a stopping service can still write output"
+        );
+        assert!(!store.log_path("orphan").exists());
+        registry.discard_run("quiet");
+        store.prune_expired(now);
+        assert!(!store.log_path("quiet").exists());
+    }
+
+    #[test]
+    fn service_log_wraps_and_resumes_lagging_follower_at_oldest_retained_byte() {
+        let temp = TempDir::new("service-log-ring").unwrap();
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(temp.child("ring"))
+            .unwrap();
+        let mut end = 0;
+        write_ring(&file, &mut end, &vec![b'a'; SERVICE_LOG_CAP - 1]).unwrap();
+        write_ring(&file, &mut end, b"bcde").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), SERVICE_LOG_CAP as u64);
+        let tail = read_ring(&file, end, None, 4).unwrap();
+        assert_eq!(tail.bytes, b"bcde");
+        assert!(tail.finished);
+        let lagging = read_ring(&file, end, Some(0), 10).unwrap();
+        assert_eq!(lagging.bytes, b"aaaaaaaaaa");
+        assert_eq!(lagging.next, 13);
+        assert!(!lagging.finished);
+        let caught_up = read_ring(&file, end, Some(tail.next), 10).unwrap();
+        assert!(caught_up.finished);
+        assert!(caught_up.bytes.is_empty());
+    }
 }

@@ -5,6 +5,8 @@
 //! pending power action, so a thread pool would add concurrency (and races)
 //! without adding anything.
 
+mod services;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -34,7 +36,7 @@ use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
 use crate::pairing::{PairDecisionError, PairStartError, PairingStore};
 use crate::runs::registry::StreamAttach;
-use crate::runs::{RetainedOutput, RunError, RunManager};
+use crate::runs::{LogChunk, RetainedOutput, RunError, RunManager};
 use crate::state::{DaemonState, LEGACY_CLIENT_ID};
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
 use crate::{
@@ -440,6 +442,7 @@ type Answer = std::result::Result<(u16, String), Refusal>;
 enum Handled {
     Json(u16, String),
     Stream(String, StreamAttach),
+    ServiceLogs(String, LogChunk),
     /// A retained output's bytes, sent as they are read.
     File(RetainedOutput),
 }
@@ -647,6 +650,13 @@ impl Daemon {
         listeners: Vec<TcpListener>,
         running: &AtomicBool,
     ) -> crate::Result<()> {
+        let tunnels = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("barged-tunnels")
+            .enable_io()
+            .enable_time()
+            .build()
+            .map_err(|error| Error::new(format!("cannot start service tunnel worker: {error}")))?;
         self.check_tailnet(Instant::now());
         let _mdns = self.start_mdns(listeners.first());
         let primary = self.primary_surface();
@@ -658,7 +668,7 @@ impl Daemon {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         accepted_any = true;
-                        self.handle(stream, peer, surface);
+                        self.handle(stream, peer, surface, tunnels.handle());
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(error) => {
@@ -668,7 +678,7 @@ impl Daemon {
             }
             if let Some((stream, peer)) = self.accept_tailnet()? {
                 accepted_any = true;
-                self.handle(stream, peer, Surface::Tailnet);
+                self.handle(stream, peer, Surface::Tailnet, tunnels.handle());
             }
             if !accepted_any {
                 std::thread::sleep(ACCEPT_POLL);
@@ -750,7 +760,13 @@ impl Daemon {
         }
     }
 
-    fn handle(&self, mut stream: TcpStream, peer: SocketAddr, surface: Surface) {
+    fn handle(
+        &self,
+        mut stream: TcpStream,
+        peer: SocketAddr,
+        surface: Surface,
+        tunnels: &tokio::runtime::Handle,
+    ) {
         let head = stream
             .set_nonblocking(false)
             .and_then(|()| stream.set_read_timeout(Some(READ_TIMEOUT)))
@@ -769,6 +785,15 @@ impl Daemon {
         // loop so a slow upload or commit probe never stalls `/v1/state`,
         // power actions, cancel requests or pairing approvals.
         let path = head.url.split(['?', '#']).next().unwrap_or("");
+        if let Some((id, port)) = services::connect_path(path) {
+            match self.prepare_service_tunnel(&head, peer, surface, id, port) {
+                Ok(tunnel) => {
+                    tunnels.spawn(services::connect(stream, head, tunnel));
+                }
+                Err((status, body)) => write_json_response(&mut stream, status, &body),
+            }
+            return;
+        }
         if head.method == "POST"
             && matches!(
                 path,
@@ -780,7 +805,7 @@ impl Daemon {
         }
 
         let max_body = if head.method == "POST"
-            && (path == "/v1/runs/start"
+            && (matches!(path, "/v1/runs/start" | "/v1/services/start")
                 || (path.starts_with("/v1/runs/") && path.ends_with("/git-credential")))
         {
             MAX_RUN_CONTROL_BODY
@@ -796,6 +821,10 @@ impl Daemon {
                 std::thread::spawn(move || {
                     stream_run_response(stream, runs, request_id, attach);
                 });
+            }
+            Ok(Handled::ServiceLogs(id, first)) => {
+                let runs = Arc::clone(&self.runs);
+                std::thread::spawn(move || services::stream_logs(stream, &runs, &id, first));
             }
             Ok(Handled::File(output)) => {
                 // A large output would stall the accept loop, so it streams on
@@ -867,7 +896,9 @@ impl Daemon {
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
         match self.dispatch(request, peer, surface)? {
             Handled::Json(status, body) => Ok((status, body)),
-            Handled::Stream(_, _) | Handled::File(_) => Ok((200, String::new())),
+            Handled::Stream(_, _) | Handled::ServiceLogs(_, _) | Handled::File(_) => {
+                Ok((200, String::new()))
+            }
         }
     }
 
@@ -967,7 +998,10 @@ impl Daemon {
             }
         }
 
-        if let Some(outcome) = self.dispatch_runs(method, &path, body) {
+        if let Some(outcome) = self
+            .dispatch_services(method, &path, body)
+            .or_else(|| self.dispatch_runs(method, &path, body))
+        {
             return outcome;
         }
 
@@ -1173,6 +1207,9 @@ impl Daemon {
                     "images".to_string(),
                 ];
                 state.run_images = self.runs.image_profiles().cloned().collect();
+                let services = self.runs.list_services().map_err(run_refusal)?;
+                state.max_services = Some(services.max_services);
+                state.services = services.services;
             }
         }
         if include_power {
@@ -1479,6 +1516,12 @@ impl Daemon {
         if document.schema != RUN_START_REQUEST_SCHEMA {
             return Err(schema_mismatch(RUN_START_REQUEST_SCHEMA, &document.schema));
         }
+        self.require_no_power_countdown()?;
+        let response = self.runs.start(document).map_err(run_refusal)?;
+        Ok((202, encode(&response)?))
+    }
+
+    fn require_no_power_countdown(&self) -> std::result::Result<(), Refusal> {
         // A countdown still running would sleep the machine under the run. That
         // includes one whose power call is in flight: it stays pending until the
         // call returns.
@@ -1495,8 +1538,7 @@ impl Daemon {
                 ),
             ));
         }
-        let response = self.runs.start(document).map_err(run_refusal)?;
-        Ok((202, encode(&response)?))
+        Ok(())
     }
 
     fn runs_cancel(&self, request_id: &str, body: &str) -> Answer {
@@ -1670,14 +1712,18 @@ fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Re
 }
 
 fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
-    let response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{RUN_KEEPALIVE_HEADER}: 15\r\nConnection: close\r\n\r\n{body}",
-        reason(status),
-        body.len()
-    );
+    let response = json_response(status, body);
     if let Err(error) = stream.write_all(response.as_bytes()) {
         eprintln!("barged: cannot answer the client: {error}");
     }
+}
+
+fn json_response(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{RUN_KEEPALIVE_HEADER}: 15\r\nConnection: close\r\n\r\n{body}",
+        reason(status),
+        body.len()
+    )
 }
 
 fn run_refusal(error: RunError) -> Refusal {
@@ -1707,7 +1753,7 @@ fn stream_run_response(
     let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     if stream.write_all(header.as_bytes()).is_err() {
         if let StreamAttach::Live(guard) = attach {
-            guard.handle().cancel();
+            guard.handle().disconnect();
         }
         return;
     }
@@ -1750,19 +1796,19 @@ fn stream_run_response(
             let mut seq = 0u64;
             let mut last_sent = Instant::now();
             loop {
-                let (events, finished) = handle.read_events_from(cursor, STREAM_POLL);
+                let (events, next, finished) = handle.read_events_from(cursor, STREAM_POLL);
                 for mut event in events {
                     seq += 1;
                     event.seq = seq;
                     if !write_stream_event(&mut stream, &event) {
                         if !handle.is_finished() {
-                            handle.cancel();
+                            handle.disconnect();
                         }
                         return;
                     }
-                    cursor += 1;
                     last_sent = Instant::now();
                 }
+                cursor = next;
                 if finished {
                     let _ = stream.write_all(b"0\r\n\r\n");
                     let _ = stream.flush();
@@ -1778,13 +1824,13 @@ fn stream_run_response(
                         },
                     );
                     if !write_stream_event(&mut stream, &keepalive) {
-                        handle.cancel();
+                        handle.disconnect();
                         return;
                     }
                     last_sent = Instant::now();
                 }
                 if peer_disconnected(&stream) {
-                    handle.cancel();
+                    handle.disconnect();
                     return;
                 }
             }
@@ -1910,6 +1956,7 @@ struct Request {
 }
 
 struct RequestHead {
+    version: Option<u8>,
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -1989,6 +2036,7 @@ fn read_request_head(stream: &mut TcpStream) -> std::result::Result<RequestHead,
         None => 0,
     };
     Ok(RequestHead {
+        version: parsed.version,
         method,
         url,
         headers,
@@ -2096,6 +2144,7 @@ fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -2389,11 +2438,14 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (accepted, ready) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
             let (stream, peer) = listener.accept().unwrap();
             accepted.send(()).unwrap();
-            daemon.handle(stream, peer, Surface::Tailnet);
+            daemon.handle(stream, peer, Surface::Tailnet, runtime.handle());
             let (stream, peer) = listener.accept().unwrap();
-            daemon.handle(stream, peer, Surface::Tailnet);
+            daemon.handle(stream, peer, Surface::Tailnet, runtime.handle());
         });
         let mut slow = TcpStream::connect(address).unwrap();
         slow.write_all(b"POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")

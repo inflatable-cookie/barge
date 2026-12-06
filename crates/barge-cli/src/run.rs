@@ -258,7 +258,7 @@ fn remote(json: bool, flags: RunFlags) -> Result<()> {
     }
 }
 
-fn write_event(event: RunEvent) {
+pub(crate) fn write_event(event: RunEvent) {
     let mut stderr = std::io::stderr().lock();
     let _ = match event {
         RunEvent::Stage(stage) => writeln!(stderr, "barge: {stage:?}"),
