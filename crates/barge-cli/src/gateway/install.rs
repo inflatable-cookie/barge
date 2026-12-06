@@ -609,7 +609,9 @@ mod tests {
         let socket = {
             let path = layout.system(barge_gateway::bind_broker::SOCKET_PATH);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            // The fake executor only needs a pathname. The Mac VM exercises
+            // removal against launchd's actual socket.
+            fs::write(&path, []).unwrap();
             path
         };
         let uninstall =
