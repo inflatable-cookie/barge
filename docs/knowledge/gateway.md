@@ -132,7 +132,11 @@ destination as `host:port`. With port zero the host picks a port and
 reports it as `RouteEntry::tcp_addr`. Aliases on different ports can share an
 IP. A macOS host using the broker ensures each additional IP on `lo0`
 before binding, including on cold start. It removes the IP after the last
-listener using it is retired. Private mode never calls the system broker.
+listener using it is retired. A failed registration removes a newly added IP
+only when the broker confirms it created the address. An older broker's
+acknowledgement or a lost reply leaves the address in place until a route
+using it is successfully registered and later retired. Private mode runs
+without the system broker.
 
 ## Import schema
 

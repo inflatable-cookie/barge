@@ -24,6 +24,8 @@ mod protocol {
     const BIND: &[u8; 4] = b"BGB1";
     const LOOPBACK: &[u8; 4] = b"BGL1";
     const ACK: u8 = b'1';
+    const UNCHANGED: u8 = b'0';
+    const TRACKED_ADD: u8 = 3;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Loopback {
@@ -87,7 +89,7 @@ mod protocol {
         mut stream: UnixStream,
         operator: u32,
         bind: impl Fn(SocketAddr) -> io::Result<TcpListener>,
-        alias: impl Fn(Loopback, Ipv4Addr) -> io::Result<()>,
+        alias: impl Fn(Loopback, Ipv4Addr) -> io::Result<bool>,
     ) -> io::Result<()> {
         if peer_uid(&stream)? != operator {
             return Err(io::Error::new(
@@ -102,15 +104,16 @@ mod protocol {
             let mut payload = [0; 5];
             stream.read_exact(&mut payload)?;
             let [action, a, b, c, d] = payload;
+            let tracked = action == TRACKED_ADD;
             let action = match action {
-                1 => Loopback::Add,
+                1 | TRACKED_ADD => Loopback::Add,
                 2 => Loopback::Remove,
                 _ => return Err(rights::invalid("unknown bind broker alias operation")),
             };
             let ip = Ipv4Addr::new(a, b, c, d);
             check_alias(ip)?;
-            alias(action, ip)?;
-            return stream.write_all(&[ACK]);
+            let changed = alias(action, ip)?;
+            return stream.write_all(&[if tracked && !changed { UNCHANGED } else { ACK }]);
         }
         if &request != BIND {
             return Err(rights::invalid("unknown bind broker protocol"));
@@ -146,25 +149,48 @@ mod protocol {
     }
 
     pub(super) fn request_alias(
-        mut stream: UnixStream,
+        stream: UnixStream,
         action: Loopback,
         ip: Ipv4Addr,
     ) -> io::Result<()> {
-        check_alias(ip)?;
-        bounded(&stream)?;
-        let [a, b, c, d] = ip.octets();
         let action = match action {
             Loopback::Add => 1,
             Loopback::Remove => 2,
         };
+        match exchange_alias(stream, action, ip)? {
+            ACK => Ok(()),
+            _ => Err(rights::invalid("invalid bind broker alias reply")),
+        }
+    }
+
+    // A true reply proves this request created the alias. Older brokers
+    // close on the new operation. A lost reply can look the same, so even
+    // after retrying the idempotent legacy add we have no creation proof.
+    pub(super) fn ensure_alias(
+        mut connect: impl FnMut() -> io::Result<UnixStream>,
+        ip: Ipv4Addr,
+    ) -> io::Result<bool> {
+        match exchange_alias(connect()?, TRACKED_ADD, ip) {
+            Ok(ACK) => Ok(true),
+            Ok(UNCHANGED) => Ok(false),
+            Ok(_) => Err(rights::invalid("invalid bind broker alias reply")),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                request_alias(connect()?, Loopback::Add, ip)?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn exchange_alias(mut stream: UnixStream, action: u8, ip: Ipv4Addr) -> io::Result<u8> {
+        check_alias(ip)?;
+        bounded(&stream)?;
+        let [a, b, c, d] = ip.octets();
         stream.write_all(LOOPBACK)?;
         stream.write_all(&[action, a, b, c, d])?;
         let mut response = [0];
         stream.read_exact(&mut response)?;
-        if response != [ACK] {
-            return Err(rights::invalid("invalid bind broker alias reply"));
-        }
-        Ok(())
+        Ok(response[0])
     }
 
     #[cfg(test)]
@@ -208,7 +234,7 @@ mod protocol {
                             |_| panic!("alias requests never bind"),
                             |actual, addr| {
                                 assert_eq!((actual, addr), (action, ip));
-                                Ok(())
+                                Ok(false)
                             },
                         )
                     });
@@ -233,6 +259,55 @@ mod protocol {
                 );
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             }
+        }
+
+        #[test]
+        fn tracked_add_distinguishes_creation_from_an_existing_alias() {
+            let ip = Ipv4Addr::new(127, 1, 0, 83);
+            for created in [false, true] {
+                let (client, broker) = UnixStream::pair().unwrap();
+                std::thread::scope(|scope| {
+                    let server = scope.spawn(|| {
+                        serve(
+                            broker,
+                            crate::private_state::uid(),
+                            |_| panic!("alias requests never bind"),
+                            |action, addr| {
+                                assert_eq!((action, addr), (Loopback::Add, ip));
+                                Ok(created)
+                            },
+                        )
+                    });
+                    let mut client = Some(client);
+                    assert_eq!(
+                        ensure_alias(|| Ok(client.take().unwrap()), ip).unwrap(),
+                        created
+                    );
+                    server.join().unwrap().unwrap();
+                });
+            }
+        }
+
+        #[test]
+        fn fallback_after_a_closed_tracked_request_does_not_claim_creation() {
+            let ip = Ipv4Addr::new(127, 1, 0, 83);
+            let (first, mut closed) = UnixStream::pair().unwrap();
+            let (second, mut legacy) = UnixStream::pair().unwrap();
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let mut frame = [0; 9];
+                    closed.read_exact(&mut frame).unwrap();
+                    assert_eq!(&frame[..5], b"BGL1\x03");
+                    drop(closed);
+                    legacy.read_exact(&mut frame).unwrap();
+                    assert_eq!(&frame[..5], b"BGL1\x01");
+                    assert_eq!(frame[5..], ip.octets());
+                    legacy.write_all(&[ACK]).unwrap();
+                });
+                let mut clients = [first, second].into_iter();
+                assert!(!ensure_alias(|| Ok(clients.next().unwrap()), ip).unwrap());
+                server.join().unwrap();
+            });
         }
 
         #[test]
@@ -389,12 +464,17 @@ mod macos {
         protocol::request_alias(connect()?, Loopback::Add, ip)
     }
 
+    /// Ensure the alias and report whether its creation was confirmed.
+    pub(crate) fn ensure_tracked_loopback_alias(ip: Ipv4Addr) -> io::Result<bool> {
+        protocol::ensure_alias(connect, ip)
+    }
+
     /// Remove an IPv4 alias from `lo0` through the installed broker.
     pub fn remove_loopback_alias(ip: Ipv4Addr) -> io::Result<()> {
         protocol::request_alias(connect()?, Loopback::Remove, ip)
     }
 
-    fn apply_loopback(action: Loopback, ip: Ipv4Addr) -> io::Result<()> {
+    fn apply_loopback(action: Loopback, ip: Ipv4Addr) -> io::Result<bool> {
         let configured = ifconfig(&["lo0"])?;
         let present = String::from_utf8_lossy(&configured).lines().any(|line| {
             let mut fields = line.split_whitespace();
@@ -409,9 +489,9 @@ mod macos {
             Loopback::Remove if present => {
                 ifconfig(&["lo0", "-alias", &ip])?;
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     fn ifconfig(args: &[&str]) -> io::Result<Vec<u8>> {
@@ -477,6 +557,6 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use macos::request;
-#[cfg(target_os = "macos")]
 pub use macos::{ensure_loopback_alias, launch_daemon, remove_loopback_alias, serve_launchd};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{ensure_tracked_loopback_alias, request};

@@ -400,7 +400,10 @@ impl Registry {
         // Bind first so a failed alias leaves the old route and listener in place.
         let plan = self
             .aliases
-            .prepare(table.values().map(|active| &active.entry.route))
+            .prepare(
+                table.values().map(|active| &active.entry.route),
+                TcpListener::bind,
+            )
             .await?;
         for active in table.values_mut() {
             active.entry.tcp_addr = plan.address(&active.entry.route);
