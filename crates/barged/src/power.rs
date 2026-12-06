@@ -800,6 +800,7 @@ impl Notices {
                     let monotonic = (!starting)
                         .then(|| clock_time(libc::CLOCK_MONOTONIC))
                         .flatten();
+                    SLEEP_NOTICES.fetch_add(1, Ordering::SeqCst);
                     resume_tracker()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -882,8 +883,28 @@ impl Notices {
 #[cfg(target_os = "linux")]
 static NOTICES: Mutex<Option<Arc<Notices>>> = Mutex::new(None);
 
+/// logind's sleep and resume notices seen by this process. The idle hand-back
+/// compares them between readings, so a sleep of a few seconds is noticed as
+/// well as a long one (docs/knowledge/machines.md, "Keeping awake").
+#[cfg(target_os = "linux")]
+static SLEEP_NOTICES: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(target_os = "linux")]
 static RESUME_TRACKER: Mutex<ResumeTracker> = Mutex::new(ResumeTracker::new());
+
+/// How many sleep or resume notices this process has seen, or `None` where the
+/// platform has none. Any change between two readings means the machine slept
+/// in between, however short the sleep was.
+pub(crate) fn sleep_notices() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(SLEEP_NOTICES.load(Ordering::SeqCst))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn resume_tracker() -> &'static Mutex<ResumeTracker> {

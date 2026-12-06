@@ -1253,39 +1253,37 @@ fn unlocked_inhibitor_stays_active_while_lock_overrides_inhibitor_and_unlock_res
 }
 
 #[test]
-fn the_published_document_carries_the_desktop_idle_policy() {
-    struct FakePolicy(Mutex<Option<u64>>);
-
-    impl DesktopPolicy for FakePolicy {
-        fn idle_suspend_after_s(&self) -> Option<u64> {
-            *self.0.lock().unwrap()
-        }
-    }
-
+fn the_published_document_carries_the_cached_desktop_idle_policy() {
     let temp = barge::testing::TempDir::new("barged-presence-policy").unwrap();
     let out = temp.child("user.json");
     let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
-    let policy = Arc::new(FakePolicy(Mutex::new(Some(900))));
+    let cache = DesktopPolicyCache::default();
+    let source = Arc::new(FakeSource::new(Some(400_000)));
     let mut monitor = PresenceMonitor::new(
         &out,
-        Some(Arc::new(FakeSource::new(Some(400_000)))),
+        Some(source.clone()),
         Arc::new(FakeSource::new(None)),
         clock.clone(),
     )
-    .with_desktop_policy(policy.clone());
+    .with_desktop_policy(cache.clone());
     monitor.init(SessionState::ActiveGraphical).unwrap();
-    assert_eq!(read_doc(&out).idle_suspend_after_s, Some(900));
+    // Nothing has been read yet: the document is written at once without it
+    // rather than waiting for a settings read.
+    assert_eq!(read_doc(&out).idle_suspend_after_s, None);
 
-    // A desktop set never to idle-suspend is published as zero, and the
-    // heartbeat carries a changed policy without a state change.
-    *policy.0.lock().unwrap() = Some(0);
+    // A returning user is published immediately with whatever the cache holds;
+    // the monitor never calls the (potentially slow) settings source itself.
+    cache.set(900);
+    clock.advance(1_000);
+    source.set_idle_ms(Some(1_000));
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.idle_suspend_after_s, Some(900));
+
+    // A policy change rides the next heartbeat without a state change.
+    cache.set(0);
     clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
     monitor.tick_heartbeat().unwrap();
     assert_eq!(read_doc(&out).idle_suspend_after_s, Some(0));
-
-    // A policy that cannot be read is omitted rather than guessed.
-    *policy.0.lock().unwrap() = None;
-    clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
-    monitor.tick_heartbeat().unwrap();
-    assert_eq!(read_doc(&out).idle_suspend_after_s, None);
 }

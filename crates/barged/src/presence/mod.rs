@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge::run::UserActivitySource;
@@ -68,6 +68,25 @@ pub trait DesktopPolicy: Send + Sync {
     /// The desktop's idle-suspend timeout in seconds, zero when it never
     /// idle-suspends, or `None` when the policy cannot be read.
     fn idle_suspend_after_s(&self) -> Option<u64>;
+}
+
+/// The desktop's idle-suspend policy, shared between the monitor that publishes
+/// it and the thread that reads the desktop's settings. A state transition
+/// never waits for a settings read.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopPolicyCache(Arc<Mutex<Option<u64>>>);
+
+impl DesktopPolicyCache {
+    /// Remember the last readable timeout in seconds; zero means the desktop
+    /// never idle-suspends. A failed read leaves the previous value in place.
+    pub fn set(&self, seconds: u64) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(seconds);
+    }
+
+    /// The last readable timeout, or `None` when none has been read yet.
+    pub fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Desktop session classification supplied by logind.
@@ -401,7 +420,7 @@ pub struct PresenceMonitor {
     resume: ResumeTracker,
     latest_source: Option<&'static str>,
     published: Option<PresenceDocument>,
-    policy: Option<Arc<dyn DesktopPolicy>>,
+    policy_cache: DesktopPolicyCache,
 }
 
 impl std::fmt::Debug for PresenceMonitor {
@@ -443,14 +462,16 @@ impl PresenceMonitor {
             resume: ResumeTracker::default(),
             latest_source: None,
             published: None,
-            policy: None,
+            policy_cache: DesktopPolicyCache::default(),
         }
     }
 
-    /// Publish the session desktop's own idle-suspend policy with every write,
-    /// so `barged` can follow it instead of guessing.
-    pub fn with_desktop_policy(mut self, policy: Arc<dyn DesktopPolicy>) -> Self {
-        self.policy = Some(policy);
+    /// Publish the desktop's own idle-suspend policy with every write, so
+    /// `barged` can follow it instead of guessing. The value comes from the
+    /// cache another thread fills; the event loop never blocks on a settings
+    /// read.
+    pub fn with_desktop_policy(mut self, cache: DesktopPolicyCache) -> Self {
+        self.policy_cache = cache;
         self
     }
 
@@ -540,7 +561,6 @@ impl PresenceMonitor {
     /// Refresh `refreshed_at_unix_ms` (and flush any in-memory source change)
     /// when at least `heartbeat_interval` has elapsed since the last write.
     pub fn tick_heartbeat(&mut self) -> Result<()> {
-        let policy = self.desktop_idle_suspend_after_s();
         let Some(current) = self.published.as_mut() else {
             return Ok(());
         };
@@ -551,7 +571,7 @@ impl PresenceMonitor {
             if let Some(source) = self.latest_source {
                 current.source = source.to_string();
             }
-            current.idle_suspend_after_s = policy;
+            current.idle_suspend_after_s = self.policy_cache.get();
             write_presence_atomic(&self.output, current)?;
         }
         Ok(())
@@ -821,19 +841,11 @@ impl PresenceMonitor {
             since_unix_ms: now,
             refreshed_at_unix_ms: now,
             source: source.to_string(),
-            idle_suspend_after_s: self.desktop_idle_suspend_after_s(),
+            idle_suspend_after_s: self.policy_cache.get(),
         };
         write_presence_atomic(&self.output, &doc)?;
         self.published = Some(doc);
         Ok(())
-    }
-
-    /// The desktop's own idle-suspend timeout, read from the policy source
-    /// when one is configured.
-    fn desktop_idle_suspend_after_s(&self) -> Option<u64> {
-        self.policy
-            .as_ref()
-            .and_then(|policy| policy.idle_suspend_after_s())
     }
 }
 

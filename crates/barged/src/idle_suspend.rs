@@ -335,6 +335,7 @@ impl Handback {
             explicit_threshold_s,
             work,
             admission,
+            sleep_notices: Arc::new(crate::power::sleep_notices),
             last: Arc::new(Mutex::new(None)),
         };
         let spawned = thread::Builder::new()
@@ -378,17 +379,21 @@ struct Worker {
     explicit_threshold_s: Option<u64>,
     work: Arc<dyn Fn(u64) -> Work + Send + Sync>,
     admission: Arc<Mutex<()>>,
-    /// The last reading's two clocks, so a sleep between readings is visible.
-    /// Shared with the countdown's last check.
+    /// Sleep notices seen by the daemon, so even a short sleep is visible.
+    sleep_notices: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// The last reading's two clocks and sleep notice count, so a sleep between
+    /// readings is visible. Shared with the countdown's last check.
     last: Arc<Mutex<Option<Sample>>>,
 }
 
-/// One reading of both clocks. The wall clock jumps across a sleep and the
-/// monotonic clock does not, which is how a wait that spanned one is told
-/// apart from a wait that did not.
+/// One reading of both clocks and of logind's sleep notices. The wall clock
+/// jumps across a sleep and the monotonic clock does not; the notice count
+/// moves for a sleep of any length. Together they tell a wait that spanned a
+/// sleep apart from one that did not.
 struct Sample {
     wall_unix_ms: u64,
     monotonic: Instant,
+    sleep_notices: Option<u64>,
 }
 
 impl Worker {
@@ -562,7 +567,7 @@ impl Worker {
 
     /// Whether the machine slept between this reading and the previous one.
     fn slept_since_last(&self, now_unix_ms: u64, monotonic: Instant) -> bool {
-        slept_between(&self.last, now_unix_ms, monotonic)
+        slept_between(&self.last, now_unix_ms, monotonic, (self.sleep_notices)())
     }
 
     /// The check that runs immediately before the countdown's action, so a
@@ -574,10 +579,11 @@ impl Worker {
         let desk = Arc::clone(&self.desk);
         let work = Arc::clone(&self.work);
         let last = Arc::clone(&self.last);
+        let sleep_notices = Arc::clone(&self.sleep_notices);
         let explicit_threshold_s = self.explicit_threshold_s;
         Arc::new(move || {
             let now_unix_ms = clock.now_unix_ms();
-            if slept_between(&last, now_unix_ms, clock.now_monotonic()) {
+            if slept_between(&last, now_unix_ms, clock.now_monotonic(), sleep_notices()) {
                 return Err(Reason::MachineSlept.to_string());
             }
             let reading = desk.read(now_unix_ms);
@@ -605,18 +611,32 @@ impl Worker {
 /// Whether the machine slept between this reading and the previous one. Acting
 /// on a wait that spanned a sleep would suspend the machine straight back after
 /// a resume, so it ends the hand-back instead.
-fn slept_between(last: &Mutex<Option<Sample>>, now_unix_ms: u64, monotonic: Instant) -> bool {
+///
+/// logind's sleep notices catch a sleep of any length; the clock gap is the
+/// backstop for a machine whose notice stream is unavailable, and needs a sleep
+/// longer than [`SLEEP_GAP_SLACK`] to show.
+fn slept_between(
+    last: &Mutex<Option<Sample>>,
+    now_unix_ms: u64,
+    monotonic: Instant,
+    sleep_notices: Option<u64>,
+) -> bool {
     let mut last = lock(last);
     let slept = last.as_ref().is_some_and(|last| {
+        let noticed = match (last.sleep_notices, sleep_notices) {
+            (Some(previous), Some(current)) => previous != current,
+            _ => false,
+        };
         let wall = u128::from(now_unix_ms.saturating_sub(last.wall_unix_ms));
         let steady = monotonic
             .saturating_duration_since(last.monotonic)
             .as_millis();
-        steady + SLEEP_GAP_SLACK.as_millis() < wall
+        noticed || steady + SLEEP_GAP_SLACK.as_millis() < wall
     });
     *last = Some(Sample {
         wall_unix_ms: now_unix_ms,
         monotonic,
+        sleep_notices,
     });
     slept
 }
@@ -754,6 +774,7 @@ mod tests {
         foreign: Arc<Mutex<Foreign>>,
         work: Arc<Mutex<Work>>,
         performed: Arc<AtomicUsize>,
+        notices: Arc<AtomicU64>,
     }
 
     fn fixture(
@@ -790,6 +811,8 @@ mod tests {
             reading: Mutex::new(reading),
             resets: AtomicUsize::new(0),
         });
+        let notices = Arc::new(AtomicU64::new(0));
+        let notices_source = Arc::clone(&notices);
         let work_state = Arc::new(Mutex::new(Work::default()));
         let work_source: Arc<dyn Fn(u64) -> Work + Send + Sync> = match work {
             Some(source) => source,
@@ -806,6 +829,7 @@ mod tests {
                 explicit_threshold_s,
                 work: work_source,
                 admission: Arc::new(Mutex::new(())),
+                sleep_notices: Arc::new(move || Some(notices_source.load(Ordering::SeqCst))),
                 last: Arc::new(Mutex::new(None)),
             },
             desk,
@@ -814,6 +838,7 @@ mod tests {
             foreign,
             work: work_state,
             performed,
+            notices,
         }
     }
 
@@ -825,6 +850,10 @@ mod tests {
 
         fn set_work(&self, work: Work) {
             *lock(&self.work) = work;
+        }
+
+        fn note_sleep(&self) {
+            self.notices.fetch_add(1, Ordering::SeqCst);
         }
 
         fn set_foreign(&self, foreign: Foreign) {
@@ -953,6 +982,103 @@ mod tests {
             fixture.worker.countdown_once(pending),
             Countdown::Cancel(Reason::DeskIdleNotLongEnough)
         ));
+    }
+
+    #[test]
+    fn a_user_return_written_to_the_presence_file_withdraws_the_sleep_at_the_deadline() {
+        use crate::presence::{
+            write_presence_atomic, PresenceDocument, PresenceState, PRESENCE_SCHEMA,
+        };
+
+        let temp = barge::testing::TempDir::new("idle-handback-presence").unwrap();
+        let dir = temp.path().join("presence");
+        std::fs::create_dir(&dir).unwrap();
+        let write = |state: PresenceState, since: u64, refreshed: u64| {
+            write_presence_atomic(
+                &dir.join("tom.json"),
+                &PresenceDocument {
+                    schema: PRESENCE_SCHEMA.to_string(),
+                    state,
+                    since_unix_ms: since,
+                    refreshed_at_unix_ms: refreshed,
+                    source: "idle_monitor".to_string(),
+                    idle_suspend_after_s: None,
+                },
+            )
+            .unwrap();
+        };
+
+        let clock = Arc::new(FakeClock::new(1_100_000));
+        let performed = Arc::new(AtomicUsize::new(0));
+        let power = PowerController::new(
+            Arc::new(FakePower {
+                foreign: Arc::new(Mutex::new(Foreign::Readable(false))),
+                performed: Arc::clone(&performed),
+            }),
+            clock.clone(),
+        );
+        write(PresenceState::Idle, 100_000, 1_100_000);
+        let worker = Worker {
+            clock: clock.clone(),
+            power: power.clone(),
+            desk: Arc::new(SystemDesk {
+                presence: Some(PresenceConfig {
+                    dir: dir.clone(),
+                    max_age_s: 600,
+                }),
+                power: power.clone(),
+                policy: None,
+                seen_idle_at_unix_ms: Mutex::new(None),
+            }),
+            explicit_threshold_s: Some(900),
+            work: Arc::new(|_now| Work::default()),
+            admission: Arc::new(Mutex::new(())),
+            sleep_notices: Arc::new(|| None),
+            last: Arc::new(Mutex::new(None)),
+        };
+        let _pending = match worker.step() {
+            Step::Scheduled(pending) => pending,
+            _ => panic!("expected the hand-back to schedule a sleep"),
+        };
+
+        // The helper publishes the return at once, so the deadline check sees
+        // an active desk even though no periodic sample ran after it.
+        write(PresenceState::Active, 1_150_000, 1_150_000);
+        clock.advance(u64::from(HANDBACK_COUNTDOWN_S) * 1000);
+        assert_eq!(power.fire_due(), None);
+        assert_eq!(performed.load(Ordering::SeqCst), 0);
+        assert_eq!(power.pending(), None);
+    }
+
+    #[test]
+    fn a_short_sleep_during_the_countdown_ends_the_hand_back() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let pending = fixture.schedule();
+
+        // Another actor suspends for thirty seconds: less than the clock-gap
+        // slack, so only logind's sleep notice marks it.
+        fixture.clock.sleep(30_000);
+        fixture.note_sleep();
+        assert!(matches!(
+            fixture.worker.countdown_once(pending),
+            Countdown::Cancel(Reason::MachineSlept)
+        ));
+        assert!(fixture.power.cancel_if(pending));
+        assert_eq!(fixture.performed(), 0);
+    }
+
+    #[test]
+    fn a_short_sleep_spanning_the_deadline_withdraws_the_sleep() {
+        let fixture = fixture(1_100_000, idle_since(100_000), Some(900));
+        let _pending = fixture.schedule();
+
+        // The machine resumes exactly at the deadline with fresh-looking idle
+        // presence: the notice count, not the clock gap, must stop the sleep.
+        fixture.clock.sleep(u64::from(HANDBACK_COUNTDOWN_S) * 1000);
+        fixture.note_sleep();
+        assert_eq!(fixture.power.fire_due(), None);
+        assert_eq!(fixture.performed(), 0, "logind was never asked to sleep");
+        assert_eq!(fixture.pending_sleep(), None);
     }
 
     #[test]

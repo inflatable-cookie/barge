@@ -15,6 +15,7 @@ pub(super) use policy::GsettingsIdlePolicy;
 use std::future::pending;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -25,8 +26,8 @@ use futures_lite::StreamExt;
 use zbus::{Connection, Message, MessageStream};
 
 use super::{
-    remove_presence_file, IdleSource, MonotonicSystemClock, PresenceEvent, PresenceMonitor,
-    SessionState,
+    remove_presence_file, DesktopPolicyCache, IdleSource, MonotonicSystemClock, PresenceEvent,
+    PresenceMonitor, SessionState,
 };
 use crate::{Error, Result};
 use gnome::MutterIdle;
@@ -388,13 +389,22 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     };
 
     let stop = stop_signal(stop_rx)?;
+    // The desktop's settings are read off the event loop, so returning from
+    // idle publishes at once even when `gsettings` is slow.
+    let policy_cache = DesktopPolicyCache::default();
+    let policy_stop = Arc::new(AtomicBool::new(false));
+    policy::watch(
+        Arc::new(GsettingsIdlePolicy),
+        policy_cache.clone(),
+        Arc::clone(&policy_stop),
+    );
     let mut monitor = PresenceMonitor::new(
         output,
         None,
         inhibitors,
         Arc::new(MonotonicSystemClock::default()),
     )
-    .with_desktop_policy(Arc::new(GsettingsIdlePolicy));
+    .with_desktop_policy(policy_cache);
     monitor.init(SessionState::Unknown)?;
     let result = (|| {
         session.select_idle(&mut monitor)?;
@@ -414,6 +424,7 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
         );
         session.run_loop(&mut monitor, &stop)
     })();
+    policy_stop.store(true, Ordering::SeqCst);
     let cleanup = monitor.cleanup();
     result.and(cleanup)
 }

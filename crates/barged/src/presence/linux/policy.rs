@@ -7,19 +7,58 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::super::DesktopPolicy;
+use super::super::{DesktopPolicy, DesktopPolicyCache};
 
 /// How long one `gsettings` read may take before the policy counts as unknown.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the helper re-reads the desktop's settings. A change reaches the
+/// published document at the next transition or heartbeat.
+const POLICY_REFRESH: Duration = Duration::from_secs(60);
 
 /// GNOME's power plugin settings, which `gsd-power` uses for its own idle
 /// suspend.
 const SCHEMA: &str = "org.gnome.settings-daemon.plugins.power";
 const AC_TYPE_KEY: &str = "sleep-inactive-ac-type";
 const AC_TIMEOUT_KEY: &str = "sleep-inactive-ac-timeout";
+
+/// Keep `cache` stocked with the desktop's policy in the background, so a
+/// presence transition never waits for `gsettings`. Stops when `stop` is set.
+pub(super) fn watch(
+    policy: Arc<dyn DesktopPolicy>,
+    cache: DesktopPolicyCache,
+    stop: Arc<AtomicBool>,
+) {
+    let spawned = thread::Builder::new()
+        .name("barged-presence-policy".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                refresh(policy.as_ref(), &cache);
+                // Wake in steps so a stopping helper does not leave the reader
+                // waiting for a full refresh interval.
+                let deadline = Instant::now() + POLICY_REFRESH;
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("barged presence: cannot start the desktop policy reader: {error}");
+    }
+}
+
+/// One read of the desktop's policy into the cache. A failed read leaves the
+/// last readable value in place.
+fn refresh(policy: &dyn DesktopPolicy, cache: &DesktopPolicyCache) {
+    if let Some(seconds) = policy.idle_suspend_after_s() {
+        cache.set(seconds);
+    }
+}
 
 /// Reads GNOME's AC idle-suspend type and timeout through `gsettings`.
 #[derive(Debug, Default)]
@@ -108,6 +147,26 @@ mod tests {
         // accepted too.
         assert_eq!(parse_idle_suspend("'suspend'", "int32 900"), Some(900));
         assert_eq!(parse_idle_suspend("'suspend'", "uint32 900"), Some(900));
+    }
+
+    #[test]
+    fn a_read_keeps_the_last_readable_value() {
+        struct Fake(Option<u64>);
+        impl DesktopPolicy for Fake {
+            fn idle_suspend_after_s(&self) -> Option<u64> {
+                self.0
+            }
+        }
+
+        let cache = DesktopPolicyCache::default();
+        assert_eq!(cache.get(), None);
+        refresh(&Fake(Some(1800)), &cache);
+        assert_eq!(cache.get(), Some(1800));
+        // A failed read does not erase what was last read.
+        refresh(&Fake(None), &cache);
+        assert_eq!(cache.get(), Some(1800));
+        refresh(&Fake(Some(0)), &cache);
+        assert_eq!(cache.get(), Some(0));
     }
 
     #[test]
