@@ -812,6 +812,18 @@ impl Area {
     ///
     /// Sizes are recorded on hold release; unrecorded roots are not measured.
     pub fn status(&self) -> Result<AreaStatus> {
+        self.status_impl(false)
+    }
+
+    /// Read status, measuring roots whose size was not recorded on hold release.
+    ///
+    /// This can walk large trees. Use [Self::status] for immediate observations.
+    /// Incomplete measurements are omitted and no measurements are written.
+    pub fn status_with_sizes(&self) -> Result<AreaStatus> {
+        self.status_impl(true)
+    }
+
+    fn status_impl(&self, measure_missing: bool) -> Result<AreaStatus> {
         let location = self.location()?;
         let (roots, bytes, unmeasured_roots, stragglers) = match location.path() {
             Some(_) => {
@@ -825,7 +837,14 @@ impl Area {
                             &info.id,
                         )
                     });
-                    if let Some(size) = recorded {
+                    let size = recorded.or_else(|| {
+                        if !measure_missing {
+                            return None;
+                        }
+                        let size = tree_bytes(&info.path);
+                        (!size.approximate).then_some(size.bytes)
+                    });
+                    if let Some(size) = size {
                         bytes = bytes.saturating_add(size);
                     } else {
                         unmeasured += 1;

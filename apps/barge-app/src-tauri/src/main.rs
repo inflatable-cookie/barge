@@ -130,6 +130,7 @@ fn run() -> tauri::Result<()> {
             commands::machines::machines_presence_auto,
             commands::network::network_status,
             commands::storage::storage_overview,
+            commands::storage::storage_scratch_sizes,
             commands::window::open_main_window,
             commands::window::quit_app,
             commands::work::work_status,

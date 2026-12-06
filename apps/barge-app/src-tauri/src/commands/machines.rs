@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(view.error, None);
         assert_eq!(view.seen_at_unix_ms, None);
         assert_eq!(view.status.phase, crate::machine_state::Phase::Checking);
-        assert_eq!(view.status.offers, vec![crate::machine_state::Offer::Wake]);
+        assert!(view.status.offers.is_empty());
     }
 
     #[test]

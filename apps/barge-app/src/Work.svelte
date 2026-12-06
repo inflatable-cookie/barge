@@ -1,16 +1,21 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { onMount, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import {
     AlertDialog,
     Button,
-    Callout,
-    EmptyState,
-    Pill,
     StatusIndicator,
-    TimeAgo,
   } from "@inflatable-cookie/poodle-svelte";
-  import { formatRemainingMs } from "./format";
+  import { serverIcon } from "./icons";
+  import { countLabel, describeError, formatRemainingMs } from "./format";
+  import { observation } from "./observation.svelte";
+  import { itemSelection } from "./selection.svelte";
+  import DetailFact from "./DetailFact.svelte";
+  import ItemDetail from "./ItemDetail.svelte";
+  import OverviewGroup from "./OverviewGroup.svelte";
+  import OverviewHeader from "./OverviewHeader.svelte";
+  import OverviewRow from "./OverviewRow.svelte";
+  import ReadIssue from "./ReadIssue.svelte";
   import type {
     AppApi,
     ContainerLeaseView,
@@ -18,435 +23,652 @@
     WorkSnapshot,
   } from "./types";
 
-  let { api }: { api: AppApi } = $props();
-
-  let snapshot = $state<WorkSnapshot>({
-    runs: [],
-    holds: [],
-    services: [],
-    service_errors: [],
-    registry_error: null,
-    gateway_error: null,
-    containers: [],
-  });
-  let loading = $state(true);
-  let reading = $state(false);
-  let observedAt = $state<number | null>(null);
-  let loadError = $state("");
-  let actionError = $state("");
-  let copiedKey = $state<string | null>(null);
+  let { api, visit }: { api: AppApi; visit: number } = $props();
   let now = $state(Date.now());
-  const busyKeys = new SvelteSet<string>();
 
-  type PendingConfirm =
-    | { kind: "stop-service"; service: ServiceRunView }
-    | { kind: "release-container"; lease: ContainerLeaseView };
-  let confirm = $state<PendingConfirm | null>(null);
+  type Run = WorkSnapshot["runs"][number];
+  type Service = ServiceRunView & { deadline: number };
+  type Observation = Omit<WorkSnapshot, "services"> & {
+    services: Array<Service>;
+  };
+  type RecordItem =
+    | { kind: "service"; value: Service }
+    | { kind: "run"; value: Run }
+    | { kind: "container"; value: ContainerLeaseView };
+  type Confirmation =
+    | { kind: "stop"; service: Service }
+    | { kind: "release"; lease: ContainerLeaseView };
+  type Action = "Renew" | "Stop" | "Release" | "Copy URL" | "Open in browser";
+  type Feedback =
+    | { kind: "working"; action: Action }
+    | { kind: "success" | "error"; message: string };
+  let confirm = $state.raw<Confirmation | null>(null);
+  const feedback = new SvelteMap<string, Feedback>();
+  const selection = itemSelection<RecordItem>();
 
-  let readEpoch = 0;
-  let copyTimer: ReturnType<typeof setTimeout> | undefined;
-
-  function describe(reason: unknown) {
-    return reason instanceof Error ? reason.message : String(reason);
-  }
-
-  function serviceTone(phase: ServiceRunView["phase"]): "success" | "pending" | "neutral" {
-    if (phase === "running") {return "success";}
-    if (phase === "starting" || phase === "stopping") {return "pending";}
-    return "neutral";
-  }
-
-  function servicePhaseLabel(phase: ServiceRunView["phase"]): string {
-    switch (phase) {
-      case "starting":
-        return "Starting";
-      case "running":
-        return "Running";
-      case "stopping":
-        return "Stopping";
-      case "finished":
-        return "Finished";
-      default:
-        return "Unknown";
-    }
-  }
-
-  function forwardPill(state: ServiceRunView["forward_state"]) {
-    if (state === "forwarded") {
-      return { label: "Forwarded", tone: "success" as const };
-    }
-    if (state === "unknown") {
-      return { label: "Forward unknown", tone: "warning" as const };
-    }
-    return { label: "Not forwarded", tone: "neutral" as const };
-  }
-
-  /**
-   * Anchors the daemon's monotonic `lease_remaining_ms` to receipt time
-   * (`observedAt`) so the displayed expiry ticks down on this Mac's clock and
-   * transitions to "Lease expired" even when the view does not poll.
-   */
-  function leaseExpiryLabel(
-    service: ServiceRunView,
-    receivedAtMs: number,
-    currentMs: number,
-  ): string {
-    if (service.lease_expired) {return "Lease expired";}
-    const deadlineMs =
-      service.lease_remaining_ms !== null
-        ? receivedAtMs + service.lease_remaining_ms
-        : service.lease_until_unix_ms;
-    const remaining = deadlineMs - currentMs;
-    if (remaining <= 0) {return "Lease expired";}
-    return `Lease ${formatRemainingMs(remaining)} left`;
-  }
-
-  function endedLabel(ended: "owner_ended" | "hold_released" | null): string {
-    if (ended === "owner_ended") {return "Owner ended";}
-    if (ended === "hold_released") {return "Hold released";}
-    return "Active";
-  }
-
-  async function readWork() {
-    const epoch = (readEpoch += 1);
-    reading = true;
-    try {
-      const next = await api.workStatus();
-      if (epoch !== readEpoch) {return;}
-      snapshot = next;
-      observedAt = Date.now();
-      now = observedAt;
-      loadError = "";
-    } catch (error) {
-      if (epoch !== readEpoch) {return;}
-      loadError = `Could not read work: ${describe(error)}`;
-    } finally {
-      if (epoch === readEpoch) {
-        loading = false;
-        reading = false;
+  const work = observation<Observation>(async (previous) => {
+    const next = await api.workStatus();
+    const received = Date.now();
+    const services = next.services.map((service) => ({
+      ...service,
+      deadline:
+        service.lease_remaining_ms === null
+          ? service.lease_until_unix_ms
+          : received + service.lease_remaining_ms,
+    }));
+    // A partial read says nothing about the missing machines' previous service rows.
+    for (const service of previous?.services ?? []) {
+      if (
+        next.registry_error ||
+        next.service_errors.some((error) => error.machine === service.machine)
+      ) {
+        services.push(service);
       }
     }
+    now = received;
+    return { ...next, services };
+  });
+  let snapshot = $derived(work.data);
+  let services = $derived(
+    snapshot?.services.filter((item) => item.phase !== "finished") ?? [],
+  );
+  let runs = $derived(snapshot?.runs.filter((item) => !item.ended) ?? []);
+  let containers = $derived(
+    snapshot?.containers.filter((item) => !item.ended) ?? [],
+  );
+  let history = $derived([
+    ...(snapshot?.services
+      .filter((item) => item.phase === "finished")
+      .map((value): RecordItem => ({ kind: "service", value })) ?? []),
+    ...(snapshot?.runs
+      .filter((item) => item.ended)
+      .map((value): RecordItem => ({ kind: "run", value })) ?? []),
+    ...(snapshot?.containers
+      .filter((item) => item.ended)
+      .map((value): RecordItem => ({ kind: "container", value })) ?? []),
+  ]);
+  let expiring = $derived(
+    services.filter(
+      (service) =>
+        !serviceIsStale(service) &&
+        service.phase === "running" &&
+        !service.lease_expired &&
+        service.deadline > now &&
+        service.deadline - now <= 5 * 60_000,
+    ).length,
+  );
+  let expired = $derived(
+    services.filter(
+      (service) =>
+        !serviceIsStale(service) &&
+        (service.lease_expired || service.deadline <= now),
+    ).length,
+  );
+  let diagnostics = $derived([
+    ...(work.error ? [work.error] : []),
+    ...(snapshot?.registry_error
+      ? [`Machine registry: ${snapshot.registry_error}`]
+      : []),
+    ...(snapshot?.gateway_error ? [`Gateway: ${snapshot.gateway_error}`] : []),
+    ...(snapshot?.service_errors.map(
+      ({ machine, error }) => `${machine}: ${error}`,
+    ) ?? []),
+  ]);
+  let selected = $derived.by(() => {
+    const record = selection.item;
+    if (record?.kind === "service") {
+      return {
+        ...record,
+        value:
+          snapshot?.services.find(
+            (item) => serviceKey(item) === serviceKey(record.value),
+          ) ?? record.value,
+      };
+    }
+    if (record?.kind === "container") {
+      return {
+        ...record,
+        value:
+          snapshot?.containers.find((item) => item.id === record.value.id) ??
+          record.value,
+      };
+    }
+    if (record?.kind === "run") {
+      return {
+        ...record,
+        value:
+          snapshot?.runs.find((item) => item.id === record.value.id) ??
+          record.value,
+      };
+    }
+    return null;
+  });
+  let loading = $derived(work.reading && !snapshot);
+
+  function serviceKey(service: ServiceRunView) {
+    return JSON.stringify(["service", service.machine, service.id]);
   }
 
-  async function copyUrl(service: ServiceRunView) {
-    const url = service.urls[0];
-    if (!url) {return;}
-    try {
-      await navigator.clipboard.writeText(url);
-      copiedKey = `${service.machine}:${service.id}`;
-      clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copiedKey = null;
-      }, 2000);
-      actionError = "";
-    } catch (error) {
-      actionError = `Could not copy URL: ${describe(error)}`;
+  function itemKey(record: RecordItem) {
+    return record.kind === "service"
+      ? serviceKey(record.value)
+      : `${record.kind}:${record.value.id}`;
+  }
+
+  function serviceIsStale(service: ServiceRunView) {
+    return !!(
+      work.error ||
+      snapshot?.registry_error ||
+      snapshot?.service_errors.some(
+        (error) => error.machine === service.machine,
+      )
+    );
+  }
+
+  function serviceState(service: Service) {
+    if (serviceIsStale(service)) {
+      return { label: "Stale", tone: "warning" as const };
+    }
+    if (service.phase === "finished") {
+      return { label: "Finished", tone: "neutral" as const };
+    }
+    if (service.phase === "starting") {
+      return { label: "Starting", tone: "pending" as const };
+    }
+    if (service.phase === "stopping") {
+      return { label: "Stopping", tone: "pending" as const };
+    }
+    if (service.lease_expired || service.deadline <= now) {
+      return { label: "Lease expired", tone: "danger" as const };
+    }
+    if (service.phase === "unknown") {
+      return { label: "Unknown", tone: "warning" as const };
+    }
+    if (service.deadline - now <= 5 * 60_000) {
+      return { label: "Lease expiring", tone: "warning" as const };
+    }
+    return { label: "Running", tone: "success" as const };
+  }
+
+  function leaseLeft(service: Service) {
+    if (
+      service.phase === "finished" ||
+      service.lease_expired ||
+      service.deadline <= now ||
+      serviceIsStale(service)
+    ) {
+      return undefined;
+    }
+    return `${formatRemainingMs(service.deadline - now)} left`;
+  }
+
+  function forwardLabel(service: ServiceRunView) {
+    switch (service.forward_state) {
+      case "forwarded":
+        return "Forwarded";
+      case "unknown":
+        return "Forward unknown";
+      case "not_forwarded":
+        return "Not forwarded";
     }
   }
 
-  async function renewService(service: ServiceRunView) {
-    const key = `service:${service.machine}:${service.id}`;
-    busyKeys.add(key);
-    actionError = "";
+  function endedState(ended: Run["ended"]) {
+    if (ended === "owner_ended") {
+      return { label: "Owner ended", tone: "neutral" as const };
+    }
+    if (ended === "hold_released") {
+      return { label: "Hold released", tone: "neutral" as const };
+    }
+    return { label: "Active", tone: "success" as const };
+  }
+
+  function serviceActionAvailable(service: Service) {
+    return (
+      !serviceIsStale(service) &&
+      !!snapshot?.services.some(
+        (item) =>
+          item.machine === service.machine &&
+          item.id === service.id &&
+          item.phase !== "finished",
+      )
+    );
+  }
+
+  function releaseAvailable(lease: ContainerLeaseView) {
+    return (
+      !work.error &&
+      !!snapshot?.containers.some(
+        (item) =>
+          item.id === lease.id &&
+          item.ended !== null &&
+          item.remove_volumes === lease.remove_volumes,
+      )
+    );
+  }
+
+  async function perform(
+    key: string,
+    action: Action,
+    operation: () => Promise<void>,
+    success: string,
+    reread = false,
+  ) {
+    if (feedback.get(key)?.kind === "working") {
+      return;
+    }
+    feedback.set(key, { kind: "working", action });
     try {
-      await api.renewService(service.machine, service.id);
-      await readWork();
+      await operation();
+      if (reread) {
+        await work.read();
+      }
+      feedback.set(key, { kind: "success", message: success });
     } catch (error) {
-      actionError = `Could not renew ${service.name} on ${service.machine}: ${describe(error)}`;
-    } finally {
-      busyKeys.delete(key);
+      feedback.set(key, {
+        kind: "error",
+        message: `${action} failed: ${describeError(error)}`,
+      });
     }
   }
 
   async function runConfirmed() {
     const pending = confirm;
     confirm = null;
-    if (!pending) {return;}
-    if (pending.kind === "stop-service") {
+    if (pending?.kind === "stop" && serviceActionAvailable(pending.service)) {
       const { service } = pending;
-      const key = `service:${service.machine}:${service.id}`;
-      busyKeys.add(key);
-      actionError = "";
-      try {
-        await api.stopService(service.machine, service.id);
-        await readWork();
-      } catch (error) {
-        actionError = `Could not stop ${service.name} on ${service.machine}: ${describe(error)}`;
-      } finally {
-        busyKeys.delete(key);
-      }
-    } else {
+      await perform(
+        serviceKey(service),
+        "Stop",
+        () => api.stopService(service.machine, service.id),
+        "Service stopped",
+        true,
+      );
+    } else if (pending?.kind === "release" && releaseAvailable(pending.lease)) {
       const { lease } = pending;
-      const key = `container:${lease.id}`;
-      busyKeys.add(key);
-      actionError = "";
-      try {
-        await api.releaseContainer(lease.id);
-        await readWork();
-      } catch (error) {
-        actionError = `Could not release container lease ${lease.id}: ${describe(error)}`;
-      } finally {
-        busyKeys.delete(key);
-      }
+      await perform(
+        `container:${lease.id}`,
+        "Release",
+        () => api.releaseContainer(lease.id),
+        "Lease released",
+        true,
+      );
     }
   }
 
+  function repoName(repo: string) {
+    return repo
+      .replace(/^(?:https?:\/\/|git@)[^/:]+[:/]/, "")
+      .replace(/\.git$/, "");
+  }
+
+  $effect(() => {
+    void visit;
+    untrack(() => void work.read());
+  });
   onMount(() => {
-    void readWork();
     const clock = setInterval(() => (now = Date.now()), 1000);
-    return () => {
-      clearInterval(clock);
-      clearTimeout(copyTimer);
-    };
+    return () => clearInterval(clock);
   });
 </script>
 
-<div class="heading">
-  <h1>Work</h1>
-  <Button variant="ghost" size="sm" disabled={reading} onClick={() => void readWork()}>
-    {reading ? "Refreshing…" : "Refresh"}
-  </Button>
-</div>
+{#snippet row(record: RecordItem)}
+  {@const item = record.value}
+  {@const key = itemKey(record)}
+  {@const result = feedback.get(key)}
+  {@const status =
+    result?.kind === "working"
+      ? { label: `${result.action}…`, tone: "pending" as const }
+      : result?.kind === "error"
+        ? { label: "Action failed", tone: "danger" as const }
+        : record.kind === "service"
+          ? serviceState(record.value)
+          : endedState(record.value.ended)}
+  <OverviewRow
+    itemKey={key}
+    name={record.kind === "service"
+      ? record.value.name
+      : record.kind === "run"
+        ? repoName(record.value.repo)
+        : record.value.project}
+    context={record.kind === "service"
+      ? `${record.value.machine}${record.value.forward_state === "not_forwarded" ? "" : ` · ${forwardLabel(record.value)}`}`
+      : record.kind === "run"
+        ? record.value.machine
+        : record.value.profile}
+    icon={record.kind === "service"
+      ? serverIcon
+      : record.kind === "run"
+        ? "terminal"
+        : "package"}
+    {status}
+    value={record.kind === "service"
+      ? leaseLeft(record.value)
+      : "slot" in item
+        ? `Slot ${item.slot}`
+        : undefined}
+    selected={selection.key === key}
+    onSelect={(trigger) => selection.open(record, trigger)}
+  />
+{/snippet}
 
-{#if loading}
-  <p class="muted">Checking work…</p>
-{:else}
-  {#if loadError}
-    <Callout
-      tone="danger"
-      announceMode="assertive"
-      title="Work could not be read"
-      message={loadError}
-    />
-  {/if}
-  {#if actionError}
-    <Callout
-      tone="danger"
-      announceMode="assertive"
-      title="Work action failed"
-      message={actionError}
-    />
-  {/if}
+<OverviewHeader
+  title="Work"
+  at={work.at}
+  {now}
+  reading={work.reading}
+  stale={!!work.error && !!snapshot}
+  retry={diagnostics.length > 0}
+  onRefresh={() => void work.read()}
+/>
+{#if diagnostics.length}
+  <ReadIssue
+    title={work.error
+      ? "Work could not be read"
+      : snapshot?.registry_error
+        ? "Machine registry unavailable"
+        : snapshot?.service_errors.length
+          ? "Some services could not be checked"
+          : "Gateway status unavailable"}
+    {diagnostics}
+    reading={work.reading}
+    onRetry={() => void work.read()}
+  />
+{/if}
 
-  {#if observedAt !== null}
-    <p class="observed">
-      Last read <TimeAgo datetime={observedAt} live={false} />{#if loadError} · showing an earlier observation{/if}
-    </p>
-
-    <section class="area-section" aria-label="Active remote runs">
-      <h2 class="section-label">Remote runs</h2>
-      {#if snapshot.holds.length > 0}
-        <div class="holds-list">
-          {#each snapshot.holds as hold (hold.machine)}
-            <Callout
-              tone="info"
-              title={`${hold.machine} is held`}
-              message={hold.reason ?? "New remote runs are paused on this machine."}
-            />
-          {/each}
-        </div>
-      {/if}
-      {#if snapshot.runs.length === 0}
-        <EmptyState
-          title="No active remote runs"
-          message="Remote runs placed through Barge appear here with their target machine."
+{#if snapshot}
+  <div class="overview-summary">
+    {#if services.length || runs.length || containers.length}
+      {#if services.length}<span>
+          {countLabel(services.length, "service")}
+        </span>{/if}
+      {#if runs.length}<span>{countLabel(runs.length, "remote run")}</span>{/if}
+      {#if containers.length}<span>
+          {countLabel(containers.length, "container lease")}
+        </span>{/if}
+    {:else if !diagnostics.length}<span>Idle</span>{/if}
+    {#if expired || expiring || snapshot.holds.length}
+      <div class="summary-end">
+        <StatusIndicator
+          size="sm"
+          status={expired ? "danger" : "warning"}
+          label={expired
+            ? `${countLabel(expired, "lease")} expired`
+            : expiring
+              ? `${countLabel(expiring, "lease")} expiring`
+              : `${countLabel(snapshot.holds.length, "machine")} held`}
         />
-      {:else}
-        <ul class="data-list">
-          {#each snapshot.runs as run (run.id)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{run.repo}</strong>
-                  <Pill size="sm" tone="neutral">{run.machine}</Pill>
-                  <StatusIndicator
-                    status={run.ended === null ? "success" : "warning"}
-                    label={endedLabel(run.ended)}
-                  />
-                </div>
-                <p class="muted mono">
-                  {run.id} · slot {run.slot} · {run.owner}{#if run.cwd} · {run.cwd}{/if}
-                </p>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
+      </div>
+    {/if}
+  </div>
+{/if}
 
-    <section class="area-section" aria-label="Service runs">
-      <h2 class="section-label">Service runs</h2>
-      {#if snapshot.registry_error}
-        <div class="holds-list">
-          <Callout
-            tone="danger"
-            title="Could not read machine registry"
-            message={snapshot.registry_error}
-          />
-        </div>
-      {/if}
-      {#if snapshot.gateway_error}
-        <div class="holds-list">
-          <Callout
-            tone="warning"
-            title="Gateway status unavailable"
-            message={`Service forward URLs may be incomplete: ${snapshot.gateway_error}`}
-          />
-        </div>
-      {/if}
-      {#if snapshot.service_errors.length > 0}
-        <div class="holds-list">
-          {#each snapshot.service_errors as sourceError (sourceError.machine)}
-            <Callout
-              tone="warning"
-              title={`Could not list services on ${sourceError.machine}`}
-              message={sourceError.error}
-            />
-          {/each}
-        </div>
-      {/if}
-      {#if snapshot.services.length === 0}
-        {#if snapshot.registry_error || snapshot.service_errors.length > 0}
-          <p class="muted">Service status is unavailable for one or more machines.</p>
-        {:else}
-          <EmptyState
-            title="No service runs"
-            message="Long-running services started on remote machines appear here with ports, lease expiry, and forward state."
-          />
-        {/if}
-      {:else}
-        <ul class="data-list">
-          {#each snapshot.services as service (`${service.machine}:${service.id}`)}
-            {@const key = `service:${service.machine}:${service.id}`}
-            {@const isBusy = busyKeys.has(key)}
-            {@const copied = copiedKey === `${service.machine}:${service.id}`}
-            {@const forward = forwardPill(service.forward_state)}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{service.name}</strong>
-                  <Pill size="sm" tone="neutral">{service.machine}</Pill>
-                  <StatusIndicator
-                    status={serviceTone(service.phase)}
-                    label={servicePhaseLabel(service.phase)}
-                  />
-                  <Pill size="sm" tone={forward.tone}>{forward.label}</Pill>
-                </div>
-                <div class="threshold-line">
-                  <span class="muted tabular">{leaseExpiryLabel(service, observedAt, now)}</span>
-                  {#if service.ports.length > 0}
-                    <span class="muted mono">
-                      {service.ports
-                        .map((p) => (p.address ? `${p.name}:${p.port} (${p.address})` : `${p.name}:${p.port}`))
-                        .join(" · ")}
-                    </span>
-                  {/if}
-                </div>
-                {#if service.urls.length > 0}
-                  <p class="muted mono">{service.urls.join(" · ")}</p>
-                {/if}
-              </div>
-              <div class="row-actions">
-                {#if service.urls.length > 0}
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void copyUrl(service)}
-                  >
-                    {copied ? "Copied" : "Copy URL"}
-                  </Button>
-                {/if}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={isBusy || service.phase === "finished"}
-                  onClick={() => void renewService(service)}
-                >
-                  Renew
-                </Button>
-                <Button
-                  variant="ghost"
-                  tone="danger"
-                  size="sm"
-                  disabled={isBusy || service.phase === "finished"}
-                  onClick={() => (confirm = { kind: "stop-service", service })}
-                >
-                  Stop
-                </Button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-
-    <section class="area-section" aria-label="Container leases">
-      <h2 class="section-label">Container leases</h2>
-      {#if snapshot.containers.length === 0}
-        <EmptyState
-          title="No container leases"
-          message="Active container reservations appear here so you can inspect them and release ended leases."
-        />
-      {:else}
-        <ul class="data-list">
-          {#each snapshot.containers as lease (lease.id)}
-            {@const key = `container:${lease.id}`}
-            {@const isBusy = busyKeys.has(key)}
-            {@const active = lease.ended === null}
-            <li class="data-row">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{lease.profile} / {lease.project}</strong>
-                  <Pill size="sm" tone="neutral">{lease.class}</Pill>
-                  <StatusIndicator
-                    status={active ? "success" : "warning"}
-                    label={endedLabel(lease.ended)}
-                  />
-                </div>
-                <p class="muted mono">{lease.id} · {lease.owner}</p>
-                {#if active}
-                  <p class="muted">Stop the owning stack before releasing this reservation.</p>
-                {/if}
-              </div>
-              <div class="row-actions">
-                <Button
-                  variant="ghost"
-                  tone="danger"
-                  size="sm"
-                  disabled={isBusy || active}
-                  onClick={() => (confirm = { kind: "release-container", lease })}
-                >
-                  Release
-                </Button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
+{#if loading || snapshot}
+  <OverviewGroup
+    title="Service runs"
+    count={services.length}
+    {loading}
+    empty={!services.length
+      ? snapshot?.registry_error || snapshot?.service_errors.length
+        ? "Service status incomplete"
+        : "No service runs"
+      : undefined}
+  >
+    <ul class="overview-list">
+      {#each services as value (serviceKey(value))}{@render row({
+          kind: "service",
+          value,
+        })}{/each}
+    </ul>
+  </OverviewGroup>
+  <OverviewGroup
+    title="Remote runs"
+    count={runs.length}
+    {loading}
+    empty={!runs.length && !snapshot?.holds.length
+      ? "No active remote runs"
+      : undefined}
+  >
+    <ul class="overview-list">
+      {#each snapshot?.holds ?? [] as hold (hold.machine)}
+        <li class="hold-note">
+          <StatusIndicator
+            size="sm"
+            status="warning"
+            label={`${hold.machine} is held`}
+          />{#if hold.reason}<span class="muted">{hold.reason}</span>{/if}
+        </li>
+      {/each}
+      {#each runs as value (value.id)}{@render row({
+          kind: "run",
+          value,
+        })}{/each}
+    </ul>
+  </OverviewGroup>
+  <OverviewGroup
+    title="Container leases"
+    count={containers.length}
+    {loading}
+    empty={!containers.length ? "No active container leases" : undefined}
+  >
+    <ul class="overview-list">
+      {#each containers as value (value.id)}{@render row({
+          kind: "container",
+          value,
+        })}{/each}
+    </ul>
+  </OverviewGroup>
+  {#if history.length}
+    <details class="compact-history">
+      <summary>History · {history.length}</summary>
+      <ul class="overview-list">
+        {#each history as record (itemKey(record))}{@render row(record)}{/each}
+      </ul>
+    </details>
   {/if}
 {/if}
+
+<ItemDetail
+  title={selected?.kind === "service"
+    ? selected.value.name
+    : selected?.kind === "run"
+      ? repoName(selected.value.repo)
+      : selected?.kind === "container"
+        ? selected.value.project
+        : "Work details"}
+  context={selected?.kind === "container"
+    ? selected.value.profile
+    : selected?.value.machine}
+  open={selected !== null}
+  onClose={() => void selection.close()}
+>
+  {#if selected}
+    {@const key = itemKey(selected)}
+    {@const result = feedback.get(key)}
+    {@const busy = result?.kind === "working"}
+    {#if selected.kind === "service"}
+      {@const service = selected.value}
+      {@const state = serviceState(service)}
+      {@const canAct = serviceActionAvailable(service)}
+      <StatusIndicator status={state.tone} label={state.label} />
+      <dl class="detail-facts">
+        {#if leaseLeft(service)}<DetailFact
+            label="Lease remaining"
+            value={leaseLeft(service)}
+          />{/if}
+        <DetailFact label="Forwarding" value={forwardLabel(service)} />
+        {#each service.ports as port (port.name)}
+          <DetailFact
+            label={`Port · ${port.name}`}
+            value={port.address
+              ? `${port.port} · ${port.address}`
+              : String(port.port)}
+          />
+        {/each}
+        {#if service.active_tunnels !== null}<DetailFact
+            label="Active tunnels"
+            value={String(service.active_tunnels)}
+          />{/if}
+        <DetailFact label="Service ID" value={service.id} />
+        {#each [...new Set(service.urls)] as url (url)}
+          <DetailFact label="URL">
+            <div class="url-fact">
+              <span>{url}</span>
+              <div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  ariaLabel={`Copy URL ${url}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void perform(
+                      key,
+                      "Copy URL",
+                      () => navigator.clipboard.writeText(url),
+                      "URL copied",
+                    )}
+                >
+                  Copy URL
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  ariaLabel={`Open in browser ${url}`}
+                  disabled={busy}
+                  onClick={() =>
+                    void perform(
+                      key,
+                      "Open in browser",
+                      () => api.openUrl(url),
+                      "Opened in browser",
+                    )}
+                >
+                  Open in browser
+                </Button>
+              </div>
+            </div>
+          </DetailFact>
+        {/each}
+      </dl>
+      {#if canAct}
+        <div class="detail-controls">
+          <Button
+            variant="secondary"
+            disabled={busy}
+            onClick={() =>
+              void perform(
+                key,
+                "Renew",
+                () => api.renewService(service.machine, service.id),
+                "Lease renewed",
+                true,
+              )}
+          >
+            Renew
+          </Button>
+          <Button
+            className="destructive"
+            variant="ghost"
+            tone="danger"
+            disabled={busy}
+            onClick={() => (confirm = { kind: "stop", service })}
+          >
+            Stop…
+          </Button>
+        </div>
+      {/if}
+    {:else if selected.kind === "run"}
+      {@const run = selected.value}
+      {@const state = endedState(run.ended)}
+      <StatusIndicator status={state.tone} label={state.label} />
+      <dl class="detail-facts">
+        <DetailFact label="Repository" value={run.repo} />
+        <DetailFact label="Slot" value={String(run.slot)} />
+        <DetailFact label="Owner" value={run.owner} />
+        {#if run.cwd}<DetailFact label="Checkout" value={run.cwd} />{/if}
+        <DetailFact label="Run ID" value={run.id} />
+      </dl>
+    {:else}
+      {@const lease = selected.value}
+      {@const state = endedState(lease.ended)}
+      <StatusIndicator status={state.tone} label={state.label} />
+      <dl class="detail-facts">
+        <DetailFact label="Class" value={lease.class} />
+        <DetailFact label="Owner" value={lease.owner} />
+        <DetailFact label="Lease ID" value={lease.id} />
+      </dl>
+      {#if !lease.ended}
+        <p class="muted">
+          Stop the owning stack before releasing this reservation.
+        </p>
+      {:else if releaseAvailable(lease)}
+        <div class="detail-controls">
+          <Button
+            className="destructive"
+            variant="ghost"
+            tone="danger"
+            disabled={busy}
+            onClick={() => (confirm = { kind: "release", lease })}
+          >
+            Release…
+          </Button>
+        </div>
+      {/if}
+    {/if}
+    {#if result}
+      <p class="note" role={result.kind === "error" ? "alert" : "status"}>
+        {result.kind === "working"
+          ? `${result.action} in progress…`
+          : result.message}
+      </p>
+    {/if}
+  {/if}
+</ItemDetail>
 
 <AlertDialog
   open={confirm !== null}
   onOpenChange={(value) => {
-    if (!value) {confirm = null;}
+    if (!value) {
+      confirm = null;
+    }
   }}
-  title={confirm?.kind === "stop-service"
+  title={confirm?.kind === "stop"
     ? `Stop ${confirm.service.name} on ${confirm.service.machine}?`
-    : confirm?.kind === "release-container"
+    : confirm?.kind === "release"
       ? `Release ${confirm.lease.profile} / ${confirm.lease.project}?`
       : ""}
-  description={confirm?.kind === "stop-service"
+  description={confirm?.kind === "stop"
     ? "This stops the running service and closes any active tunnels."
-    : confirm?.kind === "release-container"
-      ? confirm.lease.remove_volumes
-        ? `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project}, including its volumes, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
-        : `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
+    : confirm?.kind === "release"
+      ? `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project}, ${
+          confirm.lease.remove_volumes
+            ? "including its volumes"
+            : "while keeping its volumes"
+        }, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
       : ""}
-  confirmLabel={confirm?.kind === "stop-service" ? "Stop" : "Release"}
+  confirmLabel={confirm?.kind === "stop" ? "Stop" : "Release"}
   tone="danger"
   onConfirm={runConfirmed}
   onCancel={() => (confirm = null)}
 />
+
+<style>
+  .hold-note {
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 8px 12px;
+  }
+  .url-fact {
+    display: grid;
+    gap: 6px;
+  }
+  .url-fact > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+</style>

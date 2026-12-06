@@ -6,6 +6,8 @@
   import FoundMachineCard from "./FoundMachineCard.svelte";
   import PairDialog from './PairDialog.svelte';
 import type { PairingState } from './PairDialog.svelte';
+  import OverviewGroup from "./OverviewGroup.svelte";
+  import ReadIssue from "./ReadIssue.svelte";
   import ObservedAge from "./ObservedAge.svelte";
   import {
     AlertDialog,
@@ -42,7 +44,11 @@ import type { PairingState } from './PairDialog.svelte';
   let pendingPairs = $state<Array<PendingPairPrompt>>([]);
   /** False until the first registry snapshot returns: never the empty state. */
   let loaded = $state(false);
-  let discovering = $state(false);
+  let discovering = $state(true);
+  let discoveryInFlight = false;
+  let discoveryError = $state("");
+  let observed = $state(false);
+  let refreshing = $state(false);
   let pollError = $state("");
   let error = $state("");
   const working = new SvelteSet<string>();
@@ -78,6 +84,7 @@ import type { PairingState } from './PairDialog.svelte';
   let pairTimer: ReturnType<typeof setTimeout> | undefined;
   let mounted = true;
   let machineEpoch = 0;
+  let refreshInFlight: Promise<void> | undefined;
 
   /** What the registry names, without touching the network: shows at once. */
   async function snapshot() {
@@ -86,6 +93,7 @@ import type { PairingState } from './PairDialog.svelte';
       const next = await api.machines();
       if (epoch === machineEpoch) {
         machines = next;
+        observed = true;
         now = Date.now();
       }
     } catch (error_) {
@@ -95,37 +103,59 @@ import type { PairingState } from './PairDialog.svelte';
     }
   }
 
-  /** Poll every daemon and pending pair requests; a slow one holds only itself. */
+  /** Share an in-flight refresh, including any read it needs after a change. */
   async function refresh() {
-    const epoch = machineEpoch;
-    try {
-      const nextMachines = await api.refreshMachines();
-      if (epoch === machineEpoch) {
-        machines = nextMachines;
-        now = Date.now();
-      }
-      pollError = "";
-      void api
-        .pendingPairs()
-        .then((nextPending) => {
-          if (mounted) {pendingPairs = nextPending;}
-        })
-        .catch(() => {});
-    } catch (error_) {
-      pollError = `Could not read machines: ${describe(error_)}`;
+    if (mounted) {
+      await (refreshInFlight ??= Promise.resolve().then(pollMachines));
     }
-    schedule();
+  }
+
+  async function pollMachines() {
+    refreshing = true;
+    try {
+      // A change can invalidate a poll while it is running. Read again before
+      // action callers resume and before scheduling the next interval.
+      while (mounted) {
+        const epoch = machineEpoch;
+        try {
+          const nextMachines = await api.refreshMachines();
+          if (!mounted || epoch !== machineEpoch) { continue; }
+          machines = nextMachines;
+          observed = true;
+          now = Date.now();
+          pollError = "";
+          void api
+            .pendingPairs()
+            .then((nextPending) => {
+              if (mounted) { pendingPairs = nextPending; }
+            })
+            .catch(() => {});
+        } catch (error_) {
+          if (mounted && epoch === machineEpoch) {
+            pollError = `Could not read machines: ${describe(error_)}`;
+          }
+        }
+        if (epoch === machineEpoch) { break; }
+      }
+    } finally {
+      refreshInFlight = undefined;
+      refreshing = false;
+      schedule();
+    }
   }
 
   /** Browse `_barged._tcp` on the LAN for unregistered machines and moved addresses. */
   async function discover() {
-    if (discovering) {return;}
+    if (discoveryInFlight) {return;}
+    discoveryInFlight = true;
     discovering = true;
     try {
       discovered = await api.discoverMachines();
+      discoveryError = "";
     } catch (error_) {
-      error = `Discovery failed: ${describe(error_)}`;
+      discoveryError = describe(error_);
     } finally {
+      discoveryInFlight = false;
       discovering = false;
     }
   }
@@ -162,6 +192,7 @@ import type { PairingState } from './PairDialog.svelte';
           ? `Cancel could not be confirmed: ${describe(error_)}`
           : `${offerLabel(offer, isVm ? "vm" : "machine")} failed: ${describe(error_)}`;
     } finally {
+      machineEpoch += 1;
       working.delete(machine);
       await refresh();
     }
@@ -208,8 +239,9 @@ import type { PairingState } from './PairDialog.svelte';
       } catch (error_) {
         error = `Could not remove machine: ${describe(error_)}`;
       } finally {
-        working.delete(asked.name);
+        machineEpoch += 1;
         await refresh();
+        working.delete(asked.name);
       }
     } else if (asked.kind === "revoke") {
       working.add(asked.machine);
@@ -218,6 +250,7 @@ import type { PairingState } from './PairDialog.svelte';
         await api.revokeClient(asked.machine, asked.client.id);
         error = "";
         if (asked.client.this_client) {
+          machineEpoch += 1;
           clients = [];
           await snapshot();
           await refresh();
@@ -324,6 +357,7 @@ import type { PairingState } from './PairDialog.svelte';
         machineName: result.machine_name,
       };
       if (result.status === "approved") {
+        machineEpoch += 1;
         await snapshot();
         await refresh();
         await discover();
@@ -451,16 +485,23 @@ import type { PairingState } from './PairDialog.svelte';
 <div class="heading">
   <h1>Machines</h1>
   <div class="heading-actions">
-    {#if machines.length > 0 || discovered.length > 0}
-      <Button variant="ghost" size="sm" disabled={discovering} onClick={() => void discover()}>
-        {discovering ? "Scanning…" : "Scan"}
-      </Button>
+    {#if loaded}
+      {#if !pollError && !discoveryError}
+        <Button variant="ghost" size="sm" disabled={discovering} onClick={() => void discover()}>
+          {discovering ? "Scanning…" : "Scan"}
+        </Button>
+      {/if}
       <Button variant="secondary" size="sm" onClick={openAddByAddress}>Add by address</Button>
     {/if}
   </div>
 </div>
 
-{#if pollError}<Callout tone="danger" title="Machine refresh error" message={pollError} />{/if}
+{#if pollError || discoveryError}
+  <ReadIssue title={pollError ? (observed ? "Machine status is stale" : "Machines could not be read") :
+    (discovered.length ? "Discovery results are stale" : "Discovery unavailable")}
+    diagnostics={[pollError, discoveryError].filter(Boolean)} reading={refreshing || discovering}
+    onRetry={() => { void refresh(); void discover(); }} />
+{/if}
 {#if error}<Callout tone="danger" title="Machine error" message={error} />{/if}
 
 {#if pendingPairs.length > 0}
@@ -495,13 +536,11 @@ import type { PairingState } from './PairDialog.svelte';
   </div>
 {/if}
 
-{#if !loaded}
-  <!-- The registry has not answered yet: never the empty state. -->
+{#if !loaded || (!machines.length && !discovered.length && discovering)}
+  <p class="muted" role="status">Checking machines…</p>
+  <OverviewGroup title="Registered machines" loading />
 {:else if machines.length === 0 && discovered.length === 0}
-  <div class="empty">
-    <p>No machines found on the network. Make sure barged is running on your PC, or add one by address.</p>
-    <Button variant="secondary" onClick={openAddByAddress}>Add by address</Button>
-  </div>
+  {#if !pollError && !discoveryError}<p class="muted">No registered or discovered machines.</p>{/if}
 {:else}
   {#each [{ label: "Machines", items: physicalMachines }, { label: "Virtual Machines", items: virtualMachines }] as group (group.label)}
     {#if group.items.length > 0}
@@ -512,6 +551,7 @@ import type { PairingState } from './PairDialog.svelte';
             {machine}
             {now}
             busy={working.has(machine.name)}
+            stale={!!pollError}
             presencePending={updatingPresence.has(machine.name)}
             onPresenceChange={(allow) => void changePresence(machine.name, allow)}
             onOffer={(offer) => act(machine, offer)}
@@ -550,7 +590,7 @@ import type { PairingState } from './PairDialog.svelte';
       <DetailItem presentation="simple" label="Kind" value={details.kind === "machine" ? "Physical machine" : details.vm_provider ? `${details.vm_provider} VM` : "Virtual machine"} />
       {#if details.platform}<DetailItem presentation="simple" label="Platform" value={details.platform} />{/if}
       <DetailItem presentation="simple" label="Wake method" value={details.kind === "vm" ? "Command" : "Wake-on-LAN"} />
-      {#if details.stop_command}<DetailItem presentation="simple" label="Stop command" value={JSON.stringify(details.stop_command)} />{/if}
+      <DetailItem presentation="simple" label="Stop method" value={details.stop_command ? details.stop_command.join(" ") : "Barge daemon"} />
       {#if details.idle_stop_s != null}<DetailItem presentation="simple" label="Stop after idle" value={`${details.idle_stop_s} seconds`} />{/if}
       <DetailItem presentation="simple" label="Connection" value={details.mode === "lan" ? "LAN" : "Tailscale"} />
       <DetailItem presentation="simple" label="Address" value={details.address} />

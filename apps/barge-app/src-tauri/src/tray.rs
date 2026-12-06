@@ -30,6 +30,8 @@ struct Shared {
     storage: Storage,
     work: WorkMenuState,
     network: NetworkSummary,
+    install_issue: Option<&'static str>,
+    machines_checked: bool,
     poll_error: String,
     action_error: String,
 }
@@ -40,6 +42,8 @@ impl Default for Shared {
             storage: Storage::Checking,
             work: WorkMenuState::Checking,
             network: NetworkSummary::Checking,
+            install_issue: None,
+            machines_checked: false,
             poll_error: String::new(),
             action_error: String::new(),
         }
@@ -92,11 +96,12 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
     std::thread::spawn(move || loop {
         let storage = read_storage();
         let work = read_work(&summary_app);
-        let network = read_network();
+        let (network, install_issue) = read_network();
         if let Ok(mut state) = summary_shared.lock() {
             state.storage = storage;
             state.work = work;
             state.network = network;
+            state.install_issue = install_issue;
         }
         std::thread::sleep(Duration::from_secs(refresh_interval(&summary_app)));
     });
@@ -131,6 +136,7 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
                 let _ = poll_app.emit("pending-pairs-changed", &prompts);
             }
             if let Ok(mut state) = poll_shared.lock() {
+                state.machines_checked = true;
                 state.poll_error = result.err().map_or_else(String::new, |error| {
                     format!("Could not read machines: {error}")
                 });
@@ -191,34 +197,49 @@ fn read_work(app: &AppHandle) -> WorkMenuState {
     )
 }
 
-fn read_network() -> NetworkSummary {
+fn read_network() -> (NetworkSummary, Option<&'static str>) {
     let paths = match barge_gateway::Paths::production() {
         Ok(paths) => paths,
-        Err(error) => return NetworkSummary::Unavailable(error.to_string()),
+        Err(error) => return (NetworkSummary::Unavailable(error.to_string()), None),
     };
-    tauri::async_runtime::block_on(network::read_summary(&paths.control))
+    let install = network::inspect_install(&paths.state, std::path::Path::new("/"));
+    let issue = match install.state {
+        "partial" => Some("Partial install"),
+        "error" => Some("Install status unavailable"),
+        "not_installed" => Some("Not installed"),
+        _ => None,
+    };
+    (
+        tauri::async_runtime::block_on(network::read_summary(&paths.control)),
+        issue,
+    )
 }
 
 /// The menu as it stands now: machines are read at the current time, so a
 /// countdown or a timeout moves without waiting for the next poll.
 fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
     let now = now_ms();
-    let (storage, work, network, poll_error, action_error) = match shared.lock() {
-        Ok(state) => (
-            state.storage.clone(),
-            state.work.clone(),
-            state.network.clone(),
-            state.poll_error.clone(),
-            state.action_error.clone(),
-        ),
-        Err(_) => (
-            Storage::Checking,
-            WorkMenuState::Checking,
-            NetworkSummary::Checking,
-            String::new(),
-            String::new(),
-        ),
-    };
+    let (storage, work, network, install_issue, machines_checked, poll_error, action_error) =
+        match shared.lock() {
+            Ok(state) => (
+                state.storage.clone(),
+                state.work.clone(),
+                state.network.clone(),
+                state.install_issue,
+                state.machines_checked,
+                state.poll_error.clone(),
+                state.action_error.clone(),
+            ),
+            Err(_) => (
+                Storage::Checking,
+                WorkMenuState::Checking,
+                NetworkSummary::Checking,
+                None,
+                false,
+                String::new(),
+                String::new(),
+            ),
+        };
     let doctor = app
         .state::<DoctorState>()
         .0
@@ -247,8 +268,11 @@ fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
         storage: &storage,
         findings,
         machines: &machines,
+        machines_checked,
+        machines_failed: !poll_error.is_empty(),
         work: &work,
         network: &network,
+        install_issue,
         error: &error,
         now_ms: now,
     })

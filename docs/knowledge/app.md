@@ -75,10 +75,32 @@ Tom approved the four-area product map ([surface](contracts/surface.md)):
   (treating "no RAM volume" as a normal state), scratch use per project, and
   doctor findings. A prune dry-run preview is deferred to a later release.
 
+Tom chose **Grouped overview (option A)** in the design pass. The main
+window leads with each area's status and exceptions, then full-width groups of
+comparable rows. Selecting a row opens its detail dialog.
+
+### Grouped overview
+
+- Rows are 48–52 pt high with an optional type icon, a 13–14 pt semibold
+  name, and one 12 pt context line. A text-labelled Poodle StatusIndicator
+  carries state. One comparable value sits at the right in tabular numerals.
+  Use IEC sizes with a space before the unit and at most one duration per row.
+- Use iceberg and midnight. The page title is 22–24 pt and the detail title is
+  16–18 pt. Use 12 pt group labels, a 24–28 pt content inset and 16–20 pt
+  between groups.
+- Detail shows full names, facts and explicit actions. Stop and Release follow
+  the facts and keep their target-specific confirmations. Closing detail returns
+  focus and scroll to the selected row.
+- On first read, show group placeholders. Keep earlier rows during refresh and
+  mark them stale on failure. Offer one Retry with expandable diagnostics.
+  Use one-line empty states. Observation ages use the window's advancing
+  clock. An unavailable probe does not establish a stopped gateway or an
+  empty roster.
+
 ## Form
 
 - **Menu-bar icon:** a monochrome template image opens a native menu with the
-  storage volumes, each registered machine with only the actions its state
+  four area summaries, each registered machine with only the actions its state
   offers, Open Barge, Settings and Quit. The menu updates while Barge runs.
   Its contents are described under [Native menu](#native-menu).
 - **The app is never reachable only through the menu bar.** macOS parks menu-bar
@@ -125,7 +147,7 @@ actions its state offers; countdown text updates every second.
 Storage · 857 GiB free           → opens the Storage view
 Machines · 1 awake               → opens the Machines view
 Work · 2 services                → opens the Work view
-Network · gateway up, 29 routes  → opens the Network view
+Network · Gateway up · 29 routes → opens the Network view
 ─────────
 linux-pc — Awake                 (disabled header)
   Sleep
@@ -138,16 +160,17 @@ Settings…
 Quit
 ```
 
-- The Storage summary line shows free space across present disk volumes (or
-  Absent / Mismatch / No volumes / Checking…). "· N issues" is added only when
-  the last doctor result has findings.
-- The Machines summary line shows how many machines are awake (or None).
-- The Work summary line summarizes active remote runs, running services, and
-  active container leases (or Idle).
-- The Network summary line shows whether the gateway is up and its route count
-  (or gateway down).
-- Offline: the header reads "linux-pc — Offline" with Wake beneath it only.
-  Waiting states show the header only. Pending shows its countdown and Cancel.
+- Storage shows the highest-priority volume exception or free space across
+  present disks (RAM when only RAM is registered). A doctor count appears when
+  there are findings. No volumes stays distinct from Checking.
+- Machines shows the awake count with the most urgent state cue. Checking
+  stays distinct from None. An offline machine offers Wake, and a pending
+  machine shows its countdown and Cancel.
+- Work leads with expired or expiring service leases. Otherwise it counts
+  services, active runs and container leases, with a cue when services were
+  unchecked. A complete empty read shows Idle.
+- Network shows gateway health, install exceptions and the route count when
+  available. Gateway stopped and Gateway status unavailable are distinct.
 - A chosen action shows in the menu's header at once, before the daemon answers
   and before the next poll: the click is recorded in the shared state the
   window also reads, and is rolled back if the send fails.
@@ -162,11 +185,12 @@ The Details dialog shows a configured host stop command and idle interval. When 
 - **Cards:** one profile-style card per registered machine, with its state
   from [machines](machines.md#states): Offline, Waking…, Awake, Sleeping in
   12 s, Going to sleep…, Shutting down…, Restarting…, Didn't wake, Still on, or
-  Unknown.
+  Unknown. Checking shows the registered profile while the first poll runs.
   - **Power button,** in the avatar position: a large round icon button whose
     ring carries the state colour. Wake (power icon) when offline or after a
     failed wake, Sleep (moon) when awake or still on, Cancel (✕) while a
-    countdown runs. While a machine waits (Waking, Going to sleep, Shutting
+    countdown runs. The button names its action and target and keeps Cancel
+    visible while offered. While a machine waits (Waking, Going to sleep, Shutting
     down, Restarting) the button shows that action, an arc runs round the ring,
     and it can't be pressed.
   - **The click shows at once.** Pressing the power button or a menu action
@@ -178,8 +202,8 @@ The Details dialog shows a configured host stop command and idle interval. When 
     waiting state says its progress once the same way.
   - **Identity:** command-woken machines are labelled as VMs (Tart when recognized); other machines are physical. When both kinds exist, cards are grouped under Machines and Virtual Machines. Available run-target platform and display-only metadata appear on the cards; details show kind and wake method. Run-target metadata is best-effort and does not change the registry.
   - **Beside it:** the name with one `[...]` button at the card's top right, the
-    state label, and a muted line with the mode and address
-    (`LAN · linux-pc.local`). An offline machine folds its last observation into
+    state label, and a muted line with connection mode and platform.
+    An offline machine folds its last observation into
     the state label (`Offline for 27 s`, `Offline for 5 min`, `Offline for
     2 h`); the card has no separate last-seen line. The `[...]` button opens
     a menu with the rest of what the state offers — Restart, Shut down, Open
@@ -198,7 +222,7 @@ The Details dialog shows a configured host stop command and idle interval. When 
 - **Grid:** cards are at least 380 px wide, with generous gaps; the grid wraps
   by width, and one machine fills the row rather than sitting cramped.
 - **Details dialog:** opened from the card's menu (Details…): connection mode,
-  address, port, MAC, last observation, the last error, and the machine's
+  address, port, MAC, wake and stop methods, last observation, the last error, and the machine's
   paired clients with Revoke… (confirmed), plus Pair… and Remove… (Remove asks
   first). A dialog rather than a page keeps the window to one level of
   navigation.
@@ -234,14 +258,16 @@ The Details dialog shows a configured host stop command and idle interval. When 
 ### Storage
 
   - **Storage (built: Volumes, RAM volume, Scratch, Doctor findings; planned: Layout, Bindings, Survey, Moves, Prune preview):**
-  - **Volumes (built):** identity, present, absent or mismatched, and free space
-    against reserve and floor.
-  - **RAM volume (built):** size, usage, reserve and attached state; when no
-    RAM volume is declared, the view treats that as a normal state.
-  - **Scratch (built):** per-project scratch use (volume, root count, bytes,
-    fallback state).
-  - **Doctor (built):** doctor status summary and structured findings list
-    (volume, binding and misplaced-area issues).
+  - **Volumes (built):** total free space and the worst exception lead. A row
+    shows one volume's headroom and state. Detail adds its mount, durability
+    and a free-space scale with reserve and floor marked.
+  - **Scratch (built):** project, placement, bytes and fallback. Root counts
+    and diagnosis belong in detail. The first read uses recorded sizes.
+    A background read fills missing sizes without writing state.
+  - **RAM volume (built):** size, usage, reserve and attached state appear
+    when configured.
+  - **Doctor (built):** the count opens the structured findings when action
+    is needed. The overview loads independently of the doctor check.
   - **Layout (planned):** each class, its volume and folder, and whether the two
     layout copies agree.
   - **Bindings (planned):** each binding with its doctor state (ok, drifted with
@@ -262,13 +288,14 @@ The Details dialog shows a configured host stop command and idle interval. When 
 Read-only first release plus safe actions, replacing the earlier Activity
 placeholder:
 
-- **Remote runs:** active remote run leases and their target machine, slot,
-  repo, owner and working directory, plus any active operator machine holds.
-- **Service runs:** name, machine, phase, ports, lease expiry and forward
-  state, with **Copy URL** (when forwarded via the gateway), **Renew**, and
-  **Stop** (confirmed).
-- **Container leases:** profile, project, class, owner and state, with
-  **Release** (confirmed) for ended leases. Release coordinates under the
+- **Service runs:** first, with target, state and remaining lease time.
+  Exceptions appear above the rows. Detail owns ports, URLs and identifiers,
+  with **Copy URL**, **Open in browser**, **Renew** and **Stop** (confirmed).
+- **Remote runs:** active leases by project, machine and slot, plus operator
+  machine holds. Owner and checkout are in detail.
+- **Container leases:** active reservations by project and profile. Detail
+  holds class and owner. Ended records go in History, where ended container
+  leases offer **Release** (confirmed). Release coordinates under the
   profile's sweep lock, tears down the ended stack through `barge-containers`
   following the lease's recorded `remove_volumes` policy, and returns the
   reservation only when teardown succeeds; active leases, stopped profiles, and
@@ -276,19 +303,18 @@ placeholder:
 
 ### Network
 
-- **Gateway:** running state, whether hosted by Barge, PID, uptime, DNS / HTTP
-  / HTTPS listeners, and route counts.
-- **Install state:** read-only verification of the installation receipt and
-  platform resolver files (Installed, Partial, Not installed, or Error).
-- **Service forwards:** active forwarded service routes registered with the
-  gateway, with **Open in browser** for HTTPS URLs.
-- **Routes:** registered routes with owner tool, checkout, TLS or TCP alias,
-  and lease expiry, with **Open in browser** for HTTPS routes.
+- **Gateway:** health, install exceptions and route count lead. Detail shows
+  listeners, PID, socket, host and exact active and installed suffixes.
+- **Routes:** one row per hostname, with protocol and forward context.
+  Service forwards sit inside Routes. Detail shows upstream, bind and target,
+  owner and lease expiry, with **Open in browser** for HTTPS routes.
 
 ### Settings
 
-Launch at login, show window at launch, the refresh interval, and the theme
-(Poodle's system, light or dark). Per-kind notification toggles are planned.
+General holds launch at login and show window at launch. Appearance holds
+the system, light and dark themes. Refresh sets the interval for Machines and
+the menu bar. Controls become editable after preferences load, with save
+progress and retryable errors beside the affected setting.
 
 ### Out of the first release
 
@@ -309,7 +335,8 @@ Agent control, app updates, applying prune, and machine metrics beyond power sta
   written to the shared state as the click is accepted, so the card and the
   menu show its wait without waiting for the command or the next poll. A
   refused send removes that record and reports the error; the next poll is
-  always the truth.
+  always the truth. When a poll overlaps a completed change, Machines reads
+  again as soon as that poll finishes.
 - **Confirmation names the target.** Restart, shutdown and applying a move
   need a confirmation that names the machine or move and what it interrupts.
   Escape cancels it.
@@ -434,7 +461,8 @@ opens on launch, so the app is usable even when macOS hides its menu-bar item.
 - Renderer: Vitest and Svelte Testing Library over each machine card state and
   the actions its menu offers, the wait showing before a deferred command
   resolves, a refused send rolling back, the countdown appearing once, plus
-  storage's absent volume, mismatch, drift, and empty.
+  each grouped view's content, loading and recovery, and detail action and
+  focus behavior.
   `apps/barge-app/fixtures.html?view=<view>&scenario=<scenario>&theme=<light|dark>`
   mounts the real renderer against a fake api, so a view's states can be
   screenshotted without a build. `&details` opens a machine's details;

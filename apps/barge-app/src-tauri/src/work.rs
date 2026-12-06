@@ -98,6 +98,7 @@ pub enum WorkMenuState {
         running_services: usize,
         active_containers: usize,
         partial_error: Option<String>,
+        lease_deadlines_ms: Vec<u64>,
     },
     Unavailable(String),
 }
@@ -536,7 +537,7 @@ pub fn read_menu_state(
         .filter(|lease| lease.ended.is_none())
         .count();
 
-    let (running_services, partial_error) = match registry {
+    let (running_services, partial_error, lease_deadlines_ms) = match registry {
         Ok(registry) => match read_services(registry, &HashMap::new(), false, skip) {
             Ok((services, errors)) => {
                 let count = services
@@ -553,11 +554,27 @@ pub fn read_menu_state(
                         .join(", ");
                     Some(format!("Services not checked on {names}"))
                 };
-                (count, partial)
+                let received_at = crate::machines::now_ms();
+                let deadlines = services
+                    .iter()
+                    .filter(|service| matches!(service.phase, "starting" | "running"))
+                    .map(|service| {
+                        if service.lease_expired {
+                            0
+                        } else {
+                            service
+                                .lease_remaining_ms
+                                .map_or(service.lease_until_unix_ms, |remaining| {
+                                    received_at.saturating_add(remaining)
+                                })
+                        }
+                    })
+                    .collect();
+                (count, partial, deadlines)
             }
-            Err(error) => (0, Some(error)),
+            Err(error) => (0, Some(error), Vec::new()),
         },
-        Err(error) => (0, Some(error)),
+        Err(error) => (0, Some(error), Vec::new()),
     };
 
     WorkMenuState::Ready {
@@ -565,6 +582,7 @@ pub fn read_menu_state(
         running_services,
         active_containers,
         partial_error,
+        lease_deadlines_ms,
     }
 }
 
@@ -680,6 +698,7 @@ mod tests {
                 running_services: 0,
                 active_containers: 0,
                 partial_error: Some("registry unreadable".into()),
+                lease_deadlines_ms: Vec::new(),
             }
         );
     }

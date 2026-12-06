@@ -742,6 +742,18 @@ fn status_uses_recorded_sizes_instead_of_walking_every_root() {
     assert_eq!(status.bytes, recorded);
     assert!(status.bytes_approximate);
     assert_eq!(status.unmeasured_roots, 1);
+
+    let measured = area.status_with_sizes().unwrap();
+    assert_eq!(
+        crate::root::tree_bytes_calls(),
+        1,
+        "only the unrecorded root was walked"
+    );
+    assert_eq!(measured.roots, 2);
+    assert!(measured.bytes > recorded);
+    assert_eq!(measured.unmeasured_roots, 0);
+    assert!(!measured.bytes_approximate);
+    assert_eq!(hold::read_activity_bytes(&activity, &unknown.id), None);
 }
 
 #[test]

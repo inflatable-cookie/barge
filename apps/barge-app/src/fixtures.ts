@@ -49,7 +49,7 @@ const storagePopulated: StorageOverview = {
       name: "Stash",
       mount: "/Volumes/Stash",
       presence: "present",
-      free_bytes: 857 * GIB,
+      free_bytes: 72 * GIB,
       reserve_bytes: 120 * GIB,
       floor_bytes: 10 * GIB,
       availability: "permanent",
@@ -84,6 +84,7 @@ const storagePopulated: StorageOverview = {
   scratch: [
     {
       project: "effigy",
+      namespace: "scratch",
       volume: "Stash",
       roots: 3,
       bytes: 420 * MIB,
@@ -93,6 +94,7 @@ const storagePopulated: StorageOverview = {
     },
     {
       project: "oxide",
+      namespace: "scratch",
       volume: "Stash",
       roots: 1,
       bytes: 128 * MIB,
@@ -154,8 +156,8 @@ const workPopulated: WorkSnapshot = {
       name: "postgres",
       machine: "linux-pc",
       phase: "running",
-      lease_until_unix_ms: now + 18 * 60_000,
-      lease_remaining_ms: 18 * 60_000,
+      lease_until_unix_ms: now + 4 * 60_000,
+      lease_remaining_ms: 4 * 60_000,
       lease_expired: false,
       ports: [{ name: "pg", port: 5432, address: "127.0.0.1:41023" }],
       active_tunnels: 0,
@@ -171,7 +173,7 @@ const workPopulated: WorkSnapshot = {
       id: "ctr-9a01b2",
       profile: "colima-default",
       project: "effigy",
-      owner: "/Users/tom/dev/effigy",
+      owner: "/Users/kit/dev/effigy",
       class: "interactive",
       ended: null,
       remove_volumes: false,
@@ -198,7 +200,7 @@ const networkPopulated: NetworkSnapshot = {
     dns: "127.0.0.1:15353",
     http: "127.0.0.1:80",
     https: "127.0.0.1:443",
-    control: "/Users/tom/Library/Application Support/barge/gateway/control.sock",
+    control: "/tmp/barge-gateway/control.sock",
     local_tlds: ["test"],
     route_count: 3,
     tls_route_count: 2,
@@ -242,7 +244,7 @@ const networkPopulated: NetworkSnapshot = {
       tcp_target: null,
       owner_tool: "effigy",
       owner_token: "effigy-main",
-      checkout: "/Users/tom/dev/effigy",
+      checkout: "/Users/kit/dev/effigy",
       expires_at_ms: null,
     },
     {
@@ -254,7 +256,7 @@ const networkPopulated: NetworkSnapshot = {
       tcp_target: "127.0.0.1:15432",
       owner_tool: "effigy",
       owner_token: "effigy-pg",
-      checkout: "/Users/tom/dev/effigy",
+      checkout: "/Users/kit/dev/effigy",
       expires_at_ms: null,
     },
   ],
@@ -402,6 +404,7 @@ const api: AppApi = {
     }
     return storagePopulated;
   },
+  storageScratchSizes: async () => storagePopulated.scratch,
   doctorStatus: async () => doctorPopulated,
   workStatus: async () => {
     if (scenario === "failed") {

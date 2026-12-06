@@ -13,6 +13,7 @@ import type {
   PendingPairPrompt,
   Preferences,
   StorageOverview,
+  ScratchProjectView,
   WorkSnapshot,
 } from "./types";
 import "@inflatable-cookie/poodle-core/tokens/styles.css";
@@ -21,6 +22,7 @@ import "./style.css";
 
 const api: AppApi = {
   storageOverview: () => invoke<StorageOverview>("storage_overview"),
+  storageScratchSizes: () => invoke<Array<ScratchProjectView>>("storage_scratch_sizes"),
   doctorStatus: () => invoke<DoctorStatus>("doctor_status"),
   workStatus: () => invoke<WorkSnapshot>("work_status"),
   stopService: (machine, id) => invoke("work_service_stop", { machine, id }),

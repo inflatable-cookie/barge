@@ -218,9 +218,7 @@ fn is_not_running(error: &GatewayError) -> bool {
         GatewayError::Io(io_error)
             if matches!(
                 io_error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::WouldBlock
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             )
     )
 }
@@ -315,7 +313,9 @@ fn map_routes(
 /// Read the full Network snapshot from a gateway's paths and system root.
 pub async fn read_snapshot(paths: &Paths, root: &Path) -> NetworkSnapshot {
     let install = inspect_install(&paths.state, root);
-    if !paths.control.exists() {
+    // An absent socket is normal. Metadata errors must reach the probe,
+    // rather than being flattened to false by Path::exists.
+    if let Ok(false) = paths.control.try_exists() {
         return NetworkSnapshot {
             gateway: gateway_down(&paths.control, None),
             install,
@@ -401,7 +401,7 @@ pub async fn service_urls_result(control: &Path) -> Result<HashMap<String, Vec<S
 
 /// Lightweight gateway summary for the menu bar.
 pub async fn read_summary(control: &Path) -> NetworkSummary {
-    if !control.exists() {
+    if let Ok(false) = control.try_exists() {
         return NetworkSummary::Down;
     }
     let probe = tokio::time::timeout(CONNECT_TIMEOUT, async {

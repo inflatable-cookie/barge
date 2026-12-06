@@ -5,10 +5,11 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
   import { awakeUntilLabel, countdownSeconds, offerLabel, powerButton, secondaryOffers, stateLabel, tone } from "./machineModel";
   import type { MachineView, Offer } from "./types";
 
-  let { machine, now, busy, presencePending, onPresenceChange, onOffer, onDetails }: {
+  let { machine, now, busy, stale, presencePending, onPresenceChange, onOffer, onDetails }: {
     machine: MachineView;
     now: number;
     busy: boolean;
+    stale: boolean;
     presencePending: boolean;
     onPresenceChange: (allow: boolean) => void;
     onOffer: (offer: Offer) => void;
@@ -23,10 +24,13 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
   /** Everything the state offers beside the power button, then Details. */
   let actions = $derived(secondaryOffers(status));
   let menu = $derived<Array<MenuItem>>([
-    ...actions.map((offer) => ({ value: offer, label: offerLabel(offer, machine.kind), disabled: busy })),
+    ...actions.map((offer) => ({ value: offer, label: offerLabel(offer, machine.kind), disabled: busy || stale })),
     ...(actions.length > 0 ? [{ value: "separator", label: "", kind: "separator" as const }] : []),
     { value: "details", label: "Details" },
   ]);
+  let actionName = $derived(power.offer === "cancel" ? `${power.tooltip} on ${machine.name}` : `${power.label} ${machine.name}`);
+  let announcement = $derived(status.phase === "pending" ? `${machine.name}: Power action pending` :
+    `${machine.name}: ${stateLabel({ ...status, last_seen_unix_ms: null }, 0, machine.kind)}`);
   let unreachablePending = $derived(status.phase === "pending" && !machine.reachable);
   const presenceNoteId = $props.id();
   let presenceExpiry = $derived(machine.presence_override_expires_at_unix_ms);
@@ -52,12 +56,13 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
       <IconButton
         variant="secondary"
         icon={offerIcons[power.icon]}
-        ariaLabel={power.label}
-        tooltip={power.tooltip}
+        ariaLabel={actionName}
+        tooltip={actionName}
         tooltipPlacement="bottom"
-        disabled={busy || power.offer === null}
+        disabled={busy || power.offer === null || (stale && power.offer !== "cancel")}
         onClick={() => { if (power.offer) onOffer(power.offer); }}
       />
+      {#if power.offer}<span class="power-caption" aria-hidden="true">{power.label}</span>{/if}
     </div>
     <div class="body">
       <div class="head">
@@ -67,7 +72,7 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
           {#if machine.display_only}<Pill size="sm" tone="neutral">Display only</Pill>{/if}
         </div>
         <div class="actions-menu">
-          <Menu items={menu} size="sm" placement="bottom-end" ariaLabel={`${machine.name} actions`} triggerAriaLabel={`Actions for ${machine.name}`} onAction={(value) => { if (value === "details") onDetails(); else onOffer(value as Offer); }}>
+          <Menu items={menu} size="sm" placement="bottom-end" ariaLabel={`${machine.name} actions`} triggerAriaLabel={`Actions for ${machine.name}`} onAction={(value) => { if (value === "details") onDetails(); else { const action = actions.find((offer) => offer === value); if (action) onOffer(action); } }}>
             {#snippet trigger()}
               <IconButton variant="ghost" size="sm" icon="ellipsis" ariaLabel={`Actions for ${machine.name}`} tooltip="More actions" />
             {/snippet}
@@ -75,7 +80,8 @@ import type { MenuItem } from '@inflatable-cookie/poodle-svelte';
         </div>
       </div>
       <StatusIndicator status={tone(status)} label={stateLabel(status, now, machine.kind)} />
-      <p class="muted">{machine.kind === "vm" ? (machine.vm_provider ? `${machine.vm_provider} VM` : "Local VM") : (machine.mode === "lan" ? "LAN" : "Tailscale")}{machine.platform ? ` · ${machine.platform}` : ""} · {machine.address}</p>
+      <span class="sr-only" role="status">{announcement}</span>
+      <p class="muted">{machine.mode === "lan" ? "LAN" : "Tailscale"}{machine.platform ? ` · ${machine.platform}` : ""}</p>
       {#if awakeUntil}<p class="note">{awakeUntil}</p>{/if}
       {#if machine.presence_supported}
       <div class="presence-control">

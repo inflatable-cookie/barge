@@ -7,10 +7,13 @@
   import Settings from "./Settings.svelte";
   import { listen } from "@tauri-apps/api/event";
   import { SidebarNav } from "@inflatable-cookie/poodle-svelte";
+  import { themes } from "@inflatable-cookie/poodle-core/tokens/themes";
   import { applyThemeAttributes } from "@inflatable-cookie/poodle-core/tokens/runtime";
+  import { describeError } from "./format";
   import type { AppApi, Preferences } from "./types";
 
-  let { api, initialView = "machines" }: { api: AppApi; initialView?: string } = $props();
+  let { api, initialView = "machines" }: { api: AppApi; initialView?: string } =
+    $props();
 
   const savedDefaults: Preferences = {
     launch_at_login: false,
@@ -22,52 +25,71 @@
   const groups = [
     {
       id: "main",
-      items: ["Storage", "Machines", "Work", "Network", "Settings"].map((label) => ({
+      items: ["Storage", "Machines", "Work", "Network"].map((label) => ({
         label,
         value: label.toLowerCase(),
       })),
     },
+    { id: "settings", items: [{ label: "Settings", value: "settings" }] },
   ];
 
   // Only the initial view matters: navigation takes over afterwards.
   let view = $state(untrack(() => initialView));
   // Bumped on each request from the menu, so read-on-open views refresh when opened.
   let visit = $state(0);
-  // The value the store holds. A failed save falls back to this.
-  let saved = $state<Preferences>({ ...savedDefaults });
   let preferences = $state<Preferences>({ ...savedDefaults });
-  let settingsError = $state("");
-  let saving = $state(false);
-
-  /** Tauri rejects with a string; a browser or test rejects with an Error. */
-  function describe(reason: unknown) {
-    return reason instanceof Error ? reason.message : String(reason);
-  }
+  let settingsRead = $state<
+    { kind: "loading" } | { kind: "ready" } | { kind: "error"; message: string }
+  >({ kind: "loading" });
+  type SettingKey = keyof Preferences;
+  type SaveRequest = { field: SettingKey; next: Preferences };
+  let saveState = $state<
+    | { kind: "saving"; request: SaveRequest }
+    | { kind: "error"; request: SaveRequest; message: string }
+    | null
+  >(null);
 
   function applyTheme() {
     const dark =
       preferences.theme === "dark" ||
-      (preferences.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    applyThemeAttributes(document.documentElement, {
-      theme: dark ? "midnight" : "iceberg",
-    });
+      (preferences.theme === "system" &&
+        window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const theme = dark ? "midnight" : "iceberg";
+    const root = document.documentElement;
+    applyThemeAttributes(root, { theme });
+    // Barge uses fixed theme contrast. Use Poodle's source palette for the
+    // surfaces because relative OKLCH can drop hue when a webview resolves it.
+    for (const surface of ["canvas", "surface", "panel", "elevated"] as const) {
+      root.style.setProperty(
+        `--poodle-color-background-${surface}`,
+        themes[theme].overrides[`color.background.${surface}`],
+      );
+    }
   }
 
-  async function save(next: Preferences) {
-    saving = true;
-    preferences = next;
+  async function loadSettings() {
+    settingsRead = { kind: "loading" };
     try {
-      const stored = await api.savePreferences(next);
-      preferences = stored;
-      saved = stored;
-      settingsError = "";
+      preferences = await api.preferences();
+      settingsRead = { kind: "ready" };
     } catch (error) {
-      // The store kept the old value, so the UI does too.
-      preferences = { ...saved };
-      settingsError = `Could not save settings: ${describe(error)}`;
+      settingsRead = { kind: "error", message: describeError(error) };
     } finally {
-      saving = false;
       applyTheme();
+    }
+  }
+
+  async function save(request: SaveRequest) {
+    if (settingsRead.kind !== "ready" || saveState?.kind === "saving") {
+      return;
+    }
+    saveState = { kind: "saving", request };
+    try {
+      preferences = await api.savePreferences(request.next);
+      saveState = null;
+      applyTheme();
+    } catch (error) {
+      saveState = { kind: "error", request, message: describeError(error) };
     }
   }
 
@@ -90,17 +112,8 @@
         }
       });
     }
-    void api
-      .preferences()
-      .then((value) => {
-        preferences = value;
-        saved = value;
-        applyTheme();
-      })
-      .catch((error) => {
-        applyTheme();
-        settingsError = `Could not load settings: ${describe(error)}`;
-      });
+    applyTheme();
+    void loadSettings();
     return () => {
       disposed = true;
       media.removeEventListener("change", applyTheme);
@@ -109,22 +122,41 @@
   });
 </script>
 
-<div class="titlebar" data-tauri-drag-region><span class="titlebar-brand" data-tauri-drag-region>Barge</span></div>
+<div class="titlebar" data-tauri-drag-region>
+  <span class="titlebar-brand" data-tauri-drag-region>Barge</span>
+</div>
 <div class="shell">
   <aside>
     <SidebarNav {groups} bind:value={view} ariaLabel="Barge navigation" />
   </aside>
   <main class="content">
     {#if view === "storage"}
-      {#key visit}<Storage {api} />{/key}
+      <Storage {api} {visit} />
     {:else if view === "machines"}
       <Machines {api} refreshInterval={preferences.refresh_interval} />
     {:else if view === "work"}
-      {#key visit}<Work {api} />{/key}
+      <Work {api} {visit} />
     {:else if view === "network"}
-      {#key visit}<Network {api} />{/key}
+      <Network {api} {visit} />
     {:else}
-      <Settings {preferences} {saving} {settingsError} onSave={(next) => void save(next)} />
+      <Settings
+        preferences={saveState?.kind === "saving"
+          ? saveState.request.next
+          : preferences}
+        loading={settingsRead.kind === "loading"}
+        readError={settingsRead.kind === "error" ? settingsRead.message : null}
+        saving={saveState?.kind === "saving" ? saveState.request.field : null}
+        saveError={saveState?.kind === "error"
+          ? { field: saveState.request.field, message: saveState.message }
+          : null}
+        onReload={() => void loadSettings()}
+        onSave={(field, next) => void save({ field, next })}
+        onRetry={() => {
+          if (saveState?.kind === "error") {
+            void save(saveState.request);
+          }
+        }}
+      />
     {/if}
   </main>
 </div>
