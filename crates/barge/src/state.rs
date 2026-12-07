@@ -302,12 +302,24 @@ impl StateDir {
                 document.schema
             )));
         }
-        for spec in &document.volumes {
-            spec.validate().map_err(|e| {
-                Error::unknown_state(format!("invalid {}: {e}", self.volumes_path().display()))
-            })?;
+        let mut volumes = Vec::new();
+        for raw in &document.volumes {
+            let parsed = serde_json::from_str::<VolumeSpec>(raw.get())
+                .map_err(|error| error.to_string())
+                .and_then(|spec| {
+                    spec.validate()
+                        .map(|()| spec)
+                        .map_err(|error| error.to_string())
+                });
+            match parsed {
+                Ok(spec) => volumes.push(spec),
+                Err(error) => eprintln!(
+                    "barge: skipping invalid volume in {}: {error}",
+                    self.volumes_path().display()
+                ),
+            }
         }
-        Ok(document.volumes)
+        Ok(volumes)
     }
 
     /// Read the stored `volumes.json` document, including the fields this build
@@ -330,14 +342,42 @@ impl StateDir {
     /// the file, so a consumer pinned to an older Barge never drops data a newer
     /// one wrote.
     pub(crate) fn write_volumes(&self, volumes: &[VolumeSpec]) -> Result<()> {
-        let extra = self
-            .read_volumes_document()?
-            .map(|document| document.extra)
-            .unwrap_or_default();
+        let existing = self.read_volumes_document()?;
+        let mut entries = Vec::new();
+        if let Some(document) = &existing {
+            if document.schema != VOLUMES_SCHEMA {
+                return Err(Error::unknown_state(format!(
+                    "unknown volumes schema {}",
+                    document.schema
+                )));
+            }
+            for raw in &document.volumes {
+                let valid = serde_json::from_str::<VolumeSpec>(raw.get())
+                    .ok()
+                    .is_some_and(|spec| spec.validate().is_ok());
+                if !valid {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.get()) {
+                        if let Some(name) = value.get("name").and_then(|name| name.as_str()) {
+                            if volumes.iter().any(|volume| volume.name == name) {
+                                return Err(Error::unknown_state(format!(
+                                    "cannot replace invalid volume {name}"
+                                )));
+                            }
+                        }
+                    }
+                    entries.push(raw.clone());
+                }
+            }
+        }
+        for volume in volumes {
+            entries.push(serde_json::value::to_raw_value(volume).map_err(|source| {
+                Error::unknown_state(format!("cannot encode volume: {source}"))
+            })?);
+        }
         let document = VolumesDocument {
             schema: VOLUMES_SCHEMA.to_string(),
-            volumes: volumes.to_vec(),
-            extra,
+            volumes: entries,
+            extra: existing.map(|document| document.extra).unwrap_or_default(),
         };
         let bytes = serde_json::to_vec_pretty(&document)
             .map_err(|source| Error::unknown_state(format!("cannot encode volumes: {source}")))?;
@@ -432,7 +472,7 @@ impl StateDir {
 #[derive(Debug, Serialize, Deserialize)]
 struct VolumesDocument {
     schema: String,
-    volumes: Vec<VolumeSpec>,
+    volumes: Vec<Box<serde_json::value::RawValue>>,
     /// Fields this build does not know, kept so a write puts them back.
     #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
     extra: crate::Extra,
@@ -620,10 +660,41 @@ mod tests {
             extra: crate::Extra::new(),
         };
         state.write_volumes(&[volume]).unwrap();
-        assert_eq!(
-            state.read_volumes().unwrap_err().kind(),
-            ErrorKind::UnknownState
-        );
+        assert!(state.read_volumes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_volume_is_skipped_and_preserved_verbatim() {
+        let tmp = crate::testing::TempDir::new("invalid-volume-preserved").unwrap();
+        let state = StateDir::open(tmp.path().to_path_buf()).unwrap();
+        let invalid = r#"{ "name" : "Future", "unknown" : [ 1, 2 ] }"#;
+        let valid = crate::volume::VolumeSpec {
+            name: "Good".into(),
+            uuid: "CAFEBABE-1111-2222-3333-111111111111".into(),
+            mount: tmp.path().to_path_buf(),
+            root_dir: String::new(),
+            availability: crate::Availability::Permanent,
+            durability: crate::Durability::Expendable,
+            reserve_bytes: 0,
+            floor_bytes: 0,
+            ram: None,
+            extra: crate::Extra::new(),
+        };
+        fs::write(
+            state.volumes_path(),
+            format!(
+                r#"{{"schema":"barge.volumes/1","volumes":[{},{}]}}"#,
+                invalid,
+                serde_json::to_string(&valid).unwrap()
+            ),
+        )
+        .unwrap();
+        let volumes = state.read_volumes().unwrap();
+        assert_eq!(volumes, vec![valid]);
+        state.write_volumes(&volumes).unwrap();
+        assert!(fs::read_to_string(state.volumes_path())
+            .unwrap()
+            .contains(invalid));
     }
 
     #[cfg(target_os = "macos")]

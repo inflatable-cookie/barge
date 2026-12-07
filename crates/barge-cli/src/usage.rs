@@ -47,7 +47,7 @@ const AREAS: &[Area] = &[
             Command::new("volume add", "--name N --mount PATH [options]", "add a volume by mount and UUID").forms(&[
                 "--name N --mount PATH [--uuid U] [--root-dir DIR] [--availability permanent|ephemeral] [--durability expendable|kept] [--reserve SIZE] [--floor SIZE] [--import-layout]",
             ]),
-            Command::new("volume add-ram", "--name N --size SIZE [--mount PATH] [--reserve SIZE]", "add a RAM-backed scratch volume"),
+            Command::new("volume add-ram", "--name N --size SIZE [--mount PATH] [--reserve SIZE] [--short-layout]", "add a RAM-backed scratch volume or migrate it to a short layout"),
             Command::new("volume eject", "<name>", "detach a managed RAM disk"),
             Command::new("volume remove", "<name>", "forget a volume and the areas on it"),
             Command::new("volume list", "", "list registered volumes and their state"),

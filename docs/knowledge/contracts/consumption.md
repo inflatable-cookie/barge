@@ -20,6 +20,9 @@ newer Barge writes. Every one of them is read leniently and written back whole:
 - **Readers ignore unknown fields.** A field this build does not know is
   skipped, never refused, so `barge volume add-ram` writing a new `ram` object
   cannot stop a consumer pinned before RAM existed from starting.
+- **Volume entries that cannot be parsed or validated are skipped with a warning.**
+  Writers preserve those entries verbatim, and refuse a replacement with the same
+  name. The registry schema itself remains strict.
 - **Writers preserve unknown fields.** Each shared record keeps the fields it
   did not understand and writes them again, so an older writer never drops a
   newer writer's data. That includes the parts of a record: a binding's target,
@@ -49,8 +52,9 @@ Two rules follow for a change that adds to a shared file:
   refuse the file.
 - A new **value** of an existing field is a schema change, not an additive one.
   A volume's `availability` or `durability`, an area's absent policy and a RAM
-  `source` still refuse a value this build does not know, because guessing one
-  could mean pruning kept data or using a volume that is not there. A layout
+  `source` are never used when this build does not know them, because guessing
+  one could mean pruning kept data or using a volume that is not there. Unknown
+  volume values cause that entry to be skipped; unknown area policies are refused. A layout
   entry naming a class this build does not know is kept verbatim and not
   placed.
 
@@ -148,7 +152,7 @@ status overview; the existing machine-list array keeps its established shape.
 | --- | --- | --- |
 | `barge.status/1` | `volumes: [volume-status], housekeeping: housekeeping-status, scratch_defaults: scratch-defaults?, skill_state: string?, machines: overview-machines, work: overview-work, network: overview-network` | status |
 | `barge.version/1` | `version: string` | --version |
-| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
+| `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state`, `root_path?: string` (RAM only) | volume add, volume add-ram |
 | `barge.volume-removed/1` | `volume_name: string`, `ejected: bool`, `forgotten_areas: [string]` | volume remove |
 | `barge.volume-ejected/1` | `volume_name: string` | volume eject |
 | `barge.volume-list/1` | `volumes: [volume-status]` | volume list |

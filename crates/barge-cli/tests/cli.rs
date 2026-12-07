@@ -20,6 +20,27 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+#[test]
+fn invalid_volume_warns_and_other_volumes_remain_visible() {
+    let fixture = Fixture::new();
+    assert!(register(&fixture).status.success());
+    let path = fixture.state.join("volumes.json");
+    let document = std::fs::read_to_string(&path).unwrap();
+    let invalid = r#"{ "name" : "Future", "unknown" : [ 1, 2 ] }"#;
+    let document = document.replacen(r#""volumes": ["#, &format!(r#""volumes": [{invalid},"#), 1);
+    std::fs::write(&path, document).unwrap();
+    let output = fixture.json(&["volume", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("skipping invalid volume"));
+    let result = parse_document(&output);
+    assert_eq!(result["data"]["volumes"].as_array().unwrap().len(), 1);
+    assert!(fixture
+        .run(&["volume", "remove", "Builds"])
+        .status
+        .success());
+    assert!(std::fs::read_to_string(path).unwrap().contains(invalid));
+}
+
 fn register(fixture: &Fixture) -> Output {
     fixture.run(&[
         "volume",
