@@ -6,20 +6,135 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::area::{Absent, Area, AreaRecord, AreaSpec, Eviction, Location};
 use crate::error::{Error, ErrorKind, Result};
 use crate::root::{read_marker, valid_id, Listing, MarkerRead, Root};
 use crate::space::SweepReport;
 use crate::state::{validate_name, validate_volume_name};
-use crate::{Barge, Core, Mode, Volume};
+use crate::{Barge, Core, Extra, Mode, Volume};
 
 /// The namespace every scratch area uses.
 pub const NAMESPACE: &str = "scratch";
 
 /// Default lifetime for `barge scratch new` when no `--ttl` is specified (24 hours).
 pub const DEFAULT_SCRATCH_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Schema name of the account scratch defaults file (`scratch-defaults.json`).
+pub const SCRATCH_DEFAULTS_SCHEMA: &str = "barge.scratch-defaults/1";
+
+/// Account-level defaults for creating expiring scratch roots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScratchDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: Extra,
+}
+
+impl ScratchDefaults {
+    /// Empty defaults (uses single-volume resolution and 24-hour TTL).
+    pub fn new() -> Self {
+        Self {
+            schema: Some(SCRATCH_DEFAULTS_SCHEMA.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Configured default lifetime, or [`DEFAULT_SCRATCH_TTL`] (24h) when unset.
+    pub fn effective_ttl(&self) -> Duration {
+        self.ttl_s
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_SCRATCH_TTL)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(volume) = &self.volume {
+            validate_volume_name("scratch default volume", volume)?;
+        }
+        if let Some(fallback) = &self.fallback {
+            validate_volume_name("scratch default fallback", fallback)?;
+            let Some(volume) = &self.volume else {
+                return Err(Error::usage(
+                    "scratch default fallback requires a preferred volume",
+                ));
+            };
+            if volume == fallback {
+                return Err(Error::usage(
+                    "scratch default fallback cannot match the preferred volume",
+                ));
+            }
+        }
+        if let Some(ttl_s) = self.ttl_s {
+            if ttl_s == 0 {
+                return Err(Error::usage(
+                    "scratch default ttl must be greater than zero",
+                ));
+            }
+            let ttl = Duration::from_secs(ttl_s);
+            u64::try_from(ttl.as_millis())
+                .map_err(|_| Error::usage(format!("scratch default ttl {ttl_s}s is too long")))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn keep_unknown_from(&mut self, existing: &Self) {
+        if self.extra.is_empty() && !existing.extra.is_empty() {
+            self.extra = existing.extra.clone();
+        }
+    }
+}
+
+/// Derive a default scratch project name from `cwd`: the git toplevel folder's
+/// name when inside a repository, or `cwd`'s folder name outside one.
+pub fn default_scratch_project(cwd: &Path) -> Result<String> {
+    let target = git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let raw = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            Error::usage(format!(
+                "cannot name a scratch project after {}; pass --project",
+                target.display()
+            ))
+        })?;
+    let project = raw.to_ascii_lowercase();
+    validate_name("scratch project", &project)
+        .map_err(|error| Error::usage(format!("{}; pass --project", error.message())))?;
+    Ok(project)
+}
+
+fn git_toplevel(cwd: &Path) -> Option<std::path::PathBuf> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let trimmed = text.trim_end_matches(['\n', '\r']);
+    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+}
 
 /// One project's scratch area on one volume.
 #[derive(Debug, Clone)]
@@ -117,6 +232,136 @@ impl Scratch {
 }
 
 impl Barge {
+    /// Read the account's scratch defaults (`scratch-defaults.json`), or `None` when unset.
+    pub fn scratch_defaults(&self) -> Result<Option<ScratchDefaults>> {
+        self.core.state.read_scratch_defaults()
+    }
+
+    /// Save account scratch defaults (`scratch-defaults.json`), verifying any named volumes exist.
+    pub fn set_scratch_defaults(&self, defaults: ScratchDefaults) -> Result<ScratchDefaults> {
+        self.core.ensure_writable()?;
+        defaults.validate()?;
+        if let Some(volume) = &defaults.volume {
+            self.core.volume(volume)?;
+        }
+        if let Some(fallback) = &defaults.fallback {
+            self.core.volume(fallback)?;
+        }
+        let _lock = self.core.state.lock()?;
+        self.core.state.write_scratch_defaults(&defaults)?;
+        Ok(self.core.state.read_scratch_defaults()?.unwrap_or(defaults))
+    }
+
+    /// Create a scratch root using account defaults (`volume`, `fallback`, `ttl_s`),
+    /// falling back to the single registered scratch-capable volume when no defaults are set.
+    pub fn scratch_default(
+        &self,
+        project: &str,
+        label: &str,
+        ttl: Option<Duration>,
+    ) -> Result<(Scratch, Root)> {
+        self.scratch_new(None, None, Some(project), label, ttl, None)
+    }
+
+    /// Create a scratch root with optional overrides for `volume`, `fallback`,
+    /// `project`, and `ttl`, resolving omitted arguments from account scratch
+    /// defaults, the single-volume rule, and git/cwd project inference.
+    pub fn scratch_new(
+        &self,
+        volume: Option<&str>,
+        fallback: Option<&str>,
+        project: Option<&str>,
+        label: &str,
+        ttl: Option<Duration>,
+        cwd: Option<&Path>,
+    ) -> Result<(Scratch, Root)> {
+        self.core.ensure_writable()?;
+        let project = match project {
+            Some(project) => {
+                validate_name("scratch project", project)?;
+                project.to_string()
+            }
+            None => {
+                let dir = match cwd {
+                    Some(dir) => dir.to_path_buf(),
+                    None => std::env::current_dir().map_err(|source| {
+                        Error::io_message(format!("cannot read the current directory: {source}"))
+                    })?,
+                };
+                default_scratch_project(&dir)?
+            }
+        };
+        crate::root::validate_label(label)?;
+        let defaults = self.scratch_defaults()?;
+        let effective_ttl = ttl.unwrap_or_else(|| {
+            defaults
+                .as_ref()
+                .map_or(DEFAULT_SCRATCH_TTL, ScratchDefaults::effective_ttl)
+        });
+        expiry(self.core.clock.now_unix_ms(), effective_ttl)?;
+
+        let (selected_volume, selected_fallback) = match (volume, fallback) {
+            (Some(vol), fb) => {
+                validate_volume_name("scratch volume", vol)?;
+                if let Some(fb) = fb {
+                    validate_volume_name("scratch fallback", fb)?;
+                    if vol == fb {
+                        return Err(Error::usage(
+                            "scratch fallback cannot match the preferred volume",
+                        ));
+                    }
+                }
+                (vol.to_string(), fb.map(str::to_string))
+            }
+            (None, Some(fb)) => {
+                validate_volume_name("scratch fallback", fb)?;
+                let default_vol = defaults
+                    .as_ref()
+                    .and_then(|d| d.volume.clone())
+                    .ok_or_else(|| {
+                        Error::usage("--fallback requires --volume or configured scratch defaults")
+                    })?;
+                if default_vol == fb {
+                    return Err(Error::usage(
+                        "scratch fallback cannot match the preferred volume",
+                    ));
+                }
+                (default_vol, Some(fb.to_string()))
+            }
+            (None, None) => {
+                if let Some(vol) = defaults.as_ref().and_then(|d| d.volume.clone()) {
+                    let fb = defaults.as_ref().and_then(|d| d.fallback.clone());
+                    (vol, fb)
+                } else {
+                    let volumes = self.volumes()?;
+                    if volumes.len() == 1 {
+                        (volumes[0].name().to_string(), None)
+                    } else {
+                        return Err(Error::refused(
+                            "no scratch defaults set; configure with `barge scratch defaults --volume <V> [--fallback <F>]`",
+                        ));
+                    }
+                }
+            }
+        };
+
+        if let Some(fb) = selected_fallback.as_deref() {
+            return self.scratch_preferred(&[&selected_volume, fb], &project, label, effective_ttl);
+        }
+        let layout_matches = self
+            .layout()?
+            .classes
+            .get(&crate::Class::Scratch)
+            .is_none_or(|placement| placement.volume == selected_volume);
+        if layout_matches {
+            let scratch = self.scratch(&selected_volume, &project)?;
+            let root = scratch.create(label, effective_ttl)?;
+            Ok((scratch, root))
+        } else {
+            self.create_preferred_on(&selected_volume, &project, label, effective_ttl)
+        }
+    }
+
     /// Create scratch on the first available registered volume, in order.
     /// Each candidate uses its own area. This request only uses volume-backed
     /// paths and never resolves an area's host-path fallback.

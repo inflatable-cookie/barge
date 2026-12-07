@@ -259,6 +259,7 @@ pub struct MaintainReport {
     pub straggler_mode: StragglerMode,
     pub stragglers: Vec<StragglerCandidate>,
     pub excluded: Vec<ExcludedStraggler>,
+    pub skill_refreshed: bool,
 }
 
 impl Barge {
@@ -407,6 +408,12 @@ pub(crate) fn maintain(
 
     match result {
         Ok((next_cursor, None)) => {
+            let skill_refreshed = if options.dry_run {
+                false
+            } else {
+                let barge = Barge { core: core.clone() };
+                barge.refresh_installed_skill()?
+            };
             let complete = next_cursor.is_none();
             if !options.dry_run {
                 core.state
@@ -426,6 +433,7 @@ pub(crate) fn maintain(
                 straggler_mode: config.straggler_mode,
                 stragglers: pass.stragglers,
                 excluded: pass.excluded,
+                skill_refreshed,
             })
         }
         Ok((next_cursor, Some(error))) => {
@@ -1241,17 +1249,65 @@ enum ExclusionMatch {
 }
 
 fn match_exclusion(rel_path: &str, exclusions: &[String]) -> ExclusionMatch {
+    let path_parts: Vec<&str> = rel_path.split('/').collect();
     for rule in exclusions {
-        if rel_path == rule || rel_path.starts_with(&format!("{rule}/")) {
+        let rule_parts: Vec<&str> = rule.split('/').collect();
+        let is_glob = rule.contains(['*', '?']);
+        if glob_match_segments(&rule_parts, &path_parts)
+            || (!is_glob && rel_path.starts_with(&format!("{rule}/")))
+            || (is_glob && glob_match_prefix(&rule_parts, &path_parts))
+        {
             return ExclusionMatch::Excluded(rule.clone());
         }
     }
     for rule in exclusions {
-        if rule.starts_with(&format!("{rel_path}/")) {
+        let rule_parts: Vec<&str> = rule.split('/').collect();
+        if path_is_ancestor_of_rule(&path_parts, &rule_parts) {
             return ExclusionMatch::PrefixOfExcluded;
         }
     }
     ExclusionMatch::None
+}
+
+fn glob_match_prefix(rule_parts: &[&str], path_parts: &[&str]) -> bool {
+    path_parts.len() > rule_parts.len()
+        && glob_match_segments(rule_parts, &path_parts[..rule_parts.len()])
+}
+
+fn path_is_ancestor_of_rule(path_parts: &[&str], rule_parts: &[&str]) -> bool {
+    if rule_parts.contains(&"**") {
+        return true;
+    }
+    path_parts.len() < rule_parts.len()
+        && glob_match_segments(&rule_parts[..path_parts.len()], path_parts)
+}
+
+fn glob_match_segments(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            glob_match_segments(&pattern[1..], path)
+                || (!path.is_empty() && glob_match_segments(pattern, &path[1..]))
+        }
+        (Some(p), Some(s)) => {
+            glob_match_segment(p.as_bytes(), s.as_bytes())
+                && glob_match_segments(&pattern[1..], &path[1..])
+        }
+        _ => false,
+    }
+}
+
+fn glob_match_segment(pattern: &[u8], text: &[u8]) -> bool {
+    match (pattern.first(), text.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            glob_match_segment(&pattern[1..], text)
+                || (!text.is_empty() && glob_match_segment(pattern, &text[1..]))
+        }
+        (Some(b'?'), Some(_)) => glob_match_segment(&pattern[1..], &text[1..]),
+        (Some(a), Some(b)) if a == b => glob_match_segment(&pattern[1..], &text[1..]),
+        _ => false,
+    }
 }
 
 fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {

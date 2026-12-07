@@ -110,17 +110,34 @@ remain independent. See [architecture](architecture.md#boundary-with-effigy).
   [resources](resources.md#ram-backed-scratch).
 
 - **Scheduled storage housekeeping and scratch hygiene** (Tom, 2026-12-06).
-  "Trash clearance needs to be made systemic, not just when we feel like it."
-  `barge maintain` runs one bounded, idempotent pass over every registered
-  volume at low I/O priority to sweep expired idle scratch roots, detect or
-  expire untouched loose-scratch stragglers inside registered `scratch` class
-  folders (defaulting to report-only mode with a 7-day grace period and explicit
-  per-account exclusions), and reap leftover area trash, resuming on the next run
-  after its time bound. `barge scratch new` defaults to a 24-hour TTL and
-  `barge scratch done` cleans up finished roots. The operator installs the
-  per-user timer once (`barge maintain install`), never automatically on upgrade.
-  Barge only deletes inside Barge-owned scratch folders and area trash, never
-  other tools' folders. See [resources](resources.md#housekeeping).
+  "Trash clearance needs to be made systemic, not just when we feel like it" and
+  "We need to coax agents to use scratch more conscientiously: tidy up after runs
+  rather than leaving loads of trash behind that we have to clear up."
+  Tom ruled to replace per-repository `AGENTS.local.md` files with "something
+  like a combination of a general purpose barge skill that gets installed
+  globally, then a single user or system-level configuration that all projects
+  can use. Writing agents.local.md is really brittle." Accordingly:
+  - Barge embeds a general-purpose `barge` skill installed globally into
+    `~/.agents/skills/barge/` with a `~/.claude/skills/barge` symlink
+    (`barge skill install` / `uninstall` / `--check`, refreshed automatically by
+    `barge maintain` when Barge-owned);
+  - Account-level scratch defaults (`scratch-defaults.json`, `barge scratch
+    defaults`) set preferred volume, optional fallback, and default TTL (24h out
+    of the box) so `barge scratch new --label <what>` works without extra flags
+    while `barge scratch done <path|id>` cleans up finished roots;
+  - `barge init` is retired to a migration notice plus `--remove` (deleting
+    Barge-written `AGENTS.local.md`, its `info/exclude` entry, and the
+    `workflow` binding), while `init --check` and `doctor` report leftover
+    files or `AGENTS.md` pointer lines as stale without editing committed files;
+  - `barge maintain` runs one bounded, idempotent pass over every registered
+    volume at low I/O priority to sweep expired idle scratch roots, detect or
+    expire untouched loose-scratch stragglers inside registered `scratch` class
+    folders (defaulting to report-only mode with a 7-day grace period and
+    explicit glob exclusions), and reap leftover area trash, resuming on the next
+    run after its time bound. The operator installs the per-user timer once
+    (`barge maintain install`), never automatically on upgrade. Barge only
+    deletes inside Barge-owned scratch folders and area trash, never other
+    tools' folders. See [resources](resources.md#housekeeping).
 
 ## Authority
 

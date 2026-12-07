@@ -1010,12 +1010,22 @@ fn every_documented_success_document_matches_its_commands_output() {
     assert!(adopted.status.success(), "{}", stderr(&adopted));
     parse_document(&adopted);
 
-    // Doctor, and a repository's managed workflow block.
+    // Doctor, retired workflow check/remove, scratch defaults, and skill documents.
     parse_document(&fixture.json(&["doctor"]));
     let repo = fixture.temp.folder("repo").unwrap();
     let repo_text = repo.to_str().unwrap();
     parse_document(&fixture.json(&["init", "--path", repo_text]));
     parse_document(&fixture.json(&["init", "--check", "--path", repo_text]));
+    parse_document(&fixture.json(&["init", "--remove", "--path", repo_text]));
+    parse_document(&fixture.json(&["scratch", "defaults", "--volume", "Builds", "--ttl", "12h"]));
+    let missing_skill_check = fixture.json(&["skill", "install", "--check"]);
+    assert_eq!(missing_skill_check.status.code(), Some(1));
+    parse_document(&missing_skill_check);
+    parse_document(&fixture.json(&["skill", "install"]));
+    let ok_skill_check = fixture.json(&["skill", "install", "--check"]);
+    assert_eq!(ok_skill_check.status.code(), Some(0));
+    parse_document(&ok_skill_check);
+    parse_document(&fixture.json(&["skill", "uninstall"]));
 
     // The machine documents, against a loopback daemon.
     let (port, _requests) = stub_daemon_routes(vec![

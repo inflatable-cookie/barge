@@ -111,4 +111,7 @@ fn print_maintain(report: &MaintainReport) {
             report.straggler_mode.as_str()
         );
     }
+    if report.skill_refreshed {
+        println!("refreshed global barge skill");
+    }
 }

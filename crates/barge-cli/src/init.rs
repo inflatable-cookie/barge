@@ -8,10 +8,16 @@ use crate::args::{expect_no_positionals, Options};
 use crate::human::{print_init, print_init_check};
 use crate::output::document;
 
-/// `barge init`: write the local AGENTS.local.md scratch file, or report it with `--check`.
+/// `barge init`: print the retirement notice, `--check` for leftover files/pointers,
+/// or `--remove` a Barge-written `AGENTS.local.md`, exclude line, and `workflow` binding.
 pub(crate) fn init(arguments: &[String], json: bool) -> Result<ExitCode> {
-    let options = Options::parse(arguments, &["project", "path"], &["check"])?;
+    let options = Options::parse(arguments, &["path", "project"], &["check", "remove"])?;
     expect_no_positionals(&options)?;
+    let check = options.flag("check");
+    let remove = options.flag("remove");
+    if check && remove {
+        return Err(Error::usage("--check and --remove cannot be used together"));
+    }
     let repository = match options.get("path") {
         Some(path) => PathBuf::from(path),
         None => std::env::current_dir().map_err(|source| {
@@ -21,45 +27,49 @@ pub(crate) fn init(arguments: &[String], json: bool) -> Result<ExitCode> {
             )
         })?,
     };
-    let project = options.get("project");
-    if options.flag("check") {
-        let check = Barge::open_read_only()?.init_check(&repository, project.as_deref())?;
+    if check {
+        let check = Barge::open_read_only()?.init_check(&repository)?;
         if json {
             document(
                 "barge.init-check/1",
                 vec![
-                    ("project", json!(check.project)),
                     ("path", json!(check.path)),
-                    ("block_state", json!(check.state)),
-                    ("exclude", json!(check.exclude)),
-                    ("scratch", json!(check.scratch)),
-                    ("volume_name", json!(check.volume_name)),
-                    ("volume_state", json!(check.volume_state)),
-                    ("diff", json!(check.diff)),
+                    ("stale", json!(check.stale)),
+                    ("local_file_present", json!(check.local_file_present)),
+                    ("exclude_present", json!(check.exclude_present)),
+                    ("binding_present", json!(check.binding_present)),
+                    (
+                        "committed_pointer_present",
+                        json!(check.committed_pointer_present),
+                    ),
                     ("warnings", json!(check.warnings)),
                 ],
             )?;
         } else {
             print_init_check(&check);
         }
-        return Ok(if check.is_current() {
+        return Ok(if check.is_clean() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
         });
     }
-    let report = Barge::open()?.init(&repository, project.as_deref())?;
+    let report = if remove {
+        Barge::open()?.init_remove(&repository)?
+    } else {
+        Barge::open_read_only()?.init(&repository)?
+    };
     if json {
         document(
             "barge.init/1",
             vec![
-                ("project", json!(report.project)),
+                ("retired", json!(report.retired)),
+                ("notice", json!(report.notice)),
                 ("path", json!(report.path)),
-                ("action", json!(report.action)),
-                ("exclude", json!(report.exclude)),
-                ("scratch", json!(report.scratch)),
-                ("volume_name", json!(report.volume_name)),
-                ("volume_state", json!(report.volume_state)),
+                ("removed_file", json!(report.removed_file)),
+                ("removed_exclude", json!(report.removed_exclude)),
+                ("removed_binding", json!(report.removed_binding)),
+                ("stale", json!(report.stale)),
                 ("warnings", json!(report.warnings)),
             ],
         )?;

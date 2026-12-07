@@ -181,8 +181,10 @@ let layout = barge.layout()?;                     // account resource placements
 let scratch = barge.resource_path(Class::Scratch, Some("project"))?;
 let survey = barge.survey("Builds", true)?;       // read-only inventory
 let report = barge.doctor()?;                     // read-only drift report
-let file = barge.workflow("project")?;           // the scratch file text, as init writes it
-let init = barge.init(repo, None)?;               // write AGENTS.local.md, exclude it, and record it
+let init = barge.init(repo)?;                     // retired init notice + stale artifact check
+let check = barge.init_check(repo)?;              // check for leftover AGENTS.local.md or pointers
+let clean = barge.init_remove(repo)?;             // remove Barge-written AGENTS.local.md, exclude, binding
+let skill = barge.skill_install(false)?;          // install ~/.agents/skills/barge + Claude symlink
 let vol = barge.volume("Builds")?;
 vol.state()?;                                     // Present | Absent | Mismatch
 
@@ -220,13 +222,14 @@ barge.prune("Builds", false)?;                    // LRU idle unpinned roots to 
 barge.admit("Builds")?;                           // prune to the floor; refuse only below it
 barge.sweep_trash("Builds")?;
 
-let run = barge.scratch("Builds", "effigy")?.create("test-run", ttl)?;
+let defaults = barge.scratch_defaults()?;         // account scratch defaults (scratch-defaults.json)
+let (scratch, run) = barge.scratch_default("effigy", "test-run", None)?; // resolved defaults + 24h TTL
 let (scratch, run) = barge.scratch_preferred(&["RAM", "Stash"], "effigy", "test-run", ttl)?;
 scratch.area().volume().name();                 // selected volume
 barge.scratch_done(&run.id, None, None)?;       // evict a finished scratch root by path or id
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
-barge.maintain_config()?;                       // straggler mode, grace and exclusions
-barge.maintain(MaintainOptions::default())?;      // bounded pass over every volume
+barge.maintain_config()?;                       // straggler mode, grace and glob exclusions
+barge.maintain(MaintainOptions::default())?;      // bounded pass over volumes + skill refresh
 barge.last_maintain()?;                           // last recorded housekeeping run
 ```
 
@@ -449,14 +452,20 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 arguments. `barge --version` prints the installed version. Renamed commands
 and options retain their previous spellings as hidden aliases.
 
-Scratch commands default `--ttl` on `barge scratch new` to 24 hours (`24h`),
-resolve `--volume` from the `scratch` class layout when omitted, and clean up a
-finished root through `barge scratch done <path|id>` via the area eviction path
-(respecting cooperative holds and pins). `barge maintain` sweeps expired idle
-scratch, leftover area trash, and loose-scratch stragglers in registered
-`scratch` class folders according to `maintain-config.json` (`straggler_mode`
-defaults to `report`, grace defaults to 7 days with `0` disabling the sweep,
-and `straggler_exclude` lists paths relative to a scratch class folder).
+Scratch commands resolve omitted `--volume`/`--fallback` and `--ttl` (default
+24 hours, `24h`) from `scratch-defaults.json` (`barge scratch defaults`), fall
+back to the single registered volume when no defaults are set (otherwise hinting
+with `barge scratch defaults`), infer `--project` from the git toplevel folder or
+current directory, and clean up finished roots through `barge scratch done
+<path|id>` via the area eviction path (respecting cooperative holds and pins).
+`barge skill install`, `barge skill install --check`, and `barge skill
+uninstall` manage the bundled general-purpose `barge` skill (`skills/barge/SKILL.md`
+via `include_str!`) at `~/.agents/skills/barge/` and its `~/.claude/skills/barge`
+symlink. `barge maintain` sweeps expired idle scratch, leftover area trash, and
+loose-scratch stragglers in registered `scratch` class folders according to
+`maintain-config.json` (`straggler_mode` defaults to `report`, grace defaults to
+7 days with `0` disabling the sweep, and `straggler_exclude` lists glob paths
+relative to a scratch class folder) and refreshes an installed Barge-owned skill.
 
 `--json` prints one document with a top-level `schema` field
 (`barge.<kind>/<n>`); consumers check it and refuse unknown versions. Every
@@ -466,7 +475,8 @@ with raw or foreground output and any other JSON requirements. Exit code 0
 means success, 1 means refused or not found, 2 means a usage error, and 3
 means an internal error.
 `doctor` exits 1 when its read-only report is not ok; `init --check` exits 1 when
-the block is stale or missing.
+retired `AGENTS.local.md` artifacts or pointers remain; `skill install --check`
+exits 1 when the skill is missing, stale or foreign.
 
 ## Platforms
 
@@ -510,10 +520,16 @@ identity. Required cases:
   follows a symlink;
 - doctor reports ok, drifted, stale, missing and unavailable, and writes nothing
   on a read-only account;
-- `init` writes, replaces and leaves alone `AGENTS.local.md`, adds its exclude
-  entry once (also in a linked worktree's common Git directory), never edits
-  the committed `AGENTS.md`, renders while the volume is away, and reports a
-  leftover block or a missing pointer; `--check` and doctor write nothing.
+- `init` prints its retirement notice, `init --check` reports leftover
+  `AGENTS.local.md` artifacts or committed `AGENTS.md` pointer lines as stale,
+  and `init --remove` removes only Barge-written `AGENTS.local.md`, its
+  `info/exclude` entry, and the `workflow` binding without touching committed or
+  foreign files; `skill install`, `uninstall`, and `--check` respect ownership
+  markers and symlinks in temporary `HOME` directories, and `maintain` refreshes
+  only installed Barge-owned copies;
+- `scratch defaults` and `scratch new` resolve preferred volume, fallback,
+  default TTL (24h), git-toplevel/cwd project, single-volume rule, and the
+  no-defaults hint.
 
 There are no native proof ladders or capture harnesses. Before Oxide adopts a
 new Barge revision, run `barge volume status` and a `prune --dry-run` against

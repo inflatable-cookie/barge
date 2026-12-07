@@ -1,6 +1,6 @@
 use barge::{
-    AreaStatus, BindingState, BlockState, DoctorReport, InitAction, InitCheck, InitReport,
-    KeepReason, PruneReason, PruneReport, RootInfo, SweepReport, VolumeState, VolumeStatus,
+    AreaStatus, BindingState, DoctorReport, InitCheck, InitReport, KeepReason, PruneReason,
+    PruneReport, RootInfo, SweepReport, VolumeState, VolumeStatus,
 };
 
 pub(crate) fn print_prune(report: &PruneReport) {
@@ -251,22 +251,17 @@ pub(crate) fn describe_binding(state: &BindingState) -> String {
 }
 
 pub(crate) fn print_init(report: &InitReport) {
-    println!(
-        "{} the scratch file {}",
-        match report.action {
-            InitAction::Inserted => "wrote",
-            InitAction::Replaced => "replaced",
-            InitAction::Unchanged => "left unchanged",
-        },
-        report.path.display()
-    );
-    println!("  scratch: {}", report.scratch.display());
-    if !report.volume_present() {
-        eprintln!(
-            "barge: volume {} is {}; rendered from the layout",
-            report.volume_name,
-            describe_state(&report.volume_state)
+    if report.removed_file || report.removed_exclude || report.removed_binding {
+        println!(
+            "removed retired {} artifacts at {} (file: {}, exclude: {}, binding: {})",
+            barge::init::LOCAL_FILE,
+            report.path.display(),
+            report.removed_file,
+            report.removed_exclude,
+            report.removed_binding
         );
+    } else {
+        println!("{}", report.notice);
     }
     for warning in &report.warnings {
         eprintln!("barge: {warning}");
@@ -274,29 +269,35 @@ pub(crate) fn print_init(report: &InitReport) {
 }
 
 pub(crate) fn print_init_check(check: &InitCheck) {
-    if check.is_current() {
-        println!("the scratch file {} is current", check.path.display());
-    } else {
-        for line in &check.diff {
-            println!("{line}");
-        }
-        if check.state != BlockState::Current {
-            eprintln!(
-                "barge: the scratch file {} is {}; run `barge init`",
-                check.path.display(),
-                check.state.name()
-            );
-        }
-    }
-    for warning in &check.warnings {
-        eprintln!("barge: {warning}");
-    }
-    if !check.volume_present() {
-        eprintln!(
-            "barge: volume {} is {}; rendered from the layout",
-            check.volume_name,
-            describe_state(&check.volume_state)
+    if check.is_clean() {
+        println!(
+            "no retired {} artifacts at {}",
+            barge::init::LOCAL_FILE,
+            check.path.display()
         );
+    } else {
+        println!(
+            "stale {} artifacts at {} (file: {}, exclude: {}, binding: {}, AGENTS.md pointer: {})",
+            barge::init::LOCAL_FILE,
+            check.path.display(),
+            check.local_file_present,
+            check.exclude_present,
+            check.binding_present,
+            check.committed_pointer_present
+        );
+        for warning in &check.warnings {
+            eprintln!("barge: {warning}");
+        }
+    }
+}
+
+pub(crate) fn duration_text(seconds: u64) -> String {
+    if seconds >= 3_600 && seconds.is_multiple_of(3_600) {
+        format!("{}h", seconds / 3_600)
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
     }
 }
 

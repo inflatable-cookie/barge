@@ -30,6 +30,7 @@ mod run;
 mod scratch;
 mod service;
 mod service_gateway;
+mod skill;
 mod status;
 mod survey;
 mod usage;
@@ -174,6 +175,7 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
             scratch::scratch(rest, json)?;
             ExitCode::SUCCESS
         }
+        "skill" => skill::skill(rest, json)?,
         "maintain" => {
             maintain::maintain(rest, json)?;
             ExitCode::SUCCESS

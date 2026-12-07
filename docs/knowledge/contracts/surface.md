@@ -8,7 +8,7 @@ all follow the same map.
 
 | Area | Holds |
 |---|---|
-| **Storage** | volumes (including RAM), areas, roots, scratch, maintenance, pruning, layout, binds and moves, survey, doctor, init |
+| **Storage** | volumes (including RAM), areas, roots, scratch & defaults, skill, maintenance, pruning, layout, binds and moves, survey, doctor, init |
 | **Machines** | discovery, adding and pairing, clients, wake, sleep, restart, shutdown, presence, operator holds |
 | **Work** | remote runs, display runs, service runs, containers |
 | **Network** | the gateway, its routes, and service forwards |

@@ -768,3 +768,40 @@ fn maintain_straggler_exclusions_protect_claimed_subfolders_in_delete_mode() {
         ErrorKind::UnknownState
     );
 }
+
+#[test]
+fn maintain_straggler_glob_exclusions_protect_matching_paths() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-straggler-globs", now_ms);
+
+    let kept = mount.join("scratch/nucleus/keep-123");
+    let swept = mount.join("scratch/nucleus/drop-123");
+    let sub_kept = mount.join("scratch/effigy/pinned");
+    for dir in [&kept, &swept, &sub_kept] {
+        fs::create_dir_all(dir).unwrap();
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![b'z'; 512]).unwrap();
+        set_mtime(&file, now_ms - eight_days_ms);
+        set_mtime(dir, now_ms - eight_days_ms);
+    }
+
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec!["nucleus/keep-*".into(), "*/pinned".into()],
+        })
+        .unwrap();
+
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(kept.exists(), "glob nucleus/keep-* should protect {kept:?}");
+    assert!(
+        sub_kept.exists(),
+        "glob */pinned should protect {sub_kept:?}"
+    );
+    assert!(!swept.exists(), "non-matching {swept:?} should be deleted");
+    assert_eq!(report.excluded.len(), 2, "{:?}", report.excluded);
+}
