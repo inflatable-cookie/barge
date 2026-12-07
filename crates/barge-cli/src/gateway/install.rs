@@ -481,6 +481,14 @@ pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()
     Ok(())
 }
 
+// launchd throttles a repeatedly failing LaunchAgent for about 10 s before it
+// restarts. Wait out the throttle instead of declaring a reinstall failed
+// while the agent is still coming up.
+#[cfg(target_os = "macos")]
+const READY_TIMEOUT_SECS: u64 = 30;
+#[cfg(not(target_os = "macos"))]
+const READY_TIMEOUT_SECS: u64 = 10;
+
 async fn wait_until_ready(control: &Path, high_ports: bool) -> Result<()> {
     use barge_gateway::setup::{FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT};
     use std::time::Duration;
@@ -490,7 +498,7 @@ async fn wait_until_ready(control: &Path, high_ports: bool) -> Result<()> {
     } else {
         (80, 443)
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(READY_TIMEOUT_SECS), async {
         loop {
             if let Some(status) = installed_status(control, true).await? {
                 let endpoints = status.endpoints;
