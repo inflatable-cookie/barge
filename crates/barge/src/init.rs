@@ -97,11 +97,8 @@ impl Barge {
 
         let _lock = self.core.state.lock()?;
         let mut records = bindings::read(&self.core)?;
-        let has_binding = records
-            .iter()
-            .any(|record| binding_matches_repo(record, &repository));
 
-        let removed_file = remove_barge_local_file(&local_file, has_binding)?;
+        let removed_file = remove_barge_local_file(&local_file)?;
 
         let common_dir = git_common_dir(&repository)?;
         let removed_exclude = match common_dir.as_deref() {
@@ -219,7 +216,7 @@ fn is_barge_written_local_file(text: &str) -> bool {
         || has_legacy_block(text)
 }
 
-fn remove_barge_local_file(path: &Path, has_binding: bool) -> Result<bool> {
+fn remove_barge_local_file(path: &Path) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -239,7 +236,7 @@ fn remove_barge_local_file(path: &Path, has_binding: bool) -> Result<bool> {
     }
     let bytes = fs::read(path).map_err(|source| Error::io("cannot read", path, &source))?;
     let is_owned = match std::str::from_utf8(&bytes) {
-        Ok(text) => has_binding || is_barge_written_local_file(text),
+        Ok(text) => is_barge_written_local_file(text),
         Err(_) => false,
     };
     if !is_owned {

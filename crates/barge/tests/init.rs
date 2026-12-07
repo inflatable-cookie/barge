@@ -238,7 +238,7 @@ fn init_remove_refuses_foreign_local_file_symlink_and_directory() {
     let repo = git_repo(&fixture, "repo");
     let local_file = repo.join(LOCAL_FILE);
 
-    // User-authored file without Barge header and without workflow binding is refused.
+    // User-authored file without Barge header or legacy block is refused even if no binding exists.
     fs::write(&local_file, "# Custom operator notes\n").unwrap();
     let err = fixture.barge.init_remove(&repo).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Refused);
@@ -246,6 +246,22 @@ fn init_remove_refuses_foreign_local_file_symlink_and_directory() {
         fs::read_to_string(&local_file).unwrap(),
         "# Custom operator notes\n"
     );
+
+    // A recorded workflow binding alone does not grant ownership over user-written content.
+    write_legacy_workflow_binding(&fixture, &repo, LOCAL_FILE);
+    let exclude_path = repo.join(".git/info/exclude");
+    fs::write(&exclude_path, "# keep\n/AGENTS.local.md\n").unwrap();
+    let bound_err = fixture.barge.init_remove(&repo).unwrap_err();
+    assert_eq!(bound_err.kind(), ErrorKind::Refused);
+    assert_eq!(
+        fs::read_to_string(&local_file).unwrap(),
+        "# Custom operator notes\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&exclude_path).unwrap(),
+        "# keep\n/AGENTS.local.md\n"
+    );
+    assert_eq!(fixture.barge.bindings().list().unwrap().len(), 1);
     fs::remove_file(&local_file).unwrap();
 
     // Symlink is refused without modifying the target.

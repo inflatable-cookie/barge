@@ -84,8 +84,9 @@ all projects:
   repository.
 - When `--volume` is omitted, Barge uses the configured default volume (and
   optional fallback). If no defaults are configured and only one registered
-  volume exists, it uses that volume; otherwise it refuses with a one-line hint
-  naming `barge scratch defaults`.
+  volume exists (every registered disk or RAM volume is scratch-capable), it
+  uses that volume; otherwise it refuses with a one-line hint naming
+  `barge scratch defaults`.
 - Explicit `--project`, `--volume`, `--fallback` and `--ttl` override the
   defaults. The library exposes the same resolution through
   `Barge::scratch_default` and `Barge::scratch_new`.

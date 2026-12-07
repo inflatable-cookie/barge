@@ -40,7 +40,6 @@ fn defaults_resolution_single_volume_overrides_git_project_and_fallback() {
     let home = temp.folder("home").unwrap();
     let stash = temp.folder("Stash").unwrap();
     let extra = temp.folder("Archive").unwrap();
-    let ram = temp.folder("RAM").unwrap();
 
     let os = Arc::new(FakeOs::new());
     os.add_volume(
@@ -53,7 +52,6 @@ fn defaults_resolution_single_volume_overrides_git_project_and_fallback() {
         Some("22222222-2222-2222-2222-222222222222"),
         50 << 30,
     );
-    // Do not register `ram` with FakeOs yet? Register it later after testing 1-volume and 2-volume rules.
 
     let clock = Arc::new(ManualClock::new(10_000_000_000));
     let barge = Barge::open_with(&state, os.clone(), clock.clone())
@@ -94,7 +92,7 @@ fn defaults_resolution_single_volume_overrides_git_project_and_fallback() {
         multi_err.message()
     );
 
-    // Register RAM (absent in FakeOs unless attached; test fallback by using Absent tmpfs, or present RAM first).
+    // Register an absent RAM volume so defaults preferring RAM fall back to Stash.
     let absent_ram = temp.child("absent-ram");
     barge
         .register_ram_volume(RamRegistration {
@@ -129,16 +127,16 @@ fn defaults_resolution_single_volume_overrides_git_project_and_fallback() {
         Some(10_000_000_000 + 12 * 3600 * 1000)
     );
 
-    // Present RAM selects RAM first! Also test git toplevel project inference from a nested dir.
-    os.add_volume(&ram, Some("33333333-3333-3333-3333-333333333333"), 2 << 30);
-    let ram_defaults = ScratchDefaults {
+    // Switch defaults to Stash (with Archive fallback and 6h TTL) and verify git-toplevel
+    // project inference from a nested subdirectory and cwd fallback outside a repository.
+    let disk_defaults = ScratchDefaults {
         schema: None,
         volume: Some("Stash".into()),
         fallback: Some("Archive".into()),
         ttl_s: Some(6 * 3600),
         extra: Default::default(),
     };
-    barge.set_scratch_defaults(ram_defaults).unwrap();
+    barge.set_scratch_defaults(disk_defaults).unwrap();
 
     let repo = temp.folder("awesome-repo").unwrap();
     git(&repo, &["init", "--quiet", "-b", "main"]);
