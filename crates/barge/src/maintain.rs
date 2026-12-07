@@ -309,6 +309,11 @@ pub struct MaintainRun {
     /// Entries counted as remaining because their age walks did not finish.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub straggler_pending_count: usize,
+    /// True when the pass stopped before finishing its straggler scan (paused
+    /// at the time bound, stopped by the watchdog, or failed). The counts
+    /// above cover only the entries the pass actually inspected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub straggler_scan_incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stragglers_excluded: Option<usize>,
     #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
@@ -347,6 +352,9 @@ pub struct MaintainReport {
     pub kept: Vec<SkippedRoot>,
     pub straggler_mode: StragglerMode,
     pub stragglers: Vec<StragglerCandidate>,
+    /// True when the pass paused before finishing its straggler scan, so
+    /// `stragglers` covers only the entries the pass actually inspected.
+    pub straggler_scan_incomplete: bool,
     pub straggler_decisions: Vec<StragglerDecision>,
     pub excluded: Vec<ExcludedStraggler>,
     pub skill_refreshed: bool,
@@ -411,9 +419,17 @@ struct MaintainPass<'a> {
     stragglers: Vec<StragglerCandidate>,
     straggler_decisions: Vec<StragglerDecision>,
     excluded: Vec<ExcludedStraggler>,
+    /// True once a straggler scan segment has aborted with an error. The scan
+    /// keeps going past the unreadable entry, but its totals are partial.
+    straggler_scan_error: bool,
 }
 
 impl MaintainPass<'_> {
+    fn record_straggler_error(&mut self, slot: &mut Option<Error>, error: Error) {
+        self.straggler_scan_error = true;
+        record_error(slot, error);
+    }
+
     fn remaining_straggler_summary(&self) -> (usize, u64, bool, usize) {
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -488,6 +504,7 @@ pub(crate) fn maintain(
             resume_cursor: resume_cursor.clone(),
             state_extra: state_extra.clone(),
             straggler_mode: config.straggler_mode,
+            straggler_grace_s: config.straggler_grace_s,
             progress: progress.clone(),
             expired: expired.clone(),
             finished: finished.clone(),
@@ -549,6 +566,7 @@ pub(crate) fn maintain(
         stragglers: Vec::new(),
         straggler_decisions: Vec::new(),
         excluded: Vec::new(),
+        straggler_scan_error: false,
     };
     let result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
     let finished_unix_ms = core.clock.now_unix_ms();
@@ -562,7 +580,8 @@ pub(crate) fn maintain(
     let persist = |complete: bool,
                    error: Option<String>,
                    budget_exceeded: bool,
-                   cursor: Option<MaintainCursor>|
+                   cursor: Option<MaintainCursor>,
+                   straggler_scan_incomplete: bool|
      -> MaintainState {
         MaintainState {
             schema: MAINTAIN_STATE_SCHEMA.to_string(),
@@ -580,6 +599,7 @@ pub(crate) fn maintain(
                 straggler_bytes: Some(straggler_bytes),
                 straggler_bytes_approximate,
                 straggler_pending_count,
+                straggler_scan_incomplete,
                 stragglers_excluded: Some(stragglers_excluded),
                 extra: Extra::new(),
             }),
@@ -600,6 +620,7 @@ pub(crate) fn maintain(
 
     // Skill refresh is finalization I/O under the lock, so it runs with the
     // watchdog still armed. A refresh failure records like any pass error.
+    let fatal = result.is_err();
     let (complete, outcome_error, cursor, skill_refreshed) = match result {
         Ok((next_cursor, None)) => {
             let skill = if options.dry_run {
@@ -615,6 +636,15 @@ pub(crate) fn maintain(
         Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
         Err(error) => (false, Some(error), resume_cursor, false),
     };
+    // The straggler counts only cover inspected entries. A saved cursor means
+    // the pass paused before finishing its scan; a fatal error means it never
+    // ran to completion; a scan-segment error means part of the scan aborted
+    // while the pass continued past it. Either way the scan is incomplete
+    // (unless straggler sweeping is disabled entirely). Non-fatal errors
+    // outside the straggler sweep leave the cursor empty, so a finished scan
+    // still reports as complete.
+    let straggler_scan_incomplete =
+        config.straggler_grace_s > 0 && (cursor.is_some() || fatal || pass.straggler_scan_error);
 
     if !options.dry_run {
         if let Err(error) = core.state.write_maintain_state(&persist(
@@ -622,6 +652,7 @@ pub(crate) fn maintain(
             error_string(&outcome_error),
             false,
             cursor.clone(),
+            straggler_scan_incomplete,
         )) {
             stop_watchdog(watchdog.take());
             return Err(error);
@@ -638,6 +669,7 @@ pub(crate) fn maintain(
                 error_string(&outcome_error),
                 true,
                 cursor,
+                straggler_scan_incomplete,
             ));
         }
         return Err(budget_refused(options.budget, options.watchdog_grace));
@@ -657,6 +689,7 @@ pub(crate) fn maintain(
             kept: pass.bounded.report.kept,
             straggler_mode: config.straggler_mode,
             stragglers: pass.stragglers,
+            straggler_scan_incomplete,
             straggler_decisions: pass.straggler_decisions,
             excluded: pass.excluded,
             skill_refreshed,
@@ -707,6 +740,7 @@ struct Watchdog {
     resume_cursor: Option<MaintainCursor>,
     state_extra: Extra,
     straggler_mode: StragglerMode,
+    straggler_grace_s: u64,
     progress: Arc<WatchdogProgress>,
     expired: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -745,6 +779,7 @@ impl Watchdog {
                 straggler_bytes: None,
                 straggler_bytes_approximate: false,
                 straggler_pending_count: 0,
+                straggler_scan_incomplete: self.straggler_grace_s > 0,
                 stragglers_excluded: None,
                 extra: Extra::new(),
             }),
@@ -939,7 +974,7 @@ fn run_pass(
                             ));
                         }
                         Ok(false) => {}
-                        Err(error) => record_error(&mut first_error, error),
+                        Err(error) => pass.record_straggler_error(&mut first_error, error),
                     }
                 }
             }
@@ -1061,7 +1096,7 @@ fn maintain_area(
                     });
                 }
                 Ok(false) => {}
-                Err(error) => record_error(first_error, error),
+                Err(error) => pass.record_straggler_error(first_error, error),
             }
         }
     }

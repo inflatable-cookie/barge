@@ -400,12 +400,12 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `swept-root` | `path: string`, `bytes: int` |
 | `skipped-root` | `path: string`, `reason: string` |
 | `sweep-report` | `deleted: [swept-root]`, `kept: [skipped-root]` |
-| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]`, `straggler_mode?: string`, `stragglers?: [straggler-candidate]`, `straggler_decisions: [straggler-decision]`, `excluded?: [excluded-straggler]`, `skill_refreshed: bool` |
+| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]`, `straggler_mode?: string`, `stragglers?: [straggler-candidate]`, `straggler_scan_incomplete: bool`, `straggler_decisions: [straggler-decision]`, `excluded?: [excluded-straggler]`, `skill_refreshed: bool` |
 | `scratch-defaults` | `configured: bool`, `volume?: string`, `fallback?: string`, `ttl_s: int` |
 | `straggler-candidate` | `path: string`, `bytes: int`, `bytes_approximate: bool`, `age_s: int`, `action: string`, `inspection: string` |
 | `straggler-decision` | `path: string`, `inspection: string`, `disposition: string` |
 | `excluded-straggler` | `path: string`, `rule: string` |
-| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `budget_exceeded?: bool`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `straggler_bytes_approximate?: bool`, `straggler_pending_count?: int`, `stragglers_excluded?: int` |
+| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `budget_exceeded?: bool`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `straggler_bytes_approximate?: bool`, `straggler_pending_count?: int`, `straggler_scan_incomplete?: bool`, `stragglers_excluded?: int` |
 | `housekeeping-status` | `last_run: maintain-run?`, `error: string?` |
 | `layout` | `schema: string`, `classes: {*: placement}` |
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |
