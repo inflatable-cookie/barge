@@ -51,11 +51,26 @@ interface HousekeepingView {
   error: string | null;
 }
 
+export interface VolumeUsageView {
+  name: string;
+  scanning: boolean;
+  entries: Array<{
+    path: string;
+    kind: "barge_class" | "barge_area" | "unmanaged";
+    bytes: number;
+    measured_at: number;
+    complete: boolean;
+    stale: boolean;
+    candidate: boolean;
+  }>;
+}
+
 export interface StorageOverview {
   volumes: Array<DiskVolumeView>;
   ram_volumes: Array<RamVolumeView>;
   scratch: Array<ScratchProjectView>;
   housekeeping: HousekeepingView;
+  usage: { volumes: Array<VolumeUsageView>; error: string | null };
 }
 
 interface DoctorFinding {

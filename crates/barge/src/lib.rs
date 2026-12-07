@@ -39,6 +39,7 @@ pub mod space;
 pub mod state;
 mod tool_steps;
 mod trash;
+mod usage;
 pub mod volume;
 
 use std::path::{Path, PathBuf};
@@ -81,6 +82,7 @@ pub use space::{
     EvictedRoot, KeepReason, KeptRoot, PruneReason, PruneReport, SkippedRoot, Space, SweepReport,
     SweptRoot,
 };
+pub use usage::{UsageCache, UsageEntry, UsageKind, UsageProgress, VolumeUsage};
 pub use volume::{
     Availability, Durability, Volume, VolumeRegistration, VolumeRemoval, VolumeSpec, VolumeState,
     VolumeStatus,

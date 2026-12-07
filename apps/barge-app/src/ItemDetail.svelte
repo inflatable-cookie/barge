@@ -7,12 +7,14 @@
     context,
     open,
     onClose,
+    focusClose = false,
     children,
   }: {
     title: string;
     context?: string;
     open: boolean;
     onClose: () => void;
+    focusClose?: boolean;
     children: Snippet;
   } = $props();
 </script>
@@ -26,7 +28,7 @@
   overlayClassName="item-detail-overlay"
   showCloseButton
   closeLabel={`Close details for ${title}`}
-  initialFocus=".item-detail-body"
+  initialFocus={focusClose ? ".poodle-dialog__close button" : ".item-detail-body"}
   onOpenChange={(value) => {
     if (!value) {
       onClose();

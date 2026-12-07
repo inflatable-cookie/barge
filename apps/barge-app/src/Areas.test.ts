@@ -26,6 +26,7 @@ const emptyStorage: StorageOverview = {
   ram_volumes: [],
   scratch: [],
   housekeeping: { last_run: null, error: null },
+  usage: { volumes: [], error: null },
 };
 
 const emptyWork: WorkSnapshot = {
@@ -193,6 +194,7 @@ describe("Storage", () => {
         ],
         scratch: [],
         housekeeping: { last_run: null, error: null },
+        usage: { volumes: [], error: null },
       }),
       doctorStatus: async () => ({
         observation: {
@@ -229,6 +231,73 @@ describe("Storage", () => {
     expect(await screen.findByRole("dialog", { name: "Doctor" })).toHaveTextContent(
       "Binding drifted",
     );
+  });
+
+  it("shows a waiting state when the volume has no cached breakdown", async () => {
+    const api = createApi({
+      storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
+    });
+    render(App, { props: { api, initialView: "storage" } });
+    const { dialog } = await openDetail(/^Details for Stash/);
+    expect(within(dialog).getByRole("region", { name: "Folder usage" })).toHaveTextContent(
+      "Waiting for scheduled maintenance to measure usage.",
+    );
+  });
+
+  it("shows cached sizes, scan progress and cleanup candidates in volume detail", async () => {
+    const now = Date.now();
+    const api = createApi({
+      storageOverview: async () => ({
+        ...emptyStorage,
+        volumes: [stash],
+        usage: {
+          volumes: [
+            {
+              name: "Stash",
+
+              scanning: true,
+              entries: [
+                {
+                  path: "vms",
+                  kind: "unmanaged",
+                  bytes: 412 * GIB,
+                  measured_at: now - 3 * 86_400_000,
+                  complete: true,
+                  stale: true,
+                  candidate: true,
+                },
+                {
+                  path: "builds/oxide",
+                  kind: "barge_area",
+                  bytes: 80 * GIB,
+                  measured_at: now,
+                  complete: false,
+                  stale: false,
+                  candidate: false,
+                },
+              ],
+            },
+          ],
+          error: null,
+        },
+      }),
+    });
+    render(App, { props: { api, initialView: "storage" } });
+    const { dialog } = await openDetail(/^Details for Stash/);
+    await waitFor(() =>
+      expect(within(dialog).getByRole("button", { name: "Close details for Stash" })).toHaveFocus(),
+    );
+    const breakdown = within(dialog).getByRole("region", { name: "Folder usage" });
+    expect(breakdown).toHaveTextContent("Measured 3 d ago");
+    expect(breakdown).toHaveTextContent("Measurement in progress");
+    const [first, second] = within(breakdown).getAllByRole("listitem");
+    expect(first).toHaveTextContent("vms");
+    expect(first).toHaveTextContent("412 GiB");
+    expect(first).toHaveTextContent("Stale");
+    expect(first).toHaveTextContent("Cleanup candidate");
+    expect(second).toHaveTextContent("builds/oxide");
+    expect(second).toHaveTextContent("Partial");
+    expect(second).not.toHaveTextContent("Cleanup candidate");
   });
 
   it("uses recorded scratch bytes immediately and updates the open detail after measurement", async () => {

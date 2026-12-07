@@ -44,6 +44,7 @@ const AREAS: &[Area] = &[
         title: "Storage",
         commands: &[
             Command::new("status", "[--storage]", "show a four-area overview or storage detail"),
+            Command::new("usage", "[--volume NAME]", "show cached folder sizes and cleanup candidates"),
             Command::new("volume add", "--name N --mount PATH [options]", "add a volume by mount and UUID").forms(&[
                 "--name N --mount PATH [--uuid U] [--root-dir DIR] [--availability permanent|ephemeral] [--durability expendable|kept] [--reserve SIZE] [--floor SIZE] [--import-layout]",
             ]),

@@ -854,8 +854,11 @@ fn every_documented_success_document_matches_its_commands_output() {
     check_pair_decision_documents();
     check_ram_volume_documents();
 
-    // Storage: volume, area, roots, pruning and scratch.
+    // Storage: status, usage, maintenance, volumes, areas, roots, pruning and scratch.
     parse_document(&fixture.json(&["status"]));
+    parse_document(&fixture.json(&["usage"]));
+    parse_document(&fixture.json(&["maintain", "--dry-run"]));
+    parse_document(&fixture.json(&["maintain", "install", "--dry-run"]));
     parse_document(&fixture.json(&["volume", "list"]));
     parse_document(&fixture.json(&["volume", "status", "Builds"]));
 
@@ -1962,4 +1965,84 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
         status_doc["data"]["housekeeping"]["last_run"]["straggler_count"],
         1
     );
+}
+
+#[test]
+fn usage_and_status_show_cached_sizes_and_diagnose_an_unknown_cache() {
+    let fixture = Fixture::new();
+    let volume = fixture.run(&[
+        "volume",
+        "add",
+        "--name",
+        "Builds",
+        "--mount",
+        fixture.mount(),
+    ]);
+    assert!(volume.status.success(), "{}", stderr(&volume));
+    let contract = Contract::load();
+    let empty = parse_document(&fixture.json(&["usage", "--volume", "Builds"]));
+    contract.check(&empty);
+    assert!(empty["data"]["breakdown"][0]["measurement"].is_null());
+
+    let cache_path = fixture.state.join("usage.json");
+    let measured = fixture.mount.join("vms");
+    fs::create_dir(&measured).unwrap();
+    fs::write(measured.join("vm"), [1_u8; 8_192]).unwrap();
+    let pass = fixture.run(&["maintain", "--dry-run"]);
+    assert!(pass.status.success(), "{}", stderr(&pass));
+    assert!(!cache_path.exists());
+    let pass = fixture.run(&["maintain"]);
+    assert!(pass.status.success(), "{}", stderr(&pass));
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(cache["volumes"][0]["entries"][0]["path"], "vms");
+    let old = &mut cache["volumes"][0]["entries"][0];
+    assert_eq!(old["complete"], true);
+    old["measured_at"] = json!(0);
+    old["newest_mtime"] = json!(0);
+    cache["volumes"][0]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "path": "partial-folder", "kind": "unmanaged", "bytes": 1, "files": 1,
+            "newest_mtime": 0, "measured_at": 0, "complete": false
+        }));
+    let cached_bytes = serde_json::to_vec(&cache).unwrap();
+    fs::write(&cache_path, &cached_bytes).unwrap();
+
+    // Change the source without rerunning maintenance. Readers must still
+    // return the recorded folder and size, even though that folder is gone.
+    fs::rename(measured, fixture.mount.join("moved")).unwrap();
+    let usage = parse_document(&fixture.json(&["usage", "--volume", "Builds"]));
+    contract.check(&usage);
+    let entries = &usage["data"]["breakdown"][0]["measurement"]["entries"];
+    assert_eq!(
+        entries[0]["bytes"],
+        cache["volumes"][0]["entries"][0]["bytes"]
+    );
+    assert_eq!(entries[0]["path"], "vms");
+    assert_eq!(entries[0]["stale"], true);
+    assert_eq!(entries[0]["cleanup_candidate"], true);
+    assert_eq!(entries[1]["cleanup_candidate"], false);
+    let human = stdout(&fixture.run(&["usage"]));
+    assert!(human.contains("cleanup candidates by size"));
+    assert!(human.contains("1 B (partial) (stale)"));
+    let status = parse_document(&fixture.json(&["status", "--storage"]));
+    contract.check(&status);
+    assert_eq!(
+        status["data"]["usage"]["volumes"][0]["measurement"]["entries"],
+        *entries
+    );
+    assert!(stdout(&fixture.run(&["status"])).contains("Builds usage: vms"));
+    assert_eq!(fs::read(&cache_path).unwrap(), cached_bytes);
+
+    cache["schema"] = json!("barge.usage/2");
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let usage = fixture.json(&["usage"]);
+    assert_eq!(usage.status.code(), Some(3));
+    assert!(stderr(&usage).contains("barge.usage/2"));
+    let status = parse_document(&fixture.json(&["status"]));
+    assert!(status["data"]["usage"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("barge.usage/2"));
 }

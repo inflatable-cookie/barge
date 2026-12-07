@@ -15,6 +15,7 @@ use crate::output::{
     document, documented_maintain_run, documented_scratch_defaults, documented_status,
 };
 use crate::scratch::format_defaults_line;
+use crate::storage_usage;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -23,13 +24,20 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     expect_no_positionals(&options)?;
     let barge = Barge::open_read_only()?;
     let volumes = barge.status()?;
+    let usage = barge.usage();
+    let now = now_unix_ms();
     if options.flag("storage") && !json_output {
         for volume in &volumes {
             println!("{}", volume_line(volume));
+            println!(
+                "  {}",
+                storage_usage::status_line(&usage, &volume.spec, now)
+            );
             for area in &volume.areas {
                 println!("  {}", area_line(area));
             }
         }
+        print_usage_error(&usage);
         return Ok(());
     }
 
@@ -91,6 +99,8 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
             .ok()
             .map(|check| json!(check.state.as_str()))
             .unwrap_or(Value::Null);
+        let storage_usage =
+            storage_usage::status_json(&usage, volumes.iter().map(|volume| &volume.spec), now);
         return document(
             "barge.status/1",
             vec![
@@ -101,6 +111,7 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
                         .map(documented_status)
                         .collect::<Vec<_>>()),
                 ),
+                ("usage", storage_usage),
                 ("housekeeping", housekeeping),
                 ("scratch_defaults", defaults_json),
                 ("skill_state", skill_state_json),
@@ -134,7 +145,12 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
             describe_state(&volume.state),
             space
         );
+        println!(
+            "  {}",
+            storage_usage::status_line(&usage, &volume.spec, now)
+        );
     }
+    print_usage_error(&usage);
     if !volumes.iter().any(|v| v.spec.ram.is_some()) {
         println!("  RAM: not configured");
     }
@@ -226,6 +242,12 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     );
     println!("  Details: barge gateway status; barge gateway routes");
     Ok(())
+}
+
+fn print_usage_error(usage: &Result<Option<barge::UsageCache>>) {
+    if let Err(error) = usage {
+        println!("  Usage cache unavailable ({error})");
+    }
 }
 
 fn housekeeping_line(

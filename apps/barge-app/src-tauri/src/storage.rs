@@ -1,6 +1,9 @@
 //! Read-only storage projection for the app renderer and menu bar.
 
-use barge::{AreaStatus, Availability, Barge, Durability, RamSource, StragglerMode, VolumeState};
+use barge::{
+    AreaStatus, Availability, Barge, Clock, Durability, RamSource, StragglerMode, SystemClock,
+    UsageKind, VolumeState,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -129,11 +132,36 @@ pub struct HousekeepingView {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UsageView {
+    pub volumes: Vec<VolumeUsageView>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VolumeUsageView {
+    pub name: String,
+    pub scanning: bool,
+    pub entries: Vec<UsageEntryView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageEntryView {
+    pub path: String,
+    pub kind: UsageKind,
+    pub bytes: u64,
+    pub measured_at: u64,
+    pub complete: bool,
+    pub stale: bool,
+    pub candidate: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StorageOverview {
     pub volumes: Vec<DiskVolumeView>,
     pub ram_volumes: Vec<RamVolumeView>,
     pub scratch: Vec<ScratchProjectView>,
     pub housekeeping: HousekeepingView,
+    pub usage: UsageView,
 }
 
 /// Inspect registered volumes without acquiring a Barge write lock or creating state.
@@ -162,11 +190,37 @@ pub fn volumes(barge: &Barge) -> barge::Result<Vec<VolumeSummary>> {
 /// Inspect disk volumes, RAM volumes and per-project scratch use without writing state.
 pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
     let statuses = barge.status()?;
+    let now = SystemClock::new().now_unix_ms();
+    let mut usage = UsageView::default();
+    let cache = barge.usage().unwrap_or_else(|error| {
+        usage.error = Some(error.to_string());
+        None
+    });
     let mut volumes = Vec::new();
     let mut ram_volumes = Vec::new();
     let mut scratch = Vec::new();
 
     for entry in statuses {
+        if let Some(measured) = cache.as_ref().and_then(|cache| cache.volume(&entry.spec)) {
+            usage.volumes.push(VolumeUsageView {
+                name: measured.name.clone(),
+                scanning: measured.progress.is_some(),
+                entries: measured
+                    .entries
+                    .iter()
+                    .take(5)
+                    .map(|row| UsageEntryView {
+                        path: row.path.clone(),
+                        kind: row.kind,
+                        bytes: row.bytes,
+                        measured_at: row.measured_at,
+                        complete: row.complete,
+                        stale: row.stale_at(now),
+                        candidate: row.cleanup_candidate_at(now),
+                    })
+                    .collect(),
+            });
+        }
         let presence = Presence::from(&entry.state);
         if let Some(ram) = &entry.spec.ram {
             let used_bytes = entry
@@ -237,6 +291,7 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
         ram_volumes,
         scratch,
         housekeeping,
+        usage,
     })
 }
 

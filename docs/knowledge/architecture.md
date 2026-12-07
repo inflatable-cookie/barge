@@ -130,8 +130,10 @@ Account state lives in `~/Library/Application Support/barge/` on macOS
 (`$XDG_STATE_HOME/barge/` on Linux; `BARGE_STATE_DIR` overrides both):
 `volumes.json`, `areas/<namespace>.<area>.json`, `layout.json`, `bindings.json`,
 `machines.json` ([machines](machines.md#registry-state)), `maintain.json` and
-`maintain-config.json` ([resources](resources.md#housekeeping)). Writes take the
-one `lock` file there and publish by atomic rename. Every shared file reads a
+`maintain-config.json` ([resources](resources.md#housekeeping)), and the
+[storage usage cache](resources.md#storage-usage). Registry writes use the
+account lock. Maintenance publishes its state and usage cache under
+`maintain.lock`. Both publish by atomic rename. Every shared file reads a
 field it does not know by ignoring it and keeps it for the next write; the
 [consumption contract](contracts/consumption.md#forward-compatibility) owns that
 rule and its strict exceptions. The account layout is the
@@ -238,6 +240,7 @@ barge.scratch_done(&run.id, None, None)?;       // evict a finished scratch root
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
 barge.maintain_config()?;                       // straggler mode, grace and glob exclusions
 barge.maintain(MaintainOptions::default())?;      // bounded pass over volumes + skill refresh
+barge.usage()?;                                  // cached drive breakdown, no walk
 barge.last_maintain()?;                           // last recorded housekeeping run
 barge.maintain_locked()?;                         // whether another process holds maintain.lock
 ```

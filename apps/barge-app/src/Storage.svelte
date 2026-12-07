@@ -12,6 +12,7 @@
   import DetailFact from "./DetailFact.svelte";
   import ItemDetail from "./ItemDetail.svelte";
   import ObservedAge from "./ObservedAge.svelte";
+  import StorageUsage from "./StorageUsage.svelte";
   import OverviewGroup from "./OverviewGroup.svelte";
   import OverviewHeader from "./OverviewHeader.svelte";
   import OverviewRow from "./OverviewRow.svelte";
@@ -455,6 +456,7 @@
       ? selected.value.name
       : "Doctor"}
   open={selected !== null}
+  focusClose={selected?.kind === "volume" || selected?.kind === "ram"}
   onClose={() => void selection.close()}
 >
   {#if selected?.kind === "volume" || selected?.kind === "ram"}
@@ -469,6 +471,11 @@
         state.tone,
       )}
     {/if}
+    <StorageUsage
+      measurement={storage.data?.usage.volumes.find((entry) => entry.name === volume.name)}
+      error={storage.data?.usage.error ?? null}
+      {now}
+    />
     <dl class="detail-facts">
       <DetailFact label="Mount" value={volume.mount} />
       {#if "durability" in volume}

@@ -32,6 +32,7 @@ mod service;
 mod service_gateway;
 mod skill;
 mod status;
+mod storage_usage;
 mod survey;
 mod usage;
 mod volume;
@@ -128,6 +129,10 @@ fn dispatch(command: &str, rest: &[String], json: bool) -> Result<ExitCode> {
         "init" => init::init(rest, json)?,
         "status" => {
             status::status(rest, json)?;
+            ExitCode::SUCCESS
+        }
+        "usage" => {
+            storage_usage::usage(rest, json)?;
             ExitCode::SUCCESS
         }
         "layout" => {
