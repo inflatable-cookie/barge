@@ -77,7 +77,7 @@ fn print_maintain(report: &MaintainReport) {
             ),
             StragglerAction::Deleted => {}
             StragglerAction::Pending => println!(
-                "straggler walk pending {} ({size}; {inspection})",
+                "straggler cleanup pending {} ({size}; {inspection})",
                 straggler.path.display()
             ),
             StragglerAction::Kept => println!(

@@ -24,7 +24,10 @@ use crate::error::{Error, Result};
 use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
-use crate::root::{marker_folder, read_marker, read_marker_in, MarkerRead};
+use crate::root::{
+    marker_folder, read_marker, read_marker_in, write_marker, MarkerRead, RootMarker,
+    ADOPTED_ROOT_SCHEMA, MARKER_NAME,
+};
 use crate::space::{SkippedRoot, SweptRoot};
 use crate::state::{validate_relative_path, StateDir};
 use crate::trash::{
@@ -48,6 +51,11 @@ pub const MAINTAIN_WATCHDOG_GRACE: Duration = Duration::from_secs(120);
 
 /// Default grace period before untouched loose scratch becomes a straggler candidate (7 days).
 pub const DEFAULT_STRAGGLER_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Synthetic area identity for resumable straggler deletions in trash.
+const STRAGGLER_TRASH_AREA: &str = "barge/stragglers";
+const STRAGGLER_TRASH_LABEL: &str = "straggler";
+const STRAGGLER_TRASH_PREFIX: &str = ".barge-straggler-";
 
 /// Maximum filesystem entries sampled while inspecting a large straggler tree.
 pub(crate) const DEFAULT_STRAGGLER_MAX_ENTRIES: usize = 1_000;
@@ -133,7 +141,7 @@ pub enum StragglerAction {
     WouldDelete,
     /// Moved to trash and deleted in `delete` mode.
     Deleted,
-    /// The age walk did not finish, so this entry remains for a later pass.
+    /// Inspection or deletion did not finish, so this entry remains for a later pass.
     Pending,
     /// The entry became protected after its age walk completed.
     Kept,
@@ -291,6 +299,12 @@ pub struct MaintainRun {
     pub reclaimed_entries: usize,
     pub kept_entries: usize,
     pub complete: bool,
+    /// Time spent measuring usage before the sweeps, when the phase ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_duration_ms: Option<u64>,
+    /// True when the usage phase had no time to run.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usage_skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// True when the watchdog ended the run at budget plus grace. The work
@@ -480,9 +494,8 @@ pub(crate) fn maintain(
         .unwrap_or_else(Extra::new);
     let resumed = resume_cursor.is_some();
     let started_unix_ms = core.clock.now_unix_ms();
-    let deadline = core
-        .clock
-        .now_monotonic()
+    let monotonic_start = core.clock.now_monotonic();
+    let deadline = monotonic_start
         .checked_add(options.budget)
         .unwrap_or_else(|| core.clock.now_monotonic() + Duration::from_secs(3600));
     let watchdog_deadline = deadline + options.watchdog_grace;
@@ -559,15 +572,35 @@ pub(crate) fn maintain(
         }
     }
 
-    // Reserve a fifth of the budget for usage measurement up front: the
-    // sweeps pause at the sweep deadline, and usage then measures in every
-    // live pass — including passes whose sweep paused with a cursor — using
-    // the remaining time up to the overall deadline. A sweep that finishes
-    // early hands its leftover time to usage.
+    // Usage runs first in the first fifth of the budget, so a slow deletion
+    // cannot starve measurement. Sweeps then use the rest up to the overall
+    // deadline. Dry runs leave usage state alone.
     let usage_share = options.budget / 5;
-    let sweep_deadline = deadline - usage_share;
+    let usage_deadline = monotonic_start + usage_share;
+    let usage_started = core.clock.now_monotonic();
+    let usage_skipped =
+        !options.dry_run && (expired.load(Ordering::SeqCst) || usage_started >= usage_deadline);
+    let usage_result = if options.dry_run || usage_skipped {
+        if !options.dry_run {
+            progress.skip_usage();
+        }
+        None
+    } else {
+        progress.begin_usage();
+        Some(crate::usage::refresh(core, usage_deadline))
+    };
+    let usage_finished = core.clock.now_monotonic();
+    let usage_duration_ms = if options.dry_run || usage_skipped {
+        None
+    } else {
+        let elapsed = usage_finished.saturating_duration_since(usage_started);
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        progress.finish_usage(duration_ms);
+        Some(duration_ms)
+    };
+
     let mut pass = MaintainPass {
-        bounded: BoundedSweep::new(sweep_deadline, &*core.clock, progress),
+        bounded: BoundedSweep::new(deadline, &*core.clock, progress.clone()),
         config: &config,
         max_entries,
         stragglers: Vec::new(),
@@ -576,18 +609,16 @@ pub(crate) fn maintain(
         straggler_scan_error: false,
     };
     let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
-    if let Ok((_, error)) = &mut result {
-        // Usage runs in every live pass, even when the sweep paused with a
-        // cursor. It never runs on a dry run, yields to the watchdog via the
-        // overall deadline, and its error never hides the sweep result.
-        if !options.dry_run && !expired.load(Ordering::SeqCst) {
-            if let Err(usage_error) = crate::usage::refresh(core, deadline) {
-                record_error(error, usage_error);
-            }
-        }
+    if let (Ok((_, error)), Some(Err(usage_error))) = (&mut result, usage_result) {
+        // Usage errors do not hide the sweep result.
+        record_error(error, usage_error);
+    }
+    if expired.load(Ordering::SeqCst) {
+        stop_watchdog(watchdog.take());
+        return Err(budget_refused(options.budget, options.watchdog_grace));
     }
     let finished_unix_ms = core.clock.now_unix_ms();
-    let reclaimed_bytes = pass.bounded.report.deleted_bytes();
+    let reclaimed_bytes = pass.bounded.reclaimed_bytes();
     let reclaimed_entries = pass.bounded.report.deleted.len();
     let kept_entries = pass.bounded.report.kept.len();
     let (straggler_count, straggler_bytes, straggler_bytes_approximate, straggler_pending_count) =
@@ -609,6 +640,8 @@ pub(crate) fn maintain(
                 reclaimed_entries,
                 kept_entries,
                 complete,
+                usage_duration_ms,
+                usage_skipped,
                 error,
                 budget_exceeded,
                 straggler_mode: Some(config.straggler_mode),
@@ -780,6 +813,7 @@ impl Watchdog {
         self.expired.store(true, Ordering::SeqCst);
         let finished_unix_ms = self.clock.now_unix_ms();
         let (reclaimed_bytes, reclaimed_entries, kept_entries) = self.progress.snapshot();
+        let (usage_duration_ms, usage_skipped) = self.progress.usage_snapshot();
         let record = MaintainState {
             schema: MAINTAIN_STATE_SCHEMA.to_string(),
             last_run: Some(MaintainRun {
@@ -789,6 +823,8 @@ impl Watchdog {
                 reclaimed_entries: usize::try_from(reclaimed_entries).unwrap_or(usize::MAX),
                 kept_entries: usize::try_from(kept_entries).unwrap_or(usize::MAX),
                 complete: false,
+                usage_duration_ms,
+                usage_skipped,
                 error: None,
                 budget_exceeded: true,
                 straggler_mode: Some(self.straggler_mode),
@@ -962,37 +998,56 @@ fn run_pass(
             }
         }
 
-        if pass.config.straggler_grace_s > 0 {
-            if let Some(class_dir) = &class_dir {
-                if class_dir.is_dir() {
-                    let after_entry = cursor
-                        .filter(|c| c.volume == spec.name && c.class_stragglers)
-                        .and_then(|c| c.entry.as_deref());
-                    let mut last_entry = None;
-                    match sweep_class_stragglers(
-                        class_dir,
-                        &covered_dirs,
-                        dry_run,
-                        after_entry,
-                        pass,
-                        &mut last_entry,
-                    ) {
-                        Ok(true) => {
-                            return Ok((
-                                Some(MaintainCursor {
-                                    volume: spec.name.clone(),
-                                    area: String::new(),
-                                    phase: MaintainPhase::Stragglers,
-                                    dir_index: None,
-                                    entry: last_entry.or_else(|| after_entry.map(str::to_string)),
-                                    class_stragglers: true,
-                                }),
-                                first_error,
-                            ));
-                        }
-                        Ok(false) => {}
-                        Err(error) => pass.record_straggler_error(&mut first_error, error),
+        if let Some(class_dir) = &class_dir {
+            if !dry_run && class_dir.is_dir() {
+                match resume_straggler_trash(class_dir, &mut pass.bounded) {
+                    Ok(true) => {
+                        return Ok((
+                            Some(MaintainCursor {
+                                volume: spec.name.clone(),
+                                area: String::new(),
+                                phase: MaintainPhase::Stragglers,
+                                dir_index: None,
+                                entry: cursor
+                                    .filter(|c| c.volume == spec.name && c.class_stragglers)
+                                    .and_then(|c| c.entry.clone()),
+                                class_stragglers: true,
+                            }),
+                            first_error,
+                        ));
                     }
+                    Ok(false) => {}
+                    Err(error) => record_error(&mut first_error, error),
+                }
+            }
+            if pass.config.straggler_grace_s > 0 && class_dir.is_dir() {
+                let after_entry = cursor
+                    .filter(|c| c.volume == spec.name && c.class_stragglers)
+                    .and_then(|c| c.entry.as_deref());
+                let mut last_entry = None;
+                match sweep_class_stragglers(
+                    class_dir,
+                    &covered_dirs,
+                    dry_run,
+                    after_entry,
+                    pass,
+                    &mut last_entry,
+                ) {
+                    Ok(true) => {
+                        return Ok((
+                            Some(MaintainCursor {
+                                volume: spec.name.clone(),
+                                area: String::new(),
+                                phase: MaintainPhase::Stragglers,
+                                dir_index: None,
+                                entry: last_entry.or_else(|| after_entry.map(str::to_string)),
+                                class_stragglers: true,
+                            }),
+                            first_error,
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(error) => pass.record_straggler_error(&mut first_error, error),
                 }
             }
         }
@@ -1063,6 +1118,28 @@ fn maintain_area(
                 }
             }
             Err(error) => record_error(first_error, error),
+        }
+    }
+
+    if !dry_run && crate::scratch::is_scratch(area) {
+        let area_dir = area.volume().base().join(area.record().effective_folder());
+        if class_dir.is_some_and(|class_dir| area_dir.starts_with(class_dir)) && area_dir.is_dir() {
+            match resume_straggler_trash(&area_dir, &mut pass.bounded) {
+                Ok(true) => {
+                    return Some(MaintainCursor {
+                        volume: volume_name,
+                        area: area_label,
+                        phase: MaintainPhase::Stragglers,
+                        dir_index: None,
+                        entry: area_cursor
+                            .filter(|cursor| cursor.phase == MaintainPhase::Stragglers)
+                            .and_then(|cursor| cursor.entry.clone()),
+                        class_stragglers: false,
+                    });
+                }
+                Ok(false) => {}
+                Err(error) => record_error(first_error, error),
+            }
         }
     }
 
@@ -1218,6 +1295,130 @@ fn sweep_class_stragglers(
     )
 }
 
+/// Resume only straggler trees Barge moved into this trash folder. Their
+/// synthetic root marker is the ownership proof; unrelated entries stay put.
+fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result<bool> {
+    let trash = parent.join(TRASH_DIR);
+    let metadata = match fs::symlink_metadata(&trash) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(Error::io(
+                "cannot inspect straggler trash at",
+                &trash,
+                &error,
+            ))
+        }
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Ok(false);
+    }
+
+    for path in sorted_dir_entries(&trash)? {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::io("cannot inspect", &path, &error)),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let tree = match Tree::open(&path) {
+            Ok(tree) => tree,
+            Err(_error) if !path.exists() => continue,
+            Err(error) => return Err(error),
+        };
+        let name = entry_name(&path);
+        let marker = read_marker_in(tree.directory(), &path);
+        let owned = matches!(
+            &marker,
+            MarkerRead::Valid(marker)
+                if marker.schema == ADOPTED_ROOT_SCHEMA
+                    && marker.area == STRAGGLER_TRASH_AREA
+                    && marker.label == STRAGGLER_TRASH_LABEL
+                    && marker.folder.as_deref() == Some(name.as_str())
+        );
+        if !owned {
+            if matches!(&marker, MarkerRead::Missing) && name.starts_with(STRAGGLER_TRASH_PREFIX) {
+                if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+                    continue;
+                }
+                if tree.holds_only(&[])? {
+                    match tree.remove_if_empty()? {
+                        crate::os::tree::Reaped::Removed => {
+                            sweep.report.deleted.push(SweptRoot { path, bytes: 0 });
+                            sweep.did_work = true;
+                        }
+                        crate::os::tree::Reaped::Replaced | crate::os::tree::Reaped::HoldsEntry => {
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+            sweep.report.kept.push(SkippedRoot {
+                path,
+                reason: "another sweep is deleting it".to_string(),
+            });
+            sweep.did_work = true;
+            continue;
+        }
+        if sweep.expired() {
+            return Ok(true);
+        }
+        let payload_path = path.join("payload");
+        let payload_tree = match fs::symlink_metadata(&payload_path) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                match Tree::open(&payload_path) {
+                    Ok(tree) => Some(tree),
+                    Err(_error) if !payload_path.exists() => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(_) => {
+                sweep.report.kept.push(SkippedRoot {
+                    path,
+                    reason: "the straggler payload is not a real directory".to_string(),
+                });
+                sweep.did_work = true;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(Error::io("cannot inspect", &payload_path, &error)),
+        };
+        if let Some(payload) = payload_tree.as_ref() {
+            if !crate::os::flock(payload.directory(), Mode::Exclusive, false)? {
+                sweep.report.kept.push(SkippedRoot {
+                    path,
+                    reason: "the straggler payload is held".to_string(),
+                });
+                sweep.did_work = true;
+                continue;
+            }
+        }
+        let removed = tree.remove_until(sweep.deadline, sweep.clock)?;
+        drop(payload_tree);
+        if removed.paused {
+            sweep.record_partial_bytes(removed.bytes);
+            return Ok(true);
+        }
+        if removed.removed {
+            sweep.report.deleted.push(SweptRoot {
+                path,
+                bytes: removed.bytes,
+            });
+        } else {
+            sweep.report.kept.push(SkippedRoot {
+                path,
+                reason: crate::trash::stayed_reason(&removed),
+            });
+        }
+        sweep.did_work = true;
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_straggler_dir(
     dir: &Path,
@@ -1314,6 +1515,7 @@ fn scan_straggler_dir(
             }
         }
         if process_straggler(&entry_path, trash_parent, area, dry_run, pass)? {
+            *last_entry = Some(rel_path);
             return Ok(true);
         }
         pass.bounded.did_work = true;
@@ -1478,6 +1680,18 @@ fn process_straggler(
                 inspection,
             });
         }
+        DeleteOutcome::Paused { bytes } => {
+            pass.bounded.record_partial_bytes(bytes);
+            pass.stragglers.push(StragglerCandidate {
+                path: entry_path.to_path_buf(),
+                bytes,
+                bytes_approximate: true,
+                age_s,
+                action: StragglerAction::Pending,
+                inspection,
+            });
+            return Ok(true);
+        }
         DeleteOutcome::Deleted { trash_path, bytes } => {
             pass.bounded.report.deleted.push(SweptRoot {
                 path: trash_path,
@@ -1499,6 +1713,7 @@ fn process_straggler(
 enum DeleteOutcome {
     Gone,
     Kept(String),
+    Paused { bytes: u64 },
     Deleted { trash_path: PathBuf, bytes: u64 },
 }
 
@@ -1508,6 +1723,9 @@ fn delete_straggler(
     area: Option<&Area>,
     sweep: &BoundedSweep<'_>,
 ) -> Result<DeleteOutcome> {
+    if sweep.clock.now_monotonic() >= sweep.deadline {
+        return Ok(DeleteOutcome::Paused { bytes: 0 });
+    }
     let _area_lock = match area {
         Some(area) => {
             area.ensure_layout(trash_parent)?;
@@ -1559,11 +1777,17 @@ fn delete_straggler(
                 return Ok(DeleteOutcome::Kept(reason));
             }
         }
-        let trash_path = rename_into_trash(entry_path, &trash_dir)?;
+        let (tree, _source_tree, trash_path) =
+            move_straggler_tree_to_trash(tree, entry_path, &trash_dir, sweep.clock.now_unix_ms())?;
         drop(_area_lock);
-        let removed = tree.rebased(trash_path.clone()).remove()?;
-        if area.is_none() {
+        let removed = tree.remove_until(sweep.deadline, sweep.clock)?;
+        if area.is_none() && removed.removed {
             let _ = fs::remove_dir(&trash_dir);
+        }
+        if removed.paused {
+            return Ok(DeleteOutcome::Paused {
+                bytes: removed.bytes,
+            });
         }
         if removed.removed {
             return Ok(DeleteOutcome::Deleted {
@@ -1609,6 +1833,79 @@ fn delete_straggler(
     Ok(DeleteOutcome::Kept("not a file or folder".to_string()))
 }
 
+/// Move a loose tree under a marker-bearing wrapper so a later pass can
+/// distinguish this deletion from unrelated entries in `.trash/`.
+fn move_straggler_tree_to_trash(
+    source_tree: Tree,
+    entry_path: &Path,
+    trash_dir: &Path,
+    created_unix_ms: u64,
+) -> Result<(Tree, Tree, PathBuf)> {
+    match fs::symlink_metadata(trash_dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(Error::refused("straggler trash is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(trash_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(Error::io("cannot create the trash at", trash_dir, &error))
+                }
+            }
+            let metadata = fs::symlink_metadata(trash_dir).map_err(|error| {
+                Error::io("cannot inspect straggler trash at", trash_dir, &error)
+            })?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(Error::refused("straggler trash is not a directory"));
+            }
+        }
+        Err(error) => {
+            return Err(Error::io(
+                "cannot inspect straggler trash at",
+                trash_dir,
+                &error,
+            ))
+        }
+    }
+
+    let id = crate::root::mint_id()?;
+    let folder = format!("{STRAGGLER_TRASH_PREFIX}{id}");
+    let trash_path = trash_dir.join(&folder);
+    fs::create_dir(&trash_path)
+        .map_err(|error| Error::io("cannot create a straggler claim at", &trash_path, &error))?;
+    let marker = RootMarker {
+        schema: ADOPTED_ROOT_SCHEMA.to_string(),
+        area: STRAGGLER_TRASH_AREA.to_string(),
+        id,
+        label: STRAGGLER_TRASH_LABEL.to_string(),
+        created_unix_ms,
+        expires_unix_ms: None,
+        folder: Some(folder),
+        extra: Extra::new(),
+    };
+    if let Err(error) = write_marker(&trash_path, &marker) {
+        let _ = fs::remove_dir(&trash_path);
+        return Err(error);
+    }
+    let payload = trash_path.join("payload");
+    if let Err(error) = crate::os::rename_no_replace(entry_path, &payload) {
+        let _ = fs::remove_file(trash_path.join(MARKER_NAME));
+        let _ = fs::remove_dir(&trash_path);
+        return Err(Error::io("cannot move straggler to", &payload, &error));
+    }
+    let tree = Tree::open(&trash_path).map_err(|error| {
+        Error::new(
+            error.kind(),
+            format!(
+                "{}; straggler remains at {}",
+                error.message(),
+                trash_path.display()
+            ),
+        )
+    })?;
+    Ok((tree, source_tree, trash_path))
+}
+
 fn rename_into_trash(entry_path: &Path, trash_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(trash_dir)
         .map_err(|source| Error::io("cannot create the trash at", trash_dir, &source))?;
@@ -1646,6 +1943,9 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
         return Ok(Some("a symbolic link, never followed".to_string()));
     }
     if metadata.is_dir() {
+        if matches!(read_marker(entry_path), MarkerRead::Valid(_)) {
+            return Ok(Some("a Barge root marker protects the folder".to_string()));
+        }
         let tree = Tree::open(entry_path)?;
         if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
             return Ok(Some("held".to_string()));
@@ -1789,4 +2089,65 @@ fn entry_name(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumed_straggler_trash_respects_a_hold_on_its_payload() {
+        let temp = crate::testing::TempDir::new("maintain-straggler-payload-hold").unwrap();
+        let parent = temp.path().join("scratch");
+        fs::create_dir(&parent).unwrap();
+        let source = parent.join("loose-old");
+        fs::create_dir(&source).unwrap();
+        for name in ["first.bin", "second.bin"] {
+            fs::write(source.join(name), vec![b'x'; 1024]).unwrap();
+        }
+
+        let source_tree = Tree::open(&source).unwrap();
+        assert!(crate::os::flock(source_tree.directory(), Mode::Exclusive, false).unwrap());
+        let (trash_tree, source_tree, trash_path) =
+            move_straggler_tree_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
+                .unwrap();
+        drop(trash_tree);
+        // A later process sees only the marker-bearing wrapper in `.trash/`.
+        drop(source_tree);
+
+        let clock = crate::clock::SystemClock;
+        let mut paused = BoundedSweep::new(
+            Instant::now() - Duration::from_secs(1),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        assert!(resume_straggler_trash(&parent, &mut paused).unwrap());
+        let payload = trash_path.join("payload");
+        assert!(payload.join("first.bin").exists());
+        assert!(payload.join("second.bin").exists());
+
+        let hold = crate::testing::hold_path_exclusive(&payload).unwrap();
+        let mut held = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        assert!(!resume_straggler_trash(&parent, &mut held).unwrap());
+        assert!(held
+            .report
+            .kept
+            .iter()
+            .any(|item| item.path == trash_path && item.reason == "the straggler payload is held"));
+        assert!(payload.join("first.bin").exists());
+        drop(hold);
+
+        let mut resumed = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        assert!(!resume_straggler_trash(&parent, &mut resumed).unwrap());
+        assert!(!trash_path.exists());
+        assert!(resumed.reclaimed_bytes() > 0);
+    }
 }

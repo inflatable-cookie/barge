@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::area::{Area, AreaLock, TRASH_DIR};
@@ -246,11 +246,18 @@ pub(crate) struct WatchdogProgress {
     bytes: AtomicU64,
     entries: AtomicU64,
     kept: AtomicU64,
+    usage_started: Mutex<Option<Instant>>,
+    usage_finished: AtomicBool,
+    usage_skipped: AtomicBool,
+    usage_duration_ms: AtomicU64,
 }
 
 impl WatchdogProgress {
-    pub(crate) fn store_report(&self, report: &SweepReport) {
-        self.bytes.store(report.deleted_bytes(), Ordering::Relaxed);
+    pub(crate) fn store_report(&self, report: &SweepReport, partial_bytes: u64) {
+        self.bytes.store(
+            report.deleted_bytes().saturating_add(partial_bytes),
+            Ordering::Relaxed,
+        );
         self.entries.store(
             u64::try_from(report.deleted.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -268,6 +275,43 @@ impl WatchdogProgress {
             self.kept.load(Ordering::Relaxed),
         )
     }
+
+    pub(crate) fn begin_usage(&self) {
+        let mut started = self
+            .usage_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *started = Some(Instant::now());
+    }
+
+    pub(crate) fn finish_usage(&self, duration_ms: u64) {
+        self.usage_duration_ms.store(duration_ms, Ordering::Relaxed);
+        self.usage_finished.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn skip_usage(&self) {
+        self.usage_skipped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn usage_snapshot(&self) -> (Option<u64>, bool) {
+        if self.usage_skipped.load(Ordering::Acquire) {
+            return (None, true);
+        }
+        if self.usage_finished.load(Ordering::Acquire) {
+            return (Some(self.usage_duration_ms.load(Ordering::Relaxed)), false);
+        }
+        let started = *self
+            .usage_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match started {
+            Some(started) => (
+                Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                false,
+            ),
+            None => (None, true),
+        }
+    }
 }
 
 /// Time-bounded sweep cursor and progress state shared across trash and scratch passes.
@@ -276,6 +320,7 @@ pub(crate) struct BoundedSweep<'a> {
     pub(crate) clock: &'a dyn Clock,
     pub(crate) did_work: bool,
     pub(crate) report: SweepReport,
+    partial_bytes: u64,
     progress: Arc<WatchdogProgress>,
 }
 
@@ -290,15 +335,28 @@ impl<'a> BoundedSweep<'a> {
             clock,
             did_work: false,
             report: SweepReport::default(),
+            partial_bytes: 0,
             progress,
         }
     }
 
     pub(crate) fn expired(&self) -> bool {
         if self.did_work {
-            self.progress.store_report(&self.report);
+            self.progress.store_report(&self.report, self.partial_bytes);
         }
         self.did_work && self.clock.now_monotonic() >= self.deadline
+    }
+
+    pub(crate) fn reclaimed_bytes(&self) -> u64 {
+        self.report
+            .deleted_bytes()
+            .saturating_add(self.partial_bytes)
+    }
+
+    pub(crate) fn record_partial_bytes(&mut self, bytes: u64) {
+        self.partial_bytes = self.partial_bytes.saturating_add(bytes);
+        self.did_work = true;
+        self.progress.store_report(&self.report, self.partial_bytes);
     }
 
     /// How long a maintain step may wait for an area lock: capped, and never
@@ -407,7 +465,7 @@ pub(crate) fn sweep_trash_bounded(
     };
     for path in entries {
         let name = entry_name(&path);
-        if after_entry.is_some_and(|cursor| name.as_str() <= cursor)
+        if (!is_claim(&path) && after_entry.is_some_and(|cursor| name.as_str() <= cursor))
             || !attempted_names.insert(name.clone())
         {
             continue;
@@ -463,7 +521,10 @@ pub(crate) fn sweep_trash_bounded(
             }
         };
         if let Some(claim) = claimed {
-            delete_claimed(claim, &mut sweep.report)?;
+            if delete_claimed_bounded(claim, sweep)? {
+                *last_entry = Some(name);
+                return Ok(true);
+            }
             sweep.did_work = true;
             *last_entry = Some(name);
         }
@@ -699,13 +760,7 @@ fn is_claim(path: &Path) -> bool {
 /// Delete a claimed tree, outside the area lock, and report it against the name
 /// it had in the trash.
 fn delete_claimed(claim: Claimed, report: &mut SweepReport) -> Result<()> {
-    #[cfg(test)]
-    SWEEP_DELETE_HOOK.with(|hook| {
-        let callback = hook.borrow_mut().take();
-        if let Some(hook) = callback {
-            hook();
-        }
-    });
+    run_delete_hook();
     let Claimed { tree, path } = claim;
     let claimed_path = tree.path().to_path_buf();
     match tree.remove() {
@@ -723,15 +778,56 @@ fn delete_claimed(claim: Claimed, report: &mut SweepReport) -> Result<()> {
             });
             Ok(())
         }
-        Err(error) => Err(Error::new(
-            error.kind(),
-            format!(
-                "{}; trash remains at {}",
-                error.message(),
-                claimed_path.display()
-            ),
-        )),
+        Err(error) => Err(trash_removal_error(error, &claimed_path)),
     }
+}
+
+fn delete_claimed_bounded(claim: Claimed, sweep: &mut BoundedSweep<'_>) -> Result<bool> {
+    run_delete_hook();
+    let Claimed { tree, path } = claim;
+    let claimed_path = tree.path().to_path_buf();
+    match tree.remove_until(sweep.deadline, sweep.clock) {
+        Ok(removed) if removed.removed => {
+            sweep.report.deleted.push(SweptRoot {
+                path,
+                bytes: removed.bytes,
+            });
+            Ok(false)
+        }
+        Ok(removed) if removed.paused => {
+            sweep.record_partial_bytes(removed.bytes);
+            Ok(true)
+        }
+        Ok(removed) => {
+            sweep.report.kept.push(SkippedRoot {
+                path: claimed_path,
+                reason: stayed_reason(&removed),
+            });
+            Ok(false)
+        }
+        Err(error) => Err(trash_removal_error(error, &claimed_path)),
+    }
+}
+
+fn run_delete_hook() {
+    #[cfg(test)]
+    SWEEP_DELETE_HOOK.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(hook) = callback {
+            hook();
+        }
+    });
+}
+
+fn trash_removal_error(error: Error, claimed_path: &Path) -> Error {
+    Error::new(
+        error.kind(),
+        format!(
+            "{}; trash remains at {}",
+            error.message(),
+            claimed_path.display()
+        ),
+    )
 }
 
 #[cfg(test)]

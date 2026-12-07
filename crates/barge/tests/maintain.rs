@@ -331,7 +331,7 @@ fn maintain_pauses_and_resumes_mid_trash_and_rejects_zero_budget() {
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    let clock = Arc::new(SteppingClock::new(1_000_000, 1_000));
+    let clock = Arc::new(SteppingClock::new(1_000_000, 100));
     let barge = Barge::open_with(&state, os, clock).unwrap();
     barge
         .register_volume(VolumeRegistration::new("Stash", &mount))
@@ -347,35 +347,146 @@ fn maintain_pauses_and_resumes_mid_trash_and_rejects_zero_budget() {
 
     let area = barge.area(AreaSpec::new("oxide", "pool", "Stash")).unwrap();
     let mut trashed = Vec::new();
+    let mut trash_dir = None;
     for i in 0..3 {
         let root = area.create_root(&format!("slot-{i}")).unwrap();
-        let trash_dir = root.path.parent().unwrap().join(".trash");
-        fs::create_dir_all(&trash_dir).unwrap();
-        let dst = trash_dir.join(format!("entry-{i}-{}", root.folder));
+        let entry_trash_dir = root.path.parent().unwrap().join(".trash");
+        fs::create_dir_all(&entry_trash_dir).unwrap();
+        let dst = entry_trash_dir.join(format!("entry-{i}-{}", root.folder));
         fs::rename(&root.path, &dst).unwrap();
         trashed.push(dst);
+        trash_dir.get_or_insert(entry_trash_dir);
     }
+    let trash_dir = trash_dir.unwrap();
 
     let opts = MaintainOptions::new().budget(Duration::from_millis(1000));
     let r1 = barge.maintain(opts).unwrap();
     assert!(!r1.complete);
     assert_eq!(r1.reclaimed_entries, 1);
     assert!(!trashed[0].exists());
-    assert!(trashed[1].exists());
     assert!(trashed[2].exists());
+    assert!(fs::read_dir(&trash_dir).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".barge-claim-")));
 
-    let r2 = barge.maintain(opts).unwrap();
-    assert!(!r2.complete);
-    assert!(r2.resumed);
-    assert_eq!(r2.reclaimed_entries, 1);
-    assert!(!trashed[1].exists());
-    assert!(trashed[2].exists());
+    let mut report = r1;
+    for _ in 0..10 {
+        if report.complete {
+            break;
+        }
+        report = barge.maintain(opts).unwrap();
+    }
+    assert!(report.complete, "the resumed sweep should finish the trash");
+    assert!(report.resumed);
+    assert!(trashed.iter().all(|path| !path.exists()));
+    assert!(!fs::read_dir(&trash_dir).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".barge-claim-")));
+}
 
-    let r3 = barge.maintain(opts).unwrap();
-    assert!(r3.complete);
-    assert!(r3.resumed);
-    assert_eq!(r3.reclaimed_entries, 1);
-    assert!(!trashed[2].exists());
+#[test]
+fn maintain_measures_usage_first_and_resumes_a_tree_delete_at_the_deadline() {
+    let temp = TempDir::new("maintain-tree-deadline").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(SteppingClock::new(1_000_000, 500));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    let area = barge.area(AreaSpec::new("oxide", "pool", "Stash")).unwrap();
+    let root = area.create_root("large").unwrap();
+    for index in 0..40 {
+        fs::write(
+            root.path.join(format!("file-{index:03}.bin")),
+            vec![b'x'; 1024],
+        )
+        .unwrap();
+    }
+    let trash = root.path.parent().unwrap().join(".trash");
+    fs::create_dir_all(&trash).unwrap();
+    let entry = trash.join(format!("entry-{}", root.folder));
+    fs::rename(&root.path, &entry).unwrap();
+
+    // Keep usage busy long enough to consume its share before the large tree
+    // delete reaches the remaining sweep deadline.
+    for index in 0..80 {
+        let folder = mount.join(format!("loose-{index:03}"));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("data.bin"), b"usage").unwrap();
+    }
+
+    // Dry runs can preview the tree, but must not create a usage cache.
+    barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(30))
+                .dry_run(true),
+        )
+        .unwrap();
+    assert!(entry.exists());
+    assert!(barge.usage().unwrap().is_none());
+
+    let first = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(30))
+                .watchdog_grace(Duration::from_secs(3600))
+                .watchdog_exit(false),
+        )
+        .unwrap();
+    assert!(
+        !first.complete,
+        "the large tree should pause at the deadline"
+    );
+    assert_eq!(
+        first.reclaimed_entries, 0,
+        "the trash entry is still present"
+    );
+    assert!(
+        first.reclaimed_bytes > 0,
+        "count only bytes unlinked so far"
+    );
+
+    let run = barge.last_maintain().unwrap().unwrap();
+    assert!(!run.usage_skipped);
+    assert!(run.usage_duration_ms.unwrap() >= 4_000);
+    assert!(run.usage_duration_ms.unwrap() <= 8_000);
+    let usage = barge
+        .usage()
+        .unwrap()
+        .expect("usage must be saved before sweeping");
+    assert!(usage.volumes[0].progress.is_some());
+
+    let claim = fs::read_dir(&trash)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".barge-claim-")
+        })
+        .expect("a paused deletion remains in trash under its claim name");
+    assert!(claim.exists());
+
+    let second = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(120))
+                .watchdog_grace(Duration::from_secs(3600))
+                .watchdog_exit(false),
+        )
+        .unwrap();
+    assert!(second.complete);
+    assert!(second.resumed);
+    assert!(!claim.exists(), "the next pass finishes the same tree");
 }
 
 #[test]
@@ -385,9 +496,9 @@ fn maintain_walks_undeletable_trash_entry_once_and_reclaims_following_entries() 
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    // Each monotonic check advances 10s against a 60s budget: looping on an
+    // Each monotonic check advances 100ms against a 60s budget: looping on an
     // undeletable entry would burn the whole budget on repeats before moving on.
-    let clock = Arc::new(SteppingClock::new(1_000_000, 10_000));
+    let clock = Arc::new(SteppingClock::new(1_000_000, 100));
     let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
     barge
         .register_volume(VolumeRegistration::new("Stash", &mount))
@@ -1179,12 +1290,12 @@ fn maintain_watchdog_covers_finalization() {
         }
     })));
 
-    // A generous budget lets the pass finish even on a loaded machine; the
-    // short grace then fires mid-stall during finalization.
+    // Leave room for the reserved usage phase and the trash delete before the
+    // short grace fires mid-stall during finalization.
     let err = barge
         .maintain(
             MaintainOptions::new()
-                .budget(Duration::from_secs(2))
+                .budget(Duration::from_secs(5))
                 .watchdog_grace(Duration::from_millis(200))
                 .watchdog_exit(false),
         )
@@ -1255,80 +1366,15 @@ fn maintain_skips_held_area_lock_and_resumes_next_pass() {
 }
 
 #[test]
-fn maintain_paused_sweep_still_runs_usage_with_reserved_share() {
-    let temp = TempDir::new("maintain-usage-share").unwrap();
-    let mount = temp.folder("stash").unwrap();
-    let state = temp.folder("state").unwrap();
-
-    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    // Each monotonic read advances 1s against a 30s budget: the sweep pauses
-    // at the 24s sweep deadline and usage keeps its 6s share.
-    let clock = Arc::new(SteppingClock::new(1_000_000, 1_000));
-    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
-    barge
-        .register_volume(VolumeRegistration::new("Stash", &mount))
-        .unwrap();
-    barge
-        .set_layout(
-            Class::Scratch,
-            Placement {
-                volume: "Stash".into(),
-                path: "scratch".into(),
-                absent: Absent::Fail,
-                extra: Default::default(),
-            },
-        )
-        .unwrap();
-
-    // Far more expired roots than one sweep share can reclaim, so the live
-    // pass pauses mid-sweep (deleted roots leave nothing for later phases
-    // to coast on).
-    let scratch = barge.scratch("Stash", "proj").unwrap();
-    for i in 0..35 {
-        clock.unix_ms.store(1_000_000 + i as u64, Ordering::SeqCst);
-        let root = scratch
-            .create(&format!("old-{i:02}"), Duration::from_secs(60))
-            .unwrap();
-        fs::write(root.path.join("data.bin"), vec![b'x'; 1024]).unwrap();
-    }
-    clock.unix_ms.store(2_000_000, Ordering::SeqCst);
-
-    // A dry run previews without measuring: usage state stays absent.
-    let preview = barge
-        .maintain(
-            MaintainOptions::new()
-                .budget(Duration::from_secs(30))
-                .dry_run(true),
-        )
-        .unwrap();
-    assert!(!preview.complete);
-    assert!(barge.usage().unwrap().is_none());
-
-    // The live pass pauses its sweep but still measures usage with its share.
-    let paused = barge
-        .maintain(MaintainOptions::new().budget(Duration::from_secs(30)))
-        .unwrap();
-    assert!(!paused.complete);
-    assert!(!paused.resumed);
-    assert!(barge.maintain_state().unwrap().unwrap().cursor.is_some());
-    let usage = barge
-        .usage()
-        .unwrap()
-        .expect("paused pass must measure usage");
-    assert_eq!(usage.volumes.len(), 1);
-    assert_eq!(usage.volumes[0].name, "Stash");
-}
-
-#[test]
-fn maintain_sweep_hands_leftover_time_to_usage_capped_by_deadline() {
+fn maintain_usage_stops_at_its_reserved_deadline() {
     let temp = TempDir::new("maintain-usage-cap").unwrap();
     let mount = temp.folder("stash").unwrap();
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    // Each monotonic read advances 1s against a 10s budget. The sweep is
-    // instant, so usage gets the leftover time but must stop at the deadline.
-    let clock = Arc::new(SteppingClock::new(1_000_000, 1_000));
+    // Each monotonic read advances 100ms against a 10s budget. Usage gets its
+    // 2s share and stops there, leaving the rest of the budget for sweeps.
+    let clock = Arc::new(SteppingClock::new(1_000_000, 100));
     let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
     barge
         .register_volume(VolumeRegistration::new("Stash", &mount))
@@ -1347,7 +1393,7 @@ fn maintain_sweep_hands_leftover_time_to_usage_capped_by_deadline() {
     assert!(report.complete);
     let usage = barge.usage().unwrap().expect("usage must be measured");
     assert_eq!(usage.volumes.len(), 1);
-    // The scan stopped at the overall deadline instead of measuring everything.
+    // The scan stopped at its reserved share instead of measuring everything.
     assert!(
         usage.volumes[0].entries.len() < 100,
         "usage ran past its deadline: {} entries",

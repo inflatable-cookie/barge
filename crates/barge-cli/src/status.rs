@@ -283,28 +283,42 @@ fn housekeeping_line(
             };
             if run.budget_exceeded {
                 return format!(
-                    "  Housekeeping: last run incomplete (budget), reclaimed {size} in {} {noun}",
-                    run.reclaimed_entries
+                    "  Housekeeping: last run incomplete (budget), reclaimed {size} in {} {noun}{}",
+                    run.reclaimed_entries,
+                    usage_note(run),
                 );
             }
             if let Some(error) = &run.error {
                 format!(
-                    "  Housekeeping: failed {age} ({error}); reclaimed {size} in {} {noun}",
-                    run.reclaimed_entries
+                    "  Housekeeping: failed {age} ({error}); reclaimed {size} in {} {noun}{}",
+                    run.reclaimed_entries,
+                    usage_note(run),
                 )
             } else if run.complete {
                 format!(
-                    "  Housekeeping: {age}, reclaimed {size} in {} {noun}",
-                    run.reclaimed_entries
+                    "  Housekeeping: {age}, reclaimed {size} in {} {noun}{}",
+                    run.reclaimed_entries,
+                    usage_note(run),
                 )
             } else {
                 format!(
-                    "  Housekeeping: {age}, reclaimed {size} in {} {noun} (paused at time limit)",
-                    run.reclaimed_entries
+                    "  Housekeeping: {age}, reclaimed {size} in {} {noun} (paused at time limit){}",
+                    run.reclaimed_entries,
+                    usage_note(run),
                 )
             }
         }
         Err(error) => format!("  Housekeeping: unavailable ({error})"),
+    }
+}
+
+fn usage_note(run: &MaintainRun) -> String {
+    if run.usage_skipped {
+        " (usage skipped)".to_string()
+    } else if let Some(duration_ms) = run.usage_duration_ms {
+        format!(" (usage {}s)", duration_ms / 1_000)
+    } else {
+        String::new()
     }
 }
 
@@ -523,6 +537,8 @@ mod tests {
             reclaimed_entries: 1,
             kept_entries: 0,
             complete,
+            usage_duration_ms: None,
+            usage_skipped: false,
             error: error.map(str::to_string),
             budget_exceeded,
             straggler_mode: None,
@@ -545,6 +561,20 @@ mod tests {
         assert_eq!(
             housekeeping_line(1_002_000, &budgeted, None, false),
             "  Housekeeping: last run incomplete (budget), reclaimed 10 B in 1 entry"
+        );
+
+        let mut skipped_run = maintain_run(true, false, None);
+        skipped_run.usage_skipped = true;
+        assert!(
+            housekeeping_line(1_002_000, &Ok(Some(skipped_run)), None, false)
+                .ends_with("(usage skipped)")
+        );
+
+        let mut measured_run = maintain_run(true, false, None);
+        measured_run.usage_duration_ms = Some(2_500);
+        assert!(
+            housekeeping_line(1_002_000, &Ok(Some(measured_run)), None, false)
+                .ends_with("(usage 2s)")
         );
 
         let failed = Ok(Some(maintain_run(false, false, Some("boom"))));
