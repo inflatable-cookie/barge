@@ -1253,3 +1253,104 @@ fn maintain_skips_held_area_lock_and_resumes_next_pass() {
     assert!(report.resumed);
     assert!(!trashed.exists());
 }
+
+#[test]
+fn maintain_paused_sweep_still_runs_usage_with_reserved_share() {
+    let temp = TempDir::new("maintain-usage-share").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    // Each monotonic read advances 1s against a 30s budget: the sweep pauses
+    // at the 24s sweep deadline and usage keeps its 6s share.
+    let clock = Arc::new(SteppingClock::new(1_000_000, 1_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+    barge
+        .set_layout(
+            Class::Scratch,
+            Placement {
+                volume: "Stash".into(),
+                path: "scratch".into(),
+                absent: Absent::Fail,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+
+    // Far more expired roots than one sweep share can reclaim, so the live
+    // pass pauses mid-sweep (deleted roots leave nothing for later phases
+    // to coast on).
+    let scratch = barge.scratch("Stash", "proj").unwrap();
+    for i in 0..35 {
+        clock.unix_ms.store(1_000_000 + i as u64, Ordering::SeqCst);
+        let root = scratch
+            .create(&format!("old-{i:02}"), Duration::from_secs(60))
+            .unwrap();
+        fs::write(root.path.join("data.bin"), vec![b'x'; 1024]).unwrap();
+    }
+    clock.unix_ms.store(2_000_000, Ordering::SeqCst);
+
+    // A dry run previews without measuring: usage state stays absent.
+    let preview = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(30))
+                .dry_run(true),
+        )
+        .unwrap();
+    assert!(!preview.complete);
+    assert!(barge.usage().unwrap().is_none());
+
+    // The live pass pauses its sweep but still measures usage with its share.
+    let paused = barge
+        .maintain(MaintainOptions::new().budget(Duration::from_secs(30)))
+        .unwrap();
+    assert!(!paused.complete);
+    assert!(!paused.resumed);
+    assert!(barge.maintain_state().unwrap().unwrap().cursor.is_some());
+    let usage = barge
+        .usage()
+        .unwrap()
+        .expect("paused pass must measure usage");
+    assert_eq!(usage.volumes.len(), 1);
+    assert_eq!(usage.volumes[0].name, "Stash");
+}
+
+#[test]
+fn maintain_sweep_hands_leftover_time_to_usage_capped_by_deadline() {
+    let temp = TempDir::new("maintain-usage-cap").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    // Each monotonic read advances 1s against a 10s budget. The sweep is
+    // instant, so usage gets the leftover time but must stop at the deadline.
+    let clock = Arc::new(SteppingClock::new(1_000_000, 1_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    // Far more top-level folders than the 10s budget can measure.
+    for i in 0..100 {
+        let dir = mount.join(format!("loose-{i:03}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("data.bin"), vec![b'y'; 1024]).unwrap();
+    }
+
+    let report = barge
+        .maintain(MaintainOptions::new().budget(Duration::from_secs(10)))
+        .unwrap();
+    assert!(report.complete);
+    let usage = barge.usage().unwrap().expect("usage must be measured");
+    assert_eq!(usage.volumes.len(), 1);
+    // The scan stopped at the overall deadline instead of measuring everything.
+    assert!(
+        usage.volumes[0].entries.len() < 100,
+        "usage ran past its deadline: {} entries",
+        usage.volumes[0].entries.len()
+    );
+}
