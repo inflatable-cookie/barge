@@ -22,6 +22,7 @@ mod repair;
 
 use repair::Recovery;
 
+use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -63,6 +64,10 @@ pub(crate) struct TreeSize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StragglerWalkOutcome {
     Complete,
+    /// A recent mtime was found in the bounded sample.
+    FreshSample,
+    /// The sample reached its entry limit without finding a recent mtime.
+    IdleSample,
     Symlink,
     NotFileOrDir,
     Gone,
@@ -74,6 +79,7 @@ pub(crate) enum StragglerWalkOutcome {
 pub(crate) struct StragglerWalk {
     pub bytes: u64,
     pub newest_mtime_ms: u64,
+    pub sampled: bool,
     pub outcome: StragglerWalkOutcome,
 }
 
@@ -345,14 +351,16 @@ pub(crate) fn measure_tree(path: &Path) -> TreeSize {
     measure_opened(path, &same_device)
 }
 
-/// Inspect a loose-scratch straggler to find its allocated bytes and newest mtime.
+/// Inspect a loose-scratch straggler without following symlinks.
 ///
-/// Never follows symlinks and never crosses into another filesystem. Bounded by
-/// `max_entries`, [`MAX_DEPTH`], and `deadline`; if the walk cannot finish, it
-/// returns [`StragglerWalkOutcome::Incomplete`] so the caller skips this entry.
+/// Trees that fit within `max_entries` get a complete walk. Larger trees use a
+/// breadth-first sample of at most `max_entries` entries. A recent mtime ends
+/// either walk early because it is sufficient evidence to keep the tree. Both
+/// walks are bounded by [`MAX_DEPTH`] and `deadline`.
 pub(crate) fn inspect_straggler(
     path: &Path,
     max_entries: usize,
+    fresh_after_ms: u64,
     deadline: std::time::Instant,
     clock: &dyn crate::clock::Clock,
 ) -> StragglerWalk {
@@ -362,6 +370,7 @@ pub(crate) fn inspect_straggler(
             return StragglerWalk {
                 bytes: 0,
                 newest_mtime_ms: 0,
+                sampled: false,
                 outcome: StragglerWalkOutcome::Gone,
             }
         }
@@ -369,6 +378,7 @@ pub(crate) fn inspect_straggler(
             return StragglerWalk {
                 bytes: 0,
                 newest_mtime_ms: 0,
+                sampled: false,
                 outcome: StragglerWalkOutcome::Incomplete(format!("cannot inspect: {source}")),
             }
         }
@@ -377,6 +387,7 @@ pub(crate) fn inspect_straggler(
         return StragglerWalk {
             bytes: 0,
             newest_mtime_ms: 0,
+            sampled: false,
             outcome: StragglerWalkOutcome::Symlink,
         };
     }
@@ -384,6 +395,7 @@ pub(crate) fn inspect_straggler(
         return StragglerWalk {
             bytes: metadata.blocks().saturating_mul(512),
             newest_mtime_ms: metadata_mtime_ms(&metadata),
+            sampled: false,
             outcome: StragglerWalkOutcome::Complete,
         };
     }
@@ -391,6 +403,7 @@ pub(crate) fn inspect_straggler(
         return StragglerWalk {
             bytes: 0,
             newest_mtime_ms: 0,
+            sampled: false,
             outcome: StragglerWalkOutcome::NotFileOrDir,
         };
     }
@@ -400,6 +413,7 @@ pub(crate) fn inspect_straggler(
             return StragglerWalk {
                 bytes: 0,
                 newest_mtime_ms: 0,
+                sampled: false,
                 outcome: StragglerWalkOutcome::Gone,
             }
         }
@@ -407,6 +421,7 @@ pub(crate) fn inspect_straggler(
             return StragglerWalk {
                 bytes: 0,
                 newest_mtime_ms: 0,
+                sampled: false,
                 outcome: StragglerWalkOutcome::Incomplete(format!("cannot open: {source}")),
             }
         }
@@ -417,28 +432,57 @@ pub(crate) fn inspect_straggler(
             return StragglerWalk {
                 bytes: 0,
                 newest_mtime_ms: 0,
+                sampled: false,
                 outcome: StragglerWalkOutcome::Incomplete(format!("cannot inspect: {source}")),
             }
         }
     };
     let mut state = StragglerWalkState {
         root_device: root_meta.dev(),
-        max_entries,
         visited: 0,
         deadline,
         clock,
         bytes: 0,
         newest_mtime_ms: metadata_mtime_ms(&root_meta),
+        sampled: false,
     };
-    match walk_straggler_dir(&directory, 0, &mut state) {
+    if state.newest_mtime_ms > fresh_after_ms {
+        return StragglerWalk {
+            bytes: state.bytes,
+            newest_mtime_ms: state.newest_mtime_ms,
+            sampled: true,
+            outcome: StragglerWalkOutcome::FreshSample,
+        };
+    }
+    match walk_straggler_breadth_first(
+        &directory,
+        state.root_device,
+        max_entries,
+        fresh_after_ms,
+        &mut state,
+    ) {
         Ok(()) => StragglerWalk {
             bytes: state.bytes,
             newest_mtime_ms: state.newest_mtime_ms,
+            sampled: state.sampled,
             outcome: StragglerWalkOutcome::Complete,
         },
-        Err(reason) => StragglerWalk {
+        Err(WalkStop::Fresh) => StragglerWalk {
             bytes: state.bytes,
             newest_mtime_ms: state.newest_mtime_ms,
+            sampled: true,
+            outcome: StragglerWalkOutcome::FreshSample,
+        },
+        Err(WalkStop::Sampled) => StragglerWalk {
+            bytes: state.bytes,
+            newest_mtime_ms: state.newest_mtime_ms,
+            sampled: true,
+            outcome: StragglerWalkOutcome::IdleSample,
+        },
+        Err(WalkStop::Incomplete(reason)) => StragglerWalk {
+            bytes: state.bytes,
+            newest_mtime_ms: state.newest_mtime_ms,
+            sampled: state.sampled,
             outcome: StragglerWalkOutcome::Incomplete(reason),
         },
     }
@@ -446,61 +490,114 @@ pub(crate) fn inspect_straggler(
 
 struct StragglerWalkState<'a> {
     root_device: u64,
-    max_entries: usize,
     visited: usize,
     deadline: std::time::Instant,
     clock: &'a dyn crate::clock::Clock,
     bytes: u64,
     newest_mtime_ms: u64,
+    sampled: bool,
 }
 
-fn walk_straggler_dir(
-    directory: &File,
+enum WalkStop {
+    Fresh,
+    Sampled,
+    Incomplete(String),
+}
+
+struct PendingDirectory {
+    directory: File,
     depth: usize,
+}
+
+fn walk_straggler_breadth_first(
+    root: &File,
+    root_device: u64,
+    max_entries: usize,
+    fresh_after_ms: u64,
     state: &mut StragglerWalkState<'_>,
-) -> std::result::Result<(), String> {
-    if depth >= MAX_DEPTH {
-        return Err("straggler tree exceeds max depth".to_string());
-    }
-    let entries = read_names(directory).map_err(|source| format!("cannot list: {source}"))?;
-    for name in entries {
-        state.visited = state.visited.saturating_add(1);
-        if state.visited > state.max_entries {
-            return Err("straggler walk exceeded entry bound".to_string());
+) -> std::result::Result<(), WalkStop> {
+    let mut directories = VecDeque::from([PendingDirectory {
+        directory: root
+            .try_clone()
+            .map_err(|source| WalkStop::Incomplete(format!("cannot reopen root: {source}")))?,
+        depth: 0,
+    }]);
+
+    while let Some(pending) = directories.pop_front() {
+        if pending.depth >= MAX_DEPTH {
+            return Err(WalkStop::Incomplete(
+                "straggler tree exceeds max depth".to_string(),
+            ));
         }
-        if state.visited.is_multiple_of(256) && state.clock.now_monotonic() >= state.deadline {
-            return Err("straggler walk exceeded time budget".to_string());
+        let remaining = max_entries.saturating_sub(state.visited);
+        let (mut entries, _) = read_names_limited(&pending.directory, remaining.saturating_add(1))
+            .map_err(|source| WalkStop::Incomplete(format!("cannot list: {source}")))?;
+        entries.sort();
+        for name in entries {
+            if state.visited >= max_entries {
+                state.sampled = true;
+                return Err(WalkStop::Sampled);
+            }
+            state.visited += 1;
+            if state.visited.is_multiple_of(256) && state.clock.now_monotonic() >= state.deadline {
+                return Err(WalkStop::Incomplete(
+                    "straggler walk exceeded time budget".to_string(),
+                ));
+            }
+            let metadata = match stat_at(&pending.directory, &name) {
+                Ok(metadata) => metadata,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(WalkStop::Incomplete(format!(
+                        "cannot inspect entry: {source}"
+                    )));
+                }
+            };
+            let kind = metadata.st_mode & libc::S_IFMT;
+            if kind == libc::S_IFLNK {
+                continue;
+            }
+            let entry_mtime = stat_mtime_ms(&metadata);
+            state.newest_mtime_ms = state.newest_mtime_ms.max(entry_mtime);
+            if entry_mtime > fresh_after_ms {
+                return Err(WalkStop::Fresh);
+            }
+            if kind != libc::S_IFDIR {
+                state.bytes = state.bytes.saturating_add(allocated_bytes(&metadata));
+                continue;
+            }
+            if metadata.st_dev as u64 != root_device {
+                return Err(WalkStop::Incomplete(
+                    "contains another filesystem".to_string(),
+                ));
+            }
+            let nested = match open_at(Some(&pending.directory), &name) {
+                Ok(nested) => nested,
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(WalkStop::Incomplete(format!(
+                        "cannot open nested folder: {source}"
+                    )));
+                }
+            };
+            let nested_meta = nested.metadata().map_err(|source| {
+                WalkStop::Incomplete(format!("cannot inspect nested folder: {source}"))
+            })?;
+            if nested_meta.dev() != root_device {
+                return Err(WalkStop::Incomplete(
+                    "contains another filesystem".to_string(),
+                ));
+            }
+            let nested_mtime = metadata_mtime_ms(&nested_meta);
+            state.newest_mtime_ms = state.newest_mtime_ms.max(nested_mtime);
+            if nested_mtime > fresh_after_ms {
+                return Err(WalkStop::Fresh);
+            }
+            directories.push_back(PendingDirectory {
+                directory: nested,
+                depth: pending.depth + 1,
+            });
         }
-        let metadata = match stat_at(directory, &name) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(format!("cannot inspect entry: {source}")),
-        };
-        let kind = metadata.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFLNK {
-            continue;
-        }
-        if kind != libc::S_IFDIR {
-            state.bytes = state.bytes.saturating_add(allocated_bytes(&metadata));
-            state.newest_mtime_ms = state.newest_mtime_ms.max(stat_mtime_ms(&metadata));
-            continue;
-        }
-        if metadata.st_dev as u64 != state.root_device {
-            return Err("contains another filesystem".to_string());
-        }
-        let nested = match open_at(Some(directory), &name) {
-            Ok(nested) => nested,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(format!("cannot open nested folder: {source}")),
-        };
-        let nested_meta = nested
-            .metadata()
-            .map_err(|source| format!("cannot inspect nested folder: {source}"))?;
-        if nested_meta.dev() != state.root_device {
-            return Err("contains another filesystem".to_string());
-        }
-        state.newest_mtime_ms = state.newest_mtime_ms.max(metadata_mtime_ms(&nested_meta));
-        walk_straggler_dir(&nested, depth + 1, state)?;
     }
     Ok(())
 }
@@ -633,6 +730,11 @@ fn device_of(directory: &File) -> std::io::Result<u64> {
 /// removal fails loudly and a measurement marks the size approximate rather
 /// than reporting a partial sum as exact.
 fn read_names(directory: &File) -> std::io::Result<Vec<OsString>> {
+    read_names_limited(directory, usize::MAX).map(|(names, _)| names)
+}
+
+/// Read up to `limit` names, reporting whether the directory had more.
+fn read_names_limited(directory: &File, limit: usize) -> std::io::Result<(Vec<OsString>, bool)> {
     #[cfg(test)]
     if READ_HOOK
         .with(|hooks| hooks.borrow_mut().pop_front())
@@ -673,7 +775,7 @@ fn read_names(directory: &File) -> std::io::Result<Vec<OsString>> {
             // it closes the duplicate descriptor with it.
             unsafe { libc::closedir(stream) };
             return match failure {
-                0 => Ok(names),
+                0 => Ok((names, false)),
                 code => Err(std::io::Error::from_raw_os_error(code)),
             };
         }
@@ -684,6 +786,11 @@ fn read_names(directory: &File) -> std::io::Result<Vec<OsString>> {
             continue;
         }
         names.push(OsStr::from_bytes(bytes).to_os_string());
+        if names.len() >= limit {
+            // SAFETY: the stream came from `fdopendir` and is closed once here.
+            unsafe { libc::closedir(stream) };
+            return Ok((names, true));
+        }
     }
 }
 

@@ -49,8 +49,8 @@ pub const MAINTAIN_WATCHDOG_GRACE: Duration = Duration::from_secs(120);
 /// Default grace period before untouched loose scratch becomes a straggler candidate (7 days).
 pub const DEFAULT_STRAGGLER_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-/// Maximum filesystem entries walked while inspecting a single straggler tree.
-pub(crate) const DEFAULT_STRAGGLER_MAX_ENTRIES: usize = 100_000;
+/// Maximum filesystem entries sampled while inspecting a large straggler tree.
+pub(crate) const DEFAULT_STRAGGLER_MAX_ENTRIES: usize = 1_000;
 
 /// How `barge maintain` handles expired loose-scratch stragglers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +133,42 @@ pub enum StragglerAction {
     WouldDelete,
     /// Moved to trash and deleted in `delete` mode.
     Deleted,
+    /// The age walk did not finish, so this entry remains for a later pass.
+    Pending,
+    /// The entry became protected after its age walk completed.
+    Kept,
+}
+
+/// Method used to decide whether a loose-scratch entry was active or expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StragglerInspection {
+    /// The tree fit within the entry bound and every entry was inspected.
+    Full,
+    /// The tree exceeded the entry bound, so a breadth-first sample was used.
+    Sample,
+    /// The walk stopped before it could make a complete age decision.
+    Incomplete,
+    /// A hold, pin, exclusion, or ownership marker prevented an age walk.
+    Skipped,
+}
+
+/// Result of one straggler age check recorded in [`MaintainReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StragglerDisposition {
+    Fresh,
+    Expired,
+    Pending,
+    Protected,
+}
+
+/// One straggler age-check decision and its inspection method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StragglerDecision {
+    pub path: PathBuf,
+    pub inspection: StragglerInspection,
+    pub disposition: StragglerDisposition,
 }
 
 /// One expired loose-scratch straggler observed by [`Barge::maintain`].
@@ -140,8 +176,11 @@ pub enum StragglerAction {
 pub struct StragglerCandidate {
     pub path: PathBuf,
     pub bytes: u64,
+    /// True when `bytes` is a lower bound from a bounded sample or partial walk.
+    pub bytes_approximate: bool,
     pub age_s: u64,
     pub action: StragglerAction,
+    pub inspection: StragglerInspection,
 }
 
 /// One scratch path skipped because an account exclusion rule matched it.
@@ -225,6 +264,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Position saved when a pass pauses at its time bound.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainCursor {
@@ -260,6 +303,12 @@ pub struct MaintainRun {
     pub straggler_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub straggler_bytes: Option<u64>,
+    /// True when `straggler_bytes` is a lower bound from sampled or partial walks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub straggler_bytes_approximate: bool,
+    /// Entries counted as remaining because their age walks did not finish.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub straggler_pending_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stragglers_excluded: Option<usize>,
     #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
@@ -298,6 +347,7 @@ pub struct MaintainReport {
     pub kept: Vec<SkippedRoot>,
     pub straggler_mode: StragglerMode,
     pub stragglers: Vec<StragglerCandidate>,
+    pub straggler_decisions: Vec<StragglerDecision>,
     pub excluded: Vec<ExcludedStraggler>,
     pub skill_refreshed: bool,
 }
@@ -359,23 +409,33 @@ struct MaintainPass<'a> {
     config: &'a MaintainConfig,
     max_entries: usize,
     stragglers: Vec<StragglerCandidate>,
+    straggler_decisions: Vec<StragglerDecision>,
     excluded: Vec<ExcludedStraggler>,
 }
 
 impl MaintainPass<'_> {
-    fn remaining_straggler_summary(&self) -> (usize, u64) {
+    fn remaining_straggler_summary(&self) -> (usize, u64, bool, usize) {
         let mut count = 0usize;
         let mut bytes = 0u64;
+        let mut approximate = false;
+        let mut pending = 0usize;
         for candidate in &self.stragglers {
             if matches!(
                 candidate.action,
-                StragglerAction::Reported | StragglerAction::WouldDelete
+                StragglerAction::Reported
+                    | StragglerAction::WouldDelete
+                    | StragglerAction::Pending
+                    | StragglerAction::Kept
             ) {
                 count = count.saturating_add(1);
                 bytes = bytes.saturating_add(candidate.bytes);
+                approximate |= candidate.bytes_approximate;
+                if candidate.action == StragglerAction::Pending {
+                    pending = pending.saturating_add(1);
+                }
             }
         }
-        (count, bytes)
+        (count, bytes, approximate, pending)
     }
 }
 
@@ -487,6 +547,7 @@ pub(crate) fn maintain(
         config: &config,
         max_entries,
         stragglers: Vec::new(),
+        straggler_decisions: Vec::new(),
         excluded: Vec::new(),
     };
     let result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
@@ -494,7 +555,8 @@ pub(crate) fn maintain(
     let reclaimed_bytes = pass.bounded.report.deleted_bytes();
     let reclaimed_entries = pass.bounded.report.deleted.len();
     let kept_entries = pass.bounded.report.kept.len();
-    let (straggler_count, straggler_bytes) = pass.remaining_straggler_summary();
+    let (straggler_count, straggler_bytes, straggler_bytes_approximate, straggler_pending_count) =
+        pass.remaining_straggler_summary();
     let stragglers_excluded = pass.excluded.len();
 
     let persist = |complete: bool,
@@ -516,6 +578,8 @@ pub(crate) fn maintain(
                 straggler_mode: Some(config.straggler_mode),
                 straggler_count: Some(straggler_count),
                 straggler_bytes: Some(straggler_bytes),
+                straggler_bytes_approximate,
+                straggler_pending_count,
                 stragglers_excluded: Some(stragglers_excluded),
                 extra: Extra::new(),
             }),
@@ -593,6 +657,7 @@ pub(crate) fn maintain(
             kept: pass.bounded.report.kept,
             straggler_mode: config.straggler_mode,
             stragglers: pass.stragglers,
+            straggler_decisions: pass.straggler_decisions,
             excluded: pass.excluded,
             skill_refreshed,
         }),
@@ -678,6 +743,8 @@ impl Watchdog {
                 straggler_mode: Some(self.straggler_mode),
                 straggler_count: None,
                 straggler_bytes: None,
+                straggler_bytes_approximate: false,
+                straggler_pending_count: 0,
                 stragglers_excluded: None,
                 extra: Extra::new(),
             }),
@@ -1194,7 +1261,9 @@ fn scan_straggler_dir(
                 continue;
             }
         }
-        process_straggler(&entry_path, trash_parent, area, dry_run, pass)?;
+        if process_straggler(&entry_path, trash_parent, area, dry_run, pass)? {
+            return Ok(true);
+        }
         pass.bounded.did_work = true;
         *last_entry = Some(rel_path);
     }
@@ -1207,53 +1276,122 @@ fn process_straggler(
     area: Option<&Area>,
     dry_run: bool,
     pass: &mut MaintainPass<'_>,
-) -> Result<()> {
+) -> Result<bool> {
+    if let Some(reason) = straggler_protection_reason(entry_path, area)? {
+        pass.bounded.report.kept.push(SkippedRoot {
+            path: entry_path.to_path_buf(),
+            reason,
+        });
+        pass.straggler_decisions.push(StragglerDecision {
+            path: entry_path.to_path_buf(),
+            inspection: StragglerInspection::Skipped,
+            disposition: StragglerDisposition::Protected,
+        });
+        return Ok(false);
+    }
+
+    let now_unix_ms = pass.bounded.clock.now_unix_ms();
+    let grace_ms = pass.config.straggler_grace_s.saturating_mul(1000);
+    let fresh_after_ms = now_unix_ms.saturating_sub(grace_ms);
     let walk = inspect_straggler(
         entry_path,
         pass.max_entries,
+        fresh_after_ms,
         pass.bounded.deadline,
         pass.bounded.clock,
     );
     match walk.outcome {
-        StragglerWalkOutcome::Gone => return Ok(()),
+        StragglerWalkOutcome::Gone => return Ok(false),
         StragglerWalkOutcome::Symlink => {
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
                 reason: "a symbolic link, never followed".to_string(),
             });
-            return Ok(());
+            pass.straggler_decisions.push(StragglerDecision {
+                path: entry_path.to_path_buf(),
+                inspection: StragglerInspection::Skipped,
+                disposition: StragglerDisposition::Protected,
+            });
+            return Ok(false);
         }
         StragglerWalkOutcome::NotFileOrDir => {
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
                 reason: "not a file or folder".to_string(),
             });
-            return Ok(());
+            pass.straggler_decisions.push(StragglerDecision {
+                path: entry_path.to_path_buf(),
+                inspection: StragglerInspection::Skipped,
+                disposition: StragglerDisposition::Protected,
+            });
+            return Ok(false);
         }
         StragglerWalkOutcome::Incomplete(reason) => {
+            let paused_for_time = reason == "straggler walk exceeded time budget"
+                || pass.bounded.clock.now_monotonic() >= pass.bounded.deadline;
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
-                reason,
+                reason: reason.clone(),
             });
-            return Ok(());
+            let age_s = now_unix_ms.saturating_sub(walk.newest_mtime_ms) / 1000;
+            pass.stragglers.push(StragglerCandidate {
+                path: entry_path.to_path_buf(),
+                bytes: walk.bytes,
+                bytes_approximate: true,
+                age_s,
+                action: StragglerAction::Pending,
+                inspection: StragglerInspection::Incomplete,
+            });
+            pass.straggler_decisions.push(StragglerDecision {
+                path: entry_path.to_path_buf(),
+                inspection: StragglerInspection::Incomplete,
+                disposition: StragglerDisposition::Pending,
+            });
+            return Ok(paused_for_time);
         }
-        StragglerWalkOutcome::Complete => {}
+        StragglerWalkOutcome::FreshSample => {
+            pass.straggler_decisions.push(StragglerDecision {
+                path: entry_path.to_path_buf(),
+                inspection: StragglerInspection::Sample,
+                disposition: StragglerDisposition::Fresh,
+            });
+            return Ok(false);
+        }
+        StragglerWalkOutcome::Complete | StragglerWalkOutcome::IdleSample => {}
     }
 
-    let now_unix_ms = pass.bounded.clock.now_unix_ms();
-    let grace_ms = pass.config.straggler_grace_s.saturating_mul(1000);
+    let inspection = if walk.sampled {
+        StragglerInspection::Sample
+    } else {
+        StragglerInspection::Full
+    };
     let age_ms = now_unix_ms.saturating_sub(walk.newest_mtime_ms);
     if age_ms <= grace_ms {
-        return Ok(());
+        pass.straggler_decisions.push(StragglerDecision {
+            path: entry_path.to_path_buf(),
+            inspection,
+            disposition: StragglerDisposition::Fresh,
+        });
+        return Ok(false);
     }
 
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
         pass.bounded.report.kept.push(SkippedRoot {
             path: entry_path.to_path_buf(),
-            reason,
+            reason: reason.clone(),
         });
-        return Ok(());
+        pass.straggler_decisions.push(StragglerDecision {
+            path: entry_path.to_path_buf(),
+            inspection,
+            disposition: StragglerDisposition::Protected,
+        });
+        return Ok(false);
     }
+    pass.straggler_decisions.push(StragglerDecision {
+        path: entry_path.to_path_buf(),
+        inspection,
+        disposition: StragglerDisposition::Expired,
+    });
 
     let age_s = age_ms / 1000;
     if dry_run || pass.config.straggler_mode == StragglerMode::Report {
@@ -1264,10 +1402,12 @@ fn process_straggler(
         pass.stragglers.push(StragglerCandidate {
             path: entry_path.to_path_buf(),
             bytes: walk.bytes,
+            bytes_approximate: inspection == StragglerInspection::Sample,
             age_s,
             action,
+            inspection,
         });
-        return Ok(());
+        return Ok(false);
     }
 
     match delete_straggler(entry_path, trash_parent, area, &pass.bounded)? {
@@ -1276,6 +1416,14 @@ fn process_straggler(
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
                 reason,
+            });
+            pass.stragglers.push(StragglerCandidate {
+                path: entry_path.to_path_buf(),
+                bytes: walk.bytes,
+                bytes_approximate: inspection == StragglerInspection::Sample,
+                age_s,
+                action: StragglerAction::Kept,
+                inspection,
             });
         }
         DeleteOutcome::Deleted { trash_path, bytes } => {
@@ -1286,12 +1434,14 @@ fn process_straggler(
             pass.stragglers.push(StragglerCandidate {
                 path: entry_path.to_path_buf(),
                 bytes,
+                bytes_approximate: false,
                 age_s,
                 action: StragglerAction::Deleted,
+                inspection,
             });
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 enum DeleteOutcome {

@@ -1936,6 +1936,14 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
         1
     );
     assert_eq!(
+        straggler_doc["data"]["maintain"]["stragglers"][0]["inspection"],
+        "full"
+    );
+    assert_eq!(
+        straggler_doc["data"]["maintain"]["straggler_decisions"][0]["disposition"],
+        "expired"
+    );
+    assert_eq!(
         straggler_doc["data"]["maintain"]["excluded"]
             .as_array()
             .unwrap()

@@ -35,7 +35,10 @@ mod tests {
 
         // Unix domain socket paths on macOS must stay under SUN_LEN (104 bytes),
         // so keep the gateway runtime directory short inside TMPDIR.
-        let gw_dir = std::env::temp_dir().join(format!("bgw-{}", std::process::id()));
+        let temp_root = std::env::var_os("NUCLEUS_TEST_TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let gw_dir = temp_root.join(format!("bgw-{}", std::process::id()));
         struct CleanDir(std::path::PathBuf);
         impl Drop for CleanDir {
             fn drop(&mut self) {

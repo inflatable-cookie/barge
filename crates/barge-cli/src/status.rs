@@ -292,6 +292,11 @@ fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
     };
     let count = run.straggler_count?;
     let bytes = run.straggler_bytes.unwrap_or(0);
+    let size = if run.straggler_bytes_approximate {
+        format!("at least {}", format_size(bytes))
+    } else {
+        format_size(bytes)
+    };
     let noun = if count == 1 {
         "straggler"
     } else {
@@ -301,9 +306,13 @@ fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
         Some(StragglerMode::Report) if count > 0 => " (report-only)",
         _ => "",
     };
+    let pending = match run.straggler_pending_count {
+        0 => String::new(),
+        1 => ", 1 unfinished walk".to_string(),
+        pending => format!(", {pending} unfinished walks"),
+    };
     Some(format!(
-        "  Stragglers: {count} {noun} ({}){mode}",
-        format_size(bytes)
+        "  Stragglers: {count} {noun} ({size}{pending}){mode}"
     ))
 }
 
@@ -484,6 +493,8 @@ mod tests {
             straggler_mode: None,
             straggler_count: None,
             straggler_bytes: None,
+            straggler_bytes_approximate: false,
+            straggler_pending_count: 0,
             stragglers_excluded: None,
             extra: Default::default(),
         }
@@ -514,6 +525,20 @@ mod tests {
         assert!(
             housekeeping_line(2_000_000, &paused, Some(1_000_000), false)
                 .contains("incomplete (interrupted")
+        );
+    }
+
+    #[test]
+    fn straggler_line_shows_pending_walks_and_lower_bound_bytes() {
+        let mut run = maintain_run(false, false, None);
+        run.straggler_count = Some(1);
+        run.straggler_bytes = Some(512);
+        run.straggler_bytes_approximate = true;
+        run.straggler_pending_count = 1;
+
+        assert_eq!(
+            straggler_line(&Ok(Some(run))).as_deref(),
+            Some("  Stragglers: 1 straggler (at least 512 B, 1 unfinished walk)")
         );
     }
 

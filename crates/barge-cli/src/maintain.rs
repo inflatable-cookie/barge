@@ -1,4 +1,4 @@
-use barge::{Barge, MaintainOptions, MaintainReport, Result, StragglerAction};
+use barge::{Barge, MaintainOptions, MaintainReport, Result, StragglerAction, StragglerInspection};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, positive_duration, Options};
@@ -51,20 +51,55 @@ fn print_maintain(report: &MaintainReport) {
         );
     }
     for straggler in &report.stragglers {
+        let size = if straggler.bytes_approximate {
+            format!("at least {}", format_size(straggler.bytes))
+        } else {
+            format_size(straggler.bytes)
+        };
+        let inspection = match straggler.inspection {
+            StragglerInspection::Full => "full walk",
+            StragglerInspection::Sample => "sample",
+            StragglerInspection::Incomplete => "unfinished walk",
+            StragglerInspection::Skipped => "skipped walk",
+        };
         match straggler.action {
             StragglerAction::Reported => println!(
-                "straggler {} ({}, untouched {} s; report-only)",
+                "straggler {} ({}, untouched {} s; {inspection}; report-only)",
                 straggler.path.display(),
-                format_size(straggler.bytes),
+                size,
                 straggler.age_s
             ),
             StragglerAction::WouldDelete => println!(
-                "would remove straggler {} ({}, untouched {} s)",
+                "would remove straggler {} ({}, untouched {} s; {inspection})",
                 straggler.path.display(),
-                format_size(straggler.bytes),
+                size,
                 straggler.age_s
             ),
             StragglerAction::Deleted => {}
+            StragglerAction::Pending => println!(
+                "straggler walk pending {} ({size}; {inspection})",
+                straggler.path.display()
+            ),
+            StragglerAction::Kept => println!(
+                "kept straggler {} ({}, untouched {} s; {inspection})",
+                straggler.path.display(),
+                size,
+                straggler.age_s
+            ),
+        }
+    }
+    for decision in &report.straggler_decisions {
+        if decision.disposition == barge::StragglerDisposition::Fresh {
+            let inspection = match decision.inspection {
+                StragglerInspection::Full => "full walk",
+                StragglerInspection::Sample => "sample",
+                StragglerInspection::Incomplete => "unfinished walk",
+                StragglerInspection::Skipped => "skipped walk",
+            };
+            println!(
+                "kept active straggler {} ({inspection})",
+                decision.path.display()
+            );
         }
     }
     for excluded in &report.excluded {
@@ -99,6 +134,12 @@ fn print_maintain(report: &MaintainReport) {
         .collect();
     if !reported.is_empty() {
         let total_bytes: u64 = reported.iter().map(|item| item.bytes).sum();
+        let total_approximate = reported.iter().any(|item| item.bytes_approximate);
+        let total_size = if total_approximate {
+            format!("at least {}", format_size(total_bytes))
+        } else {
+            format_size(total_bytes)
+        };
         let straggler_noun = if reported.len() == 1 {
             "straggler"
         } else {
@@ -107,7 +148,7 @@ fn print_maintain(report: &MaintainReport) {
         println!(
             "found {} {straggler_noun} ({}) ({} mode)",
             reported.len(),
-            format_size(total_bytes),
+            total_size,
             report.straggler_mode.as_str()
         );
     }
