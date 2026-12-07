@@ -11,7 +11,7 @@ barge scratch new --volume RAM --fallback Stash --project my-project --label tes
 ```
 
 The first scratch request creates and mounts an APFS RAM disk under
-`/Volumes` as your user. Barge reuses it until you eject it or reboot, then
+`/Volumes/barge-ram` (or a numbered suffix) as your user. Barge reuses it until you eject it or reboot, then
 recreates it on the next request. Set your test processes' temp directory to
 `data.root.path` and use `data.volume_name` to see where it landed.
 
@@ -22,6 +22,20 @@ barge volume eject RAM
 Eject discards the contents of the RAM disk. Barge refuses while a root is held
 or pinned. Keep a [hold](knowledge/architecture.md#library-surface) while a
 consumer needs to protect a root from sweep and eject.
+
+After all pinned Barge consumers support the short layout, migrate an existing
+managed registration with:
+
+```sh
+barge volume add-ram --name RAM --size 2GiB --short-layout --json
+```
+
+Use its registered size. This keeps the volume identity, ejects the old disk
+and discards its idle contents, refusing held or pinned roots. The response
+reports the new mount and `root_path`; the disk is recreated on the next request.
+See [path lengths](knowledge/resources.md#ram-backed-scratch) when using Unix
+sockets. Do not migrate while older pinned consumers still validate only the
+old layout.
 
 `barge volume remove RAM` forgets the volume instead. It refuses while any root
 is still on the volume, held or idle, telling you which to evict or prune, and
@@ -46,7 +60,7 @@ barge scratch new --volume RAM --fallback Stash --project my-project --label tes
 
 Match `--size` to the mount's configured capacity so the default reserve is
 calculated correctly. Barge verifies that the path is a tmpfs or ramfs mount
-root and creates its own directory there. The mount remains under the
+root and creates scratch folders directly there for new registrations. The mount remains under the
 administrator's control. Prefer tmpfs with a size limit. Ramfs has no size
 limit and tmpfs may use swap.
 

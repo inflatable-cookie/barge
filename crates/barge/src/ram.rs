@@ -54,8 +54,9 @@ impl RamSpec {
             || spec.availability != Availability::Ephemeral
             || spec.durability != Durability::Expendable
             || spec.floor_bytes != 0
-            || spec.root_dir != root
+            || !(spec.root_dir.is_empty() || spec.root_dir == root)
             || (self.source == RamSource::Managed
+                && !spec.root_dir.is_empty()
                 && spec.mount.file_name().and_then(|name| name.to_str()) != Some(&root))
         {
             return Err(Error::usage(format!(
@@ -87,16 +88,22 @@ impl Barge {
             }
             None => mint_uuid()?,
         };
-        let label = ownership_dir(&id);
+        let existing = index.map(|index| &volumes[index]);
         let (source, mount) = match registration.mount {
             Some(mount) => (RamSource::Tmpfs, mount),
-            None => (RamSource::Managed, self.core.os.managed_ram_mount(&label)),
+            None => (
+                RamSource::Managed,
+                match existing {
+                    Some(spec) => spec.mount.clone(),
+                    None => self.short_ram_mount(&volumes)?,
+                },
+            ),
         };
         let spec = VolumeSpec {
             name: registration.name,
             uuid: id,
             mount,
-            root_dir: label,
+            root_dir: existing.map_or_else(String::new, |spec| spec.root_dir.clone()),
             availability: Availability::Ephemeral,
             durability: Durability::Expendable,
             reserve_bytes: registration
@@ -123,7 +130,7 @@ impl Barge {
                 )));
             }
             if existing.reserve_bytes == spec.reserve_bytes {
-                return Ok(Volume::new(self.core.clone(), spec));
+                return Ok(Volume::new(self.core.clone(), existing.clone()));
             }
             let mut kept = spec.clone();
             kept.extra = existing.extra.clone();
@@ -145,7 +152,64 @@ impl Barge {
             volumes.sort_by(|a, b| a.name.cmp(&b.name));
         }
         self.core.state.write_volumes(&volumes)?;
-        Ok(Volume::new(self.core.clone(), spec))
+        let stored = volumes
+            .into_iter()
+            .find(|stored| stored.name == spec.name)
+            .ok_or_else(|| Error::unknown_state("registered RAM volume disappeared"))?;
+        Ok(Volume::new(self.core.clone(), stored))
+    }
+
+    fn short_ram_mount(&self, volumes: &[VolumeSpec]) -> Result<PathBuf> {
+        for suffix in 0..1000 {
+            let label = if suffix == 0 {
+                "barge-ram".to_string()
+            } else {
+                format!("barge-ram-{suffix}")
+            };
+            let mount = self.core.os.managed_ram_mount(&label);
+            if volumes.iter().any(|volume| volume.mount == mount) {
+                continue;
+            }
+            match fs::symlink_metadata(&mount) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(mount),
+                Err(error) => return Err(Error::io("cannot inspect RAM mount", &mount, &error)),
+                Ok(_) => continue,
+            }
+        }
+        Err(Error::refused("no short RAM mount name is available"))
+    }
+
+    /// Move a managed RAM declaration to a short mount, discarding idle contents.
+    pub fn migrate_ram_volume_short(&self, name: &str) -> Result<Volume> {
+        self.core.ensure_writable()?;
+        let volume = self.volume(name)?;
+        let _ram_lock = volume.ram_lock(Mode::Exclusive)?;
+        let _state_lock = self.core.state.lock()?;
+        let mut volumes = self.core.state.read_volumes()?;
+        let index = volumes
+            .iter()
+            .position(|spec| spec.name == name)
+            .ok_or_else(|| Error::refused(format!("volume {name} no longer exists")))?;
+        if volumes[index] != *volume.spec() {
+            return Err(Error::refused(format!(
+                "volume {name} changed during migration"
+            )));
+        }
+        if !matches!(volume.spec().ram.as_ref(), Some(ram) if ram.source == RamSource::Managed) {
+            return Err(Error::refused(format!(
+                "volume {name} is not a Barge-managed RAM disk"
+            )));
+        }
+        if volume.spec().root_dir.is_empty() {
+            return Ok(volume);
+        }
+        let mount = self.short_ram_mount(&volumes)?;
+        self.eject_ram_locked(&volume)?;
+        volumes[index].mount = mount;
+        volumes[index].root_dir.clear();
+        volumes[index].validate()?;
+        self.core.state.write_volumes(&volumes)?;
+        Ok(Volume::new(self.core.clone(), volumes[index].clone()))
     }
 
     /// Detach a managed RAM disk when every root is idle and unpinned.
@@ -227,6 +291,18 @@ impl Volume {
         if !crate::os::flock(&file, mode, wait)? {
             return Err(Error::refused(format!(
                 "RAM volume {} is busy",
+                self.name()
+            )));
+        }
+        let current = self
+            .core
+            .state
+            .read_volumes()?
+            .into_iter()
+            .find(|spec| spec.name == self.name());
+        if current.as_ref() != Some(self.spec()) {
+            return Err(Error::refused(format!(
+                "RAM volume {} changed; reopen it",
                 self.name()
             )));
         }

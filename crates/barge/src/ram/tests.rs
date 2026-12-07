@@ -495,3 +495,63 @@ fn never_follows_a_symlink_out_of_ram_scratch() {
     assert_eq!(scratch.area().volume().name(), "Stash");
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
+
+#[test]
+fn short_and_legacy_layouts_validate_and_migrate_with_identity() {
+    let fixture = Fixture::new();
+    let mut legacy = fixture.ram.spec().clone();
+    assert!(legacy.root_dir.is_empty());
+    assert!(legacy.validate().is_ok());
+    legacy.root_dir = ownership_dir(&legacy.uuid);
+    legacy.mount = fixture.os.managed_ram_mount(&legacy.root_dir);
+    assert!(legacy.validate().is_ok());
+    {
+        let _lock = fixture.barge.core.state.lock().unwrap();
+        let mut volumes = fixture.barge.core.state.read_volumes().unwrap();
+        let index = volumes.iter().position(|spec| spec.name == "RAM").unwrap();
+        volumes[index] = legacy.clone();
+        fixture.barge.core.state.write_volumes(&volumes).unwrap();
+    }
+    let registration = RamRegistration {
+        name: "RAM".into(),
+        size_bytes: GIB,
+        mount: None,
+        reserve_bytes: None,
+    };
+    let old_volume = fixture.barge.register_ram_volume(registration).unwrap();
+    assert_eq!(old_volume.spec(), &legacy);
+    let (scratch, root) = fixture.preferred("nucleus").unwrap();
+    let hold = scratch.area().hold(&root.id, Mode::Shared).unwrap();
+    assert!(fixture.barge.migrate_ram_volume_short("RAM").is_err());
+    assert_eq!(fixture.barge.volume("RAM").unwrap().spec(), &legacy);
+    drop(hold);
+    let migrated = fixture.barge.migrate_ram_volume_short("RAM").unwrap();
+    assert_eq!(migrated.spec().uuid, legacy.uuid);
+    assert!(migrated.spec().root_dir.is_empty());
+    assert_eq!(migrated.spec().mount.file_name().unwrap(), "barge-ram");
+    assert_eq!(migrated.state().unwrap(), VolumeState::Absent);
+    assert!(old_volume.ensure_ram_mounted().is_err());
+    let scratch = fixture.barge.scratch("RAM", "nucleus").unwrap();
+    let new_root = scratch
+        .create("abcdefghij", Duration::from_secs(60))
+        .unwrap();
+    let example =
+        Path::new("/Volumes/barge-ram").join(new_root.path.strip_prefix(migrated.base()).unwrap());
+    assert!(example.as_os_str().len() < 64, "{}", example.display());
+}
+
+#[test]
+fn new_short_mount_skips_an_existing_path() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.ram.spec().mount).unwrap();
+    let volume = fixture
+        .barge
+        .register_ram_volume(RamRegistration {
+            name: "Other".into(),
+            size_bytes: GIB,
+            mount: None,
+            reserve_bytes: None,
+        })
+        .unwrap();
+    assert_eq!(volume.spec().mount.file_name().unwrap(), "barge-ram-1");
+}

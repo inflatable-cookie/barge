@@ -98,7 +98,11 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
             Ok(())
         }
         "add-ram" => {
-            let options = Options::parse(rest, &["name", "size", "mount", "reserve"], &[])?;
+            let options = Options::parse(
+                rest,
+                &["name", "size", "mount", "reserve"],
+                &["short-layout"],
+            )?;
             expect_no_positionals(&options)?;
             let registration = RamRegistration {
                 name: options.required("name")?,
@@ -110,7 +114,23 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                     .map(parse_size)
                     .transpose()?,
             };
-            let volume = Barge::open()?.register_ram_volume(registration)?;
+            let barge = Barge::open()?;
+            let volume = if options.flag("short-layout") {
+                let existing = barge.volume(&registration.name)?;
+                if existing
+                    .spec()
+                    .ram
+                    .as_ref()
+                    .is_none_or(|ram| ram.size_bytes != registration.size_bytes)
+                    || registration.mount.is_some()
+                    || registration.reserve_bytes.is_some()
+                {
+                    return Err(Error::usage("--short-layout requires the existing managed volume's size and no --mount or --reserve"));
+                }
+                barge.migrate_ram_volume_short(&registration.name)?
+            } else {
+                barge.register_ram_volume(registration)?
+            };
             let state = volume.state()?;
             if json {
                 document(
@@ -118,13 +138,15 @@ pub(crate) fn volume(arguments: &[String], json: bool) -> Result<()> {
                     vec![
                         ("volume", documented_volume(volume.spec().clone())),
                         ("state", json!(state)),
+                        ("root_path", json!(volume.base())),
                     ],
                 )?;
             } else {
                 println!(
-                    "added RAM volume {} at {} ({})",
+                    "added RAM volume {} at {} (root {}, {})",
                     volume.name(),
                     volume.spec().mount.display(),
+                    volume.base().display(),
                     describe_state(&state)
                 );
             }
