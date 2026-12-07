@@ -22,6 +22,7 @@ Repository: `inflatable-cookie/barge`. Who plans, owns and may change Barge is r
 - Machine-specific scratch locations are in AGENTS.local.md, written by barge init and never committed; read it if it exists. Tests use their own temporary directories.
 - When a change alters current truth, update its owning knowledge file in the same change. Record operator rulings before yielding.
 - Every pull request adds one short `changelog.d/<task-or-pr>-<slug>.<type>.md` fragment. Keep `CHANGELOG.md`'s `[Unreleased]` section empty.
+- PR screenshots go in the PR description or a scratch root, never in the repository.
 
 ## Layout
 
