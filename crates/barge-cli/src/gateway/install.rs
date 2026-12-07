@@ -505,6 +505,14 @@ fn not_started(_uid: u32) -> Error {
     )
 }
 
+/// Bound ports observed on one readiness probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ready {
+    http: u16,
+    https: u16,
+    dns: u16,
+}
+
 async fn wait_until_ready(control: &Path, high_ports: bool, uid: u32) -> Result<()> {
     use barge_gateway::setup::{FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT};
     use std::time::Duration;
@@ -514,20 +522,47 @@ async fn wait_until_ready(control: &Path, high_ports: bool, uid: u32) -> Result<
     } else {
         (80, 443)
     };
-    tokio::time::timeout(Duration::from_secs(READY_TIMEOUT_SECS), async {
-        loop {
-            if let Some(status) = installed_status(control, true).await? {
+    poll_ready(
+        Duration::from_secs(READY_TIMEOUT_SECS),
+        Duration::from_millis(100),
+        uid,
+        || async {
+            Ok(installed_status(control, true).await?.map(|status| {
                 let endpoints = status.endpoints;
-                if (endpoints.http.port(), endpoints.https.port()) == ports
-                    && endpoints.dns.port() == DNS_PORT
-                {
+                Ready {
+                    http: endpoints.http.port(),
+                    https: endpoints.https.port(),
+                    dns: endpoints.dns.port(),
+                }
+            }))
+        },
+        ports,
+    )
+    .await
+}
+
+async fn poll_ready<F, Fut>(
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+    uid: u32,
+    mut probe: F,
+    ports: (u16, u16),
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Ready>>>,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(ready) = probe().await? {
+                if (ready.http, ready.https) == ports && ready.dns == DNS_PORT {
                     return Ok(());
                 }
                 return Err(Error::refused(
                     "the running Barge gateway uses a different port plan",
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(interval).await;
         }
     })
     .await
@@ -1120,5 +1155,88 @@ mod tests {
         assert_eq!(legacy.suffixes, default_suffixes());
         assert!(!legacy.ca_external);
         assert!(legacy.ca_root.is_none());
+    }
+
+    fn ready() -> Ready {
+        Ready {
+            http: 80,
+            https: 443,
+            dns: DNS_PORT,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_arriving_after_a_throttle_pause_counts_as_installed() {
+        use std::time::Duration;
+
+        let mut misses = 0;
+        poll_ready(
+            Duration::from_secs(READY_TIMEOUT_SECS),
+            Duration::from_millis(100),
+            501,
+            || {
+                misses += 1;
+                let attempt = misses;
+                async move { Ok(if attempt < 3 { None } else { Some(ready()) }) }
+            },
+            (80, 443),
+        )
+        .await
+        .unwrap();
+        // The first two probes missed while launchd throttled the restart;
+        // failing early there would repeat the reported install failure.
+        assert_eq!(misses, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_timeout_names_the_launchd_check() {
+        use std::time::Duration;
+
+        // The throttle wait stays bounded at about 10-15 seconds.
+        assert!((10..=15).contains(&READY_TIMEOUT_SECS));
+        let error = poll_ready(
+            Duration::from_secs(READY_TIMEOUT_SECS),
+            Duration::from_millis(100),
+            501,
+            || async { Ok(None) },
+            (80, 443),
+        )
+        .await
+        .unwrap_err();
+        #[cfg(target_os = "macos")]
+        assert!(
+            error
+                .message()
+                .contains("launchctl print gui/501/dev.barge.gateway"),
+            "unexpected diagnostic: {}",
+            error.message()
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            error.message().contains("user service logs"),
+            "unexpected diagnostic: {}",
+            error.message()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_rejects_a_different_port_plan() {
+        use std::time::Duration;
+
+        let error = poll_ready(
+            Duration::from_secs(READY_TIMEOUT_SECS),
+            Duration::from_millis(100),
+            501,
+            || async {
+                Ok(Some(Ready {
+                    https: 18443,
+                    ..ready()
+                }))
+            },
+            (80, 443),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message().contains("different port plan"));
     }
 }
