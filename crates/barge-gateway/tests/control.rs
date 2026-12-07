@@ -88,7 +88,7 @@ async fn incompatible_client_gets_host_version_and_cannot_send_operations() {
     within(peer.read_exact(&mut answer)).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
-        serde_json::json!({"version": PROTOCOL_VERSION}),
+        serde_json::json!({"version": PROTOCOL_VERSION, "identity": "barge-gateway"}),
     );
     assert_eq!(within(peer.read(&mut answer)).await.unwrap(), 0);
     assert!(host.client().await.list().await.unwrap().is_empty());
@@ -496,7 +496,7 @@ async fn handoff_refuses_an_older_requester_and_keeps_serving() {
     peer.read_exact(&mut answer).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&answer).unwrap(),
-        serde_json::json!({"version": PROTOCOL_VERSION})
+        serde_json::json!({"version": PROTOCOL_VERSION, "identity": "barge-gateway"})
     );
     assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
     assert_eq!(

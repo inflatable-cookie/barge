@@ -27,6 +27,10 @@ pub(crate) struct Hello {
     pub(crate) replace: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) state: Option<(u64, u64)>,
+    /// Host label of the replier. Successors compare it against the donor
+    /// identity from their pre-check so a changed donor refuses the handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,6 +132,7 @@ impl Client {
                 version,
                 replace: false,
                 state: None,
+                identity: None,
             },
         )
         .await?;
@@ -300,6 +305,7 @@ pub(crate) async fn serve_peer(
     requests: mpsc::Sender<Message>,
     handoff: mpsc::Sender<UnixStream>,
     state: (u64, u64),
+    identity: &str,
     stop: CancellationToken,
 ) -> Result<(), Error> {
     check_peer(&stream)?;
@@ -313,6 +319,7 @@ pub(crate) async fn serve_peer(
             version: PROTOCOL_VERSION,
             replace,
             state: None,
+            identity: Some(identity.to_owned()),
         },
         HELLO_SIZE,
     ))
@@ -424,6 +431,7 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 replace: false,
                 state: None,
+                identity: None,
             };
             send(&mut peer, &hello, HELLO_SIZE).await.unwrap();
             assert_eq!(
@@ -438,7 +446,14 @@ mod tests {
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         };
         let (result, ()) = tokio::join!(
-            serve_peer(server, requests, handoff, (0, 0), CancellationToken::new()),
+            serve_peer(
+                server,
+                requests,
+                handoff,
+                (0, 0),
+                "test",
+                CancellationToken::new()
+            ),
             peer_io
         );
         assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::TimedOut));

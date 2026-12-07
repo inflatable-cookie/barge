@@ -48,7 +48,11 @@ and remove it with `barge gateway remove app.test my-tool my-project`.
 The [install guide](../install-gateway.md) covers the Barge host. Installation
 is explicit and checks for an existing Effigy job, conflicting listeners and
 foreign configuration before changing the machine. A blocked dry run prints
-the plan for a clear system and exits with the preflight refusal.
+the plan for a clear system and exits with the preflight refusal. A reinstall
+restarts the loaded LaunchAgent with `launchctl kickstart -k` so the fresh
+executable runs even when launchd throttled the job after earlier failures,
+then polls a bounded 10-15 s for the gateway to answer. If the wait expires,
+the failure names the `launchctl print gui/<uid>/dev.barge.gateway` check.
 
 Barge configures trust as the host user. It can create a CA in account state
 or adopt an external mkcert CA with an owner-controlled private key. The
@@ -98,6 +102,9 @@ successor validates the descriptors, opens the registry, prepares TLS and
 publishes the endpoint snapshot. If preparation fails or the offer times out,
 the original host keeps its listeners and resumes mutations.
 
+The successor names the donor identity from its status pre-check, and the
+live donor reports its identity in the handoff handshake. A changed donor
+refuses the handoff, so a host started after the pre-check cannot be displaced.
 After the successor acknowledges readiness, the original host stops accepting
 connections and passes responsibility for the runtime files to the successor.
 The same lock and listener descriptors stay open throughout. Accepted HTTP,

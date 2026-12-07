@@ -175,6 +175,8 @@ pub(super) async fn run(
 mod tests {
     use super::*;
     use barge_gateway::{elect, Clock, Config, Election, Owner, TcpAlias};
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::SystemTime;
 
     #[derive(Debug)]
@@ -188,7 +190,12 @@ mod tests {
 
     #[tokio::test]
     async fn imports_the_routes_json_output_into_a_private_host() {
-        let tmp = tempfile::tempdir().unwrap();
+        // Oxide's scratch path can exceed the Unix socket address limit.
+        let tmp = tempfile::Builder::new()
+            .prefix("barge-gw-import-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         let owner = Owner::new("fixture", "checkout").with_checkout("/project");
         let source_config = Config::private(tmp.path().join("source"))
             .with_clock(FixedClock(SystemTime::now() - Duration::from_secs(30)));

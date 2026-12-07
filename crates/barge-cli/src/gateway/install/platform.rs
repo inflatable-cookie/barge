@@ -22,7 +22,7 @@ pub(super) const PAYLOAD_DIR: &str = "/Library/PrivilegedHelperTools/dev.barge.g
 pub(super) const PAYLOAD_DIR: &str = "/usr/local/libexec/barge-gateway";
 
 #[cfg(target_os = "macos")]
-const USER_LABEL: &str = "dev.barge.gateway";
+pub(super) const USER_LABEL: &str = "dev.barge.gateway";
 #[cfg(target_os = "macos")]
 const LAUNCHCTL: &str = "/bin/launchctl";
 #[cfg(target_os = "linux")]
@@ -223,9 +223,12 @@ pub(super) fn user_job(
             )));
         }
         if install {
+            // Restart the loaded job even when it is already running or
+            // launchd throttled it after earlier failures, so a reinstall
+            // picks up the freshly installed executable.
             steps.push(Step::UserCommand(Command::new(
                 LAUNCHCTL,
-                ["kickstart", &job],
+                ["kickstart", "-k", &job],
             )));
         } else if jobs.user {
             steps.push(Step::UserCommand(Command::new(
@@ -551,6 +554,57 @@ mod tests {
             (dns.ip, dns.port, dns.pids),
             ("127.0.0.1", 15353, vec![1408])
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reinstall_restarts_a_loaded_job_with_kickstart_kill() {
+        let installation = Installation {
+            executable: PathBuf::from("/Applications/Barge/barge"),
+            mkcert: PathBuf::from("/opt/homebrew/bin/mkcert"),
+            service_dir: PathBuf::from("/Users/test/Library/LaunchAgents"),
+            uid: 501,
+            gid: 20,
+            high_ports: false,
+            suffixes: vec!["test".to_owned()],
+            ca_root: None,
+            ca_external: false,
+        };
+        let layout = Layout {
+            root: PathBuf::from("/"),
+            state: PathBuf::from("/Users/test/Library/Application Support/Barge/gateway"),
+        };
+        let service = service(&layout, &installation).unwrap();
+        let mut steps = Vec::new();
+        user_job(
+            &installation,
+            &service,
+            true,
+            Jobs {
+                user: true,
+                broker: false,
+            },
+            &mut steps,
+        )
+        .unwrap();
+        // A reinstall over a loaded (possibly throttled) job must restart it
+        // with the freshly installed executable instead of leaving the old
+        // process or a pending throttle in place.
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            Step::UserCommand(command) => {
+                assert_eq!(command.program, PathBuf::from(LAUNCHCTL));
+                assert_eq!(
+                    command.args,
+                    vec![
+                        "kickstart".to_owned(),
+                        "-k".to_owned(),
+                        format!("gui/501/{USER_LABEL}"),
+                    ]
+                );
+            }
+            other => panic!("expected a kickstart step, got {other:?}"),
+        }
     }
 
     #[test]

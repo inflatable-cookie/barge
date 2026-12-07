@@ -128,6 +128,10 @@ impl Shared {
     pub(crate) fn endpoints(&self) -> &Endpoints {
         &self.endpoints
     }
+
+    pub(crate) fn identity(&self) -> &str {
+        &self.identity
+    }
 }
 
 /// Hold the registry between mutations during a listener transfer.
