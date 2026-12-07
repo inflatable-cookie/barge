@@ -118,6 +118,8 @@ pub struct MaintainRunView {
     pub straggler_mode: Option<StragglerMode>,
     pub straggler_count: Option<usize>,
     pub straggler_bytes: Option<u64>,
+    pub straggler_bytes_approximate: bool,
+    pub straggler_pending_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -219,6 +221,8 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
                 straggler_mode: run.straggler_mode,
                 straggler_count: run.straggler_count,
                 straggler_bytes: run.straggler_bytes,
+                straggler_bytes_approximate: run.straggler_bytes_approximate,
+                straggler_pending_count: run.straggler_pending_count,
             }),
             error: None,
         },

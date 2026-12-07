@@ -393,11 +393,12 @@
       {#if housekeepingRun.reclaimed_entries > 0}
         ({countLabel(housekeepingRun.reclaimed_entries, "entry", "entries")})
       {/if}
-      {#if housekeepingRun.straggler_count}
-        · {countLabel(housekeepingRun.straggler_count, "straggler")} (<span
+      {#if housekeepingRun.straggler_count || housekeepingRun.straggler_pending_count}
+        · {countLabel(housekeepingRun.straggler_count ?? 0, "straggler")} (<span
           class="tabular"
-          >{formatBytes(housekeepingRun.straggler_bytes ?? 0)}</span
-        >{#if housekeepingRun.straggler_mode === "report"}
+          >{#if housekeepingRun.straggler_bytes_approximate}at least{" "}{/if}{formatBytes(housekeepingRun.straggler_bytes ?? 0)}</span
+        >{#if housekeepingRun.straggler_pending_count}
+          {" · "}{countLabel(housekeepingRun.straggler_pending_count, "unfinished walk", "unfinished walks")}{/if}{#if housekeepingRun.straggler_mode === "report"}
           {" · report-only"}{/if})
       {/if}
       {#if !housekeepingRun.complete}

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use barge::testing::TempDir;
 use barge::{
     Absent, AreaSpec, Barge, Class, Clock, ErrorKind, FakeOs, MaintainConfig, MaintainOptions,
-    ManualClock, Mode, Os, Placement, RamRegistration, StragglerAction, StragglerMode,
-    VolumeRegistration,
+    ManualClock, Mode, Os, Placement, RamRegistration, StragglerAction, StragglerDisposition,
+    StragglerInspection, StragglerMode, VolumeRegistration,
 };
 
 const GIB: u64 = 1 << 30;
@@ -618,15 +618,18 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
     assert_eq!(last.straggler_count, Some(2));
     assert!(last.straggler_bytes.unwrap() > 0);
 
-    // 2. Bounded walk: with a tiny entry limit, a multi-entry straggler is skipped
-    // without blocking other entries.
+    // 2. A bounded sample can decide an old, oversized straggler without a full walk.
     let bounded_report = barge
-        .maintain_with_straggler_limit(MaintainOptions::new().dry_run(true), 1)
+        .maintain_with_straggler_limit(MaintainOptions::new(), 1)
         .unwrap();
-    assert!(bounded_report
-        .kept
-        .iter()
-        .any(|k| k.path == with_inner_link && k.reason.contains("bound")));
+    assert!(bounded_report.stragglers.iter().any(|candidate| {
+        candidate.path == with_inner_link
+            && candidate.inspection == StragglerInspection::Sample
+            && candidate.bytes_approximate
+    }));
+    let bounded_last = barge.last_maintain().unwrap().unwrap();
+    assert_eq!(bounded_last.straggler_count, Some(2));
+    assert!(bounded_last.straggler_bytes_approximate);
 
     // 3. Grace = 0 disables straggler sweep completely.
     barge
@@ -684,6 +687,138 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
     assert_eq!(after_last.straggler_mode, Some(StragglerMode::Delete));
     assert_eq!(after_last.straggler_count, Some(0));
     assert_eq!(after_last.straggler_bytes, Some(0));
+}
+
+#[test]
+fn maintain_samples_large_stragglers_and_records_pending_walks() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let two_days_ms = 2 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-straggler-samples", now_ms);
+    let scratch = mount.join("scratch");
+
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+
+    let idle = scratch.join("large-idle");
+    let idle_nested = idle.join("nested");
+    fs::create_dir_all(&idle_nested).unwrap();
+    for index in 0..4 {
+        let file = idle_nested.join(format!("old-{index}.bin"));
+        fs::write(&file, vec![b'x'; 1024]).unwrap();
+        set_mtime(&file, now_ms - eight_days_ms);
+    }
+    set_mtime(&idle_nested, now_ms - eight_days_ms);
+    set_mtime(&idle, now_ms - eight_days_ms);
+
+    let active = scratch.join("large-active");
+    let active_nested = active.join("z-nested");
+    fs::create_dir_all(&active_nested).unwrap();
+    let recent_top = active.join("a-recent.log");
+    fs::write(&recent_top, b"recent").unwrap();
+    set_mtime(&recent_top, now_ms - two_days_ms);
+    let old_top = active.join("b-old.log");
+    fs::write(&old_top, b"old").unwrap();
+    set_mtime(&old_top, now_ms - eight_days_ms);
+    let old_nested = active_nested.join("old.bin");
+    fs::write(&old_nested, vec![b'o'; 1024]).unwrap();
+    set_mtime(&old_nested, now_ms - eight_days_ms);
+    set_mtime(&active_nested, now_ms - eight_days_ms);
+    set_mtime(&active, now_ms - eight_days_ms);
+
+    let deep = scratch.join("deep-recent");
+    let deep_nested = deep.join("nested");
+    fs::create_dir_all(&deep_nested).unwrap();
+    for name in ["a-old.log", "b-old.log", "c-old.log"] {
+        let file = deep.join(name);
+        fs::write(&file, b"old").unwrap();
+        set_mtime(&file, now_ms - eight_days_ms);
+    }
+    let recent_deep = deep_nested.join("recent.log");
+    fs::write(&recent_deep, b"recent but outside the sample").unwrap();
+    set_mtime(&recent_deep, now_ms - two_days_ms);
+    set_mtime(&deep_nested, now_ms - eight_days_ms);
+    set_mtime(&deep, now_ms - eight_days_ms);
+
+    let report = barge
+        .maintain_with_straggler_limit(MaintainOptions::new(), 3)
+        .unwrap();
+    assert!(report.complete);
+    assert!(!idle.exists(), "an oversized idle tree expires in one pass");
+    assert!(active.exists(), "a recent top-level file protects the tree");
+    assert!(
+        !deep.exists(),
+        "a recent file beyond the sample may be missed"
+    );
+    assert!(report.stragglers.iter().any(|candidate| {
+        candidate.path == idle
+            && candidate.action == StragglerAction::Deleted
+            && candidate.inspection == StragglerInspection::Sample
+    }));
+    assert!(report.stragglers.iter().any(|candidate| {
+        candidate.path == deep
+            && candidate.action == StragglerAction::Deleted
+            && candidate.inspection == StragglerInspection::Sample
+    }));
+    assert!(report.straggler_decisions.iter().any(|decision| {
+        decision.path == active
+            && decision.inspection == StragglerInspection::Sample
+            && decision.disposition == StragglerDisposition::Fresh
+    }));
+
+    // A walk interrupted by the pass deadline remains visible as pending work.
+    let temp = TempDir::new("maintain-straggler-pending").unwrap();
+    let pending_mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&pending_mount, DISK_UUID_A, 50 * GIB));
+    let clock = Arc::new(SteppingClock::new(now_ms, 100));
+    let pending_barge = Barge::open_with(&state, os, clock).unwrap();
+    pending_barge
+        .register_volume(VolumeRegistration::new("Stash", &pending_mount))
+        .unwrap();
+    pending_barge
+        .set_layout(
+            Class::Scratch,
+            Placement {
+                volume: "Stash".into(),
+                path: "scratch".into(),
+                absent: Absent::Fail,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    let pending_tree = pending_mount.join("scratch/pending");
+    fs::create_dir_all(&pending_tree).unwrap();
+    for index in 0..300 {
+        let file = pending_tree.join(format!("old-{index:03}.bin"));
+        fs::write(&file, vec![b'p'; 1024]).unwrap();
+        set_mtime(&file, now_ms - eight_days_ms);
+    }
+    set_mtime(&pending_tree, now_ms - eight_days_ms);
+    let paused = pending_barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_millis(150))
+                .watchdog_grace(Duration::from_secs(3600))
+                .watchdog_exit(false),
+        )
+        .unwrap();
+    assert!(!paused.complete);
+    assert!(paused.stragglers.iter().any(|candidate| {
+        candidate.path == pending_tree && candidate.action == StragglerAction::Pending
+    }));
+    let last = pending_barge.last_maintain().unwrap().unwrap();
+    assert_eq!(last.straggler_count, Some(1));
+    assert!(last.straggler_bytes.unwrap() > 0);
+    assert!(last.straggler_bytes_approximate);
+    assert_eq!(last.straggler_pending_count, 1);
 }
 
 #[test]

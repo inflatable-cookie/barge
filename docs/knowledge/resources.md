@@ -162,10 +162,25 @@ registered `scratch` class folders.
 
 **Loose-scratch expiry (straggler sweep)** (Tom, 2026-12-06): inside Barge's
 `scratch` class folders, top-level entries (and entries under project folders)
-that are not Barge-owned roots are stragglers. An entry is eligible once its
-newest entry `mtime` (measured by a bounded no-follow walk; entries whose walk
-cannot finish are skipped for that pass, and symlinks and held entries are
-skipped) is older than the configured grace period:
+that are not Barge-owned roots are stragglers. Exclusions and cooperative holds
+are checked before an age walk. An entry is eligible once its newest sampled
+`mtime` is older than the configured grace period:
+
+- Trees within the 1,000-entry bound use a complete no-follow walk. Larger
+  trees use a breadth-first sample of up to 1,000 entries, including directory
+  mtimes. A recent mtime in the sample keeps the entry; an all-old sample
+  expires it in that pass. Symlinks are never followed. The maintain report
+  records whether each decision used a full walk or a sample.
+- The report's inspection string is `full`, `sample`, `incomplete`, or `skipped`;
+  dispositions are `fresh`, `expired`, `pending`, or `protected`. Candidate
+  actions are `reported`, `would_delete`, `deleted`, `pending`, or `kept`.
+- **Accepted sampling limit (Tom, 2026-12-07):** a recent file deeper than the
+  sample can be missed when all sampled entries are old. Such a tree can then
+  expire; tools that need stronger protection must hold it or exclude its path.
+  The configured grace period remains unchanged at 7 days by default.
+- Bytes from a sample or unfinished walk are a lower bound. `maintain.json` and
+  `barge status` include entries whose walk is still pending, and label the
+  reported byte total as a lower bound.
 
 - **Configuration (`maintain-config.json` in account state):** strictly parsed,
   optional file with `schema: "barge.maintain-config/1"`, `straggler_mode`
@@ -173,7 +188,7 @@ skipped) is older than the configured grace period:
   `604800`, with `0` disabling the straggler sweep), and `straggler_exclude`
   (array of relative paths under a scratch class folder, default `[]`).
 - **Default report-only mode:** Barge ships with `straggler_mode: "report"` so
-  `barge maintain` logs candidates and records their count and bytes in
+  `barge maintain` logs candidates and records their remaining count and bytes in
   `maintain.json` without moving or deleting them until the operator switches
   `straggler_mode` to `"delete"`. In `"delete"` mode (when not `--dry-run`),
   expired stragglers are renamed into area `.trash/` and deleted there.

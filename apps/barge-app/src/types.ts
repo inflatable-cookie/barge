@@ -42,6 +42,8 @@ interface MaintainRunView {
   straggler_mode?: "report" | "delete" | null;
   straggler_count?: number | null;
   straggler_bytes?: number | null;
+  straggler_bytes_approximate?: boolean;
+  straggler_pending_count?: number;
 }
 
 interface HousekeepingView {

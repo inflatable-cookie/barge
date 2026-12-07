@@ -284,6 +284,8 @@ describe("Storage", () => {
             straggler_mode: "report",
             straggler_count: 3,
             straggler_bytes: 128 * MIB,
+            straggler_bytes_approximate: true,
+            straggler_pending_count: 1,
           },
           error: null,
         },
@@ -292,7 +294,9 @@ describe("Storage", () => {
     const first = render(App, { props: { api: healthy, initialView: "storage" } });
     const line = await screen.findByText(/Housekeeping/);
     expect(line).toHaveTextContent(/Reclaimed 64\.0 MiB \(2 entries\)/);
-    expect(line).toHaveTextContent(/3 stragglers \(128 MiB · report-only\)/);
+    expect(line).toHaveTextContent(
+      /3 stragglers \(at least 128 MiB · 1 unfinished walk · report-only\)/,
+    );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     first.unmount();
 
