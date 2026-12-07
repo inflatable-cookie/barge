@@ -1,0 +1,1 @@
+Maintenance measures storage usage before sweeping, records skipped or elapsed usage time, and pauses recursive trash deletion at the deadline so the next pass can resume. The lockfile also updates `serde_json` to clear current audit advisories.

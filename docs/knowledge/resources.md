@@ -174,6 +174,8 @@ are checked before an age walk. An entry is eligible once its newest sampled
 - The report's inspection string is `full`, `sample`, `incomplete`, or `skipped`;
   dispositions are `fresh`, `expired`, `pending`, or `protected`. Candidate
   actions are `reported`, `would_delete`, `deleted`, `pending`, or `kept`.
+  `pending` means either the age walk or a deadline-bounded delete will resume
+  on a later pass.
 - **Accepted sampling limit (Tom, 2026-12-07):** a recent file deeper than the
   sample can be missed when all sampled entries are old. Such a tree can then
   expire; tools that need stronger protection must hold it or exclude its path.
@@ -191,7 +193,9 @@ are checked before an age walk. An entry is eligible once its newest sampled
   `barge maintain` logs candidates and records their remaining count and bytes in
   `maintain.json` without moving or deleting them until the operator switches
   `straggler_mode` to `"delete"`. In `"delete"` mode (when not `--dry-run`),
-  expired stragglers are renamed into area `.trash/` and deleted there.
+  expired stragglers are renamed into area `.trash/` and deleted there. A tree
+  delete pauses between entries at the maintenance deadline; its marked trash
+  wrapper remains for the next pass to resume.
 - **Claiming an excluded subfolder:** a tool that owns its own subfolder under
   the `scratch` class claims it by adding a glob path relative to the scratch
   class folder (for example `"nucleus/r"` or `"nucleus/run-*"`) to
@@ -222,7 +226,8 @@ instead of blocking. Each real run also marks itself live in `maintain.json`
 incomplete (budget)" after the watchdog stopped it, and "last run incomplete
 (interrupted)" when a live mark outlives its lock. Each real run records its
 finish time, reclaimed bytes and entries, completion flag, straggler
-mode/count/bytes, and any failure in `maintain.json` — a Barge-only state file
+mode/count/bytes, the usage duration or whether that phase was skipped, and any
+failure in `maintain.json` — a Barge-only state file
 outside the shared files.
 `barge status` shows Housekeeping and Stragglers lines in Storage, and the app's Storage
 view shows a quiet line that turns prominent only on failure. `--dry-run`
@@ -275,12 +280,10 @@ reach them.
 
 ### Storage usage
 
-Every live maintain pass reserves a fifth of its budget for measurement
-(60 seconds by default): the sweeps pause at the budget minus that share,
-and usage then measures present registered volumes in the remaining time —
-even in passes whose sweep paused with a cursor. A sweep that finishes early
-hands its leftover time to usage, still capped by the overall deadline. It shares
-that time across volumes and checkpoints every ten
+Every live maintain pass measures usage first, in the first fifth of its budget
+(60 seconds by default), then sweeps until the overall deadline. This keeps a
+slow tree deletion from starving measurement. Usage shares its time across
+present registered volumes and checkpoints every ten
 seconds of walk time and at the end of each segment. The watchdog still bounds
 the whole process. Dry runs leave usage state alone.
 
@@ -302,6 +305,9 @@ cursor, partial totals and hard-link identities. The next pass resumes from
 that checkpoint. The public cache keeps the last complete row while its
 replacement is being measured. New rows can appear as partial while they are
 in progress or when part of the tree was unreadable or changed during the walk.
+When usage reaches its deadline, the checkpoint and partial cache are published
+as soon as the current measured segment ends. `maintain.json` records how long
+the phase ran, or that it was skipped; `barge status` shows the same.
 Measurements reflect a live filesystem over the scan interval.
 
 `barge usage [--volume NAME] [--json]` reads the full cached breakdown in size

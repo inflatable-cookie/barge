@@ -29,7 +29,9 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::root::MARKER_NAME;
 
@@ -50,6 +52,8 @@ pub(crate) struct Removed {
     pub skipped: Vec<PathBuf>,
     /// True when the folder this walk was opened on was removed.
     pub removed: bool,
+    /// True when a bounded walk stopped at its deadline and can resume later.
+    pub paused: bool,
 }
 
 /// A measured tree size, and whether the walk saw all of it.
@@ -167,13 +171,19 @@ impl Tree {
     /// sweep to reap. Only trash deletion calls this: it may restore owner
     /// permissions on directories inside the owned trash tree.
     pub(crate) fn remove(self) -> Result<Removed> {
-        remove_opened(self, &same_device)
+        remove_opened(self, &same_device, None)
+    }
+
+    /// Remove this folder until `deadline`, leaving the remaining tree for a
+    /// later pass when the bound is reached.
+    pub(crate) fn remove_until(self, deadline: Instant, clock: &dyn Clock) -> Result<Removed> {
+        remove_opened(self, &same_device, Some((clock, deadline)))
     }
 
     /// The testable core of [`Tree::remove`].
     #[cfg(test)]
     pub(crate) fn remove_with(self, device: DeviceFn<'_>) -> Result<Removed> {
-        remove_opened(self, device)
+        remove_opened(self, device, None)
     }
 }
 
@@ -186,6 +196,14 @@ struct Walk<'a> {
     root_device: u64,
     device: DeviceFn<'a>,
     recovery: Recovery,
+    deadline: Option<(&'a dyn Clock, Instant)>,
+}
+
+impl Walk<'_> {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|(clock, deadline)| clock.now_monotonic() >= deadline)
+    }
 }
 
 fn same_device(_path: &Path, device: u64) -> u64 {
@@ -199,7 +217,11 @@ pub(crate) fn remove_tree_with(path: &Path, device: DeviceFn<'_>) -> Result<Remo
     Tree::open(path)?.remove_with(device)
 }
 
-fn remove_opened(tree: Tree, device: DeviceFn<'_>) -> Result<Removed> {
+fn remove_opened(
+    tree: Tree,
+    device: DeviceFn<'_>,
+    deadline: Option<(&dyn Clock, Instant)>,
+) -> Result<Removed> {
     let Tree { directory, path } = tree;
     let root_device =
         device_of(&directory).map_err(|source| Error::io("cannot inspect", &path, &source))?;
@@ -207,6 +229,7 @@ fn remove_opened(tree: Tree, device: DeviceFn<'_>) -> Result<Removed> {
         root_device,
         device,
         recovery: Recovery,
+        deadline,
     };
     let marker = OsStr::new(MARKER_NAME);
     let mut removed = Removed::default();
@@ -218,9 +241,17 @@ fn remove_opened(tree: Tree, device: DeviceFn<'_>) -> Result<Removed> {
         .recovery
         .read_names(&directory, &path)
         .map_err(|source| Error::io("cannot list", &path, &source))?;
+    if walk.expired() {
+        removed.paused = true;
+        return Ok(removed);
+    }
     let mut empty = true;
     for name in entries.iter().filter(|name| name.as_os_str() != marker) {
-        empty &= remove_child(&directory, name, &path.join(name), &walk, 0, &mut removed)?;
+        let child_empty = remove_child(&directory, name, &path.join(name), &walk, 0, &mut removed)?;
+        empty &= child_empty;
+        if removed.paused {
+            return Ok(removed);
+        }
     }
     // Something stayed, so the marker must stay too: the folder is still owned
     // trash that the next pass can finish.
@@ -231,21 +262,33 @@ fn remove_opened(tree: Tree, device: DeviceFn<'_>) -> Result<Removed> {
     // The folder holds nothing but its marker, and the marker has to go before
     // the folder can: what is left if this step stops is an empty folder, which
     // the trash sweep reaps.
-    if !remove_child(
+    let marker_removed = remove_child(
         &directory,
         marker,
         &path.join(marker),
         &walk,
         0,
         &mut removed,
-    )? {
+    )?;
+    if removed.paused {
+        return Ok(removed);
+    }
+    if !marker_removed {
         removed.skipped.push(path);
+        return Ok(removed);
+    }
+    if walk.expired() {
+        removed.paused = true;
         return Ok(removed);
     }
     // Remove the empty folder only while the path still names the folder this
     // walk was opened on, checked immediately before the removal.
     if !names_opened(&directory, &path) {
         removed.skipped.push(path);
+        return Ok(removed);
+    }
+    if walk.expired() {
+        removed.paused = true;
         return Ok(removed);
     }
     std::fs::remove_dir(&path).map_err(|source| Error::io("cannot remove", &path, &source))?;
@@ -276,9 +319,17 @@ fn remove_contents(
         .recovery
         .read_names(directory, path)
         .map_err(|source| Error::io("cannot list", path, &source))?;
+    if walk.expired() {
+        removed.paused = true;
+        return Ok(false);
+    }
     let mut empty = true;
     for name in entries {
-        empty &= remove_child(directory, &name, &path.join(&name), walk, depth, removed)?;
+        let child_empty = remove_child(directory, &name, &path.join(&name), walk, depth, removed)?;
+        empty &= child_empty;
+        if removed.paused {
+            return Ok(false);
+        }
     }
     Ok(empty)
 }
@@ -291,6 +342,10 @@ fn remove_child(
     depth: usize,
     removed: &mut Removed,
 ) -> Result<bool> {
+    if walk.expired() {
+        removed.paused = true;
+        return Ok(false);
+    }
     let metadata = match stat_at(directory, name) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -298,12 +353,16 @@ fn remove_child(
     };
     let kind = metadata.st_mode & libc::S_IFMT;
     if kind != libc::S_IFDIR {
-        if kind != libc::S_IFLNK {
-            removed.bytes = removed.bytes.saturating_add(allocated_bytes(&metadata));
+        if walk.expired() {
+            removed.paused = true;
+            return Ok(false);
         }
         walk.recovery
             .unlink(directory, name, 0, path)
             .map_err(|source| Error::io("cannot remove", path, &source))?;
+        if kind != libc::S_IFLNK {
+            removed.bytes = removed.bytes.saturating_add(allocated_bytes(&metadata));
+        }
         return Ok(true);
     }
     if (walk.device)(path, metadata.st_dev as u64) != walk.root_device {
@@ -336,6 +395,10 @@ fn remove_child(
         .is_some_and(|(opened, named)| opened == named);
     if !current {
         removed.skipped.push(path.to_path_buf());
+        return Ok(false);
+    }
+    if walk.expired() {
+        removed.paused = true;
         return Ok(false);
     }
     walk.recovery
