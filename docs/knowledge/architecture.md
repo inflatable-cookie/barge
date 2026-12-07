@@ -166,6 +166,14 @@ The [`run` module](runs.md) resolves platform requests, reserves remote
 machine capacity, exposes the validated `Barge::run_targets` view and defines
 the shared execution record.
 
+`crates/barge-machine` keeps its registry, Wake-on-LAN, pairing, sealing,
+blocking `barged` client and run-placement orchestration sync. The service
+tunnel (`DaemonClient::service_connect`, `MachineLink::service_connect`) and
+its forward task (`ServiceForward`) sit behind the default-on `async`
+feature, which is the only thing that pulls in Tokio (and `httparse` for the
+upgrade handshake). Storage-only and run-placement consumers build with
+`default-features = false` and carry neither.
+
 The standalone [container](#container-crate) and [gateway](#gateway-crate)
 crates have their own library surfaces.
 

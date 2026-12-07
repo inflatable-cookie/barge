@@ -60,7 +60,12 @@ run = [{ task = "test rust" }]
 description = "Checks the portable Barge machine client crate."
 group = "rust"
 platform = "any"
-run = "oxide check -p barge-machine --all-targets --locked"
+# The second check keeps the sync surface building without the default-on
+# `async` feature, so storage-only and run-placement consumers stay lean.
+run = [
+  "oxide check -p barge-machine --all-targets --locked",
+  "oxide check -p barge-machine --all-targets --locked --no-default-features",
+]
 
 [tasks."machine:test"]
 description = "Tests the portable Barge machine client crate."

@@ -9,7 +9,9 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "async")]
 use tokio::io::BufReader;
+#[cfg(feature = "async")]
 use tokio::net::TcpStream;
 
 use crate::daemon::{confirm_power, Confirmation, DaemonClient};
@@ -109,6 +111,7 @@ impl MachineLink {
 
     /// Open a service tunnel over LAN first, falling back only if the request
     /// could not have reached that route.
+    #[cfg(feature = "async")]
     pub async fn service_connect(
         &self,
         id: &str,
@@ -280,6 +283,7 @@ mod tests {
         assert_eq!(reached.value.machine_id, "m1");
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn a_tunnel_prefers_lan_and_only_falls_back_before_connecting() {
         let lan = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -323,6 +327,7 @@ mod tests {
         assert_eq!(data, b"hello");
     }
 
+    #[cfg(feature = "async")]
     fn read_request(stream: &mut std::net::TcpStream) -> String {
         let mut request = String::new();
         let mut reader = std::io::BufReader::new(stream);
