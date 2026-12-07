@@ -77,8 +77,9 @@ Tom approved the four-area product map ([surface](contracts/surface.md)):
   only on failure), including straggler counts/bytes and mode. A prune dry-run
   preview is deferred to a later release. Global agent-skill management (`barge
   skill install|uninstall`), account scratch defaults (`barge scratch
-  defaults`), and `AGENTS.local.md` retirement (`barge init --remove`) stay
-  CLI-only as developer/agent setup workflows rather than menu-bar controls.
+  defaults`), `AGENTS.local.md` retirement (`barge init --remove`), and
+  housekeeping schedule budgets stay CLI-only: they configure operator-managed
+  maintenance jobs rather than routine menu-bar controls.
 
 Tom chose **Grouped overview (option A)** in the design pass. The main
 window leads with each area's status and exceptions, then full-width groups of

@@ -18,6 +18,17 @@ barge status
 Upgrades never install or overwrite timers automatically. Keep the binary at the
 installed path, or uninstall and reinstall to point the timer at a new path.
 
+The hourly job runs plain `barge maintain` and uses `budget_s` from
+`maintain-config.json` in account state. The default is 300 seconds and the
+maximum is 3,000 seconds; `barge maintain --budget` overrides the config for one
+manual run. Reinstalling a Barge-managed schedule that still has an explicit
+`--budget` rewrites it to the plain command and reports that change.
+
+`maintain-config.json` is shared with Barge consumers. Do not add `budget_s`
+until Oxide and Nucleus have both bumped to a Barge revision that accepts it;
+their current pinned reader rejects unknown fields. See
+[Housekeeping](knowledge/resources.md#housekeeping) for the compatibility note.
+
 ## macOS
 
 `barge maintain install` writes a per-user LaunchAgent at

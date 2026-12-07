@@ -1893,6 +1893,10 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
         fixture.run(&["maintain", "--budget", "0s"]).status.code(),
         Some(2)
     );
+    assert_eq!(
+        fixture.run(&["maintain", "--budget", "51m"]).status.code(),
+        Some(2)
+    );
     assert_eq!(fixture.run(&["maintain", "bogus"]).status.code(), Some(2));
     assert!(stdout(&fixture.run(&["maintain", "--help"])).contains("usage: barge maintain "));
     assert!(stdout(&fixture.run(&["maintain", "install", "--help"]))
@@ -1921,7 +1925,7 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
     }
     fs::write(
         fixture.state.join("maintain-config.json"),
-        r#"{"straggler_mode":"report","straggler_grace_s":60,"straggler_exclude":["nucleus/r"]}"#,
+        r#"{"budget_s":1800,"straggler_mode":"report","straggler_grace_s":60,"straggler_exclude":["nucleus/r"]}"#,
     )
     .unwrap();
     let straggler_run = fixture.json(&["maintain"]);
@@ -1960,11 +1964,29 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
         status_human.contains("Stragglers: 1 straggler"),
         "{status_human}"
     );
+    assert!(
+        status_human.contains("scheduled budget 30 min"),
+        "{status_human}"
+    );
     let status_doc = parse_document(&fixture.json(&["status"]));
     assert_eq!(
         status_doc["data"]["housekeeping"]["last_run"]["straggler_count"],
         1
     );
+    assert_eq!(
+        status_doc["data"]["housekeeping"]["scheduled_budget_s"],
+        1800
+    );
+
+    fs::write(
+        fixture.state.join("maintain-config.json"),
+        r#"{"budget_s":3001}"#,
+    )
+    .unwrap();
+    let invalid_budget = fixture.run(&["maintain"]);
+    assert!(!invalid_budget.status.success());
+    assert!(stderr(&invalid_budget).contains("budget_s"));
+    assert!(stderr(&invalid_budget).contains("50 minutes"));
 }
 
 #[test]

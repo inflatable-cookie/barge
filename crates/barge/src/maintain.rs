@@ -45,6 +45,10 @@ pub const MAINTAIN_CONFIG_SCHEMA: &str = "barge.maintain-config/1";
 /// Default time bound for one maintenance pass.
 pub const DEFAULT_MAINTAIN_BUDGET: Duration = Duration::from_secs(300);
 
+/// Largest maintenance budget, leaving ten minutes before the hourly schedule
+/// can start another pass.
+pub const MAX_MAINTAIN_BUDGET: Duration = Duration::from_secs(50 * 60);
+
 /// Grace period after the budget during which a running pass may finish its
 /// step before the watchdog ends the process.
 pub const MAINTAIN_WATCHDOG_GRACE: Duration = Duration::from_secs(120);
@@ -81,12 +85,15 @@ impl StragglerMode {
     }
 }
 
-/// Account-level housekeeping configuration (`maintain-config.json`).
+/// Account-level housekeeping settings for pass budgets and straggler handling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintainConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    /// Pass budget in seconds when `--budget` is absent; missing means five minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_s: Option<u64>,
     #[serde(default)]
     pub straggler_mode: StragglerMode,
     #[serde(default = "default_straggler_grace_seconds")]
@@ -103,6 +110,7 @@ impl Default for MaintainConfig {
     fn default() -> Self {
         Self {
             schema: Some(MAINTAIN_CONFIG_SCHEMA.to_string()),
+            budget_s: None,
             straggler_mode: StragglerMode::Report,
             straggler_grace_s: DEFAULT_STRAGGLER_GRACE_SECONDS,
             straggler_exclude: Vec::new(),
@@ -111,12 +119,20 @@ impl Default for MaintainConfig {
 }
 
 impl MaintainConfig {
-    /// Default configuration (`straggler_mode: report`, 7-day grace, no exclusions).
+    /// Default configuration (five-minute budget, report mode, 7-day grace, no exclusions).
     pub fn new() -> Self {
         Self::default()
     }
 
     pub(crate) fn normalize_and_validate(&mut self) -> Result<()> {
+        if let Some(budget_s) = self.budget_s {
+            if budget_s == 0 || budget_s > MAX_MAINTAIN_BUDGET.as_secs() {
+                return Err(Error::usage(format!(
+                    "budget_s must be between 1 and {} seconds (50 minutes)",
+                    MAX_MAINTAIN_BUDGET.as_secs()
+                )));
+            }
+        }
         let mut normalized = Vec::with_capacity(self.straggler_exclude.len());
         for raw in &self.straggler_exclude {
             let trimmed = raw.trim_end_matches('/');
@@ -476,6 +492,12 @@ pub(crate) fn maintain(
 ) -> Result<MaintainReport> {
     if options.budget.is_zero() {
         return Err(Error::usage("maintain budget must be positive"));
+    }
+    if options.budget > MAX_MAINTAIN_BUDGET {
+        return Err(Error::usage(format!(
+            "maintain budget must not exceed {} seconds (50 minutes)",
+            MAX_MAINTAIN_BUDGET.as_secs()
+        )));
     }
     if max_entries == 0 {
         return Err(Error::usage("straggler walk limit must be positive"));

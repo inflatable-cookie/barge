@@ -188,7 +188,16 @@ are checked before an age walk. An entry is eligible once its newest sampled
   optional file with `schema: "barge.maintain-config/1"`, `straggler_mode`
   (`"report"` or `"delete"`), `straggler_grace_s` (seconds; default **7 days**,
   `604800`, with `0` disabling the straggler sweep), and `straggler_exclude`
-  (array of relative paths under a scratch class folder, default `[]`).
+  (array of relative paths under a scratch class folder, default `[]`). It may
+  also contain `budget_s` (integer seconds, from 1 to 3,000; default **300**).
+  The hourly scheduled job uses this budget; `barge maintain --budget` overrides
+  it for one run. The 50-minute maximum leaves ten minutes before the next
+  hourly pass. Barge omits `budget_s` unless it is explicitly set.
+- **Pinned-consumer compatibility:** until Oxide and Nucleus have both bumped
+  their Barge pins to a revision that accepts `budget_s`, leave this field out
+  of the shared file. Their current pin, `ef4af12d781a6dbd36f0ee9406f78e536e5ff697`,
+  rejects unknown fields in `MaintainConfig`; adding `budget_s` early makes
+  those older readers refuse the file.
 - **Default report-only mode:** Barge ships with `straggler_mode: "report"` so
   `barge maintain` logs candidates and records their remaining count and bytes in
   `maintain.json` without moving or deleting them until the operator switches
@@ -212,8 +221,9 @@ To avoid stalling interactive builds or walking unbounded trees, `maintain`
 runs at utility disk I/O priority (`setiopolicy_np` `IOPOL_UTILITY` on macOS,
 best-effort class level 7 on Linux — never throttle or the idle class, which
 starved a run for hours on a busy disk in 2026-12) and bounds each run in time
-(default 5 minutes, override with `--budget`). When a pass hits its time
-bound, it saves a cursor in `maintain.json` and resumes from that point on
+(default 5 minutes, configured for scheduled runs with `budget_s`, or overridden
+for one run with `--budget`). When a pass hits its time bound, it saves a cursor
+in `maintain.json` and resumes from that point on
 the next run. A watchdog ends the process once budget plus a 2-minute grace
 period has passed, even if the main pass is stuck in a syscall: it records an
 incomplete run (`complete: false`, `budget_exceeded: true`) and the lock
@@ -229,14 +239,16 @@ finish time, reclaimed bytes and entries, completion flag, straggler
 mode/count/bytes, the usage duration or whether that phase was skipped, and any
 failure in `maintain.json` — a Barge-only state file
 outside the shared files.
-`barge status` shows Housekeeping and Stragglers lines in Storage, and the app's Storage
-view shows a quiet line that turns prominent only on failure. `--dry-run`
+`barge status` shows Housekeeping and Stragglers lines in Storage, and the app's
+Storage view shows a quiet line that turns prominent only on failure. `--dry-run`
 previews what would be reclaimed and lists straggler candidates without deleting
 anything, mounting RAM, or recording a run.
 
 Operators opt into hourly background runs once with `barge maintain install`
-and remove them with `barge maintain uninstall`; upgrades never install timers
-automatically. See [the housekeeping schedule guide](../install-maintain.md).
+and remove them with `barge maintain uninstall`; the scheduled job runs plain
+`barge maintain` so its config budget applies. Install rewrites a Barge-managed
+job carrying an explicit `--budget` and reports the normalization. Upgrades
+never install timers automatically. See [the housekeeping schedule guide](../install-maintain.md).
 
 `volume remove <name>` forgets a volume and the area declarations that name it.
 It never leaves a record pointing at a volume that is gone: an area record left

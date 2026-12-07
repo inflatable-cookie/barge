@@ -49,10 +49,28 @@ impl ManagedFile {
     /// lacking Barge's managed marker are refused so operator edits or foreign
     /// definitions are never overwritten or deleted.
     fn inspect(&self) -> Result<FileState> {
+        let Some(contents) = self.read_managed_contents()? else {
+            return Ok(FileState::Absent);
+        };
+        if contents == self.contents {
+            Ok(FileState::Exact)
+        } else {
+            Ok(FileState::ManagedOther)
+        }
+    }
+
+    fn has_explicit_budget(&self) -> Result<bool> {
+        let Some(contents) = self.read_managed_contents()? else {
+            return Ok(false);
+        };
+        Ok(explicit_budget_argument(&contents))
+    }
+
+    fn read_managed_contents(&self) -> Result<Option<String>> {
         match self.path.symlink_metadata() {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => return Err(self.conflict()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(FileState::Absent),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(error)),
         }
         let file = File::options()
@@ -67,13 +85,10 @@ impl ManagedFile {
         file.take(65536)
             .read_to_string(&mut contents)
             .map_err(|_| self.conflict())?;
-        if contents == self.contents {
-            Ok(FileState::Exact)
-        } else if contents.contains(MANAGED_MARKER) {
-            Ok(FileState::ManagedOther)
-        } else {
-            Err(self.conflict())
+        if !contents.contains(MANAGED_MARKER) {
+            return Err(self.conflict());
         }
+        Ok(Some(contents))
     }
 
     fn conflict(&self) -> Error {
@@ -95,6 +110,7 @@ enum FileState {
 enum Step {
     UserFile { file: ManagedFile, create: bool },
     UserCommand(Command),
+    Notice(String),
 }
 
 impl std::fmt::Display for Step {
@@ -108,6 +124,7 @@ impl std::fmt::Display for Step {
                 create: false,
             } => write!(out, "remove {}", file.path.display()),
             Self::UserCommand(command) => write!(out, "run {command}"),
+            Self::Notice(message) => write!(out, "note: {message}"),
         }
     }
 }
@@ -364,6 +381,11 @@ fn build_plan(
         };
         if install {
             let needs_reload = state == FileState::ManagedOther;
+            if needs_reload && plist.has_explicit_budget()? {
+                steps.push(Step::Notice(
+                    "the scheduled job has an explicit --budget; replacing it with plain `barge maintain` so maintain-config.json controls the budget".to_string(),
+                ));
+            }
             if loaded && needs_reload {
                 steps.push(Step::UserCommand(Command::new(
                     LAUNCHCTL,
@@ -410,6 +432,11 @@ fn build_plan(
             for (file, state) in files.iter().zip(&states) {
                 if *state != FileState::Exact {
                     changed = true;
+                    if *state == FileState::ManagedOther && file.has_explicit_budget()? {
+                        steps.push(Step::Notice(
+                            "the scheduled job has an explicit --budget; replacing it with plain `barge maintain` so maintain-config.json controls the budget".to_string(),
+                        ));
+                    }
                     steps.push(Step::UserFile {
                         file: file.clone(),
                         create: true,
@@ -460,7 +487,42 @@ fn execute(step: &Step) -> Result<()> {
     match step {
         Step::UserFile { file, create } => user_file(file, *create),
         Step::UserCommand(command) => run_command(command),
+        Step::Notice(_) => Ok(()),
     }
+}
+
+fn explicit_budget_argument(contents: &str) -> bool {
+    if let Some(array) = contents
+        .split_once("<array>")
+        .and_then(|(_, rest)| rest.split_once("</array>"))
+        .map(|(array, _)| array)
+    {
+        let args = array
+            .split("<string>")
+            .skip(1)
+            .filter_map(|part| part.split_once("</string>").map(|(arg, _)| arg));
+        if has_budget_after_maintain(args) {
+            return true;
+        }
+    }
+
+    contents
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("ExecStart="))
+        .any(|command| has_budget_after_maintain(command.split_whitespace()))
+}
+
+fn has_budget_after_maintain<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut found_maintain = false;
+    for arg in args {
+        if found_maintain && (arg == "--budget" || arg.starts_with("--budget=")) {
+            return true;
+        }
+        if arg == "maintain" {
+            found_maintain = true;
+        }
+    }
+    false
 }
 
 fn user_file(file: &ManagedFile, create: bool) -> Result<()> {
@@ -733,5 +795,61 @@ mod tests {
             let error = build_plan(&installation, install, false).unwrap_err();
             assert_eq!(error.kind(), barge::ErrorKind::Refused);
         }
+    }
+
+    #[test]
+    fn install_rewrites_managed_jobs_with_an_explicit_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let installation = Installation {
+            executable: PathBuf::from("/usr/local/bin/barge"),
+            state_dir: temp.path().join("state"),
+            service_dir: temp.path().join("services"),
+            uid: 501,
+        };
+        fs::create_dir_all(&installation.service_dir).unwrap();
+        let files = unit_files(&installation).unwrap();
+        let legacy = if files[0].contents.contains("<array>") {
+            files[0]
+                .contents
+                .replace(
+                    "<string>maintain</string>",
+                    "<string>maintain</string>\n\t\t<string>--budget</string>\n\t\t<string>30m</string>",
+                )
+        } else {
+            files[0]
+                .contents
+                .replace("maintain\n", "maintain --budget 30m\n")
+        };
+        fs::write(&files[0].path, legacy).unwrap();
+
+        let plan = build_plan(&installation, true, false).unwrap();
+        assert!(plan.iter().any(|step| matches!(step, Step::Notice(_))));
+        let replacement = plan.iter().find_map(|step| match step {
+            Step::UserFile { file, create: true } if file.path == files[0].path => {
+                Some(&file.contents)
+            }
+            _ => None,
+        });
+        let Some(replacement) = replacement else {
+            panic!("the managed schedule should be rewritten");
+        };
+        assert!(replacement.contains("maintain"));
+        assert!(!replacement.contains("--budget"));
+    }
+
+    #[test]
+    fn detects_separate_and_equals_budget_arguments_after_maintain() {
+        assert!(explicit_budget_argument(
+            "<array><string>/bin/barge</string><string>maintain</string><string>--budget</string><string>30m</string></array>"
+        ));
+        assert!(explicit_budget_argument(
+            "ExecStart=\"/bin/barge\" maintain --budget=30m"
+        ));
+        assert!(!explicit_budget_argument(
+            "ExecStart=\"/bin/barge\" maintain"
+        ));
+        assert!(!explicit_budget_argument(
+            "ExecStart=\"/bin/barge\" --budget 30m maintain"
+        ));
     }
 }
