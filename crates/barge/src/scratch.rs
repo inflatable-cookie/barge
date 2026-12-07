@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -95,10 +94,18 @@ impl ScratchDefaults {
     }
 }
 
-/// Derive a default scratch project name from `cwd`: the git toplevel folder's
+/// Derive a default scratch project name from `cwd`: the main repository's
 /// name when inside a repository, or `cwd`'s folder name outside one.
 pub fn default_scratch_project(cwd: &Path) -> Result<String> {
-    let target = git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let common_dir = crate::git::common_dir(cwd).ok().flatten();
+    let (target, strip_git_suffix) = match common_dir {
+        Some(common_dir) if common_dir.file_name().is_some_and(|name| name == ".git") => (
+            common_dir.parent().unwrap_or(&common_dir).to_path_buf(),
+            false,
+        ),
+        Some(common_dir) => (common_dir, true),
+        None => (cwd.to_path_buf(), false),
+    };
     let raw = target
         .file_name()
         .and_then(|name| name.to_str())
@@ -108,32 +115,15 @@ pub fn default_scratch_project(cwd: &Path) -> Result<String> {
                 target.display()
             ))
         })?;
+    let raw = if strip_git_suffix {
+        raw.strip_suffix(".git").unwrap_or(raw)
+    } else {
+        raw
+    };
     let project = raw.to_ascii_lowercase();
     validate_name("scratch project", &project)
         .map_err(|error| Error::usage(format!("{}; pass --project", error.message())))?;
     Ok(project)
-}
-
-fn git_toplevel(cwd: &Path) -> Option<std::path::PathBuf> {
-    if !cwd.is_dir() {
-        return None;
-    }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
-    let trimmed = text.trim_end_matches(['\n', '\r']);
-    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
 }
 
 /// One project's scratch area on one volume.

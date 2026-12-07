@@ -20,6 +20,7 @@ pub mod container;
 pub mod doctor;
 pub mod error;
 pub mod extra;
+mod git;
 pub mod hold;
 pub mod init;
 pub mod known_links;

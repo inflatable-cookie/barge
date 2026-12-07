@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::Serialize;
 
@@ -100,7 +99,7 @@ impl Barge {
 
         let removed_file = remove_barge_local_file(&local_file)?;
 
-        let common_dir = git_common_dir(&repository)?;
+        let common_dir = crate::git::common_dir(&repository)?;
         let removed_exclude = match common_dir.as_deref() {
             Some(common) => remove_exclude_entry(common)?,
             None => false,
@@ -142,7 +141,7 @@ impl Barge {
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => false,
             Err(source) => return Err(Error::io("cannot inspect", &local_file, &source)),
         };
-        let exclude_present = match git_common_dir(&repository)? {
+        let exclude_present = match crate::git::common_dir(&repository)? {
             Some(common) => has_exclude_entry(&common)?,
             None => false,
         };
@@ -325,38 +324,6 @@ fn committed_text(repository: &Path) -> Result<String> {
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(source) => Err(Error::io("cannot read", &file, &source)),
     }
-}
-
-fn git_common_dir(repository: &Path) -> Result<Option<PathBuf>> {
-    if !repository.join(".git").exists() {
-        return Ok(None);
-    }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(["rev-parse", "--git-common-dir"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .map_err(|source| Error::io_message(format!("cannot run git: {source}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(Error::io_message(format!(
-            "git rev-parse --git-common-dir in {} failed: {stderr}",
-            repository.display()
-        )));
-    }
-    let text = String::from_utf8(output.stdout).map_err(|_| {
-        Error::unknown_state("git returned a path or other output that is not UTF-8")
-    })?;
-    let path = PathBuf::from(text.trim_end_matches(['\n', '\r']));
-    Ok(Some(if path.is_absolute() {
-        path
-    } else {
-        repository.join(path)
-    }))
 }
 
 #[cfg(test)]

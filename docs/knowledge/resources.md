@@ -80,8 +80,9 @@ all projects:
   (clearing optional fields with `--clear-volume`, `--clear-fallback`, `--clear-ttl`),
   and view them under `Storage` in `barge status`.
 - When `barge scratch new --label <what>` omits `--project`, it defaults to the
-  git toplevel folder's name, or the current directory's name outside a Git
-  repository.
+  main repository's name from Git's common directory (including linked
+  worktrees and bare repositories), or the current directory's name outside a
+  Git repository.
 - When `--volume` is omitted, Barge uses the configured default volume (and
   optional fallback). If no defaults are configured and only one registered
   volume exists (every registered disk or RAM volume is scratch-capable), it
