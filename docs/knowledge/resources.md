@@ -275,9 +275,12 @@ reach them.
 
 ### Storage usage
 
-After the sweeps, a live maintain pass spends up to a fifth of its budget
-(60 seconds by default, capped by the time left) measuring present registered
-volumes. It shares that time across volumes and checkpoints every ten
+Every live maintain pass reserves a fifth of its budget for measurement
+(60 seconds by default): the sweeps pause at the budget minus that share,
+and usage then measures present registered volumes in the remaining time —
+even in passes whose sweep paused with a cursor. A sweep that finishes early
+hands its leftover time to usage, still capped by the overall deadline. It shares
+that time across volumes and checkpoints every ten
 seconds of walk time and at the end of each segment. The watchdog still bounds
 the whole process. Dry runs leave usage state alone.
 

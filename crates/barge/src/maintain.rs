@@ -559,8 +559,15 @@ pub(crate) fn maintain(
         }
     }
 
+    // Reserve a fifth of the budget for usage measurement up front: the
+    // sweeps pause at the sweep deadline, and usage then measures in every
+    // live pass — including passes whose sweep paused with a cursor — using
+    // the remaining time up to the overall deadline. A sweep that finishes
+    // early hands its leftover time to usage.
+    let usage_share = options.budget / 5;
+    let sweep_deadline = deadline - usage_share;
     let mut pass = MaintainPass {
-        bounded: BoundedSweep::new(deadline, &*core.clock, progress),
+        bounded: BoundedSweep::new(sweep_deadline, &*core.clock, progress),
         config: &config,
         max_entries,
         stragglers: Vec::new(),
@@ -569,10 +576,12 @@ pub(crate) fn maintain(
         straggler_scan_error: false,
     };
     let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
-    if let Ok((None, error)) = &mut result {
-        if !options.dry_run && !pass.bounded.expired() {
-            let usage_deadline = deadline.min(core.clock.now_monotonic() + options.budget / 5);
-            if let Err(usage_error) = crate::usage::refresh(core, usage_deadline) {
+    if let Ok((_, error)) = &mut result {
+        // Usage runs in every live pass, even when the sweep paused with a
+        // cursor. It never runs on a dry run, yields to the watchdog via the
+        // overall deadline, and its error never hides the sweep result.
+        if !options.dry_run && !expired.load(Ordering::SeqCst) {
+            if let Err(usage_error) = crate::usage::refresh(core, deadline) {
                 record_error(error, usage_error);
             }
         }
