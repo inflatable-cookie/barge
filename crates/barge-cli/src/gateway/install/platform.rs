@@ -22,7 +22,7 @@ pub(super) const PAYLOAD_DIR: &str = "/Library/PrivilegedHelperTools/dev.barge.g
 pub(super) const PAYLOAD_DIR: &str = "/usr/local/libexec/barge-gateway";
 
 #[cfg(target_os = "macos")]
-const USER_LABEL: &str = "dev.barge.gateway";
+pub(super) const USER_LABEL: &str = "dev.barge.gateway";
 #[cfg(target_os = "macos")]
 const LAUNCHCTL: &str = "/bin/launchctl";
 #[cfg(target_os = "linux")]

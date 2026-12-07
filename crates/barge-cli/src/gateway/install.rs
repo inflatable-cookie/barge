@@ -467,7 +467,7 @@ pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()
     }
     if install {
         plan.apply(elevate::execute)?;
-        wait_until_ready(&paths.control, high_ports).await?;
+        wait_until_ready(&paths.control, high_ports, uid).await?;
     } else {
         plan.uninstall(&layout, &current, elevate::execute)?;
     }
@@ -482,14 +482,30 @@ pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()
 }
 
 // launchd throttles a repeatedly failing LaunchAgent for about 10 s before it
-// restarts. Wait out the throttle instead of declaring a reinstall failed
-// while the agent is still coming up.
+// restarts. Poll for the gateway a bounded 10-15 s instead of declaring a
+// reinstall failed while the agent is still coming up.
 #[cfg(target_os = "macos")]
-const READY_TIMEOUT_SECS: u64 = 30;
+const READY_TIMEOUT_SECS: u64 = 15;
 #[cfg(not(target_os = "macos"))]
 const READY_TIMEOUT_SECS: u64 = 10;
 
-async fn wait_until_ready(control: &Path, high_ports: bool) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn not_started(uid: u32) -> Error {
+    Error::refused(format!(
+        "the installed gateway did not start; check `launchctl print gui/{uid}/{}` \
+         and the user service logs, then retry install",
+        platform::USER_LABEL,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn not_started(_uid: u32) -> Error {
+    Error::refused(
+        "the installed gateway did not start; check the user service logs and retry install",
+    )
+}
+
+async fn wait_until_ready(control: &Path, high_ports: bool, uid: u32) -> Result<()> {
     use barge_gateway::setup::{FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT};
     use std::time::Duration;
 
@@ -515,11 +531,7 @@ async fn wait_until_ready(control: &Path, high_ports: bool) -> Result<()> {
         }
     })
     .await
-    .map_err(|_| {
-        Error::refused(
-            "the installed gateway did not start; check the user service logs and retry install",
-        )
-    })?
+    .map_err(|_| not_started(uid))?
 }
 
 async fn install_preflight(control: &Path, current: &Installation, managed: bool) -> Result<()> {

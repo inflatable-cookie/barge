@@ -50,24 +50,30 @@ pub enum Election {
 /// Take the host lock or connect to the winner. When the winner is starting,
 /// contenders wait for the control socket or take over if it releases the lock.
 pub async fn elect(mut config: Config) -> Result<Election, Error> {
-    elect_host(&mut config, false).await
+    elect_host(&mut config, false, None).await
 }
 
 /// Take over a running host's listeners or bind new ones if it has stopped.
 /// The running host must support transactional handoff and use an equal or
-/// older protocol.
-pub async fn elect_replacing(mut config: Config) -> Result<Election, Error> {
-    elect_host(&mut config, true).await
+/// older protocol. When the caller observed a donor in a status pre-check,
+/// `donor` names that host identity and the handoff is refused if the live
+/// donor differs, so a host started after the pre-check cannot be displaced.
+pub async fn elect_replacing(mut config: Config, donor: Option<&str>) -> Result<Election, Error> {
+    elect_host(&mut config, true, donor).await
 }
 
-async fn elect_host(config: &mut Config, replace: bool) -> Result<Election, Error> {
+async fn elect_host(
+    config: &mut Config,
+    replace: bool,
+    donor: Option<&str>,
+) -> Result<Election, Error> {
     config.validate()?;
     private_dir(parent(&config.paths.lock)?)?;
     private_dir(parent(&config.paths.control)?)?;
     let deadline = tokio::time::Instant::now() + ELECTION_TIMEOUT;
     let _transition =
         election_deadline(deadline, wait_for_lock(&config.paths.transition_lock())).await?;
-    match election_deadline(deadline, contend(config, replace)).await? {
+    match election_deadline(deadline, contend(config, replace, donor)).await? {
         Contender::Cold(lock) => Ok(Election::Host(Box::new(Host::bind(config, lock).await?))),
         Contender::Handoff(offer) => Ok(Election::Host(Box::new(
             offer.adopt(config, deadline).await?,
@@ -91,13 +97,13 @@ enum Contender {
     Client(Client),
 }
 
-async fn contend(config: &Config, replace: bool) -> Result<Contender, Error> {
+async fn contend(config: &Config, replace: bool, donor: Option<&str>) -> Result<Contender, Error> {
     loop {
         if let Some(lock) = try_lock(&config.paths.lock)? {
             return Ok(Contender::Cold(lock));
         }
         let result = if replace {
-            request_handoff(config).await.map(Ok)
+            request_handoff(config, donor).await.map(Ok)
         } else {
             Client::connect(&config.paths.control).await.map(Err)
         };
@@ -167,7 +173,7 @@ impl Offer {
     }
 }
 
-async fn request_handoff(config: &Config) -> Result<Offer, Error> {
+async fn request_handoff(config: &Config, donor: Option<&str>) -> Result<Offer, Error> {
     check_dir(&config.paths.state)?;
     let state = state_identity(&config.paths.state)?;
     let (mut stream, host) = control::handshake(
@@ -176,9 +182,19 @@ async fn request_handoff(config: &Config) -> Result<Offer, Error> {
             version: PROTOCOL_VERSION,
             replace: true,
             state: Some(state),
+            identity: None,
         },
     )
     .await?;
+    if let Some(expected) = donor {
+        if host.identity.as_deref() != Some(expected) {
+            return Err(Error::Protocol(format!(
+                "gateway donor changed during replacement: expected {expected}, \
+                 the live donor is {}",
+                host.identity.as_deref().unwrap_or("(unknown)"),
+            )));
+        }
+    }
     if !(TRANSACTIONAL_HANDOFF_VERSION..=PROTOCOL_VERSION).contains(&host.version) {
         return Err(Error::Incompatible {
             client: PROTOCOL_VERSION,
@@ -371,7 +387,7 @@ impl Host {
                 _ = shutdown => None,
                 _ = stop.cancelled() => None,
                 () = self.listeners.data.serve(&self.local_tlds, &self.shared, data, &self.tls) => None,
-                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state, &stop) => None,
+                () = self.listeners.serve_control(&self.scope, requests, handoff, self.state, self.shared.identity(), &stop) => None,
                 stream = self.listeners.transfer(&self.lock, &mut transitions, pause) => Some(stream),
             };
             stop.cancel();
@@ -394,6 +410,7 @@ impl Listeners {
         requests: mpsc::Sender<control::Message>,
         handoff: mpsc::Sender<UnixStream>,
         state: (u64, u64),
+        identity: &str,
         stop: &CancellationToken,
     ) {
         let control_slots = Arc::new(tokio::sync::Semaphore::new(128));
@@ -402,11 +419,12 @@ impl Listeners {
             if let Ok(slot) = control_slots.clone().try_acquire_owned() {
                 let sender = requests.clone();
                 let handoff = handoff.clone();
+                let identity = identity.to_owned();
                 let stop = stop.clone();
                 scope.spawn(async move {
                     let _slot = slot;
                     if let Err(error) =
-                        control::serve_peer(stream, sender, handoff, state, stop).await
+                        control::serve_peer(stream, sender, handoff, state, &identity, stop).await
                     {
                         tracing::debug!(%error, "gateway control peer disconnected");
                     }

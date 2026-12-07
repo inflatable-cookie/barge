@@ -848,7 +848,7 @@ async fn private_hosts_keep_traffic_live_across_failed_and_successful_handoffs()
         entered: std::sync::Mutex::new(Some(entered)),
         fail: std::sync::Mutex::new(Some(release)),
     });
-    let attempt = tokio::spawn(elect_replacing(bad));
+    let attempt = tokio::spawn(elect_replacing(bad, Some("old")));
     within(preparing).await.unwrap();
     let before = *probes.borrow_and_update();
     within(probes.wait_for(|&iterations| iterations > before))
@@ -873,7 +873,7 @@ async fn private_hosts_keep_traffic_live_across_failed_and_successful_handoffs()
     fs::rename(&snapshot, &backup).unwrap();
     fs::create_dir(&snapshot).unwrap();
     assert!(matches!(
-        within(elect_replacing(fixture.config())).await,
+        within(elect_replacing(fixture.config(), Some("old"))).await,
         Err(Error::Io(_))
     ));
     fs::remove_dir(&snapshot).unwrap();
@@ -882,7 +882,7 @@ async fn private_hosts_keep_traffic_live_across_failed_and_successful_handoffs()
 
     let mut config = fixture.config().with_issuer(issuer);
     config.identity = "new".to_owned();
-    let Election::Host(new) = within(elect_replacing(config)).await.unwrap() else {
+    let Election::Host(new) = within(elect_replacing(config, Some("old"))).await.unwrap() else {
         unreachable!("an explicit handoff elects the successor")
     };
     let new = Running::start(*new);
@@ -918,4 +918,34 @@ async fn private_hosts_keep_traffic_live_across_failed_and_successful_handoffs()
     new.stop().await;
     assert!(!endpoints.control.exists());
     assert!(!snapshot.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_refuses_a_donor_that_changed_after_the_precheck() {
+    use barge_gateway::elect_replacing;
+
+    let fixture = Fixture::new();
+    let mut first = fixture.config();
+    first.identity = "old".to_owned();
+    let old = fixture.start(first).await;
+    // The caller observes the live donor before replacing.
+    let observed = old.client().await.status().await.unwrap().identity;
+    assert_eq!(observed, "old");
+    old.stop().await;
+    // A different host starts on the same state directory after the pre-check.
+    let mut second = fixture.config();
+    second.identity = "new".to_owned();
+    let new = fixture.start(second).await;
+    let mut successor = fixture.config();
+    successor.identity = "next".to_owned();
+    let error = within(elect_replacing(successor, Some(&observed)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Protocol(ref message) if message.contains("donor changed")),
+        "unexpected error: {error:?}"
+    );
+    // The new donor keeps serving; nothing was displaced.
+    assert_eq!(new.client().await.status().await.unwrap().identity, "new");
+    new.stop().await;
 }

@@ -305,8 +305,18 @@ async fn serve(mut config: Config, replace: bool) -> Result<()> {
     config.control_shutdown = true;
     let mut terminate = signal(SignalKind::terminate()).map_err(io_error)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(io_error)?;
+    // Observe the live donor before replacing so a host started after this
+    // pre-check cannot be displaced: the handoff refuses a changed donor.
+    let donor = if replace {
+        match Client::connect(&config.paths.control).await {
+            Ok(mut client) => client.status().await.ok().map(|status| status.identity),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let result = if replace {
-        elect_replacing(config).await
+        elect_replacing(config, donor.as_deref()).await
     } else {
         elect(config).await
     }
@@ -437,7 +447,11 @@ mod tests {
             ("start", "add", "remove", "stop"),
             ("serve", "register", "unregister", "down"),
         ] {
-            let temp = tempfile::Builder::new().prefix("gw-").tempdir().unwrap();
+            // Oxide's scratch path can exceed the Unix socket address limit.
+            let temp = tempfile::Builder::new()
+                .prefix("gw-")
+                .tempdir_in("/tmp")
+                .unwrap();
             let paths = Paths::new(temp.path().join("host"));
             let host = fixture_command(&paths, start, &[], false, std::io::sink());
             let commands = async {
