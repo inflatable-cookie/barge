@@ -3,13 +3,16 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use barge::{Barge, MaintainRun, Result};
+use barge::{Barge, MaintainRun, Result, SkillCheck, SkillState, StragglerMode};
 use barge_machine::{MachineLink, PowerState, Registry, ServicePhase, State};
 use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
 use crate::human::{age_text, area_line, describe_state, format_size, now_unix_ms, volume_line};
-use crate::output::{document, documented_maintain_run, documented_status};
+use crate::output::{
+    document, documented_maintain_run, documented_scratch_defaults, documented_status,
+};
+use crate::scratch::format_defaults_line;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -57,6 +60,8 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         Err(error) => (None, Some(error.to_string())),
     };
     let maintain = barge.last_maintain();
+    let scratch_defaults = barge.scratch_defaults();
+    let skill = barge.skill_check();
     let network = observe_network();
     let work = json!({"run_leases": run_leases, "run_error": run_error, "container_leases": container_leases, "container_error": container_error, "services": services, "services_complete": probes_complete});
     if json_output {
@@ -70,6 +75,15 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
                 "error": error.to_string(),
             }),
         };
+        let defaults_json = match scratch_defaults {
+            Ok(defaults) => documented_scratch_defaults(defaults),
+            Err(_) => Value::Null,
+        };
+        let skill_state_json = skill
+            .as_ref()
+            .ok()
+            .map(|check| json!(check.state.as_str()))
+            .unwrap_or(Value::Null);
         return document(
             "barge.status/1",
             vec![
@@ -81,6 +95,8 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
                         .collect::<Vec<_>>()),
                 ),
                 ("housekeeping", housekeeping),
+                ("scratch_defaults", defaults_json),
+                ("skill_state", skill_state_json),
                 ("machines", machines),
                 ("work", work),
                 ("network", network),
@@ -116,6 +132,22 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         println!("  RAM: not configured");
     }
     println!("{}", housekeeping_line(now_unix_ms(), &maintain));
+    if let Some(line) = straggler_line(&maintain) {
+        println!("{line}");
+    }
+    println!(
+        "  {}",
+        match &scratch_defaults {
+            Ok(defaults) => {
+                let line = format_defaults_line(defaults.as_ref());
+                line.replacen("scratch defaults:", "Scratch defaults:", 1)
+            }
+            Err(error) => format!("Scratch defaults: unavailable ({error})"),
+        }
+    );
+    if let Some(line) = skill_line(&skill) {
+        println!("{line}");
+    }
     println!("  Doctor: run barge doctor");
     println!("  Details: barge volume list");
     println!("Machines");
@@ -215,6 +247,42 @@ fn housekeeping_line(now_ms: u64, maintain: &Result<Option<MaintainRun>>) -> Str
             }
         }
         Err(error) => format!("  Housekeeping: unavailable ({error})"),
+    }
+}
+
+fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
+    let Ok(Some(run)) = maintain else {
+        return None;
+    };
+    let count = run.straggler_count?;
+    let bytes = run.straggler_bytes.unwrap_or(0);
+    let noun = if count == 1 {
+        "straggler"
+    } else {
+        "stragglers"
+    };
+    let mode = match run.straggler_mode {
+        Some(StragglerMode::Report) if count > 0 => " (report-only)",
+        _ => "",
+    };
+    Some(format!(
+        "  Stragglers: {count} {noun} ({}){mode}",
+        format_size(bytes)
+    ))
+}
+
+fn skill_line(skill: &Result<SkillCheck>) -> Option<String> {
+    let check = skill.as_ref().ok()?;
+    match check.state {
+        SkillState::Current => None,
+        SkillState::Missing => Some("  Skill: missing (run barge skill install)".to_string()),
+        SkillState::Stale => {
+            Some("  Skill: stale (run barge skill install or barge maintain)".to_string())
+        }
+        SkillState::Foreign => Some(format!(
+            "  Skill: unmanaged at {}",
+            check.skill_dir.display()
+        )),
     }
 }
 

@@ -66,6 +66,57 @@ The six resource classes:
 | `vms` | kept | the tool | Colima disks, Tart's home, Parallels VMs |
 | `archives` | kept | the operator | archives and old projects |
 
+### Scratch and expiry
+
+Every `barge scratch new` root expires automatically. When `--ttl` is omitted,
+it uses the account default in `scratch-defaults.json`, which defaults to
+**24 hours** (`86400s`), so forgotten roots are reclaimed on schedule.
+
+Account scratch defaults (`scratch-defaults.json`, `barge.scratch-defaults/1`)
+set the preferred `volume`, optional `fallback` volume, and default `ttl_s` for
+all projects:
+
+- Set or inspect defaults with `barge scratch defaults [--volume V] [--fallback F] [--ttl DUR]`
+  (clearing optional fields with `--clear-volume`, `--clear-fallback`, `--clear-ttl`),
+  and view them under `Storage` in `barge status`.
+- When `barge scratch new --label <what>` omits `--project`, it defaults to the
+  git toplevel folder's name, or the current directory's name outside a Git
+  repository.
+- When `--volume` is omitted, Barge uses the configured default volume (and
+  optional fallback). If no defaults are configured and only one registered
+  volume exists (every registered disk or RAM volume is scratch-capable), it
+  uses that volume; otherwise it refuses with a one-line hint naming
+  `barge scratch defaults`.
+- Explicit `--project`, `--volume`, `--fallback` and `--ttl` override the
+  defaults. The library exposes the same resolution through
+  `Barge::scratch_default` and `Barge::scratch_new`.
+
+When a caller finishes early, `barge scratch done <path|id>` deletes the root
+through the area eviction path, respecting cooperative holds and pins. Barge
+uses `done` rather than `release` because [surface](contracts/surface.md#wording)
+reserves `release` for ending a lease on a run, service or container, and
+storage library terminology uses "release" for dropping a cooperative `flock`
+hold.
+
+### Global skill
+
+Per Tom's 2026-12-06 [ruling](vision.md#direction), agent guidance lives in a
+general-purpose global `barge` skill bundled inside the binary (`skills/barge/SKILL.md`
+via `include_str!`), keeping machine paths and volume names out of per-repo files:
+
+- `barge skill install` writes `~/.agents/skills/barge/SKILL.md` plus a
+  `.barge-skill.json` ownership marker and links `~/.claude/skills/barge` to it.
+  It refuses to overwrite any foreign file, directory or symlink not written by
+  Barge.
+- `barge skill install --check` reports `current`, `stale`, `missing` or `foreign`
+  read-only (exiting 0 when `current`, 1 otherwise).
+- `barge skill uninstall` removes only what Barge wrote, leaving foreign files and
+  symlinks untouched.
+- `barge status` notes a missing, stale or unmanaged skill in one line under
+  `Storage`, and `barge maintain` automatically refreshes an already-installed
+  Barge-owned skill when the embedded version changes without ever installing one
+  that is missing.
+
 ### RAM-backed scratch
 
 Register a RAM volume alongside the disk volumes with `volume add-ram`.
@@ -93,21 +144,49 @@ to sweep either location directly.
 
 `barge maintain` runs one idempotent pass over every registered volume (including
 an attached RAM volume, without mounting an absent one). It sweeps expired idle
-scratch roots and reaps leftover entries in Barge area `.trash/` folders,
-respecting holds, pins and ownership markers identically to `scratch sweep` and
-`evict`. It never deletes inside folders owned by other tools.
+scratch roots, checks loose-scratch stragglers inside registered `scratch` class
+folders, and reaps leftover entries in Barge area `.trash/` folders, respecting
+holds, pins and ownership markers identically to `scratch sweep` and `evict`. It
+never follows symlinks and never deletes inside folders outside Barge's
+registered `scratch` class folders.
+
+**Loose-scratch expiry (straggler sweep)** (Tom, 2026-12-06): inside Barge's
+`scratch` class folders, top-level entries (and entries under project folders)
+that are not Barge-owned roots are stragglers. An entry is eligible once its
+newest entry `mtime` (measured by a bounded no-follow walk; entries whose walk
+cannot finish are skipped for that pass, and symlinks and held entries are
+skipped) is older than the configured grace period:
+
+- **Configuration (`maintain-config.json` in account state):** strictly parsed,
+  optional file with `schema: "barge.maintain-config/1"`, `straggler_mode`
+  (`"report"` or `"delete"`), `straggler_grace_s` (seconds; default **7 days**,
+  `604800`, with `0` disabling the straggler sweep), and `straggler_exclude`
+  (array of relative paths under a scratch class folder, default `[]`).
+- **Default report-only mode:** Barge ships with `straggler_mode: "report"` so
+  `barge maintain` logs candidates and records their count and bytes in
+  `maintain.json` without moving or deleting them until the operator switches
+  `straggler_mode` to `"delete"`. In `"delete"` mode (when not `--dry-run`),
+  expired stragglers are renamed into area `.trash/` and deleted there.
+- **Claiming an excluded subfolder:** a tool that owns its own subfolder under
+  the `scratch` class claims it by adding a glob path relative to the scratch
+  class folder (for example `"nucleus/r"` or `"nucleus/run-*"`) to
+  `straggler_exclude` in `maintain-config.json`. Excluded paths are never swept
+  even in `"delete"` mode and are listed under `excluded` in the maintain report.
+- **Visibility:** `barge status` (Storage section) and the app's Storage view
+  show the straggler count and total size from the last maintain run.
 
 To avoid stalling interactive builds or walking unbounded trees, `maintain`
 lowers disk I/O priority (`setiopolicy_np` `IOPOL_THROTTLE` on macOS, `ioprio`
 on Linux) and bounds each run in time (default 5 minutes, override with
 `--budget`). When a pass hits its time bound, it saves a cursor in
 `maintain.json` and resumes from that point on the next run. Each real run
-records its finish time, reclaimed bytes and entries, completion flag and any
-failure in `maintain.json` — a Barge-only state file outside the shared files.
-`barge status` shows one Housekeeping line in Storage, and the app's Storage
+records its finish time, reclaimed bytes and entries, completion flag, straggler
+mode/count/bytes, and any failure in `maintain.json` — a Barge-only state file
+outside the shared files.
+`barge status` shows Housekeeping and Stragglers lines in Storage, and the app's Storage
 view shows a quiet line that turns prominent only on failure. `--dry-run`
-previews what would be reclaimed without deleting anything, mounting RAM, or
-recording a run.
+previews what would be reclaimed and lists straggler candidates without deleting
+anything, mounting RAM, or recording a run.
 
 Operators opt into hourly background runs once with `barge maintain install`
 and remove them with `barge maintain uninstall`; upgrades never install timers
@@ -204,7 +283,7 @@ kinds:
 | `queried` | runs `barge path <class>` or `eval "$(barge env)"` | none: always current |
 | `setting` | its own configuration file | an adapter writes, reads back and undoes the value |
 | `link` | a symlink at the tool's own path | Barge owns the link, records it, and can undo it |
-| `workflow` | an uncommitted `AGENTS.local.md` in a repository | `barge init` writes the file from the layout and keeps it out of Git |
+| `workflow` (retired) | legacy `AGENTS.local.md` in a repository | retired by Tom's 2026-12-06 ruling; `barge init --remove` deletes Barge-written copies and `doctor` / `init --check` report leftovers as stale |
 
 `linked` and `queried` are preferred: they can't drift. The other three exist
 because most tools can't be changed to ask Barge.
@@ -255,39 +334,22 @@ The `link` kind's rules:
 One record names one consumer, so a tool with two links records two consumers
 (`cargo-registry`, `cargo-git`).
 
-The `workflow` kind is built too. Its rules (Tom, 2026-11-21: the scratch
-block names paths on one machine, so it is written locally and never committed,
-since it would not work for anyone else checking out the code):
+The `workflow` kind is **retired** (Tom, 2026-12-06: replaced by the global
+`barge` skill and account scratch defaults):
 
-- a repository's scratch file is `AGENTS.local.md`, rendered from the account
-  layout: the project's scratch folder under the scratch class, how to get a
-  fresh scratch root with `barge scratch new`, and the rule never to write
-  scratch to a home folder or a drive root. Worktrees are not mentioned until
-  that class has a binding. `init` owns the whole file, with no markers, so a
-  stale copy is replaced by atomic rename;
-- `init` adds `/AGENTS.local.md` to the repository's `info/exclude` once. The
-  Git directory comes from `git rev-parse --git-common-dir`, so a linked
-  worktree's entry lands in the main repository. Barge never touches
-  `.gitignore` and never commits. A folder without `.git` is written and
-  reported as not excluded;
-- the committed `AGENTS.md` is never written. It needs one line that names
-  `AGENTS.local.md`; when it is missing, `init` and `--check` print that line.
-  A `barge:workflow` block left there by the earlier design is reported, and the
-  operator deletes it by hand. Neither removes it;
-- the project defaults to the repository folder's name and can be overridden
-  with `--project`. `init` records a `workflow` binding whose consumer is the
-  repository path and whose file is `AGENTS.local.md`. A record that names
-  `AGENTS.md` predates this and doctor reports it stale, with the fix (rerun
-  `barge init`); doctor never rewrites it;
-- `barge init --check` exits 0 when the file is current and excluded, and 1
-  when it is stale or missing, or not excluded from a repository. A folder that
-  is not a repository is a warning, not a failure. The missing pointer and a
-  leftover block are warnings in both commands. Check prints a diff, writes
-  nothing and works on a read-only account;
-- the file names a location, not a mounted path: it renders from the layout
-  while the scratch class's volume is away, and the output says the volume is
-  absent. `bind undo <repository>` removes the workflow record and leaves the
-  file untouched; there is no earlier copy to restore.
+- `barge init` no longer writes `AGENTS.local.md`, modifies `info/exclude`, or
+  writes `workflow` bindings; it prints a short notice pointing at
+  `barge skill install` and `barge scratch defaults`.
+- `barge init --remove` removes a Barge-written `AGENTS.local.md` (refusing
+  unmanaged files or symlinks), removes `/AGENTS.local.md` from the repository's
+  `info/exclude`, and drops any `workflow` binding for that repository. It
+  never edits committed files (`AGENTS.md`).
+- `barge init --check` and `barge doctor` report any leftover `AGENTS.local.md`,
+  `info/exclude` entry, `workflow` binding, or `AGENTS.local.md` pointer line /
+  legacy `barge:workflow` block in committed `AGENTS.md` as stale, without
+  modifying any file.
+- Existing `workflow` records in `bindings.json` remain readable for forward
+  compatibility (`barge bind undo` can forget them).
 
 **Cache and kept placements** are `link` or `setting` bindings for tool-owned
 data:
@@ -354,13 +416,12 @@ never back.** No tool needs Barge installed, linked or running.
   selector its own scratch. Those values already come from the settings above,
   so Barge's layout reaches every run with no injection and no code change in
   either tool. `TMPDIR` is the standard contract every program already honours.
-- **Interactive agents get a generated scratch file.** `barge init` writes
-  `AGENTS.local.md` into a repository, uncommitted and excluded from Git, and
-  the committed `AGENTS.md` names it. The file gives the scratch folder for
-  that project and the rule never to write to a home folder or a drive root.
-  `barge init --check` reports a stale file. Today these rules are
-  hand-written, and Effigy's already carries notes about a path that moved. A
-  repository may run the check in its docs check, but nothing requires it.
+- **Interactive agents get a global skill.** `barge skill install` installs the
+  bundled general-purpose `barge` skill into `~/.agents/skills/barge/` (with a
+  `~/.claude/skills/barge` symlink), and `barge scratch defaults` configures the
+  account's preferred scratch volume, fallback, and default TTL. Agents call
+  `barge scratch new --label <what>` and `barge scratch done <path>` without
+  per-repository generated files (`AGENTS.local.md` is retired).
 - **Voluntary use stays possible.** A tool that wants a fresh scratch root can
   call `barge scratch new` when Barge is installed, falling back to its own
   setting when it isn't. Nothing depends on it.
@@ -379,20 +440,19 @@ Rejected:
 - the layout: every class folder exists, and unknown top-level items are listed;
 - each binding: `ok`, `drifted` (with the observed and expected values),
   `missing`, or `unavailable` (volume absent);
-- each scratch file (`workflow` binding): current or stale.
+- each leftover `workflow` binding (`AGENTS.local.md` or pointer in `AGENTS.md`):
+  reported stale without modifying files.
 
 `--json` uses the usual schema contract. Exit codes: 0 when everything is ok,
 1 when anything drifted. Doctor changes nothing.
 
 As built, `0` requires every volume to be present with an agreeing layout, every
 class folder to exist and every binding to be `ok`; an absent or mismatched
-volume, a disagreeing copy, a missing class folder, and a `drifted`, `stale`,
-`missing` or `unavailable` binding all exit 1. A workflow binding is `ok` when
-its file matches what the layout renders, `stale` when it no longer does (or it
-records the committed `AGENTS.md`), and `missing` when the file is gone. A stale file is
-reported even while the volume is away, because the file names a location
-rather than a mounted path. Doctor writes nothing and works on a read-only
-account.
+volume, a disagreeing copy, a missing class folder, and any `drifted`, `stale`,
+`missing` or `unavailable` binding all exit 1. Any remaining `workflow` binding
+is reported `stale` because `AGENTS.local.md` is retired, with the fix (`barge
+init --remove`, plus removing any remaining pointer in `AGENTS.md` by hand).
+Doctor writes nothing and works on a read-only account.
 
 ## Moving a class
 

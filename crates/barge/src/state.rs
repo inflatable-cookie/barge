@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::area::{AreaKey, AreaRecord, AREA_SCHEMA};
 use crate::error::{Error, Result};
 use crate::hold::Mode;
-use crate::maintain::{MaintainState, MAINTAIN_STATE_SCHEMA};
+use crate::maintain::{
+    MaintainConfig, MaintainState, MAINTAIN_CONFIG_SCHEMA, MAINTAIN_STATE_SCHEMA,
+};
+use crate::scratch::{ScratchDefaults, SCRATCH_DEFAULTS_SCHEMA};
 use crate::volume::{VolumeSpec, VOLUMES_SCHEMA};
 
 /// The state lock's file name inside the account state directory.
@@ -26,6 +29,10 @@ const MAINTAIN_LOCK_NAME: &str = "maintain.lock";
 const VOLUMES_NAME: &str = "volumes.json";
 /// The file that records the last maintenance run and resume cursor.
 const MAINTAIN_NAME: &str = "maintain.json";
+/// The operator config file for maintenance and straggler sweep.
+const MAINTAIN_CONFIG_NAME: &str = "maintain-config.json";
+/// Account-level scratch defaults (preferred volume, fallback, default TTL).
+const SCRATCH_DEFAULTS_NAME: &str = "scratch-defaults.json";
 /// The folder holding one file per declared area.
 const AREAS_DIR: &str = "areas";
 
@@ -108,6 +115,14 @@ impl StateDir {
         self.root.join(MAINTAIN_NAME)
     }
 
+    fn maintain_config_path(&self) -> PathBuf {
+        self.root.join(MAINTAIN_CONFIG_NAME)
+    }
+
+    fn scratch_defaults_path(&self) -> PathBuf {
+        self.root.join(SCRATCH_DEFAULTS_NAME)
+    }
+
     fn areas_dir(&self) -> PathBuf {
         self.root.join(AREAS_DIR)
     }
@@ -171,6 +186,99 @@ impl StateDir {
             Error::unknown_state(format!("cannot encode maintain state: {source}"))
         })?;
         publish(&self.maintain_path(), &bytes)
+    }
+
+    /// Read `maintain-config.json`. Missing file returns defaults.
+    pub(crate) fn read_maintain_config(&self) -> Result<MaintainConfig> {
+        let path = self.maintain_config_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(MaintainConfig::default())
+            }
+            Err(source) => return Err(Error::io("cannot read", &path, &source)),
+        };
+        let mut config: MaintainConfig = serde_json::from_slice(&bytes).map_err(|source| {
+            Error::unknown_state(format!("cannot parse {}: {source}", path.display()))
+        })?;
+        if let Some(schema) = config.schema.as_deref() {
+            if schema != MAINTAIN_CONFIG_SCHEMA {
+                return Err(Error::unknown_state(format!(
+                    "{} has schema {schema}, not {MAINTAIN_CONFIG_SCHEMA}",
+                    path.display()
+                )));
+            }
+        }
+        config.normalize_and_validate().map_err(|error| {
+            Error::unknown_state(format!("invalid {}: {error}", path.display()))
+        })?;
+        Ok(config)
+    }
+
+    /// Publish `maintain-config.json` by atomic rename.
+    pub(crate) fn write_maintain_config(&self, config: &MaintainConfig) -> Result<()> {
+        let mut normalized = config.clone();
+        if let Some(schema) = normalized.schema.as_deref() {
+            if schema != MAINTAIN_CONFIG_SCHEMA {
+                return Err(Error::unknown_state(format!(
+                    "refusing to publish maintain config schema {schema}, not {MAINTAIN_CONFIG_SCHEMA}"
+                )));
+            }
+        } else {
+            normalized.schema = Some(MAINTAIN_CONFIG_SCHEMA.to_string());
+        }
+        normalized.normalize_and_validate()?;
+        let bytes = serde_json::to_vec_pretty(&normalized).map_err(|source| {
+            Error::unknown_state(format!("cannot encode maintain config: {source}"))
+        })?;
+        publish(&self.maintain_config_path(), &bytes)
+    }
+
+    /// Read `scratch-defaults.json`. A missing file means defaults are not yet configured.
+    pub(crate) fn read_scratch_defaults(&self) -> Result<Option<ScratchDefaults>> {
+        let path = self.scratch_defaults_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(Error::io("cannot read", &path, &source)),
+        };
+        let defaults: ScratchDefaults = serde_json::from_slice(&bytes).map_err(|source| {
+            Error::unknown_state(format!("cannot parse {}: {source}", path.display()))
+        })?;
+        if let Some(schema) = defaults.schema.as_deref() {
+            if schema != SCRATCH_DEFAULTS_SCHEMA {
+                return Err(Error::unknown_state(format!(
+                    "{} has schema {schema}, not {SCRATCH_DEFAULTS_SCHEMA}",
+                    path.display()
+                )));
+            }
+        }
+        defaults.validate().map_err(|error| {
+            Error::unknown_state(format!("invalid {}: {error}", path.display()))
+        })?;
+        Ok(Some(defaults))
+    }
+
+    /// Publish `scratch-defaults.json` by atomic rename, preserving unknown fields.
+    pub(crate) fn write_scratch_defaults(&self, defaults: &ScratchDefaults) -> Result<()> {
+        let mut normalized = defaults.clone();
+        if let Some(schema) = normalized.schema.as_deref() {
+            if schema != SCRATCH_DEFAULTS_SCHEMA {
+                return Err(Error::unknown_state(format!(
+                    "refusing to publish scratch defaults schema {schema}, not {SCRATCH_DEFAULTS_SCHEMA}"
+                )));
+            }
+        } else {
+            normalized.schema = Some(SCRATCH_DEFAULTS_SCHEMA.to_string());
+        }
+        normalized.validate()?;
+        if let Some(existing) = self.read_scratch_defaults()? {
+            normalized.keep_unknown_from(&existing);
+        }
+        let bytes = serde_json::to_vec_pretty(&normalized).map_err(|source| {
+            Error::unknown_state(format!("cannot encode scratch defaults: {source}"))
+        })?;
+        publish(&self.scratch_defaults_path(), &bytes)
     }
 
     /// Take the account lock for a snapshot without creating any files.

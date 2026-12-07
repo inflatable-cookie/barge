@@ -38,9 +38,8 @@ and the copy each volume carries at `.barge/layout.json`, area records,
 extra map (`barge::Extra`). A CLI document that projects stored state (`status`,
 `volume list`, `layout show`, `bind list`) carries only the fields its shape
 lists, so an operator's own data never appears there; a move or bind plan is the
-reviewed state itself and keeps the records as stored. `run-targets.json`,
-`container-profiles.json` and `secrets.json` are the operator's to write, so
-there the reader's leniency is all that applies.
+reviewed state itself and keeps the records as stored. `run-targets.json`, `container-profiles.json`, `secrets.json`, and
+`scratch-defaults.json` (which only Barge writes) keep tolerant readers; `extra` maps carry unknown fields forward on write.
 
 Two rules follow for a change that adds to a shared file:
 
@@ -74,8 +73,10 @@ Strict parsing stays where strictness is a safety property:
   it was installed with, and a mistyped config key must be refused by name.
 - The `barge.gateway.import/1` input document, which is an operator's reviewed
   input rather than reader state.
-- `maintain.json` (and `maintain/installation.json`), which only Barge itself
-  reads and writes for housekeeping history, resume cursors and timer setup.
+- `maintain.json` (and `maintain/installation.json`), plus `maintain-config.json`
+  for straggler-sweep mode, grace period and exclusions, which only Barge itself
+  reads and writes. `maintain-config.json` is strictly parsed so a mistyped key
+  is refused by name rather than silently disabling exclusions.
 
 Non-Rust consumers use the CLI's `barge.<kind>/<n>` JSON documents. The
 document schema name and integer version identify the contract; consumers must
@@ -145,7 +146,7 @@ status overview; the existing machine-list array keeps its established shape.
 
 | Schema | `data` fields | Commands |
 | --- | --- | --- |
-| `barge.status/1` | `volumes: [volume-status], housekeeping: housekeeping-status, machines: overview-machines, work: overview-work, network: overview-network` | status |
+| `barge.status/1` | `volumes: [volume-status], housekeeping: housekeeping-status, scratch_defaults: scratch-defaults?, skill_state: string?, machines: overview-machines, work: overview-work, network: overview-network` | status |
 | `barge.version/1` | `version: string` | --version |
 | `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state` | volume add, volume add-ram |
 | `barge.volume-removed/1` | `volume_name: string`, `ejected: bool`, `forgotten_areas: [string]` | volume remove |
@@ -156,9 +157,12 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.areas/1` | `areas: [area-status]` | area list |
 | `barge.roots/1` | `area_key: string`, `bytes_included: bool`, `roots: [listed-root]`, `stragglers: [straggler]` | root list |
 | `barge.root-action/1` | `area_key: string`, `id: string`, `action: string` | root pin, root unpin |
-| `barge.root-evicted/1` | `action: string`, `eviction: eviction` | root evict |
+| `barge.root-evicted/1` | `action: string`, `eviction: eviction` | root evict, scratch done |
 | `barge.prune/1` | `prune: prune-report` | prune |
 | `barge.scratch/1` | `area_key: string`, `root: root`, `volume_name: string` | scratch new |
+| `barge.scratch-defaults/1` | `defaults: scratch-defaults` | scratch defaults |
+| `barge.skill/1` | `operation: string`, `action: string`, `dry_run: bool`, `skill_dir: string`, `claude_link: string`, `version: string` | skill install, skill uninstall |
+| `barge.skill-check/1` | `skill_state: string?`, `skill_dir: string`, `claude_link: string`, `version: string`, `installed_version: string?`, `reason: string?` | skill install --check |
 | `barge.sweep/1` | `sweep: sweep-report` | scratch sweep |
 | `barge.maintain/1` | `maintain: maintain-report` | maintain |
 | `barge.maintain.setup/1` | `operation: string`, `dry_run: bool`, `steps: [string]` | maintain install, maintain uninstall |
@@ -171,8 +175,8 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.binding/1` | `action: string`, `binding: binding-record`, `previous_identity?: entry-identity?` | bind apply, bind adopt, bind undo |
 | `barge.move/1` | `report: move-report` | move apply |
 | `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]` | doctor |
-| `barge.init/1` | `project: string`, `path: string`, `action: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `warnings: [string]` | init |
-| `barge.init-check/1` | `project: string`, `path: string`, `block_state: string`, `exclude: string`, `scratch: string`, `volume_name: string`, `volume_state: volume-state`, `diff: [string]`, `warnings: [string]` | init --check |
+| `barge.init/1` | `retired: bool`, `notice: string`, `path: string`, `removed_file: bool`, `removed_exclude: bool`, `removed_binding: bool`, `stale: bool`, `warnings: [string]` | init, init --remove |
+| `barge.init-check/1` | `path: string`, `stale: bool`, `local_file_present: bool`, `exclude_present: bool`, `binding_present: bool`, `committed_pointer_present: bool`, `warnings: [string]` | init --check |
 | `barge.machine-discover/1` | `discovered: [discovered-machine]` | machine discover |
 | `barge.machine/1` | `machine: machine` | machine add |
 | `barge.machine-list/1` | `machines: [machine]` | machine list |
@@ -392,8 +396,11 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `swept-root` | `path: string`, `bytes: int` |
 | `skipped-root` | `path: string`, `reason: string` |
 | `sweep-report` | `deleted: [swept-root]`, `kept: [skipped-root]` |
-| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]` |
-| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string` |
+| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]`, `straggler_mode?: string`, `stragglers?: [straggler-candidate]`, `excluded?: [excluded-straggler]`, `skill_refreshed: bool` |
+| `scratch-defaults` | `configured: bool`, `volume?: string`, `fallback?: string`, `ttl_s: int` |
+| `straggler-candidate` | `path: string`, `bytes: int`, `age_s: int`, `action: string` |
+| `excluded-straggler` | `path: string`, `rule: string` |
+| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `stragglers_excluded?: int` |
 | `housekeeping-status` | `last_run: maintain-run?`, `error: string?` |
 | `layout` | `schema: string`, `classes: {*: placement}` |
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |
@@ -455,7 +462,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 `lease_remaining_ms` is its remaining time on the daemon's monotonic clock.
 Older daemons can omit these fields.
 
-`doctor` and `init --check` can exit 1 while emitting their success document when they detect drift.
+`doctor`, `init --check`, and `skill install --check` can exit 1 while emitting their success document when they detect drift or missing/stale skill state.
 
 A container owner carries `checkout` (an absolute path) or, in legacy records,
 `worktree` (a legacy lease ID). Lease class is `worker` or `interactive`.

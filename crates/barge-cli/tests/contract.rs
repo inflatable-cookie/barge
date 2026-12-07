@@ -1010,12 +1010,22 @@ fn every_documented_success_document_matches_its_commands_output() {
     assert!(adopted.status.success(), "{}", stderr(&adopted));
     parse_document(&adopted);
 
-    // Doctor, and a repository's managed workflow block.
+    // Doctor, retired workflow check/remove, scratch defaults, and skill documents.
     parse_document(&fixture.json(&["doctor"]));
     let repo = fixture.temp.folder("repo").unwrap();
     let repo_text = repo.to_str().unwrap();
     parse_document(&fixture.json(&["init", "--path", repo_text]));
     parse_document(&fixture.json(&["init", "--check", "--path", repo_text]));
+    parse_document(&fixture.json(&["init", "--remove", "--path", repo_text]));
+    parse_document(&fixture.json(&["scratch", "defaults", "--volume", "Builds", "--ttl", "12h"]));
+    let missing_skill_check = fixture.json(&["skill", "install", "--check"]);
+    assert_eq!(missing_skill_check.status.code(), Some(1));
+    parse_document(&missing_skill_check);
+    parse_document(&fixture.json(&["skill", "install"]));
+    let ok_skill_check = fixture.json(&["skill", "install", "--check"]);
+    assert_eq!(ok_skill_check.status.code(), Some(0));
+    parse_document(&ok_skill_check);
+    parse_document(&fixture.json(&["skill", "uninstall"]));
 
     // The machine documents, against a loopback daemon.
     let (port, _requests) = stub_daemon_routes(vec![
@@ -1885,4 +1895,63 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
     assert!(stdout(&fixture.run(&["maintain", "install", "--help"]))
         .contains("usage: barge maintain install "));
     assert!(stdout(&fixture.run(&["help", "storage"])).contains("maintain"));
+
+    // Straggler reporting and exclusion conform to `barge.maintain/1` and `barge.status/1`.
+    assert!(fixture
+        .run(&["layout", "set", "scratch", "--volume", "Builds", "--path", "scratch",])
+        .status
+        .success());
+    let loose_old = fixture.mount.join("scratch/effigy/loose-old");
+    fs::create_dir_all(&loose_old).unwrap();
+    let loose_file = loose_old.join("dump.bin");
+    fs::write(&loose_file, vec![b'a'; 2048]).unwrap();
+    let excluded_dir = fixture.mount.join("scratch/nucleus/r");
+    fs::create_dir_all(&excluded_dir).unwrap();
+    let excluded_file = excluded_dir.join("run.log");
+    fs::write(&excluded_file, b"keep").unwrap();
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    for p in [&loose_file, &loose_old, &excluded_file, &excluded_dir] {
+        fs::File::open(p)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+    }
+    fs::write(
+        fixture.state.join("maintain-config.json"),
+        r#"{"straggler_mode":"report","straggler_grace_s":60,"straggler_exclude":["nucleus/r"]}"#,
+    )
+    .unwrap();
+    let straggler_run = fixture.json(&["maintain"]);
+    assert!(straggler_run.status.success(), "{}", stderr(&straggler_run));
+    let straggler_doc = parse_document(&straggler_run);
+    assert_eq!(
+        straggler_doc["data"]["maintain"]["straggler_mode"],
+        "report"
+    );
+    assert_eq!(
+        straggler_doc["data"]["maintain"]["stragglers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        straggler_doc["data"]["maintain"]["excluded"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let status_after = fixture.run(&["status"]);
+    assert!(status_after.status.success(), "{}", stderr(&status_after));
+    let status_human = stdout(&status_after);
+    assert!(
+        status_human.contains("Stragglers: 1 straggler"),
+        "{status_human}"
+    );
+    let status_doc = parse_document(&fixture.json(&["status"]));
+    assert_eq!(
+        status_doc["data"]["housekeeping"]["last_run"]["straggler_count"],
+        1
+    );
 }

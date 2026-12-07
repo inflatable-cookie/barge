@@ -1,4 +1,4 @@
-use barge::{Barge, MaintainOptions, MaintainReport, Result};
+use barge::{Barge, MaintainOptions, MaintainReport, Result, StragglerAction};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, positive_duration, Options};
@@ -50,6 +50,30 @@ fn print_maintain(report: &MaintainReport) {
             format_size(swept.bytes)
         );
     }
+    for straggler in &report.stragglers {
+        match straggler.action {
+            StragglerAction::Reported => println!(
+                "straggler {} ({}, untouched {} s; report-only)",
+                straggler.path.display(),
+                format_size(straggler.bytes),
+                straggler.age_s
+            ),
+            StragglerAction::WouldDelete => println!(
+                "would remove straggler {} ({}, untouched {} s)",
+                straggler.path.display(),
+                format_size(straggler.bytes),
+                straggler.age_s
+            ),
+            StragglerAction::Deleted => {}
+        }
+    }
+    for excluded in &report.excluded {
+        println!(
+            "excluded {} (rule {})",
+            excluded.path.display(),
+            excluded.rule
+        );
+    }
     for kept in &report.kept {
         println!("kept {}: {}", kept.path.display(), kept.reason);
     }
@@ -68,4 +92,26 @@ fn print_maintain(report: &MaintainReport) {
         format_size(report.reclaimed_bytes),
         report.reclaimed_entries
     );
+    let reported: Vec<_> = report
+        .stragglers
+        .iter()
+        .filter(|item| item.action != StragglerAction::Deleted)
+        .collect();
+    if !reported.is_empty() {
+        let total_bytes: u64 = reported.iter().map(|item| item.bytes).sum();
+        let straggler_noun = if reported.len() == 1 {
+            "straggler"
+        } else {
+            "stragglers"
+        };
+        println!(
+            "found {} {straggler_noun} ({}) ({} mode)",
+            reported.len(),
+            format_size(total_bytes),
+            report.straggler_mode.as_str()
+        );
+    }
+    if report.skill_refreshed {
+        println!("refreshed global barge skill");
+    }
 }

@@ -12,9 +12,9 @@ use crate::bindings::{
     EntryIdentity, Observed, RecordedVolume,
 };
 use crate::error::Result;
+use crate::init;
 use crate::layout::{Class, Layout};
 use crate::volume::{Volume, VolumeState};
-use crate::workflow::{self, FileContents};
 use crate::Barge;
 
 /// Everything doctor found, and whether it is all ok.
@@ -279,6 +279,9 @@ fn binding_report(
         path: path.clone(),
         state,
     };
+    if record.kind == BindingKind::Workflow {
+        return Ok(report(workflow_state(record)?));
+    }
     let Some(placement) = layout.classes.get(&record.class) else {
         return Ok(report(BindingState::Unavailable {
             reason: format!("class {} has no layout", record.class.name()),
@@ -289,9 +292,6 @@ fn binding_report(
             reason: format!("volume {} is not registered", placement.volume),
         }));
     };
-    if record.kind == BindingKind::Workflow {
-        return Ok(report(workflow_state(layout, volume, record)?));
-    }
     match &volume.state {
         VolumeState::Present => {}
         VolumeState::Absent => {
@@ -368,14 +368,12 @@ fn changed_identity(record: &BindingRecord, volume: &Facts) -> Option<BindingSta
     })
 }
 
-/// What a recorded scratch file is now. Unlike a link, it renders while the
-/// volume is away: the file names a location, not a mounted path.
-fn workflow_state(layout: &Layout, volume: &Facts, record: &BindingRecord) -> Result<BindingState> {
+/// Legacy `workflow` bindings are retired (`AGENTS.local.md` is replaced by the
+/// global skill and account scratch defaults). Report any remaining local file,
+/// committed pointer line, or workflow record as stale without modifying files.
+fn workflow_state(record: &BindingRecord) -> Result<BindingState> {
     let BindingTarget::Workflow {
-        repository,
-        project,
-        file,
-        ..
+        repository, file, ..
     } = &record.target
     else {
         return Ok(BindingState::Drifted {
@@ -384,36 +382,32 @@ fn workflow_state(layout: &Layout, volume: &Facts, record: &BindingRecord) -> Re
             reason: "the record is not a workflow target".to_string(),
         });
     };
-    // A record that names the committed file predates `barge init` writing the
-    // local one. Doctor only says so; rerunning init replaces the record.
-    if file == workflow::COMMITTED_FILE {
-        return Ok(BindingState::Stale {
-            reason: format!(
-                "the binding records {}, which barge init no longer writes; rerun barge init",
-                workflow::COMMITTED_FILE
-            ),
-        });
-    }
-    let rendered = match workflow::render(layout, &volume.base, project) {
-        Ok(rendered) => rendered,
-        Err(error) => {
-            return Ok(BindingState::Unavailable {
-                reason: error.message().to_string(),
-            })
-        }
+    let local_exists = fs::symlink_metadata(repository.join(init::LOCAL_FILE)).is_ok();
+    let committed_pointer = init::committed_has_pointer_or_block(repository)?;
+    let reason = match (local_exists, committed_pointer) {
+        (true, true) => format!(
+            "{} is retired and {} still mentions it; run `barge init --remove --path {}` and remove the line from {}",
+            init::LOCAL_FILE,
+            init::COMMITTED_FILE,
+            repository.display(),
+            init::COMMITTED_FILE
+        ),
+        (true, false) => format!(
+            "{file} is retired; run `barge init --remove --path {}`",
+            repository.display()
+        ),
+        (false, true) => format!(
+            "{} still mentions retired {}; remove it by hand and run `barge init --remove --path {}`",
+            init::COMMITTED_FILE,
+            init::LOCAL_FILE,
+            repository.display()
+        ),
+        (false, false) => format!(
+            "workflow binding for {file} is retired; run `barge init --remove --path {}`",
+            repository.display()
+        ),
     };
-    let path = repository.join(file);
-    let state = match workflow::read_file(&path)? {
-        FileContents::Missing => BindingState::Missing,
-        FileContents::NotText => BindingState::Stale {
-            reason: format!("{file} is not valid UTF-8"),
-        },
-        FileContents::Text(content) if content == rendered.content => BindingState::Ok,
-        FileContents::Text(_) => BindingState::Stale {
-            reason: format!("the scratch file {file} is stale"),
-        },
-    };
-    Ok(state)
+    Ok(BindingState::Stale { reason })
 }
 
 #[cfg(test)]

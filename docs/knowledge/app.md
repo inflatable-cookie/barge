@@ -74,7 +74,11 @@ Tom approved the four-area product map ([surface](contracts/surface.md)):
 - **Storage:** shows free space against reserve and floor, RAM volume state
   (treating "no RAM volume" as a normal state), scratch use per project,
   doctor findings, and a quiet line for the last housekeeping run (prominent
-  only on failure). A prune dry-run preview is deferred to a later release.
+  only on failure), including straggler counts/bytes and mode. A prune dry-run
+  preview is deferred to a later release. Global agent-skill management (`barge
+  skill install|uninstall`), account scratch defaults (`barge scratch
+  defaults`), and `AGENTS.local.md` retirement (`barge init --remove`) stay
+  CLI-only as developer/agent setup workflows rather than menu-bar controls.
 
 Tom chose **Grouped overview (option A)** in the design pass. The main
 window leads with each area's status and exceptions, then full-width groups of
@@ -270,8 +274,11 @@ The Details dialog shows a configured host stop command and idle interval. When 
   - **Doctor (built):** the count opens the structured findings when action
     is needed. The overview loads independently of the doctor check.
   - **Housekeeping (built):** a quiet line at the bottom of Storage shows the
-    last `barge maintain` run time and reclaimed space, or turns into a
-    prominent alert banner when the last run failed or its state is unreadable.
+    last `barge maintain` run time, reclaimed space, and straggler count and
+    size when present, or turns into a prominent alert banner when the last run
+    failed or its state is unreadable.
+  - **Scratch cleanup stays CLI-only:** `barge scratch done <path|id>` is
+    called by agents and shell runs when finishing a scratch root.
   - **Layout (planned):** each class, its volume and folder, and whether the two
     layout copies agree.
   - **Bindings (planned):** each binding with its doctor state (ok, drifted with

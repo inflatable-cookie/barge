@@ -5,7 +5,8 @@
 use std::io::Write;
 
 use barge::{
-    BindingRecord, Error, ErrorKind, Layout, MaintainRun, Result, VolumeSpec, VolumeStatus,
+    BindingRecord, Error, ErrorKind, Layout, MaintainRun, Result, ScratchDefaults, VolumeSpec,
+    VolumeStatus, DEFAULT_SCRATCH_TTL,
 };
 use serde_json::{json, Value};
 
@@ -45,6 +46,32 @@ pub(crate) fn documented_binding(mut record: BindingRecord) -> Value {
     record.extra.clear();
     record.applied.extra.clear();
     json!(record)
+}
+
+/// Account scratch defaults in their documented output shape (unknown fields omitted).
+pub(crate) fn documented_scratch_defaults(defaults: Option<ScratchDefaults>) -> Value {
+    match defaults {
+        Some(mut defaults) => {
+            defaults.extra.clear();
+            let mut map = serde_json::Map::new();
+            map.insert("configured".to_string(), json!(true));
+            if let Some(volume) = defaults.volume {
+                map.insert("volume".to_string(), json!(volume));
+            }
+            if let Some(fallback) = defaults.fallback {
+                map.insert("fallback".to_string(), json!(fallback));
+            }
+            map.insert(
+                "ttl_s".to_string(),
+                json!(defaults.ttl_s.unwrap_or(DEFAULT_SCRATCH_TTL.as_secs())),
+            );
+            Value::Object(map)
+        }
+        None => json!({
+            "configured": false,
+            "ttl_s": DEFAULT_SCRATCH_TTL.as_secs(),
+        }),
+    }
 }
 
 /// A recorded maintenance run in the documented shape.

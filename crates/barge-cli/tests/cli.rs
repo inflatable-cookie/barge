@@ -1141,6 +1141,7 @@ fn usage_and_passive_commands_do_not_create_state() {
             .args(args)
             .env("BARGE_STATE_DIR", &missing)
             .env("BARGE_TEST_VOLUME_UUID", TEST_UUID)
+            .env("HOME", &fixture.home)
             .output()
             .unwrap()
     };
@@ -1151,6 +1152,7 @@ fn usage_and_passive_commands_do_not_create_state() {
         vec!["volume", "bogus"],
         vec!["root", "bogus"],
         vec!["scratch", "bogus"],
+        vec!["skill", "bogus"],
         vec!["machine", "bogus"],
         vec!["machine", "add"],
         vec!["--json", "machine", "restart", "pc"],
@@ -1180,6 +1182,11 @@ fn usage_and_passive_commands_do_not_create_state() {
         vec!["env"],
         vec!["survey", "missing"],
         vec!["doctor"],
+        vec!["init"],
+        vec!["init", "--check"],
+        vec!["scratch", "defaults"],
+        vec!["skill", "install", "--check"],
+        vec!["skill", "install", "--dry-run"],
         // A dry run is a preview and must not create state either.
         vec!["prune", "--volume", "Builds", "--dry-run"],
     ] {
@@ -1328,137 +1335,115 @@ fn help_ignores_options_and_never_runs_the_command() {
 }
 
 #[test]
-fn init_checks_and_doctor_report_the_local_scratch_file() {
+fn init_notice_check_and_remove_handle_retired_workflow_files() {
     let fixture = Fixture::new();
     assert!(register(&fixture).status.success());
-    let set = fixture.json(&[
-        "layout", "set", "scratch", "--volume", "Builds", "--path", "scratch",
-    ]);
-    assert!(set.status.success(), "{}", stderr(&set));
-    std::fs::create_dir_all(fixture.mount.join("scratch")).unwrap();
     let repo = fixture.temp.folder("repo").unwrap();
     let repo_text = repo.to_str().unwrap();
     let local = repo.join("AGENTS.local.md");
     let canonical_repo = std::fs::canonicalize(&repo).unwrap();
 
-    // A folder without `.git` is written, and the report says it is not excluded.
-    let written = fixture.json(&["init", "--path", repo_text]);
-    assert_eq!(written.status.code(), Some(0), "{}", stderr(&written));
-    let document = parse_document(&written);
-    assert_eq!(document["schema"], "barge.init/1");
-    assert_eq!(document["data"]["action"], "inserted");
-    assert_eq!(document["data"]["path"], local.to_str().unwrap());
-    assert_eq!(document["data"]["exclude"], "not_a_repository");
-    assert!(document["data"]["warnings"]
-        .as_array()
+    // `init` prints the retirement notice and creates neither AGENTS.local.md nor state.
+    let notice = fixture.json(&["init", "--path", repo_text]);
+    assert_eq!(notice.status.code(), Some(0), "{}", stderr(&notice));
+    let notice_doc = parse_document(&notice);
+    assert_eq!(notice_doc["schema"], "barge.init/1");
+    assert_eq!(notice_doc["data"]["retired"], true);
+    assert!(notice_doc["data"]["notice"]
+        .as_str()
         .unwrap()
-        .iter()
-        .any(|w| w.as_str().unwrap().contains("not a Git repository")));
-    let text = std::fs::read_to_string(&local).unwrap();
-    assert!(!text.contains("<!-- barge:workflow"), "{text}");
-    assert!(
-        text.contains("barge scratch new --volume Builds --project repo"),
-        "{text}"
-    );
-    assert!(
-        text.contains("Never write scratch to a home folder or a drive root"),
-        "{text}"
-    );
-    assert!(
-        !repo.join("AGENTS.md").exists(),
-        "the committed file is untouched"
-    );
+        .contains("barge skill install"));
+    assert!(notice_doc["data"]["notice"]
+        .as_str()
+        .unwrap()
+        .contains("barge scratch defaults"));
+    assert!(!local.exists());
 
-    let check = fixture.json(&["init", "--check", "--path", repo_text]);
-    assert_eq!(check.status.code(), Some(0), "{}", stderr(&check));
-    let document = parse_document(&check);
-    assert_eq!(document["schema"], "barge.init-check/1");
-    assert_eq!(document["data"]["block_state"], "current");
-    assert_eq!(document["data"]["exclude"], "not_a_repository");
-    assert_eq!(document["data"]["project"], "repo");
-    assert_eq!(document["data"]["path"], local.to_str().unwrap());
-    assert_eq!(document["data"]["diff"].as_array().unwrap().len(), 0);
+    // On a clean repository, `init --check` exits 0 and reports clean.
+    let clean = fixture.json(&["init", "--check", "--path", repo_text]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr(&clean));
+    let clean_doc = parse_document(&clean);
+    assert_eq!(clean_doc["schema"], "barge.init-check/1");
+    assert_eq!(clean_doc["data"]["stale"], false);
 
-    let doctor = fixture.json(&["doctor"]);
-    assert_eq!(doctor.status.code(), Some(0), "{}", stderr(&doctor));
-    let document = parse_document(&doctor);
-    assert_eq!(document["data"]["binding_reports"][0]["kind"], "workflow");
-    assert_eq!(document["data"]["binding_reports"][0]["state"], "ok");
-    assert_eq!(
-        document["data"]["binding_reports"][0]["path"],
-        canonical_repo.join("AGENTS.local.md").to_str().unwrap()
-    );
-
-    // A file that no longer matches the layout is stale: --check and doctor
-    // both exit 1, and the human summary carries a diff.
+    // Seed a Barge-written AGENTS.local.md, legacy workflow binding, and AGENTS.md pointer line.
     std::fs::write(
         &local,
-        text.replace("## Scratch for this project", "## Old scratch"),
+        "<!-- Generated by `barge init` from the resource layout. Edits to this file are replaced. -->\n",
     )
     .unwrap();
+    let agents_md = repo.join("AGENTS.md");
+    std::fs::write(
+        &agents_md,
+        "# Repo\n\n- Machine-specific scratch locations are in AGENTS.local.md, written by barge init and never committed; read it if it exists.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.state.join("bindings.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "barge.bindings/1",
+            "bindings": [{
+                "consumer": canonical_repo.to_string_lossy(),
+                "class": "scratch",
+                "kind": "workflow",
+                "target": {
+                    "kind": "workflow",
+                    "repository": canonical_repo,
+                    "project": "repo",
+                    "file": "AGENTS.local.md"
+                },
+                "applied": {
+                    "value": fixture.mount.join("scratch/repo"),
+                    "at_unix_ms": 1
+                },
+                "prior": { "state": "in_place" }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Both `init --check` and `doctor` exit 1 and report stale without changing files.
     let stale = fixture.json(&["init", "--check", "--path", repo_text]);
     assert_eq!(stale.status.code(), Some(1), "{}", stderr(&stale));
-    let document = parse_document(&stale);
-    assert_eq!(document["data"]["block_state"], "stale");
-    assert!(document["data"]["diff"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|line| line.as_str().unwrap() == "-## Old scratch"));
-    assert!(
-        stderr(&stale).is_empty(),
-        "a --json report writes only the document: {}",
-        stderr(&stale)
-    );
-    let human = fixture.run(&["init", "--check", "--path", repo_text]);
-    assert_eq!(human.status.code(), Some(1), "{}", stderr(&human));
-    assert!(stdout(&human).contains("+++ "), "{}", stdout(&human));
-    assert!(stderr(&human).contains("stale"), "{}", stderr(&human));
+    let stale_doc = parse_document(&stale);
+    assert_eq!(stale_doc["data"]["stale"], true);
+    assert_eq!(stale_doc["data"]["local_file_present"], true);
+    assert_eq!(stale_doc["data"]["binding_present"], true);
+    assert_eq!(stale_doc["data"]["committed_pointer_present"], true);
+
     let doctor = fixture.json(&["doctor"]);
     assert_eq!(doctor.status.code(), Some(1), "{}", stderr(&doctor));
-    let document = parse_document(&doctor);
-    assert_eq!(document["data"]["binding_reports"][0]["state"], "stale");
+    let doc = parse_document(&doctor);
+    assert_eq!(doc["data"]["binding_reports"][0]["kind"], "workflow");
+    assert_eq!(doc["data"]["binding_reports"][0]["state"], "stale");
 
-    // `init` fixes it, reports the action, and a second run changes nothing.
-    let fixed = fixture.json(&["init", "--path", repo_text]);
-    assert!(fixed.status.success(), "{}", stderr(&fixed));
-    let document = parse_document(&fixed);
-    assert_eq!(document["schema"], "barge.init/1");
-    assert_eq!(document["data"]["action"], "replaced");
-    assert_eq!(document["data"]["volume_state"]["state"], "present");
-    let repaired = std::fs::read(&local).unwrap();
-    let again = fixture.json(&["init", "--path", repo_text]);
-    assert!(again.status.success(), "{}", stderr(&again));
-    assert_eq!(parse_document(&again)["data"]["action"], "unchanged");
-    assert_eq!(std::fs::read(&local).unwrap(), repaired);
-    let check = fixture.json(&["init", "--check", "--path", repo_text]);
-    assert_eq!(check.status.code(), Some(0), "{}", stderr(&check));
-    let doctor = fixture.json(&["doctor"]);
-    assert_eq!(doctor.status.code(), Some(0), "{}", stderr(&doctor));
+    // `init --remove` deletes Barge's AGENTS.local.md and drops the workflow binding, leaving AGENTS.md intact.
+    let removed = fixture.json(&["init", "--remove", "--path", repo_text]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let removed_doc = parse_document(&removed);
+    assert_eq!(removed_doc["schema"], "barge.init/1");
+    assert_eq!(removed_doc["data"]["removed_file"], true);
+    assert_eq!(removed_doc["data"]["removed_binding"], true);
+    assert!(!local.exists());
+    assert!(agents_md.exists());
+    assert_eq!(fixture.json(&["doctor"]).status.code(), Some(0));
 
-    // `--check` and `doctor` are read-only: they change neither the file nor the
-    // account, and a missing account stays missing.
-    let bindings = std::fs::read(fixture.state.join("bindings.json")).unwrap();
-    let before = std::fs::read(&local).unwrap();
-    assert!(fixture
-        .run(&["init", "--check", "--path", repo_text])
-        .status
-        .success());
-    assert!(fixture.run(&["doctor"]).status.success());
-    assert_eq!(std::fs::read(&local).unwrap(), before);
+    // AGENTS.md pointer line still makes `init --check` report stale until operator removes it.
+    let still_stale = fixture.json(&["init", "--check", "--path", repo_text]);
+    assert_eq!(still_stale.status.code(), Some(1));
     assert_eq!(
-        std::fs::read(fixture.state.join("bindings.json")).unwrap(),
-        bindings
+        parse_document(&still_stale)["data"]["committed_pointer_present"],
+        true
     );
-
-    let missing_state = fixture.temp.child("missing-state");
-    let check = Command::new(env!("CARGO_BIN_EXE_barge"))
-        .args(["init", "--check", "--path", repo_text])
-        .env("BARGE_STATE_DIR", &missing_state)
-        .output()
-        .unwrap();
-    assert_eq!(check.status.code(), Some(1), "{}", stderr(&check));
-    assert!(!missing_state.exists(), "check created account state");
+    std::fs::write(&agents_md, "# Repo\n").unwrap();
+    assert_eq!(
+        fixture
+            .json(&["init", "--check", "--path", repo_text])
+            .status
+            .code(),
+        Some(0)
+    );
 }
 
 #[test]
@@ -1649,5 +1634,196 @@ fn help_uses_the_four_product_areas_and_hides_legacy_spellings() {
     assert_eq!(
         parse_document(&fixture.json(&["--version"]))["data"]["version"],
         env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn scratch_new_defaults_to_24h_ttl_and_scratch_done_respects_holds() {
+    let fixture = Fixture::new();
+    assert!(register(&fixture).status.success());
+    assert!(fixture
+        .run(&["layout", "set", "scratch", "--volume", "Builds", "--path", "scratch",])
+        .status
+        .success());
+
+    // `scratch new` without --volume or --ttl resolves the layout volume and defaults to 24h.
+    let created = fixture.json(&["scratch", "new", "--project", "demo", "--label", "run"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let doc = parse_document(&created);
+    assert_eq!(doc["data"]["volume_name"], "Builds");
+    let created_ms = doc["data"]["root"]["created_unix_ms"].as_u64().unwrap();
+    let expires_ms = doc["data"]["root"]["expires_unix_ms"].as_u64().unwrap();
+    let ttl_ms = expires_ms.saturating_sub(created_ms);
+    assert!(
+        (86_390_000..=86_400_000).contains(&ttl_ms),
+        "expected ~24h default TTL, got {ttl_ms}ms"
+    );
+    let root_path = PathBuf::from(doc["data"]["root"]["path"].as_str().unwrap());
+    let root_id = doc["data"]["root"]["id"].as_str().unwrap().to_string();
+    assert!(root_path.is_dir());
+
+    // `scratch done` respects holds via the area eviction path.
+    let lock_path = root_path
+        .parent()
+        .unwrap()
+        .join(".barge")
+        .join("locks")
+        .join(format!("{root_id}.lock"));
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let hold = barge::testing::hold_path_exclusive(&lock_path).unwrap();
+    let held_done = fixture.run(&["scratch", "done", root_path.to_str().unwrap()]);
+    assert_eq!(held_done.status.code(), Some(1), "{}", stderr(&held_done));
+    assert!(
+        stderr(&held_done).contains("held"),
+        "{}",
+        stderr(&held_done)
+    );
+    assert!(root_path.exists());
+    drop(hold);
+
+    // Once released, `scratch done <path>` deletes it via area trash.
+    let done = fixture.json(&["scratch", "done", root_path.to_str().unwrap()]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    let done_doc = parse_document(&done);
+    assert_eq!(done_doc["schema"], "barge.root-evicted/1");
+    assert_eq!(done_doc["data"]["action"], "evicted");
+    assert!(!root_path.exists());
+
+    // `scratch done <id>` also works by root ID.
+    let second = fixture.json(&["scratch", "new", "--project", "demo", "--label", "byid"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let second_doc = parse_document(&second);
+    let second_id = second_doc["data"]["root"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_path = PathBuf::from(second_doc["data"]["root"]["path"].as_str().unwrap());
+    let done_by_id = fixture.run(&["scratch", "done", &second_id]);
+    assert!(done_by_id.status.success(), "{}", stderr(&done_by_id));
+    assert!(!second_path.exists());
+
+    // Non-scratch area roots are refused by `scratch done`.
+    assert!(fixture
+        .run(&[
+            "area",
+            "declare",
+            "--namespace",
+            "oxide",
+            "--name",
+            "pool",
+            "--volume",
+            "Builds",
+        ])
+        .status
+        .success());
+    let pool_root = fixture.mount.join("oxide/pool/slot-1122334455667788");
+    std::fs::create_dir_all(&pool_root).unwrap();
+    std::fs::write(
+        pool_root.join(".barge-root.json"),
+        r#"{"schema":"barge.root/1","area":"oxide/pool","id":"1122334455667788","label":"slot","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    let non_scratch = fixture.run(&["scratch", "done", pool_root.to_str().unwrap()]);
+    assert_eq!(
+        non_scratch.status.code(),
+        Some(1),
+        "{}",
+        stderr(&non_scratch)
+    );
+    assert!(
+        stderr(&non_scratch).contains("not a scratch area"),
+        "{}",
+        stderr(&non_scratch)
+    );
+    assert!(pool_root.exists());
+}
+
+#[test]
+fn scratch_defaults_and_skill_cli_round_trip_and_surface_in_status() {
+    let fixture = Fixture::new();
+    assert!(register(&fixture).status.success());
+
+    // Initially status notes missing skill and unset defaults.
+    let status_before = fixture.run(&["status"]);
+    assert!(status_before.status.success(), "{}", stderr(&status_before));
+    let human_before = stdout(&status_before);
+    assert!(human_before.contains("Skill: missing"), "{human_before}");
+    assert!(
+        human_before.contains("Scratch defaults: not set"),
+        "{human_before}"
+    );
+
+    // `scratch new --label X` works with single volume and infers project from cwd.
+    let workdir = fixture.temp.folder("my-app").unwrap();
+    let created = fixture
+        .barge(&["--json", "scratch", "new", "--label", "smoke"])
+        .current_dir(&workdir)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", stderr(&created));
+    let created_doc = parse_document(&created);
+    assert_eq!(created_doc["data"]["volume_name"], "Builds");
+    assert_eq!(created_doc["data"]["area_key"], "scratch/my-app");
+
+    // Register a second volume (absent RAM) and configure `scratch defaults`.
+    let absent_ram = fixture.temp.child("ram-disk");
+    assert!(fixture
+        .run(&[
+            "volume",
+            "add-ram",
+            "--name",
+            "RAM",
+            "--size",
+            "1GiB",
+            "--mount",
+            absent_ram.to_str().unwrap(),
+        ])
+        .status
+        .success());
+    let set_def = fixture.json(&[
+        "scratch",
+        "defaults",
+        "--volume",
+        "RAM",
+        "--fallback",
+        "Builds",
+        "--ttl",
+        "12h",
+    ]);
+    assert!(set_def.status.success(), "{}", stderr(&set_def));
+    let set_doc = parse_document(&set_def);
+    assert_eq!(set_doc["schema"], "barge.scratch-defaults/1");
+    assert_eq!(set_doc["data"]["defaults"]["volume"], "RAM");
+    assert_eq!(set_doc["data"]["defaults"]["fallback"], "Builds");
+    assert_eq!(set_doc["data"]["defaults"]["ttl_s"], 12 * 3600);
+
+    // Install skill into fixture.home; `--check` exits 0; status shows configured defaults and stops noting missing skill.
+    assert_eq!(
+        fixture.run(&["skill", "install", "--check"]).status.code(),
+        Some(1)
+    );
+    let install = fixture.json(&["skill", "install"]);
+    assert!(install.status.success(), "{}", stderr(&install));
+    assert_eq!(parse_document(&install)["schema"], "barge.skill/1");
+    assert_eq!(
+        fixture.json(&["skill", "install", "--check"]).status.code(),
+        Some(0)
+    );
+
+    let status_after = fixture.run(&["status"]);
+    let human_after = stdout(&status_after);
+    assert!(
+        human_after.contains("Scratch defaults: volume RAM, fallback Builds, ttl 12h"),
+        "{human_after}"
+    );
+    assert!(!human_after.contains("Skill: missing"), "{human_after}");
+
+    // Uninstall removes Barge's skill files and returns `--check` to exit 1.
+    let uninstall = fixture.json(&["skill", "uninstall"]);
+    assert!(uninstall.status.success(), "{}", stderr(&uninstall));
+    assert_eq!(parse_document(&uninstall)["data"]["action"], "uninstalled");
+    assert_eq!(
+        fixture.run(&["skill", "install", "--check"]).status.code(),
+        Some(1)
     );
 }

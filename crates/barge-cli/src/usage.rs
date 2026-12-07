@@ -60,11 +60,17 @@ const AREAS: &[Area] = &[
             Command::new("root pin", "<namespace>/<area> <id> [--reason TEXT]", "protect a root from pruning"),
             Command::new("root unpin", "<namespace>/<area> <id>", "remove a root's pin"),
             Command::new("root evict", "<namespace>/<area> <id>", "move a root to trash and delete it"),
-            Command::new("scratch new", "--volume V --project P --label L [options]", "create an expiring scratch directory").forms(&[
-                "--volume V [--fallback V] --project P --label L [--ttl DUR]",
+            Command::new("scratch new", "--label L [options]", "create an expiring scratch directory (default TTL 24h)").forms(&[
+                "--label L [--project P] [--volume V [--fallback V]] [--ttl DUR]",
             ]),
+            Command::new("scratch done", "<path|id> [--volume V] [--project P]", "delete a finished scratch directory"),
             Command::new("scratch sweep", "--volume V [--project P]", "delete expired idle scratch roots"),
-            Command::new("maintain", "[--dry-run] [--budget DUR]", "sweep expired scratch and leftover area trash"),
+            Command::new("scratch defaults", "[options]", "show or set account scratch defaults").forms(&[
+                "[--volume V | --clear-volume] [--fallback V | --clear-fallback] [--ttl DUR | --clear-ttl]",
+            ]),
+            Command::new("skill install", "[--check] [--dry-run]", "install or check the global Barge agent skill"),
+            Command::new("skill uninstall", "[--dry-run]", "remove the Barge-owned global agent skill"),
+            Command::new("maintain", "[--dry-run] [--budget DUR]", "sweep expired scratch, stragglers and leftover area trash"),
             Command::new("maintain install", "[--dry-run]", "install the scheduled housekeeping timer"),
             Command::new("maintain uninstall", "[--dry-run]", "remove the scheduled housekeeping timer"),
             Command::new("prune", "--volume V [--dry-run]", "evict idle roots to meet space policy"),
@@ -84,7 +90,7 @@ const AREAS: &[Area] = &[
             ]),
             Command::new("survey", "<volume> [--bytes]", "classify top-level items and optionally walk them for sizes"),
             Command::new("doctor", "", "check volume, layout and binding drift"),
-            Command::new("init", "[--project P] [--path DIR] [--check]", "write AGENTS.local.md or check it without writing"),
+            Command::new("init", "[--path DIR] [--check | --remove]", "show migration notice or remove retired AGENTS.local.md"),
         ],
     },
     Area {

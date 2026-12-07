@@ -30,7 +30,9 @@ use crate::error::{Error, Result};
 use crate::hold::Mode;
 
 pub use fake::FakeOs;
-pub(crate) use tree::{measure_tree, Reaped, Removed, Tree, TreeSize};
+pub(crate) use tree::{
+    inspect_straggler, measure_tree, Reaped, Removed, StragglerWalkOutcome, Tree, TreeSize,
+};
 
 /// Coarse memory pressure level reported by the host OS (macOS
 /// `kern.memorystatus_vm_pressure_level`).
@@ -229,6 +231,20 @@ pub(crate) fn open_directory(folder: &Path) -> std::io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(folder)
+}
+
+/// Open a regular file without following a symlink at it.
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(file)
 }
 
 /// Set a directory's mode through its already-open descriptor.

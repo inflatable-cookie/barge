@@ -21,6 +21,7 @@ pub mod doctor;
 pub mod error;
 pub mod extra;
 pub mod hold;
+pub mod init;
 pub mod known_links;
 pub mod layout;
 mod lease_owner;
@@ -32,19 +33,19 @@ mod ram;
 pub mod root;
 pub mod run;
 pub mod scratch;
+pub mod skill;
 pub mod space;
 pub mod state;
 mod tool_steps;
 mod trash;
 pub mod volume;
-pub mod workflow;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use state::StateDir;
 
-pub use area::{Absent, Area, AreaRecord, AreaSpec, AreaStatus, Location};
+pub use area::{Absent, Area, AreaRecord, AreaSpec, AreaStatus, Eviction, Location};
 pub use bindings::{
     Applied, ApplyOptions, Binding, BindingKind, BindingRecord, BindingTarget, Bindings,
     EntryIdentity, EntryKind, LinkPlan, Observed, Prior, RecordedVolume,
@@ -56,11 +57,13 @@ pub use doctor::{
 pub use error::{Error, ErrorKind, Result};
 pub use extra::Extra;
 pub use hold::{Hold, Mode};
+pub use init::{InitCheck, InitReport};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
 pub use maintain::{
-    MaintainCursor, MaintainOptions, MaintainPhase, MaintainReport, MaintainRun,
-    DEFAULT_MAINTAIN_BUDGET,
+    ExcludedStraggler, MaintainConfig, MaintainCursor, MaintainOptions, MaintainPhase,
+    MaintainReport, MaintainRun, StragglerAction, StragglerCandidate, StragglerMode,
+    DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS,
 };
 pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,
@@ -68,7 +71,10 @@ pub use move_plan::{
 pub use os::{FakeOs, Os};
 pub use ram::{RamRegistration, RamSource, RamSpec};
 pub use root::{Listing, Root, RootInfo, Straggler};
-pub use scratch::Scratch;
+pub use scratch::{
+    default_scratch_project, Scratch, ScratchDefaults, DEFAULT_SCRATCH_TTL, SCRATCH_DEFAULTS_SCHEMA,
+};
+pub use skill::{SkillAction, SkillCheck, SkillReport, SkillState, SKILL_CONTENT};
 pub use space::{
     EvictedRoot, KeepReason, KeptRoot, PruneReason, PruneReport, SkippedRoot, Space, SweepReport,
     SweptRoot,
@@ -77,7 +83,6 @@ pub use volume::{
     Availability, Durability, Volume, VolumeRegistration, VolumeRemoval, VolumeSpec, VolumeState,
     VolumeStatus,
 };
-pub use workflow::{BlockState, ExcludeState, InitAction, InitCheck, InitReport, WorkflowBlock};
 
 /// Small helpers for tests: a private temporary directory that removes itself.
 ///

@@ -8,7 +8,7 @@ all follow the same map.
 
 | Area | Holds |
 |---|---|
-| **Storage** | volumes (including RAM), areas, roots, scratch, maintenance, pruning, layout, binds and moves, survey, doctor, init |
+| **Storage** | volumes (including RAM), areas, roots, scratch & defaults, skill, maintenance, pruning, layout, binds and moves, survey, doctor, init |
 | **Machines** | discovery, adding and pairing, clients, wake, sleep, restart, shutdown, presence, operator holds |
 | **Work** | remote runs, display runs, service runs, containers |
 | **Network** | the gateway, its routes, and service forwards |
@@ -34,6 +34,9 @@ One meaning per word:
 - **release:** end a lease on a run, service or container. `hold` is kept
   only for operator holds that stop new run leases on a machine. Cooperative
   root holds are a library term, not a CLI verb.
+- **done:** evict and delete a finished scratch root (`barge scratch done
+  <path|id>`). Kept distinct from `release` so leasing and cooperative holds are
+  never confused with deleting a scratch directory.
 - **Presence** uses states, not holds: `active`, `allow-runs` and `auto`.
 
 Arguments:

@@ -59,6 +59,24 @@ pub(crate) struct TreeSize {
     pub approximate: bool,
 }
 
+/// Outcome of a bounded straggler inspection walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StragglerWalkOutcome {
+    Complete,
+    Symlink,
+    NotFileOrDir,
+    Gone,
+    Incomplete(String),
+}
+
+/// Result of inspecting one straggler candidate without following symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StragglerWalk {
+    pub bytes: u64,
+    pub newest_mtime_ms: u64,
+    pub outcome: StragglerWalkOutcome,
+}
+
 /// What reaping an unmarked, possibly empty folder did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reaped {
@@ -325,6 +343,183 @@ fn remove_child(
 /// not see is reported as an approximate size rather than counted as nothing.
 pub(crate) fn measure_tree(path: &Path) -> TreeSize {
     measure_opened(path, &same_device)
+}
+
+/// Inspect a loose-scratch straggler to find its allocated bytes and newest mtime.
+///
+/// Never follows symlinks and never crosses into another filesystem. Bounded by
+/// `max_entries`, [`MAX_DEPTH`], and `deadline`; if the walk cannot finish, it
+/// returns [`StragglerWalkOutcome::Incomplete`] so the caller skips this entry.
+pub(crate) fn inspect_straggler(
+    path: &Path,
+    max_entries: usize,
+    deadline: std::time::Instant,
+    clock: &dyn crate::clock::Clock,
+) -> StragglerWalk {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return StragglerWalk {
+                bytes: 0,
+                newest_mtime_ms: 0,
+                outcome: StragglerWalkOutcome::Gone,
+            }
+        }
+        Err(source) => {
+            return StragglerWalk {
+                bytes: 0,
+                newest_mtime_ms: 0,
+                outcome: StragglerWalkOutcome::Incomplete(format!("cannot inspect: {source}")),
+            }
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return StragglerWalk {
+            bytes: 0,
+            newest_mtime_ms: 0,
+            outcome: StragglerWalkOutcome::Symlink,
+        };
+    }
+    if metadata.is_file() {
+        return StragglerWalk {
+            bytes: metadata.blocks().saturating_mul(512),
+            newest_mtime_ms: metadata_mtime_ms(&metadata),
+            outcome: StragglerWalkOutcome::Complete,
+        };
+    }
+    if !metadata.is_dir() {
+        return StragglerWalk {
+            bytes: 0,
+            newest_mtime_ms: 0,
+            outcome: StragglerWalkOutcome::NotFileOrDir,
+        };
+    }
+    let directory = match open_directory(path) {
+        Ok(directory) => directory,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return StragglerWalk {
+                bytes: 0,
+                newest_mtime_ms: 0,
+                outcome: StragglerWalkOutcome::Gone,
+            }
+        }
+        Err(source) => {
+            return StragglerWalk {
+                bytes: 0,
+                newest_mtime_ms: 0,
+                outcome: StragglerWalkOutcome::Incomplete(format!("cannot open: {source}")),
+            }
+        }
+    };
+    let root_meta = match directory.metadata() {
+        Ok(meta) => meta,
+        Err(source) => {
+            return StragglerWalk {
+                bytes: 0,
+                newest_mtime_ms: 0,
+                outcome: StragglerWalkOutcome::Incomplete(format!("cannot inspect: {source}")),
+            }
+        }
+    };
+    let mut state = StragglerWalkState {
+        root_device: root_meta.dev(),
+        max_entries,
+        visited: 0,
+        deadline,
+        clock,
+        bytes: 0,
+        newest_mtime_ms: metadata_mtime_ms(&root_meta),
+    };
+    match walk_straggler_dir(&directory, 0, &mut state) {
+        Ok(()) => StragglerWalk {
+            bytes: state.bytes,
+            newest_mtime_ms: state.newest_mtime_ms,
+            outcome: StragglerWalkOutcome::Complete,
+        },
+        Err(reason) => StragglerWalk {
+            bytes: state.bytes,
+            newest_mtime_ms: state.newest_mtime_ms,
+            outcome: StragglerWalkOutcome::Incomplete(reason),
+        },
+    }
+}
+
+struct StragglerWalkState<'a> {
+    root_device: u64,
+    max_entries: usize,
+    visited: usize,
+    deadline: std::time::Instant,
+    clock: &'a dyn crate::clock::Clock,
+    bytes: u64,
+    newest_mtime_ms: u64,
+}
+
+fn walk_straggler_dir(
+    directory: &File,
+    depth: usize,
+    state: &mut StragglerWalkState<'_>,
+) -> std::result::Result<(), String> {
+    if depth >= MAX_DEPTH {
+        return Err("straggler tree exceeds max depth".to_string());
+    }
+    let entries = read_names(directory).map_err(|source| format!("cannot list: {source}"))?;
+    for name in entries {
+        state.visited = state.visited.saturating_add(1);
+        if state.visited > state.max_entries {
+            return Err("straggler walk exceeded entry bound".to_string());
+        }
+        if state.visited.is_multiple_of(256) && state.clock.now_monotonic() >= state.deadline {
+            return Err("straggler walk exceeded time budget".to_string());
+        }
+        let metadata = match stat_at(directory, &name) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(format!("cannot inspect entry: {source}")),
+        };
+        let kind = metadata.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            continue;
+        }
+        if kind != libc::S_IFDIR {
+            state.bytes = state.bytes.saturating_add(allocated_bytes(&metadata));
+            state.newest_mtime_ms = state.newest_mtime_ms.max(stat_mtime_ms(&metadata));
+            continue;
+        }
+        if metadata.st_dev as u64 != state.root_device {
+            return Err("contains another filesystem".to_string());
+        }
+        let nested = match open_at(Some(directory), &name) {
+            Ok(nested) => nested,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(format!("cannot open nested folder: {source}")),
+        };
+        let nested_meta = nested
+            .metadata()
+            .map_err(|source| format!("cannot inspect nested folder: {source}"))?;
+        if nested_meta.dev() != state.root_device {
+            return Err("contains another filesystem".to_string());
+        }
+        state.newest_mtime_ms = state.newest_mtime_ms.max(metadata_mtime_ms(&nested_meta));
+        walk_straggler_dir(&nested, depth + 1, state)?;
+    }
+    Ok(())
+}
+
+fn unix_ms_from_parts(secs: i64, nsec: i64) -> u64 {
+    if secs < 0 {
+        return 0;
+    }
+    let ms = (secs as u64).saturating_mul(1000);
+    let extra = u64::try_from(nsec.max(0)).unwrap_or(0) / 1_000_000;
+    ms.saturating_add(extra)
+}
+
+fn metadata_mtime_ms(metadata: &std::fs::Metadata) -> u64 {
+    unix_ms_from_parts(metadata.mtime(), metadata.mtime_nsec())
+}
+
+fn stat_mtime_ms(status: &libc::stat) -> u64 {
+    unix_ms_from_parts(status.st_mtime, status.st_mtime_nsec)
 }
 
 fn measure_opened(path: &Path, device: DeviceFn<'_>) -> TreeSize {

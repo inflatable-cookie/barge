@@ -39,6 +39,9 @@ interface MaintainRunView {
   reclaimed_entries: number;
   complete: boolean;
   error: string | null;
+  straggler_mode?: "report" | "delete" | null;
+  straggler_count?: number | null;
+  straggler_bytes?: number | null;
 }
 
 interface HousekeepingView {

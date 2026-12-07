@@ -576,43 +576,64 @@ fn binding_nested_records_keep_unknown_fields_through_a_write() {
 }
 
 #[test]
-fn a_workflow_rewrite_keeps_unknown_fields_in_every_part() {
+fn legacy_workflow_bindings_and_scratch_defaults_keep_unknown_fields() {
     let fixture = Fixture::new();
     fixture.register();
-    layout_for(&fixture, Class::Scratch, "scratch");
-    fs::create_dir_all(fixture.base().join("scratch")).unwrap();
     let repository = fixture.temp.folder("repo").unwrap();
-    fixture.barge.init(&repository, None).unwrap();
     let consumer = repository.to_string_lossy().into_owned();
 
+    // Seed a legacy `workflow` binding with extra fields alongside a normal `link` binding,
+    // and verify another write preserves all unknown fields on the legacy workflow record.
     let path = fixture.barge.state_dir().join("bindings.json");
-    let record_of = |document: &Value| -> Value {
-        document["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|record| record["consumer"] == consumer.as_str())
-            .cloned()
-            .unwrap()
-    };
-    let mut document = read_json(&path);
-    let record = record_of(&document);
-    assert_eq!(record["kind"], "workflow");
-    for target in document["bindings"].as_array_mut().unwrap() {
-        target["future_record"] = json!({"by": "barge/9"});
-        target["target"]["future_target"] = json!({"note": "local file"});
-        target["prior"]["future_prior"] = json!({"note": "in place"});
-        target["applied"]["future_applied"] = json!({"actor": "operator"});
-    }
-    write_json(&path, &document);
+    let mut seed = json!({
+        "schema": "barge.bindings/1",
+        "bindings": [{
+            "consumer": consumer,
+            "class": "scratch",
+            "kind": "workflow",
+            "future_record": {"by": "barge/9"},
+            "target": {
+                "kind": "workflow",
+                "repository": repository,
+                "project": "repo",
+                "file": "AGENTS.local.md",
+                "future_target": {"note": "local file"}
+            },
+            "applied": {
+                "value": fixture.base().join("scratch/repo"),
+                "at_unix_ms": 1,
+                "future_applied": {"actor": "operator"}
+            },
+            "prior": {
+                "state": "in_place",
+                "future_prior": {"note": "in place"}
+            }
+        }]
+    });
+    write_json(&path, &seed);
+    let _ = &mut seed;
 
-    // The scratch folder moving changes the value the record holds, so `init`
-    // replaces the record it already has.
-    layout_for(&fixture, Class::Scratch, "scratch2");
-    fixture.barge.init(&repository, None).unwrap();
+    // A second unrelated binding write (`bindings().apply`) preserves the unknown fields on the legacy record.
+    fs::create_dir_all(fixture.base().join("caches/cargo")).unwrap();
+    layout_for(&fixture, Class::Caches, "caches");
+    let link = fixture.temp.child("cargo-link");
+    let binding =
+        barge::Binding::link("cargo", Class::Caches, &link).to(fixture.base().join("caches/cargo"));
+    let plan = fixture.barge.bindings().plan(&binding).unwrap();
+    fixture
+        .barge
+        .bindings()
+        .apply(&binding, &plan, Default::default())
+        .unwrap();
 
     let document = read_json(&path);
-    let record = record_of(&document);
+    let record = document["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["consumer"] == consumer.as_str())
+        .cloned()
+        .unwrap();
     assert_eq!(record["future_record"], json!({"by": "barge/9"}));
     assert_eq!(
         record["target"]["future_target"],
@@ -623,12 +644,22 @@ fn a_workflow_rewrite_keeps_unknown_fields_in_every_part() {
         record["applied"]["future_applied"],
         json!({"actor": "operator"})
     );
-    assert_eq!(
-        record["applied"]["value"],
-        fixture
-            .base()
-            .join("scratch2/repo")
-            .to_string_lossy()
-            .as_ref()
+
+    // Forward compatibility for `scratch-defaults.json`: unknown fields survive updates.
+    let defaults_path = fixture.barge.state_dir().join("scratch-defaults.json");
+    write_json(
+        &defaults_path,
+        &json!({
+            "schema": "barge.scratch-defaults/1",
+            "volume": "Builds",
+            "ttl_s": 3600,
+            "future_flag": {"enabled": true}
+        }),
     );
+    let mut loaded = fixture.barge.scratch_defaults().unwrap().unwrap();
+    loaded.ttl_s = Some(7200);
+    fixture.barge.set_scratch_defaults(loaded).unwrap();
+    let updated = read_json(&defaults_path);
+    assert_eq!(updated["ttl_s"], 7200);
+    assert_eq!(updated["future_flag"], json!({"enabled": true}));
 }
