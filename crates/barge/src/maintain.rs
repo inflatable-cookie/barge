@@ -411,18 +411,6 @@ pub(crate) fn maintain(
         .unwrap_or_else(|| core.clock.now_monotonic() + Duration::from_secs(3600));
     let watchdog_deadline = deadline + options.watchdog_grace;
 
-    // Mark the run as live so status can show a stuck run while it still holds
-    // the maintenance lock. Cleared when the run records its result.
-    if !options.dry_run {
-        core.state.write_maintain_state(&MaintainState {
-            schema: MAINTAIN_STATE_SCHEMA.to_string(),
-            last_run: previous.and_then(|state| state.last_run),
-            cursor: resume_cursor.clone(),
-            running_since_unix_ms: Some(started_unix_ms),
-            extra: state_extra.clone(),
-        })?;
-    }
-
     let progress = Arc::new(WatchdogProgress::default());
     let expired = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
@@ -462,14 +450,37 @@ pub(crate) fn maintain(
     let _lock = if options.dry_run {
         None
     } else {
-        match core.state.try_maintain_lock()? {
-            Some(lock) => Some(lock),
-            None => {
+        match core.state.try_maintain_lock() {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
                 stop_watchdog(watchdog.take());
                 return Err(Error::refused("maintenance is already running"));
             }
+            Err(error) => {
+                // The watchdog's only sender must not drop here: a
+                // disconnected channel reads as expiry and would record a
+                // budget run plus exit instead of returning this error.
+                stop_watchdog(watchdog.take());
+                return Err(error);
+            }
         }
     };
+    // Mark the run as live only once the lock is held, so a competing
+    // invocation that loses the race never publishes a marker. Cleared when
+    // the run records its result; the atomic publish keeps the previous
+    // record intact if this write fails.
+    if !options.dry_run {
+        if let Err(error) = core.state.write_maintain_state(&MaintainState {
+            schema: MAINTAIN_STATE_SCHEMA.to_string(),
+            last_run: previous.and_then(|state| state.last_run),
+            cursor: resume_cursor.clone(),
+            running_since_unix_ms: Some(started_unix_ms),
+            extra: state_extra.clone(),
+        }) {
+            stop_watchdog(watchdog.take());
+            return Err(error);
+        }
+    }
 
     let mut pass = MaintainPass {
         bounded: BoundedSweep::new(deadline, &*core.clock, progress),

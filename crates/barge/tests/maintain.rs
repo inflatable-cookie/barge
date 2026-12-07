@@ -875,6 +875,99 @@ fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
 }
 
 #[test]
+fn maintain_lock_loser_leaves_active_run_state_alone() {
+    let temp = TempDir::new("maintain-lock-loser").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    // Hold the first pass at its start, with maintain.lock held. The probe is
+    // installed on the pass thread because probes are thread-local.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let first = barge.clone();
+    let handle = std::thread::spawn(move || {
+        barge::testing::set_maintain_probe(Some(Box::new(move || {
+            let _ = release_rx.recv();
+        })));
+        first.maintain(MaintainOptions::new())
+    });
+
+    // Wait until the active run publishes its live marker.
+    let state_file = state.join("maintain.json");
+    let started = std::time::Instant::now();
+    loop {
+        let body = fs::read_to_string(&state_file).unwrap_or_default();
+        if body.contains("\"running_since_unix_ms\"") {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "active run did not publish its live marker"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // A competing invocation loses the lock and must not touch the state file.
+    let before = fs::read(&state_file).unwrap();
+    let err = barge.maintain(MaintainOptions::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.to_string().contains("already running"), "{err}");
+    assert_eq!(fs::read(&state_file).unwrap(), before);
+
+    // Release the active run; it completes and clears its marker.
+    drop(release_tx);
+    let report = handle.join().unwrap().unwrap();
+    assert!(report.complete);
+    let after = fs::read_to_string(&state_file).unwrap();
+    assert!(!after.contains("\"running_since_unix_ms\""));
+    assert!(!barge.maintain_locked().unwrap());
+    barge::testing::set_maintain_probe(None);
+}
+
+#[test]
+fn maintain_lock_open_failure_returns_without_watchdog_action() {
+    let temp = TempDir::new("maintain-lock-unopenable").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    // A directory at the lock path makes opening it fail, so the run is
+    // refused before any watchdog can act. The exit is disarmed so a
+    // regression fails this test instead of killing the test runner.
+    fs::create_dir(state.join("maintain.lock")).unwrap();
+    let err = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_millis(50))
+                .watchdog_grace(Duration::from_millis(100))
+                .watchdog_exit(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
+
+    // Past the grace period, no watchdog wrote a budget record.
+    std::thread::sleep(Duration::from_millis(500));
+    let body = fs::read_to_string(state.join("maintain.json")).unwrap_or_default();
+    assert!(
+        !body.contains("\"budget_exceeded\""),
+        "watchdog acted after the lock failure: {body}"
+    );
+    assert!(barge.last_maintain().unwrap().is_none());
+}
+
+#[test]
 fn maintain_watchdog_covers_finalization() {
     let temp = TempDir::new("maintain-watchdog-finalize").unwrap();
     let mount = temp.folder("stash").unwrap();
