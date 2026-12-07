@@ -43,6 +43,12 @@ impl Os for Platform {
             return Err(Error::refused("RAM attach unavailable"));
         }
         fs::create_dir(mount).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(mount, fs::Permissions::from_mode(0o775)).unwrap();
+        let directory = crate::os::open_directory(mount)
+            .map_err(|error| Error::io("cannot open new RAM volume", mount, &error))?;
+        crate::os::set_directory_mode(&directory, 0o755)
+            .map_err(|error| Error::io("cannot set new RAM volume permissions", mount, &error))?;
         self.os.add_volume(mount, Some(RAM_UUID), GIB);
         self.creates.fetch_add(1, Ordering::Relaxed);
         write_marker(mount, id, RAM_UUID)
@@ -253,6 +259,21 @@ fn creates_lazily_reuses_and_recreates_after_loss() {
     assert_eq!(on_ram.area().volume().name(), "RAM");
     assert_ne!(first.id, next.id);
     assert_eq!(fixture.os.creates.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn managed_ram_mount_root_is_created_with_mode_0755() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let _ = fixture.preferred("repo").unwrap();
+
+    let mode = fs::metadata(&fixture.ram.spec().mount)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755);
 }
 
 #[test]
