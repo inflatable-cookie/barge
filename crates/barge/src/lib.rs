@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use state::StateDir;
 
-pub use area::{Absent, Area, AreaRecord, AreaSpec, AreaStatus, Location};
+pub use area::{Absent, Area, AreaRecord, AreaSpec, AreaStatus, Eviction, Location};
 pub use bindings::{
     Applied, ApplyOptions, Binding, BindingKind, BindingRecord, BindingTarget, Bindings,
     EntryIdentity, EntryKind, LinkPlan, Observed, Prior, RecordedVolume,
@@ -59,8 +59,9 @@ pub use hold::{Hold, Mode};
 pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
 pub use maintain::{
-    MaintainCursor, MaintainOptions, MaintainPhase, MaintainReport, MaintainRun,
-    DEFAULT_MAINTAIN_BUDGET,
+    ExcludedStraggler, MaintainConfig, MaintainCursor, MaintainOptions, MaintainPhase,
+    MaintainReport, MaintainRun, StragglerAction, StragglerCandidate, StragglerMode,
+    DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS,
 };
 pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,
@@ -68,7 +69,7 @@ pub use move_plan::{
 pub use os::{FakeOs, Os};
 pub use ram::{RamRegistration, RamSource, RamSpec};
 pub use root::{Listing, Root, RootInfo, Straggler};
-pub use scratch::Scratch;
+pub use scratch::{Scratch, DEFAULT_SCRATCH_TTL};
 pub use space::{
     EvictedRoot, KeepReason, KeptRoot, PruneReason, PruneReport, SkippedRoot, Space, SweepReport,
     SweptRoot,

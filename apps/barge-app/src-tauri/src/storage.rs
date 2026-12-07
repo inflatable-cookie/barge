@@ -1,6 +1,6 @@
 //! Read-only storage projection for the app renderer and menu bar.
 
-use barge::{AreaStatus, Availability, Barge, Durability, RamSource, VolumeState};
+use barge::{AreaStatus, Availability, Barge, Durability, RamSource, StragglerMode, VolumeState};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,6 +115,9 @@ pub struct MaintainRunView {
     pub reclaimed_entries: usize,
     pub complete: bool,
     pub error: Option<String>,
+    pub straggler_mode: Option<StragglerMode>,
+    pub straggler_count: Option<usize>,
+    pub straggler_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -213,6 +216,9 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
                 reclaimed_entries: run.reclaimed_entries,
                 complete: run.complete,
                 error: run.error,
+                straggler_mode: run.straggler_mode,
+                straggler_count: run.straggler_count,
+                straggler_bytes: run.straggler_bytes,
             }),
             error: None,
         },

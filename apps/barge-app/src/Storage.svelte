@@ -393,6 +393,13 @@
       {#if housekeepingRun.reclaimed_entries > 0}
         ({countLabel(housekeepingRun.reclaimed_entries, "entry", "entries")})
       {/if}
+      {#if housekeepingRun.straggler_count}
+        · {countLabel(housekeepingRun.straggler_count, "straggler")} (<span
+          class="tabular"
+          >{formatBytes(housekeepingRun.straggler_bytes ?? 0)}</span
+        >{#if housekeepingRun.straggler_mode === "report"}
+          {" · report-only"}{/if})
+      {/if}
       {#if !housekeepingRun.complete}
         · Paused at time limit
       {/if}

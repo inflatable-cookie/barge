@@ -1,15 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::fs;
+use std::fs::{self, FileTimes};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use barge::testing::TempDir;
 use barge::{
-    Absent, AreaSpec, Barge, Class, Clock, ErrorKind, FakeOs, MaintainOptions, ManualClock, Mode,
-    Os, Placement, RamRegistration, VolumeRegistration,
+    Absent, AreaSpec, Barge, Class, Clock, ErrorKind, FakeOs, MaintainConfig, MaintainOptions,
+    ManualClock, Mode, Os, Placement, RamRegistration, StragglerAction, StragglerMode,
+    VolumeRegistration,
 };
 
 const GIB: u64 = 1 << 30;
@@ -477,4 +479,292 @@ fn maintain_isolates_area_errors_without_starving_later_areas() {
     assert!(!recorded.complete);
     assert!(recorded.error.is_some());
     assert_eq!(recorded.reclaimed_entries, 1);
+}
+
+fn set_mtime(path: &Path, unix_ms: u64) {
+    let ts = UNIX_EPOCH + Duration::from_millis(unix_ms);
+    let file = fs::File::open(path).unwrap();
+    file.set_times(FileTimes::new().set_modified(ts)).unwrap();
+}
+
+fn setup_straggler_fixture(
+    name: &str,
+    now_ms: u64,
+) -> (TempDir, PathBuf, PathBuf, Arc<ManualClock>, Barge) {
+    let temp = TempDir::new(name).unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 50 * GIB));
+    let clock = Arc::new(ManualClock::new(now_ms));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+    barge
+        .set_layout(
+            Class::Scratch,
+            Placement {
+                volume: "Stash".into(),
+                path: "scratch".into(),
+                absent: Absent::Fail,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    fs::create_dir_all(mount.join("scratch")).unwrap();
+    (temp, mount, state, clock, barge)
+}
+
+#[test]
+fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_delete() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let two_days_ms = 2 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-stragglers", now_ms);
+
+    // Default config is report-only, 7-day grace, empty exclude.
+    let defaults = barge.maintain_config().unwrap();
+    assert_eq!(defaults.straggler_mode, StragglerMode::Report);
+    assert_eq!(defaults.straggler_grace_s, 7 * 24 * 60 * 60);
+    assert!(defaults.straggler_exclude.is_empty());
+
+    // Declared scratch area with:
+    // - an unexpired Barge root (must stay)
+    // - an old straggler dir (8 days old -> candidate)
+    // - an old straggler dir whose nested child is fresh (2 days old -> within grace)
+    // - a top-level symlink (ignored)
+    // - an old straggler dir containing a symlink to an external fresh folder (symlink ignored)
+    // - a held straggler dir (flock held -> kept)
+    let scratch = barge.scratch("Stash", "barge").unwrap();
+    let owned_root = scratch.create("owned", Duration::from_secs(3600)).unwrap();
+    let area_dir = mount.join("scratch/barge");
+
+    let old_dir = area_dir.join("loose-old");
+    fs::create_dir(&old_dir).unwrap();
+    let old_file = old_dir.join("dump.bin");
+    fs::write(&old_file, vec![b'a'; 4096]).unwrap();
+    set_mtime(&old_file, now_ms - eight_days_ms);
+    set_mtime(&old_dir, now_ms - eight_days_ms);
+
+    let active_tree = area_dir.join("loose-active");
+    fs::create_dir(&active_tree).unwrap();
+    let active_child = active_tree.join("fresh.log");
+    fs::write(&active_child, b"recent").unwrap();
+    set_mtime(&active_child, now_ms - two_days_ms);
+    set_mtime(&active_tree, now_ms - eight_days_ms);
+
+    let outside = mount.join("outside-target");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("important.txt"), b"keep").unwrap();
+    let top_link = area_dir.join("top-link");
+    symlink(&outside, &top_link).unwrap();
+
+    let with_inner_link = area_dir.join("with-inner-link");
+    fs::create_dir(&with_inner_link).unwrap();
+    let inner_file = with_inner_link.join("old.txt");
+    fs::write(&inner_file, vec![b'b'; 2048]).unwrap();
+    symlink(&outside, with_inner_link.join("escape-link")).unwrap();
+    set_mtime(&inner_file, now_ms - eight_days_ms);
+    set_mtime(&with_inner_link, now_ms - eight_days_ms);
+
+    let held_dir = area_dir.join("held-straggler");
+    fs::create_dir(&held_dir).unwrap();
+    let held_file = held_dir.join("in-use.bin");
+    fs::write(&held_file, vec![b'c'; 1024]).unwrap();
+    set_mtime(&held_file, now_ms - eight_days_ms);
+    set_mtime(&held_dir, now_ms - eight_days_ms);
+    let _hold_guard = barge::testing::hold_path_exclusive(&held_dir).unwrap();
+
+    // Non-scratch area unmarked folder must never be touched or reported as scratch straggler.
+    let builds_area = barge.area(AreaSpec::new("oxide", "pool", "Stash")).unwrap();
+    let _builds_seed = builds_area.create_root("slot").unwrap();
+    let non_scratch_unmarked = mount.join("oxide/pool/manual");
+    fs::create_dir_all(&non_scratch_unmarked).unwrap();
+    fs::write(non_scratch_unmarked.join("keep.bin"), b"keep").unwrap();
+    set_mtime(
+        &non_scratch_unmarked.join("keep.bin"),
+        now_ms - eight_days_ms,
+    );
+    set_mtime(&non_scratch_unmarked, now_ms - eight_days_ms);
+
+    // 1. Report mode (default): candidates reported, nothing deleted, status records count & bytes.
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert_eq!(report.straggler_mode, StragglerMode::Report);
+    assert_eq!(report.reclaimed_entries, 0);
+    assert_eq!(report.stragglers.len(), 2, "{:?}", report.stragglers);
+    assert!(report
+        .stragglers
+        .iter()
+        .all(|s| s.action == StragglerAction::Reported));
+    assert!(report.stragglers.iter().any(|s| s.path == old_dir));
+    assert!(report.stragglers.iter().any(|s| s.path == with_inner_link));
+    assert!(!report.stragglers.iter().any(|s| s.path == active_tree));
+    assert!(old_dir.exists());
+    assert!(with_inner_link.exists());
+    assert!(top_link.is_symlink());
+    assert!(outside.join("important.txt").exists());
+    assert!(report
+        .kept
+        .iter()
+        .any(|k| k.path == top_link && k.reason.contains("symbolic link")));
+    assert!(report
+        .kept
+        .iter()
+        .any(|k| k.path == held_dir && k.reason == "held"));
+
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert_eq!(last.straggler_mode, Some(StragglerMode::Report));
+    assert_eq!(last.straggler_count, Some(2));
+    assert!(last.straggler_bytes.unwrap() > 0);
+
+    // 2. Bounded walk: with a tiny entry limit, a multi-entry straggler is skipped
+    // without blocking other entries.
+    let bounded_report = barge
+        .maintain_with_straggler_limit(MaintainOptions::new().dry_run(true), 1)
+        .unwrap();
+    assert!(bounded_report
+        .kept
+        .iter()
+        .any(|k| k.path == with_inner_link && k.reason.contains("bound")));
+
+    // 3. Grace = 0 disables straggler sweep completely.
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 0,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+    let off_report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(off_report.stragglers.is_empty());
+    assert!(old_dir.exists());
+
+    // 4. Delete mode + dry-run lists `WouldDelete` without removing files.
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+    let dry_delete = barge
+        .maintain(MaintainOptions::new().dry_run(true))
+        .unwrap();
+    assert_eq!(dry_delete.straggler_mode, StragglerMode::Delete);
+    assert_eq!(dry_delete.stragglers.len(), 2);
+    assert!(dry_delete
+        .stragglers
+        .iter()
+        .all(|s| s.action == StragglerAction::WouldDelete));
+    assert!(old_dir.exists());
+
+    // 5. Live delete mode removes old_dir and with_inner_link through area trash,
+    // preserves owned root, active_tree, held_dir, symlinks, outside target, and non-scratch.
+    let live_delete = barge.maintain(MaintainOptions::new()).unwrap();
+    assert_eq!(live_delete.stragglers.len(), 2);
+    assert!(live_delete
+        .stragglers
+        .iter()
+        .all(|s| s.action == StragglerAction::Deleted));
+    assert_eq!(live_delete.reclaimed_entries, 2);
+    assert!(live_delete.reclaimed_bytes > 0);
+    assert!(!old_dir.exists());
+    assert!(!with_inner_link.exists());
+    assert!(owned_root.path.exists());
+    assert!(active_tree.exists());
+    assert!(held_dir.exists());
+    assert!(top_link.is_symlink());
+    assert!(outside.join("important.txt").exists());
+    assert!(non_scratch_unmarked.join("keep.bin").exists());
+
+    let after_last = barge.last_maintain().unwrap().unwrap();
+    assert_eq!(after_last.straggler_mode, Some(StragglerMode::Delete));
+    assert_eq!(after_last.straggler_count, Some(0));
+    assert_eq!(after_last.straggler_bytes, Some(0));
+}
+
+#[test]
+fn maintain_straggler_exclusions_protect_claimed_subfolders_in_delete_mode() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, state, _clock, barge) =
+        setup_straggler_fixture("maintain-straggler-exclude", now_ms);
+
+    // Nucleus owns scratch/nucleus/r (undeclared area), plus an old loose dir in scratch/nucleus,
+    // plus an old top-level loose folder directly under scratch/.
+    let nucleus_r = mount.join("scratch/nucleus/r/run-1");
+    fs::create_dir_all(&nucleus_r).unwrap();
+    let nucleus_r_file = nucleus_r.join("evidence.log");
+    fs::write(&nucleus_r_file, b"keep-me").unwrap();
+    set_mtime(&nucleus_r_file, now_ms - eight_days_ms);
+    set_mtime(&nucleus_r, now_ms - eight_days_ms);
+    set_mtime(&mount.join("scratch/nucleus/r"), now_ms - eight_days_ms);
+
+    let nucleus_junk = mount.join("scratch/nucleus/orphan-dir");
+    fs::create_dir_all(&nucleus_junk).unwrap();
+    let junk_file = nucleus_junk.join("junk.bin");
+    fs::write(&junk_file, vec![b'x'; 2048]).unwrap();
+    set_mtime(&junk_file, now_ms - eight_days_ms);
+    set_mtime(&nucleus_junk, now_ms - eight_days_ms);
+
+    let top_loose = mount.join("scratch/praxis-tmp-123");
+    fs::create_dir_all(&top_loose).unwrap();
+    let top_file = top_loose.join("tmp.bin");
+    fs::write(&top_file, vec![b'y'; 1024]).unwrap();
+    set_mtime(&top_file, now_ms - eight_days_ms);
+    set_mtime(&top_loose, now_ms - eight_days_ms);
+
+    // Also a declared scratch area with a claimed subfolder `effigy/keep`.
+    let effigy_scratch = barge.scratch("Stash", "effigy").unwrap();
+    let _effigy_root = effigy_scratch
+        .create("run", Duration::from_secs(3600))
+        .unwrap();
+    let effigy_keep = mount.join("scratch/effigy/keep");
+    fs::create_dir_all(&effigy_keep).unwrap();
+    let effigy_keep_file = effigy_keep.join("saved.txt");
+    fs::write(&effigy_keep_file, b"claimed").unwrap();
+    set_mtime(&effigy_keep_file, now_ms - eight_days_ms);
+    set_mtime(&effigy_keep, now_ms - eight_days_ms);
+
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec!["nucleus/r".into(), "effigy/keep".into()],
+        })
+        .unwrap();
+
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert_eq!(report.excluded.len(), 2, "{:?}", report.excluded);
+    assert!(report
+        .excluded
+        .iter()
+        .any(|e| e.path == mount.join("scratch/nucleus/r") && e.rule == "nucleus/r"));
+    assert!(report
+        .excluded
+        .iter()
+        .any(|e| e.path == effigy_keep && e.rule == "effigy/keep"));
+    assert_eq!(report.stragglers.len(), 2, "{:?}", report.stragglers);
+    assert!(!nucleus_junk.exists());
+    assert!(!top_loose.exists());
+    assert!(nucleus_r_file.exists(), "nucleus/r must never be swept");
+    assert!(effigy_keep_file.exists(), "effigy/keep must never be swept");
+
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert_eq!(last.stragglers_excluded, Some(2));
+
+    // Unknown config fields are refused so typos never silently drop exclusions.
+    fs::write(
+        state.join("maintain-config.json"),
+        r#"{"straggler_excludes": ["nucleus/r"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        barge.maintain_config().unwrap_err().kind(),
+        ErrorKind::UnknownState
+    );
 }

@@ -129,8 +129,8 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 Account state lives in `~/Library/Application Support/barge/` on macOS
 (`$XDG_STATE_HOME/barge/` on Linux; `BARGE_STATE_DIR` overrides both):
 `volumes.json`, `areas/<namespace>.<area>.json`, `layout.json`, `bindings.json`,
-`machines.json` ([machines](machines.md#registry-state)) and `maintain.json`
-([resources](resources.md#housekeeping)). Writes take the
+`machines.json` ([machines](machines.md#registry-state)), `maintain.json` and
+`maintain-config.json` ([resources](resources.md#housekeeping)). Writes take the
 one `lock` file there and publish by atomic rename. Every shared file reads a
 field it does not know by ignoring it and keeps it for the next write; the
 [consumption contract](contracts/consumption.md#forward-compatibility) owns that
@@ -223,7 +223,9 @@ barge.sweep_trash("Builds")?;
 let run = barge.scratch("Builds", "effigy")?.create("test-run", ttl)?;
 let (scratch, run) = barge.scratch_preferred(&["RAM", "Stash"], "effigy", "test-run", ttl)?;
 scratch.area().volume().name();                 // selected volume
+barge.scratch_done(&run.id, None, None)?;       // evict a finished scratch root by path or id
 barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
+barge.maintain_config()?;                       // straggler mode, grace and exclusions
 barge.maintain(MaintainOptions::default())?;      // bounded pass over every volume
 barge.last_maintain()?;                           // last recorded housekeeping run
 ```
@@ -446,6 +448,15 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 `barge help <area>` for one area or `barge <command> --help` for a command's
 arguments. `barge --version` prints the installed version. Renamed commands
 and options retain their previous spellings as hidden aliases.
+
+Scratch commands default `--ttl` on `barge scratch new` to 24 hours (`24h`),
+resolve `--volume` from the `scratch` class layout when omitted, and clean up a
+finished root through `barge scratch done <path|id>` via the area eviction path
+(respecting cooperative holds and pins). `barge maintain` sweeps expired idle
+scratch, leftover area trash, and loose-scratch stragglers in registered
+`scratch` class folders according to `maintain-config.json` (`straggler_mode`
+defaults to `report`, grace defaults to 7 days with `0` disabling the sweep,
+and `straggler_exclude` lists paths relative to a scratch class folder).
 
 `--json` prints one document with a top-level `schema` field
 (`barge.<kind>/<n>`); consumers check it and refuse unknown versions. Every

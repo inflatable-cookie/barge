@@ -1,0 +1,1 @@
+Default `barge scratch new` to a 24h TTL, add `barge scratch done`, rewrite `AGENTS.local.md` around expiring roots, and add bounded loose-scratch straggler reporting and expiry (defaulting to report-only with configurable grace and exclusions) to `barge maintain` and `barge status`.

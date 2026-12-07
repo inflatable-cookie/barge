@@ -1360,8 +1360,9 @@ fn init_checks_and_doctor_report_the_local_scratch_file() {
         text.contains("barge scratch new --volume Builds --project repo"),
         "{text}"
     );
+    assert!(text.contains("barge scratch done <path>"), "{text}");
     assert!(
-        text.contains("Never write scratch to a home folder or a drive root"),
+        text.contains("Never create folders directly in the scratch directory"),
         "{text}"
     );
     assert!(
@@ -1650,4 +1651,105 @@ fn help_uses_the_four_product_areas_and_hides_legacy_spellings() {
         parse_document(&fixture.json(&["--version"]))["data"]["version"],
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[test]
+fn scratch_new_defaults_to_24h_ttl_and_scratch_done_respects_holds() {
+    let fixture = Fixture::new();
+    assert!(register(&fixture).status.success());
+    assert!(fixture
+        .run(&["layout", "set", "scratch", "--volume", "Builds", "--path", "scratch",])
+        .status
+        .success());
+
+    // `scratch new` without --volume or --ttl resolves the layout volume and defaults to 24h.
+    let created = fixture.json(&["scratch", "new", "--project", "demo", "--label", "run"]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let doc = parse_document(&created);
+    assert_eq!(doc["data"]["volume_name"], "Builds");
+    let created_ms = doc["data"]["root"]["created_unix_ms"].as_u64().unwrap();
+    let expires_ms = doc["data"]["root"]["expires_unix_ms"].as_u64().unwrap();
+    let ttl_ms = expires_ms.saturating_sub(created_ms);
+    assert!(
+        (86_390_000..=86_400_000).contains(&ttl_ms),
+        "expected ~24h default TTL, got {ttl_ms}ms"
+    );
+    let root_path = PathBuf::from(doc["data"]["root"]["path"].as_str().unwrap());
+    let root_id = doc["data"]["root"]["id"].as_str().unwrap().to_string();
+    assert!(root_path.is_dir());
+
+    // `scratch done` respects holds via the area eviction path.
+    let lock_path = root_path
+        .parent()
+        .unwrap()
+        .join(".barge")
+        .join("locks")
+        .join(format!("{root_id}.lock"));
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let hold = barge::testing::hold_path_exclusive(&lock_path).unwrap();
+    let held_done = fixture.run(&["scratch", "done", root_path.to_str().unwrap()]);
+    assert_eq!(held_done.status.code(), Some(1), "{}", stderr(&held_done));
+    assert!(
+        stderr(&held_done).contains("held"),
+        "{}",
+        stderr(&held_done)
+    );
+    assert!(root_path.exists());
+    drop(hold);
+
+    // Once released, `scratch done <path>` deletes it via area trash.
+    let done = fixture.json(&["scratch", "done", root_path.to_str().unwrap()]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    let done_doc = parse_document(&done);
+    assert_eq!(done_doc["schema"], "barge.root-evicted/1");
+    assert_eq!(done_doc["data"]["action"], "evicted");
+    assert!(!root_path.exists());
+
+    // `scratch done <id>` also works by root ID.
+    let second = fixture.json(&["scratch", "new", "--project", "demo", "--label", "byid"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let second_doc = parse_document(&second);
+    let second_id = second_doc["data"]["root"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_path = PathBuf::from(second_doc["data"]["root"]["path"].as_str().unwrap());
+    let done_by_id = fixture.run(&["scratch", "done", &second_id]);
+    assert!(done_by_id.status.success(), "{}", stderr(&done_by_id));
+    assert!(!second_path.exists());
+
+    // Non-scratch area roots are refused by `scratch done`.
+    assert!(fixture
+        .run(&[
+            "area",
+            "declare",
+            "--namespace",
+            "oxide",
+            "--name",
+            "pool",
+            "--volume",
+            "Builds",
+        ])
+        .status
+        .success());
+    let pool_root = fixture.mount.join("oxide/pool/slot-1122334455667788");
+    std::fs::create_dir_all(&pool_root).unwrap();
+    std::fs::write(
+        pool_root.join(".barge-root.json"),
+        r#"{"schema":"barge.root/1","area":"oxide/pool","id":"1122334455667788","label":"slot","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    let non_scratch = fixture.run(&["scratch", "done", pool_root.to_str().unwrap()]);
+    assert_eq!(
+        non_scratch.status.code(),
+        Some(1),
+        "{}",
+        stderr(&non_scratch)
+    );
+    assert!(
+        stderr(&non_scratch).contains("not a scratch area"),
+        "{}",
+        stderr(&non_scratch)
+    );
+    assert!(pool_root.exists());
 }

@@ -3,7 +3,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use barge::{Barge, MaintainRun, Result};
+use barge::{Barge, MaintainRun, Result, StragglerMode};
 use barge_machine::{MachineLink, PowerState, Registry, ServicePhase, State};
 use serde_json::{json, Value};
 
@@ -116,6 +116,9 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         println!("  RAM: not configured");
     }
     println!("{}", housekeeping_line(now_unix_ms(), &maintain));
+    if let Some(line) = straggler_line(&maintain) {
+        println!("{line}");
+    }
     println!("  Doctor: run barge doctor");
     println!("  Details: barge volume list");
     println!("Machines");
@@ -216,6 +219,27 @@ fn housekeeping_line(now_ms: u64, maintain: &Result<Option<MaintainRun>>) -> Str
         }
         Err(error) => format!("  Housekeeping: unavailable ({error})"),
     }
+}
+
+fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
+    let Ok(Some(run)) = maintain else {
+        return None;
+    };
+    let count = run.straggler_count?;
+    let bytes = run.straggler_bytes.unwrap_or(0);
+    let noun = if count == 1 {
+        "straggler"
+    } else {
+        "stragglers"
+    };
+    let mode = match run.straggler_mode {
+        Some(StragglerMode::Report) if count > 0 => " (report-only)",
+        _ => "",
+    };
+    Some(format!(
+        "  Stragglers: {count} {noun} ({}){mode}",
+        format_size(bytes)
+    ))
 }
 
 fn print_list(label: &str, values: &Value, error: &Value, field: &str) {

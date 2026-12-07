@@ -189,9 +189,10 @@ impl Barge {
             });
         }
         let mut bindings = Vec::new();
+        let ram_volume = self.ram_scratch_volume()?;
         for record in self.bindings().list()? {
-            let binding =
-                binding_report(&layout, &facts, &record).unwrap_or_else(|error| BindingReport {
+            let binding = binding_report(&layout, &facts, ram_volume.as_deref(), &record)
+                .unwrap_or_else(|error| BindingReport {
                     consumer: record.consumer.clone(),
                     class: record.class,
                     kind: record.kind,
@@ -261,6 +262,7 @@ impl Barge {
 fn binding_report(
     layout: &Layout,
     facts: &BTreeMap<String, Facts>,
+    ram_volume: Option<&str>,
     record: &BindingRecord,
 ) -> Result<BindingReport> {
     #[cfg(test)]
@@ -290,7 +292,7 @@ fn binding_report(
         }));
     };
     if record.kind == BindingKind::Workflow {
-        return Ok(report(workflow_state(layout, volume, record)?));
+        return Ok(report(workflow_state(layout, volume, ram_volume, record)?));
     }
     match &volume.state {
         VolumeState::Present => {}
@@ -370,7 +372,12 @@ fn changed_identity(record: &BindingRecord, volume: &Facts) -> Option<BindingSta
 
 /// What a recorded scratch file is now. Unlike a link, it renders while the
 /// volume is away: the file names a location, not a mounted path.
-fn workflow_state(layout: &Layout, volume: &Facts, record: &BindingRecord) -> Result<BindingState> {
+fn workflow_state(
+    layout: &Layout,
+    volume: &Facts,
+    ram_volume: Option<&str>,
+    record: &BindingRecord,
+) -> Result<BindingState> {
     let BindingTarget::Workflow {
         repository,
         project,
@@ -394,7 +401,7 @@ fn workflow_state(layout: &Layout, volume: &Facts, record: &BindingRecord) -> Re
             ),
         });
     }
-    let rendered = match workflow::render(layout, &volume.base, project) {
+    let rendered = match workflow::render(layout, &volume.base, project, ram_volume) {
         Ok(rendered) => rendered,
         Err(error) => {
             return Ok(BindingState::Unavailable {

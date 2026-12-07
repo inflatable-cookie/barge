@@ -74,8 +74,10 @@ Strict parsing stays where strictness is a safety property:
   it was installed with, and a mistyped config key must be refused by name.
 - The `barge.gateway.import/1` input document, which is an operator's reviewed
   input rather than reader state.
-- `maintain.json` (and `maintain/installation.json`), which only Barge itself
-  reads and writes for housekeeping history, resume cursors and timer setup.
+- `maintain.json` (and `maintain/installation.json`), plus `maintain-config.json`
+  for straggler-sweep mode, grace period and exclusions, which only Barge itself
+  reads and writes. `maintain-config.json` is strictly parsed so a mistyped key
+  is refused by name rather than silently disabling exclusions.
 
 Non-Rust consumers use the CLI's `barge.<kind>/<n>` JSON documents. The
 document schema name and integer version identify the contract; consumers must
@@ -156,7 +158,7 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.areas/1` | `areas: [area-status]` | area list |
 | `barge.roots/1` | `area_key: string`, `bytes_included: bool`, `roots: [listed-root]`, `stragglers: [straggler]` | root list |
 | `barge.root-action/1` | `area_key: string`, `id: string`, `action: string` | root pin, root unpin |
-| `barge.root-evicted/1` | `action: string`, `eviction: eviction` | root evict |
+| `barge.root-evicted/1` | `action: string`, `eviction: eviction` | root evict, scratch done |
 | `barge.prune/1` | `prune: prune-report` | prune |
 | `barge.scratch/1` | `area_key: string`, `root: root`, `volume_name: string` | scratch new |
 | `barge.sweep/1` | `sweep: sweep-report` | scratch sweep |
@@ -392,8 +394,10 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `swept-root` | `path: string`, `bytes: int` |
 | `skipped-root` | `path: string`, `reason: string` |
 | `sweep-report` | `deleted: [swept-root]`, `kept: [skipped-root]` |
-| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]` |
-| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string` |
+| `maintain-report` | `dry_run: bool`, `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `resumed: bool`, `deleted: [swept-root]`, `kept: [skipped-root]`, `straggler_mode?: string`, `stragglers?: [straggler-candidate]`, `excluded?: [excluded-straggler]` |
+| `straggler-candidate` | `path: string`, `bytes: int`, `age_s: int`, `action: string` |
+| `excluded-straggler` | `path: string`, `rule: string` |
+| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `stragglers_excluded?: int` |
 | `housekeeping-status` | `last_run: maintain-run?`, `error: string?` |
 | `layout` | `schema: string`, `classes: {*: placement}` |
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |

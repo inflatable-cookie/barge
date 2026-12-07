@@ -62,3 +62,25 @@ impl Drop for TempDir {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+/// Acquire an exclusive advisory lock on a directory or lock file for testing holds.
+pub fn hold_path_exclusive(path: &Path) -> crate::Result<fs::File> {
+    let file = if path.is_dir() {
+        crate::os::open_directory(path)
+    } else {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+    .map_err(|source| crate::Error::io("open", path, &source))?;
+    if !crate::os::flock(&file, crate::Mode::Exclusive, false)? {
+        return Err(crate::Error::refused(format!(
+            "{} is already locked",
+            path.display()
+        )));
+    }
+    Ok(file)
+}

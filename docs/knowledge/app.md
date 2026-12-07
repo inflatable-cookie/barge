@@ -270,8 +270,11 @@ The Details dialog shows a configured host stop command and idle interval. When 
   - **Doctor (built):** the count opens the structured findings when action
     is needed. The overview loads independently of the doctor check.
   - **Housekeeping (built):** a quiet line at the bottom of Storage shows the
-    last `barge maintain` run time and reclaimed space, or turns into a
-    prominent alert banner when the last run failed or its state is unreadable.
+    last `barge maintain` run time, reclaimed space, and straggler count and
+    size when present, or turns into a prominent alert banner when the last run
+    failed or its state is unreadable.
+  - **Scratch cleanup stays CLI-only:** `barge scratch done <path|id>` is
+    called by agents and shell runs when finishing a scratch root.
   - **Layout (planned):** each class, its volume and folder, and whether the two
     layout copies agree.
   - **Bindings (planned):** each binding with its doctor state (ok, drifted with

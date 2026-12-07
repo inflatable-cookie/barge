@@ -66,6 +66,25 @@ The six resource classes:
 | `vms` | kept | the tool | Colima disks, Tart's home, Parallels VMs |
 | `archives` | kept | the operator | archives and old projects |
 
+### Scratch and expiry
+
+Every `barge scratch new` root expires automatically. When `--ttl` is omitted,
+the CLI defaults to **24 hours** (`86400s`), so forgotten roots are reclaimed on
+schedule. When `--volume` is omitted, `scratch new` resolves the volume from the
+`scratch` class in `layout.json`.
+
+When a caller finishes early, `barge scratch done <path|id>` deletes the root
+through the area eviction path, respecting cooperative holds and pins. Barge
+uses `done` rather than `release` because [surface](contracts/surface.md#wording)
+reserves `release` for ending a lease on a run, service or container, and
+storage library terminology uses "release" for dropping a cooperative `flock`
+hold.
+
+`barge init` writes `AGENTS.local.md` telling agents to request roots via
+`barge scratch new`, never create folders directly in the scratch directory, and
+delete finished roots with `barge scratch done <path>` (including the
+`--volume RAM --fallback <drive>` option whenever a RAM volume is registered).
+
 ### RAM-backed scratch
 
 Register a RAM volume alongside the disk volumes with `volume add-ram`.
@@ -92,21 +111,49 @@ to sweep either location directly.
 
 `barge maintain` runs one idempotent pass over every registered volume (including
 an attached RAM volume, without mounting an absent one). It sweeps expired idle
-scratch roots and reaps leftover entries in Barge area `.trash/` folders,
-respecting holds, pins and ownership markers identically to `scratch sweep` and
-`evict`. It never deletes inside folders owned by other tools.
+scratch roots, checks loose-scratch stragglers inside registered `scratch` class
+folders, and reaps leftover entries in Barge area `.trash/` folders, respecting
+holds, pins and ownership markers identically to `scratch sweep` and `evict`. It
+never follows symlinks and never deletes inside folders outside Barge's
+registered `scratch` class folders.
+
+**Loose-scratch expiry (straggler sweep)** (Tom, 2026-12-06): inside Barge's
+`scratch` class folders, top-level entries (and entries under project folders)
+that are not Barge-owned roots are stragglers. An entry is eligible once its
+newest entry `mtime` (measured by a bounded no-follow walk; entries whose walk
+cannot finish are skipped for that pass, and symlinks and held entries are
+skipped) is older than the configured grace period:
+
+- **Configuration (`maintain-config.json` in account state):** strictly parsed,
+  optional file with `schema: "barge.maintain-config/1"`, `straggler_mode`
+  (`"report"` or `"delete"`), `straggler_grace_s` (seconds; default **7 days**,
+  `604800`, with `0` disabling the straggler sweep), and `straggler_exclude`
+  (array of relative paths under a scratch class folder, default `[]`).
+- **Default report-only mode:** Barge ships with `straggler_mode: "report"` so
+  `barge maintain` logs candidates and records their count and bytes in
+  `maintain.json` without moving or deleting them until the operator switches
+  `straggler_mode` to `"delete"`. In `"delete"` mode (when not `--dry-run`),
+  expired stragglers are renamed into area `.trash/` and deleted there.
+- **Claiming an excluded subfolder:** a tool that owns its own subfolder under
+  the `scratch` class claims it by adding its path relative to the scratch class
+  folder (for example `"nucleus/r"` for `scratch/nucleus/r`) to
+  `straggler_exclude` in `maintain-config.json`. Excluded paths are never swept
+  even in `"delete"` mode and are listed under `excluded` in the maintain report.
+- **Visibility:** `barge status` (Storage section) and the app's Storage view
+  show the straggler count and total size from the last maintain run.
 
 To avoid stalling interactive builds or walking unbounded trees, `maintain`
 lowers disk I/O priority (`setiopolicy_np` `IOPOL_THROTTLE` on macOS, `ioprio`
 on Linux) and bounds each run in time (default 5 minutes, override with
 `--budget`). When a pass hits its time bound, it saves a cursor in
 `maintain.json` and resumes from that point on the next run. Each real run
-records its finish time, reclaimed bytes and entries, completion flag and any
-failure in `maintain.json` — a Barge-only state file outside the shared files.
-`barge status` shows one Housekeeping line in Storage, and the app's Storage
+records its finish time, reclaimed bytes and entries, completion flag, straggler
+mode/count/bytes, and any failure in `maintain.json` — a Barge-only state file
+outside the shared files.
+`barge status` shows Housekeeping and Stragglers lines in Storage, and the app's Storage
 view shows a quiet line that turns prominent only on failure. `--dry-run`
-previews what would be reclaimed without deleting anything, mounting RAM, or
-recording a run.
+previews what would be reclaimed and lists straggler candidates without deleting
+anything, mounting RAM, or recording a run.
 
 Operators opt into hourly background runs once with `barge maintain install`
 and remove them with `barge maintain uninstall`; upgrades never install timers
@@ -259,11 +306,14 @@ block names paths on one machine, so it is written locally and never committed,
 since it would not work for anyone else checking out the code):
 
 - a repository's scratch file is `AGENTS.local.md`, rendered from the account
-  layout: the project's scratch folder under the scratch class, how to get a
-  fresh scratch root with `barge scratch new`, and the rule never to write
-  scratch to a home folder or a drive root. Worktrees are not mentioned until
-  that class has a binding. `init` owns the whole file, with no markers, so a
-  stale copy is replaced by atomic rename;
+  layout: the project's scratch folder under the scratch class, the imperative
+  rule to get an expiring scratch root with `barge scratch new` (default TTL
+  24h, plus the `--volume RAM --fallback <drive>` option when a RAM volume is
+  registered), never to create folders directly in the scratch directory, a home
+  folder or a drive root, and to clean up finished roots with
+  `barge scratch done <path>`. Worktrees are not mentioned until that class has a
+  binding. `init` owns the whole file, with no markers, so a stale copy is
+  replaced by atomic rename;
 - `init` adds `/AGENTS.local.md` to the repository's `info/exclude` once. The
   Git directory comes from `git rev-parse --git-common-dir`, so a linked
   worktree's entry lands in the main repository. Barge never touches

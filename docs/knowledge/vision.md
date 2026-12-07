@@ -109,14 +109,18 @@ remain independent. See [architecture](architecture.md#boundary-with-effigy).
   [consumption](contracts/consumption.md#forward-compatibility) and
   [resources](resources.md#ram-backed-scratch).
 
-- **Scheduled storage housekeeping** (Tom, 2026-12-06). "Trash clearance needs
-  to be made systemic, not just when we feel like it." `barge maintain` runs one
-  bounded, idempotent pass over every registered volume at low I/O priority to
-  sweep expired idle scratch roots and reap leftover area trash, resuming on
-  the next run after its time bound. The operator installs the per-user timer
-  once (`barge maintain install`), never automatically on upgrade. Barge only
-  deletes inside Barge-owned scratch roots and area trash, never other tools'
-  folders. See [resources](resources.md#housekeeping).
+- **Scheduled storage housekeeping and scratch hygiene** (Tom, 2026-12-06).
+  "Trash clearance needs to be made systemic, not just when we feel like it."
+  `barge maintain` runs one bounded, idempotent pass over every registered
+  volume at low I/O priority to sweep expired idle scratch roots, detect or
+  expire untouched loose-scratch stragglers inside registered `scratch` class
+  folders (defaulting to report-only mode with a 7-day grace period and explicit
+  per-account exclusions), and reap leftover area trash, resuming on the next run
+  after its time bound. `barge scratch new` defaults to a 24-hour TTL and
+  `barge scratch done` cleans up finished roots. The operator installs the
+  per-user timer once (`barge maintain install`), never automatically on upgrade.
+  Barge only deletes inside Barge-owned scratch folders and area trash, never
+  other tools' folders. See [resources](resources.md#housekeeping).
 
 ## Authority
 

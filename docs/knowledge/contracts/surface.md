@@ -34,6 +34,9 @@ One meaning per word:
 - **release:** end a lease on a run, service or container. `hold` is kept
   only for operator holds that stop new run leases on a machine. Cooperative
   root holds are a library term, not a CLI verb.
+- **done:** evict and delete a finished scratch root (`barge scratch done
+  <path|id>`). Kept distinct from `release` so leasing and cooperative holds are
+  never confused with deleting a scratch directory.
 - **Presence** uses states, not holds: `active`, `allow-runs` and `auto`.
 
 Arguments:
