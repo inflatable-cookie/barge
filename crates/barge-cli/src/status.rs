@@ -70,6 +70,11 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         Err(error) => (None, Some(error.to_string())),
     };
     let maintain = barge.last_maintain();
+    let scheduled_budget_s = barge
+        .maintain_config()
+        .ok()
+        .and_then(|config| config.budget_s)
+        .filter(|budget_s| *budget_s != barge::DEFAULT_MAINTAIN_BUDGET.as_secs());
     let running_since = barge
         .maintain_state()
         .map(|state| state.and_then(|state| state.running_since_unix_ms))
@@ -84,10 +89,12 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
             Ok(last_run) => json!({
                 "last_run": last_run.map(documented_maintain_run),
                 "error": null,
+                "scheduled_budget_s": scheduled_budget_s,
             }),
             Err(error) => json!({
                 "last_run": null,
                 "error": error.to_string(),
+                "scheduled_budget_s": scheduled_budget_s,
             }),
         };
         let defaults_json = match scratch_defaults {
@@ -156,7 +163,13 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     }
     println!(
         "{}",
-        housekeeping_line(now_unix_ms(), &maintain, running_since, maintain_locked)
+        housekeeping_line(
+            now_unix_ms(),
+            &maintain,
+            running_since,
+            maintain_locked,
+            scheduled_budget_s,
+        )
     );
     if let Some(line) = straggler_line(&maintain) {
         println!("{line}");
@@ -255,24 +268,28 @@ fn housekeeping_line(
     maintain: &Result<Option<MaintainRun>>,
     running_since: Option<u64>,
     locked: bool,
+    scheduled_budget_s: Option<u64>,
 ) -> String {
+    let budget_prefix = scheduled_budget_s.map_or_else(String::new, |budget_s| {
+        format!("scheduled budget {}, ", budget_text(budget_s))
+    });
     if locked {
         return match running_since {
             Some(started) => format!(
-                "  Housekeeping: running for {}",
+                "  Housekeeping: {budget_prefix}running for {}",
                 elapsed_text(now_ms.saturating_sub(started))
             ),
-            None => "  Housekeeping: running".to_string(),
+            None => format!("  Housekeeping: {budget_prefix}running"),
         };
     }
     if let Some(started) = running_since {
         return format!(
-            "  Housekeeping: last run incomplete (interrupted {})",
+            "  Housekeeping: {budget_prefix}last run incomplete (interrupted {})",
             age_text(now_ms, started)
         );
     }
     match maintain {
-        Ok(None) => "  Housekeeping: not yet run".to_string(),
+        Ok(None) => format!("  Housekeeping: {budget_prefix}not yet run"),
         Ok(Some(run)) => {
             let age = age_text(now_ms, run.finished_unix_ms);
             let size = format_size(run.reclaimed_bytes);
@@ -283,26 +300,26 @@ fn housekeeping_line(
             };
             if run.budget_exceeded {
                 return format!(
-                    "  Housekeeping: last run incomplete (budget), reclaimed {size} in {} {noun}{}",
+                    "  Housekeeping: {budget_prefix}last run incomplete (budget), reclaimed {size} in {} {noun}{}",
                     run.reclaimed_entries,
                     usage_note(run),
                 );
             }
             if let Some(error) = &run.error {
                 format!(
-                    "  Housekeeping: failed {age} ({error}); reclaimed {size} in {} {noun}{}",
+                    "  Housekeeping: {budget_prefix}failed {age} ({error}); reclaimed {size} in {} {noun}{}",
                     run.reclaimed_entries,
                     usage_note(run),
                 )
             } else if run.complete {
                 format!(
-                    "  Housekeeping: {age}, reclaimed {size} in {} {noun}{}",
+                    "  Housekeeping: {budget_prefix}{age}, reclaimed {size} in {} {noun}{}",
                     run.reclaimed_entries,
                     usage_note(run),
                 )
             } else {
                 format!(
-                    "  Housekeeping: {age}, reclaimed {size} in {} {noun} (paused at time limit){}",
+                    "  Housekeeping: {budget_prefix}{age}, reclaimed {size} in {} {noun} (paused at time limit){}",
                     run.reclaimed_entries,
                     usage_note(run),
                 )
@@ -319,6 +336,14 @@ fn usage_note(run: &MaintainRun) -> String {
         format!(" (usage {}s)", duration_ms / 1_000)
     } else {
         String::new()
+    }
+}
+
+fn budget_text(budget_s: u64) -> String {
+    if budget_s.is_multiple_of(60) {
+        format!("{} min", budget_s / 60)
+    } else {
+        format!("{budget_s} s")
     }
 }
 
@@ -555,41 +580,48 @@ mod tests {
     #[test]
     fn housekeeping_line_names_running_budget_and_interrupted_runs() {
         let paused = Ok(Some(maintain_run(false, false, None)));
-        assert!(housekeeping_line(1_002_000, &paused, None, false).contains("paused at time limit"));
+        assert!(housekeeping_line(1_002_000, &paused, None, false, None)
+            .contains("paused at time limit"));
+        assert!(
+            housekeeping_line(1_002_000, &paused, None, false, Some(1800))
+                .contains("scheduled budget 30 min")
+        );
+        assert!(housekeeping_line(1_002_000, &paused, None, false, Some(90))
+            .contains("scheduled budget 90 s"));
 
         let budgeted = Ok(Some(maintain_run(false, true, None)));
         assert_eq!(
-            housekeeping_line(1_002_000, &budgeted, None, false),
+            housekeeping_line(1_002_000, &budgeted, None, false, None),
             "  Housekeeping: last run incomplete (budget), reclaimed 10 B in 1 entry"
         );
 
         let mut skipped_run = maintain_run(true, false, None);
         skipped_run.usage_skipped = true;
         assert!(
-            housekeeping_line(1_002_000, &Ok(Some(skipped_run)), None, false)
+            housekeeping_line(1_002_000, &Ok(Some(skipped_run)), None, false, None)
                 .ends_with("(usage skipped)")
         );
 
         let mut measured_run = maintain_run(true, false, None);
         measured_run.usage_duration_ms = Some(2_500);
         assert!(
-            housekeeping_line(1_002_000, &Ok(Some(measured_run)), None, false)
+            housekeeping_line(1_002_000, &Ok(Some(measured_run)), None, false, None)
                 .ends_with("(usage 2s)")
         );
 
         let failed = Ok(Some(maintain_run(false, false, Some("boom"))));
-        assert!(housekeeping_line(1_002_000, &failed, None, false).contains("failed"));
+        assert!(housekeeping_line(1_002_000, &failed, None, false, None).contains("failed"));
 
         assert_eq!(
-            housekeeping_line(2_000_000, &paused, Some(1_000_000), true),
+            housekeeping_line(2_000_000, &paused, Some(1_000_000), true, None),
             "  Housekeeping: running for 16 min"
         );
         assert_eq!(
-            housekeeping_line(2_000_000, &paused, None, true),
+            housekeeping_line(2_000_000, &paused, None, true, None),
             "  Housekeeping: running"
         );
         assert!(
-            housekeeping_line(2_000_000, &paused, Some(1_000_000), false)
+            housekeeping_line(2_000_000, &paused, Some(1_000_000), false, None)
                 .contains("incomplete (interrupted")
         );
     }

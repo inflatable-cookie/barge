@@ -1,4 +1,9 @@
-use barge::{Barge, MaintainOptions, MaintainReport, Result, StragglerAction, StragglerInspection};
+use std::time::Duration;
+
+use barge::{
+    Barge, MaintainConfig, MaintainOptions, MaintainReport, Result, StragglerAction,
+    StragglerInspection,
+};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, positive_duration, Options};
@@ -17,17 +22,18 @@ pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<()> {
     let options = Options::parse(arguments, &["budget"], &["dry-run"])?;
     expect_no_positionals(&options)?;
     let dry_run = options.flag("dry-run");
-    let budget = options
+    let budget_override = options
         .get("budget")
         .map(|text| positive_duration("budget", &text))
-        .transpose()?
-        .unwrap_or(barge::DEFAULT_MAINTAIN_BUDGET);
+        .transpose()?;
 
     let barge = if dry_run {
         Barge::open_read_only()?
     } else {
         Barge::open()?
     };
+    let config = barge.maintain_config()?;
+    let budget = selected_budget(&config, budget_override)?;
     let report = barge.maintain(MaintainOptions::new().dry_run(dry_run).budget(budget))?;
     if json {
         document("barge.maintain/1", vec![("maintain", json!(report))])?;
@@ -35,6 +41,27 @@ pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<()> {
         print_maintain(&report);
     }
     Ok(())
+}
+
+fn selected_budget(config: &MaintainConfig, override_budget: Option<Duration>) -> Result<Duration> {
+    let budget = override_budget
+        .or_else(|| config.budget_s.map(Duration::from_secs))
+        .unwrap_or(barge::DEFAULT_MAINTAIN_BUDGET);
+    if budget.is_zero() {
+        return Err(barge::Error::usage("maintain budget must be positive"));
+    }
+    if budget > barge::MAX_MAINTAIN_BUDGET {
+        let field = if override_budget.is_some() {
+            "--budget"
+        } else {
+            "budget_s"
+        };
+        return Err(barge::Error::usage(format!(
+            "{field} must not exceed {} seconds (50 minutes)",
+            barge::MAX_MAINTAIN_BUDGET.as_secs()
+        )));
+    }
+    Ok(budget)
 }
 
 fn print_maintain(report: &MaintainReport) {
@@ -165,5 +192,50 @@ fn print_maintain(report: &MaintainReport) {
     }
     if report.skill_refreshed {
         println!("refreshed global barge skill");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::selected_budget;
+    use barge::MaintainConfig;
+
+    #[test]
+    fn configured_budget_applies_and_flag_overrides_it() {
+        let config = MaintainConfig {
+            budget_s: Some(900),
+            ..MaintainConfig::default()
+        };
+        assert_eq!(
+            selected_budget(&config, None).unwrap(),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            selected_budget(&config, Some(Duration::from_secs(60))).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            selected_budget(&MaintainConfig::default(), None).unwrap(),
+            barge::DEFAULT_MAINTAIN_BUDGET
+        );
+    }
+
+    #[test]
+    fn refuses_budgets_that_can_overlap_the_hourly_schedule() {
+        let config = MaintainConfig {
+            budget_s: Some(barge::MAX_MAINTAIN_BUDGET.as_secs() + 1),
+            ..MaintainConfig::default()
+        };
+        let error = selected_budget(&config, None).unwrap_err();
+        assert!(error.to_string().contains("budget_s"));
+
+        let error = selected_budget(
+            &MaintainConfig::default(),
+            Some(barge::MAX_MAINTAIN_BUDGET + Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--budget"));
     }
 }

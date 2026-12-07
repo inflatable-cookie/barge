@@ -67,6 +67,7 @@ pub use maintain::{
     MaintainReport, MaintainRun, MaintainState, StragglerAction, StragglerCandidate,
     StragglerDecision, StragglerDisposition, StragglerInspection, StragglerMode,
     DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS, MAINTAIN_WATCHDOG_GRACE,
+    MAX_MAINTAIN_BUDGET,
 };
 pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,

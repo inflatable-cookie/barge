@@ -71,7 +71,7 @@ const AREAS: &[Area] = &[
             ]),
             Command::new("skill install", "[--check] [--dry-run]", "install or check the global Barge agent skill"),
             Command::new("skill uninstall", "[--dry-run]", "remove the Barge-owned global agent skill"),
-            Command::new("maintain", "[--dry-run] [--budget DUR]", "sweep expired scratch, stragglers and leftover area trash"),
+            Command::new("maintain", "[--dry-run] [--budget DUR]", "sweep expired scratch, stragglers and leftover area trash (budget from config or --budget)"),
             Command::new("maintain install", "[--dry-run]", "install the scheduled housekeeping timer"),
             Command::new("maintain uninstall", "[--dry-run]", "remove the scheduled housekeeping timer"),
             Command::new("prune", "--volume V [--dry-run]", "evict idle roots to meet space policy"),

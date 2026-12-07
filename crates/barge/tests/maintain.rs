@@ -325,7 +325,7 @@ fn maintain_pauses_at_time_bound_and_resumes_next_run() {
 }
 
 #[test]
-fn maintain_pauses_and_resumes_mid_trash_and_rejects_zero_budget() {
+fn maintain_pauses_and_resumes_mid_trash_and_rejects_out_of_range_budgets() {
     let temp = TempDir::new("maintain-trash-resume").unwrap();
     let mount = temp.folder("stash").unwrap();
     let state = temp.folder("state").unwrap();
@@ -340,6 +340,15 @@ fn maintain_pauses_and_resumes_mid_trash_and_rejects_zero_budget() {
     assert_eq!(
         barge
             .maintain(MaintainOptions::new().budget(Duration::ZERO))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Usage
+    );
+    assert_eq!(
+        barge
+            .maintain(
+                MaintainOptions::new().budget(barge::MAX_MAINTAIN_BUDGET + Duration::from_secs(1))
+            )
             .unwrap_err()
             .kind(),
         ErrorKind::Usage
@@ -636,6 +645,7 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
 
     // Default config is report-only, 7-day grace, empty exclude.
     let defaults = barge.maintain_config().unwrap();
+    assert_eq!(defaults.budget_s, None);
     assert_eq!(defaults.straggler_mode, StragglerMode::Report);
     assert_eq!(defaults.straggler_grace_s, 7 * 24 * 60 * 60);
     assert!(defaults.straggler_exclude.is_empty());
@@ -746,6 +756,7 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
     barge
         .set_maintain_config(&MaintainConfig {
             schema: None,
+            budget_s: None,
             straggler_mode: StragglerMode::Delete,
             straggler_grace_s: 0,
             straggler_exclude: vec![],
@@ -759,6 +770,7 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
     barge
         .set_maintain_config(&MaintainConfig {
             schema: None,
+            budget_s: None,
             straggler_mode: StragglerMode::Delete,
             straggler_grace_s: 7 * 24 * 60 * 60,
             straggler_exclude: vec![],
@@ -802,6 +814,31 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
 }
 
 #[test]
+fn maintain_config_accepts_a_budget_and_rejects_out_of_range_values() {
+    let (_temp, _mount, state, _clock, barge) =
+        setup_straggler_fixture("maintain-config-budget", 10_000_000_000);
+    let config_path = state.join("maintain-config.json");
+
+    fs::write(
+        &config_path,
+        r#"{"straggler_mode":"report","straggler_grace_s":60,"straggler_exclude":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(barge.maintain_config().unwrap().budget_s, None);
+
+    fs::write(&config_path, r#"{"budget_s":1800}"#).unwrap();
+    assert_eq!(barge.maintain_config().unwrap().budget_s, Some(1800));
+
+    for budget_s in [0, barge::MAX_MAINTAIN_BUDGET.as_secs() + 1] {
+        fs::write(&config_path, format!(r#"{{"budget_s":{budget_s}}}"#)).unwrap();
+        let error = barge.maintain_config().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownState);
+        assert!(error.to_string().contains("budget_s"), "{error}");
+        assert!(error.to_string().contains("50 minutes"), "{error}");
+    }
+}
+
+#[test]
 fn maintain_samples_large_stragglers_and_records_pending_walks() {
     let now_ms = 10_000_000_000_u64;
     let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
@@ -813,6 +850,7 @@ fn maintain_samples_large_stragglers_and_records_pending_walks() {
     barge
         .set_maintain_config(&MaintainConfig {
             schema: None,
+            budget_s: None,
             straggler_mode: StragglerMode::Delete,
             straggler_grace_s: 7 * 24 * 60 * 60,
             straggler_exclude: vec![],
@@ -1015,6 +1053,7 @@ fn maintain_straggler_exclusions_protect_claimed_subfolders_in_delete_mode() {
     barge
         .set_maintain_config(&MaintainConfig {
             schema: None,
+            budget_s: None,
             straggler_mode: StragglerMode::Delete,
             straggler_grace_s: 7 * 24 * 60 * 60,
             straggler_exclude: vec!["nucleus/r".into(), "effigy/keep".into()],
@@ -1073,6 +1112,7 @@ fn maintain_straggler_glob_exclusions_protect_matching_paths() {
     barge
         .set_maintain_config(&MaintainConfig {
             schema: None,
+            budget_s: None,
             straggler_mode: StragglerMode::Delete,
             straggler_grace_s: 7 * 24 * 60 * 60,
             straggler_exclude: vec!["nucleus/keep-*".into(), "*/pinned".into()],
