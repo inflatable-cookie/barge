@@ -290,6 +290,9 @@ fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
     let Ok(Some(run)) = maintain else {
         return None;
     };
+    if run.straggler_scan_incomplete && run.straggler_count.is_none() {
+        return Some("  Stragglers: scan incomplete (paused)".to_string());
+    }
     let count = run.straggler_count?;
     let bytes = run.straggler_bytes.unwrap_or(0);
     let size = if run.straggler_bytes_approximate {
@@ -311,6 +314,16 @@ fn straggler_line(maintain: &Result<Option<MaintainRun>>) -> Option<String> {
         1 => ", 1 unfinished walk".to_string(),
         pending => format!(", {pending} unfinished walks"),
     };
+    if run.straggler_scan_incomplete {
+        let cause = if run.error.is_some() {
+            "interrupted"
+        } else {
+            "paused"
+        };
+        return Some(format!(
+            "  Stragglers: scan incomplete ({cause}); {count} {noun} found so far ({size}{pending}){mode}"
+        ));
+    }
     Some(format!(
         "  Stragglers: {count} {noun} ({size}{pending}){mode}"
     ))
@@ -495,6 +508,7 @@ mod tests {
             straggler_bytes: None,
             straggler_bytes_approximate: false,
             straggler_pending_count: 0,
+            straggler_scan_incomplete: false,
             stragglers_excluded: None,
             extra: Default::default(),
         }
@@ -539,6 +553,47 @@ mod tests {
         assert_eq!(
             straggler_line(&Ok(Some(run))).as_deref(),
             Some("  Stragglers: 1 straggler (at least 512 B, 1 unfinished walk)")
+        );
+    }
+
+    #[test]
+    fn straggler_line_names_an_incomplete_scan() {
+        let mut paused = maintain_run(false, false, None);
+        paused.straggler_count = Some(0);
+        paused.straggler_bytes = Some(0);
+        paused.straggler_scan_incomplete = true;
+        assert_eq!(
+            straggler_line(&Ok(Some(paused))).as_deref(),
+            Some("  Stragglers: scan incomplete (paused); 0 stragglers found so far (0 B)")
+        );
+
+        let mut partial = maintain_run(false, false, None);
+        partial.straggler_count = Some(2);
+        partial.straggler_bytes = Some(2048);
+        partial.straggler_bytes_approximate = true;
+        partial.straggler_mode = Some(StragglerMode::Report);
+        partial.straggler_scan_incomplete = true;
+        assert_eq!(
+            straggler_line(&Ok(Some(partial))).as_deref(),
+            Some(
+                "  Stragglers: scan incomplete (paused); 2 stragglers found so far (at least 2.0 KiB) (report-only)"
+            )
+        );
+
+        let mut failed = maintain_run(false, false, Some("boom"));
+        failed.straggler_count = Some(1);
+        failed.straggler_bytes = Some(512);
+        failed.straggler_scan_incomplete = true;
+        assert_eq!(
+            straggler_line(&Ok(Some(failed))).as_deref(),
+            Some("  Stragglers: scan incomplete (interrupted); 1 straggler found so far (512 B)")
+        );
+
+        let mut stopped = maintain_run(false, true, None);
+        stopped.straggler_scan_incomplete = true;
+        assert_eq!(
+            straggler_line(&Ok(Some(stopped))).as_deref(),
+            Some("  Stragglers: scan incomplete (paused)")
         );
     }
 

@@ -198,7 +198,11 @@ are checked before an age walk. An entry is eligible once its newest sampled
   `straggler_exclude` in `maintain-config.json`. Excluded paths are never swept
   even in `"delete"` mode and are listed under `excluded` in the maintain report.
 - **Visibility:** `barge status` (Storage section) and the app's Storage view
-  show the straggler count and total size from the last maintain run.
+  show the straggler count and total size from the last maintain run. When a
+  pass pauses before finishing its straggler scan, `maintain.json` records
+  `straggler_scan_incomplete: true` and `barge status` shows
+  "Stragglers: scan incomplete (paused); N found so far" instead of
+  presenting the partial count as final.
 
 To avoid stalling interactive builds or walking unbounded trees, `maintain`
 runs at utility disk I/O priority (`setiopolicy_np` `IOPOL_UTILITY` on macOS,

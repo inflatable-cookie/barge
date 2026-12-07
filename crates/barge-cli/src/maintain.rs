@@ -145,12 +145,23 @@ fn print_maintain(report: &MaintainReport) {
         } else {
             "stragglers"
         };
+        let scan = match (report.straggler_scan_incomplete, report.dry_run) {
+            (true, true) => " (partial scan)",
+            (true, false) => " (partial scan; will resume)",
+            (false, _) => "",
+        };
         println!(
-            "found {} {straggler_noun} ({}) ({} mode)",
+            "found {} {straggler_noun} ({}) ({} mode){scan}",
             reported.len(),
             total_size,
             report.straggler_mode.as_str()
         );
+    } else if report.straggler_scan_incomplete {
+        if report.dry_run {
+            println!("straggler scan incomplete (paused)");
+        } else {
+            println!("straggler scan incomplete (paused); will resume");
+        }
     }
     if report.skill_refreshed {
         println!("refreshed global barge skill");

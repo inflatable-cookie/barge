@@ -1,0 +1,1 @@
+Record `straggler_scan_incomplete` in `maintain.json` when a pass pauses before finishing its straggler scan, and show "Stragglers: scan incomplete (paused); N found so far" in `barge status` instead of presenting the partial count as final.

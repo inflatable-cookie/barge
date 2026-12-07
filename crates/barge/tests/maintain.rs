@@ -685,6 +685,7 @@ fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_d
 
     let after_last = barge.last_maintain().unwrap().unwrap();
     assert_eq!(after_last.straggler_mode, Some(StragglerMode::Delete));
+    assert!(!after_last.straggler_scan_incomplete);
     assert_eq!(after_last.straggler_count, Some(0));
     assert_eq!(after_last.straggler_bytes, Some(0));
 }
@@ -811,10 +812,12 @@ fn maintain_samples_large_stragglers_and_records_pending_walks() {
         )
         .unwrap();
     assert!(!paused.complete);
+    assert!(paused.straggler_scan_incomplete);
     assert!(paused.stragglers.iter().any(|candidate| {
         candidate.path == pending_tree && candidate.action == StragglerAction::Pending
     }));
     let last = pending_barge.last_maintain().unwrap().unwrap();
+    assert!(last.straggler_scan_incomplete);
     assert_eq!(last.straggler_count, Some(1));
     assert!(last.straggler_bytes.unwrap() > 0);
     assert!(last.straggler_bytes_approximate);
@@ -995,6 +998,7 @@ fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
     assert!(!recorded.complete);
     assert!(recorded.budget_exceeded);
     assert!(recorded.error.is_none());
+    assert!(recorded.straggler_scan_incomplete);
     assert!(barge
         .maintain_state()
         .unwrap()
