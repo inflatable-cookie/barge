@@ -419,9 +419,17 @@ struct MaintainPass<'a> {
     stragglers: Vec<StragglerCandidate>,
     straggler_decisions: Vec<StragglerDecision>,
     excluded: Vec<ExcludedStraggler>,
+    /// True once a straggler scan segment has aborted with an error. The scan
+    /// keeps going past the unreadable entry, but its totals are partial.
+    straggler_scan_error: bool,
 }
 
 impl MaintainPass<'_> {
+    fn record_straggler_error(&mut self, slot: &mut Option<Error>, error: Error) {
+        self.straggler_scan_error = true;
+        record_error(slot, error);
+    }
+
     fn remaining_straggler_summary(&self) -> (usize, u64, bool, usize) {
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -558,6 +566,7 @@ pub(crate) fn maintain(
         stragglers: Vec::new(),
         straggler_decisions: Vec::new(),
         excluded: Vec::new(),
+        straggler_scan_error: false,
     };
     let result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
     let finished_unix_ms = core.clock.now_unix_ms();
@@ -629,10 +638,13 @@ pub(crate) fn maintain(
     };
     // The straggler counts only cover inspected entries. A saved cursor means
     // the pass paused before finishing its scan; a fatal error means it never
-    // ran to completion. Either way the scan is incomplete (unless straggler
-    // sweeping is disabled entirely). Non-fatal area errors leave the cursor
-    // empty, so a finished scan still reports as complete.
-    let straggler_scan_incomplete = config.straggler_grace_s > 0 && (cursor.is_some() || fatal);
+    // ran to completion; a scan-segment error means part of the scan aborted
+    // while the pass continued past it. Either way the scan is incomplete
+    // (unless straggler sweeping is disabled entirely). Non-fatal errors
+    // outside the straggler sweep leave the cursor empty, so a finished scan
+    // still reports as complete.
+    let straggler_scan_incomplete =
+        config.straggler_grace_s > 0 && (cursor.is_some() || fatal || pass.straggler_scan_error);
 
     if !options.dry_run {
         if let Err(error) = core.state.write_maintain_state(&persist(
@@ -962,7 +974,7 @@ fn run_pass(
                             ));
                         }
                         Ok(false) => {}
-                        Err(error) => record_error(&mut first_error, error),
+                        Err(error) => pass.record_straggler_error(&mut first_error, error),
                     }
                 }
             }
@@ -1084,7 +1096,7 @@ fn maintain_area(
                     });
                 }
                 Ok(false) => {}
-                Err(error) => record_error(first_error, error),
+                Err(error) => pass.record_straggler_error(first_error, error),
             }
         }
     }

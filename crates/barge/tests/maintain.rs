@@ -825,6 +825,40 @@ fn maintain_samples_large_stragglers_and_records_pending_walks() {
 }
 
 #[test]
+fn maintain_scan_error_marks_the_straggler_scan_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-straggler-scan-error", now_ms);
+    let scratch = mount.join("scratch");
+
+    // An unreadable loose dir aborts its scan segment with an error. The pass
+    // records the error and keeps going, so the scan never finishes.
+    let locked = scratch.join("aaa-locked");
+    fs::create_dir(&locked).unwrap();
+    set_mtime(&locked, now_ms - eight_days_ms);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let error = barge.maintain(MaintainOptions::new()).unwrap_err();
+    assert!(
+        error.to_string().contains("aaa-locked"),
+        "unexpected scan error: {error}"
+    );
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert!(!last.complete);
+    assert!(last.error.is_some());
+    assert!(
+        last.straggler_scan_incomplete,
+        "a scan-segment error must mark the scan incomplete: {last:?}"
+    );
+}
+
+#[test]
 fn maintain_straggler_exclusions_protect_claimed_subfolders_in_delete_mode() {
     let now_ms = 10_000_000_000_u64;
     let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
