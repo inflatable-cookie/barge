@@ -153,6 +153,24 @@ impl StateDir {
         Ok(acquired.then_some(StateLock { _file: file }))
     }
 
+    /// Whether another process currently holds the maintenance lock. Opens the
+    /// lock file read-only and never creates it, so read-only callers are safe.
+    pub(crate) fn maintain_locked(&self) -> Result<bool> {
+        let path = self.root.join(MAINTAIN_LOCK_NAME);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(Error::io(
+                    "cannot open the maintenance lock",
+                    &path,
+                    &source,
+                ))
+            }
+        };
+        Ok(!crate::os::flock(&file, Mode::Exclusive, false)?)
+    }
+
     /// Read `maintain.json`. A missing file means maintenance has not run yet.
     pub(crate) fn read_maintain_state(&self) -> Result<Option<MaintainState>> {
         let path = self.maintain_path();

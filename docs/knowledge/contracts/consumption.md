@@ -404,7 +404,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `scratch-defaults` | `configured: bool`, `volume?: string`, `fallback?: string`, `ttl_s: int` |
 | `straggler-candidate` | `path: string`, `bytes: int`, `age_s: int`, `action: string` |
 | `excluded-straggler` | `path: string`, `rule: string` |
-| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `stragglers_excluded?: int` |
+| `maintain-run` | `started_unix_ms: int`, `finished_unix_ms: int`, `reclaimed_bytes: int`, `reclaimed_entries: int`, `kept_entries: int`, `complete: bool`, `error?: string`, `budget_exceeded?: bool`, `straggler_mode?: string`, `straggler_count?: int`, `straggler_bytes?: int`, `stragglers_excluded?: int` |
 | `housekeeping-status` | `last_run: maintain-run?`, `error: string?` |
 | `layout` | `schema: string`, `classes: {*: placement}` |
 | `placement` | `volume: string`, `path: string`, `absent?: absent` |

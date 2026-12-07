@@ -282,8 +282,9 @@ fn macos_plist(installed: &Installation) -> Result<ManagedFile> {
             \t<integer>{INTERVAL_SECS}</integer>\n\
             \t<key>ProcessType</key>\n\
             \t<string>Background</string>\n\
-            \t<key>LowPriorityIO</key>\n\
-            \t<true/>\n\
+            \t<!-- No throttled-I/O key: launchd applies IOPOL_THROTTLE for it,\n\
+            \t     which starved maintain on a busy disk. The process sets\n\
+            \t     IOPOL_UTILITY itself instead. -->\n\
             </dict>\n\
             </plist>\n"
         ),
@@ -304,7 +305,9 @@ fn linux_units(installed: &Installation) -> Result<Vec<ManagedFile>> {
             Type=oneshot\n\
             Environment=\"BARGE_STATE_DIR={state_dir}\"\n\
             ExecStart=\"{executable}\" maintain\n\
-            IOSchedulingClass=idle\n"
+            # Best-effort I/O at the lowest level: the idle class starved maintain.\n\
+            IOSchedulingClass=best-effort\n\
+            IOSchedulingPriority=7\n"
         ),
     };
     let timer = ManagedFile {
@@ -681,7 +684,8 @@ mod tests {
             .contents
             .contains("<string>/usr/local/bin/barge</string>"));
         assert!(plist.contents.contains("<string>maintain</string>"));
-        assert!(plist.contents.contains("<key>LowPriorityIO</key>"));
+        assert!(!plist.contents.contains("<key>LowPriorityIO</key>"));
+        assert!(!plist.contents.contains("LowPriorityIO"));
         assert!(plist
             .contents
             .contains("<key>ProcessType</key>\n\t<string>Background</string>"));
@@ -703,7 +707,8 @@ mod tests {
         assert_eq!(units.len(), 2);
         assert!(units[0].path.ends_with("barge-maintain.service"));
         assert!(units[0].contents.contains(MANAGED_MARKER));
-        assert!(units[0].contents.contains("IOSchedulingClass=idle"));
+        assert!(units[0].contents.contains("IOSchedulingClass=best-effort"));
+        assert!(units[0].contents.contains("IOSchedulingPriority=7"));
         assert!(units[0]
             .contents
             .contains("ExecStart=\"/usr/local/bin/barge\" maintain"));

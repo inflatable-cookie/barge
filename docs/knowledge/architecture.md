@@ -239,6 +239,7 @@ barge.sweep_scratch("Builds", Some("effigy"))?;   // expired idle roots
 barge.maintain_config()?;                       // straggler mode, grace and glob exclusions
 barge.maintain(MaintainOptions::default())?;      // bounded pass over volumes + skill refresh
 barge.last_maintain()?;                           // last recorded housekeeping run
+barge.maintain_locked()?;                         // whether another process holds maintain.lock
 ```
 
 `Barge::open_read_only()` and `Barge::open_read_only_with(...)` inspect account
@@ -474,6 +475,9 @@ loose-scratch stragglers in registered `scratch` class folders according to
 `maintain-config.json` (`straggler_mode` defaults to `report`, grace defaults to
 7 days with `0` disabling the sweep, and `straggler_exclude` lists glob paths
 relative to a scratch class folder) and refreshes an installed Barge-owned skill.
+The pass runs at utility I/O priority, pauses at its budget with a resumable
+cursor, and a watchdog ends a run stuck past budget plus grace while recording
+an incomplete run; area locks use a bounded wait and skip with a kept reason.
 
 `--json` prints one document with a top-level `schema` field
 (`barge.<kind>/<n>`); consumers check it and refuse unknown versions. Every
@@ -537,18 +541,25 @@ identity. Required cases:
   only installed Barge-owned copies;
 - `scratch defaults` and `scratch new` resolve preferred volume, fallback,
   default TTL (24h), git-toplevel/cwd project, single-volume rule, and the
-  no-defaults hint.
+  no-defaults hint;
+- `maintain` runs at utility I/O priority (best-effort level 7 on Linux), ends a
+  pass stuck past budget plus grace with an incomplete run while freeing the
+  maintenance lock, skips a held area lock with a kept reason and resumes there
+  on the next run, and reports a running or budget-stopped run in `status`.
 
 There are no native proof ladders or capture harnesses. Before Oxide adopts a
 new Barge revision, run `barge volume status` and a `prune --dry-run` against
 the registered external volume by hand.
 
-Two test affordances exist and no others. `barge::testing` is behind the
-`testing` feature, which only dev-dependencies enable, so it is not in the
-library a consumer links. `BARGE_TEST_VOLUME_UUID` is the one hook in the shipped
-library: it replaces the real volume identity, and only for a path inside the
-process's own temporary directory, so the CLI contract tests can register a
-fixture folder that is not a real mount point.
+Test affordances beyond the ordinary public API exist in exactly two places
+and nowhere else. `barge::testing` is behind the `testing` feature, which only
+dev-dependencies enable, so it is not in the library a consumer links; the same
+feature gates the maintain watchdog's grace and exit setters and the one-shot
+maintain probe, which stalls a pass without real I/O stalls.
+`BARGE_TEST_VOLUME_UUID` is the one hook in the shipped library: it replaces
+the real volume identity, and only for a path inside the process's own
+temporary directory, so the CLI contract tests can register a fixture folder
+that is not a real mount point.
 
 ## Boundary with Oxide
 

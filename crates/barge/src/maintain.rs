@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +26,10 @@ use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{marker_folder, read_marker, read_marker_in, MarkerRead};
 use crate::space::{SkippedRoot, SweptRoot};
-use crate::state::validate_relative_path;
-use crate::trash::{dry_run_trash, sweep_trash_bounded, BoundedSweep};
+use crate::state::{validate_relative_path, StateDir};
+use crate::trash::{
+    dry_run_trash, sweep_trash_bounded, BoundedSweep, WatchdogProgress, AREA_LOCK_SKIPPED_REASON,
+};
 use crate::volume::VolumeState;
 use crate::{Barge, Class, Core, Extra};
 
@@ -37,6 +41,10 @@ pub const MAINTAIN_CONFIG_SCHEMA: &str = "barge.maintain-config/1";
 
 /// Default time bound for one maintenance pass.
 pub const DEFAULT_MAINTAIN_BUDGET: Duration = Duration::from_secs(300);
+
+/// Grace period after the budget during which a running pass may finish its
+/// step before the watchdog ends the process.
+pub const MAINTAIN_WATCHDOG_GRACE: Duration = Duration::from_secs(120);
 
 /// Default grace period before untouched loose scratch becomes a straggler candidate (7 days).
 pub const DEFAULT_STRAGGLER_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
@@ -150,6 +158,10 @@ pub struct MaintainOptions {
     pub dry_run: bool,
     /// Maximum time the pass spends before pausing for the next run to resume.
     pub budget: Duration,
+    /// Grace after the budget before the watchdog ends a stuck run.
+    watchdog_grace: Duration,
+    /// Whether the watchdog ends the process after recording an incomplete run.
+    watchdog_exit: bool,
 }
 
 impl Default for MaintainOptions {
@@ -157,6 +169,8 @@ impl Default for MaintainOptions {
         Self {
             dry_run: false,
             budget: DEFAULT_MAINTAIN_BUDGET,
+            watchdog_grace: MAINTAIN_WATCHDOG_GRACE,
+            watchdog_exit: true,
         }
     }
 }
@@ -176,6 +190,23 @@ impl MaintainOptions {
     /// Time bound for one pass.
     pub fn budget(mut self, budget: Duration) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// Grace after the budget before the watchdog ends a stuck run. Test-only:
+    /// production runs always allow [`MAINTAIN_WATCHDOG_GRACE`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn watchdog_grace(mut self, grace: Duration) -> Self {
+        self.watchdog_grace = grace;
+        self
+    }
+
+    /// Whether the watchdog ends the process after recording an incomplete run.
+    /// Test-only: production runs always exit so a stuck syscall cannot hold
+    /// `maintain.lock` past budget plus grace.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn watchdog_exit(mut self, exit: bool) -> Self {
+        self.watchdog_exit = exit;
         self
     }
 }
@@ -219,6 +250,10 @@ pub struct MaintainRun {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// True when the watchdog ended the run at budget plus grace. The work
+    /// itself did not fail; the next run resumes from the saved cursor.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub budget_exceeded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub straggler_mode: Option<StragglerMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +274,11 @@ pub struct MaintainState {
     pub last_run: Option<MaintainRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<MaintainCursor>,
+    /// Start of the run currently holding `maintain.lock`, if any. Set when a
+    /// live run starts and cleared when it records its result, so `status`
+    /// can show a stuck run while it is still holding the lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since_unix_ms: Option<u64>,
     #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
     pub extra: Extra,
 }
@@ -299,11 +339,18 @@ impl Barge {
 
     /// Read the most recent recorded maintenance run without writing state.
     pub fn last_maintain(&self) -> Result<Option<MaintainRun>> {
-        Ok(self
-            .core
-            .state
-            .read_maintain_state()?
-            .and_then(|state| state.last_run))
+        Ok(self.maintain_state()?.and_then(|state| state.last_run))
+    }
+
+    /// Read the raw maintenance state without writing anything.
+    pub fn maintain_state(&self) -> Result<Option<MaintainState>> {
+        self.core.state.read_maintain_state()
+    }
+
+    /// Whether another process currently holds the maintenance lock. Opens the
+    /// lock file read-only and never creates it, so read-only callers are safe.
+    pub fn maintain_locked(&self) -> Result<bool> {
+        self.core.state.maintain_locked()
     }
 }
 
@@ -346,22 +393,15 @@ pub(crate) fn maintain(
     if !options.dry_run {
         core.ensure_writable()?;
     }
-    let _lock = if options.dry_run {
-        None
-    } else {
-        Some(
-            core.state
-                .try_maintain_lock()?
-                .ok_or_else(|| Error::refused("maintenance is already running"))?,
-        )
-    };
     let _io_guard = (!options.dry_run).then(crate::os::low_io_priority);
 
     let config = core.state.read_maintain_config()?;
-    let (resume_cursor, state_extra) = match core.state.read_maintain_state()? {
-        Some(state) => (state.cursor, state.extra),
-        None => (None, Extra::new()),
-    };
+    let previous = core.state.read_maintain_state()?;
+    let resume_cursor = previous.as_ref().and_then(|state| state.cursor.clone());
+    let state_extra = previous
+        .as_ref()
+        .map(|state| state.extra.clone())
+        .unwrap_or_else(Extra::new);
     let resumed = resume_cursor.is_some();
     let started_unix_ms = core.clock.now_unix_ms();
     let deadline = core
@@ -369,9 +409,81 @@ pub(crate) fn maintain(
         .now_monotonic()
         .checked_add(options.budget)
         .unwrap_or_else(|| core.clock.now_monotonic() + Duration::from_secs(3600));
+    let watchdog_deadline = deadline + options.watchdog_grace;
+
+    let progress = Arc::new(WatchdogProgress::default());
+    let expired = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    // Start the watchdog before taking the lock: a run without a watchdog
+    // must never start, so thread creation failing refuses the run outright.
+    let mut watchdog = if options.dry_run {
+        None
+    } else {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watch = Watchdog {
+            state: core.state.clone(),
+            clock: core.clock.clone(),
+            deadline: watchdog_deadline,
+            started_unix_ms,
+            resume_cursor: resume_cursor.clone(),
+            state_extra: state_extra.clone(),
+            straggler_mode: config.straggler_mode,
+            progress: progress.clone(),
+            expired: expired.clone(),
+            finished: finished.clone(),
+            budget: options.budget,
+            grace: options.watchdog_grace,
+            exit: options.watchdog_exit,
+        };
+        let handle = std::thread::Builder::new()
+            .name("barge-maintain-watchdog".to_string())
+            .spawn(move || watch.run(done_rx))
+            .map_err(|source| {
+                Error::io_message(format!("cannot start the maintain watchdog: {source}"))
+            })?;
+        Some(WatchdogHandle {
+            handle,
+            done: done_tx,
+            finished: finished.clone(),
+        })
+    };
+    let _lock = if options.dry_run {
+        None
+    } else {
+        match core.state.try_maintain_lock() {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                stop_watchdog(watchdog.take());
+                return Err(Error::refused("maintenance is already running"));
+            }
+            Err(error) => {
+                // The watchdog's only sender must not drop here: a
+                // disconnected channel reads as expiry and would record a
+                // budget run plus exit instead of returning this error.
+                stop_watchdog(watchdog.take());
+                return Err(error);
+            }
+        }
+    };
+    // Mark the run as live only once the lock is held, so a competing
+    // invocation that loses the race never publishes a marker. Cleared when
+    // the run records its result; the atomic publish keeps the previous
+    // record intact if this write fails.
+    if !options.dry_run {
+        if let Err(error) = core.state.write_maintain_state(&MaintainState {
+            schema: MAINTAIN_STATE_SCHEMA.to_string(),
+            last_run: previous.and_then(|state| state.last_run),
+            cursor: resume_cursor.clone(),
+            running_since_unix_ms: Some(started_unix_ms),
+            extra: state_extra.clone(),
+        }) {
+            stop_watchdog(watchdog.take());
+            return Err(error);
+        }
+    }
 
     let mut pass = MaintainPass {
-        bounded: BoundedSweep::new(deadline, &*core.clock),
+        bounded: BoundedSweep::new(deadline, &*core.clock, progress),
         config: &config,
         max_entries,
         stragglers: Vec::new(),
@@ -385,8 +497,12 @@ pub(crate) fn maintain(
     let (straggler_count, straggler_bytes) = pass.remaining_straggler_summary();
     let stragglers_excluded = pass.excluded.len();
 
-    let persist =
-        |complete: bool, error: Option<String>, cursor: Option<MaintainCursor>| MaintainState {
+    let persist = |complete: bool,
+                   error: Option<String>,
+                   budget_exceeded: bool,
+                   cursor: Option<MaintainCursor>|
+     -> MaintainState {
+        MaintainState {
             schema: MAINTAIN_STATE_SCHEMA.to_string(),
             last_run: Some(MaintainRun {
                 started_unix_ms,
@@ -396,6 +512,7 @@ pub(crate) fn maintain(
                 kept_entries,
                 complete,
                 error,
+                budget_exceeded,
                 straggler_mode: Some(config.straggler_mode),
                 straggler_count: Some(straggler_count),
                 straggler_bytes: Some(straggler_bytes),
@@ -403,60 +520,189 @@ pub(crate) fn maintain(
                 extra: Extra::new(),
             }),
             cursor,
-            extra: state_extra,
-        };
+            running_since_unix_ms: None,
+            extra: state_extra.clone(),
+        }
+    };
+    // If the watchdog fired during the pass, its incomplete record stands.
+    if expired.load(Ordering::SeqCst) {
+        stop_watchdog(watchdog.take());
+        return Err(budget_refused(options.budget, options.watchdog_grace));
+    }
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(probe) = crate::testing::take_maintain_finalize_probe() {
+        probe();
+    }
 
-    match result {
+    // Skill refresh is finalization I/O under the lock, so it runs with the
+    // watchdog still armed. A refresh failure records like any pass error.
+    let (complete, outcome_error, cursor, skill_refreshed) = match result {
         Ok((next_cursor, None)) => {
-            let skill_refreshed = if options.dry_run {
-                false
+            let skill = if options.dry_run {
+                Ok(false)
             } else {
-                let barge = Barge { core: core.clone() };
-                barge.refresh_installed_skill()?
+                (Barge { core: core.clone() }).refresh_installed_skill()
             };
-            let complete = next_cursor.is_none();
-            if !options.dry_run {
-                core.state
-                    .write_maintain_state(&persist(complete, None, next_cursor))?;
+            match skill {
+                Ok(refreshed) => (next_cursor.is_none(), None, next_cursor, refreshed),
+                Err(error) => (false, Some(error), next_cursor, false),
             }
-            Ok(MaintainReport {
-                dry_run: options.dry_run,
-                started_unix_ms,
-                finished_unix_ms,
-                reclaimed_bytes,
-                reclaimed_entries,
-                kept_entries,
-                complete,
-                resumed,
-                deleted: pass.bounded.report.deleted,
-                kept: pass.bounded.report.kept,
-                straggler_mode: config.straggler_mode,
-                stragglers: pass.stragglers,
-                excluded: pass.excluded,
-                skill_refreshed,
-            })
         }
-        Ok((next_cursor, Some(error))) => {
-            if !options.dry_run {
-                let _ = core.state.write_maintain_state(&persist(
-                    false,
-                    Some(error.to_string()),
-                    next_cursor,
-                ));
-            }
-            Err(error)
-        }
-        Err(error) => {
-            if !options.dry_run {
-                let _ = core.state.write_maintain_state(&persist(
-                    false,
-                    Some(error.to_string()),
-                    resume_cursor,
-                ));
-            }
-            Err(error)
+        Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
+        Err(error) => (false, Some(error), resume_cursor, false),
+    };
+
+    if !options.dry_run {
+        if let Err(error) = core.state.write_maintain_state(&persist(
+            complete,
+            error_string(&outcome_error),
+            false,
+            cursor.clone(),
+        )) {
+            stop_watchdog(watchdog.take());
+            return Err(error);
         }
     }
+    stop_watchdog(watchdog.take());
+    if expired.load(Ordering::SeqCst) {
+        // The watchdog fired during finalization and recorded its own
+        // incomplete run; rewrite it with this pass's exact totals so the
+        // record is accurate regardless of write ordering.
+        if !options.dry_run {
+            let _ = core.state.write_maintain_state(&persist(
+                false,
+                error_string(&outcome_error),
+                true,
+                cursor,
+            ));
+        }
+        return Err(budget_refused(options.budget, options.watchdog_grace));
+    }
+    match outcome_error {
+        Some(error) => Err(error),
+        None => Ok(MaintainReport {
+            dry_run: options.dry_run,
+            started_unix_ms,
+            finished_unix_ms,
+            reclaimed_bytes,
+            reclaimed_entries,
+            kept_entries,
+            complete,
+            resumed,
+            deleted: pass.bounded.report.deleted,
+            kept: pass.bounded.report.kept,
+            straggler_mode: config.straggler_mode,
+            stragglers: pass.stragglers,
+            excluded: pass.excluded,
+            skill_refreshed,
+        }),
+    }
+}
+
+fn error_string(error: &Option<Error>) -> Option<String> {
+    error.as_ref().map(ToString::to_string)
+}
+
+/// The live watchdog thread. Stopping it marks the pass finished, wakes the
+/// thread and waits for it, so no maintain returns while its watchdog can
+/// still fire.
+struct WatchdogHandle {
+    handle: std::thread::JoinHandle<()>,
+    done: mpsc::Sender<()>,
+    finished: Arc<AtomicBool>,
+}
+
+impl WatchdogHandle {
+    fn stop(self) {
+        self.finished.store(true, Ordering::SeqCst);
+        let _ = self.done.send(());
+        let _ = self.handle.join();
+    }
+}
+
+fn stop_watchdog(watchdog: Option<WatchdogHandle>) {
+    if let Some(handle) = watchdog {
+        handle.stop();
+    }
+}
+
+fn budget_refused(budget: Duration, grace: Duration) -> Error {
+    Error::refused(budget_exceeded_message(budget, grace))
+}
+
+/// The hard budget: ends the process once budget plus grace has passed, even
+/// when the main pass is stuck in a syscall. Trash-then-delete is resumable,
+/// so an abrupt end leaves nothing half-claimed beyond what the next run
+/// resumes from the saved cursor.
+struct Watchdog {
+    state: StateDir,
+    clock: Arc<dyn crate::clock::Clock>,
+    deadline: Instant,
+    started_unix_ms: u64,
+    resume_cursor: Option<MaintainCursor>,
+    state_extra: Extra,
+    straggler_mode: StragglerMode,
+    progress: Arc<WatchdogProgress>,
+    expired: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    budget: Duration,
+    grace: Duration,
+    exit: bool,
+}
+
+impl Watchdog {
+    fn run(self, done: mpsc::Receiver<()>) {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(self.clock.now_monotonic());
+        if done.recv_timeout(remaining).is_ok() {
+            return;
+        }
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        self.expired.store(true, Ordering::SeqCst);
+        let finished_unix_ms = self.clock.now_unix_ms();
+        let (reclaimed_bytes, reclaimed_entries, kept_entries) = self.progress.snapshot();
+        let record = MaintainState {
+            schema: MAINTAIN_STATE_SCHEMA.to_string(),
+            last_run: Some(MaintainRun {
+                started_unix_ms: self.started_unix_ms,
+                finished_unix_ms,
+                reclaimed_bytes,
+                reclaimed_entries: usize::try_from(reclaimed_entries).unwrap_or(usize::MAX),
+                kept_entries: usize::try_from(kept_entries).unwrap_or(usize::MAX),
+                complete: false,
+                error: None,
+                budget_exceeded: true,
+                straggler_mode: Some(self.straggler_mode),
+                straggler_count: None,
+                straggler_bytes: None,
+                stragglers_excluded: None,
+                extra: Extra::new(),
+            }),
+            cursor: self.resume_cursor,
+            running_since_unix_ms: None,
+            extra: self.state_extra,
+        };
+        let _ = self.state.write_maintain_state(&record);
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.exit {
+            eprintln!(
+                "barge: {}",
+                budget_exceeded_message(self.budget, self.grace)
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+fn budget_exceeded_message(budget: Duration, grace: Duration) -> String {
+    format!(
+        "maintain exceeded its time budget of {budget:?} (plus {grace:?} grace); recorded an incomplete run",
+    )
 }
 
 fn record_error(slot: &mut Option<Error>, error: Error) {
@@ -471,6 +717,10 @@ fn run_pass(
     cursor: Option<&MaintainCursor>,
     pass: &mut MaintainPass<'_>,
 ) -> Result<(Option<MaintainCursor>, Option<Error>)> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(probe) = crate::testing::take_maintain_probe() {
+        probe();
+    }
     let volumes = core.state.read_volumes()?;
     let layout = core.account_layout()?;
     let scratch_placement = layout.classes.get(&Class::Scratch).cloned();
@@ -1020,7 +1270,7 @@ fn process_straggler(
         return Ok(());
     }
 
-    match delete_straggler(entry_path, trash_parent, area)? {
+    match delete_straggler(entry_path, trash_parent, area, &pass.bounded)? {
         DeleteOutcome::Gone => {}
         DeleteOutcome::Kept(reason) => {
             pass.bounded.report.kept.push(SkippedRoot {
@@ -1054,11 +1304,18 @@ fn delete_straggler(
     entry_path: &Path,
     trash_parent: &Path,
     area: Option<&Area>,
+    sweep: &BoundedSweep<'_>,
 ) -> Result<DeleteOutcome> {
     let _area_lock = match area {
         Some(area) => {
             area.ensure_layout(trash_parent)?;
-            Some(AreaLock::acquire(trash_parent)?)
+            match AreaLock::try_acquire(trash_parent)? {
+                Some(lock) => Some(lock),
+                None => match AreaLock::acquire_within(trash_parent, sweep.lock_wait())? {
+                    Some(lock) => Some(lock),
+                    None => return Ok(DeleteOutcome::Kept(AREA_LOCK_SKIPPED_REASON.to_string())),
+                },
+            }
         }
         None => None,
     };

@@ -186,11 +186,23 @@ skipped) is older than the configured grace period:
   show the straggler count and total size from the last maintain run.
 
 To avoid stalling interactive builds or walking unbounded trees, `maintain`
-lowers disk I/O priority (`setiopolicy_np` `IOPOL_THROTTLE` on macOS, `ioprio`
-on Linux) and bounds each run in time (default 5 minutes, override with
-`--budget`). When a pass hits its time bound, it saves a cursor in
-`maintain.json` and resumes from that point on the next run. Each real run
-records its finish time, reclaimed bytes and entries, completion flag, straggler
+runs at utility disk I/O priority (`setiopolicy_np` `IOPOL_UTILITY` on macOS,
+best-effort class level 7 on Linux — never throttle or the idle class, which
+starved a run for hours on a busy disk in 2026-12) and bounds each run in time
+(default 5 minutes, override with `--budget`). When a pass hits its time
+bound, it saves a cursor in `maintain.json` and resumes from that point on
+the next run. A watchdog ends the process once budget plus a 2-minute grace
+period has passed, even if the main pass is stuck in a syscall: it records an
+incomplete run (`complete: false`, `budget_exceeded: true`) and the lock
+releases with the process. Trash-then-delete is resumable, so the next run
+picks up from the saved cursor. Area locks inside maintain use a bounded wait
+that respects the deadline and skip the area this pass with a kept reason
+instead of blocking. Each real run also marks itself live in `maintain.json`
+(`running_since_unix_ms`) and clears the mark when it records its result, so
+`barge status` shows "running for Xm" while a run holds the lock, "last run
+incomplete (budget)" after the watchdog stopped it, and "last run incomplete
+(interrupted)" when a live mark outlives its lock. Each real run records its
+finish time, reclaimed bytes and entries, completion flag, straggler
 mode/count/bytes, and any failure in `maintain.json` — a Barge-only state file
 outside the shared files.
 `barge status` shows Housekeeping and Stragglers lines in Storage, and the app's Storage
