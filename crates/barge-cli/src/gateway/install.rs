@@ -1169,30 +1169,52 @@ mod tests {
     async fn readiness_arriving_after_a_throttle_pause_counts_as_installed() {
         use std::time::Duration;
 
-        let mut misses = 0;
-        poll_ready(
-            Duration::from_secs(READY_TIMEOUT_SECS),
-            Duration::from_millis(100),
-            501,
-            || {
-                misses += 1;
-                let attempt = misses;
-                async move { Ok(if attempt < 3 { None } else { Some(ready()) }) }
-            },
-            (80, 443),
-        )
-        .await
-        .unwrap();
-        // The first two probes missed while launchd throttled the restart;
-        // failing early there would repeat the reported install failure.
-        assert_eq!(misses, 3);
+        // launchd may hold a restarted agent back for about 10 seconds, so
+        // readiness arrives 12 seconds into simulated time: after the old
+        // 10-second deadline with margin, inside the macOS budget.
+        async fn attempt(timeout_secs: u64) -> std::result::Result<(u32, Duration), Error> {
+            let start = tokio::time::Instant::now();
+            let answered_at = Duration::from_secs(12);
+            let mut polls = 0;
+            poll_ready(
+                Duration::from_secs(timeout_secs),
+                Duration::from_millis(100),
+                501,
+                || {
+                    polls += 1;
+                    let answered = start.elapsed() >= answered_at;
+                    async move { Ok(if answered { Some(ready()) } else { None }) }
+                },
+                (80, 443),
+            )
+            .await?;
+            Ok((polls, start.elapsed()))
+        }
+
+        // The former 10-second deadline still times out on this curve.
+        assert!(attempt(10).await.is_err());
+        // The macOS budget waits the throttle out instead of failing early.
+        let (polls, elapsed) = attempt(15).await.unwrap();
+        assert!(elapsed >= Duration::from_secs(12));
+        assert!(
+            polls > 110,
+            "expected sustained polling, got {polls} probes"
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn readiness_timeout_names_the_launchd_check() {
         use std::time::Duration;
 
-        // The throttle wait stays bounded at about 10-15 seconds.
+        // The throttle wait stays bounded at about 10-15 seconds, and the
+        // macOS budget clears the ~10 s launchd throttle window.
+        #[cfg(target_os = "macos")]
+        assert!(
+            (11..=15).contains(&READY_TIMEOUT_SECS),
+            "macOS budget must clear the throttle inside a 15 s bound, got {}",
+            READY_TIMEOUT_SECS
+        );
+        #[cfg(not(target_os = "macos"))]
         assert!((10..=15).contains(&READY_TIMEOUT_SECS));
         let error = poll_ready(
             Duration::from_secs(READY_TIMEOUT_SECS),
