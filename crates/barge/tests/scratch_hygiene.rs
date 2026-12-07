@@ -178,6 +178,87 @@ fn defaults_resolution_single_volume_overrides_git_project_and_fallback() {
 }
 
 #[test]
+fn scratch_project_uses_the_common_git_directory() {
+    let temp = TempDir::new("scratch-common-git-dir").unwrap();
+    let main = temp.folder("main-checkout").unwrap();
+    git(&main, &["init", "--quiet", "-b", "main"]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    );
+
+    assert_eq!(default_scratch_project(&main).unwrap(), "main-checkout");
+
+    let worktree = temp.child("agents-wt");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "agent-branch",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(default_scratch_project(&worktree).unwrap(), "main-checkout");
+
+    let nested = worktree.join("crates/barge/src");
+    fs::create_dir_all(&nested).unwrap();
+    assert_eq!(default_scratch_project(&nested).unwrap(), "main-checkout");
+
+    let bare = temp.child("barge.git");
+    git(
+        temp.path(),
+        &["init", "--quiet", "--bare", bare.to_str().unwrap()],
+    );
+    let seed = temp.folder("seed").unwrap();
+    git(&seed, &["init", "--quiet", "-b", "main"]);
+    git(
+        &seed,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "initial",
+        ],
+    );
+    git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+
+    let bare_worktree = temp.child("bare-worktree");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            bare_worktree.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert_eq!(default_scratch_project(&bare).unwrap(), "barge");
+    assert_eq!(default_scratch_project(&bare_worktree).unwrap(), "barge");
+
+    let outside = temp.folder("plain-folder").unwrap();
+    assert_eq!(default_scratch_project(&outside).unwrap(), "plain-folder");
+}
+
+#[test]
 fn skill_content_is_general_and_under_sixty_lines() {
     let lines = barge::SKILL_CONTENT.lines().count();
     assert!(lines <= 60, "SKILL.md too long: {lines} lines");

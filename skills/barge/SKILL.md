@@ -13,7 +13,7 @@ When you need temporary files, run logs, test temp (`TMPDIR`), build evidence, o
    ```sh
    barge scratch new --label <what>
    ```
-   Pass `--project <name>` or `--ttl <duration>` only when you need to override the account defaults (default TTL: 24h; project defaults to the repository folder).
+   Pass `--project <name>` or `--ttl <duration>` only when you need to override the account defaults (default TTL: 24h; project defaults to the repository).
 2. Keep every temporary artifact for the run inside that printed root. Never create folders directly inside a scratch area, the home folder, a drive root, the repository, or `/tmp`.
 3. When finished, keep only what the operator asked for and remove your root:
    ```sh
