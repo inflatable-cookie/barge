@@ -282,9 +282,9 @@ fn macos_plist(installed: &Installation) -> Result<ManagedFile> {
             \t<integer>{INTERVAL_SECS}</integer>\n\
             \t<key>ProcessType</key>\n\
             \t<string>Background</string>\n\
-            \t<!-- No LowPriorityIO: launchd applies IOPOL_THROTTLE for it, which\n\
-            \t     starved maintain on a busy disk. The process sets IOPOL_UTILITY\n\
-            \t     itself instead. -->\n\
+            \t<!-- No throttled-I/O key: launchd applies IOPOL_THROTTLE for it,\n\
+            \t     which starved maintain on a busy disk. The process sets\n\
+            \t     IOPOL_UTILITY itself instead. -->\n\
             </dict>\n\
             </plist>\n"
         ),
@@ -684,6 +684,7 @@ mod tests {
             .contents
             .contains("<string>/usr/local/bin/barge</string>"));
         assert!(plist.contents.contains("<string>maintain</string>"));
+        assert!(!plist.contents.contains("<key>LowPriorityIO</key>"));
         assert!(!plist.contents.contains("LowPriorityIO"));
         assert!(plist
             .contents

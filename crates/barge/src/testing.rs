@@ -82,6 +82,26 @@ pub fn take_maintain_probe() -> Option<Box<dyn FnOnce()>> {
     MAINTAIN_PROBE.with(|slot| slot.borrow_mut().take())
 }
 
+thread_local! {
+    static MAINTAIN_FINALIZE_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot probe that runs when the next maintain pass reaches
+/// finalization (after the pass, before the result is recorded), with the
+/// maintenance lock held. A test uses it to stall finalization until the
+/// watchdog fires, without real I/O stalls.
+///
+/// The probe fires once and is then removed.
+pub fn set_maintain_finalize_probe(probe: Option<Box<dyn FnOnce()>>) {
+    MAINTAIN_FINALIZE_PROBE.with(|slot| *slot.borrow_mut() = probe);
+}
+
+/// Take the installed maintain finalization probe, if any. Called once per pass.
+pub fn take_maintain_finalize_probe() -> Option<Box<dyn FnOnce()>> {
+    MAINTAIN_FINALIZE_PROBE.with(|slot| slot.borrow_mut().take())
+}
+
 /// Acquire an exclusive advisory lock on a directory or lock file for testing holds.
 pub fn hold_path_exclusive(path: &Path) -> crate::Result<fs::File> {
     let file = if path.is_dir() {

@@ -875,6 +875,71 @@ fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
 }
 
 #[test]
+fn maintain_watchdog_covers_finalization() {
+    let temp = TempDir::new("maintain-watchdog-finalize").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    let area = barge.area(AreaSpec::new("ns", "pool", "Stash")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let trash_dir = root.path.parent().unwrap().join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let trashed = trash_dir.join(format!("entry-{}", root.folder));
+    fs::rename(&root.path, &trashed).unwrap();
+
+    // Stall finalization (after the pass, before the result is recorded)
+    // until the watchdog fires. The pass reaps the entry first, so the
+    // rewrite must preserve an incomplete run with exact totals.
+    let state_file = state.join("maintain.json");
+    barge::testing::set_maintain_finalize_probe(Some(Box::new(move || {
+        let started = std::time::Instant::now();
+        loop {
+            let body = fs::read_to_string(&state_file).unwrap_or_default();
+            if body.contains("\"budget_exceeded\": true") {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "watchdog did not fire during finalization"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })));
+
+    // A generous budget lets the pass finish even on a loaded machine; the
+    // short grace then fires mid-stall during finalization.
+    let err = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(2))
+                .watchdog_grace(Duration::from_millis(200))
+                .watchdog_exit(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.to_string().contains("time budget"), "{err}");
+
+    let recorded = barge.last_maintain().unwrap().unwrap();
+    assert!(!recorded.complete);
+    assert!(recorded.budget_exceeded);
+    assert_eq!(recorded.reclaimed_entries, 1);
+    assert!(!barge.maintain_locked().unwrap());
+
+    // The lock is free afterwards and the entry stays reaped.
+    barge::testing::set_maintain_finalize_probe(None);
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(report.complete);
+    assert!(!trashed.exists());
+}
+
+#[test]
 fn maintain_skips_held_area_lock_and_resumes_next_pass() {
     let temp = TempDir::new("maintain-held-lock").unwrap();
     let mount = temp.folder("stash").unwrap();
