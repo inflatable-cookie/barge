@@ -742,56 +742,257 @@ fn read_names_limited(directory: &File, limit: usize) -> std::io::Result<(Vec<Os
     {
         return Err(std::io::Error::from_raw_os_error(libc::EIO));
     }
-    // `fdopendir` takes ownership of the descriptor it is given, so hand it a
-    // duplicate and keep the caller's.
-    // SAFETY: `dup` takes a descriptor this process holds and returns a new one
-    // or -1, which is reported.
-    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
-    if duplicate < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fdopendir` takes ownership of the duplicate descriptor; a null
-    // return leaves it ours.
-    let stream = unsafe { libc::fdopendir(duplicate) };
-    if stream.is_null() {
-        let source = std::io::Error::last_os_error();
-        // SAFETY: no stream was created, so the duplicate is still ours to close.
-        unsafe { libc::close(duplicate) };
-        return Err(source);
-    }
-    // dup shares the offset: an earlier holds_only or a partial read can leave
-    // this descriptor past entries a subsequent walk must see.
-    // SAFETY: stream is a valid directory stream.
-    unsafe { libc::rewinddir(stream) };
+    let stream = DirStream::new(directory)?;
+    // Its descriptor shares an offset with the caller's.
+    // SAFETY: stream owns a valid directory stream.
+    unsafe { libc::rewinddir(stream.0) };
     let mut names = Vec::new();
-    loop {
-        clear_errno();
-        // SAFETY: `readdir` reads from a stream `fdopendir` returned and gives
-        // either null or a pointer to an entry the stream owns until the next call.
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            let failure = errno();
-            // SAFETY: the stream came from `fdopendir` and is closed once here;
-            // it closes the duplicate descriptor with it.
-            unsafe { libc::closedir(stream) };
-            return match failure {
-                0 => Ok((names, false)),
-                code => Err(std::io::Error::from_raw_os_error(code)),
-            };
-        }
-        // SAFETY: the entry pointer is non-null and its name is NUL-terminated.
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let bytes = name.to_bytes();
-        if bytes == b"." || bytes == b".." {
+    while let Some(name) = stream.next_name()? {
+        if is_dot(&name) {
             continue;
         }
-        names.push(OsStr::from_bytes(bytes).to_os_string());
+        names.push(name);
         if names.len() >= limit {
-            // SAFETY: the stream came from `fdopendir` and is closed once here.
-            unsafe { libc::closedir(stream) };
             return Ok((names, true));
         }
     }
+    Ok((names, false))
+}
+
+fn is_dot(name: &OsStr) -> bool {
+    name == "." || name == ".."
+}
+
+#[derive(Debug)]
+struct DirStream(*mut libc::DIR);
+
+impl DirStream {
+    fn new(directory: &File) -> std::io::Result<Self> {
+        let duplicate = directory.try_clone()?;
+        use std::os::fd::IntoRawFd;
+        let fd = duplicate.into_raw_fd();
+        // SAFETY: fdopendir takes ownership of fd on success.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let source = std::io::Error::last_os_error();
+            // SAFETY: fdopendir failed, so fd is still ours.
+            unsafe { libc::close(fd) };
+            return Err(source);
+        }
+        Ok(Self(stream))
+    }
+
+    fn next_name(&self) -> std::io::Result<Option<OsString>> {
+        clear_errno();
+        // SAFETY: the stream is owned here and no borrowed entry escapes.
+        let entry = unsafe { libc::readdir(self.0) };
+        if entry.is_null() {
+            return match errno() {
+                0 => Ok(None),
+                code => Err(std::io::Error::from_raw_os_error(code)),
+            };
+        }
+        // SAFETY: readdir returned a valid entry with a NUL-terminated name.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        Ok(Some(OsStr::from_bytes(name.to_bytes()).to_os_string()))
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner of the stream and its duplicate fd.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// A kernel directory offset plus the names consumed from its read-ahead
+/// buffer. Unlike a Darwin telldir token this can be used after reopening.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryPosition {
+    offset: i64,
+    read: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct UsageDirectory {
+    file: File,
+    stream: Option<DirStream>,
+    position: DirectoryPosition,
+    read_ahead: i64,
+}
+
+impl UsageDirectory {
+    pub(crate) fn open(parent: Option<&Self>, name: &OsStr) -> std::io::Result<Self> {
+        Ok(Self {
+            file: open_at(parent.map(|dir| &dir.file), name)?,
+            stream: None,
+            position: DirectoryPosition::default(),
+            read_ahead: 0,
+        })
+    }
+
+    pub(crate) fn start(&mut self, position: DirectoryPosition) -> std::io::Result<()> {
+        self.read_ahead = directory_seek(&self.file, position.offset, libc::SEEK_SET)?;
+        self.position.offset = self.read_ahead;
+        self.stream = Some(DirStream::new(&self.file)?);
+        for _ in 0..position.read {
+            if self.next_raw()?.is_none() {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn position(&self) -> DirectoryPosition {
+        self.position
+    }
+
+    pub(crate) fn next(&mut self) -> std::io::Result<Option<OsString>> {
+        loop {
+            let name = self.next_raw()?;
+            if name.as_deref().is_none_or(|name| !is_dot(name)) {
+                return Ok(name);
+            }
+        }
+    }
+
+    fn next_raw(&mut self) -> std::io::Result<Option<OsString>> {
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let Some(name) = stream.next_name()? else {
+            return Ok(None);
+        };
+        let current = directory_seek(&self.file, 0, libc::SEEK_CUR)?;
+        if current != self.read_ahead {
+            self.position = DirectoryPosition {
+                offset: self.read_ahead,
+                read: 0,
+            };
+            self.read_ahead = current;
+        }
+        self.position.read += 1;
+        Ok(Some(name))
+    }
+
+    pub(crate) fn stat(&self, name: Option<&OsStr>) -> std::io::Result<UsageStat> {
+        usage_stat(&self.file, name)
+    }
+
+    pub(crate) fn capacity(&self) -> std::io::Result<(u64, u64)> {
+        // SAFETY: fstatvfs writes into this valid buffer while the fd stays open.
+        let mut status: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the fd and output buffer are valid.
+        if unsafe { libc::fstatvfs(self.file.as_raw_fd(), &mut status) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let block_bytes = |blocks| {
+            u64::try_from(u128::from(blocks) * u128::from(status.f_frsize)).unwrap_or(u64::MAX)
+        };
+        Ok((
+            block_bytes(status.f_blocks.saturating_sub(status.f_bfree)),
+            block_bytes(status.f_bavail),
+        ))
+    }
+}
+
+fn directory_seek(file: &File, offset: i64, whence: libc::c_int) -> std::io::Result<i64> {
+    // SAFETY: lseek takes a valid descriptor and two integers.
+    let position = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+    if position == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(position)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsageStat {
+    pub(crate) mount: u64,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) bytes: u64,
+    pub(crate) mtime: u64,
+    pub(crate) changed: (i64, i64),
+    pub(crate) directory: bool,
+    pub(crate) symlink: bool,
+    pub(crate) linked: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn usage_stat(directory: &File, name: Option<&OsStr>) -> std::io::Result<UsageStat> {
+    let (name, flags) = match name {
+        Some(name) => (
+            c_name(name)?,
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+        ),
+        None => (CString::default(), libc::AT_EMPTY_PATH),
+    };
+    let mask = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID;
+    // SAFETY: statx writes to an owned buffer with a valid descriptor and C string.
+    let mut status: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers remain valid for the call.
+    if unsafe {
+        libc::statx(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            mask,
+            &mut status,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if status.stx_mask & mask != mask {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "storage usage requires statx metadata and mount IDs",
+        ));
+    }
+    let kind = libc::mode_t::from(status.stx_mode) & libc::S_IFMT;
+    Ok(UsageStat {
+        // Bind mounts have distinct mount IDs, while a Btrfs subvolume reached
+        // as a folder retains its mount ID even though its st_dev differs.
+        mount: status.stx_mnt_id,
+        device: (u64::from(status.stx_dev_major) << 32) | u64::from(status.stx_dev_minor),
+        inode: status.stx_ino,
+        bytes: status.stx_blocks.saturating_mul(512),
+        mtime: unix_ms_from_parts(status.stx_mtime.tv_sec, i64::from(status.stx_mtime.tv_nsec)),
+        changed: (status.stx_ctime.tv_sec, i64::from(status.stx_ctime.tv_nsec)),
+        directory: kind == libc::S_IFDIR,
+        symlink: kind == libc::S_IFLNK,
+        linked: status.stx_nlink > 1,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn usage_stat(directory: &File, name: Option<&OsStr>) -> std::io::Result<UsageStat> {
+    let status = if let Some(name) = name {
+        stat_at(directory, name)?
+    } else {
+        // SAFETY: fstat fills this owned buffer through a valid descriptor.
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the descriptor and output buffer are valid.
+        if unsafe { libc::fstat(directory.as_raw_fd(), &mut status) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        status
+    };
+    let kind = status.st_mode & libc::S_IFMT;
+    let device = status.st_dev as u64;
+    Ok(UsageStat {
+        mount: device,
+        device,
+        inode: status.st_ino,
+        bytes: allocated_bytes(&status),
+        mtime: stat_mtime_ms(&status),
+        changed: (status.st_ctime, status.st_ctime_nsec),
+        directory: kind == libc::S_IFDIR,
+        symlink: kind == libc::S_IFLNK,
+        linked: status.st_nlink > 1,
+    })
 }
 
 /// Clear this thread's `errno`, so a `readdir` that returns null says whether it

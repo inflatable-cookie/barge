@@ -4,7 +4,7 @@
  *   `/fixtures.html?view=work&scenario=populated&theme=dark`
  *   `/fixtures.html?view=network&scenario=populated&theme=dark`
  *   `/fixtures.html?view=machines&scenario=awake&theme=dark`
- * `&details` opens the first machine's details, `&menu` opens its actions menu,
+ * `&details` opens the first volume or machine, `&menu` opens machine actions,
  * and `&chrome=native` drops the macOS top strip.
  *
  * It mounts the real App against a fake api, so a screenshot shows the same
@@ -103,6 +103,45 @@ const storagePopulated: StorageOverview = {
       unavailable: null,
     },
   ],
+  usage: {
+    volumes: [
+      {
+        name: "Stash",
+
+        scanning: true,
+        entries: [
+          {
+            path: "vms",
+            kind: "unmanaged",
+            bytes: 412 * GIB,
+            measured_at: now - 2 * 3_600_000,
+            complete: true,
+            stale: false,
+            candidate: true,
+          },
+          {
+            path: "builds/compiler",
+            kind: "barge_area",
+            bytes: 380 * GIB,
+            measured_at: now - 2 * 3_600_000,
+            complete: true,
+            stale: false,
+            candidate: false,
+          },
+          {
+            path: "scratch/jobs",
+            kind: "barge_area",
+            bytes: 290 * GIB,
+            measured_at: now - 2 * 3_600_000,
+            complete: false,
+            stale: false,
+            candidate: false,
+          },
+        ],
+      },
+    ],
+    error: null,
+  },
   housekeeping: {
     last_run:
       scenario === "housekeeping-failed"
@@ -424,6 +463,7 @@ const api: AppApi = {
         ram_volumes: [],
         scratch: [],
         housekeeping: { last_run: null, error: null },
+        usage: { volumes: [], error: null },
       };
     }
     return storagePopulated;
@@ -539,7 +579,13 @@ if (scenario === "pairing") {
       ?.click();
   }, 150);
 }
-if (params.has("details")) {
+if (params.has("details") && view === "storage") {
+  setTimeout(
+    () => document.querySelector<HTMLButtonElement>('[data-item-key="volume:Stash"]')?.click(),
+    150,
+  );
+}
+if (params.has("details") && view === "machines") {
   setTimeout(() => {
     document.querySelector<HTMLButtonElement>('button[aria-label^="Actions for"]')?.click();
     setTimeout(() => {

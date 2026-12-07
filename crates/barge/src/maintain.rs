@@ -568,7 +568,15 @@ pub(crate) fn maintain(
         excluded: Vec::new(),
         straggler_scan_error: false,
     };
-    let result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
+    let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
+    if let Ok((None, error)) = &mut result {
+        if !options.dry_run && !pass.bounded.expired() {
+            let usage_deadline = deadline.min(core.clock.now_monotonic() + options.budget / 5);
+            if let Err(usage_error) = crate::usage::refresh(core, usage_deadline) {
+                record_error(error, usage_error);
+            }
+        }
+    }
     let finished_unix_ms = core.clock.now_unix_ms();
     let reclaimed_bytes = pass.bounded.report.deleted_bytes();
     let reclaimed_entries = pass.bounded.report.deleted.len();

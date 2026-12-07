@@ -78,6 +78,7 @@ function toStorageOverview(volumes: Array<SimpleVolume>): StorageOverview {
     ram_volumes: [],
     scratch: [],
     housekeeping: { last_run: null, error: null },
+    usage: { volumes: [], error: null },
   };
 }
 

@@ -266,6 +266,9 @@ The Details dialog shows a configured host stop command and idle interval. When 
   - **Volumes (built):** total free space and the worst exception lead. A row
     shows one volume's headroom and state. Detail adds its mount, durability
     and a free-space scale with reserve and floor marked.
+  - **Folder usage (built):** disk and RAM details show the five largest
+    folders from the [maintenance cache](resources.md#storage-usage), their
+    measurement age, and partial, stale and cleanup candidate labels.
   - **Scratch (built):** project, placement, bytes and fallback. Root counts
     and diagnosis belong in detail. The first read uses recorded sizes.
     A background read fills missing sizes without writing state.

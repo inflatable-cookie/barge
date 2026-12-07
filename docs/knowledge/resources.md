@@ -273,6 +273,42 @@ classes over by moving them (see [Moving a class](#moving-a-class)).
 Kept classes sit outside every expendable area (Q-006), so pruning can never
 reach them.
 
+### Storage usage
+
+After the sweeps, a live maintain pass spends up to a fifth of its budget
+(60 seconds by default, capped by the time left) measuring present registered
+volumes. It shares that time across volumes and checkpoints every ten
+seconds of walk time and at the end of each segment. The watchdog still bounds
+the whole process. Dry runs leave usage state alone.
+
+Each scan samples filesystem used bytes and free bytes available to the account.
+It reports top-level folders and the direct subfolders of registered class
+folders, including classes placed below the volume's top level. Paths are relative
+to the mount. A parent total includes its child rows. Unmanaged folders are
+measured with the same read-only walk. It counts allocated 512-byte blocks,
+including directory blocks, and attributes a hard-linked inode to the first
+folder encountered in the scan. It reads directory entries and metadata and
+skips symlinks and nested mounts. On Linux, Btrfs subvolumes reached as folders
+are included and share the filesystem's capacity reading. The Linux walk uses
+mount IDs from `statx` (Linux 5.8 or later) to distinguish bind mounts.
+
+Account state holds an atomic, strictly parsed `usage.json` (`barge.usage/1`).
+Its entries carry bytes, file count, newest mtime, completion time and whether
+the observation is complete. The separate checkpoint carries the directory
+cursor, partial totals and hard-link identities. The next pass resumes from
+that checkpoint. The public cache keeps the last complete row while its
+replacement is being measured. New rows can appear as partial while they are
+in progress or when part of the tree was unreadable or changed during the walk.
+Measurements reflect a live filesystem over the scan interval.
+
+`barge usage [--volume NAME] [--json]` reads the full cached breakdown in size
+order. It marks observations older than 48 hours as stale and lists completed
+folders with a newest mtime older than seven days as cleanup candidates.
+Candidates are informational. `barge status` shows the largest three cached
+rows per volume and the age of the oldest of those rows. Both report an
+unreadable cache and rely on maintenance for measurement.
+
+
 ### Layout
 
 The **layout** places each class on a volume and a folder under its `root_dir`
