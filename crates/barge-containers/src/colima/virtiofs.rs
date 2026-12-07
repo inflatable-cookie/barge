@@ -44,6 +44,23 @@ impl Colima {
         profile: &str,
         repo_root: &Path,
     ) -> Vec<String> {
+        self.surviving_virtiofs_handle_warning_entries(
+            profile,
+            repo_root,
+            Instant::now() + PROBE_TIMEOUT,
+        )
+        .into_iter()
+        .map(|(_, warning)| warning)
+        .collect()
+    }
+
+    /// Handle warnings with their counts, sampled before `deadline`.
+    pub(super) fn surviving_virtiofs_handle_warning_entries(
+        &self,
+        profile: &str,
+        repo_root: &Path,
+        deadline: Instant,
+    ) -> Vec<(usize, String)> {
         if self
             .require_managed(profile, "inspect VirtioFS handles")
             .is_err()
@@ -56,7 +73,6 @@ impl Colima {
         let Ok(root) = repo_root.canonicalize() else {
             return Vec::new();
         };
-        let deadline = Instant::now() + PROBE_TIMEOUT;
         let candidates = vz_processes(deadline);
         probe(&root, &disk, deadline, &candidates, |args, deadline| {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -68,7 +84,7 @@ impl Colima {
                 .map(|output| output.stdout)
         })
         .into_iter()
-        .map(|(pid, handles)| handles.warning(pid, &root, profile))
+        .map(|(pid, handles)| (handles.count, handles.warning(pid, &root, profile)))
         .collect()
     }
 

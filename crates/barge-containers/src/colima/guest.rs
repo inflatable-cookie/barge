@@ -8,20 +8,29 @@
 
 use std::path::Path;
 use std::process::Output;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::runtime::{require_macos_host, ColimaError};
 use super::Colima;
 use crate::Invocation;
 
 /// Bounds the guest cache drop that follows a teardown.
-pub const CACHE_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CACHE_DROP_TIMEOUT: Duration = Duration::from_secs(20);
+
+const HANDLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDLE_SETTLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Runs inside the guest. `sync` writes dirty pages before the drop asks Linux
 /// to reclaim the caches.
 const DROP_CACHES_SCRIPT: &str = "cd / && sync && echo 2 > /proc/sys/vm/drop_caches";
 
 const DROP_OPERATION: &str = "drop Colima guest VirtioFS caches";
+
+struct HandleWarning {
+    count: usize,
+    message: String,
+}
 
 impl Colima {
     /// Ask a managed profile's guest to drop its dentry and inode caches within
@@ -63,11 +72,12 @@ impl Colima {
     }
 
     /// Release a managed profile's guest VirtioFS references after a teardown.
-    /// It drops the caches within [`CACHE_DROP_TIMEOUT`], ignoring any failure,
-    /// then returns warnings about handles that survived, for the caller to
-    /// show. Only the caller knows whether its teardown used this profile, so
-    /// it decides whether to call this. Off macOS it drops nothing and returns
-    /// no warnings.
+    /// It makes a best-effort cache drop within [`CACHE_DROP_TIMEOUT`], then
+    /// polls surviving handles for up to three seconds after a successful
+    /// drop. Warnings describe a failed drop and any handles still present at
+    /// the end. Only the caller knows whether its teardown used this profile,
+    /// so it decides whether to call this. Off macOS it drops nothing and
+    /// returns no warnings.
     pub fn release_virtiofs_references_after_teardown(
         &self,
         profile: &str,
@@ -80,17 +90,186 @@ impl Colima {
         {
             return Vec::new();
         }
-        let _ = self.drop_virtiofs_dentry_caches(profile, CACHE_DROP_TIMEOUT);
-        #[cfg(target_os = "macos")]
-        {
-            self.surviving_virtiofs_handle_warnings(profile, repo_root)
+        let drop_result = self.drop_virtiofs_dentry_caches(profile, CACHE_DROP_TIMEOUT);
+        let settle_started = Instant::now();
+        let settle_deadline = settle_started + HANDLE_SETTLE_TIMEOUT;
+        release_warnings_after_drop(
+            profile,
+            drop_result,
+            || {
+                #[cfg(target_os = "macos")]
+                {
+                    self.surviving_virtiofs_handle_warning_entries(
+                        profile,
+                        repo_root,
+                        settle_deadline,
+                    )
+                    .into_iter()
+                    .map(|(count, message)| HandleWarning { count, message })
+                    .collect()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (repo_root, settle_deadline);
+                    Vec::new()
+                }
+            },
+            thread::sleep,
+            || settle_started.elapsed(),
+            HANDLE_SETTLE_TIMEOUT,
+            HANDLE_SETTLE_INTERVAL,
+        )
+    }
+}
+
+fn release_warnings_after_drop(
+    profile: &str,
+    drop_result: Result<Output, ColimaError>,
+    observe: impl FnMut() -> Vec<HandleWarning>,
+    wait: impl FnMut(Duration),
+    elapsed: impl FnMut() -> Duration,
+    timeout: Duration,
+    interval: Duration,
+) -> Vec<String> {
+    let (drop_succeeded, drop_warning) = cache_drop_warning(profile, drop_result);
+    let mut warnings = drop_warning.into_iter().collect::<Vec<_>>();
+    warnings.extend(settle_handle_warnings(
+        drop_succeeded,
+        observe,
+        wait,
+        elapsed,
+        timeout,
+        interval,
+    ));
+    warnings
+}
+
+fn cache_drop_warning(
+    profile: &str,
+    result: Result<Output, ColimaError>,
+) -> (bool, Option<String>) {
+    let detail = match result {
+        Ok(output) if output.status.success() => return (true, None),
+        Ok(output) => {
+            let status = output.status.code().map_or_else(
+                || "the process ended without an exit code".to_owned(),
+                |code| format!("exit code {code}"),
+            );
+            format!(
+                "command returned {status}; stderr excerpt: {}",
+                stderr_excerpt(&output.stderr)
+            )
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = repo_root;
-            Vec::new()
+        Err(ColimaError::Timeout { timeout, .. }) => format!(
+            "command timed out after {}; stderr excerpt: unavailable",
+            super::runtime::format_timeout_duration(timeout)
+        ),
+        Err(error) => format!("command failed ({error}); stderr excerpt: unavailable"),
+    };
+
+    (
+        false,
+        Some(format!(
+            "[warn] Colima profile `{profile}` could not drop guest VirtioFS caches: {detail}. Teardown continues."
+        )),
+    )
+}
+
+fn stderr_excerpt(stderr: &[u8]) -> String {
+    const EXCERPT_LIMIT: usize = 240;
+    const INPUT_TAIL_LIMIT: usize = 1024;
+
+    let tail_start = stderr.len().saturating_sub(INPUT_TAIL_LIMIT);
+    let tail = &stderr[tail_start..];
+    let normalized = String::from_utf8_lossy(tail)
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return "empty".to_owned();
+    }
+
+    let excerpt = normalized
+        .chars()
+        .rev()
+        .take(EXCERPT_LIMIT)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    if tail_start > 0 || normalized.chars().count() > EXCERPT_LIMIT {
+        format!("…{excerpt}")
+    } else {
+        excerpt
+    }
+}
+
+fn settle_handle_warnings(
+    drop_succeeded: bool,
+    mut observe: impl FnMut() -> Vec<HandleWarning>,
+    mut wait: impl FnMut(Duration),
+    mut elapsed: impl FnMut() -> Duration,
+    timeout: Duration,
+    interval: Duration,
+) -> Vec<String> {
+    let mut latest = observe();
+    let initial_count = total_handle_count(&latest);
+    if drop_succeeded && initial_count > 0 && !interval.is_zero() {
+        loop {
+            let spent = elapsed();
+            if spent >= timeout {
+                break;
+            }
+            wait(interval.min(timeout - spent));
+            if elapsed() >= timeout {
+                break;
+            }
+            latest = observe();
+            if total_handle_count(&latest) == 0 {
+                break;
+            }
         }
     }
+
+    let final_count = total_handle_count(&latest);
+    if final_count == 0 {
+        return Vec::new();
+    }
+
+    let trend = (final_count < initial_count).then(|| {
+        format!(
+            " Total handle count fell from {initial_count} to {final_count} during the settle window."
+        )
+    });
+    let multiple_processes = latest.len() > 1;
+    latest
+        .into_iter()
+        .map(|warning| {
+            let mut message = warning.message;
+            if multiple_processes {
+                message.push_str(&format!(
+                    " Final profile-wide count: {final_count} open VirtioFS handles."
+                ));
+            }
+            if let Some(trend) = &trend {
+                message.push_str(trend);
+            }
+            message
+        })
+        .collect()
+}
+
+fn total_handle_count(warnings: &[HandleWarning]) -> usize {
+    warnings.iter().map(|warning| warning.count).sum()
 }
 
 #[cfg(test)]

@@ -98,3 +98,17 @@ barge container release <id> [--json]
 
 Stop the stack before releasing its reservation. See the
 [JSON contract](contracts/consumption.md#success-documents).
+
+## Colima VirtioFS release
+
+After a teardown that used a managed Colima profile, the caller can ask Barge
+to drop the guest's VirtioFS dentry and inode caches. This is best effort: the
+bounded cache drop may take up to 20 seconds, and a failure or non-zero exit
+adds a warning without changing the teardown result. The warning includes the
+exit code or timeout and a short stderr excerpt when one is available.
+
+After a successful drop, Barge samples surviving workspace handles every
+250 ms for up to three seconds. It warns only for handles present in the final
+sample, with the final count and whether that count fell while settling. The
+caller chooses whether to run this maintenance because it knows which profile
+the teardown used. The operation is macOS-only and refuses undeclared profiles.

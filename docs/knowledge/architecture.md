@@ -328,11 +328,13 @@ swap marker, lock directory and platform overrides; host Colima operations are
 macOS-only (pure parsing and planning stay portable), and an undeclared profile
 is never rewritten, created, migrated or stopped. Explicit recovery and reset
 hold the configured lifecycle lock and verify Lima pidfiles, process identity
-and hostagent arguments before signalling. Guest maintenance drops a managed
-profile's VirtioFS caches after a teardown, reports surviving
-Virtualization.framework handles, and prunes stale nerdctl health-check pid
-files. Each requires a managed profile. The `testing` feature permits a host OS
-override for fake runners on other platforms; its non-macOS recovery refuses
+and hostagent arguments before signalling. Guest maintenance makes a bounded,
+best-effort VirtioFS cache drop after teardown, then settles and reports any
+remaining Virtualization.framework handles; its release behavior is in
+[containers](containers.md#colima-virtiofs-release). It also prunes stale
+nerdctl health-check pid files. Each operation requires a managed profile. The
+`testing` feature permits a host OS override for fake runners on other
+platforms; its non-macOS recovery refuses
 process inspection when a pidfile exists. Control-command failures expose
 bounded, sanitized output, and status detail retains unavailable probe output.
 The caller can name itself in operator advice. Recovery creates a missing Colima
