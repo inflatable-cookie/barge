@@ -1,0 +1,1 @@
+Run `barge maintain` at utility I/O priority instead of throttle (best-effort level 7 on Linux), end runs stuck past budget plus a 2-minute grace with an incomplete run, skip held area locks with a kept reason, and show running or budget-stopped runs in `barge status`. The scheduler no longer sets `LowPriorityIO` or the idle I/O class, which starved maintain on a busy disk.

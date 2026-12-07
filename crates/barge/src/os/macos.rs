@@ -271,24 +271,35 @@ pub(super) fn console_lock_state() -> crate::run::LockState {
 
 const IOPOL_TYPE_DISK: libc::c_int = 0;
 const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
-const IOPOL_THROTTLE: libc::c_int = 3;
+// `taskpolicy -d utility` resolves to 4 on macOS 27 (verified with
+// `getiopolicy_np` after `taskpolicy -d <name>`: default 0, passive 2,
+// throttle 3, utility 4, standard 5). Apple has renumbered these before, so a
+// set that does not read back as utility restores the previous policy.
+const IOPOL_UTILITY: libc::c_int = 4;
 
 unsafe extern "C" {
     fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
 }
 
-/// Set `IOPOL_THROTTLE` on the current process and return its previous policy.
+/// Set `IOPOL_UTILITY` on the current process and return its previous policy.
+///
+/// Utility (not throttle): a throttled maintain starved indefinitely on a busy
+/// Stash volume in 2026-12, blocking in `open()` while holding `maintain.lock`.
+/// Utility still yields to interactive I/O without starving background work.
 pub(super) fn set_low_io_priority() -> Option<libc::c_int> {
     // SAFETY: `getiopolicy_np` and `setiopolicy_np` take plain integer enum constants.
     unsafe {
         let previous = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
-        if previous < 0 || previous == IOPOL_THROTTLE {
+        if previous < 0 || previous == IOPOL_UTILITY {
             return None;
         }
-        if setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE) == 0 {
+        if setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY) == 0
+            && getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) == IOPOL_UTILITY
+        {
             Some(previous)
         } else {
+            let _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, previous);
             None
         }
     }
@@ -307,7 +318,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn low_io_priority_sets_throttle_and_restores_previous_policy() {
+    fn low_io_priority_sets_utility_and_restores_previous_policy() {
         // SAFETY: `getiopolicy_np` reads the current process disk I/O policy.
         let initial = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
         assert!(initial >= 0);
@@ -315,7 +326,8 @@ mod tests {
             let _guard = crate::os::low_io_priority();
             // SAFETY: `getiopolicy_np` reads the active process disk I/O policy.
             let active = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };
-            assert_eq!(active, IOPOL_THROTTLE);
+            // Utility, never throttle: throttle starved maintain on a busy disk.
+            assert_eq!(active, IOPOL_UTILITY);
         }
         // SAFETY: `getiopolicy_np` verifies restoration after the guard drops.
         let restored = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS) };

@@ -1004,6 +1004,19 @@ impl AreaLock {
         Ok(Self { _file: file })
     }
 
+    /// Take the area lock without waiting. `None` means another holder has it
+    /// right now. Maintain tries this first so the uncontended path costs no
+    /// clock reads, then falls back to a bounded wait.
+    pub(crate) fn try_acquire(directory: &Path) -> Result<Option<Self>> {
+        let path = directory.join(BARGE_DIR).join(AREA_LOCK);
+        let file = crate::os::open_lock(&path, "cannot open the area lock")?;
+        if crate::os::flock(&file, Mode::Exclusive, false)? {
+            Ok(Some(Self { _file: file }))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Take the area lock, waiting no longer than `wait`. `None` means another
     /// holder kept it for that long, so the caller can skip advisory work.
     pub(crate) fn acquire_within(directory: &Path, wait: Duration) -> Result<Option<Self>> {

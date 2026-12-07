@@ -29,7 +29,9 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::area::{Area, AreaLock, TRASH_DIR};
 use crate::clock::Clock;
@@ -233,26 +235,79 @@ impl Area {
     }
 }
 
+/// Kept reason when an area lock is held: the pass skips the area and the next
+/// run resumes where this one stopped.
+pub(crate) const AREA_LOCK_SKIPPED_REASON: &str = "area lock held; skipped this pass";
+
+/// Step-boundary progress shared with the maintain watchdog, so an expired run
+/// still records what it reclaimed before it was stopped.
+#[derive(Debug, Default)]
+pub(crate) struct WatchdogProgress {
+    bytes: AtomicU64,
+    entries: AtomicU64,
+    kept: AtomicU64,
+}
+
+impl WatchdogProgress {
+    pub(crate) fn store_report(&self, report: &SweepReport) {
+        self.bytes.store(report.deleted_bytes(), Ordering::Relaxed);
+        self.entries.store(
+            u64::try_from(report.deleted.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.kept.store(
+            u64::try_from(report.kept.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.entries.load(Ordering::Relaxed),
+            self.kept.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Time-bounded sweep cursor and progress state shared across trash and scratch passes.
 pub(crate) struct BoundedSweep<'a> {
     pub(crate) deadline: Instant,
     pub(crate) clock: &'a dyn Clock,
     pub(crate) did_work: bool,
     pub(crate) report: SweepReport,
+    progress: Arc<WatchdogProgress>,
 }
 
 impl<'a> BoundedSweep<'a> {
-    pub(crate) fn new(deadline: Instant, clock: &'a dyn Clock) -> Self {
+    pub(crate) fn new(
+        deadline: Instant,
+        clock: &'a dyn Clock,
+        progress: Arc<WatchdogProgress>,
+    ) -> Self {
         Self {
             deadline,
             clock,
             did_work: false,
             report: SweepReport::default(),
+            progress,
         }
     }
 
     pub(crate) fn expired(&self) -> bool {
+        if self.did_work {
+            self.progress.store_report(&self.report);
+        }
         self.did_work && self.clock.now_monotonic() >= self.deadline
+    }
+
+    /// How long a maintain step may wait for an area lock: capped, and never
+    /// past the deadline, so a held lock skips the area instead of stalling.
+    pub(crate) fn lock_wait(&self) -> Duration {
+        const CAP: Duration = Duration::from_secs(10);
+        self.deadline
+            .saturating_duration_since(self.clock.now_monotonic())
+            .min(CAP)
     }
 }
 
@@ -306,6 +361,17 @@ pub(crate) fn dry_run_trash(
     Ok(false)
 }
 
+/// Take the area lock for one maintain step: a fast non-blocking attempt first
+/// so the uncontended path costs no clock reads, then a bounded wait that
+/// respects the deadline. `None` means the lock stayed held, so the caller
+/// skips the area this pass.
+fn acquire_for_maintain(directory: &Path, sweep: &BoundedSweep<'_>) -> Result<Option<AreaLock>> {
+    if let Some(lock) = AreaLock::try_acquire(directory)? {
+        return Ok(Some(lock));
+    }
+    AreaLock::acquire_within(directory, sweep.lock_wait())
+}
+
 /// Claim and delete entries from `<directory>/.trash` one at a time until the
 /// folder is clear or `sweep.deadline` expires. Returns `true` when paused by
 /// the deadline.
@@ -324,9 +390,20 @@ pub(crate) fn sweep_trash_bounded(
     let key = area.key().label();
     let mut reported_kept = HashSet::new();
     let mut attempted_names: HashSet<String> = HashSet::new();
-    let entries = {
-        let _lock = AreaLock::acquire(directory)?;
-        sorted_trash_entries(&trash)?
+    let entries = match acquire_for_maintain(directory, sweep)? {
+        Some(_lock) => sorted_trash_entries(&trash)?,
+        None => {
+            // A held lock skips the area this pass; the unchanged cursor
+            // resumes here on the next run.
+            kept(
+                &mut sweep.report,
+                &mut reported_kept,
+                trash.clone(),
+                AREA_LOCK_SKIPPED_REASON,
+            );
+            sweep.did_work = true;
+            return Ok(true);
+        }
     };
     for path in entries {
         let name = entry_name(&path);
@@ -339,7 +416,21 @@ pub(crate) fn sweep_trash_bounded(
             return Ok(true);
         }
         let claimed = {
-            let _lock = AreaLock::acquire(directory)?;
+            let _lock = match acquire_for_maintain(directory, sweep)? {
+                Some(lock) => lock,
+                None => {
+                    // A held lock skips the area this pass; last_entry is left
+                    // alone so the next run resumes at this same entry.
+                    kept(
+                        &mut sweep.report,
+                        &mut reported_kept,
+                        path,
+                        AREA_LOCK_SKIPPED_REASON,
+                    );
+                    sweep.did_work = true;
+                    return Ok(true);
+                }
+            };
             match inspect_trash_entry(&path, &key)? {
                 EntryAction::Gone => None,
                 EntryAction::Keep(reason) => {

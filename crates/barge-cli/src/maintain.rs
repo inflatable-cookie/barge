@@ -28,7 +28,7 @@ pub(crate) fn maintain(arguments: &[String], json: bool) -> Result<()> {
     } else {
         Barge::open()?
     };
-    let report = barge.maintain(MaintainOptions { dry_run, budget })?;
+    let report = barge.maintain(MaintainOptions::new().dry_run(dry_run).budget(budget))?;
     if json {
         document("barge.maintain/1", vec![("maintain", json!(report))])?;
     } else {

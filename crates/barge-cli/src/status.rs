@@ -8,7 +8,9 @@ use barge_machine::{MachineLink, PowerState, Registry, ServicePhase, State};
 use serde_json::{json, Value};
 
 use crate::args::{expect_no_positionals, Options};
-use crate::human::{age_text, area_line, describe_state, format_size, now_unix_ms, volume_line};
+use crate::human::{
+    age_text, area_line, describe_state, elapsed_text, format_size, now_unix_ms, volume_line,
+};
 use crate::output::{
     document, documented_maintain_run, documented_scratch_defaults, documented_status,
 };
@@ -60,6 +62,11 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
         Err(error) => (None, Some(error.to_string())),
     };
     let maintain = barge.last_maintain();
+    let running_since = barge
+        .maintain_state()
+        .map(|state| state.and_then(|state| state.running_since_unix_ms))
+        .unwrap_or(None);
+    let maintain_locked = barge.maintain_locked().unwrap_or(false);
     let scratch_defaults = barge.scratch_defaults();
     let skill = barge.skill_check();
     let network = observe_network();
@@ -131,7 +138,10 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     if !volumes.iter().any(|v| v.spec.ram.is_some()) {
         println!("  RAM: not configured");
     }
-    println!("{}", housekeeping_line(now_unix_ms(), &maintain));
+    println!(
+        "{}",
+        housekeeping_line(now_unix_ms(), &maintain, running_since, maintain_locked)
+    );
     if let Some(line) = straggler_line(&maintain) {
         println!("{line}");
     }
@@ -218,7 +228,27 @@ pub(crate) fn status(arguments: &[String], json_output: bool) -> Result<()> {
     Ok(())
 }
 
-fn housekeeping_line(now_ms: u64, maintain: &Result<Option<MaintainRun>>) -> String {
+fn housekeeping_line(
+    now_ms: u64,
+    maintain: &Result<Option<MaintainRun>>,
+    running_since: Option<u64>,
+    locked: bool,
+) -> String {
+    if locked {
+        return match running_since {
+            Some(started) => format!(
+                "  Housekeeping: running for {}",
+                elapsed_text(now_ms.saturating_sub(started))
+            ),
+            None => "  Housekeeping: running".to_string(),
+        };
+    }
+    if let Some(started) = running_since {
+        return format!(
+            "  Housekeeping: last run incomplete (interrupted {})",
+            age_text(now_ms, started)
+        );
+    }
     match maintain {
         Ok(None) => "  Housekeeping: not yet run".to_string(),
         Ok(Some(run)) => {
@@ -229,6 +259,12 @@ fn housekeeping_line(now_ms: u64, maintain: &Result<Option<MaintainRun>>) -> Str
             } else {
                 "entries"
             };
+            if run.budget_exceeded {
+                return format!(
+                    "  Housekeeping: last run incomplete (budget), reclaimed {size} in {} {noun}",
+                    run.reclaimed_entries
+                );
+            }
             if let Some(error) = &run.error {
                 format!(
                     "  Housekeeping: failed {age} ({error}); reclaimed {size} in {} {noun}",
@@ -434,6 +470,52 @@ fn observe_network_at(control: &std::path::Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn maintain_run(complete: bool, budget_exceeded: bool, error: Option<&str>) -> MaintainRun {
+        MaintainRun {
+            started_unix_ms: 1_000_000,
+            finished_unix_ms: 1_001_000,
+            reclaimed_bytes: 10,
+            reclaimed_entries: 1,
+            kept_entries: 0,
+            complete,
+            error: error.map(str::to_string),
+            budget_exceeded,
+            straggler_mode: None,
+            straggler_count: None,
+            straggler_bytes: None,
+            stragglers_excluded: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn housekeeping_line_names_running_budget_and_interrupted_runs() {
+        let paused = Ok(Some(maintain_run(false, false, None)));
+        assert!(housekeeping_line(1_002_000, &paused, None, false).contains("paused at time limit"));
+
+        let budgeted = Ok(Some(maintain_run(false, true, None)));
+        assert_eq!(
+            housekeeping_line(1_002_000, &budgeted, None, false),
+            "  Housekeeping: last run incomplete (budget), reclaimed 10 B in 1 entry"
+        );
+
+        let failed = Ok(Some(maintain_run(false, false, Some("boom"))));
+        assert!(housekeeping_line(1_002_000, &failed, None, false).contains("failed"));
+
+        assert_eq!(
+            housekeeping_line(2_000_000, &paused, Some(1_000_000), true),
+            "  Housekeeping: running for 16 min"
+        );
+        assert_eq!(
+            housekeeping_line(2_000_000, &paused, None, true),
+            "  Housekeeping: running"
+        );
+        assert!(
+            housekeeping_line(2_000_000, &paused, Some(1_000_000), false)
+                .contains("incomplete (interrupted")
+        );
+    }
 
     #[test]
     fn absent_gateway_is_down_with_unknown_routes() {

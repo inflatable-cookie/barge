@@ -805,3 +805,120 @@ fn maintain_straggler_glob_exclusions_protect_matching_paths() {
     assert!(!swept.exists(), "non-matching {swept:?} should be deleted");
     assert_eq!(report.excluded.len(), 2, "{:?}", report.excluded);
 }
+
+#[test]
+fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
+    let temp = TempDir::new("maintain-watchdog").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    // Trash an entry so the pass has work waiting past the stall.
+    let area = barge.area(AreaSpec::new("ns", "pool", "Stash")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let trash_dir = root.path.parent().unwrap().join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let trashed = trash_dir.join(format!("entry-{}", root.folder));
+    fs::rename(&root.path, &trashed).unwrap();
+
+    // Stall the pass with the maintenance lock held until the watchdog records
+    // the incomplete run. No real I/O stalls: the probe polls the state file.
+    let state_file = state.join("maintain.json");
+    barge::testing::set_maintain_probe(Some(Box::new(move || {
+        let started = std::time::Instant::now();
+        loop {
+            let body = fs::read_to_string(&state_file).unwrap_or_default();
+            if body.contains("\"budget_exceeded\": true") {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "watchdog did not record an incomplete run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })));
+
+    let err = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_millis(100))
+                .watchdog_grace(Duration::from_millis(200))
+                .watchdog_exit(false),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(err.to_string().contains("time budget"), "{err}");
+
+    let recorded = barge.last_maintain().unwrap().unwrap();
+    assert!(!recorded.complete);
+    assert!(recorded.budget_exceeded);
+    assert!(recorded.error.is_none());
+    assert!(barge
+        .maintain_state()
+        .unwrap()
+        .unwrap()
+        .running_since_unix_ms
+        .is_none());
+    assert!(!barge.maintain_locked().unwrap());
+
+    // The lock is free afterwards: a fresh pass runs and finishes the work.
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(report.complete);
+    assert!(!trashed.exists());
+}
+
+#[test]
+fn maintain_skips_held_area_lock_and_resumes_next_pass() {
+    let temp = TempDir::new("maintain-held-lock").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+
+    let area = barge.area(AreaSpec::new("ns", "pool", "Stash")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let area_dir = root.path.parent().unwrap().to_path_buf();
+    let trash_dir = area_dir.join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let trashed = trash_dir.join(format!("entry-{}", root.folder));
+    fs::rename(&root.path, &trashed).unwrap();
+
+    // Hold the area lock so the trash sweep cannot take it.
+    let lock_path = area_dir.join(".barge").join("area.lock");
+    let _held = barge::testing::hold_path_exclusive(&lock_path).unwrap();
+
+    // A tiny budget bounds the lock wait; the pass skips the area with a kept
+    // reason instead of blocking.
+    let skipped = barge
+        .maintain(MaintainOptions::new().budget(Duration::from_millis(50)))
+        .unwrap();
+    assert!(!skipped.complete);
+    assert!(trashed.exists());
+    assert!(
+        skipped
+            .kept
+            .iter()
+            .any(|kept| kept.reason.contains("area lock held")),
+        "kept: {:?}",
+        skipped.kept
+    );
+
+    // Releasing the lock lets the next run resume where the pass stopped.
+    drop(_held);
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(report.complete);
+    assert!(report.resumed);
+    assert!(!trashed.exists());
+}

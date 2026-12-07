@@ -345,6 +345,17 @@ pub(crate) fn age_text(now_ms: u64, then_ms: u64) -> String {
     }
 }
 
+/// How long something has been running: "12 s", "3 min", "2 h", "4 d".
+pub(crate) fn elapsed_text(ms: u64) -> String {
+    let seconds = ms / 1000;
+    match seconds {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3_600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3_600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
 /// How long until a pending action fires: "in 9 s", rounding up, never negative.
 pub(crate) fn until_text(now_ms: u64, deadline_ms: u64) -> String {
     format!("in {} s", deadline_ms.saturating_sub(now_ms).div_ceil(1000))

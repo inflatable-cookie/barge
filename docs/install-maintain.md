@@ -2,8 +2,9 @@
 
 `barge maintain` sweeps expired idle scratch roots (including on an attached RAM
 volume) and reaps leftover entries in Barge area `.trash/` folders, respecting
-holds and pins. It runs at low I/O priority, stops when its time budget expires,
-and resumes from the saved cursor on the next run.
+holds and pins. It runs at utility I/O priority, pauses when its time budget
+expires and resumes from the saved cursor on the next run, and a watchdog ends
+the process if it is still stuck at budget plus a 2-minute grace period.
 
 Install `barge` at a stable path (such as `~/.local/bin/barge` or
 `/usr/local/bin/barge`), then opt into the hourly per-user timer once:
@@ -21,18 +22,21 @@ installed path, or uninstall and reinstall to point the timer at a new path.
 
 `barge maintain install` writes a per-user LaunchAgent at
 `~/Library/LaunchAgents/dev.barge.maintain.plist` with a 3600-second
-`StartInterval`, `ProcessType=Background`, `LowPriorityIO=true`, and
-`BARGE_STATE_DIR` pinned to the account state directory, then bootstraps it into
-the current GUI session. `--dry-run` prints the plist without writing files or
-calling `launchctl`.
+`StartInterval`, `ProcessType=Background` (and deliberately no `LowPriorityIO`:
+launchd applies `IOPOL_THROTTLE` for it, which starved maintain on a busy disk;
+the process sets `IOPOL_UTILITY` itself), and `BARGE_STATE_DIR` pinned to the
+account state directory, then bootstraps it into the current GUI session.
+`--dry-run` prints the plist without writing files or calling `launchctl`.
 
 ## Linux
 
 `barge maintain install` writes `barge-maintain.service` and
 `barge-maintain.timer` under `~/.config/systemd/user/` (respecting
-`XDG_CONFIG_HOME`) with `IOSchedulingClass=idle` and `OnUnitActiveSec=1h`, then
-reloads and enables `barge-maintain.timer`. `--dry-run` prints both units
-without modifying the session.
+`XDG_CONFIG_HOME`) with `IOSchedulingClass=best-effort` and
+`IOSchedulingPriority=7` (the idle class starved maintain the same way
+`IOPOL_THROTTLE` did on macOS) and `OnUnitActiveSec=1h`, then reloads and
+enables `barge-maintain.timer`. `--dry-run` prints both units without modifying
+the session.
 
 ## Uninstall and manual runs
 

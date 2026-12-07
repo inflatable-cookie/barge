@@ -63,8 +63,8 @@ pub use known_links::KnownLink;
 pub use layout::{Class, Layout, Placement, ResourcePath, SurveyItem};
 pub use maintain::{
     ExcludedStraggler, MaintainConfig, MaintainCursor, MaintainOptions, MaintainPhase,
-    MaintainReport, MaintainRun, StragglerAction, StragglerCandidate, StragglerMode,
-    DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS,
+    MaintainReport, MaintainRun, MaintainState, StragglerAction, StragglerCandidate, StragglerMode,
+    DEFAULT_MAINTAIN_BUDGET, DEFAULT_STRAGGLER_GRACE_SECONDS, MAINTAIN_WATCHDOG_GRACE,
 };
 pub use move_plan::{
     MoveApplyOptions, MoveArea, MoveBinding, MoveLayout, MovePlan, MoveReport, UnrecordedLink,
