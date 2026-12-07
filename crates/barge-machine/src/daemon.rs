@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use ureq::Timeout;
 
+#[cfg(feature = "async")]
 mod tunnel;
 
 use crate::{

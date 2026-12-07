@@ -13,6 +13,7 @@ mod run;
 pub mod seal;
 pub mod secrets;
 mod service;
+#[cfg(feature = "async")]
 mod service_forward;
 mod state;
 mod wol;
@@ -71,6 +72,7 @@ pub use service::{
     SERVICE_LOG_SCHEMA, SERVICE_RENEW_SCHEMA, SERVICE_START_SCHEMA, SERVICE_STATUS_SCHEMA,
     SERVICE_TUNNEL_PROTOCOL,
 };
+#[cfg(feature = "async")]
 pub use service_forward::{ForwardedPort, ServiceForward};
 
 pub use run::{

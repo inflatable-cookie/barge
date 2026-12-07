@@ -9,6 +9,13 @@ repository.workspace = true
 description = "Barge's machine registry, Wake-on-LAN and daemon protocol types"
 
 [features]
+# On by default so existing consumers keep building unchanged. The service
+# tunnel and its forward task need Tokio; everything else (the registry,
+# Wake-on-LAN, the blocking `barged` client and run placement) stays sync.
+# Storage-only and run-placement consumers opt out with
+# `default-features = false`, which drops Tokio from their tree.
+default = ["async"]
+async = ["dep:httparse", "dep:tokio"]
 testing = []
 
 [dependencies]
@@ -27,8 +34,11 @@ zeroize.workspace = true
 # The client for `barged` (see the workspace manifest for why it carries no TLS
 # stack).
 ureq.workspace = true
-httparse.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+# The service tunnel parses its HTTP/1.1 upgrade headers with httparse.
+httparse = { workspace = true, optional = true }
+# Async TCP streams for service tunnels, behind the `async` feature. Ordinary
+# daemon requests stay blocking.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
