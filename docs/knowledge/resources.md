@@ -72,6 +72,7 @@ Register a RAM volume alongside the disk volumes with `volume add-ram`.
 The same registry gives scratch, status and sweep one name for the volume even
 after a reboot. A RAM volume is dedicated to scratch. The
 [setup guide](../install-scratch.md) covers macOS and Linux.
+Managed RAM volume roots are created with mode `0755`.
 
 `scratch new --volume RAM --fallback Stash` tries RAM first, then the named
 scratch drive. The library takes the same ordered preference through

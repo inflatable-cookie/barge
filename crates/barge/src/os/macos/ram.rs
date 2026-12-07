@@ -36,8 +36,10 @@ pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
                 mount.display()
             )));
         }
-        let _directory = crate::os::open_directory(mount)
+        let directory = crate::os::open_directory(mount)
             .map_err(|error| Error::io("cannot open new RAM volume", mount, &error))?;
+        crate::os::set_directory_mode(&directory, 0o755)
+            .map_err(|error| Error::io("cannot set new RAM volume permissions", mount, &error))?;
         let uuid = super::volume_uuid(mount)?
             .ok_or_else(|| Error::refused("cannot identify the new APFS RAM volume"))?;
         crate::ram::write_marker(mount, id, &uuid)

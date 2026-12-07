@@ -231,6 +231,13 @@ pub(crate) fn open_directory(folder: &Path) -> std::io::Result<File> {
         .open(folder)
 }
 
+/// Set a directory's mode through its already-open descriptor.
+pub(crate) fn set_directory_mode(directory: &File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    directory.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
 /// Open a file inside an open folder, without following a symlink at it.
 pub(crate) fn open_marker_at(directory: &File, name: &str) -> std::io::Result<File> {
     use std::ffi::CString;
