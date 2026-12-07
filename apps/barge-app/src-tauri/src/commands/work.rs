@@ -680,7 +680,7 @@ mod tests {
                     Ok(TeardownOutcome::ok(0))
                 }
             }
-            let opts = LeaseAcquireOptions::new(Duration::from_secs(5), Duration::from_millis(50))
+            let opts = LeaseAcquireOptions::new(Duration::ZERO, Duration::ZERO)
                 .with_lock_dir(renew_lock_dir);
             let outcome =
                 acquire_container_lease(Some(&acc), &IdleRuntime, &renew_req, &opts).unwrap();
@@ -701,13 +701,21 @@ mod tests {
         );
         drop(renewed_lease);
 
-        // Case B: Consumer renews the HoldReleased lease first; a stale release
-        // for the old ID must see the renewal under the lock and skip teardown.
-        let stale_id = account.container_status().unwrap()[0].id.clone();
-        struct NoopRuntime {
+        // Case B: Consumer reacquires the HoldReleased lease first; a later
+        // stale release for the old ID must not tear down the renewed project.
+        use barge::container::ContainerEndReason;
+
+        let released = account.container_status().unwrap().remove(0);
+        assert_eq!(
+            released.ended.map(|ending| ending.reason),
+            Some(ContainerEndReason::HoldReleased),
+            "case B must begin with a released hold"
+        );
+        let stale_id = released.id;
+        struct CountingRuntime {
             teardowns: Mutex<usize>,
         }
-        impl LeaseRuntime for NoopRuntime {
+        impl LeaseRuntime for CountingRuntime {
             fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
                 Ok(vec!["colima".into()])
             }
@@ -724,20 +732,39 @@ mod tests {
                 Ok(TeardownOutcome::ok(0))
             }
         }
-        let noop = NoopRuntime {
+        let reacquire_runtime = CountingRuntime {
             teardowns: Mutex::new(0),
         };
-        let opts = LeaseAcquireOptions::new(Duration::from_secs(1), Duration::from_millis(50))
+        let opts = LeaseAcquireOptions::new(Duration::ZERO, Duration::ZERO)
             .with_lock_dir(lock_dir.clone());
         let LeaseAcquireOutcome::Leased(live_again) =
-            acquire_container_lease(Some(&account), &noop, &request, &opts).unwrap()
+            acquire_container_lease(Some(&account), &reacquire_runtime, &request, &opts).unwrap()
         else {
             panic!("expected renewed lease");
         };
+        assert_ne!(
+            live_again.id(),
+            stale_id,
+            "reacquire must use a fresh lease ID"
+        );
+        assert_eq!(
+            *reacquire_runtime.teardowns.lock().unwrap(),
+            0,
+            "reacquiring a HoldReleased lease must not tear down its project"
+        );
+
+        let stale_release_runtime = CountingRuntime {
+            teardowns: Mutex::new(0),
+        };
         let err =
-            release_container_with_runtime(&account, &noop, &lock_dir, &stale_id).unwrap_err();
+            release_container_with_runtime(&account, &stale_release_runtime, &lock_dir, &stale_id)
+                .unwrap_err();
         assert!(err.contains("was not found") || err.contains("renewed"));
-        assert_eq!(*noop.teardowns.lock().unwrap(), 0);
+        assert_eq!(
+            *stale_release_runtime.teardowns.lock().unwrap(),
+            0,
+            "releasing a stale lease ID must not tear down the renewed project"
+        );
         // Live lease remains untouched.
         assert_eq!(account.container_status().unwrap().len(), 1);
         assert_eq!(account.container_status().unwrap()[0].id, live_again.id());
