@@ -43,6 +43,13 @@ Use `barge gateway start` to run the Barge host in the foreground. Add a route
 with `barge gateway add app.test 127.0.0.1:3000 my-tool my-project --lease 1h`
 and remove it with `barge gateway remove app.test my-tool my-project`.
 
+## Proxy timeouts
+
+TLS handshakes and incoming HTTP headers each have a 30-second timeout. The
+upstream HTTP exchange has a 300-second timeout through receipt of the response
+headers. Once those headers arrive, the gateway forwards the body stream without
+a body timeout, including WebSocket, server-sent event and chunked responses.
+
 ## Privileged setup and hosting
 
 The [install guide](../install-gateway.md) covers the Barge host. Installation

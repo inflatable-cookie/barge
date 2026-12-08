@@ -1,6 +1,7 @@
 mod upstreams;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 use std::time::Duration;
@@ -26,7 +27,23 @@ pub(crate) use upstreams::Upstreams;
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+
+enum ResponseHeadError<E> {
+    Upstream(E),
+    Timeout,
+}
+
+async fn response_head<F, T, E>(future: F, limit: Duration) -> Result<T, ResponseHeadError<E>>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    match timeout(limit, future).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(error)) => Err(ResponseHeadError::Upstream(error)),
+        Err(_) => Err(ResponseHeadError::Timeout),
+    }
+}
 
 pub(crate) async fn serve(
     stream: TcpStream,
@@ -170,16 +187,17 @@ async fn handle(
         headers.insert("x-forwarded-for", ip);
     }
 
-    let mut upstream = match timeout(RESPONSE_TIMEOUT, pool.request(req)).await {
-        Ok(Ok(upstream)) => upstream,
-        Ok(Err(error)) => {
+    // The client future ends at the response head; the returned body streams afterward.
+    let mut upstream = match response_head(pool.request(req), RESPONSE_TIMEOUT).await {
+        Ok(upstream) => upstream,
+        Err(ResponseHeadError::Upstream(error)) => {
             state.counters.upstream_errors.fetch_add(1, Relaxed);
             tracing::debug!(%error, "gateway upstream request failed");
             return response(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
-        Err(_) => {
+        Err(ResponseHeadError::Timeout) => {
             state.counters.upstream_errors.fetch_add(1, Relaxed);
-            return response(StatusCode::GATEWAY_TIMEOUT, "upstream response timed out");
+            return upstream_timeout_response();
         }
     };
     let upgraded = upstream.status() == StatusCode::SWITCHING_PROTOCOLS;
@@ -204,6 +222,10 @@ async fn handle(
     state.counters.proxied_requests.fetch_add(1, Relaxed);
     strip_hop_headers(upstream.headers_mut(), upgraded);
     upstream.map(BodyExt::boxed_unsync)
+}
+
+fn upstream_timeout_response() -> Response<Body> {
+    response(StatusCode::GATEWAY_TIMEOUT, "upstream response timed out")
 }
 
 fn status_endpoint(
@@ -308,4 +330,41 @@ fn response(status: StatusCode, message: impl Into<Bytes>) -> Response<Body> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn accepts_response_head_after_more_than_the_old_timeout() {
+        let result = response_head(
+            async {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                Ok::<_, Infallible>(StatusCode::OK)
+            },
+            RESPONSE_TIMEOUT,
+        )
+        .await;
+
+        assert!(matches!(result, Ok(StatusCode::OK)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_head_timeout_maps_to_gateway_timeout() {
+        let result = response_head(
+            async {
+                tokio::time::sleep(RESPONSE_TIMEOUT + Duration::from_secs(1)).await;
+                Ok::<_, Infallible>(())
+            },
+            RESPONSE_TIMEOUT,
+        )
+        .await;
+
+        assert!(matches!(result, Err(ResponseHeadError::Timeout)));
+        assert_eq!(
+            upstream_timeout_response().status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+    }
 }
