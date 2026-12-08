@@ -688,6 +688,235 @@ fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
     });
 }
 
+#[test]
+fn foreign_listener_during_service_handoff_is_never_published() {
+    use barge_machine::{DaemonClient, ServicePhase, ServicePort, ServiceStart};
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_owned()),
+            max_services: 1,
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(NoPower),
+        None,
+    );
+    let fixture = GitFixture::new(&[("a.txt", "handoff fixture")]);
+    let repo = "https://example.invalid/handoff.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-handoff",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None,
+                )
+            )
+            .0,
+        200
+    );
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut run = sleep_run("handoff-service", repo, &fixture, 0, 0);
+    run.version = RunVersion::V2;
+    run.env
+        .insert("RUN_HANDOFF_EXIT_ONE".to_owned(), "1".to_owned());
+    run.env.insert(
+        "RUN_HANDOFF_CONTROL".to_owned(),
+        control.local_addr().unwrap().to_string(),
+    );
+    run.command = vec![
+        std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        "--exact".to_owned(),
+        "service_handoff_fixture".to_owned(),
+        "--nocapture".to_owned(),
+    ];
+    let client = DaemonClient::at(format!("http://{}", server.addr));
+    client
+        .service_start(&ServiceStart::new(
+            run,
+            None,
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 4173,
+            }],
+        ))
+        .unwrap();
+    let (mut channel, _) = control.accept().unwrap();
+    channel
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut bytes = [0; 2];
+    channel.read_exact(&mut bytes).unwrap();
+    let port = u16::from_be_bytes(bytes);
+    // The workload has not bound the released reservation. This separate
+    // process takes it before allowing the workload to exit.
+    let _foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let starting = client.service_status("handoff-service").unwrap();
+    assert_eq!(starting.phase, ServicePhase::Starting);
+    assert_eq!(starting.ports[0].address, None);
+    channel.write_all(&[1]).unwrap();
+    let result = server.wait_for_result("handoff-service");
+    assert!(
+        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains("exit status: 1") && reason.contains("before owning listener") && reason.contains(&port.to_string()))
+    );
+    let status = client.service_status("handoff-service").unwrap();
+    assert_eq!(status.ports[0].address, None);
+}
+
+#[test]
+fn replaced_listener_breaks_tunnel_without_sending_client_data() {
+    check_missing_listener(true);
+}
+
+#[test]
+fn refused_connection_breaks_running_service() {
+    check_missing_listener(false);
+}
+
+fn check_missing_listener(replace: bool) {
+    use barge_machine::{DaemonClient, ServicePhase, ServicePort, ServiceStart};
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_owned()),
+            max_services: 1,
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(NoPower),
+        None,
+    );
+    let fixture = GitFixture::new(&[("a.txt", "replacement fixture")]);
+    let repo = "https://example.invalid/replacement.git";
+    assert_eq!(
+        server
+            .post_json(
+                "/v1/runs/upload",
+                &RunUploadRequest::new(
+                    "seed-replacement",
+                    repo,
+                    Some(base64::encode(&fixture.bundle)),
+                    None
+                )
+            )
+            .0,
+        200
+    );
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut run = sleep_run("replacement-service", repo, &fixture, 0, 0);
+    run.version = RunVersion::V2;
+    run.env.insert(
+        "RUN_REPLACEMENT_CONTROL".to_owned(),
+        control.local_addr().unwrap().to_string(),
+    );
+    run.command = vec![
+        std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        "--exact".to_owned(),
+        "service_replacement_fixture".to_owned(),
+        "--nocapture".to_owned(),
+    ];
+    let client = DaemonClient::at(format!("http://{}", server.addr));
+    client
+        .service_start(&ServiceStart::new(
+            run,
+            None,
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 4173,
+            }],
+        ))
+        .unwrap();
+    let (mut channel, _) = control.accept().unwrap();
+    channel
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut bytes = [0; 2];
+    channel.read_exact(&mut bytes).unwrap();
+    let port = u16::from_be_bytes(bytes);
+    wait_for_stream_event(server.addr, "replacement-service", |event| {
+        matches!(
+            event,
+            RunStreamEventKind::Stage {
+                stage: RunStage::Running
+            }
+        )
+    });
+    assert_eq!(
+        client.service_status("replacement-service").unwrap().phase,
+        ServicePhase::Running
+    );
+    channel.write_all(&[1]).unwrap();
+    channel.read_exact(&mut bytes[..1]).unwrap();
+    let foreign = replace.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = runtime
+        .block_on(client.service_connect("replacement-service", "http"))
+        .unwrap_err();
+    assert!(error.message().contains("HTTP 502"), "{error}");
+    if let Some(foreign) = foreign {
+        let (mut incoming, _) = foreign.accept().unwrap();
+        incoming
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(incoming.read(&mut [0; 1]).unwrap(), 0);
+    }
+    let result = server.wait_for_result("replacement-service");
+    assert!(
+        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains(if replace { "ownership" } else { "refused" }))
+    );
+    assert_eq!(
+        client.service_status("replacement-service").unwrap().ports[0].address,
+        None
+    );
+}
+
+#[test]
+fn service_replacement_fixture() {
+    let Ok(control) = std::env::var("RUN_REPLACEMENT_CONTROL") else {
+        return;
+    };
+    let port: u16 = std::env::var("PORT").unwrap().parse().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut channel = TcpStream::connect(control).unwrap();
+    channel.write_all(&port.to_be_bytes()).unwrap();
+    let mut byte = [0];
+    channel.read_exact(&mut byte).unwrap();
+    drop(listener);
+    channel.write_all(&[1]).unwrap();
+    let _ = channel.read(&mut byte);
+}
+
+#[test]
+fn service_handoff_fixture() {
+    let Ok(control) = std::env::var("RUN_HANDOFF_CONTROL") else {
+        return;
+    };
+    let port: u16 = std::env::var("PORT").unwrap().parse().unwrap();
+    let mut channel = TcpStream::connect(control).unwrap();
+    channel.write_all(&port.to_be_bytes()).unwrap();
+    let mut proceed = [0];
+    channel.read_exact(&mut proceed).unwrap();
+    if std::env::var_os("RUN_HANDOFF_EXIT_ONE").is_some() {
+        std::process::exit(1);
+    }
+}
+
 /// Bind the loopback port the daemon handed a service fixture, retrying a
 /// briefly held number.
 ///

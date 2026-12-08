@@ -699,11 +699,27 @@ In managed mode, each declared TCP port is published from the isolated
 container network to an ephemeral port on the daemon host's `127.0.0.1`.
 In workstation mode, Barge selects loopback ports and sets
 `BARGE_PORT_<UPPERCASE_NAME>` for each, plus `PORT` for one declared port.
-The host command must bind that port on `127.0.0.1`. A port name starts with an
-ASCII letter and may contain letters, digits and underscores. Names and
+The host command must bind that port on `127.0.0.1`. Barge publishes addresses
+only after each listener belongs to the service process group; a missing or
+foreign listener fails startup. Descendants that leave the process group are
+not accepted as owners. Linux uses child lists when available and a bounded
+process-group scan otherwise. Reparented members can be missed during startup.
+Before ending a running service for a missing listener, Barge confirms across
+the whole process group; a reparented listener keeps the service running.
+Ordinary process snapshots refresh at most every 250 ms per starting service
+or tunnel inspection. The fallback can cost up to four process scans per second
+per inspection; confirming a missing listener can add an immediate scan. Socket checks
+remain current. Each workstation tunnel verifies that the
+accepted connection belongs to that group before sending client data. A foreign
+listener may observe an empty TCP connection during this check. A timeout or
+unavailable inspection closes that connection without sending data; the service
+keeps running. If its listener disappears, Barge ends the service. Its status
+shows stopping and then finished, with the reason in the run outcome. A port
+name starts with an ASCII letter and may contain letters, digits and underscores. Names and
 container port numbers must be unique. The start command returns after the
-process launches and its addresses are available. Applications may still be
-initializing when the addresses appear.
+process launches and its addresses are available. A workstation service must
+open its declared listeners within 30 seconds after launch. Applications may
+still be initializing when the addresses appear.
 
 ### Forward a service port
 

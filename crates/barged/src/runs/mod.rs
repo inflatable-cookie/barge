@@ -12,7 +12,7 @@ mod outputs;
 mod places;
 pub(crate) mod registry;
 mod service;
-pub(crate) use service::ServiceTunnel;
+pub(crate) use service::{ServiceInspector, ServiceTunnel};
 mod start;
 mod submodules;
 pub(crate) mod transient;

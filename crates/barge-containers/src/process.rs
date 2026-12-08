@@ -396,6 +396,11 @@ pub struct Running {
 }
 
 impl Running {
+    /// Process group leader for this invocation.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     fn stream_stdin_file(&mut self, file: File) -> Result<OwnedFd, Error> {
         let pipe = self.child.stdin.take().ok_or(Error::InvalidSpec(
             "streaming transport input needs a stdin pipe",

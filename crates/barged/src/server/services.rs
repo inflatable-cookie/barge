@@ -1,7 +1,8 @@
 //! Authenticated service routes, retained logs and raw TCP upgrades.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpStream as AsyncStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::{
@@ -19,9 +21,32 @@ use super::{
     schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
     STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
-use crate::runs::{LogChunk, RunError, RunManager, ServiceTunnel};
+use crate::runs::{LogChunk, RunError, RunManager, ServiceInspector, ServiceTunnel};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Inspection {
+    Owned,
+    ListenerGone,
+    Unavailable,
+}
+
+fn inspection_decision(connection: bool, listener: bool, fresh: bool) -> Option<Inspection> {
+    match (connection, listener, fresh) {
+        (true, _, _) => Some(Inspection::Owned),
+        (false, false, true) => Some(Inspection::ListenerGone),
+        _ => None,
+    }
+}
+
+fn confirmed_decision(connection: bool, listener: bool) -> Option<Inspection> {
+    match (connection, listener) {
+        (true, _) => Some(Inspection::Owned),
+        (false, false) => Some(Inspection::ListenerGone),
+        (false, true) => None,
+    }
+}
 
 pub(super) fn connect_path(path: &str) -> Option<(&str, &str)> {
     let (id, tail) = path.strip_prefix("/v1/services/")?.split_once('/')?;
@@ -150,24 +175,37 @@ impl Daemon {
 }
 
 pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: ServiceTunnel) {
+    static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = Arc::clone(INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4))));
+    connect_with_slots(socket, head, tunnel, slots).await;
+}
+
+async fn connect_with_slots(
+    socket: TcpStream,
+    head: RequestHead,
+    tunnel: ServiceTunnel,
+    slots: Arc<Semaphore>,
+) {
     let Ok(mut client) = socket
         .set_nonblocking(true)
         .and_then(|()| AsyncStream::from_std(socket))
     else {
         return;
     };
-    let ServiceTunnel {
-        address,
-        mut stopped,
-        _slot,
-    } = tunnel;
+    let address = tunnel.address;
+    let mut stopped = tunnel.stopped.clone();
     let dial = timeout(DIAL_TIMEOUT, AsyncStream::connect(address));
     let backend = tokio::select! {
         biased;
         _ = stopped.changed() => Err((409, failure("service_not_live", "service stopped"))),
         result = dial => match result {
             Ok(Ok(backend)) => Ok(backend),
-            Ok(Err(error)) => Err((502, failure("service_port_unreachable", format!("cannot connect to service port: {error}")))),
+            Ok(Err(error)) => {
+                if error.kind() == ErrorKind::ConnectionRefused && tunnel.group.is_some() {
+                    tunnel.broken(format!("service port {} refused connections", address.port()));
+                }
+                Err((502, failure("service_port_unreachable", format!("cannot connect to service port: {error}"))))
+            },
             Err(_) => Err((502, failure("service_port_unreachable", "connecting to the service port timed out"))),
         }
     };
@@ -179,6 +217,76 @@ pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: Servic
             return;
         }
     };
+    if let Some(group) = tunnel.group {
+        let inspection = match (backend.local_addr(), backend.peer_addr()) {
+            (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) => {
+                match Arc::clone(&slots).try_acquire_owned() {
+                    Ok(permit) => {
+                        // Local kernel reads normally finish quickly; the permit stays with
+                        // the worker after a timeout, bounding any stalled inspections.
+                        let lookup = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let deadline = std::time::Instant::now() + DIAL_TIMEOUT;
+                            let mut inspector = ServiceInspector::new(group);
+                            loop {
+                                match inspector.inspect(server, client) {
+                                    Ok((connection, listener, fresh)) => {
+                                        if let Some(decision) =
+                                            inspection_decision(connection, listener, fresh)
+                                        {
+                                            if decision != Inspection::ListenerGone {
+                                                return decision;
+                                            }
+                                            // Child-list discovery can miss reparented group members.
+                                            // Confirm once across the group before ending the service.
+                                            match inspector.confirm(server, client) {
+                                                Ok((connection, listener)) => {
+                                                    if let Some(decision) =
+                                                        confirmed_decision(connection, listener)
+                                                    {
+                                                        return decision;
+                                                    }
+                                                }
+                                                Err(_) => return Inspection::Unavailable,
+                                            }
+                                        }
+                                    }
+                                    Err(_) => return Inspection::Unavailable,
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    return Inspection::Unavailable;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        });
+                        match timeout(DIAL_TIMEOUT, lookup).await {
+                            Ok(Ok(result)) => result,
+                            _ => Inspection::Unavailable,
+                        }
+                    }
+                    Err(_) => Inspection::Unavailable,
+                }
+            }
+            _ => Inspection::Unavailable,
+        };
+        if inspection != Inspection::Owned {
+            let reason = format!(
+                "service port {} connection ownership could not be verified",
+                address.port()
+            );
+            if inspection == Inspection::ListenerGone {
+                tunnel.broken(reason.clone());
+            }
+            let code = if inspection == Inspection::ListenerGone {
+                "service_port_broken"
+            } else {
+                "service_port_unverified"
+            };
+            let response = json_response(502, &failure(code, reason));
+            let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
+            return;
+        }
+    }
     let relay = async {
         let upgrade = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n\r\n"
@@ -229,5 +337,70 @@ pub(super) fn stream_logs(mut stream: TcpStream, runs: &RunManager, id: &str, mu
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exhausted_inspections_refuse_one_tunnel_without_stopping_service() {
+        use std::io::Read;
+        use std::net::{Ipv4Addr, TcpListener};
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(address) = backend.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (tunnel, handle) = ServiceTunnel::test_live(address);
+        let slots = Arc::new(Semaphore::new(4));
+        let _held = Arc::clone(&slots).acquire_many_owned(4).await.unwrap();
+        let front = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(front.local_addr().unwrap()).unwrap();
+        let (socket, _) = front.accept().unwrap();
+        let head = RequestHead {
+            version: Some(1),
+            method: "GET".to_owned(),
+            url: "/".to_owned(),
+            headers: Vec::new(),
+            content_length: 0,
+            buffered: Vec::new(),
+            header_end: 0,
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+        };
+        connect_with_slots(socket, head, tunnel, slots).await;
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.contains("502") && response.contains("service_port_unverified"),
+            "{response}"
+        );
+        assert!(ServiceTunnel::test_is_running(&handle));
+        let (mut peer, _) = backend.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn confirmed_reparented_listener_does_not_end_service() {
+        assert_eq!(confirmed_decision(false, true), None);
+        assert_eq!(confirmed_decision(true, true), Some(Inspection::Owned));
+        assert_eq!(
+            confirmed_decision(false, false),
+            Some(Inspection::ListenerGone)
+        );
+    }
+
+    #[test]
+    fn cached_negative_does_not_break_service() {
+        assert_eq!(inspection_decision(false, false, false), None);
+        assert_eq!(
+            inspection_decision(false, false, true),
+            Some(Inspection::ListenerGone)
+        );
+        assert_eq!(
+            inspection_decision(true, false, false),
+            Some(Inspection::Owned)
+        );
     }
 }

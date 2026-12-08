@@ -134,12 +134,24 @@ fn authenticated_forward_relays_tcp_and_websocket_until_service_stop() {
 }
 
 async fn exercise_forward(client: DaemonClient, clock: &AtomicClock) {
-    let status = client.service_status(ID).unwrap();
+    let status = loop {
+        let status = client.service_status(ID).unwrap();
+        if status.phase == barge_machine::ServicePhase::Running {
+            break status;
+        }
+        tokio::task::yield_now().await;
+    };
     assert_eq!(status.active_tunnels, Some(0));
     let error = client.service_connect(ID, "missing").await.unwrap_err();
     assert!(error.message().contains("HTTP 404"), "{error}");
+    // The idle listener remains open but does not accept. Verification times
+    // out for this connection without ending the otherwise healthy service.
     let error = client.service_connect(ID, "idle").await.unwrap_err();
     assert!(error.message().contains("HTTP 502"), "{error}");
+    assert_eq!(
+        client.service_status(ID).unwrap().phase,
+        barge_machine::ServicePhase::Running
+    );
 
     let link = MachineLink::new(vec![(Route::Lan, client.clone())], None);
     let forward = ServiceForward::bind(
@@ -251,6 +263,8 @@ fn tunnel_server_fixture() {
     }
     let port: u16 = std::env::var("BARGE_PORT_HTTP").unwrap().parse().unwrap();
     let listener = bind_service_port(port);
+    let idle: u16 = std::env::var("BARGE_PORT_IDLE").unwrap().parse().unwrap();
+    let _idle = bind_service_port(idle);
     println!("tunnel fixture listening");
     for stream in listener.incoming() {
         thread::spawn(move || fixture_connection(stream.unwrap()).unwrap());

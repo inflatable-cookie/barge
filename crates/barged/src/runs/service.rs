@@ -25,6 +25,7 @@ use crate::config::DEFAULT_SERVICE_TTL_S;
 use crate::Clock;
 
 mod command;
+mod ownership;
 
 pub(super) use command::ServiceCommand;
 
@@ -51,14 +52,94 @@ struct Lease {
     phase: ServicePhase,
     addresses: Vec<SocketAddrV4>,
     expired: bool,
+    process_group: Option<u32>,
+    broken: Option<String>,
     // Dropping the sender wakes all tunnels, including those still connecting.
     tunnel_lifetime: Option<watch::Sender<()>>,
 }
 
 pub(crate) struct ServiceTunnel {
     pub(crate) address: SocketAddrV4,
+    pub(crate) group: Option<u32>,
+    pub(crate) handle: Arc<RunHandle>,
     pub(crate) stopped: watch::Receiver<()>,
     pub(crate) _slot: OwnedSemaphorePermit,
+}
+
+impl ServiceTunnel {
+    #[cfg(test)]
+    pub(crate) fn test_live(address: SocketAddrV4) -> (Self, Arc<RunHandle>) {
+        let service = Service::new(
+            "permit-test".to_owned(),
+            None,
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 1,
+            }],
+            &crate::SystemClock,
+            Duration::from_secs(60),
+            1,
+        )
+        .unwrap();
+        let handle = Arc::new(RunHandle::new(String::new(), Some((0, service))));
+        let service = handle.service().unwrap();
+        service.set_process_group(1);
+        service.publish_ready(&handle, &crate::SystemClock, vec![address]);
+        let tunnel = service
+            .tunnel(Arc::clone(&handle), "http", &crate::SystemClock)
+            .unwrap();
+        (tunnel, handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_running(handle: &RunHandle) -> bool {
+        handle.service().unwrap().status(None, Instant::now()).phase == ServicePhase::Running
+    }
+
+    pub(crate) fn broken(&self, reason: String) {
+        if let Some(service) = self.handle.service() {
+            service.break_service(reason);
+        }
+    }
+}
+
+pub(crate) struct ServiceInspector(ownership::Inspector);
+
+impl ServiceInspector {
+    pub(crate) fn new(group: u32) -> Self {
+        Self(ownership::Inspector::new(group))
+    }
+
+    pub(crate) fn inspect(
+        &mut self,
+        server: SocketAddrV4,
+        client: SocketAddrV4,
+    ) -> std::io::Result<(bool, bool, bool)> {
+        let sockets = [
+            ownership::Socket::Connection { server, client },
+            ownership::Socket::Listener(server),
+        ];
+        let (found, fresh) = self.0.inspect(&sockets)?;
+        match found.as_slice() {
+            [connection, listener] => Ok((*connection, *listener, fresh)),
+            _ => Err(std::io::Error::other("invalid socket inspection")),
+        }
+    }
+    pub(crate) fn confirm(
+        &mut self,
+        server: SocketAddrV4,
+        client: SocketAddrV4,
+    ) -> std::io::Result<(bool, bool)> {
+        let sockets = [
+            ownership::Socket::Connection { server, client },
+            ownership::Socket::Listener(server),
+        ];
+        let found = self.0.confirm(&sockets)?;
+        match found.as_slice() {
+            [connection, listener] => Ok((*connection, *listener)),
+            _ => Err(std::io::Error::other("invalid socket inspection")),
+        }
+    }
 }
 
 impl Service {
@@ -81,6 +162,8 @@ impl Service {
                 phase: ServicePhase::Starting,
                 addresses: Vec::new(),
                 expired: false,
+                process_group: None,
+                broken: None,
                 tunnel_lifetime: Some(watch::Sender::new(())),
             }),
             changed: Condvar::new(),
@@ -146,6 +229,25 @@ impl Service {
         self.changed.notify_all();
     }
 
+    fn set_process_group(&self, group: u32) {
+        lock(&self.lease).process_group = Some(group);
+    }
+
+    fn broken_reason(&self) -> Option<String> {
+        lock(&self.lease).broken.clone()
+    }
+
+    fn break_service(&self, reason: String) {
+        let mut lease = lock(&self.lease);
+        if lease.phase == ServicePhase::Running && lease.broken.is_none() {
+            lease.broken = Some(reason);
+            lease.phase = ServicePhase::Stopping;
+            lease.addresses.clear();
+            lease.tunnel_lifetime.take();
+            self.changed.notify_all();
+        }
+    }
+
     fn close_tunnels(&self) {
         lock(&self.lease).tunnel_lifetime.take();
     }
@@ -203,7 +305,12 @@ impl Service {
         }
     }
 
-    fn tunnel(&self, port: &str, clock: &dyn Clock) -> Result<ServiceTunnel, RunError> {
+    fn tunnel(
+        &self,
+        handle: Arc<RunHandle>,
+        port: &str,
+        clock: &dyn Clock,
+    ) -> Result<ServiceTunnel, RunError> {
         let lease = lock(&self.lease);
         let stopped = lease
             .tunnel_lifetime
@@ -237,6 +344,8 @@ impl Service {
             })?;
         Ok(ServiceTunnel {
             address,
+            group: lease.process_group,
+            handle,
             stopped,
             _slot: slot,
         })
@@ -481,7 +590,7 @@ impl RunManager {
     pub(crate) fn service_tunnel(&self, id: &str, port: &str) -> Result<ServiceTunnel, RunError> {
         let handle = self.service_handle(id)?;
         let service = handle.service().ok_or_else(|| unknown_service(id))?;
-        service.tunnel(port, self.clock.as_ref())
+        service.tunnel(Arc::clone(&handle), port, self.clock.as_ref())
     }
 
     pub(crate) fn renew_service(
