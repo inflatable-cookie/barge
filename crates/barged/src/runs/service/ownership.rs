@@ -23,6 +23,12 @@ mod platform {
     // Only fixed-width fields are read; unknown or short records fail closed.
     const SIZE: usize = 792;
 
+    fn process_vanished(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes whether the process exists.
+        (unsafe { libc::kill(pid, 0) }) == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
     pub(super) fn owns(group: u32, wanted: Socket) -> io::Result<bool> {
         // A bounded snapshot: a full buffer is ambiguous, so fail closed.
         let mut pids = vec![0_i32; 4096];
@@ -56,7 +62,9 @@ mod platform {
                 )
             };
             if count <= 0 || count >= bytes {
-                incomplete = true;
+                if !process_vanished(pid) {
+                    incomplete = true;
+                }
                 continue;
             }
             fds.truncate(count as usize / size_of::<libc::proc_fdinfo>());
@@ -76,7 +84,9 @@ mod platform {
                     )
                 };
                 if count != SIZE as i32 {
-                    incomplete = true;
+                    if !process_vanished(pid) {
+                        incomplete = true;
+                    }
                     continue;
                 }
                 let int = |offset: usize| {
@@ -130,65 +140,139 @@ mod platform {
     use std::fs;
     use std::net::Ipv4Addr;
 
-    pub(super) fn owns(group: u32, wanted: Socket) -> io::Result<bool> {
-        let mut inodes = HashSet::new();
+    const MAX_PROCESSES: usize = 65_536;
+
+    fn process_group(pid: u32) -> io::Result<Option<u32>> {
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let group = stat
+            .rsplit_once(')')
+            .and_then(|(_, tail)| tail.split_whitespace().nth(2))
+            .and_then(|value| value.parse().ok());
+        group
+            .map(Some)
+            .ok_or_else(|| io::Error::other("invalid process group"))
+    }
+
+    // The optional children interface avoids a system-wide scan on common
+    // kernels. If it is absent, inspect a bounded snapshot of /proc instead.
+    fn members(
+        group: u32,
+        read_children: impl Fn(&std::path::Path) -> io::Result<String>,
+    ) -> io::Result<Vec<u32>> {
         let mut pending = vec![group];
         let mut visited = HashSet::new();
-        let mut incomplete = false;
+        let mut members = Vec::new();
         while let Some(pid) = pending.pop() {
             if !visited.insert(pid) {
                 continue;
             }
-            if visited.len() > 4096 {
-                return Err(io::Error::other("service process group scan is too large"));
+            if visited.len() > MAX_PROCESSES {
+                return Err(io::Error::other("service process scan is too large"));
             }
-            // Walk descendants to find group members without a system-wide scan.
-            // Children can be created by any thread, not just the leader.
-            match fs::read_dir(format!("/proc/{pid}/task")) {
-                Ok(tasks) => {
-                    for task in tasks {
-                        match task.and_then(|task| fs::read_to_string(task.path().join("children")))
-                        {
-                            Ok(children) => {
-                                for child in children.split_whitespace() {
-                                    match child.parse::<u32>() {
-                                        Ok(pid) => pending.push(pid),
-                                        Err(_) => incomplete = true,
-                                    }
-                                }
-                            }
-                            Err(_) => incomplete = true,
-                        }
-                    }
+            let Some(pgrp) = process_group(pid)? else {
+                continue;
+            };
+            if pgrp == group {
+                members.push(pid);
+            }
+            let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
+                Ok(tasks) => tasks,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && process_group(pid)?.is_none() =>
+                {
+                    continue
                 }
-                Err(_) => incomplete = true,
-            }
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                incomplete = true;
-                continue;
+                Err(error) => return Err(error),
             };
-            let Some(fields) = stat
-                .rsplit_once(')')
-                .map(|(_, tail)| tail.split_whitespace().collect::<Vec<_>>())
+            for task in tasks {
+                let task = match task {
+                    Ok(task) => task,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let children = match read_children(&task.path().join("children")) {
+                    Ok(children) => children,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound && !task.path().exists() =>
+                    {
+                        continue
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return scan_group(group)
+                    }
+                    Err(error) => return Err(error),
+                };
+                for child in children.split_whitespace() {
+                    pending.push(
+                        child
+                            .parse()
+                            .map_err(|_| io::Error::other("invalid child pid"))?,
+                    );
+                }
+            }
+        }
+        Ok(members)
+    }
+
+    fn scan_group(group: u32) -> io::Result<Vec<u32>> {
+        let mut members = Vec::new();
+        let mut examined = 0;
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
             else {
-                incomplete = true;
                 continue;
             };
-            let Some(process_group) = fields.get(2).and_then(|v| v.parse::<u32>().ok()) else {
-                incomplete = true;
-                continue;
-            };
-            if process_group != group {
+            examined += 1;
+            if examined > MAX_PROCESSES {
+                return Err(io::Error::other("service process scan is too large"));
+            }
+            if process_group(pid)? == Some(group) {
+                members.push(pid);
+            }
+        }
+        Ok(members)
+    }
+
+    pub(super) fn owns(group: u32, wanted: Socket) -> io::Result<bool> {
+        owns_with_members(
+            group,
+            wanted,
+            members(group, |path| fs::read_to_string(path))?,
+        )
+    }
+
+    fn owns_with_members(group: u32, wanted: Socket, members: Vec<u32>) -> io::Result<bool> {
+        let mut inodes = HashSet::new();
+        let mut incomplete = false;
+        for pid in members {
+            if process_group(pid)? != Some(group) {
                 continue;
             }
-            let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-                incomplete = true;
-                continue;
+            let fds = match fs::read_dir(format!("/proc/{pid}/fd")) {
+                Ok(fds) => fds,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && process_group(pid)?.is_none() =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
             };
             for fd in fds {
-                let Ok(link) = fd.and_then(|fd| fs::read_link(fd.path())) else {
-                    incomplete = true;
-                    continue;
+                let link = match fd.and_then(|fd| fs::read_link(fd.path())) {
+                    Ok(link) => link,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        incomplete = true;
+                        continue;
+                    }
                 };
                 if let Some(inode) = link
                     .to_str()
@@ -239,6 +323,31 @@ mod platform {
             return Err(io::Error::other("incomplete process socket inspection"));
         }
         Ok(false)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::TcpListener;
+
+        #[test]
+        fn vanished_child_does_not_make_the_group_incomplete() {
+            // SAFETY: getpgrp has no arguments or side effects.
+            let group = unsafe { libc::getpgrp() } as u32;
+            let found = members(group, |_| Ok(u32::MAX.to_string())).unwrap();
+            assert!(found.contains(&group));
+        }
+
+        #[test]
+        fn fallback_finds_listener_without_children_interface() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
+            // SAFETY: getpgrp has no arguments or side effects.
+            let group = unsafe { libc::getpgrp() } as u32;
+            let found = members(group, |_| Err(io::ErrorKind::NotFound.into())).unwrap();
+            assert!(owns_with_members(group, Socket::Listener(address), found).unwrap());
+        }
     }
 }
 

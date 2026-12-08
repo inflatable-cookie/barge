@@ -181,7 +181,7 @@ impl<'a> ServiceCommand<'a> {
             .and_then(|addresses| addresses.first())
             .map(|address| {
                 format!(
-                    "service exited with {status} before owning listener on port {}",
+                    "service exited with {status} before owning listener on port {}; another process may hold it",
                     address.port()
                 )
             })
