@@ -643,6 +643,9 @@ pub fn validate_relative_path(field: &str, value: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
     #[test]
     fn advisory_replacement_keeps_old_document_until_rename() {
         let temp = crate::testing::TempDir::new("atomic-publish").unwrap();
@@ -657,9 +660,6 @@ mod tests {
         super::publish_advisory(&path, b"new document").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"new document");
     }
-
-    use super::*;
-    use crate::error::ErrorKind;
 
     #[test]
     fn validators_reject_unsafe_names_and_paths() {

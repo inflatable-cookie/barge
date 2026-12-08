@@ -18,7 +18,7 @@ use crate::area::{AreaLock, ACTIVITY_DIR, BARGE_DIR, LOCKS_DIR};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::root::{read_marker, tree_bytes, MarkerRead, RootMarker};
-use crate::state::publish_advisory;
+use crate::state::{publish, publish_advisory};
 
 /// The schema name of an activity record.
 pub const ACTIVITY_SCHEMA: &str = "barge.activity/2";
@@ -319,9 +319,15 @@ pub(crate) fn record_activity(
     let bytes = serde_json::to_vec_pretty(&record).map_err(|source| {
         Error::unknown_state(format!("cannot encode an activity record: {source}"))
     })?;
-    // Activity is advisory: after a power loss no holder remains alive, and
-    // losing a recent timestamp or size only loses a pruning hint.
-    publish_advisory(&activity_path(activity_dir, root_id), &bytes)
+    let path = activity_path(activity_dir, root_id);
+    match size {
+        // After power loss no holder remains alive; losing a timestamp update
+        // only changes the advisory order in which idle roots are pruned.
+        RecordedSize::Unchanged => publish_advisory(&path, &bytes),
+        // A size update, including clearing an incomplete measurement, must not
+        // revert to an older value that would be reported as exact.
+        RecordedSize::Exact(_) | RecordedSize::Unknown => publish(&path, &bytes),
+    }
 }
 
 /// Read a root's last use, when a readable record exists.

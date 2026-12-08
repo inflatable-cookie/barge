@@ -1,1 +1,1 @@
-Avoid durable flushes for advisory root activity while keeping atomic replacement and durable ownership records.
+Avoid durable flushes for timestamp-only root activity while keeping size updates and ownership records durable.
