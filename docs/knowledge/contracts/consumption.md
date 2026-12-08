@@ -424,7 +424,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `link-plan` | `consumer: string`, `class: string`, `link: string`, `before: observed`, `after: observed`, `destination_identity: entry-identity`, `replace: bool` |
 | `entry-identity` | `dev: int`, `ino: int` |
 | `observed` | `state: string`, `destination?: string`, `dev?: int`, `ino?: int` |
-| `volume-report` | `name: string`, `mount: string`, `state: volume-state`, `layout: layout-report?` |
+| `volume-report` | `name: string`, `mount: string`, `state: volume-state`, `layout: layout-report?`, `owners_enforced: bool?` |
 | `layout-report` | `agrees: bool`, `classes: [class-folder]`, `unknown: [string]` |
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
 | `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity`, `expected_volume?: string`, `observed_volume?: string` |

@@ -217,6 +217,15 @@ pub(crate) fn effective_uid() -> u32 {
     }
 }
 
+/// The effective group ID for filesystem ownership checks.
+pub(crate) fn effective_gid() -> u32 {
+    // SAFETY: getegid has no preconditions and returns the process's effective GID.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::getegid()
+    }
+}
+
 /// Open a marker without following a symlink at either the root or marker.
 pub(crate) fn open_marker(folder: &Path, name: &str) -> std::io::Result<File> {
     let directory = open_directory(folder)?;
@@ -306,6 +315,12 @@ pub trait Os: fmt::Debug + Send + Sync {
         Err(Error::unsupported("managed RAM disks require macOS"))
     }
 
+    /// Whether the filesystem at `mount` enforces ownership (`None` when
+    /// unknown or irrelevant). Managed RAM on macOS must enforce it.
+    fn ram_owners_enforced(&self, _mount: &Path) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// Live memory, pressure and CPU load of the host machine.
     fn host_load(&self) -> HostLoad {
         host_load()
@@ -358,6 +373,21 @@ impl Os for PlatformOs {
     #[cfg(target_os = "macos")]
     fn eject_ram_disk(&self, mount: &Path, uuid: &str) -> Result<()> {
         macos::ram::eject(mount, uuid)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ram_owners_enforced(&self, mount: &Path) -> Result<Option<bool>> {
+        macos::volume_owners_enforced(mount)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ram_owners_enforced(&self, mount: &Path) -> Result<Option<bool>> {
+        // Tmpfs and ramfs enforce ownership already; there is no `noowners`.
+        if self.is_ram_mount(mount)? {
+            Ok(Some(true))
+        } else {
+            Ok(None)
+        }
     }
 }
 

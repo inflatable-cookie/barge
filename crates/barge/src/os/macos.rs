@@ -215,6 +215,28 @@ pub fn volume_uuid(mount: &Path) -> Result<Option<String>> {
     Ok(canonical_uuid(&text).ok())
 }
 
+/// Whether the volume at `mount` enforces ownership, or `None` when the path
+/// is absent or its mount flags cannot be read. A present volume that reports
+/// `Some(false)` still mounts `noowners`: it predates the ownership-enforcing
+/// remount new managed volumes get. Linux tmpfs enforces ownership already
+/// and never reports this through the seam.
+pub fn volume_owners_enforced(mount: &Path) -> Result<Option<bool>> {
+    if std::fs::symlink_metadata(mount).is_err() {
+        return Ok(None);
+    }
+    let c_path = CString::new(mount.as_os_str().as_bytes())
+        .map_err(|_| Error::usage(format!("path {} contains a NUL byte", mount.display())))?;
+    // SAFETY: statfs is a plain C output structure and accepts zero initialization.
+    let mut status: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is terminated and status is a valid output buffer.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut status) } != 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        (status.f_flags & (libc::MNT_IGNORE_OWNERSHIP as u32)) == 0,
+    ))
+}
+
 /// Read the current console session's lock flag. No session or malformed flag
 /// is unknown; the WindowServer omits the flag when the session is unlocked.
 pub(super) fn console_lock_state() -> crate::run::LockState {

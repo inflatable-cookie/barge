@@ -1,5 +1,14 @@
 //! Attach and detach only disk-image devices reported by macOS as RAM.
+//!
+//! A new volume is formatted with `newfs_apfs` as the calling user, mounted,
+//! then unmounted and mounted again with ownership enforced before Barge
+//! marks it. File ownership and modes then apply, as on any other local
+//! volume. `diskutil eraseVolume` cannot do this: it formats through the
+//! disk-arbitration daemon, so the volume root belongs to root and an
+//! owners-enforced mount is unusable without a root `chown`.
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -9,6 +18,7 @@ use crate::{Error, Result};
 
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const DISKUTIL: &str = "/usr/sbin/diskutil";
+const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 
 pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
     if mount.parent() != Some(Path::new("/Volumes")) {
@@ -29,13 +39,34 @@ pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
     }
 
     let initialize = || {
-        command(DISKUTIL, &["eraseVolume", "APFS", label, device])?;
+        // Format as the calling user so the volume root belongs to them:
+        // `newfs_apfs` defaults `-U`/`-G` to the current UID/GID. A disk-image
+        // volume still mounts `noowners`, which ignores file ownership and
+        // modes, so remount with ownership enforced; a half-made volume
+        // ejects through the same cleanup as any other failure below.
+        let uid = crate::os::effective_uid().to_string();
+        let gid = crate::os::effective_gid().to_string();
+        command(NEWFS_APFS, &["-v", label, "-U", &uid, "-G", &gid, device])?;
+        command(DISKUTIL, &["mountDisk", device])?;
         if disk_at(mount)?.as_deref() != Some(device) {
             return Err(Error::refused(format!(
                 "new RAM disk {device} did not mount at {}",
                 mount.display()
             )));
         }
+        remount_with_owners(mount)?;
+        if disk_at(mount)?.as_deref() != Some(device) {
+            return Err(Error::refused(format!(
+                "new RAM disk {device} did not remount at {}",
+                mount.display()
+            )));
+        }
+        if !owners_enforced(mount) {
+            return Err(Error::refused(format!(
+                "new RAM disk {device} still ignores ownership after remount"
+            )));
+        }
+        own_root(mount)?;
         let directory = crate::os::open_directory(mount)
             .map_err(|error| Error::io("cannot open new RAM volume", mount, &error))?;
         crate::os::set_directory_mode(&directory, 0o755)
@@ -51,6 +82,70 @@ pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
             )));
         }
         return Err(error);
+    }
+    Ok(())
+}
+
+/// Unmount the new volume and mount it again with ownership enforced.
+///
+/// `diskutil mount` needs the volume's device node: an unmounted volume has
+/// no mount point to name. Ownership needs no privilege here, unlike
+/// `diskutil enableOwnership`, which needs root.
+fn remount_with_owners(mount: &Path) -> Result<()> {
+    let node = volume_device_node(mount)?;
+    command(DISKUTIL, &["unmount", &node])?;
+    command(DISKUTIL, &["mount", "-mountOptions", "owners", &node])?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct DiskInfo {
+    #[serde(rename = "DeviceNode")]
+    device_node: Option<String>,
+}
+
+/// The `/dev` node of the volume mounted at `mount`.
+fn volume_device_node(mount: &Path) -> Result<String> {
+    let mount = mount.to_string_lossy();
+    let info = command(DISKUTIL, &["info", "-plist", &mount])?;
+    let info: DiskInfo = plist::from_bytes(&info)
+        .map_err(|error| Error::unknown_state(format!("invalid diskutil info: {error}")))?;
+    info.device_node
+        .filter(|node| node.starts_with("/dev/disk"))
+        .ok_or_else(|| Error::unknown_state(format!("diskutil reports no device for {mount}")))
+}
+
+/// Whether the filesystem at `mount` enforces ownership: false while the
+/// `MNT_IGNORE_OWNERSHIP` (`noowners`) flag is set. An unreadable path reads
+/// as unenforced, so `create` refuses rather than marking a volume whose
+/// mount cannot be verified.
+pub(super) fn owners_enforced(mount: &Path) -> bool {
+    let path = match CString::new(mount.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    // SAFETY: statfs is a plain C output structure and accepts zero initialization.
+    let mut status: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: path is terminated and status is a valid output buffer.
+    if unsafe { libc::statfs(path.as_ptr(), &mut status) } != 0 {
+        return false;
+    }
+    (status.f_flags & (libc::MNT_IGNORE_OWNERSHIP as u32)) == 0
+}
+
+/// Refuse a new volume whose root is not owned by this user: the marker and
+/// the 0755 mode below need the owner, and a volume owned by someone else is
+/// unusable without a privileged `chown`.
+fn own_root(mount: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(mount)
+        .map_err(|error| Error::io("cannot inspect new RAM volume", mount, &error))?
+        .uid();
+    if owner != crate::os::effective_uid() {
+        return Err(Error::refused(format!(
+            "new RAM disk at {} is owned by UID {owner}, not this user",
+            mount.display()
+        )));
     }
     Ok(())
 }
@@ -135,4 +230,59 @@ fn command(program: &str, arguments: &[&str]) -> Result<Vec<u8>> {
         output.status,
         diagnostic.trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Eject the test volume unless the test already did: a failed assertion
+    /// must not leak a RAM disk at /Volumes.
+    struct EjectOnDrop<'a> {
+        mount: &'a Path,
+        done: bool,
+    }
+
+    impl Drop for EjectOnDrop<'_> {
+        fn drop(&mut self) {
+            if !self.done {
+                if let Ok(Some(uuid)) = super::super::volume_uuid(self.mount) {
+                    let _ = eject(self.mount, &uuid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn created_ram_disk_enforces_ownership() {
+        let mount = PathBuf::from(format!("/Volumes/barge-test-owners-{}", std::process::id()));
+        assert!(!mount.exists(), "stale test volume at {}", mount.display());
+        let mut guard = EjectOnDrop {
+            mount: &mount,
+            done: false,
+        };
+        // 64 MiB: the smallest size APFS formats without complaint.
+        create(&mount, 64 * 1024 * 1024, "BARGE-TEST-OWNERS").expect("create a small RAM disk");
+        assert!(
+            owners_enforced(&mount),
+            "new RAM disk at {} must enforce ownership, not noowners",
+            mount.display()
+        );
+        let info = command(DISKUTIL, &["info", &mount.to_string_lossy()])
+            .expect("diskutil info reads the new volume");
+        let info = String::from_utf8_lossy(&info);
+        assert!(
+            info.lines().any(|line| line
+                .split_once(':')
+                .is_some_and(|(key, value)| key.trim() == "Owners" && value.trim() == "Enabled")),
+            "diskutil info must report Owners: Enabled, got:\n{info}"
+        );
+        let uuid = super::super::volume_uuid(&mount)
+            .expect("volume identity reads")
+            .expect("new RAM disk has a volume UUID");
+        eject(&mount, &uuid).expect("eject the test RAM disk");
+        guard.done = true;
+        assert!(!mount.exists(), "eject detaches {}", mount.display());
+    }
 }

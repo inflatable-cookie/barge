@@ -1,0 +1,1 @@
+Mount new macOS RAM volumes with ownership enforced (`owners` instead of `noowners`) by formatting as the calling user and remounting with owners, so file ownership and modes apply; `barge doctor` flags older `noowners` volumes with the eject-and-recreate fix. Linux tmpfs already enforces ownership.
