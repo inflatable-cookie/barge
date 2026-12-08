@@ -135,13 +135,14 @@ Account state lives in `~/Library/Application Support/barge/` on macOS
 account lock. Maintenance publishes its state and usage cache under
 `maintain.lock`. State documents use a temporary file and atomic rename.
 Durable records, including root ownership markers, pins, registries and
-configuration, flush the file and attempt to flush its directory. Activity
-size measurements and size clears also flush to preserve changes that prevent
-an older size from being reported as exact. Timestamp-only rewrites keep the
-stored size and use atomic replacement without flushes: after power loss the holders are gone and a
-lost timestamp can change the pruning order. Every shared file reads a
-field it does not know by ignoring it and keeps it for the next write; the
-[consumption contract](contracts/consumption.md#forward-compatibility) owns that
+configuration, flush the file and attempt to flush its directory. Size
+measurements and clears use the same durable publish to keep an older size from
+being reported as exact after a crash. Timestamp-only rewrites keep the stored
+size and use atomic replacement without flushes. After power loss, a lost
+timestamp can change the pruning order; a missing size is measured again.
+Every shared file ignores fields it does not know and keeps them for the next
+write; the [consumption contract](contracts/consumption.md#forward-compatibility)
+owns that
 rule and its strict exceptions. The account layout is the
 authority for class placement; each volume also carries `<mount>/.barge/layout.json`,
 which lists the classes that volume holds ([resources](resources.md#layout)).

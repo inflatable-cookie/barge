@@ -322,7 +322,7 @@ pub(crate) fn record_activity(
     let path = activity_path(activity_dir, root_id);
     match size {
         // After power loss no holder remains alive; losing a timestamp update
-        // only changes the advisory order in which idle roots are pruned.
+        // can change pruning order; a missing cached size is measured again.
         RecordedSize::Unchanged => publish_advisory(&path, &bytes),
         // A size update, including clearing an incomplete measurement, must not
         // revert to an older value that would be reported as exact.
