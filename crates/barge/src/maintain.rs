@@ -507,6 +507,15 @@ pub(crate) fn maintain(
     }
     let _io_guard = (!options.dry_run).then(crate::os::low_io_priority);
 
+    let _lock = if options.dry_run {
+        None
+    } else {
+        match core.state.try_maintain_lock()? {
+            Some(lock) => Some(lock),
+            None => return Err(Error::refused("maintenance is already running")),
+        }
+    };
+
     let config = core.state.read_maintain_config()?;
     let previous = core.state.read_maintain_state()?;
     let resume_cursor = previous.as_ref().and_then(|state| state.cursor.clone());
@@ -525,8 +534,8 @@ pub(crate) fn maintain(
     let progress = Arc::new(WatchdogProgress::default());
     let expired = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
-    // Start the watchdog before taking the lock: a run without a watchdog
-    // must never start, so thread creation failing refuses the run outright.
+    // Start the watchdog while holding the lock, before publishing or starting
+    // the pass. If thread creation fails, dropping the lock leaves no live run.
     let mut watchdog = if options.dry_run {
         None
     } else {
@@ -558,24 +567,6 @@ pub(crate) fn maintain(
             done: done_tx,
             finished: finished.clone(),
         })
-    };
-    let _lock = if options.dry_run {
-        None
-    } else {
-        match core.state.try_maintain_lock() {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => {
-                stop_watchdog(watchdog.take());
-                return Err(Error::refused("maintenance is already running"));
-            }
-            Err(error) => {
-                // The watchdog's only sender must not drop here: a
-                // disconnected channel reads as expiry and would record a
-                // budget run plus exit instead of returning this error.
-                stop_watchdog(watchdog.take());
-                return Err(error);
-            }
-        }
     };
     // Mark the run as live only once the lock is held, so a competing
     // invocation that loses the race never publishes a marker. Cleared when
