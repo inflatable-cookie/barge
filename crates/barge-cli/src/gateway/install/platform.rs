@@ -74,7 +74,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             contents: format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {MANAGED} -->\n\
                 <plist version=\"1.0\"><dict><key>Label</key><string>{USER_LABEL}</string>\n\
-                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>start</string></array>\n\
+                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>start</string><string>--replace</string></array>\n\
                 <key>EnvironmentVariables</key><dict><key>BARGE_STATE_DIR</key><string>{state}</string>\n\
                 <key>BARGE_GATEWAY_MKCERT</key><string>{mkcert}</string></dict>\n\
                 <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
@@ -106,7 +106,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             path: installed.service_dir.join(UNIT),
             contents: format!("# {MANAGED}\n[Unit]\nDescription=Barge local gateway\n\n\
                 [Service]\nType=exec\nEnvironment=\"BARGE_STATE_DIR={state}\"\n\
-                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway start{ports}\n\
+                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway start --replace{ports}\n\
                 Restart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"),
         })
     }
@@ -216,13 +216,22 @@ pub(super) fn user_job(
     {
         let domain = format!("gui/{}", _installed.uid);
         let job = format!("{domain}/{USER_LABEL}");
-        if install && !jobs.user {
+        if install && jobs.user {
+            // Re-bootstrap rather than only kickstarting: replacing the CLI
+            // binary changes its ad-hoc cdhash, and launchd can refuse the
+            // cached launch constraint with OS_REASON_CODESIGNING until the
+            // job is reloaded. Unloading first also clears any throttle from
+            // earlier failures, so a reinstall picks up the fresh executable.
+            steps.push(Step::UserCommand(Command::new(
+                LAUNCHCTL,
+                ["bootout", &job],
+            )));
+        }
+        if install {
             steps.push(Step::UserCommand(Command::new(
                 LAUNCHCTL,
                 ["bootstrap", &domain, path_text(&service.path)?],
             )));
-        }
-        if install {
             // Restart the loaded job even when it is already running or
             // launchd throttled it after earlier failures, so a reinstall
             // picks up the freshly installed executable.
@@ -248,7 +257,7 @@ pub(super) fn user_job(
                 SYSTEMCTL,
                 ["--user", "enable", "--now", UNIT],
             )));
-        } else if service.present().map_err(refusal)? || jobs.user {
+        } else if service_present_for_remove(service)? || jobs.user {
             steps.push(Step::UserCommand(Command::new(
                 SYSTEMCTL,
                 ["--user", "disable", "--now", UNIT],
@@ -256,6 +265,22 @@ pub(super) fn user_job(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn service_present_for_remove(service: &ManagedFile) -> Result<bool> {
+    match service.present() {
+        Ok(present) => Ok(present),
+        // A stale managed file (for example the pre-`--replace` unit) still
+        // disables the unit on uninstall instead of refusing.
+        Err(_) if is_managed(service) => Ok(true),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_managed(service: &ManagedFile) -> bool {
+    std::fs::read_to_string(&service.path).is_ok_and(|contents| contents.contains(MANAGED))
 }
 
 pub(super) fn user_cleanup(_steps: &mut Vec<Step>) {
@@ -558,7 +583,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn reinstall_restarts_a_loaded_job_with_kickstart_kill() {
+    fn reinstall_reloads_a_loaded_job_to_clear_the_launch_constraint() {
         let installation = Installation {
             executable: PathBuf::from("/Applications/Barge/barge"),
             mkcert: PathBuf::from("/opt/homebrew/bin/mkcert"),
@@ -587,24 +612,38 @@ mod tests {
             &mut steps,
         )
         .unwrap();
-        // A reinstall over a loaded (possibly throttled) job must restart it
+        // A reinstall over a loaded (possibly throttled) job must reload it
         // with the freshly installed executable instead of leaving the old
-        // process or a pending throttle in place.
-        assert_eq!(steps.len(), 1);
-        match &steps[0] {
-            Step::UserCommand(command) => {
-                assert_eq!(command.program, PathBuf::from(LAUNCHCTL));
-                assert_eq!(
-                    command.args,
-                    vec![
-                        "kickstart".to_owned(),
-                        "-k".to_owned(),
-                        format!("gui/501/{USER_LABEL}"),
-                    ]
-                );
-            }
-            other => panic!("expected a kickstart step, got {other:?}"),
-        }
+        // process or a pending throttle in place. Re-bootstrapping first drops
+        // launchd's cached launch constraint for the previous binary, which a
+        // plain binary replacement invalidates (OS_REASON_CODESIGNING).
+        assert_eq!(steps.len(), 3);
+        let args: Vec<Vec<String>> = steps
+            .iter()
+            .map(|step| match step {
+                Step::UserCommand(command) => {
+                    assert_eq!(command.program, PathBuf::from(LAUNCHCTL));
+                    command.args.clone()
+                }
+                other => panic!("expected a launchctl step, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                vec!["bootout".to_owned(), format!("gui/501/{USER_LABEL}"),],
+                vec![
+                    "bootstrap".to_owned(),
+                    "gui/501".to_owned(),
+                    service.path.display().to_string(),
+                ],
+                vec![
+                    "kickstart".to_owned(),
+                    "-k".to_owned(),
+                    format!("gui/501/{USER_LABEL}"),
+                ],
+            ]
+        );
     }
 
     #[test]

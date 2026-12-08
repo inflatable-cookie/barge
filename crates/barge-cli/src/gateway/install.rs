@@ -140,6 +140,47 @@ impl std::fmt::Display for Step {
     }
 }
 
+/// Whether the installed user job file matches, is absent, or is a Barge
+/// file with stale contents (such as the legacy `gateway serve` verb) that a
+/// reinstall upgrades in place. Foreign files without the Barge ownership
+/// marker still refuse instead of upgrading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceState {
+    Current,
+    Missing,
+    Upgrade,
+}
+
+fn service_state(service: &ManagedFile, inspect: bool) -> Result<ServiceState> {
+    if !inspect {
+        return Ok(ServiceState::Missing);
+    }
+    match service.present() {
+        Ok(true) => Ok(ServiceState::Current),
+        Ok(false) => Ok(ServiceState::Missing),
+        Err(_) if is_managed_upgrade(service) => Ok(ServiceState::Upgrade),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+fn is_managed_upgrade(service: &ManagedFile) -> bool {
+    fs::read_to_string(&service.path).is_ok_and(|contents| contents.contains(MANAGED))
+}
+
+/// Whether this user has a Barge gateway installation receipt, used by
+/// `gateway status` to say when Barge is installed but not hosting.
+pub(super) fn barge_installed() -> bool {
+    let paths = match super::paths() {
+        Ok(paths) => paths,
+        Err(_) => return false,
+    };
+    let layout = Layout {
+        root: PathBuf::from("/"),
+        state: paths.state,
+    };
+    matches!(read_receipt(&layout), Ok(Some(_)))
+}
+
 #[derive(Debug)]
 struct Plan {
     steps: Vec<Step>,
@@ -188,8 +229,11 @@ impl Plan {
         }
         .map_err(refusal)?;
         let service = platform::service(layout, installed)?;
-        let service_present = inspect && service.present().map_err(refusal)?;
-        if jobs.user && !service_present {
+        let service_state = service_state(&service, inspect)?;
+        let service_present = matches!(service_state, ServiceState::Current);
+        let service_needs_write =
+            matches!(service_state, ServiceState::Missing | ServiceState::Upgrade);
+        if jobs.user && !service_present && !matches!(service_state, ServiceState::Upgrade) {
             return Err(Error::refused(format!(
                 "a gateway job is loaded without the expected file {}",
                 service.path.display()
@@ -202,7 +246,7 @@ impl Plan {
             platform::broker(layout, installed, install, jobs, inspect, &mut steps)?;
             steps.extend(resolver.steps().iter().cloned().map(Step::Root));
             steps.extend(trust);
-            if !service_present {
+            if service_needs_write {
                 steps.push(Step::UserFile {
                     file: service.clone(),
                     create: true,
@@ -211,7 +255,7 @@ impl Plan {
             platform::user_job(installed, &service, install, jobs, &mut steps)?;
         } else {
             platform::user_job(installed, &service, install, jobs, &mut steps)?;
-            if service_present {
+            if service_present || matches!(service_state, ServiceState::Upgrade) {
                 steps.push(Step::UserFile {
                     file: service,
                     create: false,
@@ -1007,6 +1051,76 @@ mod tests {
         assert!(!socket.exists());
         assert!(!service.present().unwrap());
         assert!(writes.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn reinstall_upgrades_a_legacy_serve_plist_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: tmp.path().join("system"),
+            state: tmp.path().join("state/gateway"),
+        };
+        let installation = installation_at(tmp.path());
+        let service = platform::service(&layout, &installation).unwrap();
+        assert!(
+            service.contents.contains("--replace"),
+            "the installed agent must reclaim hosting: {}",
+            service.contents
+        );
+        // The previously installed agent used the legacy verb.
+        #[cfg(target_os = "macos")]
+        let legacy = service.contents.replace(
+            "<string>start</string><string>--replace</string>",
+            "<string>serve</string>",
+        );
+        #[cfg(not(target_os = "macos"))]
+        let legacy = service
+            .contents
+            .replace("gateway start --replace", "gateway start");
+        assert_ne!(legacy, service.contents);
+        assert!(
+            legacy.contains(MANAGED),
+            "the legacy file is still a Barge file"
+        );
+        fs::create_dir_all(service.path.parent().unwrap()).unwrap();
+        fs::write(&service.path, &legacy).unwrap();
+        // The stale managed file is an upgrade, not a foreign conflict.
+        assert_eq!(
+            service_state(&service, true).unwrap(),
+            ServiceState::Upgrade
+        );
+        // A reinstall over the loaded legacy job upgrades the file instead of
+        // refusing, and still restarts the agent.
+        let jobs = platform::Jobs {
+            user: true,
+            ..Default::default()
+        };
+        let plan = Plan::new(
+            &layout,
+            &installation,
+            true,
+            jobs,
+            fixture_trust(&installation, &layout, true),
+        )
+        .unwrap();
+        assert!(
+            plan.steps.iter().any(|step| matches!(
+                step,
+                Step::UserFile { file, create: true } if file.contents == service.contents
+            )),
+            "the plan rewrites the stale agent file"
+        );
+        // The executor overwrites stale managed files in place.
+        super::elevate::execute(&Step::UserFile {
+            file: service.clone(),
+            create: true,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&service.path).unwrap(), service.contents);
+        assert_eq!(
+            service_state(&service, true).unwrap(),
+            ServiceState::Current
+        );
     }
 
     #[test]

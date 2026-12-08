@@ -69,12 +69,38 @@ async fn dispatch(
         }
         "stop" if rest.is_empty() => stop(json, paths, output).await,
         "status" if rest.is_empty() => {
-            let status = client(paths).await?.status().await.map_err(gateway_error)?;
+            let installed = install::barge_installed();
+            let status = match client(paths).await {
+                Ok(mut client) => client.status().await.map_err(gateway_error)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    if json {
+                        return write_document(
+                            output,
+                            "barge.gateway.status/1",
+                            vec![
+                                ("status", json!(None::<barge_gateway::Status>)),
+                                ("barge_installed", json!(installed)),
+                            ],
+                        );
+                    }
+                    if installed {
+                        println!("Barge gateway is installed but no gateway is running");
+                    } else {
+                        println!("found no running gateway");
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let foreign = status.identity != IDENTITY;
             if json {
                 write_document(
                     output,
                     "barge.gateway.status/1",
-                    vec![("status", json!(status))],
+                    vec![
+                        ("status", json!(status)),
+                        ("barge_installed", json!(installed)),
+                    ],
                 )
             } else {
                 println!(
@@ -86,6 +112,12 @@ async fn dispatch(
                     status.endpoints.https,
                     status.stats.routes
                 );
+                if foreign && installed {
+                    println!(
+                        "Barge gateway is installed but not hosting (hosted by {})",
+                        status.identity
+                    );
+                }
                 Ok(())
             }
         }
@@ -299,42 +331,103 @@ fn production_config(paths: Paths, high_ports: bool) -> Result<Config> {
     Ok(config)
 }
 
+/// Errors from a replacing election that are worth retrying inside the agent
+/// instead of exiting 1 into a launchd KeepAlive loop. An older donor without
+/// transactional handoff (protocol < 4), a changed donor, or a state mismatch
+/// all leave the foreign host running; the agent reports clearly and backs off.
+fn replace_retryable(error: &barge_gateway::Error) -> bool {
+    match error {
+        barge_gateway::Error::Incompatible { .. } => true,
+        barge_gateway::Error::Protocol(message) => {
+            message.contains("donor changed")
+                || message.contains("refused listener handoff")
+                || message.contains("not committed")
+                || message.contains("not acknowledged")
+        }
+        _ => false,
+    }
+}
+
+fn replace_refusal(error: &barge_gateway::Error, donor: Option<&str>) -> String {
+    match error {
+        barge_gateway::Error::Incompatible { client, host } => format!(
+            "gateway hosted by {} uses protocol {host} without transactional handoff \
+             (needs {client} or later); waiting for it to update or stop",
+            donor.unwrap_or("(unknown)"),
+        ),
+        _ => error.to_string(),
+    }
+}
+
 async fn serve(mut config: Config, replace: bool) -> Result<()> {
     init_logging();
     config.identity = IDENTITY.to_owned();
     config.control_shutdown = true;
     let mut terminate = signal(SignalKind::terminate()).map_err(io_error)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(io_error)?;
-    // Observe the live donor before replacing so a host started after this
+    if !replace {
+        let result = elect(config).await.map_err(gateway_error)?;
+        let Election::Host(host) = result else {
+            return Err(Error::refused(
+                "a gateway is already running; use gateway status or explicit gateway start --replace",
+            ));
+        };
+        eprintln!("started gateway at {}", host.endpoints().https);
+        host.serve(async {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        })
+        .await;
+        return Ok(());
+    }
+    // The installed agent reclaims hosting through the transactional handoff.
+    // Observe the live donor before each attempt so a host started after the
     // pre-check cannot be displaced: the handoff refuses a changed donor.
-    let donor = if replace {
-        match Client::connect(&config.paths.control).await {
+    // Handoff refusals back off inside this process so KeepAlive does not
+    // spin on exit 1 while a foreign (possibly older) host keeps serving.
+    let mut backoff = Duration::from_secs(1);
+    const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    loop {
+        let donor = match Client::connect(&config.paths.control).await {
             Ok(mut client) => client.status().await.ok().map(|status| status.identity),
             Err(_) => None,
+        };
+        match elect_replacing(config.clone(), donor.as_deref()).await {
+            Ok(Election::Host(host)) => {
+                eprintln!("started gateway at {}", host.endpoints().https);
+                host.serve(async {
+                    tokio::select! {
+                        _ = terminate.recv() => {}
+                        _ = interrupt.recv() => {}
+                    }
+                })
+                .await;
+                return Ok(());
+            }
+            Ok(_) => {
+                eprintln!(
+                    "barge gateway: a gateway is already running; retrying takeover in {}s",
+                    backoff.as_secs()
+                );
+            }
+            Err(error) if replace_retryable(&error) => {
+                eprintln!(
+                    "barge gateway: {}; retrying takeover in {}s",
+                    replace_refusal(&error, donor.as_deref()),
+                    backoff.as_secs()
+                );
+            }
+            Err(error) => return Err(gateway_error(error)),
         }
-    } else {
-        None
-    };
-    let result = if replace {
-        elect_replacing(config, donor.as_deref()).await
-    } else {
-        elect(config).await
-    }
-    .map_err(gateway_error)?;
-    let Election::Host(host) = result else {
-        return Err(Error::refused(
-            "a gateway is already running; use gateway status or explicit gateway start --replace",
-        ));
-    };
-    eprintln!("started gateway at {}", host.endpoints().https);
-    host.serve(async {
         tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
+            () = tokio::time::sleep(backoff) => {}
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
         }
-    })
-    .await;
-    Ok(())
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 async fn installed_status(control: &Path, starting: bool) -> Result<Option<barge_gateway::Status>> {
@@ -521,6 +614,110 @@ mod tests {
             responses.push(documents);
         }
         assert_eq!(responses[0], responses[1]);
+    }
+
+    #[test]
+    fn older_donor_gets_clear_refusal_instead_of_a_crash_loop() {
+        let error = barge_gateway::Error::Incompatible { client: 4, host: 3 };
+        assert!(replace_retryable(&error));
+        let message = replace_refusal(&error, Some("effigy"));
+        assert!(
+            message.contains("effigy"),
+            "refusal names the donor: {message}"
+        );
+        assert!(
+            message.contains("protocol 3"),
+            "refusal names the old protocol: {message}"
+        );
+        assert!(
+            message.contains("waiting"),
+            "refusal says the agent waits: {message}"
+        );
+        assert!(!replace_retryable(&barge_gateway::Error::Invalid(
+            "bad".to_owned()
+        )));
+        assert!(replace_retryable(&barge_gateway::Error::Protocol(
+            "gateway donor changed during replacement".to_owned()
+        )));
+    }
+
+    #[tokio::test]
+    async fn start_replace_reclaims_a_foreign_identity_host() {
+        use barge_gateway::{elect, Election};
+        // Oxide's scratch path can exceed the Unix socket address limit.
+        let temp = tempfile::Builder::new()
+            .prefix("gw-takeover-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::new(temp.path().join("host"));
+        // A foreign tool hosts first with its own identity.
+        let mut donor_config = Config::private(paths.state.clone());
+        donor_config.identity = "effigy".to_owned();
+        donor_config.control_shutdown = true;
+        let Election::Host(donor) = elect(donor_config).await.unwrap() else {
+            panic!("fixture donor failed to elect");
+        };
+        let donor_task = tokio::spawn(donor.serve(std::future::pending()));
+        while !paths.control.exists() {
+            tokio::task::yield_now().await;
+        }
+        let mut donor_client = Client::connect(&paths.control).await.unwrap();
+        assert_eq!(donor_client.status().await.unwrap().identity, "effigy");
+        drop(donor_client);
+        // The agent's start path takes over through the transactional handoff.
+        let successor = fixture_command(&paths, "start", &["--replace"], false, std::io::sink());
+        let commands = async {
+            // The handoff keeps the same control socket; poll until Barge hosts.
+            let successor_id = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(mut client) = Client::connect(&paths.control).await {
+                        if let Ok(status) = client.status().await {
+                            if status.identity == IDENTITY {
+                                return status.identity;
+                            }
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("barge took over the foreign host");
+            assert_eq!(successor_id, IDENTITY);
+            // The successor serves routes under Barge ownership.
+            let mut added = Vec::new();
+            fixture_command(
+                &paths,
+                "add",
+                &["alias.test", "127.0.0.1:3000", "test-tool", "test-claim"],
+                true,
+                &mut added,
+            )
+            .await?;
+            let routes = Client::connect(&paths.control)
+                .await
+                .unwrap()
+                .list()
+                .await
+                .unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].route.owner.tool, "test-tool");
+            // Stop the successor; the donor must already have handed off.
+            let mut stopped = Vec::new();
+            fixture_command(&paths, "stop", &[], true, &mut stopped).await?;
+            Ok::<_, crate::Error>(())
+        };
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::try_join!(successor, commands)
+        })
+        .await
+        .expect("takeover finished")
+        .unwrap();
+        // The donor's serve future resolves once the handoff commits.
+        tokio::time::timeout(Duration::from_secs(5), donor_task)
+            .await
+            .expect("donor drained after handoff")
+            .unwrap();
+        assert!(!paths.control.exists());
     }
 
     #[test]

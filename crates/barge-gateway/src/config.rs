@@ -144,7 +144,7 @@ fn check_control_path(path: &Path) -> Result<(), Error> {
 }
 
 /// Runtime configuration for a gateway host.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
     /// Paths shared between contenders.
