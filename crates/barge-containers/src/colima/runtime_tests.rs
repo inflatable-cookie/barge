@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::runtime::{
     ensure_running_profile_runtime_ready, is_degraded_ssh_auth_start_failure,
     recover_degraded_ssh_auth_start, require_macos_host, run_capture, wait_for_runtime_readiness,
-    CapturedCommandFailure,
+    CapturedCommandFailure, COLIMA_START_TIMEOUT,
 };
 use super::{
     colima_buildkit_probe_args, colima_profile_force_stop_advice, colima_profile_lock_path,
@@ -64,6 +64,9 @@ case "$1" in
     if [ -f "$root/runtime-empty" ]; then
       printf 'error retrieving current runtime: empty value\n' >&2
       exit 1
+    elif [ -f "$root/broken" ]; then
+      printf 'Colima profile is broken\n' >&2
+      exit 1
     elif [ -f "$root/status-unknown" ]; then
       printf 'status unavailable\n' >&2
       exit 1
@@ -98,6 +101,20 @@ case "$1" in
       printf 'SECRET_TOKEN=stdout-secret-12345\n'
       printf 'SECRET_TOKEN=stderr-secret-67890\n' >&2
       exit 7
+    fi
+    if [ -f "$root/start-timeout" ]; then
+      : > "$root/start-entered"
+      printf '%s\n' "$$" > "$root/start-pid"
+      if [ -f "$root/start-timeout-running" ]; then
+        : > "$root/running"; : > "$root/listed"
+      elif [ -f "$root/start-timeout-broken" ]; then
+        : > "$root/broken"
+      elif [ -f "$root/start-timeout-unknown" ]; then
+        : > "$root/status-unknown"
+      fi
+      sleep 30
+      : > "$root/start-finished"
+      exit 0
     fi
     # Simulate Colima 0.10.3's default `--save-config=true` pre-run hook:
     # unless `--save-config=false` is passed, starting a profile saves merged
@@ -816,6 +833,100 @@ fn colima_starts_use_neutral_host_environment() {
     assert_eq!(&lines[1..4], &["unset", "unset", "unset"]);
     assert_eq!(lines[4], fixture.colima_home.to_str().unwrap());
     assert_eq!(lines[5], fixture.lock_dir.to_str().unwrap());
+}
+
+#[cfg(target_os = "macos")]
+fn timed_start_fixture(status_marker: Option<&str>) -> (ManagedProfileFixture, Colima) {
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("start-timeout");
+    if let Some(marker) = status_marker {
+        fixture.state(marker);
+    }
+    let colima = fixture
+        .colima()
+        .with_start_timeout_for_tests(Duration::from_secs(1));
+    (fixture, colima)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn timed_out_managed_start_uses_running_status_and_reaps_the_client() {
+    assert_eq!(COLIMA_START_TIMEOUT, Duration::from_secs(180));
+    let (fixture, colima) = timed_start_fixture(Some("start-timeout-running"));
+
+    let (report, _guard) = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect("a running profile survives the start client timeout");
+
+    assert!(report.started);
+    assert!(
+        report.warnings.iter().any(|warning| {
+            warning.contains("colima start timed out") && warning.contains("is running")
+        }),
+        "the report records the timed-out start: {:?}",
+        report.warnings
+    );
+    let calls = fixture.calls();
+    let start = calls
+        .iter()
+        .position(|call| call.starts_with("start "))
+        .expect("the start command ran");
+    assert!(
+        calls[start + 1..]
+            .iter()
+            .any(|call| call == "status --profile dev"),
+        "status is checked after the timed-out start: {calls:#?}"
+    );
+    assert!(fixture.has_state("start-entered"));
+    let start_pid = fs::read_to_string(fixture.root.join("start-pid")).expect("start PID");
+    let start_still_running = Command::new("/bin/kill")
+        .args(["-0", start_pid.trim()])
+        .status()
+        .expect("probe start child")
+        .success();
+    assert!(
+        !start_still_running && !fixture.has_state("start-finished"),
+        "the timed-out start child was killed and reaped rather than continuing in the background"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn timed_out_unmanaged_start_uses_running_status() {
+    let (fixture, _) = timed_start_fixture(Some("start-timeout-running"));
+    let colima = fixture
+        .base_colima()
+        .with_start_timeout_for_tests(Duration::from_secs(1));
+
+    let (report, _guard) = colima
+        .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+        .expect("a running unmanaged profile survives the start client timeout");
+
+    assert!(report.started);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("timed out")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn timed_out_start_with_stopped_broken_or_unknown_status_fails_with_status() {
+    for (marker, expected_status) in [
+        (None, "status is stopped"),
+        (Some("start-timeout-broken"), "status is broken"),
+        (Some("start-timeout-unknown"), "status is unknown"),
+    ] {
+        let (fixture, colima) = timed_start_fixture(marker);
+        let error = colima
+            .ensure_profile_running("dev", None, ColimaAdviceMode::Automated)
+            .expect_err("a timed-out start without a confirmed running status fails");
+        let message = error.to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains(expected_status), "{message}");
+        assert!(fixture.has_state("start-entered"));
+    }
 }
 
 #[cfg(target_os = "macos")]

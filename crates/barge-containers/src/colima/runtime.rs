@@ -22,8 +22,8 @@ use super::state::{
 use super::{validate_profile_name, Colima};
 use crate::{Error, Invocation};
 
-/// Timeout for starting an existing stopped Colima profile.
-pub const COLIMA_START_TIMEOUT: Duration = Duration::from_secs(90);
+/// Timeout for starting an existing stopped Colima profile, including host load.
+pub const COLIMA_START_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A profile that does not exist yet pays for the VM image, its boot and the
 /// boot provisioning, so creating it is bounded further out than starting a
@@ -412,6 +412,14 @@ enum EnsureProfileLock {
     Shared(Option<ProfileLock>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartTimeoutProfileStatus {
+    Running,
+    Stopped,
+    Broken,
+    Unknown,
+}
+
 /// Whether `colima status` or runtime output indicates Colima lost its runtime
 /// record (`error retrieving current runtime: empty value`).
 pub fn colima_output_looks_like_runtime_state_loss(stdout: &str, stderr: &str) -> bool {
@@ -549,6 +557,14 @@ fn colima_nerdctl_args(profile: &str, docker_args: &[&str]) -> Vec<OsString> {
 }
 
 impl Colima {
+    fn start_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.start_timeout_override {
+            return timeout;
+        }
+        COLIMA_START_TIMEOUT
+    }
+
     /// Render force-stop advice using this handle's caller name.
     pub fn profile_force_stop_advice(&self, profile: &str, mode: ColimaAdviceMode) -> String {
         colima_profile_force_stop_advice_for(self.caller_name(), profile, mode)
@@ -885,12 +901,11 @@ impl Colima {
             } else {
                 ColimaProfileAction::Created
             };
-            let action =
+            let (action, warnings) =
                 self.start_managed_colima_profile(profile, explicit_disk_gib, action, advice_mode)?;
-            Ok((action, Vec::new()))
+            Ok((action, warnings))
         } else if exists {
-            let action = self.start_unmanaged_colima_profile(profile, advice_mode)?;
-            Ok((action, Vec::new()))
+            self.start_unmanaged_colima_profile(profile, advice_mode)
         } else {
             Err(ColimaError::Refused {
                 operation: "colima start",
@@ -1078,7 +1093,7 @@ impl Colima {
         explicit_disk_gib: Option<u64>,
         action: ColimaProfileAction,
         advice_mode: ColimaAdviceMode,
-    ) -> Result<ColimaProfileAction, ColimaError> {
+    ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
         self.prepare(profile, explicit_disk_gib)?;
         let spec = self.start_command(profile, explicit_disk_gib);
         let command = self.colima_start_process(&spec);
@@ -1086,20 +1101,12 @@ impl Colima {
         let start_timeout = if action == ColimaProfileAction::Created {
             COLIMA_CREATE_TIMEOUT
         } else {
-            COLIMA_START_TIMEOUT
+            self.start_timeout()
         };
-        match run_capture_raw(command, spec.label, start_timeout) {
-            Ok(_) => {}
-            // The VM is up but DEGRADED and containerd never started. Recover it
-            // in place rather than failing the bring-up.
-            Err(RawRunError::Failed(failure)) if is_degraded_ssh_auth_start_failure(&failure) => {
-                self.recover_degraded_colima_start(profile, advice_mode)?;
-            }
-            Err(RawRunError::Failed(failure)) => return Err(failure.into_public_error()),
-            Err(RawRunError::Other(error)) => return Err(error),
-        }
+        let warning =
+            self.run_colima_start(profile, command, spec.label, start_timeout, advice_mode)?;
         self.wait_for_runtime_ready(profile, COLIMA_RUNTIME_READY_TIMEOUT)?;
-        Ok(action)
+        Ok((action, warning.into_iter().collect()))
     }
 
     /// Start an existing, stopped unmanaged profile without any configuration
@@ -1111,20 +1118,97 @@ impl Colima {
         &self,
         profile: &str,
         advice_mode: ColimaAdviceMode,
-    ) -> Result<ColimaProfileAction, ColimaError> {
+    ) -> Result<(ColimaProfileAction, Vec<String>), ColimaError> {
         let mut command = self.colima_command();
         command.args(["start", "--profile", profile, "--save-config=false"]);
         configure_colima_start_with_home(&mut command, self.start_home());
-        match run_capture_raw(command, "colima start", COLIMA_START_TIMEOUT) {
-            Ok(_) => {}
+        let warning = self.run_colima_start(
+            profile,
+            command,
+            "colima start",
+            self.start_timeout(),
+            advice_mode,
+        )?;
+        self.wait_for_runtime_ready(profile, COLIMA_RUNTIME_READY_TIMEOUT)?;
+        Ok((ColimaProfileAction::Started, warning.into_iter().collect()))
+    }
+
+    fn run_colima_start(
+        &self,
+        profile: &str,
+        command: Command,
+        operation: &'static str,
+        timeout: Duration,
+        advice_mode: ColimaAdviceMode,
+    ) -> Result<Option<String>, ColimaError> {
+        match run_capture_raw(command, operation, timeout) {
+            Ok(_) => Ok(None),
+            // The VM is up but DEGRADED and containerd never started. Recover it
+            // in place rather than failing the bring-up.
             Err(RawRunError::Failed(failure)) if is_degraded_ssh_auth_start_failure(&failure) => {
                 self.recover_degraded_colima_start(profile, advice_mode)?;
+                Ok(None)
             }
-            Err(RawRunError::Failed(failure)) => return Err(failure.into_public_error()),
-            Err(RawRunError::Other(error)) => return Err(error),
+            Err(RawRunError::Failed(failure)) => Err(failure.into_public_error()),
+            Err(RawRunError::Other(ColimaError::Timeout { .. })) => {
+                self.recover_timed_out_colima_start(profile, timeout, advice_mode)
+            }
+            Err(RawRunError::Other(error)) => Err(error),
         }
-        self.wait_for_runtime_ready(profile, COLIMA_RUNTIME_READY_TIMEOUT)?;
-        Ok(ColimaProfileAction::Started)
+    }
+
+    fn recover_timed_out_colima_start(
+        &self,
+        profile: &str,
+        timeout: Duration,
+        advice_mode: ColimaAdviceMode,
+    ) -> Result<Option<String>, ColimaError> {
+        let status = self.profile_status_after_start_timeout(profile);
+        let (status_label, detail) = match status {
+            StartTimeoutProfileStatus::Running => {
+                return Ok(Some(format!(
+                    "colima start timed out after {}; profile `{profile}` is running; continuing with runtime readiness checks",
+                    format_timeout_duration(timeout)
+                )));
+            }
+            StartTimeoutProfileStatus::Stopped => ("stopped", ""),
+            StartTimeoutProfileStatus::Broken => ("broken", ""),
+            StartTimeoutProfileStatus::Unknown => ("unknown", "; status probe was inconclusive"),
+        };
+        Err(ColimaError::Refused {
+            operation: "colima start",
+            message: format!(
+                "start command timed out after {}; profile `{profile}` status is {status_label}{detail}. {}",
+                format_timeout_duration(timeout),
+                colima_profile_recovery_advice(profile, advice_mode)
+            ),
+        })
+    }
+
+    fn profile_status_after_start_timeout(&self, profile: &str) -> StartTimeoutProfileStatus {
+        let Ok(output) = self.colima_status_output(profile, None) else {
+            return StartTimeoutProfileStatus::Unknown;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        if combined.lines().any(|line| {
+            let line = line.trim();
+            line == "broken"
+                || line.starts_with("broken:")
+                || line.contains("profile is broken")
+                || line.contains("status: broken")
+                || line.contains("status=broken")
+                || line.contains("state: broken")
+                || line.contains("state=broken")
+        }) {
+            return StartTimeoutProfileStatus::Broken;
+        }
+        match classify_colima_observation(output.status.success(), &stdout, &stderr) {
+            ColimaObservation::Running => StartTimeoutProfileStatus::Running,
+            ColimaObservation::Stopped => StartTimeoutProfileStatus::Stopped,
+            ColimaObservation::Unavailable => StartTimeoutProfileStatus::Unknown,
+        }
     }
 
     fn recover_degraded_colima_start(
