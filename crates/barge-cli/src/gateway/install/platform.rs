@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 
@@ -7,7 +8,7 @@ use barge_gateway::setup::ElevatedStep;
 use barge_gateway::setup::{
     Command, ManagedFile, Resolver, DNS_PORT, FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT, MANAGED,
 };
-use barge_gateway::Status;
+use barge_gateway::{Probe, Status};
 
 use super::{exists, io_error, refusal, Installation, Layout, Step};
 
@@ -74,7 +75,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             contents: format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {MANAGED} -->\n\
                 <plist version=\"1.0\"><dict><key>Label</key><string>{USER_LABEL}</string>\n\
-                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>start</string></array>\n\
+                <key>ProgramArguments</key><array><string>{executable}</string><string>gateway</string><string>start</string><string>--replace</string></array>\n\
                 <key>EnvironmentVariables</key><dict><key>BARGE_STATE_DIR</key><string>{state}</string>\n\
                 <key>BARGE_GATEWAY_MKCERT</key><string>{mkcert}</string></dict>\n\
                 <key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
@@ -106,7 +107,7 @@ pub(super) fn service(layout: &Layout, installed: &Installation) -> Result<Manag
             path: installed.service_dir.join(UNIT),
             contents: format!("# {MANAGED}\n[Unit]\nDescription=Barge local gateway\n\n\
                 [Service]\nType=exec\nEnvironment=\"BARGE_STATE_DIR={state}\"\n\
-                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway start{ports}\n\
+                Environment=\"BARGE_GATEWAY_MKCERT={mkcert}\"\nExecStart=\"{executable}\" gateway start --replace{ports}\n\
                 Restart=on-failure\nRestartSec=1\n\n[Install]\nWantedBy=default.target\n"),
         })
     }
@@ -216,13 +217,22 @@ pub(super) fn user_job(
     {
         let domain = format!("gui/{}", _installed.uid);
         let job = format!("{domain}/{USER_LABEL}");
-        if install && !jobs.user {
+        if install && jobs.user {
+            // Re-bootstrap rather than only kickstarting: replacing the CLI
+            // binary changes its ad-hoc cdhash, and launchd can refuse the
+            // cached launch constraint with OS_REASON_CODESIGNING until the
+            // job is reloaded. Unloading first also clears any throttle from
+            // earlier failures, so a reinstall picks up the fresh executable.
+            steps.push(Step::UserCommand(Command::new(
+                LAUNCHCTL,
+                ["bootout", &job],
+            )));
+        }
+        if install {
             steps.push(Step::UserCommand(Command::new(
                 LAUNCHCTL,
                 ["bootstrap", &domain, path_text(&service.path)?],
             )));
-        }
-        if install {
             // Restart the loaded job even when it is already running or
             // launchd throttled it after earlier failures, so a reinstall
             // picks up the freshly installed executable.
@@ -248,7 +258,7 @@ pub(super) fn user_job(
                 SYSTEMCTL,
                 ["--user", "enable", "--now", UNIT],
             )));
-        } else if service.present().map_err(refusal)? || jobs.user {
+        } else if service_present_for_remove(service)? || jobs.user {
             steps.push(Step::UserCommand(Command::new(
                 SYSTEMCTL,
                 ["--user", "disable", "--now", UNIT],
@@ -256,6 +266,22 @@ pub(super) fn user_job(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn service_present_for_remove(service: &ManagedFile) -> Result<bool> {
+    match service.present() {
+        Ok(present) => Ok(present),
+        // A stale managed file (for example the pre-`--replace` unit) still
+        // disables the unit on uninstall instead of refusing.
+        Err(_) if is_managed(service) => Ok(true),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_managed(service: &ManagedFile) -> bool {
+    std::fs::read_to_string(&service.path).is_ok_and(|contents| contents.contains(MANAGED))
 }
 
 pub(super) fn user_cleanup(_steps: &mut Vec<Step>) {
@@ -395,7 +421,11 @@ pub(super) fn verify_prerequisites(installed: &Installation) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_ports(running: Option<&Status>, high_ports: bool) -> Result<()> {
+pub(super) fn check_ports(
+    running: Option<&Status>,
+    donor: Option<&Probe>,
+    high_ports: bool,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     let command = Command::new("/usr/sbin/netstat", ["-anv", "-p", "tcp"]);
     #[cfg(target_os = "linux")]
@@ -408,29 +438,62 @@ pub(super) fn check_ports(running: Option<&Status>, high_ports: bool) -> Result<
     #[cfg(target_os = "linux")]
     let inventory = tcp;
 
+    check_ports_inventory(&inventory, running, donor, high_ports)
+}
+
+/// Evaluate one listener inventory. A probed donor proves a gateway host
+/// holds the control socket; its expected loopback listeners are excused so
+/// a receipt refresh can bootstrap the reclaiming agent, while anything off
+/// the standard gateway addresses still refuses.
+fn check_ports_inventory(
+    inventory: &str,
+    running: Option<&Status>,
+    donor: Option<&Probe>,
+    high_ports: bool,
+) -> Result<()> {
     let mut ports = vec![80, 443, DNS_PORT];
     if high_ports {
         ports.extend([FALLBACK_HTTP_PORT, FALLBACK_HTTPS_PORT]);
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut excused = vec![
+        ("udp", loopback, DNS_PORT),
+        ("tcp", loopback, 80),
+        ("tcp", loopback, 443),
+    ];
+    if high_ports {
+        excused.push(("tcp", loopback, FALLBACK_HTTP_PORT));
+        excused.push(("tcp", loopback, FALLBACK_HTTPS_PORT));
     }
     for bound in inventory.lines().filter_map(parse_listener) {
         if !ports.contains(&bound.port) {
             continue;
         }
-        let own = running.is_some_and(|status| {
-            let endpoints = &status.endpoints;
-            let expected = if bound.protocol.starts_with("udp") {
-                [Some(endpoints.dns), None]
-            } else {
-                [Some(endpoints.http), Some(endpoints.https)]
-            };
-            // Linux may hide PID attribution for a capability-bearing
-            // process. Its authenticated control status still identifies
-            // each exclusive, bound endpoint when the inventory omits PIDs.
-            expected
-                .into_iter()
-                .flatten()
-                .any(|address| bound.matches(address, status.pid))
-        });
+        // A known gateway donor owns exactly the loopback listeners above;
+        // anything else on a gateway port (wildcards, other addresses, DNS
+        // over TCP) is a foreign squatter and still refuses.
+        let gateway_owned = donor.is_some()
+            && excused.iter().any(|(protocol, ip, port)| {
+                bound.protocol.starts_with(protocol)
+                    && bound.ip.parse::<IpAddr>().ok() == Some(*ip)
+                    && bound.port == *port
+            });
+        let own = gateway_owned
+            || running.is_some_and(|status| {
+                let endpoints = &status.endpoints;
+                let expected = if bound.protocol.starts_with("udp") {
+                    [Some(endpoints.dns), None]
+                } else {
+                    [Some(endpoints.http), Some(endpoints.https)]
+                };
+                // Linux may hide PID attribution for a capability-bearing
+                // process. Its authenticated control status still identifies
+                // each exclusive, bound endpoint when the inventory omits PIDs.
+                expected
+                    .into_iter()
+                    .flatten()
+                    .any(|address| bound.matches(address, status.pid))
+            });
         if !own {
             return Err(migration(format!(
                 "a {} listener at {}:{}{}",
@@ -558,7 +621,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn reinstall_restarts_a_loaded_job_with_kickstart_kill() {
+    fn reinstall_reloads_a_loaded_job_to_clear_the_launch_constraint() {
         let installation = Installation {
             executable: PathBuf::from("/Applications/Barge/barge"),
             mkcert: PathBuf::from("/opt/homebrew/bin/mkcert"),
@@ -587,24 +650,96 @@ mod tests {
             &mut steps,
         )
         .unwrap();
-        // A reinstall over a loaded (possibly throttled) job must restart it
+        // A reinstall over a loaded (possibly throttled) job must reload it
         // with the freshly installed executable instead of leaving the old
-        // process or a pending throttle in place.
-        assert_eq!(steps.len(), 1);
-        match &steps[0] {
-            Step::UserCommand(command) => {
-                assert_eq!(command.program, PathBuf::from(LAUNCHCTL));
-                assert_eq!(
-                    command.args,
-                    vec![
-                        "kickstart".to_owned(),
-                        "-k".to_owned(),
-                        format!("gui/501/{USER_LABEL}"),
-                    ]
-                );
-            }
-            other => panic!("expected a kickstart step, got {other:?}"),
+        // process or a pending throttle in place. Re-bootstrapping first drops
+        // launchd's cached launch constraint for the previous binary, which a
+        // plain binary replacement invalidates (OS_REASON_CODESIGNING).
+        assert_eq!(steps.len(), 3);
+        let args: Vec<Vec<String>> = steps
+            .iter()
+            .map(|step| match step {
+                Step::UserCommand(command) => {
+                    assert_eq!(command.program, PathBuf::from(LAUNCHCTL));
+                    command.args.clone()
+                }
+                other => panic!("expected a launchctl step, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                vec!["bootout".to_owned(), format!("gui/501/{USER_LABEL}"),],
+                vec![
+                    "bootstrap".to_owned(),
+                    "gui/501".to_owned(),
+                    service.path.display().to_string(),
+                ],
+                vec![
+                    "kickstart".to_owned(),
+                    "-k".to_owned(),
+                    format!("gui/501/{USER_LABEL}"),
+                ],
+            ]
+        );
+    }
+
+    fn probed_old_donor() -> Probe {
+        Probe {
+            identity: Some("effigy".to_owned()),
+            version: 3,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn donor_inventory() -> &'static str {
+        "tcp4 0 0 127.0.0.1.80 *.* LISTEN 0 0 131072 131072 effigy:1408 00100\n\
+         tcp4 0 0 127.0.0.1.443 *.* LISTEN 0 0 131072 131072 effigy:1408 00100\n\
+         udp4 0 0 127.0.0.1.15353 *.* 0 0 786896 9216 effigy:1408 00180\n"
+    }
+
+    #[cfg(target_os = "linux")]
+    fn donor_inventory() -> &'static str {
+        "tcp LISTEN 0 128 127.0.0.1:80 0.0.0.0:* users:((\"effigy\",pid=1408,fd=3))\n\
+         tcp LISTEN 0 128 127.0.0.1:443 0.0.0.0:* users:((\"effigy\",pid=1408,fd=4))\n\
+         udp UNCONN 0 0 127.0.0.1:15353 0.0.0.0:* users:((\"effigy\",pid=1408,fd=5))\n"
+    }
+
+    #[test]
+    fn probed_old_donor_excuses_exactly_its_standard_listeners() {
+        // An old donor holding the standard ports lets a receipt refresh
+        // proceed: the refreshed agent reclaims them through the handoff
+        // (or waits the donor out).
+        let donor = probed_old_donor();
+        check_ports_inventory(donor_inventory(), None, Some(&donor), false).unwrap();
+        // Without the probe the same listeners still refuse, so a fresh
+        // install migrates explicitly.
+        check_ports_inventory(donor_inventory(), None, None, false).unwrap_err();
+        // Off-address listeners are not the donor's: a wildcard HTTPS
+        // squatter still refuses even with the probe.
+        #[cfg(target_os = "macos")]
+        let squatter = "tcp4 0 0 *.443 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let squatter = "tcp LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(squatter);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap_err();
+        // DNS over TCP is not a gateway listener and still refuses.
+        #[cfg(target_os = "macos")]
+        let dns_tcp = "tcp4 0 0 127.0.0.1.15353 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let dns_tcp = "tcp LISTEN 0 128 127.0.0.1:15353 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(dns_tcp);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap_err();
+        // Unrelated ports stay out of the check either way.
+        #[cfg(target_os = "macos")]
+        let other = "tcp4 0 0 127.0.0.1.8080 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let other = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(other);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap();
     }
 
     #[test]

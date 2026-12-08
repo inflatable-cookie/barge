@@ -39,7 +39,12 @@ identity, so `barge gateway stop` leaves an Effigy host running.
 `Config::status_prefix` can expose read-only `health`, `status`, `stats` and
 `routes` below a URL prefix to loopback HTTP clients.
 
-Use `barge gateway start` to run the Barge host in the foreground. Add a route
+Use `barge gateway start` to run the Barge host in the foreground
+(`--replace` takes over a foreign host through the handoff). `barge gateway
+status` names the hosting tool, and says when Barge is installed but another
+tool (or nothing) is hosting, so the precedence above stays visible. A donor
+too old to answer `status` is still named (tool and protocol) through the
+same version-tolerant probe the agent uses. Add a route
 with `barge gateway add app.test 127.0.0.1:3000 my-tool my-project --lease 1h`
 and remove it with `barge gateway remove app.test my-tool my-project`.
 
@@ -55,11 +60,46 @@ a body timeout, including WebSocket, server-sent event and chunked responses.
 The [install guide](../install-gateway.md) covers the Barge host. Installation
 is explicit and checks for an existing Effigy job, conflicting listeners and
 foreign configuration before changing the machine. A blocked dry run prints
-the plan for a clear system and exits with the preflight refusal. A reinstall
-restarts the loaded LaunchAgent with `launchctl kickstart -k` so the fresh
-executable runs even when launchd throttled the job after earlier failures,
-then polls a bounded 10-15 s for the gateway to answer. If the wait expires,
-the failure names the `launchctl print gui/<uid>/dev.barge.gateway` check.
+the plan for a clear system and exits with the preflight refusal.
+
+Hosting precedence follows Tom's ruling (barge#257): whenever Barge is
+installed, Barge hosts the gateway. Effigy hosts only when Barge is not
+installed. The installed agent runs `gateway start --replace`, so when it
+starts and finds another tool's host it takes over through the transactional
+handoff (`elect_replacing`, protocol 4 or later). Before each attempt the
+agent probes the control socket without requiring a version match, so even a
+donor that predates protocol 4 still names its tool through the incompatible
+handshake; the agent then reports which tool and protocol is holding the
+gateway and retries with backoff instead of exiting 1 into a KeepAlive crash
+loop. The agent keeps retrying until the other tool updates to a handoff
+protocol or stops. Reinstalling over the current plist upgrades it in place,
+including the legacy `gateway serve` verb.
+
+CLI updates go through `barge gateway install`. Replacing the CLI binary in
+place changes its ad-hoc cdhash, and launchd can refuse the cached launch
+constraint with `OS_REASON_CODESIGNING | Launch Constraint Violation` (seen
+2026-12-08 after the planner replaced `~/.local/bin/barge` mid-morning: the
+agent was removed for consistent codesigning failure, then looped on exit 1
+while Effigy hosted). A plain binary replacement plus `launchctl kickstart -k`
+is therefore not supported. A reinstall re-bootstraps the loaded LaunchAgent
+(`bootout` then `bootstrap`, then `kickstart -k`) so launchd drops the cached
+constraint and the fresh executable runs even when launchd throttled the job
+after earlier failures, then polls a bounded 10-15 s for the gateway to
+answer. If the wait expires, the failure names the
+`launchctl print gui/<uid>/dev.barge.gateway` check.
+
+Refresh works from a broken state, not just a healthy one: when the Barge
+installation receipt exists, `barge gateway install` proceeds even if the
+agent is unloaded and a foreign host holds the gateway (including the state
+above, where launchd removed the agent after the codesigning failure).
+Bootstrapping the new `--replace` agent then reclaims hosting through the
+handoff, so the recovery command is the install itself. The port
+preflight excuses exactly the probed donor's standard loopback listeners;
+anything else on a gateway port still refuses. A fresh install
+without a receipt still refuses while a foreign host runs, so the operator
+migrates explicitly. If the foreign donor predates protocol 4, the install
+wait can expire while the agent keeps retrying; updating or stopping the
+other tool lets the waiting agent take over.
 
 Barge configures trust as the host user. It can create a CA in account state
 or adopt an external mkcert CA with an owner-controlled private key. The

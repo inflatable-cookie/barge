@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 use barge::{Error, Result};
-use barge_gateway::setup::{Command, ElevatedStep, ManagedFile};
+use barge_gateway::setup::{Command, ElevatedStep, ManagedFile, MANAGED};
 
 use super::{ca_issuer, io_error, platform, refusal, Step};
 
@@ -92,22 +92,65 @@ fn remove_broker_socket(path: &Path) -> Result<()> {
 }
 
 fn user_file(file: &ManagedFile, create: bool) -> Result<()> {
-    let exists = file.present().map_err(refusal)?;
-    if create && !exists {
-        let parent = parent(&file.path)?;
-        fs::create_dir_all(parent).map_err(io_error)?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
-        staged
-            .write_all(file.contents.as_bytes())
-            .map_err(io_error)?;
-        staged.as_file().sync_all().map_err(io_error)?;
-        staged
-            .persist_noclobber(&file.path)
-            .map_err(|error| io_error(error.error))?;
-    } else if !create && exists {
-        fs::remove_file(&file.path).map_err(io_error)?;
+    match file.present() {
+        Ok(true) => {
+            if !create {
+                fs::remove_file(&file.path).map_err(io_error)?;
+            }
+            return Ok(());
+        }
+        Ok(false) => {
+            if !create {
+                return Ok(());
+            }
+        }
+        Err(_) => {
+            // A Barge file with stale contents (for example the legacy
+            // `gateway serve` verb) upgrades in place. Anything without the
+            // ownership marker still refuses.
+            if !create || !is_managed_content(&file.path) {
+                return Err(Error::refused(unmanaged(&file.path)));
+            }
+        }
     }
-    Ok(())
+    let parent_dir = parent(&file.path)?;
+    fs::create_dir_all(parent_dir).map_err(io_error)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent_dir).map_err(io_error)?;
+    staged
+        .write_all(file.contents.as_bytes())
+        .map_err(io_error)?;
+    staged.as_file().sync_all().map_err(io_error)?;
+    match staged.persist_noclobber(&file.path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !is_managed_content(&file.path) {
+                return Err(Error::refused(unmanaged(&file.path)));
+            }
+            // Upgrade: atomically replace the stale managed file.
+            let parent_dir = parent(&file.path)?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent_dir).map_err(io_error)?;
+            staged
+                .write_all(file.contents.as_bytes())
+                .map_err(io_error)?;
+            staged.as_file().sync_all().map_err(io_error)?;
+            staged
+                .persist(&file.path)
+                .map_err(|error| io_error(error.error))?;
+            Ok(())
+        }
+        Err(error) => Err(io_error(error.error)),
+    }
+}
+
+fn unmanaged(path: &Path) -> String {
+    format!(
+        "{} exists with contents or a file type Barge did not install",
+        path.display()
+    )
+}
+
+fn is_managed_content(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|contents| contents.contains(MANAGED))
 }
 
 fn elevated(step: &ElevatedStep) -> Result<()> {
