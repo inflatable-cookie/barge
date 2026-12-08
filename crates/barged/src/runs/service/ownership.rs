@@ -34,6 +34,7 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         pids.truncate(count as usize / size_of::<i32>());
+        let mut incomplete = false;
         for pid in pids.into_iter().filter(|pid| *pid > 0) {
             let mut fds = vec![
                 libc::proc_fdinfo {
@@ -55,6 +56,7 @@ mod platform {
                 )
             };
             if count <= 0 || count >= bytes {
+                incomplete = true;
                 continue;
             }
             fds.truncate(count as usize / size_of::<libc::proc_fdinfo>());
@@ -74,6 +76,7 @@ mod platform {
                     )
                 };
                 if count != SIZE as i32 {
+                    incomplete = true;
                     continue;
                 }
                 let int = |offset: usize| {
@@ -113,6 +116,9 @@ mod platform {
                 }
             }
         }
+        if incomplete {
+            return Err(io::Error::other("incomplete process socket inspection"));
+        }
         Ok(false)
     }
 }
@@ -128,42 +134,60 @@ mod platform {
         let mut inodes = HashSet::new();
         let mut pending = vec![group];
         let mut visited = HashSet::new();
+        let mut incomplete = false;
         while let Some(pid) = pending.pop() {
             if !visited.insert(pid) {
                 continue;
             }
             if visited.len() > 4096 {
-                return Err(io::Error::other("service process tree is too large"));
+                return Err(io::Error::other("service process group scan is too large"));
             }
-            // Children can be created by any thread, not just the group leader.
-            if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
-                for task in tasks.flatten() {
-                    if let Ok(children) = fs::read_to_string(task.path().join("children")) {
-                        pending.extend(
-                            children
-                                .split_whitespace()
-                                .filter_map(|v| v.parse::<u32>().ok()),
-                        );
+            // Walk descendants to find group members without a system-wide scan.
+            // Children can be created by any thread, not just the leader.
+            match fs::read_dir(format!("/proc/{pid}/task")) {
+                Ok(tasks) => {
+                    for task in tasks {
+                        match task.and_then(|task| fs::read_to_string(task.path().join("children")))
+                        {
+                            Ok(children) => {
+                                for child in children.split_whitespace() {
+                                    match child.parse::<u32>() {
+                                        Ok(pid) => pending.push(pid),
+                                        Err(_) => incomplete = true,
+                                    }
+                                }
+                            }
+                            Err(_) => incomplete = true,
+                        }
                     }
                 }
+                Err(_) => incomplete = true,
             }
             let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                incomplete = true;
                 continue;
             };
             let Some(fields) = stat
                 .rsplit_once(')')
                 .map(|(_, tail)| tail.split_whitespace().collect::<Vec<_>>())
             else {
+                incomplete = true;
                 continue;
             };
-            if fields.get(2).and_then(|v| v.parse::<u32>().ok()) != Some(group) {
+            let Some(process_group) = fields.get(2).and_then(|v| v.parse::<u32>().ok()) else {
+                incomplete = true;
+                continue;
+            };
+            if process_group != group {
                 continue;
             }
             let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+                incomplete = true;
                 continue;
             };
-            for fd in fds.flatten() {
-                let Ok(link) = fs::read_link(fd.path()) else {
+            for fd in fds {
+                let Ok(link) = fd.and_then(|fd| fs::read_link(fd.path())) else {
+                    incomplete = true;
                     continue;
                 };
                 if let Some(inode) = link
@@ -180,7 +204,7 @@ mod platform {
         for line in table.lines().skip(1) {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() < 10 {
-                continue;
+                return Err(io::Error::other("invalid TCP socket table"));
             }
             let addr = |s: &str| -> Option<SocketAddrV4> {
                 let (ip, port) = s.split_once(':')?;
@@ -195,7 +219,7 @@ mod platform {
                 addr(fields[2]),
                 fields[9].parse::<u64>().ok(),
             ) else {
-                continue;
+                return Err(io::Error::other("invalid TCP socket table"));
             };
             let matches = match wanted {
                 Socket::Listener(server) => {
@@ -210,6 +234,9 @@ mod platform {
             if matches && inodes.contains(&inode) {
                 return Ok(true);
             }
+        }
+        if incomplete {
+            return Err(io::Error::other("incomplete process socket inspection"));
         }
         Ok(false)
     }

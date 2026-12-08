@@ -284,7 +284,7 @@ where
                         },
                     );
                 }
-                if let Some(reason) = service.startup_failure() {
+                if let Some(reason) = service.startup_failure(status) {
                     break end_run(
                         container,
                         &mut child,

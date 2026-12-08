@@ -144,6 +144,14 @@ async fn exercise_forward(client: DaemonClient, clock: &AtomicClock) {
     assert_eq!(status.active_tunnels, Some(0));
     let error = client.service_connect(ID, "missing").await.unwrap_err();
     assert!(error.message().contains("HTTP 404"), "{error}");
+    // The idle listener remains open but does not accept. Verification times
+    // out for this connection without ending the otherwise healthy service.
+    let error = client.service_connect(ID, "idle").await.unwrap_err();
+    assert!(error.message().contains("HTTP 502"), "{error}");
+    assert_eq!(
+        client.service_status(ID).unwrap().phase,
+        barge_machine::ServicePhase::Running
+    );
 
     let link = MachineLink::new(vec![(Route::Lan, client.clone())], None);
     let forward = ServiceForward::bind(

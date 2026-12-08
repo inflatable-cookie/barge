@@ -74,8 +74,16 @@ impl ServiceTunnel {
     }
 }
 
-pub(crate) fn owns_connection(group: u32, server: SocketAddrV4, client: SocketAddrV4) -> bool {
-    ownership::owns(group, ownership::Socket::Connection { server, client }).unwrap_or(false)
+pub(crate) fn owns_connection(
+    group: u32,
+    server: SocketAddrV4,
+    client: SocketAddrV4,
+) -> std::io::Result<bool> {
+    ownership::owns(group, ownership::Socket::Connection { server, client })
+}
+
+pub(crate) fn owns_listener(group: u32, server: SocketAddrV4) -> std::io::Result<bool> {
+    ownership::owns(group, ownership::Socket::Listener(server))
 }
 
 impl Service {

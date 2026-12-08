@@ -172,13 +172,16 @@ impl<'a> ServiceCommand<'a> {
         self.service.map_or(batch, |_| Duration::from_millis(100))
     }
 
-    pub(in crate::runs) fn startup_failure(&self) -> Option<String> {
+    pub(in crate::runs) fn startup_failure(
+        &self,
+        status: std::process::ExitStatus,
+    ) -> Option<String> {
         self.addresses
             .as_ref()
             .and_then(|addresses| addresses.first())
             .map(|address| {
                 format!(
-                    "port_taken: service exited before owning listener on port {}",
+                    "service exited with {status} before owning listener on port {}",
                     address.port()
                 )
             })

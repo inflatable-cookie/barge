@@ -722,6 +722,8 @@ fn foreign_listener_during_service_handoff_is_never_published() {
     let control = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut run = sleep_run("handoff-service", repo, &fixture, 0, 0);
     run.version = RunVersion::V2;
+    run.env
+        .insert("RUN_HANDOFF_EXIT_ONE".to_owned(), "1".to_owned());
     run.env.insert(
         "RUN_HANDOFF_CONTROL".to_owned(),
         control.local_addr().unwrap().to_string(),
@@ -763,7 +765,7 @@ fn foreign_listener_during_service_handoff_is_never_published() {
     channel.write_all(&[1]).unwrap();
     let result = server.wait_for_result("handoff-service");
     assert!(
-        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains("port_taken") && reason.contains(&port.to_string()))
+        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains("exit status: 1") && reason.contains("before owning listener") && reason.contains(&port.to_string()))
     );
     let status = client.service_status("handoff-service").unwrap();
     assert_eq!(status.ports[0].address, None);
@@ -771,6 +773,15 @@ fn foreign_listener_during_service_handoff_is_never_published() {
 
 #[test]
 fn replaced_listener_breaks_tunnel_without_sending_client_data() {
+    check_missing_listener(true);
+}
+
+#[test]
+fn refused_connection_breaks_running_service() {
+    check_missing_listener(false);
+}
+
+fn check_missing_listener(replace: bool) {
     use barge_machine::{DaemonClient, ServicePhase, ServicePort, ServiceStart};
     let server = TestServer::start_with_run_config(
         RunsConfig {
@@ -849,7 +860,7 @@ fn replaced_listener_breaks_tunnel_without_sending_client_data() {
     );
     channel.write_all(&[1]).unwrap();
     channel.read_exact(&mut bytes[..1]).unwrap();
-    let foreign = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let foreign = replace.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -858,14 +869,16 @@ fn replaced_listener_breaks_tunnel_without_sending_client_data() {
         .block_on(client.service_connect("replacement-service", "http"))
         .unwrap_err();
     assert!(error.message().contains("HTTP 502"), "{error}");
-    let (mut incoming, _) = foreign.accept().unwrap();
-    incoming
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(incoming.read(&mut [0; 1]).unwrap(), 0);
+    if let Some(foreign) = foreign {
+        let (mut incoming, _) = foreign.accept().unwrap();
+        incoming
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(incoming.read(&mut [0; 1]).unwrap(), 0);
+    }
     let result = server.wait_for_result("replacement-service");
     assert!(
-        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains("ownership"))
+        matches!(result.outcome, RunOutcome::Infrastructure { ref reason, .. } if reason.contains(if replace { "ownership" } else { "refused" }))
     );
     assert_eq!(
         client.service_status("replacement-service").unwrap().ports[0].address,
@@ -899,6 +912,9 @@ fn service_handoff_fixture() {
     channel.write_all(&port.to_be_bytes()).unwrap();
     let mut proceed = [0];
     channel.read_exact(&mut proceed).unwrap();
+    if std::env::var_os("RUN_HANDOFF_EXIT_ONE").is_some() {
+        std::process::exit(1);
+    }
 }
 
 /// Bind the loopback port the daemon handed a service fixture, retrying a

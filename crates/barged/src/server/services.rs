@@ -1,6 +1,6 @@
 //! Authenticated service routes, retained logs and raw TCP upgrades.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -21,9 +21,16 @@ use super::{
     schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
     STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
-use crate::runs::{owns_connection, LogChunk, RunError, RunManager, ServiceTunnel};
+use crate::runs::{owns_connection, owns_listener, LogChunk, RunError, RunManager, ServiceTunnel};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(PartialEq, Eq)]
+enum Inspection {
+    Owned,
+    ListenerGone,
+    Unavailable,
+}
 
 pub(super) fn connect_path(path: &str) -> Option<(&str, &str)> {
     let (id, tail) = path.strip_prefix("/v1/services/")?.split_once('/')?;
@@ -166,57 +173,76 @@ pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: Servic
         _ = stopped.changed() => Err((409, failure("service_not_live", "service stopped"))),
         result = dial => match result {
             Ok(Ok(backend)) => Ok(backend),
-            Ok(Err(error)) => Err((502, failure("service_port_unreachable", format!("cannot connect to service port: {error}")))),
+            Ok(Err(error)) => {
+                if error.kind() == ErrorKind::ConnectionRefused && tunnel.group.is_some() {
+                    tunnel.broken(format!("service port {} refused connections", address.port()));
+                }
+                Err((502, failure("service_port_unreachable", format!("cannot connect to service port: {error}"))))
+            },
             Err(_) => Err((502, failure("service_port_unreachable", "connecting to the service port timed out"))),
         }
     };
     let mut backend = match backend {
         Ok(backend) => backend,
         Err((status, body)) => {
-            if status == 502 && tunnel.group.is_some() {
-                tunnel.broken(format!("service port {} is unreachable", address.port()));
-            }
             let response = json_response(status, &body);
             let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
             return;
         }
     };
     if let Some(group) = tunnel.group {
-        let valid = match (backend.local_addr(), backend.peer_addr()) {
+        let inspection = match (backend.local_addr(), backend.peer_addr()) {
             (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) => {
                 static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
                 let slots = INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4)));
                 match Arc::clone(slots).try_acquire_owned() {
                     Ok(permit) => {
-                        // Local kernel inspection normally completes quickly. Holding the permit
-                        // in the worker bounds outstanding lookups even after a timeout.
+                        // Local kernel reads normally finish quickly; the permit stays with
+                        // the worker after a timeout, bounding any stalled inspections.
                         let lookup = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             let deadline = std::time::Instant::now() + DIAL_TIMEOUT;
                             loop {
-                                if owns_connection(group, server, client) {
-                                    break true;
+                                match owns_connection(group, server, client) {
+                                    Ok(true) => return Inspection::Owned,
+                                    Err(_) => return Inspection::Unavailable,
+                                    Ok(false) => {}
+                                }
+                                match owns_listener(group, server) {
+                                    Ok(false) => return Inspection::ListenerGone,
+                                    Err(_) => return Inspection::Unavailable,
+                                    Ok(true) => {}
                                 }
                                 if std::time::Instant::now() >= deadline {
-                                    break false;
+                                    return Inspection::Unavailable;
                                 }
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                         });
-                        matches!(timeout(DIAL_TIMEOUT, lookup).await, Ok(Ok(true)))
+                        match timeout(DIAL_TIMEOUT, lookup).await {
+                            Ok(Ok(result)) => result,
+                            _ => Inspection::Unavailable,
+                        }
                     }
-                    Err(_) => false,
+                    Err(_) => Inspection::Unavailable,
                 }
             }
-            _ => false,
+            _ => Inspection::Unavailable,
         };
-        if !valid {
+        if inspection != Inspection::Owned {
             let reason = format!(
                 "service port {} connection ownership could not be verified",
                 address.port()
             );
-            tunnel.broken(reason.clone());
-            let response = json_response(502, &failure("service_port_broken", reason));
+            if inspection == Inspection::ListenerGone {
+                tunnel.broken(reason.clone());
+            }
+            let code = if inspection == Inspection::ListenerGone {
+                "service_port_broken"
+            } else {
+                "service_port_unverified"
+            };
+            let response = json_response(502, &failure(code, reason));
             let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
             return;
         }
