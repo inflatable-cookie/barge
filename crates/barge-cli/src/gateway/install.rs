@@ -9,7 +9,7 @@ use barge_gateway::setup::{
     normalize_suffixes, Command, ElevatedStep, ManagedFile, ResolverAction, ResolverPlan,
     DEFAULT_SUFFIX, DNS_PORT, MANAGED,
 };
-use barge_gateway::{Config, Mkcert};
+use barge_gateway::{Client, Config, Mkcert};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -653,10 +653,22 @@ async fn install_preflight(
     agent_loaded: bool,
 ) -> Result<()> {
     let running = current_host_status(control).await;
+    // A pre-protocol-4 donor answers no status, but the probe still proves a
+    // gateway holds the socket, so the port check can excuse exactly its
+    // expected loopback listeners for the coming reclaim.
+    let probed = if running.is_none() {
+        Client::probe(control).await.ok()
+    } else {
+        None
+    };
     let running = install_gate(running.as_ref(), receipt_present, agent_loaded)?;
-    // A foreign host tolerated above keeps its listeners: they match its own
-    // endpoints, so the port check excuses them for the coming handoff.
-    platform::check_ports(running, current.high_ports)?;
+    // A foreign host tolerated above keeps its listeners: a versioned host
+    // matches its own endpoints, and a probed old donor matches the standard
+    // gateway addresses, so the port check excuses them for the coming
+    // handoff. Without a receipt there is no excuse and the donor's
+    // listeners refuse, so the operator migrates explicitly.
+    let donor = probed.as_ref().filter(|_| receipt_present);
+    platform::check_ports(running, donor, current.high_ports)?;
     platform::verify_prerequisites(current)
 }
 

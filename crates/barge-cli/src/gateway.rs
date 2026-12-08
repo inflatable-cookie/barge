@@ -50,7 +50,7 @@ async fn dispatch(
     json: bool,
     paths: impl Fn() -> Result<Paths>,
     start_config: impl FnOnce(Paths, bool) -> Result<Config>,
-    output: impl Write,
+    mut output: impl Write,
 ) -> Result<()> {
     match command {
         "install" | "uninstall" => install::run(command == "install", rest, json).await,
@@ -80,20 +80,62 @@ async fn dispatch(
                 );
             }
             let installed = install::barge_installed();
-            let status = match client(paths).await {
+            let control = paths()?.control;
+            let status = match Client::connect(&control).await {
                 Ok(mut client) => client.status().await.map_err(gateway_error)?,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
+                // An older donor cannot serve `status`, but the probe
+                // still names its tool and protocol through the
+                // incompatible handshake, so the operator sees who must
+                // update or stop.
+                Err(barge_gateway::Error::Incompatible { client: ours, host }) => {
+                    let tool = Client::probe(&control)
+                        .await
+                        .ok()
+                        .and_then(|probe| probe.identity);
+                    let Some(tool) = tool else {
+                        return Err(gateway_error(barge_gateway::Error::Incompatible {
+                            client: ours,
+                            host,
+                        }));
+                    };
+                    writeln!(
+                        output,
+                        "{tool} (protocol {host}) hosts the gateway with an older protocol \
+                         that Barge (needs {ours} or later) cannot take over; update or stop \
+                         {tool} so the Barge agent can host",
+                    )
+                    .map_err(io_error)?;
                     if installed {
-                        println!("Barge gateway is installed but no gateway is running");
-                    } else {
-                        println!("found no running gateway");
+                        writeln!(
+                            output,
+                            "Barge gateway is installed but not hosting (hosted by {tool})",
+                        )
+                        .map_err(io_error)?;
                     }
                     return Ok(());
                 }
-                Err(error) => return Err(error),
+                Err(barge_gateway::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    if installed {
+                        writeln!(
+                            output,
+                            "Barge gateway is installed but no gateway is running"
+                        )
+                        .map_err(io_error)?;
+                    } else {
+                        writeln!(output, "found no running gateway").map_err(io_error)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(gateway_error(error)),
             };
             let foreign = status.identity != IDENTITY;
-            println!(
+            writeln!(
+                output,
                 "{} (PID {}) serves DNS {} and HTTP(S) {} / {} · {} routes",
                 status.identity,
                 status.pid,
@@ -101,12 +143,15 @@ async fn dispatch(
                 status.endpoints.http,
                 status.endpoints.https,
                 status.stats.routes
-            );
+            )
+            .map_err(io_error)?;
             if foreign && installed {
-                println!(
+                writeln!(
+                    output,
                     "Barge gateway is installed but not hosting (hosted by {})",
                     status.identity
-                );
+                )
+                .map_err(io_error)?;
             }
             Ok(())
         }
@@ -738,6 +783,30 @@ mod tests {
         assert!(
             outcome.is_err(),
             "the agent keeps backing off while the old donor hosts"
+        );
+        donor.abort();
+        let _ = donor.await;
+    }
+
+    #[tokio::test]
+    async fn status_names_an_old_protocol_donor() {
+        let temp = tempfile::Builder::new()
+            .prefix("gw-oldstatus-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::new(temp.path().join("host"));
+        let (_lock, donor) = pose_as_old_donor(&paths, "effigy", 3).await;
+        // The human status names the old donor through the probe instead of
+        // failing on the incompatible handshake.
+        let mut out = Vec::new();
+        fixture_command(&paths, "status", &[], false, &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("effigy"), "names the donor: {text}");
+        assert!(
+            text.contains("protocol 3"),
+            "names the old protocol: {text}"
         );
         donor.abort();
         let _ = donor.await;

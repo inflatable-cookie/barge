@@ -42,7 +42,9 @@ identity, so `barge gateway stop` leaves an Effigy host running.
 Use `barge gateway start` to run the Barge host in the foreground
 (`--replace` takes over a foreign host through the handoff). `barge gateway
 status` names the hosting tool, and says when Barge is installed but another
-tool (or nothing) is hosting, so the precedence above stays visible. Add a route
+tool (or nothing) is hosting, so the precedence above stays visible. A donor
+too old to answer `status` is still named (tool and protocol) through the
+same version-tolerant probe the agent uses. Add a route
 with `barge gateway add app.test 127.0.0.1:3000 my-tool my-project --lease 1h`
 and remove it with `barge gateway remove app.test my-tool my-project`.
 
@@ -91,7 +93,9 @@ installation receipt exists, `barge gateway install` proceeds even if the
 agent is unloaded and a foreign host holds the gateway (including the state
 above, where launchd removed the agent after the codesigning failure).
 Bootstrapping the new `--replace` agent then reclaims hosting through the
-handoff, so the recovery command is the install itself. A fresh install
+handoff, so the recovery command is the install itself. The port
+preflight excuses exactly the probed donor's standard loopback listeners;
+anything else on a gateway port still refuses. A fresh install
 without a receipt still refuses while a foreign host runs, so the operator
 migrates explicitly. If the foreign donor predates protocol 4, the install
 wait can expire while the agent keeps retrying; updating or stopping the

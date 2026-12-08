@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 
@@ -7,7 +8,7 @@ use barge_gateway::setup::ElevatedStep;
 use barge_gateway::setup::{
     Command, ManagedFile, Resolver, DNS_PORT, FALLBACK_HTTPS_PORT, FALLBACK_HTTP_PORT, MANAGED,
 };
-use barge_gateway::Status;
+use barge_gateway::{Probe, Status};
 
 use super::{exists, io_error, refusal, Installation, Layout, Step};
 
@@ -420,7 +421,11 @@ pub(super) fn verify_prerequisites(installed: &Installation) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_ports(running: Option<&Status>, high_ports: bool) -> Result<()> {
+pub(super) fn check_ports(
+    running: Option<&Status>,
+    donor: Option<&Probe>,
+    high_ports: bool,
+) -> Result<()> {
     #[cfg(target_os = "macos")]
     let command = Command::new("/usr/sbin/netstat", ["-anv", "-p", "tcp"]);
     #[cfg(target_os = "linux")]
@@ -433,29 +438,62 @@ pub(super) fn check_ports(running: Option<&Status>, high_ports: bool) -> Result<
     #[cfg(target_os = "linux")]
     let inventory = tcp;
 
+    check_ports_inventory(&inventory, running, donor, high_ports)
+}
+
+/// Evaluate one listener inventory. A probed donor proves a gateway host
+/// holds the control socket; its expected loopback listeners are excused so
+/// a receipt refresh can bootstrap the reclaiming agent, while anything off
+/// the standard gateway addresses still refuses.
+fn check_ports_inventory(
+    inventory: &str,
+    running: Option<&Status>,
+    donor: Option<&Probe>,
+    high_ports: bool,
+) -> Result<()> {
     let mut ports = vec![80, 443, DNS_PORT];
     if high_ports {
         ports.extend([FALLBACK_HTTP_PORT, FALLBACK_HTTPS_PORT]);
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut excused = vec![
+        ("udp", loopback, DNS_PORT),
+        ("tcp", loopback, 80),
+        ("tcp", loopback, 443),
+    ];
+    if high_ports {
+        excused.push(("tcp", loopback, FALLBACK_HTTP_PORT));
+        excused.push(("tcp", loopback, FALLBACK_HTTPS_PORT));
     }
     for bound in inventory.lines().filter_map(parse_listener) {
         if !ports.contains(&bound.port) {
             continue;
         }
-        let own = running.is_some_and(|status| {
-            let endpoints = &status.endpoints;
-            let expected = if bound.protocol.starts_with("udp") {
-                [Some(endpoints.dns), None]
-            } else {
-                [Some(endpoints.http), Some(endpoints.https)]
-            };
-            // Linux may hide PID attribution for a capability-bearing
-            // process. Its authenticated control status still identifies
-            // each exclusive, bound endpoint when the inventory omits PIDs.
-            expected
-                .into_iter()
-                .flatten()
-                .any(|address| bound.matches(address, status.pid))
-        });
+        // A known gateway donor owns exactly the loopback listeners above;
+        // anything else on a gateway port (wildcards, other addresses, DNS
+        // over TCP) is a foreign squatter and still refuses.
+        let gateway_owned = donor.is_some()
+            && excused.iter().any(|(protocol, ip, port)| {
+                bound.protocol.starts_with(protocol)
+                    && bound.ip.parse::<IpAddr>().ok() == Some(*ip)
+                    && bound.port == *port
+            });
+        let own = gateway_owned
+            || running.is_some_and(|status| {
+                let endpoints = &status.endpoints;
+                let expected = if bound.protocol.starts_with("udp") {
+                    [Some(endpoints.dns), None]
+                } else {
+                    [Some(endpoints.http), Some(endpoints.https)]
+                };
+                // Linux may hide PID attribution for a capability-bearing
+                // process. Its authenticated control status still identifies
+                // each exclusive, bound endpoint when the inventory omits PIDs.
+                expected
+                    .into_iter()
+                    .flatten()
+                    .any(|address| bound.matches(address, status.pid))
+            });
         if !own {
             return Err(migration(format!(
                 "a {} listener at {}:{}{}",
@@ -644,6 +682,64 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    fn probed_old_donor() -> Probe {
+        Probe {
+            identity: Some("effigy".to_owned()),
+            version: 3,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn donor_inventory() -> &'static str {
+        "tcp4 0 0 127.0.0.1.80 *.* LISTEN 0 0 131072 131072 effigy:1408 00100\n\
+         tcp4 0 0 127.0.0.1.443 *.* LISTEN 0 0 131072 131072 effigy:1408 00100\n\
+         udp4 0 0 127.0.0.1.15353 *.* 0 0 786896 9216 effigy:1408 00180\n"
+    }
+
+    #[cfg(target_os = "linux")]
+    fn donor_inventory() -> &'static str {
+        "tcp LISTEN 0 128 127.0.0.1:80 0.0.0.0:* users:((\"effigy\",pid=1408,fd=3))\n\
+         tcp LISTEN 0 128 127.0.0.1:443 0.0.0.0:* users:((\"effigy\",pid=1408,fd=4))\n\
+         udp UNCONN 0 0 127.0.0.1:15353 0.0.0.0:* users:((\"effigy\",pid=1408,fd=5))\n"
+    }
+
+    #[test]
+    fn probed_old_donor_excuses_exactly_its_standard_listeners() {
+        // An old donor holding the standard ports lets a receipt refresh
+        // proceed: the refreshed agent reclaims them through the handoff
+        // (or waits the donor out).
+        let donor = probed_old_donor();
+        check_ports_inventory(donor_inventory(), None, Some(&donor), false).unwrap();
+        // Without the probe the same listeners still refuse, so a fresh
+        // install migrates explicitly.
+        check_ports_inventory(donor_inventory(), None, None, false).unwrap_err();
+        // Off-address listeners are not the donor's: a wildcard HTTPS
+        // squatter still refuses even with the probe.
+        #[cfg(target_os = "macos")]
+        let squatter = "tcp4 0 0 *.443 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let squatter = "tcp LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(squatter);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap_err();
+        // DNS over TCP is not a gateway listener and still refuses.
+        #[cfg(target_os = "macos")]
+        let dns_tcp = "tcp4 0 0 127.0.0.1.15353 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let dns_tcp = "tcp LISTEN 0 128 127.0.0.1:15353 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(dns_tcp);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap_err();
+        // Unrelated ports stay out of the check either way.
+        #[cfg(target_os = "macos")]
+        let other = "tcp4 0 0 127.0.0.1.8080 *.* LISTEN 0 0 131072 131072 other:9 00100\n";
+        #[cfg(target_os = "linux")]
+        let other = "tcp LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:((\"other\",pid=9,fd=3))\n";
+        let mut inventory = donor_inventory().to_owned();
+        inventory.push_str(other);
+        check_ports_inventory(&inventory, None, Some(&donor), false).unwrap();
     }
 
     #[test]
