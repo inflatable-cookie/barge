@@ -89,6 +89,18 @@ reservation and succeeds if the ID has already gone.
 refers to the same reservation. Drop that handle when the run ends, and keep
 the reservation until the consumer stops the retained stack and returns it.
 
+## Colima start bounds
+
+Starting an existing stopped profile has a 180-second bound to allow VM boot
+under host load. Creating a managed profile keeps its 300-second bound. After
+any `colima start` command times out, Barge kills the owned command process
+group and reaps the `colima start` child before checking `colima status` with
+the 30-second status bound. This prevents a timed-out client from continuing
+in the background while Barge proceeds. If status says the profile is running,
+Barge continues with the normal runtime readiness check and adds a warning to
+the ensure report. Stopped or broken status fails with that status; an
+inconclusive status also fails and is never treated as running.
+
 ## CLI
 
 ```

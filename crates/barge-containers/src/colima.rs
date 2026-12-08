@@ -122,6 +122,8 @@ pub struct Colima {
     vm_type: Option<String>,
     host_memory_bytes: Option<u64>,
     managed: Vec<ManagedProfile>,
+    #[cfg(test)]
+    start_timeout_override: Option<Duration>,
 }
 
 impl Colima {
@@ -143,6 +145,8 @@ impl Colima {
             vm_type: None,
             host_memory_bytes: None,
             managed: Vec::new(),
+            #[cfg(test)]
+            start_timeout_override: None,
         }
     }
 
@@ -228,6 +232,13 @@ impl Colima {
     #[must_use]
     pub fn with_host_memory_bytes(mut self, bytes: u64) -> Self {
         self.host_memory_bytes = Some(bytes);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn with_start_timeout_for_tests(mut self, timeout: Duration) -> Self {
+        self.start_timeout_override = Some(timeout);
         self
     }
 
