@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use barge_machine::{
 use sha2::{Digest, Sha256};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpStream as AsyncStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::{
@@ -19,7 +21,7 @@ use super::{
     schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
     STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
-use crate::runs::{LogChunk, RunError, RunManager, ServiceTunnel};
+use crate::runs::{owns_connection, LogChunk, RunError, RunManager, ServiceTunnel};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -156,11 +158,8 @@ pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: Servic
     else {
         return;
     };
-    let ServiceTunnel {
-        address,
-        mut stopped,
-        _slot,
-    } = tunnel;
+    let address = tunnel.address;
+    let mut stopped = tunnel.stopped.clone();
     let dial = timeout(DIAL_TIMEOUT, AsyncStream::connect(address));
     let backend = tokio::select! {
         biased;
@@ -174,11 +173,54 @@ pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: Servic
     let mut backend = match backend {
         Ok(backend) => backend,
         Err((status, body)) => {
+            if status == 502 && tunnel.group.is_some() {
+                tunnel.broken(format!("service port {} is unreachable", address.port()));
+            }
             let response = json_response(status, &body);
             let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
             return;
         }
     };
+    if let Some(group) = tunnel.group {
+        let valid = match (backend.local_addr(), backend.peer_addr()) {
+            (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) => {
+                static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+                let slots = INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4)));
+                match Arc::clone(slots).try_acquire_owned() {
+                    Ok(permit) => {
+                        // Local kernel inspection normally completes quickly. Holding the permit
+                        // in the worker bounds outstanding lookups even after a timeout.
+                        let lookup = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let deadline = std::time::Instant::now() + DIAL_TIMEOUT;
+                            loop {
+                                if owns_connection(group, server, client) {
+                                    break true;
+                                }
+                                if std::time::Instant::now() >= deadline {
+                                    break false;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        });
+                        matches!(timeout(DIAL_TIMEOUT, lookup).await, Ok(Ok(true)))
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if !valid {
+            let reason = format!(
+                "service port {} connection ownership could not be verified",
+                address.port()
+            );
+            tunnel.broken(reason.clone());
+            let response = json_response(502, &failure("service_port_broken", reason));
+            let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
+            return;
+        }
+    }
     let relay = async {
         let upgrade = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n\r\n"

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use barge::run::{RunOutcome, RunStage};
 use barge_containers::{ContainerSpec, Engine, Invocation, Network, Podman, Running};
 
-use super::Service;
+use super::{ownership, Service};
 use crate::runs::exec::ContainerRun;
 use crate::runs::registry::RunHandle;
 use crate::runs::transient;
@@ -51,6 +51,8 @@ pub(in crate::runs) struct ServiceCommand<'a> {
     probe: Option<ContainerReadiness>,
     host_ports: Option<HostPorts>,
     addresses: Option<Vec<SocketAddrV4>>,
+    host_started: Option<Instant>,
+    group: Option<u32>,
 }
 
 impl<'a> ServiceCommand<'a> {
@@ -66,6 +68,8 @@ impl<'a> ServiceCommand<'a> {
             probe,
             host_ports: None,
             addresses: None,
+            host_started: None,
+            group: None,
         }
     }
 
@@ -121,9 +125,14 @@ impl<'a> ServiceCommand<'a> {
             })
     }
 
-    pub(in crate::runs) fn started(&mut self, clock: &dyn Clock) {
-        if let (Some((service, handle)), Some(addresses)) = (self.service, self.addresses.take()) {
-            service.publish_ready(handle, clock, addresses);
+    pub(in crate::runs) fn started(&mut self, child: &Running) {
+        if let Some((service, _)) = self.service {
+            if self.addresses.is_some() {
+                let group = child.id();
+                service.set_process_group(group);
+                self.group = Some(group);
+                self.host_started = Some(Instant::now());
+            }
         }
     }
 
@@ -132,6 +141,22 @@ impl<'a> ServiceCommand<'a> {
         container: Option<&ContainerRun<'_>>,
         clock: &dyn Clock,
     ) -> Result<(), String> {
+        if let Some((service, handle)) = self.service {
+            if let Some(reason) = service.broken_reason() {
+                return Err(reason);
+            }
+            if let (Some(group), Some(addresses)) = (self.group, self.addresses.as_ref()) {
+                let expired = self
+                    .host_started
+                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(30));
+                if host_ready(addresses, expired, |address| {
+                    ownership::owns(group, ownership::Socket::Listener(address)).unwrap_or(false)
+                })? {
+                    service.publish_ready(handle, clock, addresses.clone());
+                    self.addresses = None;
+                }
+            }
+        }
         if let (Some(probe), Some(spec), Some((service, handle))) =
             (&mut self.probe, container, self.service)
         {
@@ -145,6 +170,18 @@ impl<'a> ServiceCommand<'a> {
 
     pub(in crate::runs) fn poll_interval(&self, batch: Duration) -> Duration {
         self.service.map_or(batch, |_| Duration::from_millis(100))
+    }
+
+    pub(in crate::runs) fn startup_failure(&self) -> Option<String> {
+        self.addresses
+            .as_ref()
+            .and_then(|addresses| addresses.first())
+            .map(|address| {
+                format!(
+                    "port_taken: service exited before owning listener on port {}",
+                    address.port()
+                )
+            })
     }
 
     pub(in crate::runs) fn leader_exited(
@@ -167,6 +204,21 @@ impl<'a> ServiceCommand<'a> {
             // A host service ends with its leader even if a descendant holds its pipes open.
             child.terminate_group(grace);
         }
+    }
+}
+
+fn host_ready(
+    addresses: &[SocketAddrV4],
+    expired: bool,
+    mut owns: impl FnMut(SocketAddrV4) -> bool,
+) -> Result<bool, String> {
+    match addresses.iter().copied().find(|address| !owns(*address)) {
+        None => Ok(true),
+        Some(address) if expired => Err(format!(
+            "port_taken: service did not own listener on port {}",
+            address.port()
+        )),
+        Some(_) => Ok(false),
     }
 }
 
@@ -338,6 +390,19 @@ mod tests {
 
     fn reserved_ports(host: &HostPorts) -> Vec<u16> {
         host.addresses.iter().map(SocketAddrV4::port).collect()
+    }
+
+    #[test]
+    fn readiness_requires_every_listener_to_be_owned() {
+        let first = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10001);
+        let second = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10002);
+        assert_eq!(host_ready(&[first, second], false, |_| true), Ok(true));
+        assert_eq!(
+            host_ready(&[first, second], false, |address| address == first),
+            Ok(false)
+        );
+        let error = host_ready(&[first], true, |_| false).unwrap_err();
+        assert!(error.contains("port_taken") && error.contains("10001"));
     }
 
     #[test]

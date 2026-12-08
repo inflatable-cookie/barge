@@ -699,11 +699,17 @@ In managed mode, each declared TCP port is published from the isolated
 container network to an ephemeral port on the daemon host's `127.0.0.1`.
 In workstation mode, Barge selects loopback ports and sets
 `BARGE_PORT_<UPPERCASE_NAME>` for each, plus `PORT` for one declared port.
-The host command must bind that port on `127.0.0.1`. A port name starts with an
+The host command must bind that port on `127.0.0.1`. Barge publishes addresses
+only after each listener belongs to the service process group; a missing or
+foreign listener fails startup. Each workstation tunnel verifies that the
+accepted connection belongs to that group before sending client data. A foreign
+listener may observe an empty TCP connection during this check. If verification
+fails, Barge closes the connection and ends the service. A port name starts with an
 ASCII letter and may contain letters, digits and underscores. Names and
 container port numbers must be unique. The start command returns after the
-process launches and its addresses are available. Applications may still be
-initializing when the addresses appear.
+process launches and its addresses are available. A workstation service must
+open its declared listeners within 30 seconds after launch. Applications may
+still be initializing when the addresses appear.
 
 ### Forward a service port
 

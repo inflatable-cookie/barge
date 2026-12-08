@@ -262,7 +262,7 @@ where
 
     // The subprocess budget starts after spawn and pipe setup.
     let budget = RunBudget::start(budget.clock, budget.limit);
-    service.started(budget.clock);
+    service.started(&child);
     let mut outcome = loop {
         if cancelled.load(Ordering::SeqCst) {
             break end_run(container, &mut child, RunOutcome::Cancelled);
@@ -281,6 +281,16 @@ where
                             ContainerLauncher::TransientSystemdUnit
                         } else {
                             ContainerLauncher::DirectPodman
+                        },
+                    );
+                }
+                if let Some(reason) = service.startup_failure() {
+                    break end_run(
+                        container,
+                        &mut child,
+                        RunOutcome::Infrastructure {
+                            stage: RunStage::Running,
+                            reason,
                         },
                     );
                 }
