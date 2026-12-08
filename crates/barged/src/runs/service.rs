@@ -67,6 +67,35 @@ pub(crate) struct ServiceTunnel {
 }
 
 impl ServiceTunnel {
+    #[cfg(test)]
+    pub(crate) fn test_live(address: SocketAddrV4) -> (Self, Arc<RunHandle>) {
+        let service = Service::new(
+            "permit-test".to_owned(),
+            None,
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 1,
+            }],
+            &crate::SystemClock,
+            Duration::from_secs(60),
+            1,
+        )
+        .unwrap();
+        let handle = Arc::new(RunHandle::new(String::new(), Some((0, service))));
+        let service = handle.service().unwrap();
+        service.set_process_group(1);
+        service.publish_ready(&handle, &crate::SystemClock, vec![address]);
+        let tunnel = service
+            .tunnel(Arc::clone(&handle), "http", &crate::SystemClock)
+            .unwrap();
+        (tunnel, handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_running(handle: &RunHandle) -> bool {
+        handle.service().unwrap().status(None, Instant::now()).phase == ServicePhase::Running
+    }
+
     pub(crate) fn broken(&self, reason: String) {
         if let Some(service) = self.handle.service() {
             service.break_service(reason);
@@ -74,16 +103,28 @@ impl ServiceTunnel {
     }
 }
 
-pub(crate) fn owns_connection(
-    group: u32,
-    server: SocketAddrV4,
-    client: SocketAddrV4,
-) -> std::io::Result<bool> {
-    ownership::owns(group, ownership::Socket::Connection { server, client })
-}
+pub(crate) struct ServiceInspector(ownership::Inspector);
 
-pub(crate) fn owns_listener(group: u32, server: SocketAddrV4) -> std::io::Result<bool> {
-    ownership::owns(group, ownership::Socket::Listener(server))
+impl ServiceInspector {
+    pub(crate) fn new(group: u32) -> Self {
+        Self(ownership::Inspector::new(group))
+    }
+
+    pub(crate) fn inspect(
+        &mut self,
+        server: SocketAddrV4,
+        client: SocketAddrV4,
+    ) -> std::io::Result<(bool, bool, bool)> {
+        let sockets = [
+            ownership::Socket::Connection { server, client },
+            ownership::Socket::Listener(server),
+        ];
+        let (found, fresh) = self.0.inspect(&sockets)?;
+        match found.as_slice() {
+            [connection, listener] => Ok((*connection, *listener, fresh)),
+            _ => Err(std::io::Error::other("invalid socket inspection")),
+        }
+    }
 }
 
 impl Service {

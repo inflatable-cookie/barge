@@ -2,6 +2,8 @@
 
 use std::io;
 use std::net::SocketAddrV4;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 pub(super) enum Socket {
@@ -10,6 +12,74 @@ pub(super) enum Socket {
         server: SocketAddrV4,
         client: SocketAddrV4,
     },
+}
+
+/// A process-group snapshot is reused briefly; socket tables and descriptors
+/// are still inspected on every decision. Negative cached results are not
+/// proof that a listener has disappeared.
+pub(super) struct Inspector {
+    group: u32,
+    #[cfg(target_os = "linux")]
+    cache: MemberCache,
+}
+
+impl Inspector {
+    pub(super) fn new(group: u32) -> Self {
+        Self {
+            group,
+            #[cfg(target_os = "linux")]
+            cache: MemberCache::default(),
+        }
+    }
+
+    pub(super) fn inspect(&mut self, sockets: &[Socket]) -> io::Result<(Vec<bool>, bool)> {
+        #[cfg(target_os = "linux")]
+        {
+            let (members, fresh) = self.cache.get(Instant::now(), || {
+                platform::members(self.group, |path| std::fs::read_to_string(path))
+            })?;
+            Ok((platform::inspect(self.group, sockets, members)?, fresh))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok((platform::inspect(self.group, sockets)?, true))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+type Discovery = Result<Vec<u32>, (io::ErrorKind, String)>;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct MemberCache {
+    snapshot: Option<(Instant, Discovery)>,
+}
+
+#[cfg(target_os = "linux")]
+impl MemberCache {
+    fn get(
+        &mut self,
+        now: Instant,
+        load: impl FnOnce() -> io::Result<Vec<u32>>,
+    ) -> io::Result<(&[u32], bool)> {
+        let refresh = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(250));
+        if refresh {
+            let result = load().map_err(|error| (error.kind(), error.to_string()));
+            self.snapshot = Some((now, result));
+        }
+        let (_, members) = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing process snapshot"))?;
+        match members {
+            Ok(members) => Ok((members, refresh)),
+            Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -29,7 +99,7 @@ mod platform {
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
-    pub(super) fn owns(group: u32, wanted: Socket) -> io::Result<bool> {
+    pub(super) fn inspect(group: u32, wanted: &[Socket]) -> io::Result<Vec<bool>> {
         // A bounded snapshot: a full buffer is ambiguous, so fail closed.
         let mut pids = vec![0_i32; 4096];
         let bytes = i32::try_from(pids.len() * size_of::<i32>()).map_err(io::Error::other)?;
@@ -41,6 +111,7 @@ mod platform {
         }
         pids.truncate(count as usize / size_of::<i32>());
         let mut incomplete = false;
+        let mut found = vec![false; wanted.len()];
         for pid in pids.into_iter().filter(|pid| *pid > 0) {
             let mut fds = vec![
                 libc::proc_fdinfo {
@@ -73,6 +144,10 @@ mod platform {
                 .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
             {
                 let mut data = [0_u8; SIZE];
+                // SAFETY: errno is thread-local; clear it before checking a zero result.
+                unsafe {
+                    *libc::__error() = 0;
+                }
                 // SAFETY: data is writable for SIZE bytes, and the call retains no pointer.
                 let count = unsafe {
                     libc::proc_pidfdinfo(
@@ -84,7 +159,10 @@ mod platform {
                     )
                 };
                 if count != SIZE as i32 {
-                    if !process_vanished(pid) {
+                    let errno = io::Error::last_os_error().raw_os_error();
+                    // A descriptor closed since enumeration cannot still own this socket.
+                    let closed = count == 0 && matches!(errno, Some(libc::EBADF | libc::ENOENT));
+                    if !closed && !process_vanished(pid) {
                         incomplete = true;
                     }
                     continue;
@@ -111,25 +189,25 @@ mod platform {
                 }
                 let local = SocketAddrV4::new(ip(312), port(268));
                 let remote = SocketAddrV4::new(ip(296), port(264));
-                let matches = match wanted {
-                    Socket::Listener(server) => {
-                        int(344) == 1
-                            && local.port() == server.port()
-                            && (local.ip() == server.ip() || local.ip().is_unspecified())
-                    }
-                    Socket::Connection { server, client } => {
-                        int(344) == 4 && local == server && remote == client
-                    }
-                };
-                if matches {
-                    return Ok(true);
+                for (socket, found) in wanted.iter().zip(&mut found) {
+                    let matches = match *socket {
+                        Socket::Listener(server) => {
+                            int(344) == 1
+                                && local.port() == server.port()
+                                && (local.ip() == server.ip() || local.ip().is_unspecified())
+                        }
+                        Socket::Connection { server, client } => {
+                            int(344) == 4 && local == server && remote == client
+                        }
+                    };
+                    *found |= matches;
                 }
             }
         }
-        if incomplete {
+        if incomplete && found.iter().any(|found| !found) {
             return Err(io::Error::other("incomplete process socket inspection"));
         }
-        Ok(false)
+        Ok(found)
     }
 }
 
@@ -159,7 +237,7 @@ mod platform {
 
     // The optional children interface avoids a system-wide scan on common
     // kernels. If it is absent, inspect a bounded snapshot of /proc instead.
-    fn members(
+    pub(super) fn members(
         group: u32,
         read_children: impl Fn(&std::path::Path) -> io::Result<String>,
     ) -> io::Result<Vec<u32>> {
@@ -241,18 +319,10 @@ mod platform {
         Ok(members)
     }
 
-    pub(super) fn owns(group: u32, wanted: Socket) -> io::Result<bool> {
-        owns_with_members(
-            group,
-            wanted,
-            members(group, |path| fs::read_to_string(path))?,
-        )
-    }
-
-    fn owns_with_members(group: u32, wanted: Socket, members: Vec<u32>) -> io::Result<bool> {
+    pub(super) fn inspect(group: u32, wanted: &[Socket], members: &[u32]) -> io::Result<Vec<bool>> {
         let mut inodes = HashSet::new();
         let mut incomplete = false;
-        for pid in members {
+        for &pid in members {
             if process_group(pid)? != Some(group) {
                 continue;
             }
@@ -285,6 +355,7 @@ mod platform {
             }
         }
         let table = fs::read_to_string("/proc/net/tcp")?;
+        let mut found = vec![false; wanted.len()];
         for line in table.lines().skip(1) {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() < 10 {
@@ -305,24 +376,26 @@ mod platform {
             ) else {
                 return Err(io::Error::other("invalid TCP socket table"));
             };
-            let matches = match wanted {
-                Socket::Listener(server) => {
-                    fields[3] == "0A"
-                        && local.port() == server.port()
-                        && (local.ip() == server.ip() || local.ip().is_unspecified())
+            if inodes.contains(&inode) {
+                for (socket, found) in wanted.iter().zip(&mut found) {
+                    let matches = match *socket {
+                        Socket::Listener(server) => {
+                            fields[3] == "0A"
+                                && local.port() == server.port()
+                                && (local.ip() == server.ip() || local.ip().is_unspecified())
+                        }
+                        Socket::Connection { server, client } => {
+                            fields[3] == "01" && local == server && remote == client
+                        }
+                    };
+                    *found |= matches;
                 }
-                Socket::Connection { server, client } => {
-                    fields[3] == "01" && local == server && remote == client
-                }
-            };
-            if matches && inodes.contains(&inode) {
-                return Ok(true);
             }
         }
-        if incomplete {
+        if incomplete && found.iter().any(|found| !found) {
             return Err(io::Error::other("incomplete process socket inspection"));
         }
-        Ok(false)
+        Ok(found)
     }
     #[cfg(test)]
     mod tests {
@@ -346,13 +419,21 @@ mod platform {
             // SAFETY: getpgrp has no arguments or side effects.
             let group = unsafe { libc::getpgrp() } as u32;
             let found = members(group, |_| Err(io::ErrorKind::NotFound.into())).unwrap();
-            assert!(owns_with_members(group, Socket::Listener(address), found).unwrap());
+            assert_eq!(
+                inspect(group, &[Socket::Listener(address)], &found).unwrap(),
+                [true]
+            );
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn owns(group: u32, socket: Socket) -> io::Result<bool> {
-    platform::owns(group, socket)
+    let (found, _) = Inspector::new(group).inspect(&[socket])?;
+    found
+        .first()
+        .copied()
+        .ok_or_else(|| io::Error::other("missing socket result"))
 }
 
 #[cfg(test)]
@@ -384,6 +465,16 @@ mod tests {
             }
         )
         .unwrap());
+        let mut inspector = Inspector::new(group);
+        let sockets = [
+            Socket::Listener(address),
+            Socket::Connection {
+                server: address,
+                client: client_address,
+            },
+        ];
+        let (found, _) = inspector.inspect(&sockets).unwrap();
+        assert_eq!(found, [true, true]);
         let wrong = SocketAddrV4::new(*client_address.ip(), client_address.port().wrapping_add(1));
         assert!(!owns(
             group,
@@ -448,5 +539,47 @@ mod tests {
         assert!(ready && status.success());
         assert!(!ours.unwrap());
         assert!(theirs.unwrap());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn member_snapshot_is_shared_until_refresh() {
+        let mut cache = MemberCache::default();
+        let calls = Cell::new(0);
+        let now = Instant::now();
+        let load = || {
+            calls.set(calls.get() + 1);
+            Ok(vec![7])
+        };
+        let (members, fresh) = cache.get(now, load).unwrap();
+        assert_eq!(members, [7]);
+        assert!(fresh);
+        let (_, fresh) = cache.get(now + Duration::from_millis(249), load).unwrap();
+        assert!(!fresh);
+        assert_eq!(calls.get(), 1);
+        let (_, fresh) = cache.get(now + Duration::from_millis(250), load).unwrap();
+        assert!(fresh);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn failed_snapshot_is_throttled_too() {
+        let mut cache = MemberCache::default();
+        let calls = Cell::new(0);
+        let now = Instant::now();
+        let load = || {
+            calls.set(calls.get() + 1);
+            Err(io::Error::other("unavailable"))
+        };
+        assert!(cache.get(now, load).is_err());
+        assert!(cache.get(now + Duration::from_millis(100), load).is_err());
+        assert_eq!(calls.get(), 1);
+        assert!(cache.get(now + Duration::from_millis(250), load).is_err());
+        assert_eq!(calls.get(), 2);
     }
 }

@@ -52,7 +52,7 @@ pub(in crate::runs) struct ServiceCommand<'a> {
     host_ports: Option<HostPorts>,
     addresses: Option<Vec<SocketAddrV4>>,
     host_started: Option<Instant>,
-    group: Option<u32>,
+    inspector: Option<ownership::Inspector>,
 }
 
 impl<'a> ServiceCommand<'a> {
@@ -69,7 +69,7 @@ impl<'a> ServiceCommand<'a> {
             host_ports: None,
             addresses: None,
             host_started: None,
-            group: None,
+            inspector: None,
         }
     }
 
@@ -130,7 +130,7 @@ impl<'a> ServiceCommand<'a> {
             if self.addresses.is_some() {
                 let group = child.id();
                 service.set_process_group(group);
-                self.group = Some(group);
+                self.inspector = Some(ownership::Inspector::new(group));
                 self.host_started = Some(Instant::now());
             }
         }
@@ -145,13 +145,23 @@ impl<'a> ServiceCommand<'a> {
             if let Some(reason) = service.broken_reason() {
                 return Err(reason);
             }
-            if let (Some(group), Some(addresses)) = (self.group, self.addresses.as_ref()) {
+            if let (Some(inspector), Some(addresses)) =
+                (&mut self.inspector, self.addresses.as_ref())
+            {
                 let expired = self
                     .host_started
                     .is_some_and(|started| started.elapsed() >= Duration::from_secs(30));
-                if host_ready(addresses, expired, |address| {
-                    ownership::owns(group, ownership::Socket::Listener(address)).unwrap_or(false)
-                })? {
+                let sockets: Vec<_> = addresses
+                    .iter()
+                    .copied()
+                    .map(ownership::Socket::Listener)
+                    .collect();
+                let mut found = inspector
+                    .inspect(&sockets)
+                    .map(|(found, _)| found)
+                    .unwrap_or_default()
+                    .into_iter();
+                if host_ready(addresses, expired, |_| found.next().unwrap_or(false))? {
                     service.publish_ready(handle, clock, addresses.clone());
                     self.addresses = None;
                 }

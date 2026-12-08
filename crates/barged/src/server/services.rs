@@ -21,15 +21,23 @@ use super::{
     schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
     STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
-use crate::runs::{owns_connection, owns_listener, LogChunk, RunError, RunManager, ServiceTunnel};
+use crate::runs::{LogChunk, RunError, RunManager, ServiceInspector, ServiceTunnel};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum Inspection {
     Owned,
     ListenerGone,
     Unavailable,
+}
+
+fn inspection_decision(connection: bool, listener: bool, fresh: bool) -> Option<Inspection> {
+    match (connection, listener, fresh) {
+        (true, _, _) => Some(Inspection::Owned),
+        (false, false, true) => Some(Inspection::ListenerGone),
+        _ => None,
+    }
 }
 
 pub(super) fn connect_path(path: &str) -> Option<(&str, &str)> {
@@ -159,6 +167,17 @@ impl Daemon {
 }
 
 pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: ServiceTunnel) {
+    static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = Arc::clone(INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4))));
+    connect_with_slots(socket, head, tunnel, slots).await;
+}
+
+async fn connect_with_slots(
+    socket: TcpStream,
+    head: RequestHead,
+    tunnel: ServiceTunnel,
+    slots: Arc<Semaphore>,
+) {
     let Ok(mut client) = socket
         .set_nonblocking(true)
         .and_then(|()| AsyncStream::from_std(socket))
@@ -193,25 +212,24 @@ pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: Servic
     if let Some(group) = tunnel.group {
         let inspection = match (backend.local_addr(), backend.peer_addr()) {
             (Ok(SocketAddr::V4(client)), Ok(SocketAddr::V4(server))) => {
-                static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-                let slots = INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4)));
-                match Arc::clone(slots).try_acquire_owned() {
+                match Arc::clone(&slots).try_acquire_owned() {
                     Ok(permit) => {
                         // Local kernel reads normally finish quickly; the permit stays with
                         // the worker after a timeout, bounding any stalled inspections.
                         let lookup = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             let deadline = std::time::Instant::now() + DIAL_TIMEOUT;
+                            let mut inspector = ServiceInspector::new(group);
                             loop {
-                                match owns_connection(group, server, client) {
-                                    Ok(true) => return Inspection::Owned,
+                                match inspector.inspect(server, client) {
+                                    Ok((connection, listener, fresh)) => {
+                                        if let Some(decision) =
+                                            inspection_decision(connection, listener, fresh)
+                                        {
+                                            return decision;
+                                        }
+                                    }
                                     Err(_) => return Inspection::Unavailable,
-                                    Ok(false) => {}
-                                }
-                                match owns_listener(group, server) {
-                                    Ok(false) => return Inspection::ListenerGone,
-                                    Err(_) => return Inspection::Unavailable,
-                                    Ok(true) => {}
                                 }
                                 if std::time::Instant::now() >= deadline {
                                     return Inspection::Unavailable;
@@ -297,5 +315,60 @@ pub(super) fn stream_logs(mut stream: TcpStream, runs: &RunManager, id: &str, mu
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exhausted_inspections_refuse_one_tunnel_without_stopping_service() {
+        use std::io::Read;
+        use std::net::{Ipv4Addr, TcpListener};
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(address) = backend.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (tunnel, handle) = ServiceTunnel::test_live(address);
+        let slots = Arc::new(Semaphore::new(4));
+        let _held = Arc::clone(&slots).acquire_many_owned(4).await.unwrap();
+        let front = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(front.local_addr().unwrap()).unwrap();
+        let (socket, _) = front.accept().unwrap();
+        let head = RequestHead {
+            version: Some(1),
+            method: "GET".to_owned(),
+            url: "/".to_owned(),
+            headers: Vec::new(),
+            content_length: 0,
+            buffered: Vec::new(),
+            header_end: 0,
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+        };
+        connect_with_slots(socket, head, tunnel, slots).await;
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.contains("502") && response.contains("service_port_unverified"),
+            "{response}"
+        );
+        assert!(ServiceTunnel::test_is_running(&handle));
+        let (mut peer, _) = backend.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn cached_negative_does_not_break_service() {
+        assert_eq!(inspection_decision(false, false, false), None);
+        assert_eq!(
+            inspection_decision(false, false, true),
+            Some(Inspection::ListenerGone)
+        );
+        assert_eq!(
+            inspection_decision(true, false, false),
+            Some(Inspection::Owned)
+        );
     }
 }

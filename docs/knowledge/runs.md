@@ -704,7 +704,10 @@ only after each listener belongs to the service process group; a missing or
 foreign listener fails startup. Descendants that leave the process group are
 not accepted as owners. On Linux, reparented group members can be missed when
 kernel child lists are available; if those lists are unavailable, Barge scans
-process groups instead. Each workstation tunnel verifies that the
+process groups instead. Each starting service or tunnel inspection refreshes
+its process snapshot at most every 250 ms, so the fallback costs up to four
+process scans per second per inspection. Socket checks remain current. Each
+workstation tunnel verifies that the
 accepted connection belongs to that group before sending client data. A foreign
 listener may observe an empty TCP connection during this check. A timeout or
 unavailable inspection closes that connection without sending data; the service
