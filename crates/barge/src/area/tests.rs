@@ -1000,3 +1000,44 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
         "the hold must land on a retry after two failed attempts, not before: {attempts_made}"
     );
 }
+
+#[test]
+fn many_holds_flush_sizes_but_not_acquisition_timestamps() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
+    let roots: Vec<_> = (0..256)
+        .map(|_| area.create_root("slot").unwrap())
+        .collect();
+    // Each root's ownership marker remains durable in its own directory.
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (256, 256));
+    crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
+    let holds: Vec<_> = roots
+        .iter()
+        .map(|root| area.try_hold(&root.id, Mode::Exclusive).unwrap().unwrap())
+        .collect();
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (0, 0));
+    drop(holds);
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (256, 256));
+}
+
+#[test]
+fn clearing_a_cached_size_is_durable() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let activity = root
+        .path
+        .parent()
+        .unwrap()
+        .join(BARGE_DIR)
+        .join(ACTIVITY_DIR);
+    hold::record_activity(&activity, &root.id, 1, hold::RecordedSize::Exact(42)).unwrap();
+    crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
+    hold::record_activity(&activity, &root.id, 2, hold::RecordedSize::Unchanged).unwrap();
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (0, 0));
+    assert_eq!(hold::read_activity_bytes(&activity, &root.id), Some(42));
+    hold::record_activity(&activity, &root.id, 3, hold::RecordedSize::Unknown).unwrap();
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (1, 1));
+    assert_eq!(hold::read_activity_bytes(&activity, &root.id), None);
+}

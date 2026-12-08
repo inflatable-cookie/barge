@@ -519,6 +519,15 @@ impl StateLock {
 /// Write `bytes` to `path` through a temporary file in the same directory and an
 /// atomic rename, so a reader sees the old document or the new one, never half.
 pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_with_durability(path, bytes, true)
+}
+
+/// Atomically replace advisory state without flushing it to stable storage.
+pub(crate) fn publish_advisory(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_with_durability(path, bytes, false)
+}
+
+fn publish_with_durability(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let directory = path.parent().ok_or_else(|| {
         Error::unknown_state(format!("{} has no parent directory", path.display()))
     })?;
@@ -532,21 +541,42 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let write = (|| -> std::io::Result<()> {
         let mut file = File::create(&temporary)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        if durable {
+            file.sync_all()?;
+            #[cfg(test)]
+            SYNC_COUNTS.with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
+        }
+        Ok(())
     })();
     if let Err(source) = write {
         let _ = fs::remove_file(&temporary);
         return Err(Error::io("cannot write", &temporary, &source));
     }
+    #[cfg(test)]
+    BEFORE_RENAME.with(|hook| {
+        if let Some(callback) = hook.borrow_mut().take() {
+            callback();
+        }
+    });
     if let Err(source) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
         return Err(Error::io("cannot publish", path, &source));
     }
     // Best effort: make the rename durable without making it a failure.
-    if let Ok(directory) = File::open(directory) {
-        let _ = directory.sync_all();
+    if durable {
+        if let Ok(directory) = File::open(directory) {
+            let _ = directory.sync_all();
+            #[cfg(test)]
+            SYNC_COUNTS.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static SYNC_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn unique_suffix() -> String {
@@ -615,6 +645,21 @@ pub fn validate_relative_path(field: &str, value: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    #[test]
+    fn advisory_replacement_keeps_old_document_until_rename() {
+        let temp = crate::testing::TempDir::new("atomic-publish").unwrap();
+        let path = temp.child("activity.json");
+        std::fs::write(&path, b"old document").unwrap();
+        let reader_path = path.clone();
+        super::BEFORE_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(std::fs::read(reader_path).unwrap(), b"old document");
+            }));
+        });
+        super::publish_advisory(&path, b"new document").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new document");
+    }
 
     #[test]
     fn validators_reject_unsafe_names_and_paths() {
