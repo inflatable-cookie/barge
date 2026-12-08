@@ -153,6 +153,12 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
             volume.mount.display(),
             describe_state(&volume.state)
         );
+        if volume.owners_enforced == Some(false) {
+            println!(
+                "  ownership: disabled (noowners); eject while idle with `barge volume eject {}` and the next first use recreates it with ownership enforced",
+                volume.name
+            );
+        }
         if let Some(layout) = &volume.layout {
             println!(
                 "  layout: {}",

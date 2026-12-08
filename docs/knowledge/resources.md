@@ -128,6 +128,13 @@ Managed RAM volume roots are created with mode `0755`. New managed volumes use
 `/Volumes/barge-ram` (or a numbered suffix if occupied), with scratch directly
 under the mount. Existing registrations retain their layout until explicitly
 migrated. Barge checks both the ownership marker and APFS UUID before use.
+On macOS, Barge formats a new managed volume as the calling user and remounts
+it with ownership enforced (`owners`, never `noowners`), so file ownership and
+modes apply as on any other local volume. A managed volume an older Barge
+created still mounts `noowners`: `barge doctor` flags it, and the fix is
+`barge volume eject <name>` while idle — the next first use recreates it with
+ownership enforced. Linux tmpfs enforces ownership already, so it is
+unaffected.
 
 A RAM scratch path is `<mount>/scratch/<project>/<label>-<16 hex>`. Its byte
 length is the mount length plus 27 plus the project and label byte lengths.

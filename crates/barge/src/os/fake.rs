@@ -14,6 +14,7 @@ struct FakeVolume {
     mount: PathBuf,
     uuid: Option<String>,
     free_bytes: u64,
+    owners_enforced: bool,
 }
 
 /// A platform seam whose mounts, identities, free space and host load are set by the test.
@@ -48,7 +49,21 @@ impl FakeOs {
             mount,
             uuid,
             free_bytes,
+            owners_enforced: true,
         });
+    }
+
+    /// Whether the fake reports ownership as enforced at `mount`.
+    /// New volumes enforce it; a test for an older `noowners` volume sets
+    /// this to false.
+    pub fn set_owners_enforced(&self, mount: &Path, enforced: bool) {
+        let mut volumes = self
+            .volumes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(volume) = volumes.iter_mut().find(|volume| volume.mount == mount) {
+            volume.owners_enforced = enforced;
+        }
     }
 
     /// Change the identity a mount reports, as a different drive at the same
@@ -131,5 +146,16 @@ impl Os for FakeOs {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    fn ram_owners_enforced(&self, mount: &Path) -> Result<Option<bool>> {
+        let volumes = self
+            .volumes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Ok(volumes
+            .iter()
+            .find(|volume| volume.mount == mount)
+            .map(|volume| volume.owners_enforced))
     }
 }

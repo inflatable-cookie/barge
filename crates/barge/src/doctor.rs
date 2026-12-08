@@ -14,6 +14,7 @@ use crate::bindings::{
 use crate::error::Result;
 use crate::init;
 use crate::layout::{Class, Layout};
+use crate::ram::RamSource;
 use crate::volume::{Volume, VolumeState};
 use crate::Barge;
 
@@ -63,12 +64,18 @@ pub struct VolumeReport {
     /// `None` when the volume is absent or another drive is at its mount, so
     /// there is no layout to check.
     pub layout: Option<LayoutReport>,
+    /// Whether an attached managed RAM volume enforces ownership. `Some(false)`
+    /// is a volume an older Barge created `noowners`: eject it while idle and
+    /// the next first use recreates it enforced. `None` for other volumes and
+    /// when it is unknown.
+    pub owners_enforced: Option<bool>,
 }
 
 impl VolumeReport {
     pub fn ok(&self) -> bool {
         matches!(self.state, VolumeState::Present)
             && self.layout.as_ref().is_some_and(LayoutReport::ok)
+            && !matches!(self.owners_enforced, Some(false))
     }
 }
 
@@ -172,6 +179,12 @@ impl Barge {
                 VolumeState::Present => Some(self.layout_report(&layout, &volume)?),
                 _ => None,
             };
+            let owners_enforced = match (&state, &volume.spec().ram) {
+                (VolumeState::Present, Some(ram)) if ram.source == RamSource::Managed => {
+                    self.core.os.ram_owners_enforced(&volume.spec().mount)?
+                }
+                _ => None,
+            };
             facts.insert(
                 volume.name().to_string(),
                 Facts {
@@ -186,6 +199,7 @@ impl Barge {
                 mount: volume.spec().mount.clone(),
                 state,
                 layout: report,
+                owners_enforced,
             });
         }
         let mut bindings = Vec::new();

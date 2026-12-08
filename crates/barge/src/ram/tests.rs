@@ -60,6 +60,10 @@ impl Os for Platform {
         self.os.set_uuid(mount, None);
         Ok(())
     }
+
+    fn ram_owners_enforced(&self, mount: &Path) -> Result<Option<bool>> {
+        self.os.ram_owners_enforced(mount)
+    }
 }
 
 struct Fixture {
@@ -558,4 +562,37 @@ fn new_short_mount_skips_an_existing_path() {
         })
         .unwrap();
     assert_eq!(volume.spec().mount.file_name().unwrap(), "barge-ram-1");
+}
+
+#[test]
+fn doctor_flags_a_noowners_ram_volume_with_the_eject_fix() {
+    let fixture = Fixture::new();
+    fixture.preferred("repo").unwrap();
+    let mount = fixture.ram.spec().mount.clone();
+    let owned = |report: &crate::DoctorReport| {
+        report
+            .volume_reports
+            .iter()
+            .find(|volume| volume.name == "RAM")
+            .unwrap_or_else(|| panic!("RAM volume missing: {report:?}"))
+            .owners_enforced
+    };
+    let report = fixture.barge.doctor().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(owned(&report), Some(true));
+
+    // A volume an older Barge created still mounts `noowners`.
+    fixture.os.os.set_owners_enforced(&mount, false);
+    let report = fixture.barge.doctor().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(owned(&report), Some(false));
+    assert_eq!(report.problems(), 1);
+
+    // The next first use recreates it enforced: eject while idle, then attach.
+    fixture.barge.eject_ram_volume("RAM").unwrap();
+    fixture.os.os.set_owners_enforced(&mount, true);
+    fixture.preferred("repo").unwrap();
+    let report = fixture.barge.doctor().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(owned(&report), Some(true));
 }
