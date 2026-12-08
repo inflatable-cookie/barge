@@ -133,7 +133,12 @@ Account state lives in `~/Library/Application Support/barge/` on macOS
 `maintain-config.json` ([resources](resources.md#housekeeping)), and the
 [storage usage cache](resources.md#storage-usage). Registry writes use the
 account lock. Maintenance publishes its state and usage cache under
-`maintain.lock`. Both publish by atomic rename. Every shared file reads a
+`maintain.lock`. State documents use a temporary file and atomic rename.
+Durable records, including root ownership markers, pins, registries and
+configuration, flush the file and attempt to flush its directory. Activity
+timestamps and cached sizes are advisory and use atomic replacement without
+flushes: after power loss the holders are gone, and a lost update only loses a
+pruning or size hint. Every shared file reads a
 field it does not know by ignoring it and keeps it for the next write; the
 [consumption contract](contracts/consumption.md#forward-compatibility) owns that
 rule and its strict exceptions. The account layout is the

@@ -18,7 +18,7 @@ use crate::area::{AreaLock, ACTIVITY_DIR, BARGE_DIR, LOCKS_DIR};
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::root::{read_marker, tree_bytes, MarkerRead, RootMarker};
-use crate::state::publish;
+use crate::state::publish_advisory;
 
 /// The schema name of an activity record.
 pub const ACTIVITY_SCHEMA: &str = "barge.activity/2";
@@ -319,7 +319,9 @@ pub(crate) fn record_activity(
     let bytes = serde_json::to_vec_pretty(&record).map_err(|source| {
         Error::unknown_state(format!("cannot encode an activity record: {source}"))
     })?;
-    publish(&activity_path(activity_dir, root_id), &bytes)
+    // Activity is advisory: after a power loss no holder remains alive, and
+    // losing a recent timestamp or size only loses a pruning hint.
+    publish_advisory(&activity_path(activity_dir, root_id), &bytes)
 }
 
 /// Read a root's last use, when a readable record exists.

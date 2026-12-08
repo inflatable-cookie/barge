@@ -1000,3 +1000,23 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
         "the hold must land on a retry after two failed attempts, not before: {attempts_made}"
     );
 }
+
+#[test]
+fn many_holds_do_not_flush_advisory_activity() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
+    let roots: Vec<_> = (0..256)
+        .map(|_| area.create_root("slot").unwrap())
+        .collect();
+    // Each root's ownership marker remains durable in its own directory.
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (256, 256));
+    crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
+    let holds: Vec<_> = roots
+        .iter()
+        .map(|root| area.try_hold(&root.id, Mode::Exclusive).unwrap().unwrap())
+        .collect();
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (0, 0));
+    drop(holds);
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (0, 0));
+}
