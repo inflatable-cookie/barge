@@ -395,17 +395,34 @@ fn rejects_foreign_missing_copied_and_symlinked_markers() {
 }
 
 #[test]
+fn ram_lock_release_is_not_kept_alive_by_a_duplicate_descriptor() {
+    let fixture = Fixture::new();
+    // A child that another thread spawns keeps a copy of every descriptor open
+    // at its fork until it execs; a duplicate in this process is the same.
+    let guard = fixture.ram.ram_lock(Mode::Shared).unwrap().unwrap();
+    let inherited = guard.file.as_ref().unwrap().try_clone().unwrap();
+    drop(guard);
+    // Closing alone would keep the shared lock alive through `inherited`; the
+    // guard unlocks explicitly, so an exclusive probe lands at once.
+    assert!(
+        fixture.ram.ram_lock(Mode::Exclusive).unwrap().is_some(),
+        "a duplicate descriptor kept the RAM lock after release"
+    );
+    drop(inherited);
+}
+
+#[test]
 fn opportunistic_and_explicit_sweep_keep_holds_then_eject() {
     let fixture = Fixture::new();
     let (first, old) = fixture.preferred("first-project").unwrap();
     let (second, held) = fixture.preferred("second-project").unwrap();
     let hold = second.area().hold(&held.id, Mode::Shared).unwrap();
-    assert!(fixture
-        .barge
-        .eject_ram_volume("RAM")
-        .unwrap_err()
-        .message()
-        .contains("held"));
+    let error = fixture.barge.eject_ram_volume("RAM").unwrap_err();
+    assert!(
+        error.message().contains("held"),
+        "expected a held-root refusal, got kind {:?}: {error}",
+        error.kind()
+    );
 
     fixture.clock.advance(60_000);
     let (third, fresh) = fixture.preferred("third-project").unwrap();
@@ -414,9 +431,11 @@ fn opportunistic_and_explicit_sweep_keep_holds_then_eject() {
     assert!(held.path.is_dir());
     let report = fixture.barge.sweep_scratch("RAM", None).unwrap();
     assert_eq!(report.kept[0].path, held.path);
+    let error = fixture.barge.eject_ram_volume("RAM").unwrap_err();
     assert!(
-        fixture.barge.eject_ram_volume("RAM").is_err(),
-        "expired holds are still holds"
+        error.message().contains("held"),
+        "expired holds are still holds; got kind {:?}: {error}",
+        error.kind()
     );
 
     drop(hold);
@@ -427,7 +446,12 @@ fn opportunistic_and_explicit_sweep_keep_holds_then_eject() {
     assert_eq!(report.deleted.len(), 1);
     assert!(!held.path.exists());
     third.area().pin(&fresh.id, "keep scratch").unwrap();
-    assert!(fixture.barge.eject_ram_volume("RAM").is_err());
+    let error = fixture.barge.eject_ram_volume("RAM").unwrap_err();
+    assert!(
+        error.message().contains("held"),
+        "expected a pinned-root refusal, got kind {:?}: {error}",
+        error.kind()
+    );
     third.area().unpin(&fresh.id).unwrap();
     fixture.barge.eject_ram_volume("RAM").unwrap();
     assert_eq!(fixture.ram.state().unwrap(), VolumeState::Absent);
