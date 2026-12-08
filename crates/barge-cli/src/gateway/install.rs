@@ -13,7 +13,7 @@ use barge_gateway::{Config, Mkcert};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{gateway_error, installed_status, io_error, paths};
+use super::{current_host_status, gateway_error, io_error, paths};
 use crate::args::{expect_no_positionals, Options};
 use crate::output::document;
 
@@ -476,7 +476,7 @@ pub(super) async fn run(install: bool, args: &[String], json: bool) -> Result<()
         legacy?;
         let jobs = platform::jobs(&layout, &current)?;
         if install {
-            install_preflight(&paths.control, &current, receipt.is_some() && jobs.user).await?;
+            install_preflight(&paths.control, &current, receipt.is_some(), jobs.user).await?;
         }
         Plan::new(&layout, &current, install, jobs, trust.clone())
     }
@@ -571,14 +571,17 @@ async fn wait_until_ready(control: &Path, high_ports: bool, uid: u32) -> Result<
         Duration::from_millis(100),
         uid,
         || async {
-            Ok(installed_status(control, true).await?.map(|status| {
-                let endpoints = status.endpoints;
-                Ready {
-                    http: endpoints.http.port(),
-                    https: endpoints.https.port(),
-                    dns: endpoints.dns.port(),
-                }
-            }))
+            Ok(current_host_status(control)
+                .await
+                .filter(|status| status.identity == super::IDENTITY)
+                .map(|status| {
+                    let endpoints = status.endpoints;
+                    Ready {
+                        http: endpoints.http.port(),
+                        https: endpoints.https.port(),
+                        dns: endpoints.dns.port(),
+                    }
+                }))
         },
         ports,
     )
@@ -613,17 +616,47 @@ where
     .map_err(|_| not_started(uid))?
 }
 
-async fn install_preflight(control: &Path, current: &Installation, managed: bool) -> Result<()> {
-    let running = installed_status(control, false).await?;
-    if let Some(status) = &running {
-        if !managed {
-            return Err(Error::refused(format!(
-                "stop the foreground Barge gateway (PID {}) before installing its user service",
-                status.pid,
-            )));
+/// Whether install proceeds given the answering host. A Barge receipt means
+/// Barge owns hosting precedence, so refresh proceeds even when the agent is
+/// unloaded and a foreign host holds the gateway: bootstrapping the new
+/// `--replace` agent reclaims it through the handoff. Without a receipt, a
+/// foreign host refuses so the operator migrates explicitly.
+fn install_gate(
+    running: Option<&barge_gateway::Status>,
+    receipt_present: bool,
+    agent_loaded: bool,
+) -> Result<Option<&barge_gateway::Status>> {
+    match running {
+        Some(status) if status.identity == super::IDENTITY => {
+            if receipt_present && agent_loaded {
+                Ok(running)
+            } else {
+                Err(Error::refused(format!(
+                    "stop the foreground Barge gateway (PID {}) before installing its user service",
+                    status.pid,
+                )))
+            }
         }
+        Some(_) if receipt_present => Ok(running),
+        Some(status) => Err(Error::refused(format!(
+            "gateway {} (PID {}) is already running; migrate or stop it before installing Barge",
+            status.identity, status.pid
+        ))),
+        None => Ok(None),
     }
-    platform::check_ports(running.as_ref(), current.high_ports)?;
+}
+
+async fn install_preflight(
+    control: &Path,
+    current: &Installation,
+    receipt_present: bool,
+    agent_loaded: bool,
+) -> Result<()> {
+    let running = current_host_status(control).await;
+    let running = install_gate(running.as_ref(), receipt_present, agent_loaded)?;
+    // A foreign host tolerated above keeps its listeners: they match its own
+    // endpoints, so the port check excuses them for the coming handoff.
+    platform::check_ports(running, current.high_ports)?;
     platform::verify_prerequisites(current)
 }
 
@@ -1121,6 +1154,135 @@ mod tests {
             service_state(&service, true).unwrap(),
             ServiceState::Current
         );
+    }
+
+    async fn hosted_status(
+        root: &std::path::Path,
+        identity: &str,
+    ) -> (
+        tempfile::TempDir,
+        barge_gateway::Paths,
+        barge_gateway::Status,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use barge_gateway::{Client, Config, Election};
+        // Oxide's scratch path can exceed the Unix socket address limit.
+        let dir = tempfile::Builder::new()
+            .prefix("gw-gate-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = barge_gateway::Paths::new(dir.path().join(root));
+        let mut config = Config::private(paths.state.clone());
+        config.identity = identity.to_owned();
+        config.control_shutdown = true;
+        let Election::Host(host) = barge_gateway::elect(config).await.unwrap() else {
+            panic!("fixture host failed to elect");
+        };
+        let task = tokio::spawn(host.serve(std::future::pending()));
+        while !paths.control.exists() {
+            tokio::task::yield_now().await;
+        }
+        let mut client = Client::connect(&paths.control).await.unwrap();
+        let status = client.status().await.unwrap();
+        assert_eq!(status.identity, identity);
+        (dir, paths, status, task)
+    }
+
+    #[tokio::test]
+    async fn install_gate_refreshes_a_receipt_past_a_foreign_host() {
+        let (_barge_dir, _, barge_status, barge_task) =
+            hosted_status(std::path::Path::new("barge"), super::super::IDENTITY).await;
+        let (_foreign_dir, _, foreign_status, foreign_task) =
+            hosted_status(std::path::Path::new("foreign"), "effigy").await;
+        // Barge running: an installed, loaded agent reinstalls in place, while
+        // a foreground host without the agent refuses.
+        assert!(install_gate(Some(&barge_status), true, true).is_ok());
+        let foreground = install_gate(Some(&barge_status), false, false).unwrap_err();
+        assert!(foreground.to_string().contains("foreground"));
+        assert!(install_gate(Some(&barge_status), true, false).is_err());
+        // Foreign host with a receipt: refresh proceeds so bootstrapping the
+        // new `--replace` agent reclaims hosting through the handoff. This is
+        // the unloaded-agent and codesigning-removal recovery path.
+        assert!(install_gate(Some(&foreign_status), true, false).is_ok());
+        assert!(install_gate(Some(&foreign_status), true, true).is_ok());
+        // Foreign host without a receipt: refuse for explicit migration.
+        let foreign = install_gate(Some(&foreign_status), false, false).unwrap_err();
+        assert!(foreign.to_string().contains("migrate"));
+        // No host: proceed either way.
+        assert!(install_gate(None, true, false).is_ok());
+        assert!(install_gate(None, false, false).is_ok());
+        barge_task.abort();
+        foreign_task.abort();
+    }
+
+    #[tokio::test]
+    async fn current_host_status_reports_any_identity_and_nothing_when_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, paths, status, task) =
+            hosted_status(std::path::Path::new("any"), "effigy").await;
+        let seen = super::super::current_host_status(&paths.control)
+            .await
+            .unwrap();
+        assert_eq!(seen.identity, status.identity);
+        assert_eq!(seen.pid, status.pid);
+        task.abort();
+        let _ = task.await;
+        // A missing socket answers nothing.
+        assert!(
+            super::super::current_host_status(&paths.control.with_extension("missing"))
+                .await
+                .is_none()
+        );
+        // An old-protocol donor cannot serve status, so readiness and the
+        // preflight gate see no host while the probe still names it.
+        let old_root = _dir.path().join("old");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&old_root)
+            .unwrap();
+        let sock = old_root.join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n == 0 || n > 1024 {
+                        return;
+                    }
+                    let mut buf = vec![0u8; n];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let reply = serde_json::json!({"version": 3, "identity": "effigy"});
+                    let bytes = serde_json::to_vec(&reply).unwrap();
+                    if stream
+                        .write_all(&(bytes.len() as u32).to_be_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+        assert!(super::super::current_host_status(&sock).await.is_none());
+        let probe = barge_gateway::Client::probe(&sock).await;
+        assert!(probe.is_ok(), "probe failed: {probe:?}");
+        let probe = probe.unwrap();
+        assert_eq!(probe.identity.as_deref(), Some("effigy"));
+        old.abort();
     }
 
     #[test]

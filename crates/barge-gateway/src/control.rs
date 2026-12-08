@@ -119,7 +119,36 @@ pub struct Client {
     stream: Option<(UnixStream, Instant)>,
 }
 
+/// A version-tolerant view of the answering host.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    /// Host label from its handshake reply, when the host reports one.
+    pub identity: Option<String>,
+    /// Host control protocol version.
+    pub version: u32,
+}
+
 impl Client {
+    /// Read the answering host's identity and protocol version without
+    /// requiring a version match. A replacing contender uses this to name an
+    /// older donor it cannot displace yet instead of reporting `(unknown)`.
+    pub async fn probe(socket: impl AsRef<Path>) -> Result<Probe, Error> {
+        let (_, host) = handshake(
+            socket.as_ref(),
+            Hello {
+                version: PROTOCOL_VERSION,
+                replace: false,
+                state: None,
+                identity: None,
+            },
+        )
+        .await?;
+        Ok(Probe {
+            identity: host.identity,
+            version: host.version,
+        })
+    }
+
     /// Connect to the host at `socket` and verify its UID and protocol version.
     pub async fn connect(socket: impl AsRef<Path>) -> Result<Self, Error> {
         Self::connect_version(socket.as_ref(), PROTOCOL_VERSION).await

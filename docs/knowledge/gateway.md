@@ -64,11 +64,14 @@ Hosting precedence follows Tom's ruling (barge#257): whenever Barge is
 installed, Barge hosts the gateway. Effigy hosts only when Barge is not
 installed. The installed agent runs `gateway start --replace`, so when it
 starts and finds another tool's host it takes over through the transactional
-handoff (`elect_replacing`, protocol 4 or later). If the donor predates
-protocol 4, the agent reports which tool and protocol is holding the gateway
-and retries with backoff instead of exiting 1 into a KeepAlive crash loop.
-Reinstalling over the current plist upgrades it in place, including the
-legacy `gateway serve` verb.
+handoff (`elect_replacing`, protocol 4 or later). Before each attempt the
+agent probes the control socket without requiring a version match, so even a
+donor that predates protocol 4 still names its tool through the incompatible
+handshake; the agent then reports which tool and protocol is holding the
+gateway and retries with backoff instead of exiting 1 into a KeepAlive crash
+loop. The agent keeps retrying until the other tool updates to a handoff
+protocol or stops. Reinstalling over the current plist upgrades it in place,
+including the legacy `gateway serve` verb.
 
 CLI updates go through `barge gateway install`. Replacing the CLI binary in
 place changes its ad-hoc cdhash, and launchd can refuse the cached launch
@@ -82,6 +85,17 @@ constraint and the fresh executable runs even when launchd throttled the job
 after earlier failures, then polls a bounded 10-15 s for the gateway to
 answer. If the wait expires, the failure names the
 `launchctl print gui/<uid>/dev.barge.gateway` check.
+
+Refresh works from a broken state, not just a healthy one: when the Barge
+installation receipt exists, `barge gateway install` proceeds even if the
+agent is unloaded and a foreign host holds the gateway (including the state
+above, where launchd removed the agent after the codesigning failure).
+Bootstrapping the new `--replace` agent then reclaims hosting through the
+handoff, so the recovery command is the install itself. A fresh install
+without a receipt still refuses while a foreign host runs, so the operator
+migrates explicitly. If the foreign donor predates protocol 4, the install
+wait can expire while the agent keeps retrying; updating or stopping the
+other tool lets the waiting agent take over.
 
 Barge configures trust as the host user. It can create a CA in account state
 or adopt an external mkcert CA with an owner-controlled private key. The

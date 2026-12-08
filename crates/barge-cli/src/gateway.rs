@@ -69,20 +69,20 @@ async fn dispatch(
         }
         "stop" if rest.is_empty() => stop(json, paths, output).await,
         "status" if rest.is_empty() => {
+            if json {
+                // The v1 document stays a status object: only a live host
+                // produces one. Installed-but-not-hosting is human output.
+                let status = client(paths).await?.status().await.map_err(gateway_error)?;
+                return write_document(
+                    output,
+                    "barge.gateway.status/1",
+                    vec![("status", json!(status))],
+                );
+            }
             let installed = install::barge_installed();
             let status = match client(paths).await {
                 Ok(mut client) => client.status().await.map_err(gateway_error)?,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    if json {
-                        return write_document(
-                            output,
-                            "barge.gateway.status/1",
-                            vec![
-                                ("status", json!(None::<barge_gateway::Status>)),
-                                ("barge_installed", json!(installed)),
-                            ],
-                        );
-                    }
                     if installed {
                         println!("Barge gateway is installed but no gateway is running");
                     } else {
@@ -93,33 +93,22 @@ async fn dispatch(
                 Err(error) => return Err(error),
             };
             let foreign = status.identity != IDENTITY;
-            if json {
-                write_document(
-                    output,
-                    "barge.gateway.status/1",
-                    vec![
-                        ("status", json!(status)),
-                        ("barge_installed", json!(installed)),
-                    ],
-                )
-            } else {
+            println!(
+                "{} (PID {}) serves DNS {} and HTTP(S) {} / {} · {} routes",
+                status.identity,
+                status.pid,
+                status.endpoints.dns,
+                status.endpoints.http,
+                status.endpoints.https,
+                status.stats.routes
+            );
+            if foreign && installed {
                 println!(
-                    "{} (PID {}) serves DNS {} and HTTP(S) {} / {} · {} routes",
-                    status.identity,
-                    status.pid,
-                    status.endpoints.dns,
-                    status.endpoints.http,
-                    status.endpoints.https,
-                    status.stats.routes
+                    "Barge gateway is installed but not hosting (hosted by {})",
+                    status.identity
                 );
-                if foreign && installed {
-                    println!(
-                        "Barge gateway is installed but not hosting (hosted by {})",
-                        status.identity
-                    );
-                }
-                Ok(())
             }
+            Ok(())
         }
         "routes" if rest.is_empty() => {
             let routes = client(paths).await?.list().await.map_err(gateway_error)?;
@@ -383,19 +372,13 @@ async fn serve(mut config: Config, replace: bool) -> Result<()> {
         return Ok(());
     }
     // The installed agent reclaims hosting through the transactional handoff.
-    // Observe the live donor before each attempt so a host started after the
-    // pre-check cannot be displaced: the handoff refuses a changed donor.
     // Handoff refusals back off inside this process so KeepAlive does not
     // spin on exit 1 while a foreign (possibly older) host keeps serving.
     let mut backoff = Duration::from_secs(1);
     const MAX_BACKOFF: Duration = Duration::from_secs(30);
     loop {
-        let donor = match Client::connect(&config.paths.control).await {
-            Ok(mut client) => client.status().await.ok().map(|status| status.identity),
-            Err(_) => None,
-        };
-        match elect_replacing(config.clone(), donor.as_deref()).await {
-            Ok(Election::Host(host)) => {
+        match replace_once(&config).await {
+            Ok(ReplaceOutcome::Elected(Election::Host(host))) => {
                 eprintln!("started gateway at {}", host.endpoints().https);
                 host.serve(async {
                     tokio::select! {
@@ -406,16 +389,15 @@ async fn serve(mut config: Config, replace: bool) -> Result<()> {
                 .await;
                 return Ok(());
             }
-            Ok(_) => {
+            Ok(ReplaceOutcome::Elected(_)) => {
                 eprintln!(
                     "barge gateway: a gateway is already running; retrying takeover in {}s",
                     backoff.as_secs()
                 );
             }
-            Err(error) if replace_retryable(&error) => {
+            Ok(ReplaceOutcome::Retry { message }) => {
                 eprintln!(
-                    "barge gateway: {}; retrying takeover in {}s",
-                    replace_refusal(&error, donor.as_deref()),
+                    "barge gateway: {message}; retrying takeover in {}s",
                     backoff.as_secs()
                 );
             }
@@ -430,49 +412,44 @@ async fn serve(mut config: Config, replace: bool) -> Result<()> {
     }
 }
 
-async fn installed_status(control: &Path, starting: bool) -> Result<Option<barge_gateway::Status>> {
-    let probe = tokio::time::timeout(Duration::from_secs(2), async {
+/// One replacing-election attempt. Handoff refusals that deserve a retry
+/// carry the refusal message with the donor named, instead of exiting.
+enum ReplaceOutcome {
+    Elected(Election),
+    Retry { message: String },
+}
+
+async fn replace_once(
+    config: &Config,
+) -> std::result::Result<ReplaceOutcome, barge_gateway::Error> {
+    // Observe the live donor before replacing so a host started after this
+    // pre-check cannot be displaced: the handoff refuses a changed donor.
+    // The probe is version-tolerant, so an older donor still names itself
+    // through the incompatible handshake and the retry can identify it.
+    let donor = Client::probe(&config.paths.control)
+        .await
+        .ok()
+        .and_then(|probe| probe.identity);
+    match elect_replacing(config.clone(), donor.as_deref()).await {
+        Ok(election) => Ok(ReplaceOutcome::Elected(election)),
+        Err(error) if replace_retryable(&error) => Ok(ReplaceOutcome::Retry {
+            message: replace_refusal(&error, donor.as_deref()),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Best-effort view of the answering host: the status when any host
+/// answers, regardless of identity, and `None` when no host answers or the
+/// handshake fails (including a protocol mismatch, which replacing
+/// contenders probe separately through `Client::probe`).
+pub(super) async fn current_host_status(control: &Path) -> Option<barge_gateway::Status> {
+    tokio::time::timeout(Duration::from_secs(2), async {
         Client::connect(control).await?.status().await
     })
-    .await;
-    let status = match probe {
-        Ok(status) => status,
-        Err(_) if starting => return Ok(None),
-        Err(_) => {
-            return Err(Error::refused(
-                "the existing gateway did not answer a status request",
-            ))
-        }
-    };
-    match status {
-        Ok(status) if status.identity == IDENTITY => Ok(Some(status)),
-        Ok(status) => Err(Error::refused(format!(
-            "gateway {} (PID {}) is already running",
-            status.identity, status.pid
-        ))),
-        Err(barge_gateway::Error::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(barge_gateway::Error::Io(error))
-            if starting
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                ) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(gateway_error(error)),
-    }
+    .await
+    .ok()?
+    .ok()
 }
 
 fn io_error(error: std::io::Error) -> Error {
@@ -639,6 +616,131 @@ mod tests {
         assert!(replace_retryable(&barge_gateway::Error::Protocol(
             "gateway donor changed during replacement".to_owned()
         )));
+    }
+
+    /// Hold the election lock and answer handshakes as a pre-protocol-4
+    /// donor, so a replacing contender must take the handoff path and fail
+    /// with `Incompatible` instead of electing cold.
+    async fn pose_as_old_donor(
+        paths: &Paths,
+        identity: &str,
+        version: u32,
+    ) -> (std::fs::File, tokio::task::JoinHandle<()>) {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&paths.state)
+            .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&paths.lock)
+            .unwrap();
+        // SAFETY: flock takes a valid open file descriptor and only locks
+        // this test's lock file; it has no other preconditions.
+        let held =
+            unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) };
+        assert_eq!(held, 0, "the fake donor holds the election lock");
+        let listener = tokio::net::UnixListener::bind(&paths.control).unwrap();
+        std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = identity.to_owned();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let identity = identity.clone();
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let n = u32::from_be_bytes(len) as usize;
+                    if n == 0 || n > 1024 {
+                        return;
+                    }
+                    let mut buf = vec![0u8; n];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let reply = serde_json::json!({"version": version, "identity": identity});
+                    let bytes = serde_json::to_vec(&reply).unwrap();
+                    if stream
+                        .write_all(&(bytes.len() as u32).to_be_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+        (lock, task)
+    }
+
+    #[tokio::test]
+    async fn old_protocol_donor_is_named_and_retried() {
+        // Oxide's scratch path can exceed the Unix socket address limit.
+        let temp = tempfile::Builder::new()
+            .prefix("gw-olddonor-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::new(temp.path().join("host"));
+        let (_lock, donor) = pose_as_old_donor(&paths, "effigy", 3).await;
+        // The probe names the old donor through the incompatible handshake.
+        let probe = Client::probe(&paths.control).await.unwrap();
+        assert_eq!(probe.identity.as_deref(), Some("effigy"));
+        assert_eq!(probe.version, 3);
+        // The status path cannot speak to it, so readiness sees no host.
+        assert!(current_host_status(&paths.control).await.is_none());
+        // The replacing attempt refuses with the donor named and asks to retry.
+        let mut config = Config::private(paths.state.clone());
+        config.identity = IDENTITY.to_owned();
+        config.control_shutdown = true;
+        match replace_once(&config).await.unwrap() {
+            ReplaceOutcome::Retry { message } => {
+                assert!(message.contains("effigy"), "names the donor: {message}");
+                assert!(
+                    message.contains("protocol 3"),
+                    "names the old protocol: {message}"
+                );
+                assert!(
+                    message.contains("waiting"),
+                    "says the agent waits: {message}"
+                );
+            }
+            ReplaceOutcome::Elected(_) => panic!("an old donor cannot be displaced"),
+        }
+        donor.abort();
+        let _ = donor.await;
+    }
+
+    #[tokio::test]
+    async fn replace_against_old_donor_keeps_retrying_instead_of_exiting() {
+        let temp = tempfile::Builder::new()
+            .prefix("gw-oldretry-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::new(temp.path().join("host"));
+        let (_lock, donor) = pose_as_old_donor(&paths, "effigy", 3).await;
+        let mut config = Config::private(paths.state.clone());
+        config.identity = IDENTITY.to_owned();
+        config.control_shutdown = true;
+        // Past two backoff windows the agent must still be retrying inside
+        // the process, not exited for KeepAlive to respawn.
+        let outcome = tokio::time::timeout(Duration::from_secs(4), serve(config, true)).await;
+        assert!(
+            outcome.is_err(),
+            "the agent keeps backing off while the old donor hosts"
+        );
+        donor.abort();
+        let _ = donor.await;
     }
 
     #[tokio::test]
