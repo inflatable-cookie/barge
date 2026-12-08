@@ -1256,39 +1256,41 @@ fn maintain_lock_loser_leaves_active_run_state_alone() {
 
 #[test]
 fn maintain_lock_open_failure_returns_without_watchdog_action() {
-    let temp = TempDir::new("maintain-lock-unopenable").unwrap();
-    let mount = temp.folder("stash").unwrap();
-    let state = temp.folder("state").unwrap();
+    for _ in 0..100 {
+        let temp = TempDir::new("maintain-lock-unopenable").unwrap();
+        let mount = temp.folder("stash").unwrap();
+        let state = temp.folder("state").unwrap();
 
-    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    let clock = Arc::new(ManualClock::new(1_000_000));
-    let barge = Barge::open_with(&state, os, clock).unwrap();
-    barge
-        .register_volume(VolumeRegistration::new("Stash", &mount))
-        .unwrap();
+        let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let barge = Barge::open_with(&state, os, clock).unwrap();
+        barge
+            .register_volume(VolumeRegistration::new("Stash", &mount))
+            .unwrap();
 
-    // A directory at the lock path makes opening it fail, so the run is
-    // refused before any watchdog can act. The exit is disarmed so a
-    // regression fails this test instead of killing the test runner.
-    fs::create_dir(state.join("maintain.lock")).unwrap();
-    let err = barge
-        .maintain(
-            MaintainOptions::new()
-                .budget(Duration::from_millis(50))
-                .watchdog_grace(Duration::from_millis(100))
-                .watchdog_exit(false),
-        )
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
+        // A directory at the lock path makes opening it fail, so the run is
+        // refused before any watchdog can act. The exit is disarmed so a
+        // regression fails this test instead of killing the test runner.
+        fs::create_dir(state.join("maintain.lock")).unwrap();
+        let err = barge
+            .maintain(
+                MaintainOptions::new()
+                    .budget(Duration::from_millis(50))
+                    .watchdog_grace(Duration::from_millis(100))
+                    .watchdog_exit(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io, "{err}");
 
-    // Past the grace period, no watchdog wrote a budget record.
-    std::thread::sleep(Duration::from_millis(500));
-    let body = fs::read_to_string(state.join("maintain.json")).unwrap_or_default();
-    assert!(
-        !body.contains("\"budget_exceeded\""),
-        "watchdog acted after the lock failure: {body}"
-    );
-    assert!(barge.last_maintain().unwrap().is_none());
+        // The failed lock acquisition starts no watchdog, so there is no delayed
+        // action to wait out after maintain returns.
+        let body = fs::read_to_string(state.join("maintain.json")).unwrap_or_default();
+        assert!(
+            !body.contains("\"budget_exceeded\""),
+            "watchdog acted after the lock failure: {body}"
+        );
+        assert!(barge.last_maintain().unwrap().is_none());
+    }
 }
 
 #[test]

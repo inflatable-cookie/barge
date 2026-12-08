@@ -278,20 +278,22 @@ fn managed_ram_mount_root_is_created_with_mode_0755() {
 
 #[test]
 fn concurrent_first_use_attaches_once() {
-    let fixture = Fixture::new();
-    let start = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        let other = scope.spawn(|| {
+    for _ in 0..100 {
+        let fixture = Fixture::new();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                start.wait();
+                fixture.preferred("other").unwrap().1
+            });
             start.wait();
-            fixture.preferred("other").unwrap().1
+            let local = fixture.preferred("local").unwrap().1;
+            let other = other.join().unwrap();
+            assert!(local.path.starts_with(fixture.ram.base()));
+            assert!(other.path.starts_with(fixture.ram.base()));
         });
-        start.wait();
-        let local = fixture.preferred("local").unwrap().1;
-        let other = other.join().unwrap();
-        assert!(local.path.starts_with(fixture.ram.base()));
-        assert!(other.path.starts_with(fixture.ram.base()));
-    });
-    assert_eq!(fixture.os.creates.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.os.creates.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]
@@ -430,33 +432,35 @@ fn opportunistic_and_explicit_sweep_keep_holds_then_eject() {
 
 #[test]
 fn removing_a_ram_volume_ejects_the_disk_and_forgets_its_areas() {
-    let fixture = Fixture::new();
-    let (scratch, root) = fixture.preferred("repo").unwrap();
-    let key = scratch.area().key();
-    assert_eq!(fixture.ram.state().unwrap(), VolumeState::Present);
+    for _ in 0..100 {
+        let fixture = Fixture::new();
+        let (scratch, root) = fixture.preferred("repo").unwrap();
+        let key = scratch.area().key();
+        assert_eq!(fixture.ram.state().unwrap(), VolumeState::Present);
 
-    let hold = scratch.area().hold(&root.id, Mode::Shared).unwrap();
-    let refused = fixture.barge.remove_volume("RAM").unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::Refused, "{refused}");
-    assert!(refused.message().contains("a held root"), "{refused}");
-    assert_eq!(fixture.barge.volumes().unwrap().len(), 2);
-    drop(hold);
+        let hold = scratch.area().hold(&root.id, Mode::Shared).unwrap();
+        let refused = fixture.barge.remove_volume("RAM").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Refused, "{refused}");
+        assert!(refused.message().contains("a held root"), "{refused}");
+        assert_eq!(fixture.barge.volumes().unwrap().len(), 2);
+        drop(hold);
 
-    // An idle root refuses it too: forgetting it would leave untracked data.
-    let refused = fixture.barge.remove_volume("RAM").unwrap_err();
-    assert!(refused.message().contains("an idle root"), "{refused}");
-    scratch.area().evict(&root.id).unwrap();
+        // An idle root refuses it too: forgetting it would leave untracked data.
+        let refused = fixture.barge.remove_volume("RAM").unwrap_err();
+        assert!(refused.message().contains("an idle root"), "{refused}");
+        scratch.area().evict(&root.id).unwrap();
 
-    let removal = fixture.barge.remove_volume("RAM").unwrap();
-    assert!(removal.ejected);
-    assert_eq!(removal.areas, [key.label()]);
-    assert_eq!(fixture.ram.state().unwrap(), VolumeState::Absent);
-    assert_eq!(fixture.barge.volumes().unwrap().len(), 1);
-    assert!(fixture.barge.find_area(&key.label()).is_err());
-    // The disk's data went with the ejected disk; the record is what was
-    // forgotten, and the disk itself is detached.
-    assert!(!root.path.exists());
-    assert!(fixture.barge.remove_volume("RAM").is_err());
+        let removal = fixture.barge.remove_volume("RAM").unwrap();
+        assert!(removal.ejected);
+        assert_eq!(removal.areas, [key.label()]);
+        assert_eq!(fixture.ram.state().unwrap(), VolumeState::Absent);
+        assert_eq!(fixture.barge.volumes().unwrap().len(), 1);
+        assert!(fixture.barge.find_area(&key.label()).is_err());
+        // The disk's data went with the ejected disk; the record is what was
+        // forgotten, and the disk itself is detached.
+        assert!(!root.path.exists());
+        assert!(fixture.barge.remove_volume("RAM").is_err());
+    }
 }
 
 #[test]

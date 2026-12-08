@@ -314,9 +314,11 @@ impl Volume {
             return Ok(());
         };
         self.core.ensure_writable()?;
-        if self.state()? == VolumeState::Absent && ram.source == RamSource::Managed {
+        if ram.source == RamSource::Managed && self.state()? != VolumeState::Present {
             // Concurrent first use should wait for the publisher. Eject uses a
             // nonblocking probe so an active operation gets a clear refusal.
+            // A mount can be visible before its ownership marker is published,
+            // so recheck every non-present state under the same lock.
             let _lock = self.lock_ram(Mode::Exclusive, true)?;
             if self.state()? == VolumeState::Absent {
                 self.core.os.create_ram_disk(
