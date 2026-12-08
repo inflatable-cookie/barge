@@ -1,10 +1,11 @@
 //! Host port reservation and container readiness hooks for service commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge::run::{RunOutcome, RunStage};
@@ -25,8 +26,8 @@ impl Service {
         let mut reservations = Vec::with_capacity(self.ports.len());
         let mut addresses = Vec::with_capacity(self.ports.len());
         for port in &self.ports {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listener.local_addr()?.port());
+            let (listener, number) = claim_loopback_port()?;
+            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, number);
             env.insert(
                 format!("BARGE_PORT_{}", port.name.to_ascii_uppercase()),
                 address.port().to_string(),
@@ -169,6 +170,63 @@ impl<'a> ServiceCommand<'a> {
     }
 }
 
+/// Loopback ports handed to recently started services, with the claim time.
+///
+/// `reserve_host_ports` picks a port by binding port 0 and releases the
+/// socket before the service process binds the same number, so a second
+/// service starting in that window can otherwise be handed the freed number
+/// when the OS reuses it. Claims stay recorded for [`CLAIM_GRACE`] after the
+/// reservation is released, and a new reservation redraws instead of reusing
+/// a claimed number, so two services in this process never race for the same
+/// port. Entries expire so handed-out ports return to circulation.
+static CLAIMED_PORTS: OnceLock<Mutex<HashMap<u16, Instant>>> = OnceLock::new();
+
+/// How long a handed-out service port stays reserved against reuse by another
+/// service in this process. A service binds its ports within milliseconds of
+/// spawn; the grace only needs to cover that window with margin.
+const CLAIM_GRACE: Duration = Duration::from_secs(60);
+
+/// How many times a colliding bind is retried before giving up. A collision
+/// needs the OS to hand out the exact just-claimed number, so one retry
+/// already succeeds in practice; the bound keeps a pathological allocator
+/// from spinning.
+const CLAIM_ATTEMPTS: usize = 64;
+
+/// Bind a loopback port no other service in this process was handed recently.
+fn claim_loopback_port() -> std::io::Result<(TcpListener, u16)> {
+    for _ in 0..CLAIM_ATTEMPTS {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        if claim_port(port, Instant::now()) {
+            return Ok((listener, port));
+        }
+        // Another recent service owns this number: the OS reused the
+        // just-freed port, so release it and draw another.
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "could not claim a fresh loopback service port",
+    ))
+}
+
+/// Record `port` as handed out, unless another live claim owns it. Expired
+/// claims are pruned first so ports return to circulation.
+fn claim_port(port: u16, now: Instant) -> bool {
+    let mut claimed = claimed_ports()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    claimed.retain(|_, claimed_at| now.duration_since(*claimed_at) < CLAIM_GRACE);
+    if claimed.contains_key(&port) {
+        return false;
+    }
+    claimed.insert(port, now);
+    true
+}
+
+fn claimed_ports() -> &'static Mutex<HashMap<u16, Instant>> {
+    CLAIMED_PORTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 struct ContainerReadiness {
     ports: Vec<u16>,
     next_probe: Instant,
@@ -249,5 +307,65 @@ impl HostPorts {
     fn release(self) -> Vec<SocketAddrV4> {
         drop(self.reservations);
         self.addresses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barge_machine::ServicePort;
+
+    fn service(id: &str) -> Service {
+        Service::new(
+            id.to_owned(),
+            None,
+            vec![
+                ServicePort {
+                    name: "http".to_owned(),
+                    port: 4173,
+                },
+                ServicePort {
+                    name: "idle".to_owned(),
+                    port: 4174,
+                },
+            ],
+            &crate::SystemClock,
+            Duration::from_secs(60),
+            1,
+        )
+        .unwrap()
+    }
+
+    fn reserved_ports(host: &HostPorts) -> Vec<u16> {
+        host.addresses.iter().map(SocketAddrV4::port).collect()
+    }
+
+    #[test]
+    fn live_claims_block_reuse_and_expire() {
+        let now = Instant::now();
+        // A fixed discard port can never come from a real bind, so this
+        // exercises only the registry with no allocator involved.
+        assert!(claim_port(9, now));
+        assert!(!claim_port(9, now));
+        assert!(claim_port(9, now + CLAIM_GRACE));
+    }
+
+    #[test]
+    fn a_released_reservation_is_not_handed_out_again() {
+        let first = service("first");
+        let mut env = BTreeMap::new();
+        let reserved = first.reserve_host_ports(&mut env).unwrap();
+        let first_ports = reserved_ports(&reserved);
+        // Release, as spawn does just before the service process binds them.
+        drop(reserved);
+
+        let second = service("second");
+        let mut env = BTreeMap::new();
+        let reserved = second.reserve_host_ports(&mut env).unwrap();
+        let second_ports = reserved_ports(&reserved);
+        assert!(
+            first_ports.iter().all(|port| !second_ports.contains(port)),
+            "second reservation reused a released port: {first_ports:?} vs {second_ports:?}"
+        );
     }
 }

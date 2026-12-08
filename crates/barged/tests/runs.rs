@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -688,6 +688,30 @@ fn service_survives_disconnect_renews_and_stops_when_its_lease_lapses() {
     });
 }
 
+/// Bind the loopback port the daemon handed a service fixture, retrying a
+/// briefly held number.
+///
+/// The daemon releases its reservation before spawning the service, so the
+/// number can still be held by a transient allocator elsewhere on the host
+/// (a short-lived socket from another test in the parallel suite) when the
+/// fixture binds it. The sleeps below are bounded contention backoff, not
+/// synchronisation: the parent still learns readiness from the fixture's log
+/// line, and a number held past the deadline panics with the port attached.
+fn bind_service_port(port: u16) -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => return listener,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("service fixture cannot bind port {port}: {error}"),
+        }
+    }
+}
+
 // The integration test relaunches this one test as its host service, using
 // a real loopback listener and only the ports supplied by the daemon.
 #[test]
@@ -697,7 +721,7 @@ fn service_listener_fixture() {
     }
     let port: u16 = std::env::var("PORT").unwrap().parse().unwrap();
     let named = std::env::var("BARGE_PORT_HTTP").unwrap();
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
+    let listener = bind_service_port(port);
     println!("listening {} {port} {named}", std::process::id());
     for connection in listener.incoming() {
         let mut connection = connection.unwrap();

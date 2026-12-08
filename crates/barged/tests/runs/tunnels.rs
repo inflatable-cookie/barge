@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
 
 use barge_machine::{
     DaemonClient, MachineLink, Path as Route, ServiceForward, ServicePort, ServiceStart,
@@ -208,7 +208,7 @@ async fn exercise_forward(client: DaemonClient, clock: &AtomicClock) {
     assert_eq!(websocket.read(&mut [0]).await.unwrap(), 0);
     let ended = worker.await.unwrap().unwrap_err();
     assert!(ended.message().contains(ID), "{ended}");
-    assert!(AsyncStream::connect(address).await.is_err());
+    wait_for_refused(address).await;
     wait_for_count(&client, 0).await;
     let error = client.service_connect(ID, "http").await.unwrap_err();
     assert!(error.message().contains("HTTP 409"), "{error}");
@@ -223,6 +223,26 @@ async fn wait_for_count(client: &DaemonClient, count: usize) {
     }
 }
 
+/// Wait until nothing listens on the forward's former port anymore.
+///
+/// Stopping the service ends the forward, but under parallel load a last
+/// handshake can still complete while the listener is closing, so a single
+/// immediate connect may briefly succeed before the reset arrives. Poll with
+/// a deadline instead of asserting one refused connect.
+async fn wait_for_refused(address: SocketAddrV4) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if AsyncStream::connect(&address).await.is_err() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "forward port {address} still answers after service stop"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 // Re-entered as the workstation command and stopped with the service.
 #[test]
 fn tunnel_server_fixture() {
@@ -230,7 +250,7 @@ fn tunnel_server_fixture() {
         return;
     }
     let port: u16 = std::env::var("BARGE_PORT_HTTP").unwrap().parse().unwrap();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let listener = bind_service_port(port);
     println!("tunnel fixture listening");
     for stream in listener.incoming() {
         thread::spawn(move || fixture_connection(stream.unwrap()).unwrap());

@@ -1,0 +1,1 @@
+Fix the service tunnel test's port-reuse race: `barged` no longer hands a just-released loopback port to a second service starting in the same process, and both service fixtures retry a briefly held port instead of failing the bind.
