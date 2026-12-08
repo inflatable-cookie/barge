@@ -40,6 +40,14 @@ fn inspection_decision(connection: bool, listener: bool, fresh: bool) -> Option<
     }
 }
 
+fn confirmed_decision(connection: bool, listener: bool) -> Option<Inspection> {
+    match (connection, listener) {
+        (true, _) => Some(Inspection::Owned),
+        (false, false) => Some(Inspection::ListenerGone),
+        (false, true) => None,
+    }
+}
+
 pub(super) fn connect_path(path: &str) -> Option<(&str, &str)> {
     let (id, tail) = path.strip_prefix("/v1/services/")?.split_once('/')?;
     let port = tail.strip_prefix("ports/")?.strip_suffix("/connect")?;
@@ -226,7 +234,21 @@ async fn connect_with_slots(
                                         if let Some(decision) =
                                             inspection_decision(connection, listener, fresh)
                                         {
-                                            return decision;
+                                            if decision != Inspection::ListenerGone {
+                                                return decision;
+                                            }
+                                            // Child-list discovery can miss reparented group members.
+                                            // Confirm once across the group before ending the service.
+                                            match inspector.confirm(server, client) {
+                                                Ok((connection, listener)) => {
+                                                    if let Some(decision) =
+                                                        confirmed_decision(connection, listener)
+                                                    {
+                                                        return decision;
+                                                    }
+                                                }
+                                                Err(_) => return Inspection::Unavailable,
+                                            }
                                         }
                                     }
                                     Err(_) => return Inspection::Unavailable,
@@ -357,6 +379,16 @@ mod inspection_tests {
         let (mut peer, _) = backend.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn confirmed_reparented_listener_does_not_end_service() {
+        assert_eq!(confirmed_decision(false, true), None);
+        assert_eq!(confirmed_decision(true, true), Some(Inspection::Owned));
+        assert_eq!(
+            confirmed_decision(false, false),
+            Some(Inspection::ListenerGone)
+        );
     }
 
     #[test]

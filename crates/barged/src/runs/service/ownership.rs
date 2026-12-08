@@ -5,6 +5,9 @@ use std::net::SocketAddrV4;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+const MEMBER_REFRESH: Duration = Duration::from_millis(250);
+
 #[derive(Clone, Copy)]
 pub(super) enum Socket {
     Listener(SocketAddrV4),
@@ -38,17 +41,53 @@ impl Inspector {
             let (members, fresh) = self.cache.get(Instant::now(), || {
                 platform::members(self.group, |path| std::fs::read_to_string(path))
             })?;
-            Ok((platform::inspect(self.group, sockets, members)?, fresh))
+            Ok((
+                platform::inspect(self.group, sockets, &members.pids)?,
+                fresh,
+            ))
         }
         #[cfg(target_os = "macos")]
         {
             Ok((platform::inspect(self.group, sockets)?, true))
         }
     }
+    /// Confirm a negative result across the whole process group. On Linux the
+    /// child walk can miss reparented members that still hold the listener.
+    pub(super) fn confirm(&mut self, sockets: &[Socket]) -> io::Result<Vec<bool>> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some((at, Ok(members))) = &self.cache.snapshot {
+                if members.complete && at.elapsed() < MEMBER_REFRESH {
+                    return platform::inspect(self.group, sockets, &members.pids);
+                }
+            }
+            let pids = platform::scan_group(self.group)?;
+            let found = platform::inspect(self.group, sockets, &pids)?;
+            self.cache.snapshot = Some((
+                Instant::now(),
+                Ok(MemberSnapshot {
+                    pids,
+                    complete: true,
+                }),
+            ));
+            Ok(found)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            platform::inspect(self.group, sockets)
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-type Discovery = Result<Vec<u32>, (io::ErrorKind, String)>;
+struct MemberSnapshot {
+    pids: Vec<u32>,
+    // A full-group scan includes reparented members; a child walk may not.
+    complete: bool,
+}
+
+#[cfg(target_os = "linux")]
+type Discovery = Result<MemberSnapshot, (io::ErrorKind, String)>;
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
@@ -61,12 +100,12 @@ impl MemberCache {
     fn get(
         &mut self,
         now: Instant,
-        load: impl FnOnce() -> io::Result<Vec<u32>>,
-    ) -> io::Result<(&[u32], bool)> {
+        load: impl FnOnce() -> io::Result<MemberSnapshot>,
+    ) -> io::Result<(&MemberSnapshot, bool)> {
         let refresh = self
             .snapshot
             .as_ref()
-            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(250));
+            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= MEMBER_REFRESH);
         if refresh {
             let result = load().map_err(|error| (error.kind(), error.to_string()));
             self.snapshot = Some((now, result));
@@ -240,7 +279,7 @@ mod platform {
     pub(super) fn members(
         group: u32,
         read_children: impl Fn(&std::path::Path) -> io::Result<String>,
-    ) -> io::Result<Vec<u32>> {
+    ) -> io::Result<MemberSnapshot> {
         let mut pending = vec![group];
         let mut visited = HashSet::new();
         let mut members = Vec::new();
@@ -280,7 +319,10 @@ mod platform {
                         continue
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        return scan_group(group)
+                        return scan_group(group).map(|pids| MemberSnapshot {
+                            pids,
+                            complete: true,
+                        })
                     }
                     Err(error) => return Err(error),
                 };
@@ -293,10 +335,13 @@ mod platform {
                 }
             }
         }
-        Ok(members)
+        Ok(MemberSnapshot {
+            pids: members,
+            complete: false,
+        })
     }
 
-    fn scan_group(group: u32) -> io::Result<Vec<u32>> {
+    pub(super) fn scan_group(group: u32) -> io::Result<Vec<u32>> {
         let mut members = Vec::new();
         let mut examined = 0;
         for entry in fs::read_dir("/proc")? {
@@ -403,11 +448,112 @@ mod platform {
         use std::net::TcpListener;
 
         #[test]
+        fn confirmation_finds_reparented_listener_and_connection() {
+            use std::io::{BufRead, BufReader, Write};
+            use std::net::TcpStream;
+            use std::os::unix::process::CommandExt;
+            use std::process::{Child, Command, Stdio};
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            struct Group(Child);
+            impl Drop for Group {
+                fn drop(&mut self) {
+                    // SAFETY: this child leads a private process group and has not been reaped.
+                    unsafe {
+                        libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = self.0.wait();
+                }
+            }
+
+            // The inner shell exits after launching the server. The group
+            // leader stays alive, so the server is reparented outside its tree.
+            let program = "import os,socket; s=socket.socket(); s.bind((socket.inet_ntoa(bytes([127,0,0,1])),0)); s.listen(); print(os.getpid(),s.getsockname()[1],flush=True); c,_=s.accept(); print(1,flush=True); c.recv(1)";
+            let command =
+                format!("sh -c \"python3 -u -c '{program}' &\"; echo parent-exited; read line");
+            let child = Command::new("/bin/sh")
+                .args(["-c", &command])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut group = Group(child);
+            let group_id = group.0.id();
+            let output = group.0.stdout.take().unwrap();
+            let (send, receive) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(output).lines() {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let first = receive
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let second = receive
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            let line = if first == "parent-exited" {
+                second
+            } else {
+                assert_eq!(second, "parent-exited");
+                first
+            };
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next().unwrap().parse().unwrap();
+            let port: u16 = fields.next().unwrap().parse().unwrap();
+            assert!(!members(group_id, |path| fs::read_to_string(path))
+                .unwrap()
+                .pids
+                .contains(&pid));
+            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            let mut inspector = Inspector::new(group_id);
+            let (found, fresh) = inspector.inspect(&[Socket::Listener(address)]).unwrap();
+            assert!(fresh && !found[0]);
+            assert_eq!(
+                inspector.confirm(&[Socket::Listener(address)]).unwrap(),
+                [true]
+            );
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let line = receive
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+            assert_eq!(line.trim(), "1");
+            let std::net::SocketAddr::V4(client) = stream.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let sockets = [
+                Socket::Connection {
+                    server: address,
+                    client,
+                },
+                Socket::Listener(address),
+            ];
+            let (mut found, fresh) = inspector.inspect(&sockets).unwrap();
+            if fresh && !found[0] && !found[1] {
+                found = inspector.confirm(&sockets).unwrap();
+            }
+            assert_eq!(found, [true, true]);
+            stream.write_all(&[1]).unwrap();
+            drop(group);
+            reader.join().unwrap();
+        }
+
+        #[test]
         fn vanished_child_does_not_make_the_group_incomplete() {
             // SAFETY: getpgrp has no arguments or side effects.
             let group = unsafe { libc::getpgrp() } as u32;
             let found = members(group, |_| Ok(u32::MAX.to_string())).unwrap();
-            assert!(found.contains(&group));
+            assert!(found.pids.contains(&group));
         }
 
         #[test]
@@ -420,7 +566,7 @@ mod platform {
             let group = unsafe { libc::getpgrp() } as u32;
             let found = members(group, |_| Err(io::ErrorKind::NotFound.into())).unwrap();
             assert_eq!(
-                inspect(group, &[Socket::Listener(address)], &found).unwrap(),
+                inspect(group, &[Socket::Listener(address)], &found.pids).unwrap(),
                 [true]
             );
         }
@@ -554,10 +700,13 @@ mod cache_tests {
         let now = Instant::now();
         let load = || {
             calls.set(calls.get() + 1);
-            Ok(vec![7])
+            Ok(MemberSnapshot {
+                pids: vec![7],
+                complete: false,
+            })
         };
         let (members, fresh) = cache.get(now, load).unwrap();
-        assert_eq!(members, [7]);
+        assert_eq!(members.pids, [7]);
         assert!(fresh);
         let (_, fresh) = cache.get(now + Duration::from_millis(249), load).unwrap();
         assert!(!fresh);

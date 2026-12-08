@@ -125,6 +125,21 @@ impl ServiceInspector {
             _ => Err(std::io::Error::other("invalid socket inspection")),
         }
     }
+    pub(crate) fn confirm(
+        &mut self,
+        server: SocketAddrV4,
+        client: SocketAddrV4,
+    ) -> std::io::Result<(bool, bool)> {
+        let sockets = [
+            ownership::Socket::Connection { server, client },
+            ownership::Socket::Listener(server),
+        ];
+        let found = self.0.confirm(&sockets)?;
+        match found.as_slice() {
+            [connection, listener] => Ok((*connection, *listener)),
+            _ => Err(std::io::Error::other("invalid socket inspection")),
+        }
+    }
 }
 
 impl Service {
