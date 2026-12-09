@@ -1166,6 +1166,76 @@ fn read_presence_dir_handles_active_idle_stale_missing_and_multi_user() {
 }
 
 #[test]
+fn read_presence_activity_reports_the_deciding_file_source_verbatim() {
+    let temp = barge::testing::TempDir::new("barged-presence-source").unwrap();
+    let write_source = |name: &str,
+                        state: PresenceState,
+                        since_unix_ms: u64,
+                        refreshed_at_unix_ms: u64,
+                        source: &str| {
+        write_presence_atomic(
+            &temp.child(name),
+            &PresenceDocument {
+                schema: PRESENCE_SCHEMA.to_string(),
+                state,
+                since_unix_ms,
+                refreshed_at_unix_ms,
+                source: source.to_string(),
+                idle_suspend_after_s: None,
+            },
+        )
+        .unwrap();
+    };
+
+    // Missing directory -> unknown with no source.
+    let missing = read_presence_activity(&temp.path().join("does-not-exist"), 1_000_000, 600);
+    assert_eq!(missing.activity, UserActivity::unknown());
+    assert_eq!(missing.source, None);
+
+    // Single active file -> its verbatim source.
+    write_source(
+        "tom.json",
+        PresenceState::Active,
+        900_000,
+        950_000,
+        SOURCE_INHIBITOR,
+    );
+    let active = read_presence_activity(temp.path(), 1_000_000, 600);
+    assert_eq!(
+        active.activity,
+        UserActivity {
+            user_active: Some(true),
+            source: UserActivitySource::PresenceFile,
+        }
+    );
+    assert_eq!(active.source.as_deref(), Some(SOURCE_INHIBITOR));
+
+    // Active wins over idle, and the active file's source is reported.
+    write_source(
+        "guest.json",
+        PresenceState::Idle,
+        990_000,
+        990_000,
+        SOURCE_IDLE_MONITOR,
+    );
+    let mixed = read_presence_activity(temp.path(), 1_000_000, 600);
+    assert_eq!(mixed.activity.user_active, Some(true));
+    assert_eq!(mixed.source.as_deref(), Some(SOURCE_INHIBITOR));
+
+    // Among active files the latest transition wins.
+    write_source(
+        "deck.json",
+        PresenceState::Active,
+        995_000,
+        995_000,
+        SOURCE_RESUME_GRACE,
+    );
+    let latest = read_presence_activity(temp.path(), 1_000_000, 600);
+    assert_eq!(latest.activity.user_active, Some(true));
+    assert_eq!(latest.source.as_deref(), Some(SOURCE_RESUME_GRACE));
+}
+
+#[test]
 fn read_presence_desk_reports_the_latest_idle_transition() {
     let temp = barge::testing::TempDir::new("barged-presence-desk").unwrap();
     let missing = temp.path().join("does-not-exist");

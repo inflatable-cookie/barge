@@ -221,6 +221,80 @@ pub struct PresenceReading {
     pub idle_suspend_after_s: Option<u64>,
 }
 
+/// A presence-file activity reading with the verbatim `source` string from
+/// the presence file that determined it, for the machine-state `load` block's
+/// additive `presence_source` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceActivity {
+    /// The classified activity (`PresenceFile` source when known).
+    pub activity: UserActivity,
+    /// Verbatim `source` of the deciding presence file, when known.
+    pub source: Option<String>,
+}
+
+/// Read all `<user>.json` files in `dir` and classify `user_active`, keeping
+/// the deciding file's verbatim `source` string.
+///
+/// Any fresh file with `state == "active"` yields `Some(true)` with
+/// `UserActivitySource::PresenceFile`. If at least one fresh file is present
+/// and none are active (and no `.json` file is corrupt/unreadable), returns
+/// `Some(false)` with `UserActivitySource::PresenceFile`. Missing directories,
+/// empty directories, stale-only directories and unreadable files return
+/// `Unknown` with no source. Among the deciding files (active files when any
+/// are active, otherwise all fresh files), the source comes from the latest
+/// transition, breaking ties by refresh time then source name.
+pub fn read_presence_activity(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> PresenceActivity {
+    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
+        return PresenceActivity {
+            activity: UserActivity::unknown(),
+            source: None,
+        };
+    };
+    let active: Vec<&PresenceDocument> = documents
+        .iter()
+        .filter(|doc| doc.state == PresenceState::Active)
+        .collect();
+    if !active.is_empty() {
+        return PresenceActivity {
+            activity: UserActivity {
+                user_active: Some(true),
+                source: UserActivitySource::PresenceFile,
+            },
+            source: latest_source(&active),
+        };
+    }
+    if documents.is_empty() {
+        PresenceActivity {
+            activity: UserActivity::unknown(),
+            source: None,
+        }
+    } else {
+        let all: Vec<&PresenceDocument> = documents.iter().collect();
+        PresenceActivity {
+            activity: UserActivity {
+                user_active: Some(false),
+                source: UserActivitySource::PresenceFile,
+            },
+            source: latest_source(&all),
+        }
+    }
+}
+
+/// Verbatim `source` of the latest-transition document, breaking ties by
+/// refresh time then source name so multi-user desks report deterministically.
+fn latest_source(documents: &[&PresenceDocument]) -> Option<String> {
+    documents
+        .iter()
+        .max_by(|a, b| {
+            (a.since_unix_ms, a.refreshed_at_unix_ms, &a.source).cmp(&(
+                b.since_unix_ms,
+                b.refreshed_at_unix_ms,
+                &b.source,
+            ))
+        })
+        .map(|doc| doc.source.clone())
+}
+
 /// Read all `<user>.json` files in `dir` and classify `user_active`.
 ///
 /// Any fresh file with `state == "active"` yields `Some(true)` with
@@ -230,26 +304,7 @@ pub struct PresenceReading {
 /// empty directories, stale-only directories and unreadable files return
 /// `Unknown`.
 pub fn read_presence_dir(dir: &Path, now_unix_ms: u64, max_age_s: u64) -> UserActivity {
-    let Some(documents) = fresh_presence_documents(dir, now_unix_ms, max_age_s) else {
-        return UserActivity::unknown();
-    };
-    if documents
-        .iter()
-        .any(|doc| doc.state == PresenceState::Active)
-    {
-        return UserActivity {
-            user_active: Some(true),
-            source: UserActivitySource::PresenceFile,
-        };
-    }
-    if documents.is_empty() {
-        UserActivity::unknown()
-    } else {
-        UserActivity {
-            user_active: Some(false),
-            source: UserActivitySource::PresenceFile,
-        }
-    }
+    read_presence_activity(dir, now_unix_ms, max_age_s).activity
 }
 
 /// Read the desk reading from every fresh `<user>.json` file in `dir`.

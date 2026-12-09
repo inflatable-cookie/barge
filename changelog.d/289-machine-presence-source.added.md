@@ -1,0 +1,1 @@
+Report the presence file's verbatim `source` string as additive `presence_source` in the machine-state `load` block whenever `user_active_via` is `presence_file`, and show it in `barge machine status` (`user active (presence: inhibitor)`) and in placement's user-active skip reason.

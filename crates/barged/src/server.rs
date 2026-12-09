@@ -115,14 +115,18 @@ impl SystemLoadProbe {
 impl LoadProbe for SystemLoadProbe {
     fn sample(&self, controller: &PowerController) -> Option<MachineLoad> {
         let host = barge::os::host_load();
-        let activity = match &self.presence {
-            Some(presence) => crate::presence::read_presence_dir(
-                &presence.dir,
-                self.clock.now_unix_ms(),
-                presence.max_age_s,
-            ),
-            None => controller.user_activity(),
+        let (activity, presence_source) = match &self.presence {
+            Some(presence) => {
+                let reading = crate::presence::read_presence_activity(
+                    &presence.dir,
+                    self.clock.now_unix_ms(),
+                    presence.max_age_s,
+                );
+                (reading.activity, reading.source)
+            }
+            None => (controller.user_activity(), None),
         };
+        let via_presence = activity.source == UserActivitySource::PresenceFile;
         let load = MachineLoad {
             mem_available_bytes: host.mem_available_bytes,
             mem_total_bytes: host.mem_total_bytes,
@@ -133,8 +137,8 @@ impl LoadProbe for SystemLoadProbe {
                 UserActivitySource::PresenceFile => UserActivitySource::IdleMonitor,
                 source => source,
             },
-            user_active_via: (activity.source == UserActivitySource::PresenceFile)
-                .then(|| "presence_file".to_string()),
+            user_active_via: via_presence.then(|| "presence_file".to_string()),
+            presence_source: via_presence.then_some(presence_source).flatten(),
             ..MachineLoad::default()
         };
         (!load.is_empty()).then_some(load)
@@ -1311,11 +1315,13 @@ impl Daemon {
             load.user_active = Some(true);
             load.user_active_source = UserActivitySource::IdleMonitor;
             load.user_active_via = Some("hold".to_string());
+            load.presence_source = None;
             load.presence_hold = Some(hold.clone());
         } else if let Some(until) = presence.allow_until_unix_ms {
             let load = load.get_or_insert_with(MachineLoad::default);
             load.user_active = Some(false);
             load.user_active_via = None;
+            load.presence_source = None;
             load.presence_override = true;
             load.presence_override_expires_at_unix_ms = Some(until);
         }
