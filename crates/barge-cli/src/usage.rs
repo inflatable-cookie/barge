@@ -136,7 +136,7 @@ const AREAS: &[Area] = &[
             Command::new("run log", "<ref>", "fetch raw log bytes using a log reference (no JSON)"),
             Command::new("run output", "<ref> <path> <dest>", "verify and copy a collected output"),
             Command::new("run status", "", "show run leases and operator holds"),
-            Command::new("run return", "<id>", "return a machine lease"),
+            Command::new("run return", "<id>", "return a machine lease without checking its hold"),
             Command::new("container status", "", "show container leases and their endings"),
             Command::new("container release", "<id>", "release a container lease after stopping its stack"),
             Command::new("service start", "<name> [options] -- ARGV...", "start a leased service on a machine").forms(&[

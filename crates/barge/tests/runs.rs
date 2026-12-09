@@ -508,10 +508,17 @@ fn placement_reclaims_released_holds_and_preserves_warm_slots() {
         RunPreview::Remote { .. }
     ));
     assert!(hold.exists(), "preview must not remove the hold");
+    let cold_id = cold.id().to_owned();
+    drop(cold);
     let next = machine_lease(resolve(&fixture, &requested));
     assert_eq!(next.slot(), 1);
     assert!(!hold.exists());
-    fixture.barge.machine_return(cold.id()).unwrap();
+    assert!(!fixture
+        .barge
+        .state_dir()
+        .join("machine-lease-holds")
+        .join(format!("{cold_id}.lock"))
+        .exists());
     fixture.barge.machine_return(next.id()).unwrap();
 }
 
@@ -528,10 +535,19 @@ fn placement_keeps_unknown_owner_and_held_ended_owner() {
     let id = lease.id().to_owned();
     fs::remove_dir(&checkout).unwrap();
     let requested = request(&fixture, PlatformConstraint::Any);
+    assert_eq!(
+        fixture.barge.machine_status().unwrap().leases[0].ended,
+        Some(MachineEndReason::OwnerEnded)
+    );
     assert!(matches!(
         fixture.barge.run_preview(&requested).unwrap(),
         RunPreview::LocalNative { .. }
     ));
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::LocalNative { .. }
+    ));
+    assert_eq!(fixture.barge.machine_status().unwrap().leases[0].id, id);
     drop(lease);
     fixture.os.set_uuid(&fixture.mount, None);
     assert!(matches!(
