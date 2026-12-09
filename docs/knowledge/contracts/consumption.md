@@ -127,7 +127,8 @@ and their notes, local container targets, and host display availability. The
 CLI exposes it as `barge run targets --json` with the `barge.run-targets/1`
 schema. For busy remote routing with local fallback, use `barge_machine::run_resolve`
 or `barge_machine::run_resolve_with_capacity` and its capacity wait; `run_preview`
-is for display only.
+is for display only. Consumers must still stop work and return machine leases;
+placement reclaims definitively ended leases whose holds are released.
 
 ## Success documents
 
@@ -203,6 +204,7 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.container-return/1` | `id: string` | container release |
 | `barge.run-resolution/1` | `resolution: run-resolution` | run resolve |
 | `barge.run-result/1` | `result: run-result` | run remote |
+| `barge.run-return/1` | `id: string` | run return |
 | `barge.run-status/1` | `machine_leases: [machine-lease-status]`, `machine_holds: [machine-hold]` | run status |
 | `barge.run-targets/1` | `targets: run-targets-view?` | run targets; null when the file is absent |
 | `barge.run-output/1` | `path: string`, `dest: string`, `bytes: int`, `sha256: string` | run output |

@@ -260,7 +260,8 @@ impl Barge {
             });
         }
         let has_cwd = super::validate_cwd(request.cwd.as_deref())?.is_some();
-        let records = MachineState::read(self.state_dir())?;
+        let mut records = MachineState::read(self.state_dir())?;
+        reclaim_ended(self, &mut records);
         let to_probe =
             placement::machines_to_probe(&records, targets.matching_remote(request), request);
         let live_states = placement::sample_remotes(&to_probe, probe);
@@ -289,7 +290,8 @@ impl Barge {
     ) -> Result<BTreeMap<String, RemoteLiveState>> {
         let state = self.state_dir();
         let targets = Targets::read(state)?;
-        let records = MachineState::read(state)?;
+        let mut records = MachineState::read(state)?;
+        reclaim_ended(self, &mut records);
         let to_probe =
             placement::machines_to_probe(&records, targets.matching_remote(request), request);
         Ok(placement::sample_remotes(&to_probe, probe))
@@ -405,6 +407,7 @@ impl Barge {
         let state = self.state_dir();
         *targets = Targets::read(state)?;
         let mut records = MachineState::read(state)?;
+        persist_reclaimed(self, &mut records)?;
         let missing: Vec<String> =
             placement::machines_to_probe(&records, targets.matching_remote(request), request)
                 .into_iter()
@@ -507,4 +510,53 @@ fn ending(barge: &Barge, lease: &LeaseRecord) -> Option<MachineEndReason> {
         }
         OwnerState::Live => None,
     }
+}
+
+// Preview applies the same eligibility rules in memory without changing state.
+pub(super) fn reclaim_ended(barge: &Barge, records: &mut MachineState) -> Vec<String> {
+    let mut removed = Vec::new();
+    if records
+        .host_display
+        .as_ref()
+        .and_then(|slot| slot.lease.as_ref())
+        .is_some_and(|lease| reclaimable(barge, lease))
+    {
+        if let Some(slot) = records.host_display.take() {
+            if let Some(lease) = slot.lease {
+                removed.push(lease.id);
+            }
+        }
+    }
+    for slot in records
+        .machines
+        .values_mut()
+        .flat_map(|machine| machine.slots.values_mut())
+    {
+        if slot
+            .lease
+            .as_ref()
+            .is_some_and(|lease| reclaimable(barge, lease))
+        {
+            if let Some(lease) = slot.lease.take() {
+                removed.push(lease.id);
+            }
+        }
+    }
+    removed
+}
+
+fn reclaimable(barge: &Barge, lease: &LeaseRecord) -> bool {
+    matches!(lease.is_held(barge.state_dir()), Ok(false)) && ending(barge, lease).is_some()
+}
+
+// Caller holds the state write lock. Publish first so a failed write keeps its hold.
+pub(super) fn persist_reclaimed(barge: &Barge, records: &mut MachineState) -> Result<()> {
+    let removed = reclaim_ended(barge, records);
+    if !removed.is_empty() {
+        records.write(barge.state_dir())?;
+        for id in removed {
+            machine_state::remove_hold(barge.state_dir(), &id);
+        }
+    }
+    Ok(())
 }

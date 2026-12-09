@@ -774,7 +774,13 @@ fn check_remote_run_documents(
         status()["data"]["machine_leases"][0]["ended"],
         "hold_released"
     );
-    barge.machine_return(&lease_id).unwrap();
+    let returned = parse_document(&fixture.json(&["run", "return", &lease_id]));
+    assert_eq!(
+        returned,
+        json!({"schema":"barge.run-return/1","data":{"id":lease_id}})
+    );
+    assert!(stdout(&fixture.run(&["run", "return", &lease_id])).contains("returned machine lease"));
+    assert!(stdout(&fixture.run(&["run", "--help"])).contains("return"));
     assert_eq!(
         active["data"]["machine_holds"],
         json!([{"machine":"build-pc","reason":"gaming"}])

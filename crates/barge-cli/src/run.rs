@@ -46,8 +46,9 @@ pub(crate) fn run(arguments: &[String], json: bool) -> Result<()> {
             output(reference, path, dest, json)
         }
         [command] if command == "status" => status(json),
+        [command, id] if command == "return" => return_lease(id, json),
         _ => Err(Error::usage(
-            "use run resolve, run remote, run targets, run log, run output or run status",
+            "use run resolve, run remote, run targets, run log, run output, run status or run return",
         )),
     }
 }
@@ -373,4 +374,14 @@ fn status(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn return_lease(id: &str, json: bool) -> Result<()> {
+    Barge::open()?.machine_return(id)?;
+    if json {
+        document("barge.run-return/1", vec![("id", json!(id))])
+    } else {
+        println!("returned machine lease {id}");
+        Ok(())
+    }
 }

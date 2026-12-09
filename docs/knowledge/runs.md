@@ -292,12 +292,17 @@ and operator holds are stored in `machine-leases.json`, with lease locks in
 
 Keep the lease held while work runs. After it stops, call `machine_return(id)`
 to free the slot. Return is idempotent. Dropping the handle releases the hold.
-The reservation continues to occupy capacity until returned.
+At placement, reservations with definite end evidence and a released hold are
+reclaimed automatically, preserving remote slot repository assignments. Preview
+reports that capacity as free without changing state. The host display has no
+retained slot assignment after reclaim.
 `machine_status()` reports `owner_ended` or `hold_released` when it has
 evidence that a reservation has ended. It uses the same
 [owner liveness rules](containers.md#lifecycle) as container leases.
 An absent or mismatched registered volume for a missing checkout, or
-uncertain owner or hold evidence, keeps the lease reserved for cleanup.
+uncertain owner or hold evidence, keeps the lease reserved until `machine_return`
+or `barge run return <id>` frees it. Automatic reclaim never touches a held lease.
+Explicit return does not check the hold, so stop work before returning the lease.
 
 A presence hold makes the machine report its user as active to every client, so
 placement skips it when `when_user_active` is `skip`; an already running run
