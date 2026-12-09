@@ -111,10 +111,15 @@ impl Barge {
         Ok(match lock.lock_state() {
             LockState::Locked => HostAvailability::Locked,
             LockState::Unknown => HostAvailability::Unavailable,
-            LockState::Unlocked if MachineState::read(self.state_dir())?.host_display.is_some() => {
-                HostAvailability::Busy
+            LockState::Unlocked => {
+                let mut records = MachineState::read(self.state_dir())?;
+                super::machines::reclaim_ended(self, &mut records);
+                if records.host_display.is_some() {
+                    HostAvailability::Busy
+                } else {
+                    HostAvailability::Free
+                }
             }
-            LockState::Unlocked => HostAvailability::Free,
         })
     }
 
@@ -287,6 +292,7 @@ impl Barge {
         let state = self.state_dir();
         let targets = super::targets::Targets::read(state)?;
         let mut records = MachineState::read(state)?;
+        super::machines::persist_reclaimed(self, &mut records)?;
         if !self.host_display_eligible(request, &targets, lock) || records.host_display.is_some() {
             return Ok(None);
         }

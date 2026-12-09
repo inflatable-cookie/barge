@@ -272,11 +272,12 @@ fn a_full_machine_reports_waiting_and_reuses_a_returned_slot() {
     );
     let held = machine_lease(resolve(&fixture, &requested));
     let id = held.id().to_owned();
-    drop(held);
+    let mut held = Some(held);
     let mut events = Vec::new();
     let next = barge
         .run_resolve(&requested, Some(Duration::from_secs(5)), &mut |event| {
             events.push(event);
+            drop(held.take());
             barge.machine_return(&id).unwrap();
         })
         .unwrap();
@@ -467,6 +468,85 @@ fn machine_status_keeps_unknown_checkouts_and_reports_known_endings() {
     barge.machine_return(&id).unwrap();
     barge.machine_return(&id).unwrap();
     assert!(barge.machine_status().unwrap().leases.is_empty());
+}
+
+#[test]
+fn placement_reclaims_released_holds_and_preserves_warm_slots() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let fixture = Fixture::new();
+    declare_remotes(&fixture, &[remote("build-pc", 2)]);
+    let requested = request(&fixture, PlatformConstraint::Any);
+    let mut other = requested.clone();
+    other.source.repo = "other".to_owned();
+    let cold = machine_lease(resolve(&fixture, &other));
+    let warm = machine_lease(resolve(&fixture, &requested));
+    let id = warm.id().to_owned();
+    let hold = fixture
+        .barge
+        .state_dir()
+        .join("machine-lease-holds")
+        .join(format!("{id}.lock"));
+    let mut child = Command::new("python3")
+        .args(["-c", "import fcntl,sys; f=open(sys.argv[1]); fcntl.flock(f,fcntl.LOCK_SH); print('held',flush=True); sys.stdin.read()"])
+        .arg(&hold).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "held");
+    drop(warm);
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::LocalNative { .. }
+    ));
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::Remote { .. }
+    ));
+    assert!(hold.exists(), "preview must not remove the hold");
+    let next = machine_lease(resolve(&fixture, &requested));
+    assert_eq!(next.slot(), 1);
+    assert!(!hold.exists());
+    fixture.barge.machine_return(cold.id()).unwrap();
+    fixture.barge.machine_return(next.id()).unwrap();
+}
+
+#[test]
+fn placement_keeps_unknown_owner_and_held_ended_owner() {
+    let fixture = Fixture::new();
+    fixture.register();
+    declare_remotes(&fixture, &[remote("build-pc", 1)]);
+    let checkout = fixture.mount.join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    let mut old = request(&fixture, PlatformConstraint::Any);
+    old.owner = RunOwner::Checkout(checkout.clone());
+    let lease = machine_lease(resolve(&fixture, &old));
+    let id = lease.id().to_owned();
+    fs::remove_dir(&checkout).unwrap();
+    let requested = request(&fixture, PlatformConstraint::Any);
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::LocalNative { .. }
+    ));
+    drop(lease);
+    fixture.os.set_uuid(&fixture.mount, None);
+    assert!(matches!(
+        fixture.barge.run_preview(&requested).unwrap(),
+        RunPreview::LocalNative { .. }
+    ));
+    assert!(matches!(
+        resolve(&fixture, &requested),
+        Resolution::LocalNative { .. }
+    ));
+    assert_eq!(fixture.barge.machine_status().unwrap().leases[0].id, id);
+    fixture.os.set_uuid(&fixture.mount, Some(common::UUID));
+    let next = machine_lease(resolve(&fixture, &requested));
+    assert_ne!(next.id(), id);
+    fixture.barge.machine_return(next.id()).unwrap();
 }
 
 #[test]
@@ -1033,6 +1113,64 @@ fn remote_platform_need_merges_into_request_fallback() {
     let mut req = request(&fixture, PlatformConstraint::Any);
     req.set_platform(barge::run::PlatformRequirement::parse("any+remote").unwrap());
     assert_eq!(req.fallback, Fallback::RemoteOnly);
+}
+
+#[test]
+fn host_display_reclaims_a_released_lease_at_placement() {
+    use barge::run::{DisplayLock, LockState};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        r#"{"host":{"display":true}}"#,
+    )
+    .unwrap();
+    let mut requested = request(&fixture, PlatformConstraint::Local);
+    requested.needs.display = true;
+    let Resolution::LocalDisplay { lease, .. } = fixture
+        .barge
+        .run_resolve_with_display(&requested, None, &mut |_| {}, &Unlocked)
+        .unwrap()
+    else {
+        panic!("expected display lease")
+    };
+    let old_id = lease.id().to_owned();
+    let hold = fixture
+        .barge
+        .state_dir()
+        .join("machine-lease-holds")
+        .join(format!("{old_id}.lock"));
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview_with_display(&requested, &Unlocked)
+            .unwrap(),
+        RunPreview::Denied { .. }
+    ));
+    drop(lease);
+    assert!(matches!(
+        fixture
+            .barge
+            .run_preview_with_display(&requested, &Unlocked)
+            .unwrap(),
+        RunPreview::LocalDisplay { .. }
+    ));
+    assert!(hold.exists());
+    let Resolution::LocalDisplay { lease, .. } = fixture
+        .barge
+        .run_resolve_with_display(&requested, None, &mut |_| {}, &Unlocked)
+        .unwrap()
+    else {
+        panic!("expected reclaimed display")
+    };
+    assert!(!hold.exists());
+    assert_ne!(lease.id(), old_id);
+    fixture.barge.machine_return(lease.id()).unwrap();
 }
 
 #[test]
