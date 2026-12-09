@@ -162,6 +162,11 @@ pub trait IdleSource: Send + Sync {
 /// Idle inhibitors reported by the desktop or system.
 pub trait InhibitorSource: Send + Sync {
     fn is_idle_inhibited(&self) -> bool;
+
+    /// Re-query the providers when a periodic refresh is due.
+    fn refresh_idle_inhibited(&self) -> bool {
+        self.is_idle_inhibited()
+    }
 }
 
 /// Events delivered to [`PresenceMonitor`].
@@ -551,7 +556,7 @@ impl PresenceMonitor {
                 }
             }
             PresenceEvent::Refresh => {
-                self.inhibited = self.inhibitors.is_idle_inhibited();
+                self.inhibited = self.inhibitors.refresh_idle_inhibited();
                 if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
                     self.refresh_from_idle_query();
                 }

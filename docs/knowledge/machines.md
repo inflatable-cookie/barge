@@ -516,7 +516,8 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   block inhibitors, GNOME SessionManager `IsInhibited(8)`, and KDE
   PowerDevil `HasInhibition(4)` for the `ChangeScreenSettings` policy,
   updated on `InhibitionsChanged`. KDE routes ScreenSaver requests through
-  PowerDevil.
+  PowerDevil. Linux also re-queries these sources every 60 seconds, so a
+  missed change signal does not leave stale inhibitor state indefinitely.
   The standard `org.freedesktop.ScreenSaver` API exposes no query for inhibit
   state. The helper uses these desktop APIs for queryable state.
   [PowerDevil policy enum](https://github.com/KDE/powerdevil/blob/v6.3.6/daemon/powerdevilpolicyagent.h#L62-L66)
