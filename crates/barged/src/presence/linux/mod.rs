@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use futures_lite::future::{block_on, or};
@@ -37,6 +37,7 @@ use wayland::WaylandEvents;
 use x11::X11Events;
 
 const BUS_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+const INHIBITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 enum Idle {
     Mutter(Arc<MutterIdle>),
@@ -250,26 +251,31 @@ impl Session {
         stop: &Async<UnixStream>,
         policy_rx: &mut tokio::sync::mpsc::Receiver<()>,
     ) -> Result<()> {
+        let mut next_refresh = Instant::now() + INHIBITOR_REFRESH_INTERVAL;
         loop {
-            let wake = block_on(or(
-                async { Wake::Stop(stop.readable().await) },
-                or(
-                    async { Wake::System(self.system.next().await) },
+            let wake =
+                block_on(or(
+                    async { Wake::Stop(stop.readable().await) },
                     or(
-                        async { Wake::Desktop(next_desktop(&mut self.desktop).await) },
+                        async { Wake::System(self.system.next().await) },
                         or(
-                            async {
-                                next_policy_change(policy_rx).await;
-                                Wake::Policy
-                            },
-                            or(async { Wake::Idle(self.idle.next().await) }, async {
-                                Timer::after(monitor.next_heartbeat_wait()).await;
-                                Wake::Heartbeat
-                            }),
+                            async { Wake::Desktop(next_desktop(&mut self.desktop).await) },
+                            or(
+                                async {
+                                    next_policy_change(policy_rx).await;
+                                    Wake::Policy
+                                },
+                                or(async { Wake::Idle(self.idle.next().await) }, async {
+                                    Timer::after(monitor.next_heartbeat_wait().min(
+                                        next_refresh.saturating_duration_since(Instant::now()),
+                                    ))
+                                    .await;
+                                    Wake::Heartbeat
+                                }),
+                            ),
                         ),
                     ),
-                ),
-            ));
+                ));
             match wake {
                 Wake::Stop(result) => {
                     result.map_err(|e| Error::new(format!("presence stop signal failed: {e}")))?;
@@ -291,6 +297,10 @@ impl Session {
                 Wake::Idle(Err(error)) => self.lose_idle(monitor, &error.to_string())?,
                 Wake::Policy => monitor.handle_event(PresenceEvent::PolicyChanged)?,
                 Wake::Heartbeat => {}
+            }
+            if Instant::now() >= next_refresh {
+                monitor.handle_event(PresenceEvent::Refresh)?;
+                next_refresh = Instant::now() + INHIBITOR_REFRESH_INTERVAL;
             }
             if self.idle.kind() != IdleKind::Logind && !monitor.idle_monitor_available {
                 self.lose_idle(monitor, "watch or counter failed")?;

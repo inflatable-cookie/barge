@@ -1,5 +1,6 @@
 //! Desktop and system idle inhibitors are independent of the chosen idle source.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use futures_lite::future::block_on;
@@ -56,6 +57,7 @@ pub(super) struct Inhibitors {
     pub(super) own_uid: u32,
     pub(super) session: Option<Connection>,
     snapshot: Mutex<Snapshot>,
+    session_live: AtomicBool,
 }
 
 impl Inhibitors {
@@ -65,10 +67,12 @@ impl Inhibitors {
             own_uid,
             session,
             snapshot: Mutex::default(),
+            session_live: AtomicBool::new(false),
         }
     }
 
     pub(super) fn refresh(&self, session_live: bool) -> bool {
+        self.session_live.store(session_live, Ordering::Relaxed);
         let session = self.session.as_ref().filter(|_| session_live);
         let snapshot = Snapshot {
             logind: logind::idle_inhibited(&self.system, self.own_uid),
@@ -95,6 +99,10 @@ impl Inhibitors {
 }
 
 impl InhibitorSource for Inhibitors {
+    fn refresh_idle_inhibited(&self) -> bool {
+        self.refresh(self.session_live.load(Ordering::Relaxed))
+    }
+
     fn is_idle_inhibited(&self) -> bool {
         self.snapshot
             .lock()

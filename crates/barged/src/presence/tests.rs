@@ -809,6 +809,43 @@ fn active_idle_inhibitor_with_long_input_idle_gives_active_inhibitor() {
 }
 
 #[test]
+fn refresh_recovers_from_a_missed_inhibitor_removal() {
+    struct CachedInhibitor {
+        provider: AtomicBool,
+        cached: AtomicBool,
+    }
+    impl InhibitorSource for CachedInhibitor {
+        fn is_idle_inhibited(&self) -> bool {
+            self.cached.load(Ordering::SeqCst)
+        }
+        fn refresh_idle_inhibited(&self) -> bool {
+            let current = self.provider.load(Ordering::SeqCst);
+            self.cached.store(current, Ordering::SeqCst);
+            current
+        }
+    }
+
+    let temp = barge::testing::TempDir::new("presence-missed-inhibitor-removal").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(3_000_000, 100_000));
+    let idle = Arc::new(FakeSource::new(Some(20 * 60 * 1000)));
+    let inhibitors = Arc::new(CachedInhibitor {
+        provider: AtomicBool::new(true),
+        cached: AtomicBool::new(true),
+    });
+    let mut monitor = PresenceMonitor::new(&out, Some(idle), inhibitors.clone(), clock);
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    assert_eq!(read_doc(&out).source, SOURCE_INHIBITOR);
+
+    // The provider changes without delivering an InhibitorChanged event.
+    inhibitors.provider.store(false, Ordering::SeqCst);
+    monitor.handle_event(PresenceEvent::Refresh).unwrap();
+    let after = read_doc(&out);
+    assert_eq!(after.state, PresenceState::Idle);
+    assert_eq!(after.source, SOURCE_IDLE_MONITOR);
+}
+
+#[test]
 fn unavailable_idle_monitor_falls_back_to_logind_and_clears_unknown() {
     let temp = barge::testing::TempDir::new("barged-presence-fallback").unwrap();
     let out = temp.child("tom.json");
