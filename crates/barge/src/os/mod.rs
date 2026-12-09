@@ -218,6 +218,7 @@ pub(crate) fn effective_uid() -> u32 {
 }
 
 /// The effective group ID for filesystem ownership checks.
+#[cfg(target_os = "macos")]
 pub(crate) fn effective_gid() -> u32 {
     // SAFETY: getegid has no preconditions and returns the process's effective GID.
     #[allow(unsafe_code)]
@@ -257,6 +258,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
 }
 
 /// Set a directory's mode through its already-open descriptor.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn set_directory_mode(directory: &File, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
