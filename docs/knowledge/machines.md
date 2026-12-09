@@ -294,7 +294,12 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   is `idle_monitor`, `resume_grace`, `logind` or `unknown`. With configured presence,
   the daemon reports `user_active_source: "idle_monitor"` to stay within the
   existing enum set and adds `user_active_via: "presence_file"` for the
-  precise origin. In [automatic presence mode](#allow-runs-while-active), user activity is
+  precise origin, plus the additive `presence_source` carrying the presence
+  file's verbatim `source` string (for example `inhibitor`, `idle_monitor`,
+  `resume_grace` or `logind`). `presence_source` is present only beside
+  `user_active_via: "presence_file"` and is omitted otherwise, so older
+  clients that ignore unknown fields keep reading the same `user_active`
+  and `user_active_source` values. In [automatic presence mode](#allow-runs-while-active), user activity is
   true when a live client hold exists, or when a seated graphical logind session
   is active and unlocked (`LockedHint` false) and Mutter's `GetIdletime` reports input within five
   minutes (or when `presence` is configured and a fresh presence file reports
@@ -349,8 +354,8 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   is non-zero; inactive, non-graphical and locked sessions can still be
   established from logind
   (`logind`). Missing or unreadable activity omits `user_active` and reports
-  source `unknown`. `user_active_source` and `user_active_via` are present
-  only in the same opt-in `load` block. `load` is omitted when empty or on
+  source `unknown`. `user_active_source`, `user_active_via` and
+  `presence_source` are present only in the same opt-in `load` block. `load` is omitted when empty or on
   older daemons. The presence file's `state` values belong to the separate
   `barge.presence/1` input; they are not values in the machine-state response.
   Responses are additive: clients ignore unknown fields. Requests remain
@@ -399,7 +404,7 @@ the refusal.
 When any hold is live, the opt-in `load` block reports `user_active: true`,
 `user_active_source: "idle_monitor"` (the existing compatibility value also used
 for presence files), `user_active_via: "hold"`, and `presence_hold: {"until_unix_ms":180000,
-"reason":"streaming","client":"deck"}`. The displayed hold has the latest
+"reason":"streaming","client":"deck"}`. `presence_source` is omitted for holds: The displayed hold has the latest
 expiry. Expired holds are excluded on every state read, independent of the
 five-second desktop load cache. Old clients ignore the additive fields and see
 an activity source they already understand. `idle_monitor` groups this with
@@ -558,7 +563,11 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   `"active"` file makes `user_active: true`, fresh `"idle"`/`"locked"` files
   without an active or unreadable file make `user_active: false`, with
   `user_active_source: "idle_monitor"` and `user_active_via: "presence_file"`.
-  Missing, empty, unreadable or
+  Both cases also report `presence_source` with the deciding file's verbatim
+  `source` string, so `barge machine status` can show
+  `user active (presence: inhibitor)` instead of only `user active,
+  source: idle_monitor`. With several fresh files the latest transition wins,
+  breaking ties by refresh time then source name. Missing, empty, unreadable or
   stale-only directories report `unknown` (`user_active` omitted). Without
   `presence`, `barged` reads its own session directly as before.
 - Power never names a method: a request carries one of sleep, restart or

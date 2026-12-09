@@ -46,6 +46,10 @@ pub struct MachineLoad {
     /// More precise origin of `user_active_source`, such as `presence_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_active_via: Option<String>,
+    /// Verbatim `source` string from the presence file that determined
+    /// `user_active`, present only when `user_active_via` is `presence_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_source: Option<String>,
     /// The live client hold with the latest expiry, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_hold: Option<PresenceHold>,
@@ -1284,6 +1288,32 @@ mod tests {
         assert_eq!(load.user_active_source, UserActivitySource::IdleMonitor);
         assert!(!load.presence_override);
         assert_eq!(load.presence_override_expires_at_unix_ms, None);
+        assert_eq!(load.presence_source, None);
+    }
+
+    #[test]
+    fn presence_source_is_additive_and_verbatim() {
+        let load: MachineLoad = serde_json::from_str(
+            r#"{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"presence_file","presence_source":"inhibitor"}"#,
+        )
+        .unwrap();
+        assert_eq!(load.user_active_via.as_deref(), Some("presence_file"));
+        assert_eq!(load.presence_source.as_deref(), Some("inhibitor"));
+        let value = serde_json::to_value(&load).unwrap();
+        assert_eq!(value["presence_source"], "inhibitor");
+        let round_tripped: MachineLoad = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped.presence_source.as_deref(), Some("inhibitor"));
+
+        // Omitted otherwise: a hold reports no presence source.
+        let held: MachineLoad = serde_json::from_str(
+            r#"{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"hold"}"#,
+        )
+        .unwrap();
+        assert_eq!(held.presence_source, None);
+        assert!(serde_json::to_value(&held)
+            .unwrap()
+            .get("presence_source")
+            .is_none());
     }
 
     #[test]
@@ -1305,6 +1335,7 @@ mod tests {
         let load = state.load.unwrap();
         assert_eq!(load.user_active_source, UserActivitySource::Unknown);
         assert_eq!(load.user_active_via, None);
+        assert_eq!(load.presence_source, None);
         assert_eq!(state.mode, Some(RunMode::Unknown));
 
         assert_eq!(

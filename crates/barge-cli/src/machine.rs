@@ -1183,10 +1183,16 @@ fn status<S: DatagramSender, B: MdnsBrowser>(
                 details.push(format!("load/core {load_per_core:.2}"));
             }
             if let Some(user_active) = load.user_active.filter(|_| !load.presence_override) {
+                let presence = load
+                    .presence_source
+                    .as_deref()
+                    .filter(|_| load.user_active_via.as_deref() == Some("presence_file"))
+                    .map(|source| format!(" (presence: {source})"))
+                    .unwrap_or_default();
                 details.push(if user_active {
-                    "user active".to_string()
+                    format!("user active{presence}")
                 } else {
-                    "user idle".to_string()
+                    format!("user idle{presence}")
                 });
             }
             if !details.is_empty() {

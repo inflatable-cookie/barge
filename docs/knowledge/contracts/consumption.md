@@ -447,7 +447,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `service-status` | `schema: string`, `id: string`, `name?: string`, `phase: string`, `lease_until_unix_ms: int`, `lease_ttl_s?: int`, `lease_remaining_ms?: int`, `ports: [service-binding]`, `active_tunnels?: int`, `lease_expired?: bool`, `outcome?: run-outcome` |
 | `service-binding` | `name: string`, `port: int`, `address?: string` |
 | `forwarded-port` | `port: string` (declared name), `local_address: string` (`127.0.0.1:PORT`), `url?: string` |
-| `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
+| `machine-load` | `mem_available_bytes?: int`, `mem_total_bytes?: int`, `mem_pressure?: float`, `load_per_core?: float`, `user_active?: bool`, `user_active_source?: string`, `user_active_via?: string`, `presence_source?: string`, `presence_hold?: {until_unix_ms: int, reason: string, client: string}`, `presence_override?: bool`, `presence_override_expires_at_unix_ms?: int` |
 | `pending` | `action: string`, `deadline_unix_ms: int` |
 | `container-lease-status` | `id: string`, `profile: string`, `project: string`, `owner: container-owner`, `class: string`, `ended: container-ending?` |
 | `container-owner` | `worktree?: string`, `checkout?: string` |

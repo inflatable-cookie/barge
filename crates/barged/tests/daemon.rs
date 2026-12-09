@@ -1620,6 +1620,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::IdleMonitor
     );
     assert_eq!(active.user_active_via.as_deref(), Some("presence_file"));
+    assert_eq!(active.presence_source.as_deref(), Some("idle_monitor"));
 
     let (status, body) = raw_at(
         addr,
@@ -1629,6 +1630,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
     let current: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(current["load"]["user_active_source"], "idle_monitor");
     assert_eq!(current["load"]["user_active_via"], "presence_file");
+    assert_eq!(current["load"]["presence_source"], "idle_monitor");
     let legacy: Pre196State = serde_json::from_str(&body).unwrap();
     let old_load = legacy.load.unwrap();
     assert_eq!(old_load.user_active, Some(true));
@@ -1672,8 +1674,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::IdleMonitor
     );
     assert_eq!(idle.user_active_via.as_deref(), Some("presence_file"));
-
-    // 4. Multiple files, active wins over idle.
+    assert_eq!(idle.presence_source.as_deref(), Some("idle_monitor"));
     write_presence_atomic(
         &presence_dir.join("guest.json"),
         &PresenceDocument {
@@ -1694,6 +1695,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::IdleMonitor
     );
     assert_eq!(multi.user_active_via.as_deref(), Some("presence_file"));
+    assert_eq!(multi.presence_source.as_deref(), Some("inhibitor"));
 
     let post_allow = |body: &str| {
         raw_at(
@@ -1742,6 +1744,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         let state: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(state["load"]["user_active"], true);
         assert_eq!(state["load"]["user_active_via"], "presence_file");
+        assert_eq!(state["load"]["presence_source"], "inhibitor");
         assert!(state["load"].get("presence_override").is_none());
         assert!(state["load"]
             .get("presence_override_expires_at_unix_ms")
@@ -1775,6 +1778,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert!(held.presence_hold.is_some());
     assert!(!held.presence_override);
     assert_eq!(held.presence_override_expires_at_unix_ms, None);
+    assert_eq!(held.presence_source, None);
     assert_eq!(post_allow("{}").0, 409);
     client.presence_release().unwrap();
     assert_automatic();
@@ -1802,6 +1806,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         barge_machine::UserActivitySource::Unknown
     );
     assert_eq!(stale.user_active_via, None);
+    assert_eq!(stale.presence_source, None);
 
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();

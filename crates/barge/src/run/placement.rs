@@ -61,6 +61,8 @@ pub struct RemoteLoad {
     pub user_active: Option<bool>,
     /// Source used to classify `user_active`.
     pub user_active_source: UserActivitySource,
+    /// Verbatim presence-file `source` when the load came via a presence file.
+    pub presence_source: Option<String>,
 }
 
 #[cfg(test)]
@@ -93,8 +95,43 @@ mod tests {
         assert_eq!(
             check_remote_filter(&target, &live),
             Some(RemoteFilter::UserActive {
-                source: UserActivitySource::Unknown
+                source: UserActivitySource::Unknown,
+                presence: None,
             })
+        );
+    }
+
+    #[test]
+    fn presence_source_is_shown_in_the_skip_reason() {
+        let target: RemoteTarget = serde_json::from_value(serde_json::json!({
+            "machine": "pc",
+            "max": 1,
+            "platform": "linux-x86_64",
+            "when_user_active": "skip"
+        }))
+        .unwrap();
+        let live = RemoteLiveState::Awake {
+            load: Some(RemoteLoad {
+                user_active: Some(true),
+                user_active_source: UserActivitySource::IdleMonitor,
+                presence_source: Some("inhibitor".to_string()),
+                ..RemoteLoad::default()
+            }),
+            labels: Vec::new(),
+            run_capabilities: Vec::new(),
+            run_images: Vec::new(),
+        };
+
+        assert_eq!(
+            check_remote_filter(&target, &live),
+            Some(RemoteFilter::UserActive {
+                source: UserActivitySource::IdleMonitor,
+                presence: Some("inhibitor".to_string()),
+            })
+        );
+        assert_eq!(
+            check_remote_filter(&target, &live).map(|filter| filter.to_string()),
+            Some("user active, source: idle_monitor (presence: inhibitor)".to_string())
         );
     }
 }
@@ -218,6 +255,7 @@ pub(super) enum RemoteFilter {
     },
     UserActive {
         source: UserActivitySource,
+        presence: Option<String>,
     },
 }
 
@@ -234,7 +272,13 @@ impl fmt::Display for RemoteFilter {
                 format_gib(*floor_bytes)
             ),
             Self::MemoryPressure { detail } => write!(f, "memory pressure: {detail}"),
-            Self::UserActive { source } => write!(f, "user active, source: {source}"),
+            Self::UserActive { source, presence } => {
+                if let Some(presence) = presence {
+                    write!(f, "user active, source: {source} (presence: {presence})")
+                } else {
+                    write!(f, "user active, source: {source}")
+                }
+            }
         }
     }
 }
@@ -585,6 +629,7 @@ fn check_remote_filter(target: &RemoteTarget, live: &RemoteLiveState) -> Option<
     if target.when_user_active == WhenUserActive::Skip && load.user_active == Some(true) {
         return Some(RemoteFilter::UserActive {
             source: load.user_active_source,
+            presence: load.presence_source.clone(),
         });
     }
     None

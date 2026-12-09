@@ -58,10 +58,10 @@ pub use power::{
     RequestError, Settled, SystemClock, TransitionEnd, UserActivity,
 };
 pub use presence::{
-    read_presence_desk, read_presence_dir, run_presence_helper, write_presence_atomic, DeskReading,
-    IdleSource, InhibitorSource, MonotonicSystemClock, PresenceClock, PresenceDocument,
-    PresenceEvent, PresenceMonitor, PresenceState, SessionState, PRESENCE_HEARTBEAT_INTERVAL,
-    PRESENCE_SCHEMA,
+    read_presence_activity, read_presence_desk, read_presence_dir, run_presence_helper,
+    write_presence_atomic, DeskReading, IdleSource, InhibitorSource, MonotonicSystemClock,
+    PresenceClock, PresenceDocument, PresenceEvent, PresenceMonitor, PresenceState, SessionState,
+    PRESENCE_HEARTBEAT_INTERVAL, PRESENCE_SCHEMA,
 };
 pub use runs::exec::HostEnv;
 pub use runs::{RunError, RunManager};

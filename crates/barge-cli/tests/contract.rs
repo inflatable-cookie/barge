@@ -1081,10 +1081,23 @@ fn every_documented_success_document_matches_its_commands_output() {
         (
             "/v1/state",
             200,
-            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1","load":{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"presence_file"}}"#,
+            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1","load":{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"presence_file","presence_source":"inhibitor"}}"#,
         ),
     ]);
     register_machine(&fixture, port);
+    let status = fixture.json(&["machine", "status", "pc"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(
+        parse_document(&status)["data"]["machine_state"]["load"]["presence_source"],
+        json!("inhibitor")
+    );
+    let human = fixture.run(&["machine", "status", "pc"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("user active (presence: inhibitor)"),
+        "{}",
+        stdout(&human)
+    );
     parse_document(&fixture.json(&["machine", "discover", "--timeout", "0"]));
     parse_document(&fixture.json(&["machine", "list"]));
     let paired = fixture.json(&["machine", "pair", "pc", "--client-name", "MacBook"]);

@@ -93,6 +93,7 @@ impl RemoteStateProbe for DaemonStateProbe {
                         load_per_core: load.load_per_core,
                         user_active: load.user_active,
                         user_active_source: load.user_active_source,
+                        presence_source: load.presence_source,
                     }),
                 },
                 PowerState::Asleep => RemoteLiveState::Asleep,
