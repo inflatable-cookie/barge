@@ -1180,19 +1180,31 @@ mod tests {
             assert!(error.message().contains("would expose"), "{error}");
         };
 
-        build_spec(PrivatePaths::new(
-            state.clone(),
-            vec![temp.child("home/c.sock")],
-        ))
-        .unwrap();
+        let socket_at = |socket: PathBuf| PrivatePaths::new(vec![state.clone()], vec![socket]);
+        build_spec(socket_at(temp.child("home/c.sock"))).unwrap();
         // The socket under each automatic toolchain mount, also by a symlink.
         for dir in [&rustup, &cargo_tool, &linked] {
-            refused(PrivatePaths::new(state.clone(), vec![dir.join("c.sock")]));
+            refused(socket_at(dir.join("c.sock")));
         }
-        // The state directory inside a mount, and a mount inside it.
-        for state in [rustup.clone(), temp.child("home/.cargo")] {
-            refused(PrivatePaths::new(state, Vec::new()));
+        // A private directory inside a mount, and a mount inside it.
+        for tree in [rustup.clone(), temp.child("home/.cargo")] {
+            refused(PrivatePaths::new(vec![tree], Vec::new()));
         }
+
+        // A config kept among Cargo's files is mounted by itself, from inside
+        // the config directory.
+        let config_file = temp.child("home/.cargo/barged.json");
+        fs::write(
+            &config_file,
+            serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "mode": "lan",
+                "state_dir": state,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        refused(crate::Config::load(&config_file).unwrap().private_paths());
     }
 
     #[allow(clippy::too_many_arguments)]

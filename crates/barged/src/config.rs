@@ -653,10 +653,11 @@ impl Config {
 
     /// What no run container may see.
     pub(crate) fn private_paths(&self) -> PrivatePaths {
-        let mut held = vec![self.control_socket()];
-        held.extend(self.config_dir.clone());
-        held.extend(self.key_path());
-        PrivatePaths::new(self.resolved_state_dir(), held)
+        let mut trees = vec![self.resolved_state_dir()];
+        trees.extend(self.config_dir.clone());
+        let mut files = vec![self.control_socket()];
+        files.extend(self.key_path());
+        PrivatePaths::new(trees, files)
     }
 
     pub(crate) fn control_settings(&self) -> Result<ControlSettings> {

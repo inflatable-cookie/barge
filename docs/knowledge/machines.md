@@ -1078,9 +1078,10 @@ the unit settings that create the namespace.
 
 Run containers don't see the socket. A container runs as the daemon's uid, so
 `barged` refuses to build one whose mounts, automatic toolchain mounts and
-`runs.mounts` alike, would include the socket, state directory, config directory
-or key file. Native runs are not kept out; see the
-[trust boundary](#remote-runs).
+`runs.mounts` alike, would include the socket or key file, or would hold or come
+from inside the state or config directory. Keep the config in a directory of its
+own: one in the home directory refuses every mount from home. Native runs are
+not kept out; see the [trust boundary](#remote-runs).
 
 ### Rulings
 

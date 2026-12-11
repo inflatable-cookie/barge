@@ -14,36 +14,30 @@ use crate::Error;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PrivatePaths {
-    /// Nothing inside the state directory is mounted, and nothing holding it.
-    state: Option<PathBuf>,
-    /// Files and directories no mount may carry in.
-    held: Vec<PathBuf>,
+    /// Directories no mount may hold, or come from inside.
+    trees: Vec<PathBuf>,
+    /// Files no mount may carry in.
+    files: Vec<PathBuf>,
 }
 
 impl PrivatePaths {
-    pub(crate) fn new(state: PathBuf, held: Vec<PathBuf>) -> Self {
-        Self {
-            state: Some(state),
-            held,
-        }
+    pub(crate) fn new(trees: Vec<PathBuf>, files: Vec<PathBuf>) -> Self {
+        Self { trees, files }
     }
 
     /// Refuse a container whose mounts would expose a private path.
     pub(crate) fn check(&self, mounts: &[BindMount]) -> Result<(), Error> {
-        let state = self.state.as_deref().map(resolved_path);
-        let held: Vec<PathBuf> = state
-            .iter()
-            .cloned()
-            .chain(self.held.iter().map(|path| resolved_path(path)))
-            .collect();
+        let resolve = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|path| resolved_path(path)).collect()
+        };
+        let (trees, files) = (resolve(&self.trees), resolve(&self.files));
         for mount in mounts {
             let source = resolved_path(&mount.source);
-            let inside_state = state.as_ref().filter(|state| source.starts_with(state));
-            if let Some(private) = held
+            let overlapped = trees
                 .iter()
-                .find(|private| private.starts_with(&source))
-                .or(inside_state)
-            {
+                .find(|tree| tree.starts_with(&source) || source.starts_with(tree));
+            let carried = files.iter().find(|file| file.starts_with(&source));
+            if let Some(private) = overlapped.or(carried) {
                 return Err(refusal(&mount.source, private));
             }
         }
