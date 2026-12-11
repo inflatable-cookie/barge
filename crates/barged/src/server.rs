@@ -991,7 +991,7 @@ impl Daemon {
         if let Some(route) = PairRoute::parse(&path) {
             require_lan_surface(surface)?;
             self.authorize_signed(request)?
-                .authenticate_response(response_mac);
+                .authenticate_response(response_mac)?;
             return self.pair_route(route, method, &path, body);
         }
 
@@ -1013,7 +1013,7 @@ impl Daemon {
 
         let caller = self
             .authorize_caller(request, peer, surface)?
-            .authenticate_response(response_mac);
+            .authenticate_response(response_mac)?;
 
         if path == "/v1/clients" {
             require_lan_surface(surface)?;

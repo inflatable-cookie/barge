@@ -165,7 +165,7 @@ fn prove(
             Some(peer),
             surface,
         )?
-        .authenticate_response(response_mac);
+        .authenticate_response(response_mac)?;
     Ok(Proof::Digest {
         sha256: sha256.to_owned(),
         caller,
@@ -210,7 +210,7 @@ fn receive(
         }
         Proof::Headers => auth
             .authorize_caller(&request, Some(peer), surface)?
-            .authenticate_response(response_mac),
+            .authenticate_response(response_mac)?,
     };
     if path == HAVE_PATH && response_mac.is_some() {
         auth.grant_upload(&caller, peer.ip());

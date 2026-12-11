@@ -75,7 +75,7 @@ impl Daemon {
                 Some(peer),
                 surface,
             )?
-            .authenticate_response(response_mac);
+            .authenticate_response(response_mac)?;
         if !self.runs.is_enabled() {
             return Err(run_refusal(RunError::Disabled));
         }

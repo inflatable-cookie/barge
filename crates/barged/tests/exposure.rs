@@ -378,7 +378,25 @@ fn a_request_signed_too_far_ahead_is_refused_naming_both_clocks() {
         assert!(reply.contains("clock_skew"), "{reply}");
         assert!(reply.contains(&signed_at), "{reply}");
         assert!(reply.contains(&START_S.to_string()), "{reply}");
+        // A client holding a daemon pin shows only a signed refusal.
+        assert!(is_signed(&request, &reply), "{reply}");
     }
+}
+
+/// Whether `reply` is signed as the answer to `request`.
+fn is_signed(request: &str, reply: &str) -> bool {
+    let header = |text: &str, name: &str| {
+        text.split("\r\n")
+            .filter_map(|line| line.split_once(": "))
+            .find(|(found, _)| found.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.to_owned())
+    };
+    let status = reply.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = reply.split_once("\r\n\r\n").unwrap().1;
+    let signature = header(request, auth::SIGNATURE).unwrap();
+    header(reply, auth::RESPONSE_SIGNATURE).is_some_and(|tag| {
+        auth::ResponseMac::new(&KEY, &signature).verify(status, "json/15", body.as_bytes(), &tag)
+    })
 }
 
 #[test]
@@ -390,12 +408,14 @@ fn a_request_refused_for_being_ahead_is_never_taken_later() {
     assert_eq!(server.status(&early), 401);
     assert_eq!(server.status(&older), 401);
     server.set_clock(START_S + 30);
-    assert_eq!(server.status(&early), 401);
-    assert_eq!(server.status(&older), 401);
+    assert_eq!(server.reply(&early), None);
+    // An older client's body is read before it can be turned away.
+    assert_eq!(server.reply(&older), None);
     drop(server);
     let restarted = Server::start(&temp, START_S + 20);
     restarted.set_clock(START_S + 30);
     assert_eq!(restarted.reply(&early), None);
+    assert_eq!(restarted.reply(&older), None);
 }
 
 #[test]

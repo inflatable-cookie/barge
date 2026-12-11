@@ -23,47 +23,64 @@ const MAX_NONCES_PER_CLIENT: usize = 10_000;
 #[derive(Debug)]
 pub(super) struct ReplayGuard {
     started_s: u64,
-    /// The newest timestamp an earlier run could have been sent. None on the
-    /// first run.
+    /// Everything signed up to here is held, whoever signed it: an earlier run
+    /// could have been sent it. None on the first run.
     held_through_s: Option<u64>,
     per_client: usize,
     /// Nonces by client, each with its expiry. Capped per client so that one
     /// client cannot fill the cache for the rest.
     nonces: Mutex<HashMap<String, HashMap<String, u64>>>,
-    /// The newest second recorded for each client before this daemon started.
-    /// Its nonces are forgotten, so nothing up to that second is taken again,
-    /// even if the daemon's clock has since gone back.
-    before_start: HashMap<String, u64>,
-    /// The same, including what has been accepted since; as persisted.
-    latest: Mutex<HashMap<String, u64>>,
+    /// By client, a second up to which nothing more is taken: what was recorded
+    /// before this daemon started, and anything refused since that could
+    /// otherwise be used later.
+    barred: Mutex<HashMap<String, u64>>,
+    marks: Mutex<Marks>,
     state: Arc<DaemonState>,
+}
+
+/// The newest second recorded for each client, as it should be on disk.
+#[derive(Debug)]
+struct Marks {
+    by_client: HashMap<String, u64>,
+    /// The last write failed.
+    unsaved: bool,
 }
 
 impl ReplayGuard {
     /// A guard for a daemon that started at `started_s`, in Unix seconds.
     pub(super) fn open(state: Arc<DaemonState>, started_s: u64) -> Result<Self> {
-        let before_start = state.last_accepted()?;
-        let held_through_s = state
-            .ran_before()
-            .then(|| started_s.saturating_add(CLOCK_AHEAD_S));
+        let record = state.replay_record()?;
+        // Without a record to go by, hold as long as anything refused or
+        // accepted earlier could still be used.
+        let unrecorded = started_s.saturating_add(CLOCK_BEHIND_S);
+        let held_through_s = state.ran_before().then(|| {
+            record.as_ref().map_or(unrecorded, |record| {
+                record
+                    .held_through_s
+                    .clamp(started_s.saturating_add(CLOCK_AHEAD_S), unrecorded)
+            })
+        });
+        let by_client = record.map(|record| record.by_client).unwrap_or_default();
         Ok(Self {
             started_s,
             held_through_s,
             per_client: MAX_NONCES_PER_CLIENT,
             nonces: Mutex::default(),
-            latest: Mutex::new(before_start.clone()),
-            before_start,
+            barred: Mutex::new(by_client.clone()),
+            marks: Mutex::new(Marks {
+                by_client,
+                unsaved: false,
+            }),
             state,
         })
     }
 
-    /// Whether a request signed at `seconds` could have been sent to an
-    /// earlier run of this daemon, whether or not that run saw it.
+    /// Whether a request signed at `seconds` could have been sent to an earlier
+    /// run of this daemon, or is no newer than one already refused.
     pub(super) fn predates_start(&self, client: &str, seconds: u64) -> bool {
         seconds < self.started_s
             || self.held_through_s.is_some_and(|last| seconds <= last)
-            || self
-                .before_start
+            || lock(&self.barred)
                 .get(client)
                 .is_some_and(|last| seconds <= *last)
     }
@@ -85,27 +102,68 @@ impl ReplayGuard {
         seconds: u64,
         now_s: u64,
     ) -> Result<bool> {
-        {
+        let full = {
             let mut clients = lock(&self.nonces);
             let nonces = clients.entry(client.to_owned()).or_default();
             nonces.retain(|_, expiry| *expiry >= now_s);
-            if nonces.len() >= self.per_client || nonces.contains_key(nonce) {
+            if nonces.contains_key(nonce) {
                 return Ok(false);
             }
-            nonces.insert(nonce.to_owned(), seconds.saturating_add(CLOCK_BEHIND_S));
+            let full = nonces.len() >= self.per_client;
+            if !full {
+                nonces.insert(nonce.to_owned(), seconds.saturating_add(CLOCK_BEHIND_S));
+            }
+            full
+        };
+        if full {
+            // Refused now, so it must not be taken once there is room.
+            self.bar(client, seconds, now_s);
+            return Ok(false);
         }
+        self.record(client, seconds, now_s)?;
+        Ok(true)
+    }
+
+    /// Take nothing more from `client` signed at or before `seconds`, here or
+    /// after a restart. This needs no room in the nonce cache.
+    pub(super) fn bar(&self, client: &str, seconds: u64, now_s: u64) {
+        {
+            let mut barred = lock(&self.barred);
+            let last = barred.entry(client.to_owned()).or_default();
+            *last = (*last).max(seconds);
+        }
+        if let Err(error) = self.record(client, seconds, now_s) {
+            eprintln!("barged: cannot record a refused request: {error}");
+        }
+    }
+
+    /// Persist that `client` has been heard at `seconds`. If that cannot be
+    /// written, the record is removed so that the next start holds for longer.
+    fn record(&self, client: &str, seconds: u64, now_s: u64) -> Result<()> {
         // Held across the write, so a request in the same second waits until
         // that second is on disk.
-        let mut latest = lock(&self.latest);
-        if latest.get(client).is_none_or(|last| seconds > *last) {
-            let mut next = latest.clone();
+        let mut marks = lock(&self.marks);
+        if marks
+            .by_client
+            .get(client)
+            .is_none_or(|last| seconds > *last)
+        {
             // Older seconds are outside the clock window anyway.
-            next.retain(|_, last| last.saturating_add(CLOCK_BEHIND_S) >= now_s);
-            next.insert(client.to_owned(), seconds);
-            self.state.save_last_accepted(&next)?;
-            *latest = next;
+            marks
+                .by_client
+                .retain(|_, last| last.saturating_add(CLOCK_BEHIND_S) >= now_s);
+            marks.by_client.insert(client.to_owned(), seconds);
+        } else if !marks.unsaved {
+            return Ok(());
         }
-        Ok(true)
+        let saved = self
+            .state
+            .save_replay_record(self.held_through_s.unwrap_or_default(), &marks.by_client);
+        marks.unsaved = saved.is_err();
+        if saved.is_err() {
+            self.state.discard_replay_record();
+        }
+        saved
     }
 }
 
@@ -142,10 +200,83 @@ mod tests {
         // There is no earlier run to hold for.
         assert!(first.predates_start("mac", 99));
         assert!(!first.predates_start("mac", 100));
-        // Restarted within the same second, having accepted nothing.
+        assert!(first.admit("deck", "a", 100, 100).unwrap());
+        // Restarted within the same second.
         let second = restarted(&temp, 100);
         assert!(second.predates_start("mac", 100 + CLOCK_AHEAD_S));
         assert!(!second.predates_start("mac", 101 + CLOCK_AHEAD_S));
+    }
+
+    #[test]
+    fn a_restart_with_no_record_holds_for_the_whole_window() {
+        let temp = barge::testing::TempDir::new("barged-replay-unrecorded").unwrap();
+        restarted(&temp, 100);
+        let second = restarted(&temp, 200);
+        assert!(second.predates_start("mac", 200 + CLOCK_BEHIND_S));
+        assert!(!second.predates_start("mac", 201 + CLOCK_BEHIND_S));
+        // Restarted again before then, the hold is not cut short.
+        assert!(second.admit("mac", "a", 261, 261).unwrap());
+        let third = restarted(&temp, 210);
+        assert!(third.predates_start("deck", 200 + CLOCK_BEHIND_S));
+        assert!(!third.predates_start("deck", 201 + CLOCK_BEHIND_S));
+    }
+
+    #[test]
+    fn a_request_refused_for_a_full_cache_is_never_taken_later() {
+        let temp = barge::testing::TempDir::new("barged-replay-full").unwrap();
+        let mut first = restarted(&temp, 100);
+        first.per_client = 1;
+        assert!(first.admit("mac", "a", 100, 100).unwrap());
+        assert!(!first.admit("mac", "b", 110, 110).unwrap());
+        // The share is free again, and the refused request still is not taken.
+        assert!(!first.seen("mac", "b", 161));
+        assert!(first.predates_start("mac", 110));
+        assert!(restarted(&temp, 105).predates_start("mac", 110));
+    }
+
+    /// Run `body` while nothing can be written in the state directory, or with
+    /// `locked_only` while only its lock file cannot be opened.
+    fn unwritable(temp: &barge::testing::TempDir, locked_only: bool, body: impl FnOnce()) {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, denied, restored) = if locked_only {
+            (temp.child("state.lock"), 0o000, 0o600)
+        } else {
+            (temp.path().to_path_buf(), 0o500, 0o700)
+        };
+        let set = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(denied);
+        body();
+        set(restored);
+    }
+
+    #[test]
+    fn a_refusal_that_cannot_be_written_discards_the_stale_record() {
+        let temp = barge::testing::TempDir::new("barged-replay-discard").unwrap();
+        let first = restarted(&temp, 100);
+        assert!(first.admit("mac", "a", 100, 100).unwrap());
+        unwritable(&temp, true, || {
+            first.bar("mac", 130, 100);
+            assert!(first.predates_start("mac", 130));
+        });
+        // With no record to trust, the next start holds the whole window.
+        assert!(restarted(&temp, 101).predates_start("mac", 130));
+    }
+
+    #[test]
+    fn nothing_is_taken_until_a_failed_write_succeeds() {
+        let temp = barge::testing::TempDir::new("barged-replay-retry").unwrap();
+        let first = restarted(&temp, 100);
+        assert!(first.admit("mac", "a", 100, 100).unwrap());
+        unwritable(&temp, false, || {
+            first.bar("mac", 130, 100);
+            assert!(first.admit("deck", "b", 101, 101).is_err());
+            assert!(first.admit("deck", "c", 101, 101).is_err());
+        });
+        // The next write carries the refusal with it.
+        assert!(first.admit("deck", "d", 101, 101).unwrap());
+        assert!(restarted(&temp, 102).predates_start("mac", 130));
     }
 
     #[test]

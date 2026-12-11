@@ -63,12 +63,16 @@ struct ClientsDocument {
     clients: Vec<ClientRecord>,
 }
 
+/// What a daemon leaves for the next one to refuse replays by.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplayDocument {
+pub(crate) struct ReplayRecord {
     schema: String,
-    /// By client ID, the newest request timestamp accepted, in Unix seconds.
-    last_accepted: HashMap<String, u64>,
+    /// The writer held every request signed up to this second.
+    pub(crate) held_through_s: u64,
+    /// By client ID, the newest timestamp accepted, or refused while it could
+    /// still be used later, in Unix seconds.
+    pub(crate) by_client: HashMap<String, u64>,
 }
 
 /// Persistent daemon state under `state_dir`.
@@ -156,37 +160,57 @@ impl DaemonState {
         self.ran_before
     }
 
-    /// The newest request timestamp accepted from each client.
-    pub(crate) fn last_accepted(&self) -> Result<HashMap<String, u64>> {
+    /// The last replay record, or `None` when there is none to go by.
+    pub(crate) fn replay_record(&self) -> Result<Option<ReplayRecord>> {
         let _lock = StateLock::acquire(&self.dir)?;
         let path = self.dir.join("replay.json");
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(Error::new(format!("cannot read {}: {e}", path.display())));
             }
         };
-        let document: ReplayDocument = serde_json::from_slice(&bytes)
+        let record: ReplayRecord = serde_json::from_slice(&bytes)
             .map_err(|e| Error::new(format!("cannot parse {}: {e}", path.display())))?;
-        if document.schema != REPLAY_SCHEMA {
+        if record.schema != REPLAY_SCHEMA {
             return Err(Error::new(format!(
                 "{} has schema {}, not {REPLAY_SCHEMA}",
                 path.display(),
-                document.schema
+                record.schema
             )));
         }
-        Ok(document.last_accepted)
+        Ok(Some(record))
     }
 
-    pub(crate) fn save_last_accepted(&self, last_accepted: &HashMap<String, u64>) -> Result<()> {
-        let bytes = serde_json::to_vec(&ReplayDocument {
+    pub(crate) fn save_replay_record(
+        &self,
+        held_through_s: u64,
+        by_client: &HashMap<String, u64>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&ReplayRecord {
             schema: REPLAY_SCHEMA.to_string(),
-            last_accepted: last_accepted.clone(),
+            held_through_s,
+            by_client: by_client.clone(),
         })
-        .map_err(|e| Error::new(format!("cannot encode accepted timestamps: {e}")))?;
+        .map_err(|e| Error::new(format!("cannot encode the replay record: {e}")))?;
         let _lock = StateLock::acquire(&self.dir)?;
         write_atomic(&self.dir.join("replay.json"), &bytes, 0o600)
+    }
+
+    /// Remove a replay record that is out of date, so that the next daemon does
+    /// not trust it. Takes no lock: this is for when writing has failed.
+    pub(crate) fn discard_replay_record(&self) {
+        let path = self.dir.join("replay.json");
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Ok(dir) = File::open(&self.dir) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("barged: cannot remove {}: {e}", path.display()),
+        }
     }
 
     pub fn list_clients(&self) -> Result<Vec<ClientRecord>> {

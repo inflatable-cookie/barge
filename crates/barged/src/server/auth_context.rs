@@ -95,9 +95,11 @@ pub(super) enum HeadCheck {
     Ahead(Refusal, auth::ResponseMac),
 }
 
+/// A caller who proved who they are, and whether to serve them: a refusal
+/// reached after verifying a signature is sent signed, like any answer.
 #[derive(Debug, Clone)]
 pub(super) struct AuthorizedCaller {
-    node: PeerNode,
+    node: std::result::Result<PeerNode, Refusal>,
     response_mac: Option<auth::ResponseMac>,
 }
 
@@ -105,7 +107,7 @@ impl AuthorizedCaller {
     pub(super) fn authenticate_response(
         self,
         response_mac: &mut Option<auth::ResponseMac>,
-    ) -> PeerNode {
+    ) -> std::result::Result<PeerNode, Refusal> {
         *response_mac = self.response_mac;
         self.node
     }
@@ -266,11 +268,12 @@ impl AuthContext {
         let Ok(lan) = self.read_lan_headers(headers) else {
             return HeadCheck::Usable;
         };
-        if self.replay.predates_start(&lan.client.id, lan.seconds) {
-            return HeadCheck::Hold;
-        }
         if !lan.is_ahead() {
-            return HeadCheck::Usable;
+            return if self.replay.predates_start(&lan.client.id, lan.seconds) {
+                HeadCheck::Hold
+            } else {
+                HeadCheck::Usable
+            };
         }
         let sha256 = if content_length == 0 {
             Some(auth::hex(&Sha256::digest(b"")))
@@ -288,17 +291,12 @@ impl AuthContext {
     }
 
     /// Refuse a verified request signed too far ahead. One no more than a
-    /// minute ahead is recorded first, so it cannot be used once the daemon's
-    /// clock gets there, even after a restart. A later one is not: the record
-    /// would outlast the client's corrected clock.
+    /// minute ahead is barred first, so it cannot be used once the daemon's
+    /// clock gets there. A later one is not: the bar would outlast the client's
+    /// corrected clock.
     fn refuse_ahead(&self, lan: &LanHeaders<'_>) -> Refusal {
         if lan.seconds <= lan.now.saturating_add(CLOCK_BEHIND_S) {
-            if let Err(error) = self
-                .replay
-                .admit(&lan.client.id, lan.nonce, lan.seconds, lan.now)
-            {
-                eprintln!("barged: cannot record a refused request: {error}");
-            }
+            self.replay.bar(&lan.client.id, lan.seconds, lan.now);
         }
         let message = format!(
             "clock skew: the client signed this request at {} and the daemon's clock reads {} \
@@ -350,7 +348,8 @@ impl AuthContext {
         headers: &'a [(String, String)],
     ) -> std::result::Result<LanHeaders<'a>, Refusal> {
         let lan = self.read_lan_headers(headers)?;
-        if self.replay.predates_start(&lan.client.id, lan.seconds)
+        // One signed ahead is refused by name whatever else is true of it.
+        if (!lan.is_ahead() && self.replay.predates_start(&lan.client.id, lan.seconds))
             || lan.now > lan.seconds.saturating_add(CLOCK_BEHIND_S)
             || auth::decode(lan.nonce, 16).is_none()
             || auth::decode(lan.signature, 32).is_none()
@@ -410,7 +409,7 @@ impl AuthContext {
     ) -> std::result::Result<AuthorizedCaller, Refusal> {
         let tailnet = || {
             self.authorize(peer).map(|node| AuthorizedCaller {
-                node,
+                node: Ok(node),
                 response_mac: None,
             })
         };
@@ -424,9 +423,9 @@ impl AuthContext {
                 // A tailnet-only listener still requires whois. A valid
                 // paired key also lets it authenticate the response.
                 if headers_have_auth(headers) {
-                    caller.response_mac = self
-                        .authorize_lan_digest(method, url, headers, sha256)?
-                        .response_mac;
+                    let signed = self.authorize_lan_digest(method, url, headers, sha256)?;
+                    caller.response_mac = signed.response_mac;
+                    caller.node = signed.node.and(caller.node);
                 }
                 Ok(caller)
             }
@@ -478,8 +477,12 @@ impl AuthContext {
         if !lan.verifies(method, url, sha256) {
             return Err(refused());
         }
+        let response_mac = Some(auth::ResponseMac::new(&lan.key, lan.signature));
         if lan.is_ahead() {
-            return Err(self.refuse_ahead(&lan));
+            return Ok(AuthorizedCaller {
+                node: Err(self.refuse_ahead(&lan)),
+                response_mac,
+            });
         }
         match self
             .replay
@@ -493,8 +496,8 @@ impl AuthContext {
             }
         }
         Ok(AuthorizedCaller {
-            node: PeerNode::new(lan.client.id, lan.client.name),
-            response_mac: Some(auth::ResponseMac::new(&lan.key, lan.signature)),
+            node: Ok(PeerNode::new(lan.client.id, lan.client.name)),
+            response_mac,
         })
     }
 }

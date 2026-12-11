@@ -277,18 +277,24 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   timestamp, so it holds every paired request signed up to 5 seconds after it
   started, whether or not the earlier run saw it. It also holds anything up to
   the newest timestamp recorded for that client (`replay.json` in its state
-  directory), in case its clock has gone back. A first start has no earlier run
-  and only holds what is older than itself. A held request gets no reply: a
-  client waiting for a machine to wake tries again, but would give up on any
-  HTTP refusal. A client whose clock is slow waits that much longer.
+  directory), in case its clock has gone back. With no record to go by, it holds
+  for 60 seconds instead: on the first start after upgrading from a daemon that
+  kept none, or after one that could not write its record and removed it. While
+  the record cannot be written, no paired request is accepted. A first start has
+  no earlier run and only holds what is older than itself. A held request gets
+  no reply: a client waiting for a machine to wake tries again, but would give
+  up on any HTTP refusal. A client whose clock is slow waits that much longer.
 - The bound on fast clocks is 5 seconds because it is also how long a restart
   holds clients. At 60 seconds the hold alone would outlast the 60 seconds a
   client waits for a wake by default. The Barge machines are expected to keep
   NTP time. A request signed further ahead is refused `401 clock_skew`, naming
-  both clocks, and `barge machine status` shows that refusal. If it is no more
-  than 60 seconds ahead it is also recorded, so it cannot be used later. A
-  captured request that never reached the daemon can still be used when its
-  time comes, which takes a client with a wrong clock.
+  both clocks, and `barge machine status` shows that refusal.
+- A refused request must not work later. After a `clock_skew` refusal of one no
+  more than 60 seconds ahead, or a refusal because the client's nonce cache is
+  full, the daemon takes nothing more from that client signed at or before it,
+  and records that. This covers requests whose signature it checked. A captured
+  one it never received, or turned away unread, can still be used while its
+  timestamp is in the window.
 - After verifying a paired request, the daemon signs its HTTP response with
   the same client key. `x-barge-response-signature` advertises support and
   carries the lowercase hex HMAC-SHA256 tag. The signed bytes are
