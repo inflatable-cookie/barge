@@ -1,8 +1,8 @@
 //! Attach and detach only disk-image devices reported by macOS as RAM.
 //!
 //! A new volume is formatted with `newfs_apfs` as the calling user, mounted,
-//! then unmounted and mounted again with ownership enforced before Barge
-//! marks it. File ownership and modes then apply, as on any other local
+//! given an FSEvents opt-out, then remounted with ownership enforced before
+//! Barge marks it. File ownership and modes then apply, as on any other local
 //! volume. `diskutil eraseVolume` cannot do this: it formats through the
 //! disk-arbitration daemon, so the volume root belongs to root and an
 //! owners-enforced mount is unusable without a root `chown`.
@@ -48,13 +48,17 @@ pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
         let gid = crate::os::effective_gid().to_string();
         command(NEWFS_APFS, &["-v", label, "-U", &uid, "-G", &gid, device])?;
         command(DISKUTIL, &["mountDisk", device])?;
+        // Keep the checked mount open until the marker has been written.
+        let root = crate::os::open_directory(mount)
+            .map_err(|error| Error::io("cannot open new RAM volume", mount, &error))?;
         if disk_at(mount)?.as_deref() != Some(device) {
             return Err(Error::refused(format!(
                 "new RAM disk {device} did not mount at {}",
                 mount.display()
             )));
         }
-        remount_with_owners(mount)?;
+        let node = volume_device_node(mount)?;
+        crate::ram::remount_without_fsevents(mount, root, || remount_with_owners(&node))?;
         if disk_at(mount)?.as_deref() != Some(device) {
             return Err(Error::refused(format!(
                 "new RAM disk {device} did not remount at {}",
@@ -91,10 +95,9 @@ pub(in crate::os) fn create(mount: &Path, size: u64, id: &str) -> Result<()> {
 /// `diskutil mount` needs the volume's device node: an unmounted volume has
 /// no mount point to name. Ownership needs no privilege here, unlike
 /// `diskutil enableOwnership`, which needs root.
-fn remount_with_owners(mount: &Path) -> Result<()> {
-    let node = volume_device_node(mount)?;
-    command(DISKUTIL, &["unmount", &node])?;
-    command(DISKUTIL, &["mount", "-mountOptions", "owners", &node])?;
+fn remount_with_owners(node: &str) -> Result<()> {
+    command(DISKUTIL, &["unmount", node])?;
+    command(DISKUTIL, &["mount", "-mountOptions", "owners", node])?;
     Ok(())
 }
 
@@ -264,6 +267,7 @@ mod tests {
         };
         // 64 MiB: the smallest size APFS formats without complaint.
         create(&mount, 64 * 1024 * 1024, "BARGE-TEST-OWNERS").expect("create a small RAM disk");
+        assert_eq!(std::fs::read(mount.join(".fseventsd/no_log")).unwrap(), b"");
         assert!(
             owners_enforced(&mount),
             "new RAM disk at {} must enforce ownership, not noowners",

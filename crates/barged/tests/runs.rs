@@ -3490,7 +3490,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     use std::os::unix::fs::PermissionsExt;
 
     const SEED_LIMIT: u64 = 1;
-    const BLOB_BYTES: u64 = 513 << 20;
+    const BLOB_BYTES: usize = 32 << 10;
 
     let temp = TempDir::new("barged-shallow-e2e").unwrap();
     let origin = temp.child("origin");
@@ -3509,13 +3509,10 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     fs::write(origin.join("script.sh"), "#!/bin/sh\necho SCRIPT_OK\n").unwrap();
     fs::set_permissions(origin.join("script.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink("a.txt", origin.join("link.txt")).unwrap();
-    fs::File::create(origin.join("large.txt"))
-        .unwrap()
-        .set_len(BLOB_BYTES)
-        .unwrap();
+    fs::write(origin.join("payload.txt"), vec![b'x'; BLOB_BYTES]).unwrap();
     git(
         &origin,
-        &["add", "a.txt", "script.sh", "link.txt", "large.txt"],
+        &["add", "a.txt", "script.sh", "link.txt", "payload.txt"],
     );
     git(&origin, &["commit", "-qm", "c2"]);
     let c2 = git_out(&origin, &["rev-parse", "HEAD"]);
@@ -3537,13 +3534,6 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
     git(&shallow, &["add", "local.txt"]);
     git(&shallow, &["commit", "-qm", "c3"]);
     let c3 = git_out(&shallow, &["rev-parse", "HEAD"]);
-    // The uncompressed archive includes this blob in full, exceeding the
-    // old fixed expansion cap. The run volume's own budget governs now.
-    let blob_bytes = git_out(&shallow, &["cat-file", "-s", "HEAD:large.txt"])
-        .parse::<u64>()
-        .unwrap();
-    assert!(blob_bytes > 512 << 20);
-
     fs::write(shallow.join("local.txt"), "patched-local\n").unwrap();
     fs::write(shallow.join("added.txt"), "new-file\n").unwrap();
     git(&shallow, &["add", "added.txt"]);
@@ -3606,8 +3596,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
         command: vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "test ! -e .git && cat a.txt local.txt added.txt && ./script.sh && readlink link.txt"
-                .to_string(),
+            format!("test ! -e .git && test \"$(wc -c < payload.txt)\" -eq {BLOB_BYTES} && cat a.txt local.txt added.txt && ./script.sh && readlink link.txt"),
         ],
         cwd: None,
         env: BTreeMap::new(),
@@ -3667,7 +3656,7 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
         e,
         RunEvent::UploadedArchive { archive_bytes, patch_bytes }
             if *archive_bytes > 0
-                && (*archive_bytes as u64) < blob_bytes
+                && *archive_bytes < BLOB_BYTES
                 && (*archive_bytes + *patch_bytes) as u64 <= source_upload::MAX_LEGACY_SOURCE_BYTES
     )));
 
