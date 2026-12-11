@@ -989,11 +989,13 @@ pub struct AreaStatus {
 }
 
 /// The area lock: pinning, unpinning, eviction and the trash sweep take it, so a
-/// pin cannot land between an eviction's pin recheck and its rename.
+/// pin cannot land between an eviction's pin recheck and its rename. Dropping
+/// it unlocks explicitly, so a fork inherited descriptor cannot keep it past
+/// the release; see [`LockHold`](crate::os::LockHold).
 #[derive(Debug)]
 pub(crate) struct AreaLock {
-    /// Held only for the lock its descriptor carries, so it is never read.
-    _file: File,
+    /// Held only for the lock it carries, so it is never read.
+    _hold: crate::os::LockHold,
 }
 
 impl AreaLock {
@@ -1001,7 +1003,9 @@ impl AreaLock {
         let path = directory.join(BARGE_DIR).join(AREA_LOCK);
         let file = crate::os::open_lock(&path, "cannot open the area lock")?;
         crate::os::flock(&file, Mode::Exclusive, true)?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _hold: crate::os::LockHold::new(file),
+        })
     }
 
     /// Take the area lock without waiting. `None` means another holder has it
@@ -1011,7 +1015,9 @@ impl AreaLock {
         let path = directory.join(BARGE_DIR).join(AREA_LOCK);
         let file = crate::os::open_lock(&path, "cannot open the area lock")?;
         if crate::os::flock(&file, Mode::Exclusive, false)? {
-            Ok(Some(Self { _file: file }))
+            Ok(Some(Self {
+                _hold: crate::os::LockHold::new(file),
+            }))
         } else {
             Ok(None)
         }
@@ -1025,7 +1031,9 @@ impl AreaLock {
         loop {
             let file = crate::os::open_lock(&path, "cannot open the area lock")?;
             if crate::os::flock(&file, Mode::Exclusive, false)? {
-                return Ok(Some(Self { _file: file }));
+                return Ok(Some(Self {
+                    _hold: crate::os::LockHold::new(file),
+                }));
             }
             if started.elapsed() >= wait {
                 return Ok(None);

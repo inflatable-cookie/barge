@@ -140,7 +140,9 @@ impl StateDir {
     pub(crate) fn try_lock(&self) -> Result<Option<StateLock>> {
         let file = StateLock::open(&self.root)?;
         let acquired = crate::os::flock(&file, Mode::Exclusive, false)?;
-        Ok(acquired.then_some(StateLock { _file: file }))
+        Ok(acquired.then_some(StateLock {
+            _hold: crate::os::LockHold::new(file),
+        }))
     }
 
     /// Try the maintenance lock without waiting for another run.
@@ -150,7 +152,9 @@ impl StateDir {
             "cannot open the maintenance lock",
         )?;
         let acquired = crate::os::flock(&file, Mode::Exclusive, false)?;
-        Ok(acquired.then_some(StateLock { _file: file }))
+        Ok(acquired.then_some(StateLock {
+            _hold: crate::os::LockHold::new(file),
+        }))
     }
 
     /// Whether another process currently holds the maintenance lock. Opens the
@@ -318,7 +322,9 @@ impl StateDir {
         let file = File::open(&path)
             .map_err(|error| Error::io("cannot open the state lock", &path, &error))?;
         crate::os::flock(&file, Mode::Shared, true)?;
-        Ok(StateLock { _file: file })
+        Ok(StateLock {
+            _hold: crate::os::LockHold::new(file),
+        })
     }
 
     /// Read `volumes.json`. A missing file is an empty account.
@@ -509,19 +515,23 @@ struct VolumesDocument {
     extra: crate::Extra,
 }
 
-/// The held account state lock. Dropping it releases the lock.
+/// The held account state lock (also the maintenance lock). Dropping it
+/// releases the lock explicitly, so a descriptor a parallel thread's fork
+/// inherited cannot keep it past the release; see [`LockHold`](crate::os::LockHold).
 #[derive(Debug)]
 pub(crate) struct StateLock {
-    /// Held only for the lock its descriptor carries; dropping it releases the
-    /// lock, so the value is never read.
-    _file: File,
+    /// Held only for the lock it carries; dropping it releases the lock, so
+    /// the value is never read.
+    _hold: crate::os::LockHold,
 }
 
 impl StateLock {
     fn acquire(root: &Path) -> Result<Self> {
         let file = Self::open(root)?;
         crate::os::flock(&file, Mode::Exclusive, true)?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _hold: crate::os::LockHold::new(file),
+        })
     }
 
     fn open(root: &Path) -> Result<File> {

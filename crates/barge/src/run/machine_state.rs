@@ -154,13 +154,13 @@ impl MachineState {
 }
 
 impl LeaseRecord {
-    pub(super) fn take_hold(&self, state: &Path) -> Result<File> {
+    pub(super) fn take_hold(&self, state: &Path) -> Result<os::LockHold> {
         let dir = state.join("machine-lease-holds");
         fs::create_dir_all(&dir).map_err(|error| Error::io("cannot create", &dir, &error))?;
         let path = hold_path(state, &self.id);
         let file = os::open_lock(&path, "cannot open the machine lease hold")?;
         os::flock(&file, Mode::Shared, true)?;
-        Ok(file)
+        Ok(os::LockHold::new(file))
     }
 
     pub(super) fn is_held(&self, state: &Path) -> Result<bool> {
@@ -179,4 +179,34 @@ pub(super) fn remove_hold(state: &Path, id: &str) {
 
 fn hold_path(state: &Path, id: &str) -> PathBuf {
     state.join("machine-lease-holds").join(format!("{id}.lock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn dropping_the_hold_releases_it_despite_a_duplicate_descriptor() {
+        let state = TempDir::new("machine-lease-drop").unwrap();
+        let record = LeaseRecord {
+            id: root::mint_id().unwrap(),
+            owner: RunOwner::Checkout(state.path().to_path_buf()),
+            checkout_location: None,
+            display: false,
+            cwd: None,
+            extra: crate::Extra::new(),
+        };
+        let hold = record.take_hold(state.path()).unwrap();
+        // A child that another thread spawns keeps a copy of every descriptor
+        // open at its fork until it execs; a duplicate here is the same.
+        let inherited = hold.file().try_clone().unwrap();
+        assert!(record.is_held(state.path()).unwrap());
+        drop(hold);
+        assert!(
+            !record.is_held(state.path()).unwrap(),
+            "a duplicate descriptor kept the machine lease hold after drop"
+        );
+        drop(inherited);
+    }
 }
