@@ -79,6 +79,42 @@ impl Clock for SteppingClock {
     }
 }
 
+#[derive(Debug)]
+struct ControlledMonotonicClock {
+    unix_ms: AtomicU64,
+    origin: Instant,
+    elapsed_ms: AtomicU64,
+}
+
+impl ControlledMonotonicClock {
+    fn new(unix_ms: u64) -> Self {
+        Self {
+            unix_ms: AtomicU64::new(unix_ms),
+            origin: Instant::now(),
+            elapsed_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn advance_monotonic(&self, by: Duration) {
+        let by_ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.elapsed_ms.fetch_add(by_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ControlledMonotonicClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.unix_ms.load(Ordering::SeqCst)
+    }
+
+    fn now_monotonic(&self) -> Instant {
+        self.origin + Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+    }
+
+    fn uses_realtime_monotonic(&self) -> bool {
+        false
+    }
+}
+
 #[test]
 fn maintain_sweeps_expired_scratch_reaps_trash_respects_holds_and_pins_and_is_idempotent() {
     let temp = TempDir::new("maintain-core").unwrap();
@@ -1136,8 +1172,8 @@ fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    let clock = Arc::new(ManualClock::new(1_000_000));
-    let barge = Barge::open_with(&state, os, clock).unwrap();
+    let clock = Arc::new(ControlledMonotonicClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
     barge
         .register_volume(VolumeRegistration::new("Stash", &mount))
         .unwrap();
@@ -1150,10 +1186,13 @@ fn maintain_watchdog_records_incomplete_run_and_releases_lock() {
     let trashed = trash_dir.join(format!("entry-{}", root.folder));
     fs::rename(&root.path, &trashed).unwrap();
 
-    // Stall the pass with the maintenance lock held until the watchdog records
-    // the incomplete run. No real I/O stalls: the probe polls the state file.
+    // Stall the pass with the maintenance lock held, advance monotonic time past
+    // budget + grace once the pass is actually inside the probe, and wait for
+    // the watchdog to record the incomplete run.
     let state_file = state.join("maintain.json");
+    let probe_clock = clock.clone();
     barge::testing::set_maintain_probe(Some(Box::new(move || {
+        probe_clock.advance_monotonic(Duration::from_millis(300));
         let started = std::time::Instant::now();
         loop {
             let body = fs::read_to_string(&state_file).unwrap_or_default();
@@ -1300,8 +1339,8 @@ fn maintain_watchdog_covers_finalization() {
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    let clock = Arc::new(ManualClock::new(1_000_000));
-    let barge = Barge::open_with(&state, os, clock).unwrap();
+    let clock = Arc::new(ControlledMonotonicClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
     barge
         .register_volume(VolumeRegistration::new("Stash", &mount))
         .unwrap();
@@ -1313,11 +1352,14 @@ fn maintain_watchdog_covers_finalization() {
     let trashed = trash_dir.join(format!("entry-{}", root.folder));
     fs::rename(&root.path, &trashed).unwrap();
 
-    // Stall finalization (after the pass, before the result is recorded)
-    // until the watchdog fires. The pass reaps the entry first, so the
-    // rewrite must preserve an incomplete run with exact totals.
+    // Stall finalization (after the pass, before the result is recorded),
+    // advance monotonic time past budget + grace, and wait until the watchdog
+    // fires. The pass reaps the entry first, so the rewrite must preserve an
+    // incomplete run with exact totals.
     let state_file = state.join("maintain.json");
+    let probe_clock = clock.clone();
     barge::testing::set_maintain_finalize_probe(Some(Box::new(move || {
+        probe_clock.advance_monotonic(Duration::from_secs(6));
         let started = std::time::Instant::now();
         loop {
             let body = fs::read_to_string(&state_file).unwrap_or_default();

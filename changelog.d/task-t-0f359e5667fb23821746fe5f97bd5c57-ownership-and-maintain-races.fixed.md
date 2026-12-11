@@ -1,0 +1,1 @@
+Fixed `barged` Linux `/proc` process-group inspection to treat vanished (`ESRCH`) and exiting (`pgrp = -1`) processes as gone rather than errors, and fixed `barge::maintain` so an in-flight live-state rename never overwrites the watchdog's incomplete run record.

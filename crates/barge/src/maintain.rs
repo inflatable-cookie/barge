@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -532,8 +532,7 @@ pub(crate) fn maintain(
     let watchdog_deadline = deadline + options.watchdog_grace;
 
     let progress = Arc::new(WatchdogProgress::default());
-    let expired = Arc::new(AtomicBool::new(false));
-    let finished = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(WatchdogGate::default());
     // Start the watchdog while holding the lock, before publishing or starting
     // the pass. If thread creation fails, dropping the lock leaves no live run.
     let mut watchdog = if options.dry_run {
@@ -550,8 +549,7 @@ pub(crate) fn maintain(
             straggler_mode: config.straggler_mode,
             straggler_grace_s: config.straggler_grace_s,
             progress: progress.clone(),
-            expired: expired.clone(),
-            finished: finished.clone(),
+            gate: gate.clone(),
             budget: options.budget,
             grace: options.watchdog_grace,
             exit: options.watchdog_exit,
@@ -565,23 +563,40 @@ pub(crate) fn maintain(
         Some(WatchdogHandle {
             handle,
             done: done_tx,
-            finished: finished.clone(),
+            gate: gate.clone(),
         })
     };
     // Mark the run as live only once the lock is held, so a competing
     // invocation that loses the race never publishes a marker. Cleared when
     // the run records its result; the atomic publish keeps the previous
-    // record intact if this write fails.
+    // record intact if this write fails and skips rename if the watchdog
+    // already published an incomplete record.
     if !options.dry_run {
-        if let Err(error) = core.state.write_maintain_state(&MaintainState {
+        let live_state = MaintainState {
             schema: MAINTAIN_STATE_SCHEMA.to_string(),
             last_run: previous.and_then(|state| state.last_run),
             cursor: resume_cursor.clone(),
             running_since_unix_ms: Some(started_unix_ms),
             extra: state_extra.clone(),
-        }) {
+        };
+        let wrote = match core
+            .state
+            .write_maintain_state_with(&live_state, |temp, dest| gate.publish_if_live(temp, dest))
+        {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                stop_watchdog(watchdog.take());
+                clear_test_probes();
+                if gate.is_expired() {
+                    return Err(budget_refused(options.budget, options.watchdog_grace));
+                }
+                return Err(error);
+            }
+        };
+        if !wrote || gate.is_expired() {
             stop_watchdog(watchdog.take());
-            return Err(error);
+            clear_test_probes();
+            return Err(budget_refused(options.budget, options.watchdog_grace));
         }
     }
 
@@ -591,8 +606,7 @@ pub(crate) fn maintain(
     let usage_share = options.budget / 5;
     let usage_deadline = monotonic_start + usage_share;
     let usage_started = core.clock.now_monotonic();
-    let usage_skipped =
-        !options.dry_run && (expired.load(Ordering::SeqCst) || usage_started >= usage_deadline);
+    let usage_skipped = !options.dry_run && (gate.is_expired() || usage_started >= usage_deadline);
     let usage_result = if options.dry_run || usage_skipped {
         if !options.dry_run {
             progress.skip_usage();
@@ -611,6 +625,11 @@ pub(crate) fn maintain(
         progress.finish_usage(duration_ms);
         Some(duration_ms)
     };
+    if gate.is_expired() {
+        stop_watchdog(watchdog.take());
+        clear_test_probes();
+        return Err(budget_refused(options.budget, options.watchdog_grace));
+    }
 
     let mut pass = MaintainPass {
         bounded: BoundedSweep::new(deadline, &*core.clock, progress.clone()),
@@ -626,8 +645,9 @@ pub(crate) fn maintain(
         // Usage errors do not hide the sweep result.
         record_error(error, usage_error);
     }
-    if expired.load(Ordering::SeqCst) {
+    if gate.is_expired() {
         stop_watchdog(watchdog.take());
+        clear_test_probes();
         return Err(budget_refused(options.budget, options.watchdog_grace));
     }
     let finished_unix_ms = core.clock.now_unix_ms();
@@ -672,8 +692,9 @@ pub(crate) fn maintain(
         }
     };
     // If the watchdog fired during the pass, its incomplete record stands.
-    if expired.load(Ordering::SeqCst) {
+    if gate.is_expired() {
         stop_watchdog(watchdog.take());
+        clear_test_probes();
         return Err(budget_refused(options.budget, options.watchdog_grace));
     }
     #[cfg(any(test, feature = "testing"))]
@@ -710,19 +731,32 @@ pub(crate) fn maintain(
         config.straggler_grace_s > 0 && (cursor.is_some() || fatal || pass.straggler_scan_error);
 
     if !options.dry_run {
-        if let Err(error) = core.state.write_maintain_state(&persist(
-            complete,
-            error_string(&outcome_error),
-            false,
-            cursor.clone(),
-            straggler_scan_incomplete,
-        )) {
+        if let Err(error) = core.state.write_maintain_state_with(
+            &persist(
+                complete,
+                error_string(&outcome_error),
+                false,
+                cursor.clone(),
+                straggler_scan_incomplete,
+            ),
+            |temp, dest| gate.publish_if_live(temp, dest),
+        ) {
             stop_watchdog(watchdog.take());
+            if gate.is_expired() {
+                let _ = core.state.write_maintain_state(&persist(
+                    false,
+                    error_string(&outcome_error),
+                    true,
+                    cursor,
+                    straggler_scan_incomplete,
+                ));
+                return Err(budget_refused(options.budget, options.watchdog_grace));
+            }
             return Err(error);
         }
     }
     stop_watchdog(watchdog.take());
-    if expired.load(Ordering::SeqCst) {
+    if gate.is_expired() {
         // The watchdog fired during finalization and recorded its own
         // incomplete run; rewrite it with this pass's exact totals so the
         // record is accurate regardless of write ordering.
@@ -764,18 +798,72 @@ fn error_string(error: &Option<Error>) -> Option<String> {
     error.as_ref().map(ToString::to_string)
 }
 
+/// Coordinates `maintain.json` publication between the main pass and its
+/// watchdog so an already-fired watchdog record is never overwritten by an
+/// in-flight rename from the pass, without holding any lock across `sync_all`.
+#[derive(Default)]
+struct WatchdogGate {
+    lock: Mutex<()>,
+    expired: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl WatchdogGate {
+    fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    fn mark_finished(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_expired(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.expired.store(true, Ordering::SeqCst);
+    }
+
+    fn publish_if_live(&self, temp: &Path, dest: &Path) -> std::io::Result<bool> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_expired() {
+            return Ok(false);
+        }
+        fs::rename(temp, dest).map(|()| true)
+    }
+
+    /// Commit an already-fired watchdog record unconditionally so marking
+    /// `finished` during the watchdog's `sync_all` never suppresses expiry.
+    fn publish_from_watchdog(&self, temp: &Path, dest: &Path) -> std::io::Result<bool> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        fs::rename(temp, dest)?;
+        self.expired.store(true, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+fn clear_test_probes() {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let _ = crate::testing::take_maintain_probe();
+        let _ = crate::testing::take_maintain_finalize_probe();
+    }
+}
+
 /// The live watchdog thread. Stopping it marks the pass finished, wakes the
 /// thread and waits for it, so no maintain returns while its watchdog can
 /// still fire.
 struct WatchdogHandle {
     handle: std::thread::JoinHandle<()>,
     done: mpsc::Sender<()>,
-    finished: Arc<AtomicBool>,
+    gate: Arc<WatchdogGate>,
 }
 
 impl WatchdogHandle {
     fn stop(self) {
-        self.finished.store(true, Ordering::SeqCst);
+        self.gate.mark_finished();
         let _ = self.done.send(());
         let _ = self.handle.join();
     }
@@ -805,25 +893,41 @@ struct Watchdog {
     straggler_mode: StragglerMode,
     straggler_grace_s: u64,
     progress: Arc<WatchdogProgress>,
-    expired: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
+    gate: Arc<WatchdogGate>,
     budget: Duration,
     grace: Duration,
     exit: bool,
 }
 
 impl Watchdog {
+    fn wait_for_deadline(&self, done: &mpsc::Receiver<()>) -> bool {
+        const INJECTED_CLOCK_POLL: Duration = Duration::from_millis(5);
+        loop {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(self.clock.now_monotonic());
+            if remaining.is_zero() {
+                return false;
+            }
+            let wait = if self.clock.uses_realtime_monotonic() {
+                remaining
+            } else {
+                remaining.min(INJECTED_CLOCK_POLL)
+            };
+            match done.recv_timeout(wait) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.clock.uses_realtime_monotonic() => {
+                    return false
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
     fn run(self, done: mpsc::Receiver<()>) {
-        let remaining = self
-            .deadline
-            .saturating_duration_since(self.clock.now_monotonic());
-        if done.recv_timeout(remaining).is_ok() {
+        if self.wait_for_deadline(&done) || self.gate.is_finished() {
             return;
         }
-        if self.finished.load(Ordering::SeqCst) {
-            return;
-        }
-        self.expired.store(true, Ordering::SeqCst);
         let finished_unix_ms = self.clock.now_unix_ms();
         let (reclaimed_bytes, reclaimed_entries, kept_entries) = self.progress.snapshot();
         let (usage_duration_ms, usage_skipped) = self.progress.usage_snapshot();
@@ -853,8 +957,16 @@ impl Watchdog {
             running_since_unix_ms: None,
             extra: self.state_extra,
         };
-        let _ = self.state.write_maintain_state(&record);
-        if self.finished.load(Ordering::SeqCst) {
+        if self
+            .state
+            .write_maintain_state_with(&record, |temp, dest| {
+                self.gate.publish_from_watchdog(temp, dest)
+            })
+            .is_err()
+        {
+            self.gate.mark_expired();
+        }
+        if self.gate.is_finished() {
             return;
         }
         if self.exit {
@@ -2162,5 +2274,92 @@ mod tests {
         assert!(!resume_straggler_trash(&parent, &mut resumed).unwrap());
         assert!(!trash_path.exists());
         assert!(resumed.reclaimed_bytes() > 0);
+    }
+
+    #[test]
+    fn live_state_rename_after_watchdog_expiry_does_not_overwrite_incomplete_run() {
+        let temp = crate::testing::TempDir::new("maintain-watchdog-live-race").unwrap();
+        let mount = temp.folder("stash").unwrap();
+        let state = temp.folder("state").unwrap();
+
+        let os = Arc::new(crate::os::FakeOs::with_volume(
+            &mount,
+            "DEADBEEF-1111-2222-3333-111111111111",
+            20 << 30,
+        ));
+        let clock = Arc::new(crate::ManualClock::new(1_000_000));
+        let barge = Barge::open_with(&state, os, clock).unwrap();
+        barge
+            .register_volume(crate::VolumeRegistration::new("Stash", &mount))
+            .unwrap();
+
+        // Pause the main pass immediately before renaming the live marker so the
+        // watchdog fires and records its incomplete run first.
+        let state_file = state.join("maintain.json");
+        crate::state::set_before_rename(Some(Box::new(move || {
+            let started = Instant::now();
+            loop {
+                let body = fs::read_to_string(&state_file).unwrap_or_default();
+                if body.contains("\"budget_exceeded\": true") {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "watchdog did not record before live rename resumed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+
+        // Install a pass probe too so we verify early budget exit clears it.
+        crate::testing::set_maintain_probe(Some(Box::new(|| {
+            panic!("pass probe should not run after watchdog already fired");
+        })));
+
+        let err = barge
+            .maintain(
+                MaintainOptions::new()
+                    .budget(Duration::from_millis(20))
+                    .watchdog_grace(Duration::from_millis(20))
+                    .watchdog_exit(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Refused);
+        assert!(err.to_string().contains("time budget"), "{err}");
+
+        let recorded = barge.last_maintain().unwrap().unwrap();
+        assert!(!recorded.complete);
+        assert!(recorded.budget_exceeded);
+        assert!(barge
+            .maintain_state()
+            .unwrap()
+            .unwrap()
+            .running_since_unix_ms
+            .is_none());
+        assert!(!barge.maintain_locked().unwrap());
+
+        // Subsequent maintain runs cleanly with no leftover probe or lock.
+        let report = barge.maintain(MaintainOptions::new()).unwrap();
+        assert!(report.complete);
+    }
+
+    #[test]
+    fn watchdog_gate_publishes_fired_record_even_after_finished_is_marked() {
+        let temp = crate::testing::TempDir::new("watchdog-gate-finished").unwrap();
+        let dest = temp.child("maintain.json");
+        let watchdog_tmp = temp.child("watchdog.tmp");
+        let late_tmp = temp.child("late.tmp");
+        fs::write(&dest, b"complete").unwrap();
+        fs::write(&watchdog_tmp, b"budget_exceeded").unwrap();
+        fs::write(&late_tmp, b"should_not_overwrite").unwrap();
+
+        let gate = WatchdogGate::default();
+        gate.mark_finished();
+
+        assert!(gate.publish_from_watchdog(&watchdog_tmp, &dest).unwrap());
+        assert!(gate.is_expired());
+        assert_eq!(fs::read(&dest).unwrap(), b"budget_exceeded");
+        assert!(!gate.publish_if_live(&late_tmp, &dest).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"budget_exceeded");
     }
 }

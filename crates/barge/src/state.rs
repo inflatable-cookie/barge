@@ -194,6 +194,19 @@ impl StateDir {
 
     /// Publish `maintain.json` by atomic rename.
     pub(crate) fn write_maintain_state(&self, state: &MaintainState) -> Result<()> {
+        let _ = self.write_maintain_state_with(state, |temporary, path| {
+            fs::rename(temporary, path).map(|()| true)
+        })?;
+        Ok(())
+    }
+
+    /// Publish `maintain.json` through a caller-supplied atomic commit step.
+    /// Returning `Ok(false)` cancels publication and removes the staging file.
+    pub(crate) fn write_maintain_state_with(
+        &self,
+        state: &MaintainState,
+        commit: impl FnOnce(&Path, &Path) -> std::io::Result<bool>,
+    ) -> Result<bool> {
         if state.schema != MAINTAIN_STATE_SCHEMA {
             return Err(Error::unknown_state(format!(
                 "refusing to publish maintain schema {}, not {MAINTAIN_STATE_SCHEMA}",
@@ -203,7 +216,7 @@ impl StateDir {
         let bytes = serde_json::to_vec_pretty(state).map_err(|source| {
             Error::unknown_state(format!("cannot encode maintain state: {source}"))
         })?;
-        publish(&self.maintain_path(), &bytes)
+        publish_with_commit(&self.maintain_path(), &bytes, true, commit)
     }
 
     /// Read `maintain-config.json`. Missing file returns defaults.
@@ -528,6 +541,18 @@ pub(crate) fn publish_advisory(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn publish_with_durability(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
+    let _ = publish_with_commit(path, bytes, durable, |temporary, path| {
+        fs::rename(temporary, path).map(|()| true)
+    })?;
+    Ok(())
+}
+
+fn publish_with_commit(
+    path: &Path,
+    bytes: &[u8],
+    durable: bool,
+    commit: impl FnOnce(&Path, &Path) -> std::io::Result<bool>,
+) -> Result<bool> {
     let directory = path.parent().ok_or_else(|| {
         Error::unknown_state(format!("{} has no parent directory", path.display()))
     })?;
@@ -558,9 +583,16 @@ fn publish_with_durability(path: &Path, bytes: &[u8], durable: bool) -> Result<(
             callback();
         }
     });
-    if let Err(source) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(Error::io("cannot publish", path, &source));
+    match commit(&temporary, path) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_file(&temporary);
+            return Ok(false);
+        }
+        Err(source) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(Error::io("cannot publish", path, &source));
+        }
     }
     // Best effort: make the rename durable without making it a failure.
     if durable {
@@ -570,13 +602,18 @@ fn publish_with_durability(path: &Path, bytes: &[u8], durable: bool) -> Result<(
             SYNC_COUNTS.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
 thread_local! {
     static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static SYNC_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_rename(hook: Option<Box<dyn FnOnce()>>) {
+    BEFORE_RENAME.with(|slot| *slot.borrow_mut() = hook);
 }
 
 fn unique_suffix() -> String {
