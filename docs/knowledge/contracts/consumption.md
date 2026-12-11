@@ -180,7 +180,7 @@ status overview; the existing machine-list array keeps its established shape.
 | `barge.bind-plan/2` | `plan: link-plan` | bind plan |
 | `barge.binding/1` | `action: string`, `binding: binding-record`, `previous_identity?: entry-identity?` | bind apply, bind adopt, bind undo |
 | `barge.move/1` | `report: move-report` | move apply |
-| `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]` | doctor |
+| `barge.doctor/1` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `straggler_areas: [area-stragglers]`, `unscanned_areas: [unscanned-area]` | doctor |
 | `barge.init/1` | `retired: bool`, `notice: string`, `path: string`, `removed_file: bool`, `removed_exclude: bool`, `removed_binding: bool`, `stale: bool`, `warnings: [string]` | init, init --remove |
 | `barge.init-check/1` | `path: string`, `stale: bool`, `local_file_present: bool`, `exclude_present: bool`, `binding_present: bool`, `committed_pointer_present: bool`, `warnings: [string]` | init --check |
 | `barge.machine-discover/1` | `discovered: [discovered-machine]` | machine discover |
@@ -401,6 +401,8 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `root` | `id: string`, `label: string`, `path: string`, `folder: string`, `created_unix_ms: int`, `expires_unix_ms?: int` |
 | `listed-root` | `id: string`, `label: string`, `path: string`, `created_unix_ms: int`, `last_used_unix_ms: int`, `expires_unix_ms?: int`, `held: bool`, `pinned: bool`, `bytes: int`, `bytes_approximate: bool`, `on_volume: bool` |
 | `straggler` | `path: string`, `reason: string` |
+| `area-stragglers` | `area: string`, `count: int`, `examples: [straggler]` (up to five; not counted as doctor problems) |
+| `unscanned-area` | `area: string`, `reason: string` (counted as a doctor problem) |
 | `eviction` | `area: string`, `id: string`, `label: string`, `path: string`, `trash_path: string`, `bytes: int`, `bytes_approximate: bool`, `deleted: bool`, `kept_reason?: string` |
 | `prune-report` | `volume: string`, `dry_run: bool`, `free_before_bytes: int`, `free_after_bytes: int`, `freed_bytes: int`, `reserve_bytes: int`, `target_bytes: int`, `floor_bytes: int`, `evicted: [evicted-root]`, `kept: [kept-root]`, `swept: [swept-root]`, `trash_kept: [skipped-root]` |
 | `evicted-root` | `area: string`, `id: string`, `label: string`, `path: string`, `bytes: int`, `bytes_approximate: bool`, `reason: string` |
@@ -431,7 +433,7 @@ or from standard input (`-`). Input that cannot be read is `usage`.
 | `class-folder` | `class: string`, `path: string`, `exists: bool` |
 | `binding-report` | `consumer: string`, `class: string`, `kind: string`, `path: string`, `state: string`, `observed?: string?`, `expected?: string`, `reason?: string`, `expected_identity?: entry-identity`, `observed_identity?: entry-identity`, `expected_volume?: string`, `observed_volume?: string` |
 | `misplaced-area` | `area: string`, `recorded: string`, `found: string` |
-| `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]` |
+| `doctor-report` | `ok: bool`, `volume_reports: [volume-report]`, `binding_reports: [binding-report]`, `misplaced_areas: [misplaced-area]`, `straggler_areas: [area-stragglers]`, `unscanned_areas: [unscanned-area]` |
 | `move-report` | `plan: move-plan`, `doctor: doctor-report?`, `doctor_error: string?` |
 | `move-plan` | `schema: string`, `volume: string`, `volume_spec: volume-spec`, `class: string`, `source: string`, `source_identity: move-identity`, `destination: string`, `destination_parent_identity: move-identity`, `create_directory?: string`, `bindings: [move-binding]`, `unrecorded_links: [unrecorded-link]`, `layout: move-layout?`, `areas: [move-area]`, `consumers: [string]`, `manual_steps: [string]` |
 | `move-identity` | `dev: int`, `ino: int` |

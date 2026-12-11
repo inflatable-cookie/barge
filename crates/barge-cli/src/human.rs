@@ -189,6 +189,25 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
             area.found.display()
         );
     }
+    for area in &report.straggler_areas {
+        println!(
+            "area {} keeps {} {} not recognized as Barge roots (first shown):",
+            area.area,
+            area.count,
+            if area.count == 1 { "entry" } else { "entries" },
+        );
+        for straggler in &area.examples {
+            println!("  {}: {}", straggler.path.display(), straggler.reason);
+        }
+    }
+    if !report.straggler_areas.is_empty() {
+        println!(
+            "  maintenance keeps these in report mode; in delete mode it removes one only after nothing in it has changed for the grace period (7 days by default; 0 turns the sweep off) and no hold is taken"
+        );
+    }
+    for area in &report.unscanned_areas {
+        println!("area {} could not be listed: {}", area.area, area.reason);
+    }
     for binding in &report.binding_reports {
         println!(
             "binding {} {} {} at {}: {}",

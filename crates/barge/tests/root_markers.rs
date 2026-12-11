@@ -1,0 +1,260 @@
+//! Root markers: the live root keeps its `.barge-root.json` through the sweeps
+//! that run against its area, and a folder a caller makes by hand inside a
+//! scratch area is a straggler, never a root.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs::{self, FileTimes};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use barge::testing::TempDir;
+use barge::{
+    Absent, Barge, Class, FakeOs, MaintainConfig, MaintainOptions, ManualClock, Placement,
+    StragglerAction, StragglerMode, VolumeRegistration,
+};
+
+const GIB: u64 = 1 << 30;
+const VOLUME_UUID: &str = "11111111-2222-3333-4444-555555555555";
+const NOW_MS: u64 = 10_000_000_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const MARKER: &str = ".barge-root.json";
+
+struct Setup {
+    _temp: TempDir,
+    mount: PathBuf,
+    barge: Barge,
+    clock: Arc<ManualClock>,
+}
+
+fn setup(name: &str) -> Setup {
+    let temp = TempDir::new(name).unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&mount, VOLUME_UUID, 50 * GIB));
+    let clock = Arc::new(ManualClock::new(NOW_MS));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+    barge
+        .set_layout(
+            Class::Scratch,
+            Placement {
+                volume: "Stash".into(),
+                path: "scratch".into(),
+                absent: Absent::Fail,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    fs::create_dir_all(mount.join("scratch")).unwrap();
+    Setup {
+        _temp: temp,
+        mount,
+        barge,
+        clock,
+    }
+}
+
+fn set_mtime(path: &Path, unix_ms: u64) {
+    let when = UNIX_EPOCH + Duration::from_millis(unix_ms);
+    fs::File::open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
+/// Set every entry of a caller's folder to one age, so no file in it is fresh.
+fn age_tree(folder: &Path, unix_ms: u64) {
+    for entry in [
+        folder.to_path_buf(),
+        folder.join("tmp"),
+        folder.join("tmp/log.txt"),
+        folder.join(".nucleus-test-temp-root"),
+    ] {
+        set_mtime(&entry, unix_ms);
+    }
+}
+
+fn delete_mode(grace_s: u64) -> MaintainConfig {
+    MaintainConfig {
+        schema: None,
+        budget_s: None,
+        straggler_mode: StragglerMode::Delete,
+        straggler_grace_s: grace_s,
+        straggler_exclude: vec![],
+    }
+}
+
+#[test]
+fn live_roots_keep_their_markers_through_expiry_eviction_and_straggler_sweeps() {
+    let setup = setup("root-markers-live");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let short = scratch.create("short", Duration::from_secs(3600)).unwrap();
+    setup.clock.advance(2 * 3600 * 1000);
+
+    // Report mode still evicts an expired root; the live root keeps its marker.
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(!short.path.exists());
+    assert!(live.path.join(MARKER).is_file());
+
+    scratch.area().sweep_trash().unwrap();
+    assert!(live.path.join(MARKER).is_file());
+    let listing = scratch.roots().unwrap();
+    assert_eq!(listing.roots.len(), 1);
+    assert!(listing.stragglers.is_empty());
+
+    // Delete mode with the straggler sweep on must leave the live root alone.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(live.path.join(MARKER).is_file());
+    assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn a_folder_made_by_hand_in_a_scratch_area_is_a_straggler_and_never_a_root() {
+    let setup = setup("root-markers-hand-made");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+
+    // A caller recreating a root with mkdir: its own marker and a tmp leaf, no Barge marker.
+    let by_hand = setup
+        .mount
+        .join("scratch/barge/19f99a966020-c465287ff6063b11");
+    fs::create_dir_all(by_hand.join("tmp")).unwrap();
+    fs::write(
+        by_hand.join(".nucleus-test-temp-root"),
+        b"{\"token\":\"t\"}",
+    )
+    .unwrap();
+    fs::write(by_hand.join("tmp/log.txt"), b"log").unwrap();
+    let eight_days_ago = NOW_MS - 8 * DAY_MS;
+    age_tree(&by_hand, eight_days_ago);
+
+    let listing = scratch.roots().unwrap();
+    assert_eq!(listing.roots.len(), 1);
+    assert_eq!(listing.roots[0].id, live.id);
+    assert_eq!(listing.stragglers.len(), 1);
+    assert_eq!(listing.stragglers[0].path, by_hand);
+    assert!(listing.stragglers[0]
+        .reason
+        .starts_with("no .barge-root.json"));
+    assert!(listing.stragglers[0]
+        .reason
+        .contains("not a recognized Barge root"));
+
+    // Report mode keeps it and names it as a candidate.
+    let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(by_hand.join("tmp/log.txt").exists());
+    assert!(report
+        .stragglers
+        .iter()
+        .all(|s| s.action == StragglerAction::Reported));
+
+    // Delete mode takes it once it is past grace, and only then.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    age_tree(&by_hand, NOW_MS - DAY_MS);
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        by_hand.exists(),
+        "a folder touched a day ago is inside grace"
+    );
+    assert!(live.path.join(MARKER).is_file());
+
+    age_tree(&by_hand, eight_days_ago);
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(swept
+        .stragglers
+        .iter()
+        .any(|s| s.path == by_hand && s.action == StragglerAction::Deleted));
+    assert!(!by_hand.exists());
+    assert!(live.path.join(MARKER).is_file());
+    assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn doctor_names_folders_made_by_hand_without_counting_them_as_drift() {
+    let setup = setup("root-markers-doctor");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let by_hand = setup
+        .mount
+        .join("scratch/barge/19f99a966020-c465287ff6063b11");
+    fs::create_dir_all(&by_hand).unwrap();
+
+    let report = setup.barge.doctor().unwrap();
+    assert!(report.ok, "a straggler is reported, not drift: {report:?}");
+    assert_eq!(report.straggler_areas.len(), 1);
+    let area = &report.straggler_areas[0];
+    assert!(area.area.ends_with("/barge"), "{}", area.area);
+    assert_eq!(area.count, 1);
+    assert_eq!(area.examples.len(), 1);
+    assert_eq!(area.examples[0].path, by_hand);
+    assert!(area.examples[0]
+        .reason
+        .contains("not a recognized Barge root"));
+    assert!(live.path.join(MARKER).is_file());
+
+    fs::remove_dir(&by_hand).unwrap();
+    assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
+}
+
+/// Restores a folder's mode so the fixture can still be removed.
+struct ModeGuard(PathBuf);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn an_area_that_cannot_be_listed_is_unknown_and_the_rest_of_doctor_still_reports() {
+    let setup = setup("root-markers-unlistable");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let area_dir = setup.mount.join("scratch/barge");
+    fs::set_permissions(&area_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = ModeGuard(area_dir.clone());
+    if fs::read_dir(&area_dir).is_ok() {
+        return; // Running as root: the mode denies nothing, so there is no failure to test.
+    }
+
+    let report = setup
+        .barge
+        .doctor()
+        .expect("doctor returns its report when one area cannot be listed");
+    assert_eq!(report.volume_reports.len(), 1, "{report:?}");
+    assert!(report.volume_reports[0].ok(), "{report:?}");
+    assert_eq!(report.unscanned_areas.len(), 1, "{report:?}");
+    assert!(report.unscanned_areas[0].area.ends_with("/barge"));
+    assert!(!report.unscanned_areas[0].reason.is_empty());
+    assert!(report.straggler_areas.is_empty());
+    assert!(
+        !report.ok,
+        "an area that cannot be checked is unknown, not ok"
+    );
+    assert_eq!(report.problems(), 1);
+
+    drop(_restore);
+    assert!(setup.barge.doctor().unwrap().ok);
+    assert!(live.path.join(MARKER).is_file());
+}

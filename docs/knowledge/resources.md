@@ -99,6 +99,27 @@ reserves `release` for ending a lease on a run, service or container, and
 storage library terminology uses "release" for dropping a cooperative `flock`
 hold.
 
+### Roots come only from Barge
+
+Callers must create roots through Barge: `barge scratch new` on the command
+line, or `Barge::scratch_new` and `Scratch::create` in the library. Barge writes
+the root's marker, its ID and its activity record, and that ID is what pins and
+`scratch done` use. A folder without a `.barge-root.json` marker is not a
+recognized root, whatever made it, and Barge does not treat it as one:
+
+- `barge root list` and `barge doctor` name it as a kept entry, with the reason
+  `no .barge-root.json: not a recognized Barge root`;
+- `barge maintain` keeps it in report mode. In delete mode it follows the
+  straggler rule below: it is deleted only once nothing in it has changed within
+  the grace period and no hold is taken. A pin cannot protect it, because pins
+  are keyed by root ID;
+- it is never evicted as a root.
+
+A folder made with `mkdir`, including one recreated by hand after its volume was
+lost or ejected, has no marker, ID or activity record, so it is not a root. To
+recreate a root, call `barge scratch new` again rather than `mkdir`. A recreated
+root keeps no pins or activity from the root it replaces.
+
 ### Global skill
 
 Per Tom's 2026-12-06 [ruling](vision.md#direction), agent guidance lives in a
@@ -547,13 +568,20 @@ Rejected:
 - each binding: `ok`, `drifted` (with the observed and expected values),
   `missing`, or `unavailable` (volume absent);
 - each leftover `workflow` binding (`AGENTS.local.md` or pointer in `AGENTS.md`):
-  reported stale without modifying files.
+  reported stale without modifying files;
+- each area with entries that are not Barge roots: the count and the first five,
+  each with its reason. See [roots come only from Barge](#roots-come-only-from-barge).
+  These are reported in `straggler_areas` and do not make doctor exit 1;
+- each area whose entries cannot be listed, reported in `unscanned_areas` with
+  the reason. Doctor cannot say what such an area holds, so it counts as a
+  problem and exits 1. The rest of the report is still returned.
 
 `--json` uses the usual schema contract. Exit codes: 0 when everything is ok,
 1 when anything drifted. Doctor changes nothing.
 
 As built, `0` requires every volume to be present with an agreeing layout, every
-class folder to exist and every binding to be `ok`; an absent or mismatched
+class folder to exist, every binding to be `ok`, and every area to be listable;
+an absent or mismatched
 volume, a disagreeing copy, a missing class folder, and any `drifted`, `stale`,
 `missing` or `unavailable` binding all exit 1. Any remaining `workflow` binding
 is reported `stale` because `AGENTS.local.md` is retired, with the fix (`barge

@@ -15,8 +15,12 @@ use crate::error::Result;
 use crate::init;
 use crate::layout::{Class, Layout};
 use crate::ram::RamSource;
+use crate::root::Straggler;
 use crate::volume::{Volume, VolumeState};
 use crate::Barge;
+
+/// How many non-root entries doctor names for each area.
+const STRAGGLER_EXAMPLES: usize = 5;
 
 /// Everything doctor found, and whether it is all ok.
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +32,31 @@ pub struct DoctorReport {
     /// Areas whose recorded folder is missing while their roots sit elsewhere on
     /// the volume: a relocation that stopped between its rename and its record.
     pub misplaced_areas: Vec<MisplacedArea>,
+    /// Entries in an area that Barge does not recognize as roots. Barge keeps
+    /// them, and maintenance reports them. They are not drift, so they do not
+    /// make doctor fail.
+    pub straggler_areas: Vec<AreaStragglers>,
+    /// Areas whose entries could not be listed, so doctor cannot say what they
+    /// hold. Unknown is never reported as empty, so each one makes doctor fail.
+    pub unscanned_areas: Vec<UnscannedArea>,
+}
+
+/// The entries an area holds that Barge does not recognize as roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaStragglers {
+    pub area: String,
+    /// How many entries of the area are not recognized as roots.
+    pub count: usize,
+    /// The first few of them, each with the reason it is not recognized.
+    pub examples: Vec<Straggler>,
+}
+
+/// An area doctor could not list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnscannedArea {
+    pub area: String,
+    /// Why the listing failed.
+    pub reason: String,
 }
 
 impl DoctorReport {
@@ -43,6 +72,7 @@ impl DoctorReport {
                 .filter(|binding| !binding.state.is_ok())
                 .count()
             + self.misplaced_areas.len()
+            + self.unscanned_areas.len()
     }
 }
 
@@ -217,6 +247,8 @@ impl Barge {
             bindings.push(binding);
         }
         let mut misplaced_areas = Vec::new();
+        let mut straggler_areas = Vec::new();
+        let mut unscanned_areas = Vec::new();
         for area in self.areas()? {
             if let Some(found) = area.displaced_folder()? {
                 misplaced_areas.push(MisplacedArea {
@@ -225,15 +257,39 @@ impl Barge {
                     found,
                 });
             }
+            let listing = match area.list_without_bytes() {
+                Ok(listing) => listing,
+                Err(error) => {
+                    unscanned_areas.push(UnscannedArea {
+                        area: area.key().label(),
+                        reason: error.message().to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !listing.stragglers.is_empty() {
+                straggler_areas.push(AreaStragglers {
+                    area: area.key().label(),
+                    count: listing.stragglers.len(),
+                    examples: listing
+                        .stragglers
+                        .into_iter()
+                        .take(STRAGGLER_EXAMPLES)
+                        .collect(),
+                });
+            }
         }
         let ok = volumes.iter().all(VolumeReport::ok)
             && bindings.iter().all(|binding| binding.state.is_ok())
-            && misplaced_areas.is_empty();
+            && misplaced_areas.is_empty()
+            && unscanned_areas.is_empty();
         Ok(DoctorReport {
             ok,
             volume_reports: volumes,
             binding_reports: bindings,
             misplaced_areas,
+            straggler_areas,
+            unscanned_areas,
         })
     }
 
