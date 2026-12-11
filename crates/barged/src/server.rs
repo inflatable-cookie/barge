@@ -193,6 +193,7 @@ pub struct Daemon {
     state: Arc<DaemonState>,
     pairing: Arc<PairingStore>,
     refuse_legacy_pairing: bool,
+    refuse_unsigned_bodies: bool,
     network: Arc<dyn NetworkLookup>,
     notifier: Arc<dyn PairingNotifier>,
     advertiser: Arc<dyn MdnsAdvertiser>,
@@ -352,6 +353,7 @@ impl Daemon {
             state,
             pairing: Arc::new(PairingStore::default()),
             refuse_legacy_pairing: config.refuse_legacy_pairing,
+            refuse_unsigned_bodies: config.refuse_unsigned_bodies,
             network: Arc::new(SystemNetworkLookup),
             notifier: default_notifier(),
             advertiser: default_advertiser(),
@@ -777,6 +779,7 @@ impl Daemon {
             state: Arc::clone(&self.state),
             serving: self.serving,
             replay: Arc::clone(&self.replay),
+            refuse_unsigned_bodies: self.refuse_unsigned_bodies,
             grants: Arc::clone(&self.grants),
         }
     }
@@ -3026,6 +3029,27 @@ mod tests {
             assert_eq!(pre.0, 401);
             assert_eq!(pre, full);
         }
+    }
+
+    #[test]
+    fn refusing_unsigned_bodies_still_takes_tailscales_word_for_a_peer() {
+        let temp = barge::testing::TempDir::new("barged-strict-tailnet").unwrap();
+        let mut config = tailscale_config(&temp);
+        config.refuse_unsigned_bodies = true;
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(Some(PeerNode::new("id", "mac"))));
+        let daemon = Daemon::new(&config, controller, peers, clock).unwrap();
+        let auth = daemon.auth_context();
+        let peer = "127.0.0.1:5000".parse().unwrap();
+        assert!(auth
+            .precheck_undigested(&[], peer, Surface::Tailnet)
+            .is_ok());
+        let refusal = auth
+            .precheck_undigested(&[], peer, Surface::Lan)
+            .unwrap_err();
+        assert_eq!(refusal.0, 401);
+        assert!(refusal.1.contains("update the client"), "{}", refusal.1);
     }
 
     #[test]

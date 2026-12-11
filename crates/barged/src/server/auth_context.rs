@@ -49,6 +49,7 @@ pub(super) struct AuthContext {
     pub(super) state: Arc<DaemonState>,
     pub(super) serving: Serving,
     pub(super) replay: Arc<ReplayGuard>,
+    pub(super) refuse_unsigned_bodies: bool,
     pub(super) grants: Arc<UploadGrants>,
 }
 
@@ -112,8 +113,8 @@ impl AuthContext {
     }
 
     /// What a request with a body must pass before it is read. A client that
-    /// sends the body's digest has its signature verified now. Without one only
-    /// the headers can be checked, and the signature once the body is in.
+    /// sends the body's digest has its signature verified now; one that does
+    /// not is held to [`Self::precheck_undigested`].
     pub(super) fn screen_body(
         &self,
         method: &str,
@@ -125,7 +126,7 @@ impl AuthContext {
         let digest = find_header(headers, source_upload::SHA256_HEADER)
             .filter(|_| headers_have_auth(headers));
         let Some(sha256) = digest else {
-            self.precheck_caller(headers, Some(peer), surface)?;
+            self.precheck_undigested(headers, peer, surface)?;
             return Ok(None);
         };
         if auth::decode(sha256, 32).is_none() {
@@ -162,7 +163,32 @@ impl AuthContext {
         }
     }
 
-    /// The gate for an upload that carries no digest: the usual precheck, and
+    /// The gate for a body that comes without its digest, so nothing about it
+    /// can be verified before it is read. Older clients send theirs this way,
+    /// and only their headers are checked first. With `refuse_unsigned_bodies`
+    /// set, only Tailscale's word for the peer will do.
+    pub(super) fn precheck_undigested(
+        &self,
+        headers: &[(String, String)],
+        peer: SocketAddr,
+        surface: Surface,
+    ) -> std::result::Result<Option<String>, Refusal> {
+        if !self.refuse_unsigned_bodies {
+            return self.precheck_caller(headers, Some(peer), surface);
+        }
+        match surface {
+            Surface::Tailnet => self.authorize(Some(peer)).map(|_| None),
+            Surface::Lan => Err((
+                401,
+                failure(
+                    "not_authorized",
+                    "this daemon reads a request body only after verifying its signed digest; update the client",
+                ),
+            )),
+        }
+    }
+
+    /// The gate for an upload that carries no digest: the same, and
     /// a paired client must have signed a `have` from this address recently.
     pub(super) fn precheck_unsigned_upload(
         &self,
@@ -170,7 +196,7 @@ impl AuthContext {
         peer: SocketAddr,
         surface: Surface,
     ) -> std::result::Result<(), Refusal> {
-        match self.precheck_caller(headers, Some(peer), surface)? {
+        match self.precheck_undigested(headers, peer, surface)? {
             Some(client)
                 if !self
                     .grants

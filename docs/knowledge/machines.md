@@ -304,6 +304,14 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   body without sending the digest, so only its headers can be checked first (a
   known client ID, a fresh timestamp, an unused nonce) and its signature after.
   Only starting and revealing a pairing need no signature or tailnet identity.
+- **Older clients are still admitted (planner ruling on barge#296).** Pinned
+  clients must see no wire change, so their bodies are read after the header
+  check alone. Until `refuse_unsigned_bodies: true` is set in the daemon config,
+  someone who knows a client ID can hold up to 4 workers per source for 3 s, or,
+  within ten minutes of that client's signed `have` and from its address, 3
+  upload slots for 60 s. Turning it on refuses any LAN request body without a
+  verified digest, so every consumer's pin must be past this change first. The
+  planner turns it on with `refuse_legacy_pairing` once Oxide and Effigy re-pin.
 - LAN HTTP remains plaintext. A network observer can read traffic, including
   source and logs. A caller holding its own shared key can authenticate requests
   and verify which responses belong to them. Keep clocks synchronized. Bind a

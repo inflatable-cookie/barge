@@ -145,7 +145,7 @@ fn prove(
         if path == UPLOAD_PATH {
             auth.precheck_unsigned_upload(&head.headers, peer, surface)?;
         } else {
-            auth.precheck_caller(&head.headers, Some(peer), surface)?;
+            auth.precheck_undigested(&head.headers, peer, surface)?;
         }
         // A source upload is only ever signed by its digest.
         if path == source_upload::PATH {

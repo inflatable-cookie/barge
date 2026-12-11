@@ -76,6 +76,10 @@ pub struct Config {
     /// Refuse new v1 pairing requests after all pairing clients support v2.
     #[serde(default)]
     pub refuse_legacy_pairing: bool,
+    /// Read a LAN request body only once its signed digest is verified. Turn
+    /// on after every client sends one; older clients are refused.
+    #[serde(default)]
+    pub refuse_unsigned_bodies: bool,
     /// Permit a wildcard `listen` address, which binds every interface.
     #[serde(default)]
     pub allow_wildcard: bool,

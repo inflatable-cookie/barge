@@ -64,6 +64,10 @@ struct Server {
 impl Server {
     /// A LAN daemon keeping its state in `temp`, with its clock at `now_s`.
     fn start(temp: &TempDir, now_s: u64) -> Self {
+        Self::configured(temp, now_s, false)
+    }
+
+    fn configured(temp: &TempDir, now_s: u64, refuse_unsigned_bodies: bool) -> Self {
         let key_file = temp.child("lan.key");
         if !key_file.exists() {
             auth::write_key(&key_file, &auth::hex(&KEY)).unwrap();
@@ -73,6 +77,7 @@ impl Server {
             "mode": "lan",
             "key_file": key_file,
             "state_dir": temp.child("state"),
+            "refuse_unsigned_bodies": refuse_unsigned_bodies,
         });
         let config = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
         let clock = Arc::new(FixedClock(AtomicU64::new(now_s * 1000)));
@@ -229,6 +234,64 @@ fn a_body_signed_by_its_digest_must_be_the_one_sent() {
     assert_eq!(server.status(&request(&signed, 6)), 200);
     let altered = signed.replace("/1", "/2");
     assert_eq!(server.status(&request(&altered, 7)), 401);
+}
+
+/// A cancel signed over its body, with the digest header a current client sends
+/// or, as an older one does, without it.
+fn signed_cancel(nonce: u8, send_digest: bool) -> String {
+    let body = serde_json::json!({ "schema": barge_machine::CANCEL_SCHEMA }).to_string();
+    let timestamp = START_S.to_string();
+    let nonce = auth::hex(&[nonce; 16]);
+    let path = "/v1/power/cancel";
+    let signature = auth::sign(&KEY, "POST", path, &timestamp, &nonce, body.as_bytes()).unwrap();
+    let digest = if send_digest {
+        format!(
+            "{}: {}\r\n",
+            source_upload::SHA256_HEADER,
+            auth::hex(&Sha256::digest(&body))
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{}: {timestamp}\r\n{}: {nonce}\r\n{}: {signature}\r\n{digest}\r\n{body}",
+        body.len(),
+        auth::TIMESTAMP,
+        auth::NONCE,
+        auth::SIGNATURE,
+    )
+}
+
+#[test]
+fn an_older_clients_body_is_read_unless_unsigned_bodies_are_refused() {
+    let temp = TempDir::new("barged-exposure-older").unwrap();
+    let admitting = Server::start(&temp, START_S);
+    assert_eq!(admitting.status(&signed_cancel(1, false)), 200);
+    drop(admitting);
+
+    let temp = TempDir::new("barged-exposure-strict").unwrap();
+    let strict = Server::configured(&temp, START_S, true);
+    assert_eq!(strict.status(&signed_cancel(1, false)), 401);
+    assert_eq!(strict.status(&signed_cancel(2, true)), 200);
+    assert_eq!(strict.status(&signed_state(START_S, 3)), 200);
+    // Refused before any of the body arrives, however good the headers look.
+    let headers = format!(
+        "{}: {START_S}\r\n{}: {}\r\n{}: {}\r\n",
+        auth::TIMESTAMP,
+        auth::NONCE,
+        auth::hex(&[4; 16]),
+        auth::SIGNATURE,
+        auth::hex(&[5; 32]),
+    );
+    for path in [
+        "/v1/power",
+        "/v1/runs/start",
+        "/v1/runs/have",
+        "/v1/runs/upload",
+        source_upload::PATH,
+    ] {
+        assert_eq!(strict.status(&announced(path, &headers)), 401, "{path}");
+    }
 }
 
 #[test]
