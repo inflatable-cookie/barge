@@ -359,8 +359,8 @@ phases](../runs.md#version-2-places-and-phases) for the supported names and
 syntax. A `sh -c` launcher is needed only when a phase needs shell behavior or
 expansion of variables other than those four place variables. Set
 `CARGO_NET_GIT_FETCH_WITH_CLI=true` when Cargo should use Barge's Git URL
-rewrite and [Git credential relay](../runs.md#secrets-and-git-credential-relay)
-via the Git CLI. `runs.git_credentials` has been removed from `barged`: remove
+rewrite and [Git credential relay](../runs.md#secrets-and-git-credential-relay),
+or a workstation's SSH keys and agent, via the Git CLI. `runs.git_credentials` has been removed from `barged`: remove
 that block from `config.json` and rely on the on-demand Git credential relay (or
 named secrets in `secrets.json`) in version 2's `prepare` phase instead.
 

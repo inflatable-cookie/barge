@@ -1,0 +1,1 @@
+`barged` now defaults `runs.git_https_rewrite` to `false` in `workstation` mode (keeping operator SSH keys and `SSH_AUTH_SOCK` active for runs and submodule fetches unless `git_https_rewrite`, `git_https_rewrite_hosts`, or `git_relay` opts in) while keeping `CARGO_NET_GIT_FETCH_WITH_CLI=true` on version 1 runs and leaving `managed` mode unchanged.

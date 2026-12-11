@@ -30,8 +30,9 @@ ProtectHome=read-only
 # config. Run paths (the run volume, Barge's state) are added by a drop-in when
 # enabling runs.enabled; see docs/install-barged.md.
 ReadWritePaths=%h/.config/barged
-# systemd-run finds the user manager through these two.
-PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+# systemd-run finds the user manager through the first two; workstation runs
+# forward SSH_AUTH_SOCK when the user manager provides it.
+PassEnvironment=XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK
 StateDirectory=barged
 # Credential sockets for containerized fetches fall back here (RUNTIME_DIRECTORY)
 # when the build root path is too long for a Unix socket. PrivateTmp hides /tmp

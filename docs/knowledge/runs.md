@@ -353,12 +353,20 @@ version 1 (`toolchain` probe and `command`) start in that directory.
 `BARGE_WORK_DIR` and declared `outputs` stay anchored at the checkout root.
 
 The command environment contains the request's explicit entries, `HOME`,
-`PATH`, `USER`, and Barge-managed build and temporary directories. By default,
-`barged` also sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` and adds Git URL rewrites
-for `ssh://git@github.com/...` and `git@github.com:...` to their HTTPS forms.
-The rewrite is anonymous and supports public repositories. The daemon config
-can disable it with `runs.git_https_rewrite: false` or add hosts through
-`runs.git_https_rewrite_hosts`. Any caller-provided indexed Git config entries
+`PATH`, `USER`, and Barge-managed build and temporary directories. For version 1
+runs, `barged` sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` so Cargo uses the `git`
+CLI (and in `workstation` mode, the owner's SSH agent and `~/.ssh` keys); version
+2 callers set `CARGO_NET_GIT_FETCH_WITH_CLI=true` themselves when needed. On
+`managed` machines, `runs.git_https_rewrite` defaults to `true` and rewrites
+`ssh://git@github.com/...` and `git@github.com:...` to their HTTPS forms
+(supporting anonymous fetches of public repositories or HTTPS credential relay).
+On `workstation` machines, `runs.git_https_rewrite` defaults to `false` when
+both `runs.git_https_rewrite` and `runs.git_https_rewrite_hosts` are unset, so
+Git URLs and the owner's SSH keys and `SSH_AUTH_SOCK` are used as they are.
+Setting `runs.git_https_rewrite: true` or setting `runs.git_https_rewrite_hosts`
+explicitly enables operator host rewriting on a workstation; setting
+`runs.git_https_rewrite: false` disables all automatic SSH-to-HTTPS rewrites
+(including relay hosts). Any caller-provided indexed Git config entries
 are retained; Barge appends its rewrites after `GIT_CONFIG_COUNT`. The settings
 affect only the run command environment, not the daemon host's Git config.
 
@@ -570,19 +578,25 @@ credentials. Only verified run stream events can trigger credential relay.
 enables an on-demand Git credential relay during `prepare` by default, with no
 token to create and no caller code required. When a remote Git process asks for
 credentials through `barged`'s ephemeral Unix-socket helper (`GIT_CONFIG_*`),
-`barged` emits a `git_credential_request` event on the run's live stream. When
-`runs.git_https_rewrite` is enabled (the default), `barged` unions the
-operator's `runs.git_https_rewrite_hosts` with hosts allowed by the relay
-policy (default: `source.repo`'s host and `github.com`) and rewrites
+`barged` emits a `git_credential_request` event on the run's live stream. On
+`managed` machines, `runs.git_https_rewrite` defaults to `true`, so `barged`
+unions the operator's `runs.git_https_rewrite_hosts` with hosts allowed by the
+relay policy (default: `source.repo`'s host and `github.com`) and rewrites
 `ssh://git@<host>/` and `git@<host>:` to `https://<host>/` in relay-enabled
 phases (including submodule materialisation) so SSH-formatted submodules and
 dependencies fetch through the HTTPS relay without touching disallowed hosts.
-Setting `runs.git_https_rewrite: false` disables automatic SSH-to-HTTPS
-rewrites across both operator and relay hosts. Fetched submodule commits live in
-shared `barged/mirrors` caches keyed by normalised URL (matching the trust
-model of shared source mirrors), so a cache hit skips both fetching and relay
-credential requests. The initiating client checks the request against policy,
-runs the initiator's own
+On `workstation` machines, `runs.git_https_rewrite` defaults to `false` when
+left unset (unless `runs.git_https_rewrite_hosts` is set), so SSH fetches use
+the owner's own keys and `SSH_AUTH_SOCK`; however, when the initiator enables
+`git_relay` for that workstation in `run-targets.json` and `runs.git_https_rewrite`
+is left unset on `barged`, `barged` still rewrites the relay-enabled hosts in
+relay-enabled phases (and leaves other hosts and non-relay phases untouched)
+because the relay speaks HTTPS only. Setting `runs.git_https_rewrite: false`
+explicitly disables automatic SSH-to-HTTPS rewrites across both operator and
+relay hosts. Fetched submodule commits live in shared `barged/mirrors` caches
+keyed by normalised URL (matching the trust model of shared source mirrors), so
+a cache hit skips both fetching and relay credential requests. The initiating
+client checks the request against policy, runs the initiator's own
 `git credential fill`, seals the answer to `barged`'s static X25519 key (using
 ephemeral X25519 + HKDF-SHA256 + XChaCha20-Poly1305, bound to the run ID,
 machine ID, request digest and credential request ID), and posts it to
@@ -673,7 +687,9 @@ a named `git` secret.
 
 Legacy Rust runs use `rustup` in `~/.cargo/bin`. The daemon supplies
 `CARGO_TARGET_DIR`, its legacy temporary directory, and
-`CARGO_NET_GIT_FETCH_WITH_CLI` when Git URL rewriting is enabled. The
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` (so Cargo uses the `git` CLI both when
+Git URL rewriting is active and when a workstation uses the owner's SSH keys
+and `SSH_AUTH_SOCK`). The
 [legacy Podman mounts](machines.md#remote-runs) provide a writable shared Cargo
 cache and read-only host toolchains and Cargo configuration when an image is
 configured. Operators install and update toolchains on the host.

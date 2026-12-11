@@ -2159,6 +2159,176 @@ fn run_git_https_rewrites_apply_and_preserve_caller_config() {
 }
 
 #[test]
+fn workstation_default_skips_git_https_rewrites_and_keeps_cargo_cli_and_ssh_home() {
+    let home_dir = TempDir::new("barged-ws-ssh-home").unwrap();
+    let ssh_dir = home_dir.folder(".ssh").unwrap();
+    fs::write(ssh_dir.join("id_test"), "owner-key\n").unwrap();
+    let host = HostEnv {
+        home: home_dir.path().to_path_buf(),
+        path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        user: "owner".to_string(),
+        transient_units: false,
+    };
+    let server = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_string()),
+            ..RunsConfig::default()
+        },
+        Some(host),
+        Arc::new(NoPower),
+        None,
+    );
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/workstation-default.git";
+    upload_bundle(&server, "ws-default-upload", repo, &fixture);
+
+    // V1 workstation run: no GIT_CONFIG_* rewrites, CARGO_NET_GIT_FETCH_WITH_CLI=true
+    // is still set, and the owner's ~/.ssh keys are accessible under $HOME.
+    let v1_req = RunStartRequest::new(
+        "ws-default-v1",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        shell_argv(
+            r#"
+            set -eu
+            test "${GIT_CONFIG_COUNT-unset}" = unset
+            test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
+            test -r "$HOME/.ssh/id_test"
+            git remote add ssh-url ssh://git@github.com/rust-lang/log
+            git remote add scp-url git@github.com:rust-lang/log
+            test "$(git remote get-url ssh-url)" = "ssh://git@github.com/rust-lang/log"
+            test "$(git remote get-url scp-url)" = "git@github.com:rust-lang/log"
+            "#,
+        ),
+        BTreeMap::new(),
+        10_000,
+        0,
+        owner(),
+    );
+    let v1_res = run_and_wait(&server, &v1_req);
+    assert_eq!(v1_res.outcome, RunOutcome::Exited { code: 0 }, "{v1_res:?}");
+
+    // V2 workstation run without relay: prepare and command both leave SSH URLs as-is.
+    let mut v2_req = RunStartRequest::new(
+        "ws-default-v2",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        shell_argv(
+            r#"
+            set -eu
+            test "${GIT_CONFIG_COUNT-unset}" = unset
+            test "$(git ls-remote --get-url ssh://git@github.com/rust-lang/log)" = "ssh://git@github.com/rust-lang/log"
+            test "$(git ls-remote --get-url git@github.com:rust-lang/log)" = "git@github.com:rust-lang/log"
+            test -r "$HOME/.ssh/id_test"
+            "#,
+        ),
+        BTreeMap::new(),
+        10_000,
+        0,
+        owner(),
+    );
+    v2_req.version = RunVersion::V2;
+    v2_req.prepare = Some(shell_argv(
+        r#"
+        set -eu
+        test "${GIT_CONFIG_COUNT-unset}" = unset
+        test "$(git ls-remote --get-url ssh://git@github.com/rust-lang/log)" = "ssh://git@github.com/rust-lang/log"
+        "#,
+    ));
+    let v2_res = run_and_wait(&server, &v2_req);
+    assert_eq!(v2_res.outcome, RunOutcome::Exited { code: 0 }, "{v2_res:?}");
+}
+
+#[test]
+fn workstation_explicit_opt_in_rewrites_git_https_urls() {
+    let fixture = GitFixture::new(&[("a.txt", "ok\n")]);
+    let repo = "https://example.invalid/workstation-opt-in.git";
+
+    // Explicit `git_https_rewrite: true` rewrites default `github.com`.
+    let server_true = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_string()),
+            git_https_rewrite: Some(true),
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(NoPower),
+        None,
+    );
+    upload_bundle(&server_true, "ws-opt-in-true", repo, &fixture);
+    let mut req_true = RunStartRequest::new(
+        "ws-opt-in-true-run",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        shell_argv(
+            r#"
+            set -eu
+            test "$(git ls-remote --get-url ssh://git@github.com/rust-lang/log)" = "https://github.com/rust-lang/log"
+            test "$(git ls-remote --get-url git@github.com:rust-lang/log)" = "https://github.com/rust-lang/log"
+            "#,
+        ),
+        BTreeMap::new(),
+        10_000,
+        0,
+        owner(),
+    );
+    req_true.version = RunVersion::V2;
+    let res_true = run_and_wait(&server_true, &req_true);
+    assert_eq!(
+        res_true.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{res_true:?}"
+    );
+
+    // Explicit `git_https_rewrite_hosts` rewrites configured hosts even when `git_https_rewrite` is omitted.
+    let server_hosts = TestServer::start_with_run_config(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_string()),
+            git_https_rewrite_hosts: Some(vec!["corp.example".to_string()]),
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(NoPower),
+        None,
+    );
+    upload_bundle(&server_hosts, "ws-opt-in-hosts", repo, &fixture);
+    let req_hosts = RunStartRequest::new(
+        "ws-opt-in-hosts-run",
+        repo,
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        shell_argv(
+            r#"
+            set -eu
+            test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
+            test "$(git ls-remote --get-url ssh://git@corp.example/org/app)" = "https://corp.example/org/app"
+            test "$(git ls-remote --get-url git@corp.example:org/app)" = "https://corp.example/org/app"
+            test "$(git ls-remote --get-url ssh://git@github.com/rust-lang/log)" = "ssh://git@github.com/rust-lang/log"
+            "#,
+        ),
+        BTreeMap::new(),
+        10_000,
+        0,
+        owner(),
+    );
+    let res_hosts = run_and_wait(&server_hosts, &req_hosts);
+    assert_eq!(
+        res_hosts.outcome,
+        RunOutcome::Exited { code: 0 },
+        "{res_hosts:?}"
+    );
+}
+
+#[test]
 fn missing_rustup_reports_toolchain_infrastructure() {
     let empty_env = HostEnv {
         home: PathBuf::from("/nonexistent/barge-no-rustup"),

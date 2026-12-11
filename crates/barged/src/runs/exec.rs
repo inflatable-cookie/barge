@@ -943,12 +943,12 @@ pub(super) fn build_run_env(
     env.insert("TEMP".to_string(), tmp_str);
     env.extend(operator_env.clone());
 
-    if places.is_none() && git_https_rewrite {
-        env.insert(
-            "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
-            "true".to_string(),
-        );
-        append_git_https_rewrites(&mut env, git_https_rewrite_hosts)?;
+    if places.is_none() {
+        env.entry("CARGO_NET_GIT_FETCH_WITH_CLI".to_string())
+            .or_insert_with(|| "true".to_string());
+        if git_https_rewrite {
+            append_git_https_rewrites(&mut env, git_https_rewrite_hosts)?;
+        }
     }
 
     Ok(env)
@@ -1327,8 +1327,27 @@ mod tests {
 
         assert_eq!(env.get("GIT_CONFIG_COUNT").unwrap(), "1");
         assert_eq!(env.get("GIT_CONFIG_VALUE_0").unwrap(), "main");
-        assert!(!env.contains_key("CARGO_NET_GIT_FETCH_WITH_CLI"));
+        assert_eq!(env.get("CARGO_NET_GIT_FETCH_WITH_CLI").unwrap(), "true");
         assert!(!env.contains_key("GIT_CONFIG_KEY_1"));
+    }
+
+    #[test]
+    fn legacy_env_preserves_explicit_cargo_net_git_fetch_with_cli() {
+        let temp = TempDir::new("barged-run-env-cargo-cli-override").unwrap();
+        let caller_env = BTreeMap::from([(
+            "CARGO_NET_GIT_FETCH_WITH_CLI".to_string(),
+            "false".to_string(),
+        )]);
+        let env = legacy_run_env(
+            &host_env(&temp),
+            &caller_env,
+            &temp.child("build"),
+            false,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(env.get("CARGO_NET_GIT_FETCH_WITH_CLI").unwrap(), "false");
     }
 
     #[test]
