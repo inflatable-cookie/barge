@@ -25,8 +25,8 @@ use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{
-    marker_folder, read_marker, read_marker_in, write_marker, MarkerRead, RootMarker,
-    ADOPTED_ROOT_SCHEMA, MARKER_NAME,
+    creating_id, is_creating_folder, marker_folder, read_marker, read_marker_in, write_marker,
+    MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
 };
 use crate::space::{SkippedRoot, SweptRoot};
 use crate::state::{validate_relative_path, StateDir};
@@ -1320,7 +1320,62 @@ fn maintain_area(
         }
     }
 
+    // Half-created roots a crash left in any area (scratch or not) are reaped
+    // like stragglers once past grace. This runs last in the area pass and is
+    // not cursor-gated: on a resumed pass it simply re-examines the few
+    // creating siblings, and a pause returns a Stragglers cursor, which no
+    // earlier phase of a resumed pass still needs.
+    if pass.config.straggler_grace_s > 0 {
+        match sweep_creating_folders(area, dry_run, pass) {
+            Ok(true) => {
+                return Some(MaintainCursor {
+                    volume: volume_name,
+                    area: area_label,
+                    phase: MaintainPhase::Stragglers,
+                    dir_index: None,
+                    entry: None,
+                    class_stragglers: false,
+                });
+            }
+            Ok(false) => {}
+            Err(error) => pass.record_straggler_error(first_error, error),
+        }
+    }
+
     None
+}
+
+/// Reap creating siblings a crash left in this area's folders. Only a folder
+/// whose marker proves it is this area's half-made root for the ID in its
+/// name is touched; everything else is left for the straggler rules.
+fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_>) -> Result<bool> {
+    let key = area.key().label();
+    for (directory, _on_volume) in area.search_dirs()? {
+        if !is_real_dir(&directory) {
+            continue;
+        }
+        for entry_path in sorted_dir_entries(&directory)? {
+            let name = entry_name(&entry_path);
+            let Some(id) = creating_id(&name) else {
+                continue;
+            };
+            if !is_real_dir(&entry_path) {
+                continue;
+            }
+            let owned = matches!(
+                read_marker(&entry_path),
+                MarkerRead::Valid(marker) if marker.area == key && marker.id == id
+            );
+            if !owned {
+                continue;
+            }
+            if process_straggler(&entry_path, &directory, Some(area), dry_run, pass)? {
+                return Ok(true);
+            }
+            pass.bounded.did_work = true;
+        }
+    }
+    Ok(false)
 }
 
 fn sweep_scratch_bounded(
@@ -1560,6 +1615,12 @@ fn scan_straggler_dir(
     for entry_path in entries {
         let name = entry_name(&entry_path);
         if matches!(name.as_str(), BARGE_DIR | TRASH_DIR) {
+            continue;
+        }
+        // Inside an area, creating siblings are reaped by
+        // `sweep_creating_folders`, which runs for every area; the scratch
+        // straggler scan must not process them twice.
+        if area.is_some() && is_creating_folder(&name) {
             continue;
         }
         if rel_prefix.is_empty() && name == ".preferred" {
@@ -2072,8 +2133,18 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
         return Ok(Some("a symbolic link, never followed".to_string()));
     }
     if metadata.is_dir() {
-        if matches!(read_marker(entry_path), MarkerRead::Valid(_)) {
-            return Ok(Some("a Barge root marker protects the folder".to_string()));
+        if let MarkerRead::Valid(marker) = read_marker(entry_path) {
+            // A creating sibling whose marker names its own ID is Barge's
+            // half-made root, never a published one: past grace it is reaped
+            // like any other straggler instead of being protected by its marker.
+            let creating_leftover = entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(creating_id)
+                .is_some_and(|id| id == marker.id);
+            if !creating_leftover {
+                return Ok(Some("a Barge root marker protects the folder".to_string()));
+            }
         }
         let tree = Tree::open(entry_path)?;
         if !tree.try_lock_exclusive()? {

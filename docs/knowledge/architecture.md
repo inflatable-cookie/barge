@@ -76,6 +76,14 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   A claim a crash leaves behind is finished by a later sweep; a claim locked by a
   live deletion is left alone, so no tree is deleted or counted twice and a large
   delete never stalls a hold. No journal is needed.
+- **Creation publishes atomically.** A new root is built in a hidden sibling
+  (`.barge-creating-<id>`) inside the same area, its marker synced there, and
+  the sibling is then renamed onto its final `<label>-<id>` name without
+  replacing anything: a taken name fails and creation retries with a new ID,
+  as folder creation did before. The rename is what makes the root appear,
+  marker first, so a crash during creation never leaves a bare folder under a
+  final name. The sibling a crash does leave is never listed as a root;
+  maintain reaps it like a straggler once it is past grace, in every area.
 - **Unknown is never safe.** A volume whose identity can't be read, a marker
   that can't be parsed, a lock that can't be tested, or a pin that can't be
   inspected all count as "keep".
@@ -117,6 +125,7 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 <mount>/<root_dir>/
   <namespace>/<area>/          one declared area
     <label>-<id>/              a Barge-created root, with .barge-root.json
+    .barge-creating-<id>/      a root being created; never listed as a root
     <caller-folder>/           an adopted root, with .barge-root.json
     .trash/                    evicted roots awaiting deletion
     .barge/area.lock           the area lock pinning, eviction and sweeps take

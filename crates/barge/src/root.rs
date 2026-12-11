@@ -19,6 +19,11 @@ pub(crate) const ADOPTED_ROOT_SCHEMA: &str = "barge.root/2";
 /// The marker file that makes a folder a Barge-owned root.
 pub(crate) const MARKER_NAME: &str = ".barge-root.json";
 
+/// The hidden sibling a root is built in before it is published under its
+/// final name (`<prefix><id>`). A crash leaves one of these behind; it is
+/// never listed as a root, and maintain reaps it like a straggler.
+pub(crate) const CREATING_PREFIX: &str = ".barge-creating-";
+
 const MAX_ID: usize = 64;
 const MINT_ID_BYTES: usize = 8;
 const MAX_LABEL: usize = 32;
@@ -198,6 +203,22 @@ pub(crate) fn write_marker(folder: &Path, marker: &RootMarker) -> Result<()> {
 /// The folder name of an owned root.
 pub(crate) fn derived_folder(label: &str, id: &str) -> String {
     format!("{label}-{id}")
+}
+
+/// The hidden sibling folder a root with `id` is built in before publication.
+pub(crate) fn creating_folder(id: &str) -> String {
+    format!("{CREATING_PREFIX}{id}")
+}
+
+/// The root ID a creating folder name carries, when `name` is one.
+pub(crate) fn creating_id(name: &str) -> Option<&str> {
+    name.strip_prefix(CREATING_PREFIX)
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether `name` is a creating folder Barge builds roots in.
+pub(crate) fn is_creating_folder(name: &str) -> bool {
+    creating_id(name).is_some()
 }
 
 /// Validate a label a consumer supplies for a root.

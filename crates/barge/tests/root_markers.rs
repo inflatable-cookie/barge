@@ -215,6 +215,62 @@ fn doctor_names_folders_made_by_hand_without_counting_them_as_drift() {
     assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
 }
 
+#[test]
+fn a_half_created_root_is_ignored_by_listing_and_reaped_by_maintain_after_grace() {
+    let setup = setup("root-markers-creating");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let half = scratch
+        .create("half", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+
+    // A crash after the marker but before publication leaves the root in its
+    // hidden creating sibling, under no final name.
+    let leftover = half
+        .path
+        .parent()
+        .unwrap()
+        .join(format!(".barge-creating-{}", half.id));
+    fs::rename(&half.path, &leftover).unwrap();
+    assert!(leftover.join(MARKER).is_file());
+
+    // Listing and doctor ignore it entirely: not a root, not a straggler.
+    let listing = scratch.roots().unwrap();
+    assert_eq!(listing.roots.len(), 1);
+    assert_eq!(listing.roots[0].id, live.id);
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
+
+    // Inside grace maintain keeps it; past grace it reaps it like a straggler.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    for entry in [&leftover, &leftover.join(MARKER)] {
+        set_mtime(entry, NOW_MS - DAY_MS);
+    }
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(leftover.exists(), "a leftover inside grace is kept");
+
+    for entry in [&leftover, &leftover.join(MARKER)] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        swept
+            .stragglers
+            .iter()
+            .any(|s| s.path == leftover && s.action == StragglerAction::Deleted),
+        "{:?}",
+        swept.stragglers
+    );
+    assert!(!leftover.exists());
+    assert!(live.path.join(MARKER).is_file());
+    assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
 /// Restores a folder's mode so the fixture can still be removed.
 struct ModeGuard(PathBuf);
 

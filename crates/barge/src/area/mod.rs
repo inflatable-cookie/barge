@@ -23,8 +23,8 @@ use crate::hold::{self, Hold, Mode};
 use crate::os::TreeSize;
 use crate::pin::pin_state;
 use crate::root::{
-    self, derived_folder, mint_id, read_marker, tree_bytes, Listing, MarkerRead, Root, RootInfo,
-    RootMarker, Straggler, ROOT_SCHEMA,
+    self, creating_folder, derived_folder, is_creating_folder, mint_id, read_marker, tree_bytes,
+    Listing, MarkerRead, Root, RootInfo, RootMarker, Straggler, ROOT_SCHEMA,
 };
 use crate::space::{SkippedRoot, SweepReport, SweptRoot};
 use crate::volume::{Volume, VolumeState};
@@ -276,28 +276,21 @@ impl Area {
         let mut attempts = 0;
         loop {
             let id = mint_id()?;
-            let path = directory.join(derived_folder(label, &id));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let marker = RootMarker {
-                        schema: ROOT_SCHEMA.to_string(),
-                        area: self.key().label(),
-                        id: id.clone(),
-                        label: label.to_string(),
-                        created_unix_ms: now,
-                        expires_unix_ms,
-                        folder: None,
-                        extra: crate::Extra::new(),
-                    };
-                    if let Err(error) = root::write_marker(&path, &marker) {
-                        // The folder was created a moment ago and holds nothing
-                        // but a partial marker, so it is deleted through the
-                        // owned walk: a replacement at the path is never walked.
-                        let _ = crate::trash::remove_half_made(&path);
-                        return Err(error);
-                    }
+            let folder = derived_folder(label, &id);
+            let path = directory.join(&folder);
+            let marker = RootMarker {
+                schema: ROOT_SCHEMA.to_string(),
+                area: self.key().label(),
+                id: id.clone(),
+                label: label.to_string(),
+                created_unix_ms: now,
+                expires_unix_ms,
+                folder: None,
+                extra: crate::Extra::new(),
+            };
+            match publish_new_root(&directory, &path, &id, &marker)? {
+                RootPublish::Published => {
                     self.record_activity(&directory, &id, now);
-                    let folder = derived_folder(label, &id);
                     return Ok(Root {
                         id,
                         label: label.to_string(),
@@ -307,13 +300,12 @@ impl Area {
                         expires_unix_ms,
                     });
                 }
-                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                RootPublish::Occupied(source) => {
                     attempts += 1;
                     if attempts >= 3 {
                         return Err(Error::io("cannot create a root in", &path, &source));
                     }
                 }
-                Err(source) => return Err(Error::io("cannot create a root in", &path, &source)),
             }
         }
     }
@@ -455,6 +447,11 @@ impl Area {
                 let entry =
                     entry.map_err(|e| Error::io("cannot list the area at", &directory, &e))?;
                 if matches!(entry.file_name().to_str(), Some(BARGE_DIR | TRASH_DIR)) {
+                    continue;
+                }
+                // A half-created root a crash left behind is never listed:
+                // maintain reaps it like a straggler once it is past grace.
+                if is_creating_folder(&entry.file_name().to_string_lossy()) {
                     continue;
                 }
                 let path = entry.path();
@@ -1077,6 +1074,63 @@ fn check_adoptable(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+/// Whether a new root reached its final name, or that name was taken.
+enum RootPublish {
+    Published,
+    Occupied(std::io::Error),
+}
+
+/// Build a root in a hidden sibling inside `directory`, sync its marker (the
+/// publish `write_marker` does also syncs the sibling folder), then rename it
+/// onto `path` without replacing anything already there. The marker therefore
+/// exists before the root is ever visible under its final name: a crash
+/// mid-creation leaves only the hidden sibling, never a bare root folder.
+/// A half-made sibling is deleted through the owned walk, so a replacement at
+/// its path is never walked.
+fn publish_new_root(
+    directory: &Path,
+    path: &Path,
+    id: &str,
+    marker: &RootMarker,
+) -> Result<RootPublish> {
+    let sibling = directory.join(creating_folder(id));
+    match fs::create_dir(&sibling) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(RootPublish::Occupied(source));
+        }
+        Err(source) => return Err(Error::io("cannot create a root in", path, &source)),
+    }
+    if let Err(error) = root::write_marker(&sibling, marker) {
+        let _ = crate::trash::remove_half_made(&sibling);
+        return Err(error);
+    }
+    #[cfg(test)]
+    CREATE_HOOK.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(hook) = callback {
+            hook();
+        }
+    });
+    match crate::os::rename_no_replace(&sibling, path) {
+        Ok(()) => {
+            // Best effort: make the rename durable, as a state publish does.
+            if let Ok(directory) = File::open(directory) {
+                let _ = directory.sync_all();
+            }
+            Ok(RootPublish::Published)
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = crate::trash::remove_half_made(&sibling);
+            Ok(RootPublish::Occupied(source))
+        }
+        Err(source) => {
+            let _ = crate::trash::remove_half_made(&sibling);
+            Err(Error::io("cannot create a root in", path, &source))
+        }
+    }
+}
+
 fn root_from_marker(path: PathBuf, marker: RootMarker) -> Root {
     Root {
         id: marker.id.clone(),
@@ -1152,6 +1206,7 @@ thread_local! {
     pub(crate) static EVICT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     pub(crate) static PIN_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ADOPT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

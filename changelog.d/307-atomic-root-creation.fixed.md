@@ -1,0 +1,1 @@
+Root creation is atomic: a root is built in a hidden `.barge-creating-<id>` sibling inside its area, its marker synced there, and renamed into place without replacing an existing folder, so a crash during creation can no longer leave a bare root folder. A leftover sibling is never listed as a root, and `barge maintain` reaps it like a straggler once it is past grace.

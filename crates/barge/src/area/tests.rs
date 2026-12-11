@@ -1041,3 +1041,131 @@ fn clearing_a_cached_size_is_durable() {
     assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (1, 1));
     assert_eq!(hold::read_activity_bytes(&activity, &root.id), None);
 }
+
+/// The hidden creating siblings currently inside `directory`, sorted.
+fn creating_siblings(directory: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| root::is_creating_folder(&path.file_name().unwrap().to_string_lossy()))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Create the final folder the in-flight root is about to publish onto, as a
+/// racing writer that took the name first would. Returns that folder.
+fn occupy_final_name(directory: &Path) -> PathBuf {
+    let sibling = creating_siblings(directory)
+        .into_iter()
+        .next()
+        .expect("the creating sibling exists");
+    let MarkerRead::Valid(marker) = root::read_marker(&sibling) else {
+        panic!("the marker is written before publication");
+    };
+    let occupied = directory.join(root::derived_folder(&marker.label, &marker.id));
+    fs::create_dir(&occupied).unwrap();
+    occupied
+}
+
+/// Occupy the final name on every publish attempt, as hooks are one-shot.
+fn install_occupy_hook(directory: PathBuf) {
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            occupy_final_name(&directory);
+            install_occupy_hook(directory);
+        }));
+    });
+}
+
+#[test]
+fn a_crash_after_the_marker_before_publish_leaves_no_visible_root() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("simulated crash")));
+    });
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // The marker exists, but only inside the hidden sibling: nothing is
+    // visible under a final root name, and listing ignores the sibling.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    let MarkerRead::Valid(marker) = root::read_marker(&siblings[0]) else {
+        panic!("the crash left a readable marker in the sibling");
+    };
+    assert!(!directory
+        .join(root::derived_folder(&marker.label, &marker.id))
+        .exists());
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+}
+
+#[test]
+fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    let occupied = Rc::new(RefCell::new(None));
+    let hook_occupied = occupied.clone();
+    let hook_directory = directory.clone();
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_occupied.borrow_mut() = Some(occupy_final_name(&hook_directory));
+        }));
+    });
+
+    let root = area.create_root("slot").unwrap();
+
+    let occupied = occupied.borrow().clone().expect("the hook ran");
+    assert_ne!(root.path, occupied);
+    assert!(occupied.is_dir(), "the occupant stays");
+    assert!(
+        fs::read_dir(&occupied).unwrap().next().is_none(),
+        "nothing was published into the occupant"
+    );
+    assert!(!occupied.join(root::MARKER_NAME).exists());
+    assert!(creating_siblings(&directory).is_empty());
+    assert_eq!(area.list_without_bytes().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn creation_gives_up_after_three_taken_final_names_without_touching_them() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    install_occupy_hook(directory.clone());
+
+    let error = area.create_root("slot").unwrap_err();
+
+    assert!(error.message().contains("cannot create a root"), "{error}");
+    assert!(creating_siblings(&directory).is_empty());
+    let occupants: Vec<PathBuf> = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("slot-")
+        })
+        .collect();
+    assert_eq!(occupants.len(), 3, "{occupants:?}");
+    for occupant in occupants {
+        assert!(
+            fs::read_dir(&occupant).unwrap().next().is_none(),
+            "{} was not clobbered",
+            occupant.display()
+        );
+    }
+}
