@@ -31,9 +31,8 @@ barge-containers = { path = "crates/barge-containers" }
 barge-gateway = { path = "crates/barge-gateway" }
 barge-machine = { path = "crates/barge-machine" }
 
-# The one platform dependency. Every use of it sits behind the `os` layer
-# (volume identity and free space) and the hold's `flock`; no other module names
-# a syscall or errno.
+# Shared Unix and platform interfaces, used by storage and other crates for
+# filesystem, process, networking and system integration.
 libc = "0.2.190"
 
 # The `barged` client: default features are off, so this is plain blocking

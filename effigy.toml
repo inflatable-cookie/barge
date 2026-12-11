@@ -12,6 +12,18 @@ run = [
   "git diff --check HEAD",
 ]
 
+[tasks."packaging:check"]
+description = "Checks packaged plists and systemd units where supported."
+group = "docs"
+visibility = "public"
+run = "python3 scripts/check-packaging.py"
+
+[tasks."rust:msrv"]
+description = "Checks the consumer libraries on Rust 1.97.1."
+group = "rust"
+visibility = "public"
+run = "RUSTUP_TOOLCHAIN=1.97.1 oxide check -p barge -p barge-machine --no-default-features --locked"
+
 [tasks."rust:compile"]
 description = "Checks all workspace targets and features with Oxide."
 group = "rust"

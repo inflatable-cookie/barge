@@ -15,8 +15,8 @@ Answer: each resource class is placed on one registered volume, and different cl
 
 ## Q-003 — How does Barge change another tool's configuration?
 
-Status: answered 2026-10-26
-Answer: links first; a tool's own setting is written only during an explicit adopt, reported and undoable (Tom); see [resources](resources.md#bindings) and its [adapters](resources.md#adapters).
+Status: revised 2026-12-11
+Answer: Barge manages explicit link bindings; operators manage each tool's own settings. Tom dropped the setting adapter design on 2026-12-11; see [resources](resources.md#bindings).
 
 ## Q-004 — How does Oxide's existing state migrate?
 
@@ -61,5 +61,5 @@ Answer: in both places, with one authority. The account layout is authoritative 
 
 ## Q-015 — How do agents get their scratch and worktree locations?
 
-Status: answered 2026-11-18
-Answer: without coupling. Each tool keeps its own location setting, which Barge sets and checks. Processes inherit locations from the tool that starts them through the standard `TMPDIR`. Interactive agents read a generated, uncommitted `AGENTS.local.md` file (Tom, 2026-11-21). Nucleus and Effigy change nothing and never depend on Barge (Tom approved, 2026-11-18); see [resources](resources.md#reaching-tools-and-agents-without-coupling).
+Status: revised 2026-12-11
+Answer: operators manage each tool's location settings; processes inherit locations from their launcher through `TMPDIR`. Interactive agents can use the global Barge skill and account scratch defaults. Nucleus and Effigy do not depend on Barge; see [resources](resources.md#reaching-tools-and-agents-without-coupling).

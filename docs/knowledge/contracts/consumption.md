@@ -10,7 +10,8 @@ barge = { git = "https://github.com/inflatable-cookie/barge", rev = "<40-hex-com
 Commit the consumer's lockfile. Offline builds need the locked Git commit and
 its locked dependencies seeded in the consumer's Cargo cache in advance. A
 missing candidate is an offline failure, not permission to resolve a moving
-ref. Tags and releases are operator-gated.
+ref. Tom ruled on 2026-11-24 that there are no release tags during active
+development; consumers pin exact commits. Releases remain operator-gated.
 
 ## Forward compatibility
 

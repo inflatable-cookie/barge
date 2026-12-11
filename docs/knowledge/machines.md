@@ -733,8 +733,8 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
   when enabled, operator `labels` when present, `power_supported`,
   `sealing_public_key`, `run_mounts`, and `run_capabilities` (advertising
-  `"cwd"` and `"submodules"` when runs are enabled). These additive fields are
-  omitted from ordinary state. The [placement rules](runs.md#resolution-order)
+  `"cwd"`, `"submodules"`, `"env_places"` and `"images"` when runs are enabled).
+  These additive fields are omitted from ordinary state. The [placement rules](runs.md#resolution-order)
   define how requests use labels and `run_capabilities`.
 - **Post-run awake linger:** `power.keep_awake_after_s` defaults to 600 seconds,
   accepts 0–3600, and 0 disables it. On Linux, after the last active run ends,
