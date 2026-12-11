@@ -40,7 +40,7 @@ use barge_machine::{
 
 use sha2::{Digest, Sha256};
 
-use self::auth_context::{refused, AuthContext, AuthorizedCaller, Proven, UploadGrants};
+use self::auth_context::{refused, AuthContext, AuthorizedCaller, HeadCheck, Proven, UploadGrants};
 use self::control::ControlSocket;
 use self::pool::{ConnectionQueue, Source};
 use self::replay::ReplayGuard;
@@ -830,6 +830,21 @@ impl Daemon {
                 return;
             }
         };
+
+        let checked = self.auth_context().check_head(
+            &head.method,
+            &head.url,
+            &head.headers,
+            head.content_length,
+        );
+        match checked {
+            HeadCheck::Usable => {}
+            HeadCheck::Hold => return,
+            HeadCheck::Ahead((status, body), mac) => {
+                refuse_unread(&mut stream, &head, status, &body, Some(&mac));
+                return;
+            }
+        }
 
         // Uploads screen themselves: they may sign their body's digest.
         let upload = head.method == "POST" && uploads::is_upload_path(head.path());

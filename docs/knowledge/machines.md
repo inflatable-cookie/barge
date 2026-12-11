@@ -265,17 +265,30 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   other DNS name or hosts-file alias a client dials.
 - LAN mode assigns each paired client its own 256-bit key (`clients.json`,
   owner-only). Requests carry `x-barge-client-id` alongside an HMAC of the
-  method, path, timestamp, nonce and body digest; the daemon checks a
-  60-second clock window and rejects repeated nonces, remembering up to 10,000
-  per client. So that a restart forgets nothing that matters, it also refuses
-  timestamps older than its own start, and any up to the newest it accepted
-  from that client before (`replay.json` in its state directory). After a
-  restart, a client is therefore refused until its timestamps pass both. On upgrade from a shared
+  method, path, timestamp, nonce and body digest; the daemon takes a timestamp
+  up to 60 seconds behind its clock and 5 seconds ahead, and rejects repeated
+  nonces, remembering up to 10,000 per client. On upgrade from a shared
   `key_file`, the existing key migrates automatically into `clients.json` as
   the `"legacy"` client so existing clients without `x-barge-client-id` keep
   working until revoked. On the client, credentials are stored separately from
   `machines.json`, owner-only. Removing a machine removes its stored
   credentials before the name can be reused.
+- A restarted daemon can only tell a captured request from a new one by its
+  timestamp, so it holds every paired request signed up to 5 seconds after it
+  started, whether or not the earlier run saw it. It also holds anything up to
+  the newest timestamp recorded for that client (`replay.json` in its state
+  directory), in case its clock has gone back. A first start has no earlier run
+  and only holds what is older than itself. A held request gets no reply: a
+  client waiting for a machine to wake tries again, but would give up on any
+  HTTP refusal. A client whose clock is slow waits that much longer.
+- The bound on fast clocks is 5 seconds because it is also how long a restart
+  holds clients. At 60 seconds the hold alone would outlast the 60 seconds a
+  client waits for a wake by default. The Barge machines are expected to keep
+  NTP time. A request signed further ahead is refused `401 clock_skew`, naming
+  both clocks, and `barge machine status` shows that refusal. If it is no more
+  than 60 seconds ahead it is also recorded, so it cannot be used later. A
+  captured request that never reached the daemon can still be used when its
+  time comes, which takes a client with a wrong clock.
 - After verifying a paired request, the daemon signs its HTTP response with
   the same client key. `x-barge-response-signature` advertises support and
   carries the lowercase hex HMAC-SHA256 tag. The signed bytes are

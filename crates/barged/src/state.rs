@@ -77,6 +77,7 @@ pub struct DaemonState {
     dir: PathBuf,
     machine_id: String,
     sealing_key: Arc<KeyPair>,
+    ran_before: bool,
 }
 
 impl DaemonState {
@@ -95,7 +96,9 @@ impl DaemonState {
             ))
         })?;
         let _lock = StateLock::acquire(&dir)?;
-        let machine_id = ensure_machine_id(&dir.join("machine-id"))?;
+        let machine_id_path = dir.join("machine-id");
+        let ran_before = machine_id_path.exists();
+        let machine_id = ensure_machine_id(&machine_id_path)?;
         let sealing_key = Arc::new(ensure_sealing_key(&dir.join("sealing.key"))?);
         let clients_path = dir.join("clients.json");
         if !clients_path.exists() {
@@ -128,6 +131,7 @@ impl DaemonState {
             dir,
             machine_id,
             sealing_key,
+            ran_before,
         })
     }
 
@@ -144,6 +148,12 @@ impl DaemonState {
     /// Lowercase 64-character hex public key matching [`Self::sealing_key`].
     pub fn sealing_public_key_hex(&self) -> String {
         self.sealing_key.public_key_hex()
+    }
+
+    /// Whether `state_dir` was already set up when this was opened, so an
+    /// earlier daemon may have been sent requests.
+    pub(crate) fn ran_before(&self) -> bool {
+        self.ran_before
     }
 
     /// The newest request timestamp accepted from each client.

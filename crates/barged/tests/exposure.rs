@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use barge::testing::TempDir;
-use barge_machine::{auth, source_upload};
+use barge_machine::{auth, source_upload, DaemonClient};
 use barged::config::Config;
 use barged::{
     Clock, Daemon, PeerError, PeerLookup, PeerNode, PowerBackend, PowerController, PowerTransition,
@@ -56,6 +56,7 @@ impl Clock for FixedClock {
 }
 
 struct Server {
+    clock: Arc<FixedClock>,
     address: SocketAddr,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -82,30 +83,47 @@ impl Server {
         let config = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
         let clock = Arc::new(FixedClock(AtomicU64::new(now_s * 1000)));
         let controller = PowerController::new(Arc::new(NoPower), clock.clone());
-        let daemon = Daemon::new(&config, controller, Arc::new(Nobody), clock).unwrap();
+        let daemon = Daemon::new(&config, controller, Arc::new(Nobody), clock.clone()).unwrap();
         let listener = daemon.bind().unwrap();
         let address = listener.local_addr().unwrap();
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
         let handle = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
         Self {
+            clock,
             address,
             running,
             handle: Some(handle),
         }
     }
 
-    /// Send `request` as written and return the status line's code. Only what
-    /// is given is sent, and the connection stays open for more.
+    fn set_clock(&self, now_s: u64) {
+        self.clock.0.store(now_s * 1000, Ordering::SeqCst);
+    }
+
+    /// Send `request` as written and return the status line's code.
     fn status(&self, request: &str) -> u16 {
+        let response = self.reply(request).expect("no reply");
+        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// Send `request` as written and return the response, or `None` when the
+    /// daemon closes without one. Only what is given is sent, and the
+    /// connection stays open for more.
+    fn reply(&self, request: &str) -> Option<String> {
         let mut stream = TcpStream::connect(self.address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response.split_whitespace().nth(1).unwrap().parse().unwrap()
+        match stream.read_to_string(&mut response) {
+            Ok(_) => {}
+            // Closing on unread bytes resets the connection.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("cannot read the response: {error}"),
+        }
+        (!response.is_empty()).then_some(response)
     }
 }
 
@@ -239,8 +257,12 @@ fn a_body_signed_by_its_digest_must_be_the_one_sent() {
 /// A cancel signed over its body, with the digest header a current client sends
 /// or, as an older one does, without it.
 fn signed_cancel(nonce: u8, send_digest: bool) -> String {
+    signed_cancel_at(START_S, nonce, send_digest)
+}
+
+fn signed_cancel_at(at_s: u64, nonce: u8, send_digest: bool) -> String {
     let body = serde_json::json!({ "schema": barge_machine::CANCEL_SCHEMA }).to_string();
-    let timestamp = START_S.to_string();
+    let timestamp = at_s.to_string();
     let nonce = auth::hex(&[nonce; 16]);
     let path = "/v1/power/cancel";
     let signature = auth::sign(&KEY, "POST", path, &timestamp, &nonce, body.as_bytes()).unwrap();
@@ -317,21 +339,75 @@ fn one_source_cannot_fill_the_pairing_queue() {
 #[test]
 fn a_request_from_before_a_restart_cannot_be_replayed() {
     let temp = TempDir::new("barged-exposure-replay").unwrap();
-    // One signed in the daemon's own second, one by a clock running ahead.
-    let current = signed_state(START_S, 4);
-    let ahead = signed_state(START_S + 50, 5);
+    let delivered = signed_state(START_S, 4);
+    // Captured on the way and never delivered: one signed in the restart's own
+    // second, one as far ahead as a clock may be.
+    let same_second = signed_state(START_S, 5);
+    let ahead = signed_state(START_S + 5, 6);
     let first = Server::start(&temp, START_S);
-    assert_eq!(first.status(&current), 200);
-    assert_eq!(first.status(&current), 401);
-    assert_eq!(first.status(&ahead), 200);
+    assert_eq!(first.status(&delivered), 200);
+    assert_eq!(first.status(&delivered), 401);
     drop(first);
     // Restarted within the same second, then a little later.
-    for (now, later) in [(START_S, 51), (START_S + 5, 52)] {
+    for now in [START_S, START_S + 3] {
         let restarted = Server::start(&temp, now);
-        assert_eq!(restarted.status(&current), 401, "{now}");
-        assert_eq!(restarted.status(&ahead), 401, "{now}");
-        // A second the daemon has not yet accepted is still good.
-        let fresh = signed_state(START_S + later, later as u8);
-        assert_eq!(restarted.status(&fresh), 200, "{now}");
+        for request in [&delivered, &same_second, &ahead] {
+            assert_eq!(restarted.reply(request), None, "{now}");
+        }
+        // Still held once the clock reaches it, and a later one is taken.
+        restarted.set_clock(now + 6);
+        assert_eq!(restarted.reply(&ahead), None, "{now}");
+        assert_eq!(restarted.status(&signed_state(now + 6, 7)), 200, "{now}");
     }
+}
+
+#[test]
+fn a_request_signed_too_far_ahead_is_refused_naming_both_clocks() {
+    let temp = TempDir::new("barged-exposure-skew").unwrap();
+    let server = Server::start(&temp, START_S);
+    assert_eq!(server.status(&signed_state(START_S + 5, 1)), 200);
+    let signed_at = (START_S + 6).to_string();
+    for request in [
+        signed_state(START_S + 6, 2),
+        signed_cancel_at(START_S + 6, 3, true),
+        // An older client's body, verified once it is read.
+        signed_cancel_at(START_S + 6, 4, false),
+    ] {
+        let reply = server.reply(&request).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        assert!(reply.contains("clock_skew"), "{reply}");
+        assert!(reply.contains(&signed_at), "{reply}");
+        assert!(reply.contains(&START_S.to_string()), "{reply}");
+    }
+}
+
+#[test]
+fn a_request_refused_for_being_ahead_is_never_taken_later() {
+    let temp = TempDir::new("barged-exposure-early").unwrap();
+    let early = signed_state(START_S + 30, 1);
+    let older = signed_cancel_at(START_S + 30, 2, false);
+    let server = Server::start(&temp, START_S);
+    assert_eq!(server.status(&early), 401);
+    assert_eq!(server.status(&older), 401);
+    server.set_clock(START_S + 30);
+    assert_eq!(server.status(&early), 401);
+    assert_eq!(server.status(&older), 401);
+    drop(server);
+    let restarted = Server::start(&temp, START_S + 20);
+    restarted.set_clock(START_S + 30);
+    assert_eq!(restarted.reply(&early), None);
+}
+
+#[test]
+fn a_client_with_a_fast_clock_is_told_so_in_a_signed_refusal() {
+    let temp = TempDir::new("barged-exposure-client-skew").unwrap();
+    let now_s = barged::SystemClock.now_unix_ms() / 1000;
+    let server = Server::start(&temp, now_s - 60);
+    server.set_clock(now_s);
+    let client = DaemonClient::at(format!("http://{}", server.address)).with_key(KEY.to_vec());
+    // A signed reply first: from here the client accepts no unsigned one.
+    client.state_with_runs_and_power().unwrap();
+    server.set_clock(now_s - 30);
+    let error = client.state_with_runs_and_power().unwrap_err();
+    assert!(error.message().contains("clock skew"), "{error}");
 }

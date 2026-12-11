@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use barge_machine::{auth, source_upload};
 use sha2::{Digest, Sha256};
 
-use super::replay::{ReplayGuard, CLOCK_WINDOW_S};
+use super::replay::{ReplayGuard, CLOCK_AHEAD_S, CLOCK_BEHIND_S};
 use super::{failure, find_header, lock, Refusal, Request, Surface};
 use crate::config::Serving;
 use crate::state::{ClientRecord, DaemonState, LEGACY_CLIENT_ID};
@@ -53,9 +53,9 @@ pub(super) struct AuthContext {
     pub(super) grants: Arc<UploadGrants>,
 }
 
-/// LAN auth headers naming a paired client, inside the clock window and with an
-/// unused nonce. The MAC itself covers the body and is checked with its digest.
-struct ValidatedLanHeaders<'a> {
+/// LAN auth headers naming a paired client. The MAC covers the body and is
+/// checked with its digest.
+struct LanHeaders<'a> {
     client: ClientRecord,
     key: Vec<u8>,
     timestamp: &'a str,
@@ -63,6 +63,36 @@ struct ValidatedLanHeaders<'a> {
     now: u64,
     nonce: &'a str,
     signature: &'a str,
+}
+
+impl LanHeaders<'_> {
+    fn is_ahead(&self) -> bool {
+        self.seconds > self.now.saturating_add(CLOCK_AHEAD_S)
+    }
+
+    fn verifies(&self, method: &str, url: &str, sha256: &str) -> bool {
+        auth::verify_digest(
+            &self.key,
+            method,
+            url,
+            self.timestamp,
+            self.nonce,
+            sha256,
+            self.signature,
+        )
+    }
+}
+
+/// What a paired request's timestamp settles before the rest of it is looked
+/// at.
+pub(super) enum HeadCheck {
+    Usable,
+    /// An earlier run could have been sent it: close the connection without a
+    /// reply. Clients waiting for a machine to wake try again, and would give
+    /// up on any HTTP refusal.
+    Hold,
+    /// Signed too far ahead. The refusal says so, and is signed for the client.
+    Ahead(Refusal, auth::ResponseMac),
 }
 
 #[derive(Debug, Clone)]
@@ -220,10 +250,71 @@ impl AuthContext {
             .record(&caller.stable_id, source, self.clock.now_unix_ms());
     }
 
-    fn validate_lan_headers<'a>(
+    /// Settle what a request's head allows, before anything else is done with
+    /// it.
+    pub(super) fn check_head(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        content_length: usize,
+    ) -> HeadCheck {
+        if !headers_have_auth(headers) {
+            return HeadCheck::Usable;
+        }
+        // Whatever cannot be read is refused where the request is authorized.
+        let Ok(lan) = self.read_lan_headers(headers) else {
+            return HeadCheck::Usable;
+        };
+        if self.replay.predates_start(&lan.client.id, lan.seconds) {
+            return HeadCheck::Hold;
+        }
+        if !lan.is_ahead() {
+            return HeadCheck::Usable;
+        }
+        let sha256 = if content_length == 0 {
+            Some(auth::hex(&Sha256::digest(b"")))
+        } else {
+            find_header(headers, source_upload::SHA256_HEADER).map(str::to_owned)
+        };
+        match sha256 {
+            Some(sha256) if lan.verifies(method, url, &sha256) => {
+                let mac = auth::ResponseMac::new(&lan.key, lan.signature);
+                HeadCheck::Ahead(self.refuse_ahead(&lan), mac)
+            }
+            // Without a digest the signature is checked once the body is read.
+            _ => HeadCheck::Usable,
+        }
+    }
+
+    /// Refuse a verified request signed too far ahead. One no more than a
+    /// minute ahead is recorded first, so it cannot be used once the daemon's
+    /// clock gets there, even after a restart. A later one is not: the record
+    /// would outlast the client's corrected clock.
+    fn refuse_ahead(&self, lan: &LanHeaders<'_>) -> Refusal {
+        if lan.seconds <= lan.now.saturating_add(CLOCK_BEHIND_S) {
+            if let Err(error) = self
+                .replay
+                .admit(&lan.client.id, lan.nonce, lan.seconds, lan.now)
+            {
+                eprintln!("barged: cannot record a refused request: {error}");
+            }
+        }
+        let message = format!(
+            "clock skew: the client signed this request at {} and the daemon's clock reads {} \
+             (Unix seconds), so the client is {} s ahead; at most {CLOCK_AHEAD_S} s is accepted. \
+             Check time synchronisation on both machines.",
+            lan.seconds,
+            lan.now,
+            lan.seconds.saturating_sub(lan.now),
+        );
+        (401, failure("clock_skew", message))
+    }
+
+    fn read_lan_headers<'a>(
         &self,
         headers: &'a [(String, String)],
-    ) -> std::result::Result<ValidatedLanHeaders<'a>, Refusal> {
+    ) -> std::result::Result<LanHeaders<'a>, Refusal> {
         let client_id = find_header(headers, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
         let client = self
             .state
@@ -241,24 +332,33 @@ impl AuthContext {
         let nonce = find_header(headers, auth::NONCE).ok_or_else(refused)?;
         let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
         let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
-        let now = self.clock.now_unix_ms() / 1000;
-        if self.replay.predates_start(&client.id, seconds)
-            || seconds.abs_diff(now) > CLOCK_WINDOW_S
-            || auth::decode(nonce, 16).is_none()
-            || auth::decode(signature, 32).is_none()
-            || self.replay.seen(&client.id, nonce, now)
-        {
-            return Err(refused());
-        }
-        Ok(ValidatedLanHeaders {
+        Ok(LanHeaders {
             client,
             key,
             timestamp,
             seconds,
-            now,
+            now: self.clock.now_unix_ms() / 1000,
             nonce,
             signature,
         })
+    }
+
+    /// Headers that may be authorized: not held, not too old, and with an
+    /// unused nonce. One signed ahead is left for its signature to be checked.
+    fn validate_lan_headers<'a>(
+        &self,
+        headers: &'a [(String, String)],
+    ) -> std::result::Result<LanHeaders<'a>, Refusal> {
+        let lan = self.read_lan_headers(headers)?;
+        if self.replay.predates_start(&lan.client.id, lan.seconds)
+            || lan.now > lan.seconds.saturating_add(CLOCK_BEHIND_S)
+            || auth::decode(lan.nonce, 16).is_none()
+            || auth::decode(lan.signature, 32).is_none()
+            || self.replay.seen(&lan.client.id, lan.nonce, lan.now)
+        {
+            return Err(refused());
+        }
+        Ok(lan)
     }
 
     pub(super) fn authorize_caller(
@@ -375,16 +475,11 @@ impl AuthContext {
         sha256: &str,
     ) -> std::result::Result<AuthorizedCaller, Refusal> {
         let lan = self.validate_lan_headers(headers)?;
-        if !auth::verify_digest(
-            &lan.key,
-            method,
-            url,
-            lan.timestamp,
-            lan.nonce,
-            sha256,
-            lan.signature,
-        ) {
+        if !lan.verifies(method, url, sha256) {
             return Err(refused());
+        }
+        if lan.is_ahead() {
+            return Err(self.refuse_ahead(&lan));
         }
         match self
             .replay
