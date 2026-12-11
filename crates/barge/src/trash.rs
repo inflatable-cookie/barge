@@ -38,7 +38,7 @@ use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::hold::Mode;
 use crate::os::{Reaped, Removed, Tree};
-use crate::root::{read_marker_in, tree_bytes, MarkerRead, MARKER_NAME};
+use crate::root::{read_marker_in, tree_bytes, MarkerRead, CREATING_NAME, MARKER_NAME};
 use crate::space::{SkippedRoot, SweepReport, SweptRoot};
 
 /// A folder opened for deletion, with the marker that was read through the same
@@ -146,12 +146,13 @@ struct Claimed {
 
 /// Delete a root Barge created and could not finish writing a marker into.
 ///
-/// Only a folder holding nothing but Barge's own marker is removed, and the walk
+/// Only a folder holding nothing but Barge's own marker and creating
+/// ownership file is removed, and the walk
 /// runs on the descriptor it was opened on, so a replacement at the path is never
 /// walked and nothing a consumer put there is deleted.
 pub(crate) fn remove_half_made(path: &Path) -> Result<Removed> {
     let tree = Tree::open(path)?;
-    if !tree.holds_only(&[OsStr::new(MARKER_NAME)])? {
+    if !tree.holds_only(&[OsStr::new(MARKER_NAME), OsStr::new(CREATING_NAME)])? {
         return Err(Error::refused(format!(
             "refusing to delete {}: it holds an entry Barge did not create",
             path.display()

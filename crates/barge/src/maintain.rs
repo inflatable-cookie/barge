@@ -16,11 +16,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::area::{Area, AreaLock, BARGE_DIR, CREATING_DIR, LOCKS_DIR, TRASH_DIR};
+use crate::area::{Area, AreaLock, BARGE_DIR, LOCKS_DIR, TRASH_DIR};
 use crate::error::{Error, Result};
 use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
@@ -1355,13 +1355,13 @@ fn maintain_area(
     None
 }
 
-/// Reap creating siblings a crash left in this area's folders, and forget
-/// creating-intent records whose sibling is gone. A sibling is touched
-/// only when proven: its published v1 marker names this area and the ID
-/// in its name, or no marker was published but the intent record written
-/// before the sibling was made still proves Barge began it (and it holds
-/// nothing but marker temporaries). Everything else is left to the
-/// ordinary straggler rules. Runs in every area, scratch or not.
+/// Reap creating siblings a crash left in this area's folders. A sibling
+/// is touched only when proven: its published v1 marker names this area
+/// and the ID in its name, or no marker was published but the ownership
+/// file written as its first content still proves Barge made it (and it
+/// holds nothing beyond Barge's own publish files). Everything else —
+/// including the empty sibling a crash in the instant after creation
+/// leaves — is left to the ordinary straggler rules. Runs in every area.
 fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_>) -> Result<bool> {
     let key = area.key().label();
     for (directory, _on_volume) in area.search_dirs()? {
@@ -1400,50 +1400,14 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
             }
             pass.bounded.did_work = true;
         }
-        // Forget intent records whose sibling is gone (creation settled or
-        // was reaped above) once they are past grace; a record with a live
-        // sibling still proves a crash leftover and stays.
-        if !dry_run {
-            let records = directory.join(BARGE_DIR).join(CREATING_DIR);
-            if is_real_dir(&records) {
-                let grace_ms = pass.config.straggler_grace_s.saturating_mul(1000);
-                let now_ms = pass.bounded.clock.now_unix_ms();
-                for record_path in sorted_dir_entries(&records)? {
-                    if pass.bounded.expired() {
-                        return Ok(true);
-                    }
-                    let Some(id) = entry_name(&record_path)
-                        .strip_suffix(".json")
-                        .map(str::to_string)
-                    else {
-                        continue;
-                    };
-                    let sibling = directory.join(crate::root::creating_folder(&id));
-                    if fs::symlink_metadata(&sibling).is_ok() {
-                        continue;
-                    }
-                    let aged = fs::symlink_metadata(&record_path)
-                        .and_then(|metadata| metadata.modified())
-                        .ok()
-                        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                        .is_some_and(|age| {
-                            u64::try_from(age.as_millis()).unwrap_or(u64::MAX) + grace_ms <= now_ms
-                        });
-                    if aged {
-                        let _ = fs::remove_file(&record_path);
-                        pass.bounded.did_work = true;
-                    }
-                }
-            }
-        }
     }
     Ok(false)
 }
 
 /// Whether the folder `tree` was opened on is still the proven half-created
 /// root classified for `area_key`: same device and inode, and its proof —
-/// the marker read through the opened descriptor, or the creating-intent
-/// record — still proves it.
+/// the marker read through the opened descriptor, or the sibling's own
+/// ownership file — still proves it.
 fn creating_revalidated(tree: &Tree, path: &Path, area_key: &str, identity: (u64, u64)) -> bool {
     let opened = match tree.directory().metadata() {
         Ok(metadata) => metadata,

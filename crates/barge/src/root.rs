@@ -226,16 +226,18 @@ pub(crate) fn is_creating_leftover(name: &str, marker: &RootMarker) -> bool {
     marker.schema == ROOT_SCHEMA && creating_id(name).is_some_and(|id| id == marker.id)
 }
 
-/// The schema name of a creating-intent record.
+/// The schema name of a creating sibling's ownership file.
 pub(crate) const CREATING_SCHEMA: &str = "barge.creating/1";
 
-/// A record, published inside the area's `.barge/creating/` folder before
-/// the creating sibling is made, that root creation for `id` has begun.
-/// It is what proves ownership of a sibling whose marker was never
-/// published: a crash in that window leaves the record behind, recoverable
-/// by a later pass, while no record means Barge never began the sibling.
+/// The ownership file a creating sibling holds as its first content,
+/// written immediately after Barge makes the sibling folder and removed
+/// again once the root marker exists. It is what proves ownership of a
+/// sibling whose marker was never published. A folder Barge did not make
+/// never receives one: the file is written only inside a sibling this
+/// creation just made, so its presence — like the marker's — is proof,
+/// and its absence means nothing is proven.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CreatingRecord {
+pub(crate) struct CreatingOwnership {
     pub schema: String,
     /// `<namespace>/<area>`.
     pub area: String,
@@ -246,55 +248,61 @@ pub(crate) struct CreatingRecord {
     pub extra: crate::Extra,
 }
 
-/// The intent record `directory` holds for a root being created with `id`.
-pub(crate) fn creating_record_path(directory: &Path, id: &str) -> PathBuf {
-    directory
-        .join(crate::area::BARGE_DIR)
-        .join(crate::area::CREATING_DIR)
-        .join(format!("{id}.json"))
-}
+/// The ownership file name inside a creating sibling.
+pub(crate) const CREATING_NAME: &str = ".barge-creating.json";
 
-/// Publish a creating-intent record by atomic rename.
-pub(crate) fn write_creating_record(directory: &Path, record: &CreatingRecord) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(record).map_err(|source| {
-        Error::unknown_state(format!("cannot encode a creating record: {source}"))
+/// Publish the ownership file into a just-made creating sibling.
+pub(crate) fn write_creating_ownership(folder: &Path, ownership: &CreatingOwnership) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(ownership).map_err(|source| {
+        Error::unknown_state(format!("cannot encode a creating ownership file: {source}"))
     })?;
-    publish(&creating_record_path(directory, &record.id), &bytes)
+    publish(&folder.join(CREATING_NAME), &bytes)
 }
 
-/// Read the creating-intent record for `id`, when one was published.
-pub(crate) fn read_creating_record(directory: &Path, id: &str) -> Option<CreatingRecord> {
-    let bytes = fs::read(creating_record_path(directory, id)).ok()?;
-    let record: CreatingRecord = serde_json::from_slice(&bytes).ok()?;
-    (record.schema == CREATING_SCHEMA && record.id == id).then_some(record)
+/// Read the ownership file in a creating sibling, when it holds a valid one
+/// for `id`.
+pub(crate) fn read_creating_ownership(folder: &Path, id: &str) -> Option<CreatingOwnership> {
+    let bytes = fs::read(folder.join(CREATING_NAME)).ok()?;
+    let ownership: CreatingOwnership = serde_json::from_slice(&bytes).ok()?;
+    (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
 }
 
-/// Whether `name` is the temporary file a marker publish writes beside the
-/// marker (`state::publish` names it `.{marker}.<unique>.tmp`). Used only
-/// to limit what an intent-proven sibling may hold, never as proof itself.
-pub(crate) fn is_marker_temp(name: &str) -> bool {
-    name.starts_with(&format!(".{MARKER_NAME}.")) && name.ends_with(".tmp")
+/// Whether `name` is the temporary file a publish writes beside `base`
+/// (`state::publish` names it `.{base}.<unique>.tmp`). Used only to limit
+/// what a proven sibling may hold, never as proof itself.
+fn is_temp_of(name: &str, base: &str) -> bool {
+    name.starts_with(&format!(".{base}.")) && name.ends_with(".tmp")
 }
 
-/// Whether every entry in `path` is a regular marker temporary file: the
+/// Whether `name` is a temporary file of the marker or ownership publish.
+fn is_creating_temp(name: &str) -> bool {
+    is_temp_of(name, MARKER_NAME) || is_temp_of(name, CREATING_NAME)
+}
+
+/// Whether every entry in `path` is the ownership file or a temporary file
+/// of the two publishes a sibling undergoes before its marker exists: the
 /// only contents a sibling can hold before its marker is published.
-fn creating_contents_are_marker_temps(path: &Path) -> bool {
+fn creating_contents_are_barges(path: &Path) -> bool {
     let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
     entries.flatten().all(|entry| {
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
         entry
             .metadata()
             .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-            && is_marker_temp(&entry.file_name().to_string_lossy())
+            && (name == CREATING_NAME || is_creating_temp(&name))
     })
 }
 
 /// Whether the creating-prefixed folder `name` inside `directory` is a
 /// proven half-created root of `area`: either its published v1 marker
-/// proves it, or no marker was published but the creating-intent record
-/// for the ID in its name does — and it holds nothing but marker
-/// temporaries. Anything else is not Barge's to suppress or reap.
+/// proves it, or no marker was published but the ownership file written
+/// as the sibling's first content does — and it holds nothing beyond
+/// Barge's own publish files. Anything else (including the empty folder
+/// a crash in the instant after creation leaves, before the ownership
+/// file could be written) is not Barge's to suppress or reap.
 pub(crate) fn proven_creating_leftover(
     directory: &Path,
     name: &str,
@@ -307,8 +315,9 @@ pub(crate) fn proven_creating_leftover(
             let Some(id) = creating_id(name) else {
                 return false;
             };
-            read_creating_record(directory, id).is_some_and(|record| record.area == area)
-                && creating_contents_are_marker_temps(&directory.join(name))
+            let sibling = directory.join(name);
+            read_creating_ownership(&sibling, id).is_some_and(|own| own.area == area)
+                && creating_contents_are_barges(&sibling)
         }
         MarkerRead::Invalid(_) => false,
     }

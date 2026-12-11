@@ -40,7 +40,6 @@ pub(crate) const TRASH_DIR: &str = ".trash";
 pub(crate) const LOCKS_DIR: &str = "locks";
 pub(crate) const PINS_DIR: &str = "pins";
 pub(crate) const ACTIVITY_DIR: &str = "activity";
-pub(crate) const CREATING_DIR: &str = "creating";
 const AREA_LOCK: &str = "area.lock";
 /// How many attempts a non-waiting hold makes at a refusal that may be transient,
 /// and the pause between them. The count is what bounds the retry, not a clock:
@@ -329,7 +328,7 @@ impl Area {
         for (directory, on_volume, path, marker_read) in self.scan()? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             // A proven half-created root (its published v1 marker, or the
-            // creating-intent record published before its folder was made,
+            // ownership file written as the sibling's first content,
             // names this area and the ID in its creating name) is never
             // listed, as root or straggler; maintain reaps it past grace.
             // Every other creating-prefixed entry — no proof at all, an
@@ -946,7 +945,6 @@ impl Area {
             barge.join(LOCKS_DIR),
             barge.join(PINS_DIR),
             barge.join(ACTIVITY_DIR),
-            barge.join(CREATING_DIR),
         ] {
             if scoped {
                 self.volume.check_scratch_directory(&folder)?;
@@ -1094,37 +1092,39 @@ enum RootPublish {
 /// onto `path` without replacing anything already there. The marker therefore
 /// exists before the root is ever visible under its final name: a crash
 /// mid-creation leaves only the hidden sibling, never a bare root folder.
-/// Before the sibling is made, a creating-intent record is published inside
-/// the area, so even a crash before the marker leaves recoverable proof
-/// that Barge began this sibling; the record is removed once creation
-/// settles, and maintain reaps any a crash left behind. A half-made sibling
-/// is deleted through the owned walk, so a replacement at its path is
-/// never walked.
+/// The sibling's first content is an ownership file proving Barge made
+/// it, removed again once the marker exists, so even a crash before the
+/// marker leaves recoverable proof. A half-made sibling is deleted
+/// through the owned walk, so a replacement at its path is never walked.
 fn publish_new_root(
     directory: &Path,
     path: &Path,
     id: &str,
     marker: &RootMarker,
 ) -> Result<RootPublish> {
-    let record = root::CreatingRecord {
+    let sibling = directory.join(creating_folder(id));
+    match fs::create_dir(&sibling) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(RootPublish::Occupied(source));
+        }
+        Err(source) => return Err(Error::io("cannot create a root in", path, &source)),
+    }
+    // The sibling's first content proves Barge made this folder. It is
+    // written only now, inside a folder this creation just made, so a
+    // pre-existing folder at this name is never claimed by it. A crash
+    // before this publish leaves an empty folder nothing proves: it is
+    // reported like any foreign folder, never wrongly deleted.
+    let ownership = root::CreatingOwnership {
         schema: root::CREATING_SCHEMA.to_string(),
         area: marker.area.clone(),
         id: id.to_string(),
         created_unix_ms: marker.created_unix_ms,
         extra: crate::Extra::new(),
     };
-    root::write_creating_record(directory, &record)?;
-    let sibling = directory.join(creating_folder(id));
-    match fs::create_dir(&sibling) {
-        Ok(()) => {}
-        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
-            remove_creating_record(directory, id);
-            return Ok(RootPublish::Occupied(source));
-        }
-        Err(source) => {
-            remove_creating_record(directory, id);
-            return Err(Error::io("cannot create a root in", path, &source));
-        }
+    if let Err(error) = root::write_creating_ownership(&sibling, &ownership) {
+        let _ = crate::trash::remove_half_made(&sibling);
+        return Err(error);
     }
     #[cfg(test)]
     CREATE_BEFORE_MARKER_HOOK.with(|hook| {
@@ -1135,7 +1135,6 @@ fn publish_new_root(
     });
     if let Err(error) = root::write_marker(&sibling, marker) {
         let _ = crate::trash::remove_half_made(&sibling);
-        remove_creating_record(directory, id);
         return Err(error);
     }
     #[cfg(test)]
@@ -1145,37 +1144,25 @@ fn publish_new_root(
             hook();
         }
     });
+    // The marker now proves ownership, so the ownership file has done its
+    // job: remove it before publishing, leaving the root with its marker
+    // alone. A crash here still leaves the marker as proof.
+    let _ = fs::remove_file(sibling.join(root::CREATING_NAME));
     match crate::os::rename_no_replace(&sibling, path) {
         Ok(()) => {
             // Best effort: make the rename durable, as a state publish does.
             if let Ok(directory) = File::open(directory) {
                 let _ = directory.sync_all();
             }
-            remove_creating_record(directory, id);
             Ok(RootPublish::Published)
         }
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = crate::trash::remove_half_made(&sibling);
-            remove_creating_record(directory, id);
             Ok(RootPublish::Occupied(source))
         }
         Err(source) => {
             let _ = crate::trash::remove_half_made(&sibling);
-            remove_creating_record(directory, id);
             Err(Error::io("cannot create a root in", path, &source))
-        }
-    }
-}
-
-/// Forget a creating-intent record once creation has settled, syncing its
-/// folder best-effort. A record a crash leaves behind is reaped by
-/// maintain once its sibling is gone and it is past grace.
-fn remove_creating_record(directory: &Path, id: &str) {
-    let path = root::creating_record_path(directory, id);
-    let _ = fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        if let Ok(parent) = File::open(parent) {
-            let _ = parent.sync_all();
         }
     }
 }

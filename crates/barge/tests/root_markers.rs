@@ -375,8 +375,8 @@ fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted
 }
 
 #[test]
-fn a_markerless_sibling_with_an_intent_record_is_reaped_in_a_non_scratch_area() {
-    let setup = setup("root-markers-creating-intent");
+fn a_markerless_sibling_with_an_ownership_file_is_reaped_in_a_non_scratch_area() {
+    let setup = setup("root-markers-creating-ownership");
     let area = setup
         .barge
         .area(AreaSpec::new("test", "roots", "Stash"))
@@ -384,14 +384,13 @@ fn a_markerless_sibling_with_an_intent_record_is_reaped_in_a_non_scratch_area() 
     let directory = area.location().unwrap().path().unwrap().to_path_buf();
     fs::create_dir_all(&directory).unwrap();
 
-    // The pre-marker crash state in a non-scratch area: an empty sibling
-    // plus the intent record published before it was made.
+    // The pre-marker crash state in a non-scratch area: a sibling holding
+    // only the ownership file written as its first content.
     let sibling = directory.join(".barge-creating-0123456789abcdef");
     fs::create_dir(&sibling).unwrap();
-    let record = directory.join(".barge/creating/0123456789abcdef.json");
-    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let ownership = sibling.join(".barge-creating.json");
     fs::write(
-        &record,
+        &ownership,
         br#"{"schema":"barge.creating/1","area":"test/roots","id":"0123456789abcdef","created_unix_ms":1}"#,
     )
     .unwrap();
@@ -404,13 +403,13 @@ fn a_markerless_sibling_with_an_intent_record_is_reaped_in_a_non_scratch_area() 
         .barge
         .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
         .unwrap();
-    for entry in [&sibling, &record] {
+    for entry in [&sibling, &ownership] {
         set_mtime(entry, NOW_MS - DAY_MS);
     }
     setup.barge.maintain(MaintainOptions::new()).unwrap();
     assert!(sibling.exists(), "inside grace");
 
-    for entry in [&sibling, &record] {
+    for entry in [&sibling, &ownership] {
         set_mtime(entry, NOW_MS - 8 * DAY_MS);
     }
     let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
@@ -423,7 +422,6 @@ fn a_markerless_sibling_with_an_intent_record_is_reaped_in_a_non_scratch_area() 
         swept.stragglers
     );
     assert!(!sibling.exists());
-    assert!(!record.exists(), "the settled intent record is forgotten");
 }
 
 #[test]

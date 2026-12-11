@@ -1009,8 +1009,8 @@ fn many_holds_flush_sizes_but_not_acquisition_timestamps() {
     let roots: Vec<_> = (0..256)
         .map(|_| area.create_root("slot").unwrap())
         .collect();
-    // Each root's ownership marker and creating-intent record each remain
-    // durable: one file sync and one folder sync apiece, per root.
+    // Each root's marker and sibling ownership file each remain durable:
+    // one file sync and one folder sync apiece, per root.
     assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (512, 512));
     crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
     let holds: Vec<_> = roots
@@ -1123,26 +1123,18 @@ fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
     }));
     assert!(crashed.is_err(), "the simulated crash stops creation");
 
-    // The sibling exists but holds no marker file at all. The intent
-    // record published before the sibling was made still proves Barge
-    // began it, so listing suppresses it exactly like the post-marker
-    // leftover — never a root, never a straggler.
+    // The sibling exists and holds its ownership file — written as its
+    // first content — but no marker. The ownership file proves Barge
+    // made it, so listing suppresses it exactly like the post-marker
+    // leftover: never a root, never a straggler.
     let siblings = creating_siblings(&directory);
     assert_eq!(siblings.len(), 1);
-    assert!(
-        fs::read_dir(&siblings[0]).unwrap().next().is_none(),
-        "no marker was published"
-    );
-    let sibling_name = siblings[0]
-        .file_name()
+    let entries: Vec<String> = fs::read_dir(&siblings[0])
         .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let id = root::creating_id(&sibling_name).expect("a creating sibling");
-    assert!(
-        root::creating_record_path(&directory, id).is_file(),
-        "the intent record survives the crash"
-    );
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, [root::CREATING_NAME], "no marker was published");
     let listing = area.list_without_bytes().unwrap();
     assert!(listing.roots.is_empty(), "{listing:?}");
     assert!(listing.stragglers.is_empty(), "{listing:?}");
@@ -1204,6 +1196,50 @@ fn an_adopted_root_may_use_the_creating_prefix_as_its_folder_name() {
 }
 
 #[test]
+fn a_pre_existing_sibling_is_never_claimed_as_ours() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    // A foreign folder already occupies the sibling name this creation
+    // would mint, holding only a file whose name resembles a marker
+    // temporary. Creation must discover the collision at `create_dir` —
+    // before writing anything — and leave the occupant exactly as found.
+    let id = "0123456789abcdef";
+    let foreign = directory.join(root::creating_folder(id));
+    fs::create_dir(&foreign).unwrap();
+    let notes = foreign.join("..barge-root.json.notes.tmp");
+    fs::write(&notes, b"the caller's own notes").unwrap();
+    let marker = RootMarker {
+        schema: root::ROOT_SCHEMA.to_string(),
+        area: area.key().label(),
+        id: id.to_string(),
+        label: "slot".to_string(),
+        created_unix_ms: 1,
+        expires_unix_ms: None,
+        folder: None,
+        extra: crate::Extra::new(),
+    };
+    let final_path = directory.join(format!("slot-{id}"));
+    let outcome = publish_new_root(&directory, &final_path, id, &marker).unwrap();
+    assert!(
+        matches!(outcome, RootPublish::Occupied(_)),
+        "the occupied sibling is refused, not claimed"
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
+    assert!(
+        !foreign.join(root::CREATING_NAME).exists(),
+        "no ownership file was written into a folder Barge did not make"
+    );
+    assert!(!final_path.exists());
+    // And it stays reported, never suppressed as a leftover.
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, foreign);
+}
+
+#[test]
 fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
@@ -1229,10 +1265,15 @@ fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
     );
     assert!(!occupied.join(root::MARKER_NAME).exists());
     assert!(creating_siblings(&directory).is_empty());
-    let records = directory.join(BARGE_DIR).join(CREATING_DIR);
-    assert!(
-        fs::read_dir(&records).unwrap().next().is_none(),
-        "settled creations forget their intent records"
+    let published: Vec<String> = fs::read_dir(&root.path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        published,
+        [root::MARKER_NAME],
+        "the ownership file is removed once the marker exists"
     );
     assert_eq!(area.list_without_bytes().unwrap().roots.len(), 1);
 }

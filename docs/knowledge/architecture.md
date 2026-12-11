@@ -85,10 +85,18 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   final name. The sibling a crash does leave is never listed as a root, and
   its ownership is proven, never inferred from its name: either its
   published marker, or — if the crash came before the marker — the
-  creating-intent record published inside the area before the sibling was
-  made (a sibling holding anything but marker temporaries is not proven by
-  the record alone). Listing ignores a proven sibling and maintain reaps it
-  like a straggler once it is past grace, in every area. The deletion claims
+  ownership file written as the sibling's first content, immediately after
+  Barge makes the folder and before anything else (a sibling holding
+  anything beyond Barge's own publish files is not proven by the file
+  alone). There is no journal: the proof lives inside the folder it proves,
+  so a folder Barge did not make never receives one, and a taken sibling
+  name is discovered before anything is written. The one window no proof
+  can cover is the instant between making the sibling and writing that
+  file: a crash there leaves an empty folder nothing proves, reported as
+  a straggler like any foreign folder and retained outside the scratch
+  class — never wrongly deleting matters more than cleaning that window.
+  Listing ignores a proven sibling and maintain reaps it like a straggler
+  once it is past grace, in every area. The deletion claims
   the folder it opened: identity and proof are revalidated under its lock
   before the claim rename, the payload identity is recorded in the claim
   marker and verified after the rename (a replacement is rolled back and
