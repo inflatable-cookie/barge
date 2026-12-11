@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,7 @@ fn handle(home: impl Into<PathBuf>, runtime: &str, host_gib: u64) -> Colima {
         .expect("fixture profiles")
 }
 
+#[cfg(target_os = "macos")]
 fn parse_yaml(text: &str) -> serde_yaml::Value {
     serde_yaml::from_str::<serde_yaml::Value>(text).expect("yaml")
 }

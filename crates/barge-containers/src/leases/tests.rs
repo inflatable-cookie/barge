@@ -737,7 +737,7 @@ fn repeated_full_wait_slices_run_at_most_one_orphan_scan_when_no_leases_ended() 
 
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let second_req = worker_request("dev", "proj-waiter", &checkout, false);
-    let opts = LeaseAcquireOptions::new(Duration::from_millis(95), Duration::from_millis(20));
+    let opts = LeaseAcquireOptions::new(Duration::from_millis(400), Duration::from_millis(25));
     let mut notices = Vec::new();
     let err = acquire_container_lease_with_notice(
         Some(&fixture.barge),

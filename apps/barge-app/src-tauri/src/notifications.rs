@@ -6,9 +6,12 @@
 //! bundle identifier, so notifications fall back to `osascript` `display
 //! notification` while the window carries Approve and Deny.
 
-use crate::machines::PendingPairPrompt;
-#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
+
+use crate::machines::PendingPairPrompt;
+
+/// Callback invoked when a user acts on a pairing notification.
+pub type ActionHandler = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
 /// Delivers native notifications for newly discovered pending pairing requests.
 pub trait PairNotifier: Send + Sync + 'static {
@@ -22,7 +25,7 @@ pub struct NoopNotifier;
 #[cfg(not(target_os = "macos"))]
 impl NoopNotifier {
     /// Constructs a no-op notifier, ignoring the callback used by native platforms.
-    pub fn new(_on_action: Arc<dyn Fn(&str, &str, bool) + Send + Sync>) -> Self {
+    pub fn new(_on_action: ActionHandler) -> Self {
         Self
     }
 }
@@ -57,13 +60,11 @@ mod macos {
 
     use crate::machines::PendingPairPrompt;
 
-    use super::PairNotifier;
+    use super::{ActionHandler, PairNotifier};
 
     const CATEGORY_ID: &str = "barge.pair-request";
     const ACTION_APPROVE: &str = "barge.pair-approve";
     const ACTION_DENY: &str = "barge.pair-deny";
-
-    pub type ActionHandler = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 
     struct DelegateIvars {
         requests: Arc<Mutex<HashMap<String, String>>>,

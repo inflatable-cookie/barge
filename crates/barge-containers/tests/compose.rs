@@ -913,8 +913,10 @@ printf 'accepted EOF\n'
     request.env = BTreeMap::from([("WORKLOAD".into(), "fixture-guest-secret".into())]).into();
     let timeout = Duration::from_secs(2);
     let invocation = compose.exec_invocation(&request, timeout).unwrap();
-    // A write-only regular file forces a real read error in the feeder.
-    let input = fs::File::create(fixture.path("write-only")).unwrap();
+    // A directory descriptor forces a real EISDIR read error in `/bin/cat` on
+    // both macOS and Linux (whereas an empty write-only file can return EOF on
+    // Linux cat implementations that short-circuit zero-length regular files).
+    let input = fs::File::open(fixture.0.path()).unwrap();
     let started = Instant::now();
     let mut running = invocation.with_input(Some(input)).spawn().unwrap();
     let mut output = String::new();

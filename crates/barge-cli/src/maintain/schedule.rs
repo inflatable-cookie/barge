@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Output};
 
 use barge::{Barge, Error, Result};
-use barge_gateway::setup::{plist_path, Command};
+#[cfg(any(target_os = "macos", test))]
+use barge_gateway::setup::plist_path;
+use barge_gateway::setup::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -16,6 +18,7 @@ use crate::output::document;
 const MANAGED_MARKER: &str = "Managed by Barge maintain";
 const RECEIPT_DIR: &str = "maintain";
 const RECEIPT_FILE: &str = "installation.json";
+#[cfg(any(target_os = "macos", test))]
 const INTERVAL_SECS: u64 = 3600;
 
 #[cfg(target_os = "macos")]

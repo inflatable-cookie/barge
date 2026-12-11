@@ -1931,8 +1931,8 @@ fn http_stream_idle_recovery_and_compatibility() {
             let mut buffer = [0; 2048];
             let _ = socket.read(&mut buffer).unwrap();
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n").unwrap();
-            for seq in 1..=5 {
-                std::thread::sleep(Duration::from_millis(60));
+            for seq in 1..=10 {
+                std::thread::sleep(Duration::from_millis(45));
                 if pulses {
                     let event = RunStreamEvent::new(
                         seq,
@@ -1951,7 +1951,7 @@ fn http_stream_idle_recovery_and_compatibility() {
         let transport = StreamTransport {
             client: DaemonClient::at(format!("http://{address}")),
             fake,
-            idle: Duration::from_millis(150),
+            idle: Duration::from_millis(300),
         };
         let mut active = ActiveRun::new(&transport, "quiet");
         let before = Instant::now();

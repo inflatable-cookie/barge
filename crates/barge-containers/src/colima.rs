@@ -235,7 +235,7 @@ impl Colima {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     #[must_use]
     pub(super) fn with_start_timeout_for_tests(mut self, timeout: Duration) -> Self {
         self.start_timeout_override = Some(timeout);
