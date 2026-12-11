@@ -3,16 +3,17 @@
 //! Shallow checkouts bundle against their shallow boundary commits when the
 //! mirror knows them, and otherwise send a shallow seed or tree archive.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use barge::run::{RunOwner, RunSource};
 use flate2::{read::GzEncoder, Compression};
 
 use crate::source_upload::{MAX_BUNDLE_BYTES, MAX_LEGACY_SOURCE_BYTES};
-use crate::RunSourceEncoding;
+use crate::{resolve_submodule_url, RunSourceEncoding, MAX_SUBMODULE_DEPTH};
 
 use crate::{Error, ErrorKind, Result};
 
@@ -465,6 +466,68 @@ fn read_file(path: &Path, limit: usize, over_limit_message: &str) -> Result<Vec<
         return Err(Error::refused(over_limit_message));
     }
     Ok(bytes)
+}
+
+/// The URLs the source's `.gitmodules` names, nested ones included where the
+/// checkout holds them. The credential relay answers for these.
+pub(super) fn submodule_urls(checkout: &Path, source: &RunSource) -> Vec<String> {
+    // The patched tree where the checkout has it, else the base commit.
+    let tree = format!("{}^{{tree}}", source.tree);
+    let patched = git_text(git_in(checkout).args(["cat-file", "-e", &tree])).is_ok();
+    let revision = if patched { &source.tree } else { &source.base };
+    let mut urls = Vec::new();
+    collect_submodule_urls(checkout, revision, &source.repo, 0, &mut urls);
+    urls
+}
+
+fn collect_submodule_urls(
+    checkout: &Path,
+    revision: &str,
+    parent_url: &str,
+    depth: usize,
+    urls: &mut Vec<String>,
+) {
+    // A tree with no `.gitmodules` fails here and declares nothing.
+    let Ok(listing) = git_text(git_in(checkout).args([
+        "config",
+        "-z",
+        "--blob",
+        &format!("{revision}:.gitmodules"),
+        "--get-regexp",
+        r"^submodule\..*\.(path|url)$",
+    ])) else {
+        return;
+    };
+    let mut modules = BTreeMap::<&str, (Option<&str>, Option<&str>)>::new();
+    for (key, value) in listing
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+    {
+        match key.rsplit_once('.') {
+            Some((name, "path")) => modules.entry(name).or_default().0 = Some(value),
+            Some((name, "url")) => modules.entry(name).or_default().1 = Some(value),
+            _ => {}
+        }
+    }
+    for (path, url) in modules.into_values() {
+        let Some(Ok(url)) = url.map(|url| resolve_submodule_url(parent_url, url)) else {
+            continue;
+        };
+        let nested = path.filter(|path| {
+            depth < MAX_SUBMODULE_DEPTH
+                && Path::new(path)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                && checkout.join(path).join(".git").exists()
+        });
+        if let Some(path) = nested {
+            let gitlink = format!("{revision}:{path}");
+            if let Ok(commit) = git_text(git_in(checkout).args(["rev-parse", &gitlink])) {
+                collect_submodule_urls(&checkout.join(path), &commit, &url, depth + 1, urls);
+            }
+        }
+        urls.push(url);
+    }
 }
 
 fn git_in(path: &Path) -> Command {

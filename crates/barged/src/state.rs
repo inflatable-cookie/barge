@@ -1,6 +1,7 @@
 //! Daemon persistent state: stable machine ID, per-client LAN keys, and
 //! one-time migration of a legacy shared `lan.key` file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -16,6 +17,7 @@ use zeroize::Zeroizing;
 use crate::{Error, Result};
 
 const CLIENTS_SCHEMA: &str = "barge.daemon-clients/1";
+const REPLAY_SCHEMA: &str = "barge.daemon-replay/1";
 pub const LEGACY_CLIENT_ID: &str = "legacy";
 
 /// Stored record for one paired LAN client, including its 256-bit HMAC key.
@@ -61,12 +63,27 @@ struct ClientsDocument {
     clients: Vec<ClientRecord>,
 }
 
+/// What a daemon leaves for the next one to refuse replays by.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplayRecord {
+    schema: String,
+    /// Set only by a daemon that stopped cleanly: it held every request signed
+    /// up to this second, and `by_client` is complete. `None` while its writer
+    /// serves, and so after any other end.
+    pub(crate) held_through_s: Option<u64>,
+    /// By client ID, the newest timestamp accepted, or refused while it could
+    /// still be used later, in Unix seconds.
+    pub(crate) by_client: HashMap<String, u64>,
+}
+
 /// Persistent daemon state under `state_dir`.
 #[derive(Debug, Clone)]
 pub struct DaemonState {
     dir: PathBuf,
     machine_id: String,
     sealing_key: Arc<KeyPair>,
+    ran_before: bool,
 }
 
 impl DaemonState {
@@ -85,7 +102,9 @@ impl DaemonState {
             ))
         })?;
         let _lock = StateLock::acquire(&dir)?;
-        let machine_id = ensure_machine_id(&dir.join("machine-id"))?;
+        let machine_id_path = dir.join("machine-id");
+        let ran_before = machine_id_path.exists();
+        let machine_id = ensure_machine_id(&machine_id_path)?;
         let sealing_key = Arc::new(ensure_sealing_key(&dir.join("sealing.key"))?);
         let clients_path = dir.join("clients.json");
         if !clients_path.exists() {
@@ -118,6 +137,7 @@ impl DaemonState {
             dir,
             machine_id,
             sealing_key,
+            ran_before,
         })
     }
 
@@ -134,6 +154,50 @@ impl DaemonState {
     /// Lowercase 64-character hex public key matching [`Self::sealing_key`].
     pub fn sealing_public_key_hex(&self) -> String {
         self.sealing_key.public_key_hex()
+    }
+
+    /// Whether `state_dir` was already set up when this was opened, so an
+    /// earlier daemon may have been sent requests.
+    pub(crate) fn ran_before(&self) -> bool {
+        self.ran_before
+    }
+
+    /// The last replay record, or `None` when there is none to go by.
+    pub(crate) fn replay_record(&self) -> Result<Option<ReplayRecord>> {
+        let _lock = StateLock::acquire(&self.dir)?;
+        let path = self.dir.join("replay.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(Error::new(format!("cannot read {}: {e}", path.display())));
+            }
+        };
+        let record: ReplayRecord = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::new(format!("cannot parse {}: {e}", path.display())))?;
+        if record.schema != REPLAY_SCHEMA {
+            return Err(Error::new(format!(
+                "{} has schema {}, not {REPLAY_SCHEMA}",
+                path.display(),
+                record.schema
+            )));
+        }
+        Ok(Some(record))
+    }
+
+    pub(crate) fn save_replay_record(
+        &self,
+        held_through_s: Option<u64>,
+        by_client: &HashMap<String, u64>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&ReplayRecord {
+            schema: REPLAY_SCHEMA.to_string(),
+            held_through_s,
+            by_client: by_client.clone(),
+        })
+        .map_err(|e| Error::new(format!("cannot encode the replay record: {e}")))?;
+        let _lock = StateLock::acquire(&self.dir)?;
+        write_atomic(&self.dir.join("replay.json"), &bytes, 0o600)
     }
 
     pub fn list_clients(&self) -> Result<Vec<ClientRecord>> {

@@ -17,7 +17,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use barge::run::RunPhase;
-use barge_machine::{base64, ResolvedSecret, SecretPresentation};
+use barge_machine::{
+    base64, git_path_matches, normalize_git_path, ResolvedSecret, SecretPresentation,
+};
 use zeroize::Zeroizing;
 
 use crate::runs::registry::RunHandle;
@@ -211,44 +213,7 @@ impl PhaseGitSecret {
         };
         self.paths
             .iter()
-            .any(|prefix| path_matches_prefix(&norm_path, prefix))
-    }
-}
-
-fn normalize_git_path(raw: &str) -> Option<String> {
-    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
-    if trimmed.is_empty()
-        || trimmed.chars().any(|ch| ch.is_whitespace() || ch == '\0')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
-        return None;
-    }
-    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    if without_git.is_empty() {
-        return None;
-    }
-    Some(without_git.to_ascii_lowercase())
-}
-
-pub(crate) fn path_matches_prefix(normalized_path: &str, raw_prefix: &str) -> bool {
-    let trimmed = raw_prefix.strip_prefix('/').unwrap_or(raw_prefix);
-    let clean = trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    if clean.is_empty() {
-        return false;
-    }
-    if clean.ends_with('/') {
-        normalized_path.starts_with(&clean)
-    } else {
-        normalized_path == clean
-            || normalized_path
-                .strip_prefix(&clean)
-                .is_some_and(|rest| rest.starts_with('/'))
+            .any(|prefix| git_path_matches(&norm_path, prefix))
     }
 }
 
@@ -884,23 +849,23 @@ mod tests {
 
     #[test]
     fn git_path_prefix_matching_blocks_prefix_confusion() {
-        assert!(path_matches_prefix(
+        assert!(git_path_matches(
             "inflatable-cookie/praxis",
             "inflatable-cookie/praxis"
         ));
-        assert!(path_matches_prefix(
+        assert!(git_path_matches(
             "inflatable-cookie/praxis",
             "inflatable-cookie/praxis.git"
         ));
-        assert!(path_matches_prefix(
+        assert!(git_path_matches(
             "inflatable-cookie/praxis",
             "inflatable-cookie/"
         ));
-        assert!(!path_matches_prefix(
+        assert!(!git_path_matches(
             "inflatable-cookie/praxis-evil",
             "inflatable-cookie/praxis"
         ));
-        assert!(!path_matches_prefix(
+        assert!(!git_path_matches(
             "other-org/praxis",
             "inflatable-cookie/praxis"
         ));

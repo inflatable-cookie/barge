@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
+use barge_machine::SubmoduleUrlError;
+
 use crate::runs::exec::HostEnv;
 use crate::runs::git::{isolated_git_command, run_git, slot_git_command};
 use crate::{Error, Result};
@@ -186,109 +188,21 @@ pub(super) fn validate_git_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_relative_url(url: &str) -> bool {
-    url == "." || url == ".." || url.starts_with("./") || url.starts_with("../")
-}
-
 /// Resolve a relative submodule URL (`./...` or `../...`) against `parent_url`
 /// when `parent_url` is a network URL; otherwise refuse.
 pub(crate) fn resolve_submodule_url(parent_url: &str, raw_url: &str) -> Result<String> {
-    let raw = raw_url.trim();
-    if !is_relative_url(raw) {
-        return Ok(raw.to_owned());
-    }
-    let parent = parse_network_base(parent_url).ok_or_else(|| {
-        Error::new(format!(
-            "relative URL cannot resolve because parent source {:?} is not a network URL",
-            redact_url_credentials(parent_url)
-        ))
-    })?;
-    let mut segments = parent.segments;
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if segments.pop().is_none() {
-                    return Err(Error::new(
-                        "relative URL climbs above the parent repository root",
-                    ));
-                }
+    barge_machine::resolve_submodule_url(parent_url, raw_url).map_err(|error| {
+        Error::new(match error {
+            SubmoduleUrlError::LocalParent => format!(
+                "relative URL cannot resolve because parent source {:?} is not a network URL",
+                redact_url_credentials(parent_url)
+            ),
+            SubmoduleUrlError::AboveRoot => {
+                "relative URL climbs above the parent repository root".to_owned()
             }
-            other => segments.push(other.to_owned()),
-        }
-    }
-    if segments.is_empty() {
-        return Err(Error::new("resolved submodule URL has no repository path"));
-    }
-    Ok(match parent.kind {
-        NetworkBaseKind::Scheme { scheme, authority } => {
-            format!("{scheme}://{authority}/{}", segments.join("/"))
-        }
-        NetworkBaseKind::Scp { user_host } => {
-            format!("{user_host}:{}", segments.join("/"))
-        }
+            SubmoduleUrlError::NoPath => "resolved submodule URL has no repository path".to_owned(),
+        })
     })
-}
-
-enum NetworkBaseKind {
-    Scheme { scheme: String, authority: String },
-    Scp { user_host: String },
-}
-
-struct NetworkBase {
-    kind: NetworkBaseKind,
-    segments: Vec<String>,
-}
-
-fn parse_network_base(url: &str) -> Option<NetworkBase> {
-    let trimmed = url.trim().trim_end_matches('/');
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let scheme_lower = scheme.to_ascii_lowercase();
-        if !matches!(scheme_lower.as_str(), "https" | "http" | "ssh" | "git") {
-            return None;
-        }
-        let (authority, path) = match rest.split_once('/') {
-            Some((auth, path)) => (auth, path),
-            None => (rest, ""),
-        };
-        if authority.is_empty() || authority.chars().any(char::is_whitespace) {
-            return None;
-        }
-        let segments = path
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        return Some(NetworkBase {
-            kind: NetworkBaseKind::Scheme {
-                scheme: scheme_lower,
-                authority: authority.to_owned(),
-            },
-            segments,
-        });
-    }
-    if let Some((user_host, path)) = trimmed.split_once(':') {
-        if !user_host.is_empty()
-            && user_host.len() > 1
-            && !user_host.contains('/')
-            && !user_host.contains('\\')
-            && !user_host.chars().any(char::is_whitespace)
-            && !path.is_empty()
-        {
-            let segments = path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            return Some(NetworkBase {
-                kind: NetworkBaseKind::Scp {
-                    user_host: user_host.to_owned(),
-                },
-                segments,
-            });
-        }
-    }
-    None
 }
 
 /// Remove any embedded userinfo password (or HTTP/HTTPS userinfo) before

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod base64;
 pub mod daemon;
 pub mod discover;
+mod git_url;
 pub mod link;
 pub mod pair;
 mod protocol;
@@ -25,6 +26,10 @@ pub use discover::{
     backfill, browse_at, follow_addresses, match_registered_with, Backfilled, DiscoveredMachine,
     MatchProbe, MdnsBrowser, NetworkProbe, UdpMdnsBrowser, DEFAULT_DISCOVER_TIMEOUT,
     MDNS_SERVICE_TYPE,
+};
+pub use git_url::{
+    git_path_matches, normalize_git_path, resolve_submodule_url, SubmoduleUrlError,
+    MAX_SUBMODULE_DEPTH,
 };
 pub use link::{remember_path, MachineLink, Reached, LAN_CONNECT_TIMEOUT};
 pub use pair::{

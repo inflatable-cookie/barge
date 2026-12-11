@@ -693,12 +693,15 @@ impl DaemonClient {
         if self.key.is_none() {
             return Ok((request, None));
         }
-        self.apply_auth_digest(
-            request,
-            method,
-            path,
-            &crate::auth::hex(&Sha256::digest(body)),
-        )
+        let sha256 = crate::auth::hex(&Sha256::digest(body));
+        // With the digest in a header, `barged` verifies the signature before
+        // it reads the body. Older daemons ignore it.
+        let request = if body.is_empty() {
+            request
+        } else {
+            request.header(crate::source_upload::SHA256_HEADER, &sha256)
+        };
+        self.apply_auth_digest(request, method, path, &sha256)
     }
 
     fn apply_auth_digest<B>(

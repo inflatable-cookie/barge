@@ -28,6 +28,9 @@ pub enum GitRelayPolicy {
         hosts: Option<Vec<String>>,
         /// Allowed phases; `None` defaults to `["prepare"]`.
         phases: Option<Vec<RunPhase>>,
+        /// Repositories the relay answers for besides the ones the run's source
+        /// declares, as `host/path`; a trailing `/` covers an owner.
+        repos: Vec<String>,
     },
 }
 
@@ -420,6 +423,15 @@ impl Targets {
                     validate_relay_host(host).map_err(|error| invalid(&path, error))?;
                 }
             }
+            if let Some(GitRelayConfig {
+                policy: GitRelayPolicy::Configured { repos, .. },
+                ..
+            }) = &target.git_relay
+            {
+                for repo in repos {
+                    validate_relay_repo(repo).map_err(|error| invalid(&path, error))?;
+                }
+            }
             if let Some(config) = &target.git_relay {
                 let policy = if config.unknown_fields.is_empty() {
                     config.policy.clone()
@@ -704,12 +716,32 @@ fn validate_relay_host(host: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_relay_repo(repo: &str) -> Result<()> {
+    let refused = || {
+        Error::usage(format!(
+            "git_relay repo {repo:?} must be a host and a repository path, such as github.com/owner/repo"
+        ))
+    };
+    let (host, path) = repo.split_once('/').ok_or_else(refused)?;
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || path.contains(['?', '#', '\\'])
+        || path.contains("..")
+    {
+        return Err(refused());
+    }
+    validate_relay_host(host)
+}
+
 #[derive(Deserialize)]
 struct GitRelayObject {
     #[serde(default)]
     hosts: Option<Vec<String>>,
     #[serde(default)]
     phases: Option<Vec<RunPhase>>,
+    #[serde(default)]
+    repos: Vec<String>,
     #[serde(flatten)]
     unknown_fields: UnknownFields,
 }
@@ -732,6 +764,7 @@ impl<'de> Deserialize<'de> for GitRelayConfig {
                 GitRelayPolicy::Configured {
                     hosts: None,
                     phases: None,
+                    repos: Vec::new(),
                 },
                 UnknownFields::new(),
             ),
@@ -739,6 +772,7 @@ impl<'de> Deserialize<'de> for GitRelayConfig {
                 GitRelayPolicy::Configured {
                     hosts: object.hosts,
                     phases: object.phases,
+                    repos: object.repos,
                 },
                 object.unknown_fields,
             ),

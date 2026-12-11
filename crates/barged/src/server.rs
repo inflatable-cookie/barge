@@ -1,21 +1,28 @@
 //! The HTTP surface: power endpoints, pairing, approval and client revocation.
 //!
-//! Every response is JSON with a `schema` field, errors included. The daemon
-//! handles one request at a time on purpose: there is one operator and one
-//! pending power action, so a thread pool would add concurrency (and races)
-//! without adding anything.
+//! Every response is JSON with a `schema` field, errors included. The accept
+//! loop only queues connections: a bounded pool answers them, and uploads and
+//! long-lived responses move to threads of their own. No body is read before
+//! its headers pass [`auth_context`], and admitting work or a power action takes the
+//! admission lock.
 
+mod auth_context;
 mod control;
 mod guard;
+mod pool;
+mod replay;
 mod services;
+mod transfer;
+mod uploads;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,27 +31,29 @@ use barge_machine::{
     auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
     MachineLoad, PairApproved, PairCommit, PairDecision, PairDenied, PairRequest, PairReveal,
     PairStatus, PowerRequest, PowerResult, PowerState, PresenceHold, PresenceResult,
-    RunCancelRequest, RunGitCredentialRequest, RunHaveRequest, RunOutputStream, RunStartRequest,
-    RunStreamEvent, RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA,
-    DEFAULT_PRESENCE_ALLOW_TTL_S, PAIR_COMMIT_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA,
-    PAIR_REVEAL_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_ALLOW_TTL_S, PRESENCE_RESULT_SCHEMA,
-    RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
-    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
-    RUN_UPLOAD_REQUEST_SCHEMA,
+    RunCancelRequest, RunGitCredentialRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
+    RunStreamEventKind, State, CANCEL_SCHEMA, DEFAULT_PRESENCE_ALLOW_TTL_S, PAIR_COMMIT_SCHEMA,
+    PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, PAIR_REVEAL_SCHEMA, POWER_REQUEST_SCHEMA,
+    PRESENCE_ALLOW_TTL_S, PRESENCE_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA,
+    RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER, RUN_START_REQUEST_SCHEMA,
 };
 
 use sha2::{Digest, Sha256};
 
+use self::auth_context::{refused, AuthContext, AuthorizedCaller, HeadCheck, Proven, UploadGrants};
 use self::control::ControlSocket;
+use self::pool::{ConnectionQueue, Source};
+use self::replay::ReplayGuard;
+use self::uploads::UploadSlots;
 use crate::config::{ControlSettings, PresenceConfig, Serving, TailnetListen};
 use crate::idle_suspend::{Handback, HandbackSettings, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
 use crate::notify::{PairAction, PairNotification, PairingNotifier};
-use crate::pairing::{PairDecisionError, PairStartError, PairingStore};
+use crate::pairing::{PairDecisionError, PairStartError, PairingStore, Ready};
 use crate::runs::registry::StreamAttach;
-use crate::runs::{LogChunk, RetainedOutput, RunError, RunManager};
-use crate::state::{DaemonState, LEGACY_CLIENT_ID};
+use crate::runs::{LogChunk, RetainedLog, RetainedOutput, RunError, RunManager};
+use crate::state::DaemonState;
 use crate::tailnet::{TailnetSelf, TailnetSide, TailnetStatus, TailscaleStatus, Timing};
 use crate::{
     Allowlist, Clock, Config, Error, PeerLookup, PeerNode, PowerController, RequestError,
@@ -56,17 +65,11 @@ const MAX_BODY: u64 = 16 * 1024;
 /// The largest request body accepted on `POST /v1/runs/start` and
 /// `POST /v1/runs/<id>/git-credential` (leaving headroom for sealed secrets).
 const MAX_RUN_CONTROL_BODY: u64 = 256 * 1024;
-/// The largest request body accepted on `POST /v1/runs/upload` (64 MiB).
-const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024;
-/// Maximum concurrent off-loop `/v1/runs/upload` and `/v1/runs/have` handlers.
-const MAX_CONCURRENT_OFFLOOP: usize = 4;
 /// Chunk size for replaying a retained on-disk log over `/v1/runs/<id>/stream`.
 const REPLAY_CHUNK_BYTES: usize = 4096;
 /// How long a blocked accept waits before the stop flag is checked again.
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
-const UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
-const SOURCE_UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const STREAM_KEEPALIVE: Duration = Duration::from_secs(15);
 const STREAM_POLL: Duration = Duration::from_millis(100);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -190,6 +193,7 @@ pub struct Daemon {
     state: Arc<DaemonState>,
     pairing: Arc<PairingStore>,
     refuse_legacy_pairing: bool,
+    refuse_unsigned_bodies: bool,
     network: Arc<dyn NetworkLookup>,
     notifier: Arc<dyn PairingNotifier>,
     advertiser: Arc<dyn MdnsAdvertiser>,
@@ -201,9 +205,10 @@ pub struct Daemon {
     /// Asks tailscaled for this node's name in the tailnet-only shape, which
     /// has no tailnet side to learn it from.
     node_status: Option<Box<dyn TailnetStatus>>,
-    nonces: Arc<Mutex<HashMap<String, u64>>>,
+    replay: Arc<ReplayGuard>,
+    grants: Arc<UploadGrants>,
     runs: Arc<RunManager>,
-    offloop_in_flight: Arc<AtomicUsize>,
+    upload_slots: UploadSlots,
     load_probe: Arc<dyn LoadProbe>,
     load_cache: Mutex<Option<CachedLoad>>,
     presence: Arc<Mutex<PresenceControls>>,
@@ -215,274 +220,11 @@ pub struct Daemon {
     idle_suspend_after_s: Option<u64>,
     /// The running idle hand-back, when this build started one.
     idle_suspend: Mutex<Option<Handback>>,
-    /// Serializes run admission with the hand-back's sleep request. A run is
-    /// admitted only while no countdown is pending, and the hand-back reads
-    /// the active work under the same lock before it schedules one.
+    /// Serializes run admission with power actions and the hand-back's sleep
+    /// request. A run is admitted only while no countdown is pending, and each
+    /// of the others reads the active work under the same lock before it
+    /// schedules one.
     admission: Arc<Mutex<()>>,
-}
-
-/// RAII counter guard for concurrent off-loop upload/have handlers.
-struct OffloopGuard(Arc<AtomicUsize>);
-
-impl OffloopGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
-        let mut current = counter.load(Ordering::SeqCst);
-        loop {
-            if current >= MAX_CONCURRENT_OFFLOOP {
-                return None;
-            }
-            match counter.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Some(Self(Arc::clone(counter))),
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
-
-impl Drop for OffloopGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// Shared caller-authorization state cloned into worker threads for
-/// off-accept-loop endpoints (`/v1/runs/upload` and `/v1/runs/have`).
-#[derive(Clone)]
-struct AuthContext {
-    peers: Arc<dyn PeerLookup>,
-    allowlist: Allowlist,
-    clock: Arc<dyn Clock>,
-    state: Arc<DaemonState>,
-    serving: Serving,
-    nonces: Arc<Mutex<HashMap<String, u64>>>,
-}
-
-/// Validated LAN auth headers and paired client key shared between pre-body
-/// screening (`precheck_caller`) and full body HMAC verification (`authorize_lan`).
-struct ValidatedLanHeaders<'a> {
-    client: crate::state::ClientRecord,
-    key: Vec<u8>,
-    timestamp: &'a str,
-    seconds: u64,
-    now: u64,
-    nonce: &'a str,
-    signature: &'a str,
-}
-
-#[derive(Debug)]
-struct AuthorizedCaller {
-    node: PeerNode,
-    response_mac: Option<auth::ResponseMac>,
-}
-
-impl AuthorizedCaller {
-    fn authenticate_response(self, response_mac: &mut Option<auth::ResponseMac>) -> PeerNode {
-        *response_mac = self.response_mac;
-        self.node
-    }
-}
-
-impl AuthContext {
-    fn has_lan(&self) -> bool {
-        matches!(self.serving, Serving::Lan | Serving::Both)
-    }
-
-    /// Lightweight caller gate run BEFORE reading a large request body:
-    /// - On the tailnet (without LAN auth headers), verifies the peer against
-    ///   Tailscale `whois` and the allowlist immediately.
-    /// - On the LAN (or tailnet with LAN auth headers), requires the headers
-    ///   to name an existing paired client with a valid timestamp window,
-    ///   16-byte hex nonce, and 32-byte hex signature format.
-    ///
-    /// Full HMAC verification still runs over the complete body afterwards.
-    fn precheck_caller(
-        &self,
-        headers: &[(String, String)],
-        peer: Option<SocketAddr>,
-        surface: Surface,
-    ) -> std::result::Result<(), Refusal> {
-        match surface {
-            Surface::Lan => self.precheck_lan_headers(headers),
-            Surface::Tailnet if self.has_lan() => {
-                if headers_have_auth(headers) {
-                    self.precheck_lan_headers(headers)
-                        .or_else(|_| self.authorize(peer).map(|_| ()))
-                } else {
-                    self.authorize(peer).map(|_| ())
-                }
-            }
-            Surface::Tailnet => self.authorize(peer).map(|_| ()),
-        }
-    }
-
-    fn validate_lan_headers<'a>(
-        &self,
-        headers: &'a [(String, String)],
-    ) -> std::result::Result<ValidatedLanHeaders<'a>, Refusal> {
-        let refused = || (401, failure("not_authorized", "authentication failed"));
-        let client_id = find_header(headers, auth::CLIENT_ID).unwrap_or(LEGACY_CLIENT_ID);
-        let client = self
-            .state
-            .find_client(client_id)
-            .map_err(|error| {
-                eprintln!("barged: cannot read paired clients: {error}");
-                (500, failure("internal", "cannot read paired clients"))
-            })?
-            .ok_or_else(refused)?;
-        let key = client.key_bytes().ok_or_else(|| {
-            eprintln!("barged: stored key for client {:?} is invalid", client.id);
-            (500, failure("internal", "invalid stored client key"))
-        })?;
-        let timestamp = find_header(headers, auth::TIMESTAMP).ok_or_else(refused)?;
-        let nonce = find_header(headers, auth::NONCE).ok_or_else(refused)?;
-        let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
-        let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
-        let now = self.clock.now_unix_ms() / 1000;
-        if seconds.abs_diff(now) > 60
-            || auth::decode(nonce, 16).is_none()
-            || auth::decode(signature, 32).is_none()
-        {
-            return Err(refused());
-        }
-        Ok(ValidatedLanHeaders {
-            client,
-            key,
-            timestamp,
-            seconds,
-            now,
-            nonce,
-            signature,
-        })
-    }
-
-    fn precheck_lan_headers(
-        &self,
-        headers: &[(String, String)],
-    ) -> std::result::Result<(), Refusal> {
-        self.validate_lan_headers(headers).map(|_| ())
-    }
-
-    fn authorize_caller(
-        &self,
-        request: &Request,
-        peer: Option<SocketAddr>,
-        surface: Surface,
-    ) -> std::result::Result<AuthorizedCaller, Refusal> {
-        self.authorize_caller_digest(
-            &request.method,
-            &request.url,
-            &request.headers,
-            &auth::hex(&Sha256::digest(request.body.as_bytes())),
-            peer,
-            surface,
-        )
-    }
-
-    fn authorize_caller_digest(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        sha256: &str,
-        peer: Option<SocketAddr>,
-        surface: Surface,
-    ) -> std::result::Result<AuthorizedCaller, Refusal> {
-        let tailnet = || {
-            self.authorize(peer).map(|node| AuthorizedCaller {
-                node,
-                response_mac: None,
-            })
-        };
-        match surface {
-            Surface::Lan => self.authorize_lan_digest(method, url, headers, sha256),
-            Surface::Tailnet if self.has_lan() => self
-                .authorize_lan_digest(method, url, headers, sha256)
-                .or_else(|_| tailnet()),
-            Surface::Tailnet => {
-                let mut caller = tailnet()?;
-                // A tailnet-only listener still requires whois. A valid
-                // paired key also lets it authenticate the response.
-                if headers_have_auth(headers) {
-                    caller.response_mac = self
-                        .authorize_lan_digest(method, url, headers, sha256)?
-                        .response_mac;
-                }
-                Ok(caller)
-            }
-        }
-    }
-
-    fn authorize(&self, peer: Option<SocketAddr>) -> std::result::Result<PeerNode, Refusal> {
-        let Some(peer) = peer else {
-            return Err((
-                403,
-                failure("not_authorized", "the request carries no peer address"),
-            ));
-        };
-        let node = self.peers.identify(peer).map_err(|error| {
-            (
-                403,
-                failure(
-                    "not_authorized",
-                    format!("cannot identify the caller at {peer}: {error}"),
-                ),
-            )
-        })?;
-        if !self.allowlist.accepts(&node) {
-            return Err((
-                403,
-                failure(
-                    "not_authorized",
-                    format!(
-                        "node {:?} ({}) is not on the allowlist",
-                        node.name, node.stable_id
-                    ),
-                ),
-            ));
-        }
-        Ok(node)
-    }
-
-    fn authorize_lan_digest(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        sha256: &str,
-    ) -> std::result::Result<AuthorizedCaller, Refusal> {
-        let refused = || (401, failure("not_authorized", "authentication failed"));
-        let lan = self.validate_lan_headers(headers)?;
-        if !auth::verify_digest(
-            &lan.key,
-            method,
-            url,
-            lan.timestamp,
-            lan.nonce,
-            sha256,
-            lan.signature,
-        ) {
-            return Err(refused());
-        }
-        let replay_key = format!("{}:{}", lan.client.id, lan.nonce);
-        let mut nonces = self
-            .nonces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        nonces.retain(|_, expiry| *expiry >= lan.now);
-        if nonces.contains_key(&replay_key) || nonces.len() >= 10000 {
-            return Err(refused());
-        }
-        nonces.insert(replay_key, lan.seconds.saturating_add(60));
-        Ok(AuthorizedCaller {
-            node: PeerNode::new(lan.client.id, lan.client.name),
-            response_mac: Some(auth::ResponseMac::new(&lan.key, lan.signature)),
-        })
-    }
 }
 
 impl fmt::Debug for Daemon {
@@ -551,6 +293,14 @@ enum Handled {
     ServiceLogs(String, LogChunk),
     /// A retained output's bytes, sent as they are read.
     File(RetainedOutput),
+    /// A retained log, encoded as it is read.
+    Log(RetainedLog),
+}
+
+/// An accepted connection waiting for a worker.
+enum Job {
+    Tcp(TcpStream, SocketAddr, Surface),
+    Control(UnixStream),
 }
 
 type RouteOutcome = std::result::Result<Handled, Refusal>;
@@ -586,6 +336,11 @@ impl Daemon {
             config.resolved_presence(),
             Arc::clone(&clock),
         ));
+        let state = Arc::new(state);
+        let replay = Arc::new(ReplayGuard::open(
+            Arc::clone(&state),
+            clock.now_unix_ms() / 1000,
+        )?);
         let mut daemon = Self {
             listen: config.listen,
             display_name,
@@ -595,9 +350,10 @@ impl Daemon {
             peers,
             allowlist: config.allowlist(),
             clock,
-            state: Arc::new(state),
+            state,
             pairing: Arc::new(PairingStore::default()),
             refuse_legacy_pairing: config.refuse_legacy_pairing,
+            refuse_unsigned_bodies: config.refuse_unsigned_bodies,
             network: Arc::new(SystemNetworkLookup),
             notifier: default_notifier(),
             advertiser: default_advertiser(),
@@ -607,9 +363,10 @@ impl Daemon {
             node_status: (config.serving() == Serving::Tailnet).then(|| {
                 Box::new(TailscaleStatus::new(config.tailnet_socket())) as Box<dyn TailnetStatus>
             }),
-            nonces: Arc::new(Mutex::new(HashMap::new())),
+            replay,
+            grants: Arc::default(),
             runs,
-            offloop_in_flight: Arc::new(AtomicUsize::new(0)),
+            upload_slots: UploadSlots::default(),
             load_probe,
             load_cache: Mutex::new(None),
             presence: Arc::new(Mutex::new(PresenceControls::default())),
@@ -799,8 +556,53 @@ impl Daemon {
             .build()
             .map_err(|error| Error::new(format!("cannot start service tunnel worker: {error}")))?;
         let control = self.bind_control()?;
+        self.replay.begin()?;
         self.check_tailnet(Instant::now());
         let _mdns = self.start_mdns(listeners.first());
+        let queue = ConnectionQueue::new(pool::LIMITS);
+        let served = std::thread::scope(|scope| {
+            let _closer = queue.closer();
+            for _ in 0..pool::WORKERS {
+                std::thread::Builder::new()
+                    .name("barged-request".to_string())
+                    .spawn_scoped(scope, || {
+                        while let Some((job, _claim)) = queue.pop() {
+                            // A panic must not cost the pool a worker.
+                            let served = panic::catch_unwind(AssertUnwindSafe(|| {
+                                self.serve_job(job, control.as_ref(), tunnels.handle());
+                            }));
+                            if served.is_err() {
+                                eprintln!("barged: a request handler panicked");
+                            }
+                        }
+                    })
+                    .map_err(|error| {
+                        Error::new(format!("cannot start a request worker: {error}"))
+                    })?;
+            }
+            self.accept(&listeners, control.as_ref(), &queue, running)
+        });
+        // With the workers done, only upload handlers can still authorize. The
+        // record is not marked clean while one might.
+        if self.upload_slots.drain(uploads::DRAIN_WAIT) {
+            self.replay.finish();
+        } else {
+            eprintln!("barged: an upload is still being handled; the next start holds longer");
+        }
+        served?;
+        self.stop_idle_suspend();
+        self.runs.shutdown(RUN_SHUTDOWN_WAIT);
+        Ok(())
+    }
+
+    /// Queue connections for the workers until `running` clears.
+    fn accept(
+        &self,
+        listeners: &[TcpListener],
+        control: Option<&ControlSocket>,
+        queue: &ConnectionQueue<Job>,
+        running: &AtomicBool,
+    ) -> crate::Result<()> {
         let primary = self.primary_surface();
         while running.load(Ordering::SeqCst) {
             let mut accepted_any = false;
@@ -810,7 +612,7 @@ impl Daemon {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         accepted_any = true;
-                        self.handle(stream, peer, surface, tunnels.handle());
+                        enqueue(queue, Some(peer.ip()), Job::Tcp(stream, peer, surface));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(error) => {
@@ -818,25 +620,43 @@ impl Daemon {
                     }
                 }
             }
-            if let Some(socket) = &control {
+            if let Some(socket) = control {
                 if let Some(stream) = socket.accept().map_err(|error| {
                     Error::new(format!("cannot accept a control request: {error}"))
                 })? {
                     accepted_any = true;
-                    self.handle_control(socket, stream);
+                    enqueue(queue, None, Job::Control(stream));
                 }
             }
             if let Some((stream, peer)) = self.accept_tailnet()? {
                 accepted_any = true;
-                self.handle(stream, peer, Surface::Tailnet, tunnels.handle());
+                enqueue(
+                    queue,
+                    Some(peer.ip()),
+                    Job::Tcp(stream, peer, Surface::Tailnet),
+                );
             }
             if !accepted_any {
                 std::thread::sleep(ACCEPT_POLL);
             }
         }
-        self.stop_idle_suspend();
-        self.runs.shutdown(RUN_SHUTDOWN_WAIT);
         Ok(())
+    }
+
+    fn serve_job(
+        &self,
+        job: Job,
+        control: Option<&ControlSocket>,
+        tunnels: &tokio::runtime::Handle,
+    ) {
+        match job {
+            Job::Tcp(stream, peer, surface) => self.handle(stream, peer, surface, tunnels),
+            Job::Control(stream) => {
+                if let Some(socket) = control {
+                    self.handle_control(socket, stream);
+                }
+            }
+        }
     }
 
     /// Start handing idle suspend back to the desktop when the last keep-awake
@@ -967,8 +787,36 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             state: Arc::clone(&self.state),
             serving: self.serving,
-            nonces: Arc::clone(&self.nonces),
+            replay: Arc::clone(&self.replay),
+            refuse_unsigned_bodies: self.refuse_unsigned_bodies,
+            grants: Arc::clone(&self.grants),
         }
+    }
+
+    /// What a request must pass before its body is read. Starting and
+    /// revealing a pairing are open to anyone on the LAN; the rest is not.
+    /// Returns the caller when its signature could already be verified.
+    fn screen(
+        &self,
+        head: &RequestHead,
+        peer: SocketAddr,
+        surface: Surface,
+    ) -> std::result::Result<Option<Proven>, Refusal> {
+        self.refuse_browser(&head.headers)?;
+        let path = head.path();
+        let mut surface = surface;
+        if path == "/v1/pair" || path.starts_with("/v1/pair/") {
+            require_lan_surface(surface)?;
+            if PairRoute::parse(path).is_none() {
+                return Ok(None);
+            }
+            surface = Surface::Lan;
+        }
+        if head.content_length == 0 {
+            return Ok(None);
+        }
+        self.auth_context()
+            .screen_body(&head.method, &head.url, &head.headers, peer, surface)
     }
 
     fn handle(
@@ -992,15 +840,41 @@ impl Daemon {
             }
         };
 
-        if let Err((status, body)) = self.refuse_browser(&head.headers) {
-            write_json_response(&mut stream, status, &body);
+        let checked = self.auth_context().check_head(
+            &head.method,
+            &head.url,
+            &head.headers,
+            head.content_length,
+        );
+        match checked {
+            HeadCheck::Usable => {}
+            HeadCheck::Hold => return,
+            HeadCheck::Ahead((status, body), mac) => {
+                refuse_unread(&mut stream, &head, status, &body, Some(&mac));
+                return;
+            }
+        }
+
+        // Uploads screen themselves: they may sign their body's digest.
+        let upload = head.method == "POST" && uploads::is_upload_path(head.path());
+        let screened = if upload {
+            self.refuse_browser(&head.headers).map(|()| None)
+        } else {
+            self.screen(&head, peer, surface)
+        };
+        let proven = match screened {
+            Ok(proven) => proven,
+            Err((status, body)) => {
+                refuse_unread(&mut stream, &head, status, &body, None);
+                return;
+            }
+        };
+        if upload {
+            self.handle_upload(stream, head, peer, surface);
             return;
         }
 
-        // Run potentially large or git-invoking run endpoints off the accept
-        // loop so a slow upload or commit probe never stalls `/v1/state`,
-        // power actions, cancel requests or pairing approvals.
-        let path = head.url.split(['?', '#']).next().unwrap_or("");
+        let path = head.path();
         if let Some((id, port)) = services::connect_path(path) {
             let mut response_mac = None;
             match self.prepare_service_tunnel(&head, (peer, surface), id, port, &mut response_mac) {
@@ -1013,16 +887,6 @@ impl Daemon {
             }
             return;
         }
-        if head.method == "POST"
-            && matches!(
-                path,
-                "/v1/runs/upload" | "/v1/runs/have" | source_upload::PATH
-            )
-        {
-            self.handle_offloop_run(stream, head, peer, surface);
-            return;
-        }
-
         let max_body = if head.method == "POST"
             && (matches!(path, "/v1/runs/start" | "/v1/services/start")
                 || (path.starts_with("/v1/runs/") && path.ends_with("/git-credential")))
@@ -1038,9 +902,11 @@ impl Daemon {
         let deadline = head.deadline;
         let mut response_mac = None;
         let local = stream.local_addr().ok();
-        let result = read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
-            self.dispatch(&request, Some(peer), surface, local, &mut response_mac)
-        });
+        let result = read_request_body(&mut stream, head, max_body, deadline)
+            .and_then(|request| hold_to_digest(request, proven))
+            .and_then(|request| {
+                self.dispatch(&request, Some(peer), surface, local, &mut response_mac)
+            });
         match result {
             Ok(Handled::Stream(request_id, attach)) => {
                 let runs = Arc::clone(&self.runs);
@@ -1061,10 +927,17 @@ impl Daemon {
                     )
                 });
             }
+            // Large retained files would hold a worker, so each streams on
+            // its own thread.
             Ok(Handled::File(output)) => {
-                // A large output would stall the accept loop, so it streams on
-                // its own thread.
-                std::thread::spawn(move || stream_output_response(stream, output, response_mac));
+                std::thread::spawn(move || {
+                    transfer::stream_output_response(stream, output, response_mac)
+                });
+            }
+            Ok(Handled::Log(log)) => {
+                std::thread::spawn(move || {
+                    transfer::stream_log_response(stream, log, response_mac)
+                });
             }
             Ok(Handled::Json(status, body)) | Err((status, body)) => {
                 write_authenticated_json(&mut stream, status, &body, response_mac.as_ref());
@@ -1072,77 +945,14 @@ impl Daemon {
         }
     }
 
-    fn handle_offloop_run(
-        &self,
-        mut stream: TcpStream,
-        head: RequestHead,
-        peer: SocketAddr,
-        surface: Surface,
-    ) {
-        let auth = self.auth_context();
-        if let Err((status, body)) = auth.precheck_caller(&head.headers, Some(peer), surface) {
-            write_json_response(&mut stream, status, &body);
-            return;
-        }
-        if !self.runs.is_enabled() {
-            let (status, body) = run_refusal(RunError::Disabled);
-            write_json_response(&mut stream, status, &body);
-            return;
-        }
-        let Some(guard) = OffloopGuard::try_acquire(&self.offloop_in_flight) else {
-            let body = failure(
-                "service_unavailable",
-                "too many concurrent upload or have requests",
-            );
-            write_json_response(&mut stream, 503, &body);
-            return;
-        };
-        let runs = Arc::clone(&self.runs);
-        std::thread::spawn(move || {
-            let _guard = guard;
-            let mut response_mac = None;
-            let path = head.url.split(['?', '#']).next().unwrap_or("");
-            let answer = if path == source_upload::PATH {
-                handle_binary_upload(
-                    &runs,
-                    &auth,
-                    &head,
-                    &mut stream,
-                    (peer, surface),
-                    &mut response_mac,
-                )
-            } else {
-                let is_upload = path == "/v1/runs/upload";
-                let (max_body, deadline) = if is_upload {
-                    (MAX_UPLOAD_BODY, Instant::now() + UPLOAD_READ_TIMEOUT)
-                } else {
-                    (MAX_BODY, head.deadline)
-                };
-                read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
-                    auth.authorize_caller(&request, Some(peer), surface)?
-                        .authenticate_response(&mut response_mac);
-                    if is_upload {
-                        handle_runs_upload(&runs, &request.body)
-                    } else {
-                        let source = request.url.split_once('?').is_some_and(|(_, query)| {
-                            query.split(['&', '#']).any(|item| item == "source=1")
-                        });
-                        handle_runs_have(&runs, &request.body, source)
-                    }
-                })
-            };
-            let (status, body) = answer.unwrap_or_else(|refusal| refusal);
-            write_authenticated_json(&mut stream, status, &body, response_mac.as_ref());
-        });
-    }
-
     #[cfg(test)]
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
         match self.dispatch(request, peer, surface, None, &mut None)? {
             Handled::Json(status, body) => Ok((status, body)),
-            Handled::Stream(_, _) | Handled::ServiceLogs(_, _) | Handled::File(_) => {
-                Ok((200, String::new()))
-            }
+            Handled::Stream(_, _)
+            | Handled::ServiceLogs(_, _)
+            | Handled::File(_)
+            | Handled::Log(_) => Ok((200, String::new())),
         }
     }
 
@@ -1180,7 +990,9 @@ impl Daemon {
         if path == "/v1/pair" {
             require_lan_surface(surface)?;
             return match method {
-                "POST" => self.pair_start(body).map(|(s, b)| Handled::Json(s, b)),
+                "POST" => self
+                    .pair_start(body, peer.map(|peer| peer.ip()))
+                    .map(|(s, b)| Handled::Json(s, b)),
                 _ => Err(method_not_allowed(path, method)),
             };
         }
@@ -1188,7 +1000,7 @@ impl Daemon {
         if let Some(route) = PairRoute::parse(&path) {
             require_lan_surface(surface)?;
             self.authorize_signed(request)?
-                .authenticate_response(response_mac);
+                .authenticate_response(response_mac)?;
             return self.pair_route(route, method, &path, body);
         }
 
@@ -1210,7 +1022,7 @@ impl Daemon {
 
         let caller = self
             .authorize_caller(request, peer, surface)?
-            .authenticate_response(response_mac);
+            .authenticate_response(response_mac)?;
 
         if path == "/v1/clients" {
             require_lan_surface(surface)?;
@@ -1273,8 +1085,8 @@ impl Daemon {
     }
 
     fn dispatch_runs(&self, method: &str, path: &str, body: &str) -> Option<RouteOutcome> {
-        // `POST /v1/runs/have` and `POST /v1/runs/upload` are handled off-loop
-        // in `handle_offloop_run`; other methods on those paths return 405 here.
+        // POSTs on these paths are answered by `handle_upload`; other methods
+        // return 405 here.
         if matches!(
             path,
             "/v1/runs/have" | "/v1/runs/upload" | source_upload::PATH
@@ -1302,8 +1114,10 @@ impl Daemon {
             if valid_segment(log_id) {
                 return Some(match method {
                     "GET" => self
-                        .runs_fetch_log(log_id)
-                        .map(|(s, b)| Handled::Json(s, b)),
+                        .runs
+                        .open_log(log_id)
+                        .map(Handled::Log)
+                        .map_err(run_refusal),
                     _ => Err(method_not_allowed(path.to_string(), method)),
                 });
             }
@@ -1371,12 +1185,7 @@ impl Daemon {
         &self,
         request: &Request,
     ) -> std::result::Result<AuthorizedCaller, Refusal> {
-        self.auth_context().authorize_lan_digest(
-            &request.method,
-            &request.url,
-            &request.headers,
-            &auth::hex(&Sha256::digest(request.body.as_bytes())),
-        )
+        self.auth_context().authorize_signed(request)
     }
 
     /// Answer a pairing decision endpoint for a caller already authorized.
@@ -1601,7 +1410,9 @@ impl Daemon {
             return Err(schema_mismatch(POWER_REQUEST_SCHEMA, &document.schema));
         }
         // A run in progress must not be cut off by a power action. Refuse rather
-        // than count down: the operator cancels the run or waits for it.
+        // than count down: the operator cancels the run or waits for it. The
+        // admission lock keeps a run from starting between check and request.
+        let _gate = lock(&self.admission);
         if self.runs.active_runs() > 0 {
             return Err((
                 409,
@@ -1656,7 +1467,7 @@ impl Daemon {
         Ok((200, encode(&CancelResult::new(cancelled))?))
     }
 
-    fn pair_start(&self, body: &str) -> Answer {
+    fn pair_start(&self, body: &str, source: Source) -> Answer {
         #[derive(serde::Deserialize)]
         struct PairSchema {
             schema: String,
@@ -1668,21 +1479,17 @@ impl Daemon {
                 let document: PairCommit = self.document(body)?;
                 let response = self
                     .pairing
-                    .commit(&document.client_name, &document.commitment, now_ms)
+                    .commit(&document.client_name, &document.commitment, source, now_ms)
                     .map_err(pair_start_refusal)?;
                 Ok((202, encode(&response)?))
             }
             PAIR_REQUEST_SCHEMA if !self.refuse_legacy_pairing => {
                 let document: PairRequest = self.document(body)?;
-                let (response, code) = self
+                let (response, ready) = self
                     .pairing
-                    .start(&document.client_name, &document.public_key, now_ms)
+                    .start(&document.client_name, &document.public_key, source, now_ms)
                     .map_err(pair_start_refusal)?;
-                self.notify_pair(
-                    &response.request_id,
-                    document.client_name.trim().to_owned(),
-                    code,
-                );
+                self.notify_pair(&response.request_id, ready);
                 Ok((202, encode(&response)?))
             }
             PAIR_REQUEST_SCHEMA => Err((
@@ -1698,24 +1505,32 @@ impl Daemon {
         if document.schema != PAIR_REVEAL_SCHEMA {
             return Err(schema_mismatch(PAIR_REVEAL_SCHEMA, &document.schema));
         }
-        let (client_name, code) = self
+        let ready = self
             .pairing
             .reveal(request_id, &document.public_key, self.clock.now_unix_ms())
             .map_err(decision_refusal)?;
-        self.notify_pair(request_id, client_name, code);
+        self.notify_pair(request_id, ready);
         self.pair_status(request_id)
     }
 
-    fn notify_pair(&self, request_id: &str, client_name: String, code: String) {
+    fn notify_pair(&self, request_id: &str, ready: Ready) {
         let notice = PairNotification {
             request_id: request_id.to_owned(),
-            client_name,
-            code,
+            client_name: ready.client_name,
+            code: ready.code,
+            group: ready
+                .source
+                .map_or_else(String::new, |source| source.to_string()),
+            order: ready.order,
         };
         let pairing = Arc::clone(&self.pairing);
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
         let callback = Arc::new(move |request_id: &str, action: PairAction| {
+            // A replaced notification shows another request's code.
+            if pairing.superseded(request_id) {
+                return;
+            }
             let now = clock.now_unix_ms();
             match action {
                 PairAction::Approve => {
@@ -1882,11 +1697,6 @@ impl Daemon {
         Ok((200, encode(&response)?))
     }
 
-    fn runs_fetch_log(&self, request_id: &str) -> Answer {
-        let response = self.runs.fetch_log(request_id).map_err(run_refusal)?;
-        Ok((200, encode(&response)?))
-    }
-
     fn runs_fetch_output(&self, request_id: &str, index: &str) -> RouteOutcome {
         let not_found = || {
             (
@@ -1948,62 +1758,6 @@ fn lock<T>(side: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     side.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn handle_runs_have(runs: &RunManager, body: &str, advertise_seed: bool) -> Answer {
-    let document: RunHaveRequest = parse_document(body)?;
-    if document.schema != RUN_HAVE_REQUEST_SCHEMA {
-        return Err(schema_mismatch(RUN_HAVE_REQUEST_SCHEMA, &document.schema));
-    }
-    let mut response = runs.have(&document).map_err(run_refusal)?;
-    if !advertise_seed {
-        response.max_seed_bytes = None;
-    }
-    Ok((200, encode(&response)?))
-}
-
-fn handle_runs_upload(runs: &RunManager, body: &str) -> Answer {
-    let document: RunUploadRequest = parse_document(body)?;
-    if document.schema != RUN_UPLOAD_REQUEST_SCHEMA {
-        return Err(schema_mismatch(RUN_UPLOAD_REQUEST_SCHEMA, &document.schema));
-    }
-    let response = runs.upload(&document).map_err(run_refusal)?;
-    Ok((200, encode(&response)?))
-}
-
-fn handle_binary_upload(
-    runs: &RunManager,
-    auth: &AuthContext,
-    head: &RequestHead,
-    stream: &mut TcpStream,
-    (peer, surface): (SocketAddr, Surface),
-    response_mac: &mut Option<auth::ResponseMac>,
-) -> Answer {
-    let sha256 = find_header(&head.headers, source_upload::SHA256_HEADER)
-        .filter(|digest| auth::decode(digest, 32).is_some())
-        .ok_or_else(|| {
-            (
-                400,
-                failure("bad_request", "missing or invalid source upload digest"),
-            )
-        })?;
-    // Check the MAC and consume the nonce before streaming. The receiver
-    // verifies the signed digest against the body before applying anything.
-    auth.authorize_caller_digest(
-        &head.method,
-        &head.url,
-        &head.headers,
-        sha256,
-        Some(peer),
-        surface,
-    )?
-    .authenticate_response(response_mac);
-    let deadline = Instant::now() + SOURCE_UPLOAD_READ_TIMEOUT;
-    let mut body = RequestBody::new(stream, head, deadline);
-    let response = runs
-        .upload_source(&mut body, head.content_length as u64, sha256)
-        .map_err(run_refusal)?;
-    Ok((200, encode(&response)?))
-}
-
 fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Result<T, Refusal> {
     if body.trim().is_empty() {
         return Err((
@@ -2020,6 +1774,33 @@ fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Re
             ),
         )
     })
+}
+
+/// Hand a connection to the workers, refusing it when its source or the queue
+/// is full.
+fn enqueue(queue: &ConnectionQueue<Job>, source: Source, job: Job) {
+    if let Err(Job::Tcp(mut stream, ..)) = queue.push(source, job) {
+        let body = failure("service_unavailable", "too many connections are waiting");
+        write_json_response(&mut stream, 503, &body);
+    }
+}
+
+/// Refuse a request whose body has not been read. A small one is then read
+/// away, since closing on unread bytes resets the connection and can lose the
+/// refusal.
+fn refuse_unread(
+    stream: &mut TcpStream,
+    head: &RequestHead,
+    status: u16,
+    body: &str,
+    mac: Option<&auth::ResponseMac>,
+) {
+    write_authenticated_json(stream, status, body, mac);
+    if head.content_length as u64 <= MAX_RUN_CONTROL_BODY {
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut unread = RequestBody::new(stream, head, head.deadline);
+        let _ = io::copy(&mut unread, &mut io::sink());
+    }
 }
 
 fn write_json_response(stream: &mut impl Write, status: u16, body: &str) {
@@ -2097,22 +1878,22 @@ fn stream_run_response(
         StreamAttach::Finished(result) => {
             let mut seq = 1u64;
             let now = runs.now_unix_ms();
-            if let Ok(log) = runs.fetch_log(&request_id) {
-                if let Some(raw) = base64::decode(&log.content_base64) {
-                    for chunk in raw.chunks(REPLAY_CHUNK_BYTES) {
-                        let event = RunStreamEvent::new(
-                            seq,
-                            now,
-                            RunStreamEventKind::Output {
-                                stream: RunOutputStream::Stdout,
-                                data_base64: base64::encode(chunk),
-                            },
-                        );
-                        if !write_stream_event(&mut stream, &event, response_mac.as_ref()) {
-                            return;
-                        }
-                        seq += 1;
+            if let Ok(log) = runs.open_log(&request_id) {
+                let mut reader = log.reader();
+                let mut chunk = [0; REPLAY_CHUNK_BYTES];
+                while let Ok(count @ 1..) = transfer::read_full(&mut reader, &mut chunk) {
+                    let event = RunStreamEvent::new(
+                        seq,
+                        now,
+                        RunStreamEventKind::Output {
+                            stream: RunOutputStream::Stdout,
+                            data_base64: base64::encode(&chunk[..count]),
+                        },
+                    );
+                    if !write_stream_event(&mut stream, &event, response_mac.as_ref()) {
+                        return;
                     }
+                    seq += 1;
                 }
             }
             let finished = RunStreamEvent::new(
@@ -2171,27 +1952,6 @@ fn stream_run_response(
             }
         }
     }
-}
-
-/// Sends a retained output as a fixed-length body, with its recorded digest.
-fn stream_output_response(
-    mut stream: TcpStream,
-    output: RetainedOutput,
-    mac: Option<auth::ResponseMac>,
-) {
-    let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-    let metadata = format!("{}\n{}", output.bytes, output.sha256);
-    let signature = response_signature_header(mac.as_ref(), 200, "run-output", metadata.as_bytes());
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{RUN_OUTPUT_SHA256_HEADER}: {}\r\n{signature}Connection: close\r\n\r\n",
-        output.bytes, output.sha256
-    );
-    if stream.write_all(head.as_bytes()).is_err() {
-        return;
-    }
-    let mut file = output.file;
-    let _ = std::io::copy(&mut (&mut file).take(output.bytes), &mut stream);
-    let _ = stream.flush();
 }
 
 fn write_stream_event(
@@ -2288,13 +2048,6 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, value)| value.as_str())
 }
 
-fn headers_have_auth(headers: &[(String, String)]) -> bool {
-    find_header(headers, auth::SIGNATURE).is_some()
-        || find_header(headers, auth::TIMESTAMP).is_some()
-        || find_header(headers, auth::NONCE).is_some()
-        || find_header(headers, auth::CLIENT_ID).is_some()
-}
-
 #[cfg(target_os = "linux")]
 fn default_notifier() -> Arc<dyn PairingNotifier> {
     Arc::new(crate::notify::DesktopNotifier)
@@ -2320,6 +2073,22 @@ struct Request {
     url: String,
     headers: Vec<(String, String)>,
     body: String,
+    /// Set when the caller's signature was verified before the body was read.
+    proven: Option<AuthorizedCaller>,
+}
+
+/// A body whose digest was verified ahead of it must be the one that was signed.
+fn hold_to_digest(
+    mut request: Request,
+    proven: Option<Proven>,
+) -> std::result::Result<Request, Refusal> {
+    if let Some(proven) = proven {
+        if auth::hex(&Sha256::digest(request.body.as_bytes())) != proven.sha256 {
+            return Err(refused());
+        }
+        request.proven = Some(proven.caller);
+    }
+    Ok(request)
 }
 
 struct RequestHead {
@@ -2414,6 +2183,13 @@ fn read_request_head(stream: &mut impl Connection) -> std::result::Result<Reques
     })
 }
 
+impl RequestHead {
+    /// The URL without its query.
+    fn path(&self) -> &str {
+        self.url.split(['?', '#']).next().unwrap_or("")
+    }
+}
+
 /// Reads exactly the declared body length, including bytes prefetched with
 /// the headers. A single deadline covers the whole body regardless of progress.
 struct RequestBody<'a, S> {
@@ -2492,6 +2268,7 @@ fn read_request_body(
         .map_err(|_| bad())?;
     let body = String::from_utf8(bytes).map_err(|_| bad())?;
     Ok(Request {
+        proven: None,
         method: head.method,
         url: head.url,
         headers: head.headers,
@@ -2762,6 +2539,7 @@ mod tests {
             );
         }
         let unauthorized = Request {
+            proven: None,
             method: "POST".into(),
             url: "/v1/presence/hold".into(),
             headers: vec![],
@@ -2895,6 +2673,7 @@ mod tests {
             daemon
                 .route(
                     &Request {
+                        proven: None,
                         method: "GET".into(),
                         url: url.into(),
                         headers: Vec::new(),
@@ -3064,6 +2843,7 @@ mod tests {
         let post = |path: &str, body: String| {
             daemon.route(
                 &Request {
+                    proven: None,
                     method: "POST".to_owned(),
                     url: path.to_owned(),
                     headers: Vec::new(),
@@ -3139,6 +2919,7 @@ mod tests {
         let peers = Arc::new(FixedLookup(None));
         let daemon = Daemon::new(&lan_config(&temp), controller, peers, clock).unwrap();
         let request = Request {
+            proven: None,
             method: "GET".to_string(),
             url: "/v1/control-socket".to_string(),
             headers: Vec::new(),
@@ -3184,6 +2965,7 @@ mod tests {
             ("POST", "/v1/pair/req1/deny"),
         ] {
             let req = Request {
+                proven: None,
                 method: method.to_string(),
                 url: url.to_string(),
                 headers: Vec::new(),
@@ -3197,6 +2979,7 @@ mod tests {
 
         // And on the other protected routes.
         let state_req = Request {
+            proven: None,
             method: "GET".to_string(),
             url: "/v1/state".to_string(),
             headers: Vec::new(),
@@ -3255,6 +3038,7 @@ mod tests {
                 (auth::SIGNATURE.to_string(), sig),
             ];
             let req = Request {
+                proven: None,
                 method: "POST".to_string(),
                 url: "/v1/runs/upload".to_string(),
                 headers: headers.clone(),
@@ -3269,5 +3053,59 @@ mod tests {
             assert_eq!(pre.0, 401);
             assert_eq!(pre, full);
         }
+    }
+
+    #[test]
+    fn refusing_unsigned_bodies_still_takes_tailscales_word_for_a_peer() {
+        let temp = barge::testing::TempDir::new("barged-strict-tailnet").unwrap();
+        let mut config = tailscale_config(&temp);
+        config.refuse_unsigned_bodies = true;
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(Some(PeerNode::new("id", "mac"))));
+        let daemon = Daemon::new(&config, controller, peers, clock).unwrap();
+        let auth = daemon.auth_context();
+        let peer = "127.0.0.1:5000".parse().unwrap();
+        assert!(auth
+            .precheck_undigested(&[], peer, Surface::Tailnet)
+            .is_ok());
+        let refusal = auth
+            .precheck_undigested(&[], peer, Surface::Lan)
+            .unwrap_err();
+        assert_eq!(refusal.0, 401);
+        assert!(refusal.1.contains("update the client"), "{}", refusal.1);
+    }
+
+    #[test]
+    fn a_power_action_waits_for_the_admission_lock() {
+        let temp = barge::testing::TempDir::new("barged-power-gate").unwrap();
+        let controller = PowerController::new(Arc::new(NoPower), Arc::new(crate::SystemClock));
+        let daemon = Daemon::new(
+            &tailscale_config(&temp),
+            controller.clone(),
+            Arc::new(FixedLookup(None)),
+            Arc::new(crate::SystemClock),
+        )
+        .unwrap();
+        let body = serde_json::json!({
+            "schema": POWER_REQUEST_SCHEMA,
+            "action": "shutdown",
+            "delay_s": 60,
+        })
+        .to_string();
+        let gate = lock(&daemon.admission);
+        std::thread::scope(|scope| {
+            let (answered, answer) = std::sync::mpsc::channel();
+            let (daemon, body) = (&daemon, &body);
+            scope.spawn(move || {
+                let caller = PeerNode::new("id", "mac");
+                answered.send(daemon.power(body, &caller)).unwrap();
+            });
+            // It cannot answer while a run could still be being admitted.
+            assert!(answer.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(controller.pending().is_none());
+            drop(gate);
+            assert_eq!(answer.recv().unwrap().unwrap().0, 202);
+        });
     }
 }
