@@ -589,6 +589,7 @@ mod platform {
             let group = unsafe { libc::getpgrp() } as u32;
             let found = members(group, |_| Err(io::Error::from_raw_os_error(libc::ESRCH))).unwrap();
             assert!(found.pids.contains(&group));
+            // ESRCH stays on the child walk instead of falling back to scan_group (complete: true).
             assert!(!found.complete);
         }
 

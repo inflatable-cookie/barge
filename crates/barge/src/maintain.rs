@@ -587,6 +587,9 @@ pub(crate) fn maintain(
             Err(error) => {
                 stop_watchdog(watchdog.take());
                 clear_test_probes();
+                if gate.is_expired() {
+                    return Err(budget_refused(options.budget, options.watchdog_grace));
+                }
                 return Err(error);
             }
         };
@@ -739,6 +742,16 @@ pub(crate) fn maintain(
             |temp, dest| gate.publish_if_live(temp, dest),
         ) {
             stop_watchdog(watchdog.take());
+            if gate.is_expired() {
+                let _ = core.state.write_maintain_state(&persist(
+                    false,
+                    error_string(&outcome_error),
+                    true,
+                    cursor,
+                    straggler_scan_incomplete,
+                ));
+                return Err(budget_refused(options.budget, options.watchdog_grace));
+            }
             return Err(error);
         }
     }
@@ -808,11 +821,9 @@ impl WatchdogGate {
         self.finished.store(true, Ordering::SeqCst);
     }
 
-    fn mark_expired_if_running(&self) {
+    fn mark_expired(&self) {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.is_finished() {
-            self.expired.store(true, Ordering::SeqCst);
-        }
+        self.expired.store(true, Ordering::SeqCst);
     }
 
     fn publish_if_live(&self, temp: &Path, dest: &Path) -> std::io::Result<bool> {
@@ -823,11 +834,10 @@ impl WatchdogGate {
         fs::rename(temp, dest).map(|()| true)
     }
 
+    /// Commit an already-fired watchdog record unconditionally so marking
+    /// `finished` during the watchdog's `sync_all` never suppresses expiry.
     fn publish_from_watchdog(&self, temp: &Path, dest: &Path) -> std::io::Result<bool> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_finished() {
-            return Ok(false);
-        }
         fs::rename(temp, dest)?;
         self.expired.store(true, Ordering::SeqCst);
         Ok(true)
@@ -954,7 +964,7 @@ impl Watchdog {
             })
             .is_err()
         {
-            self.gate.mark_expired_if_running();
+            self.gate.mark_expired();
         }
         if self.gate.is_finished() {
             return;
@@ -2331,5 +2341,25 @@ mod tests {
         // Subsequent maintain runs cleanly with no leftover probe or lock.
         let report = barge.maintain(MaintainOptions::new()).unwrap();
         assert!(report.complete);
+    }
+
+    #[test]
+    fn watchdog_gate_publishes_fired_record_even_after_finished_is_marked() {
+        let temp = crate::testing::TempDir::new("watchdog-gate-finished").unwrap();
+        let dest = temp.child("maintain.json");
+        let watchdog_tmp = temp.child("watchdog.tmp");
+        let late_tmp = temp.child("late.tmp");
+        fs::write(&dest, b"complete").unwrap();
+        fs::write(&watchdog_tmp, b"budget_exceeded").unwrap();
+        fs::write(&late_tmp, b"should_not_overwrite").unwrap();
+
+        let gate = WatchdogGate::default();
+        gate.mark_finished();
+
+        assert!(gate.publish_from_watchdog(&watchdog_tmp, &dest).unwrap());
+        assert!(gate.is_expired());
+        assert_eq!(fs::read(&dest).unwrap(), b"budget_exceeded");
+        assert!(!gate.publish_if_live(&late_tmp, &dest).unwrap());
+        assert_eq!(fs::read(&dest).unwrap(), b"budget_exceeded");
     }
 }
