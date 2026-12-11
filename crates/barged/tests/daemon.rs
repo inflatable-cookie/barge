@@ -20,9 +20,9 @@ use std::time::Duration;
 
 use barge_machine::daemon::with_loopback_completion;
 use barge_machine::{
-    auth, parse_public_key, DaemonClient, KeyPair, PairRole, PairStatus, Pending, PowerActionKind,
-    PowerState, State, CANCEL_RESULT_SCHEMA, DAEMON_ERROR_SCHEMA, POWER_RESULT_SCHEMA,
-    STATE_SCHEMA,
+    auth, parse_public_key, DaemonClient, KeyPair, Machine, PairRole, PairStatus, Pending,
+    PowerActionKind, PowerState, State, CANCEL_RESULT_SCHEMA, DAEMON_ERROR_SCHEMA,
+    POWER_RESULT_SCHEMA, STATE_SCHEMA,
 };
 use barged::{
     ActionCallback, Allowlist, Clock, Config, ControlConfig, Daemon, InterfaceInfo, MdnsAdvertiser,
@@ -295,9 +295,10 @@ impl Harness {
         tailnet: Option<FakeTailnet>,
         backend: Arc<RecordingBackend>,
     ) -> Self {
-        // The control socket goes through a short alias of the fixture.
+        // The control socket goes through a short alias of the fixture, unless
+        // the test names its own.
         let alias = temp.short_alias().unwrap();
-        config.control = Some(ControlConfig {
+        config.control.get_or_insert_with(|| ControlConfig {
             socket: Some(alias.child("c.sock")),
             owner: None,
         });
@@ -764,12 +765,48 @@ fn the_control_socket_serves_only_pairing_decisions() {
     let browser =
         raw("GET /v1/pair/pending HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n");
     assert!(browser.starts_with("HTTP/1.1 403 "), "{browser}");
+    for host in ["Host: evil.example\r\n", ""] {
+        let foreign = raw(&format!(
+            "POST /v1/pair/x/approve HTTP/1.1\r\n{host}Content-Length: 0\r\n\r\n"
+        ));
+        assert!(foreign.starts_with("HTTP/1.1 403 "), "{host:?} {foreign}");
+    }
     assert!(local.approve_pair("unknown").is_err());
 
     // The socket goes when the daemon does.
     harness.running.store(false, Ordering::SeqCst);
     harness.server.take().unwrap().join().unwrap();
     assert!(!socket.exists());
+}
+
+/// `barge machine approve` on the daemon's own machine, before it is paired.
+#[test]
+fn an_unpaired_local_client_finds_the_configured_socket_and_approves() {
+    let temp = barge::testing::TempDir::new("barged-local").unwrap();
+    let alias = temp.short_alias().unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
+            serde_json::to_string(temp.path()).unwrap(),
+            serde_json::to_string(&alias.child("elsewhere.sock")).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let harness = Harness::start(temp, config, None, false, None, Arc::default());
+    let configured = harness.local();
+    let keys = KeyPair::generate().unwrap();
+    let started = harness
+        .client
+        .start_pair("MacBook", &keys.public_key_hex())
+        .unwrap();
+
+    let machine = Machine::discovered("mid", "pc", "127.0.0.1", harness.address.port()).unwrap();
+    let local = DaemonClient::for_local_approval(&machine);
+    let pending = local.pending_pairs().unwrap();
+    assert_eq!(pending.requests[0].request_id, started.request_id);
+    local.approve_pair(&started.request_id).unwrap();
+    assert!(configured.pending_pairs().unwrap().requests.is_empty());
 }
 
 #[test]

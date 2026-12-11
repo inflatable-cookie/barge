@@ -78,6 +78,11 @@ impl Daemon {
         }
     }
 
+    /// Whether `ip` is loopback or on one of this machine's interfaces.
+    pub(super) fn is_local_address(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || (!ip.is_unspecified() && self.network.interface_for(ip).interface_found)
+    }
+
     fn is_own_host(&self, header: &str) -> bool {
         let name = host_name(header).to_ascii_lowercase();
         if name == "localhost"
@@ -103,12 +108,11 @@ impl Daemon {
                 Some(TailnetListen::Addr(addr)) => Some(addr.ip()),
                 _ => None,
             };
-            return ip.is_loopback()
+            return self.is_local_address(ip)
                 || (!ip.is_unspecified()
                     && (ip == self.listen.ip()
                         || Some(ip) == configured
-                        || bound.is_some_and(|addr| addr.ip() == ip)
-                        || self.network.interface_for(ip).interface_found));
+                        || bound.is_some_and(|addr| addr.ip() == ip)));
         }
         if os_hostname().is_some_and(|own| names_host(&name, &own)) {
             return true;

@@ -310,16 +310,24 @@ tmpfiles, sudoers) still need the owner's password.
 
 `sudo -Hu barge … barged pair --approve` works as installed. For the desktop
 account to approve without `sudo` (the Decky plugin does), give it the control
-socket. Add the owner to group `barge` (log out and back in), make the
-directory, and let the unit write there:
+socket. `barged` admits it by uid, which it can only read outside a user
+namespace, so the drop-in turns off the unit's filesystem sandbox. The unit
+keeps its system-call, namespace and privilege limits, and `barge` still has
+only its own file permissions.
+
+Add the owner to group `barge` (log out and back in), make the directory, and
+add the drop-in. Its name sorts after `runs.conf`, so it also clears the paths
+listed there:
 
 ```sh
 sudo usermod -aG barge "$USER"
 echo 'd /run/barge-control 0750 barge barge -' |
   sudo tee /etc/tmpfiles.d/barge-control.conf >/dev/null
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/barge-control.conf
-printf '[Service]\nReadWritePaths=/run/barge-control\n' |
-  sudo -u barge tee "$service_home/.config/systemd/user/barged.service.d/control.conf" >/dev/null
+printf '%s\n' '[Service]' PrivateTmp=no ProtectSystem=no ProtectHome=no \
+  ProtectKernelTunables=no ProtectKernelModules=no ProtectControlGroups=no \
+  ReadWritePaths= |
+  sudo -u barge tee "$service_home/.config/systemd/user/barged.service.d/zz-control.conf" >/dev/null
 ```
 
 Add this to `barged`'s config, with the desktop account's name, then reload and
@@ -328,6 +336,9 @@ restart the unit:
 ```json
 "control": {"socket": "/run/barge-control/control.sock", "owner": "alice"}
 ```
+
+If `barged` still reports a user namespace when it starts, another setting in the
+unit is creating one.
 
 ##### Desktop presence on managed Linux
 

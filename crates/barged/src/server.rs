@@ -1101,6 +1101,16 @@ impl Daemon {
         let request_power = opts_in("power=1");
         let method = request.method.as_str();
 
+        if path == "/v1/control-socket" {
+            require_lan_surface(surface)?;
+            return match method {
+                "GET" => self
+                    .control_location(peer)
+                    .map(|(s, b)| Handled::Json(s, b)),
+                _ => Err(method_not_allowed(path, method)),
+            };
+        }
+
         if path == "/v1/pair" {
             require_lan_surface(surface)?;
             return match method {
@@ -2372,7 +2382,7 @@ mod tests {
     use crate::{PeerError, Result as DaemonResult};
 
     #[derive(Debug)]
-    struct FixedLookup(Option<PeerNode>);
+    pub(super) struct FixedLookup(pub(super) Option<PeerNode>);
 
     impl PeerLookup for FixedLookup {
         fn identify(&self, _peer: SocketAddr) -> std::result::Result<PeerNode, PeerError> {
@@ -2383,7 +2393,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct NoPower;
+    pub(super) struct NoPower;
 
     impl crate::PowerBackend for NoPower {
         fn perform(
@@ -2412,7 +2422,7 @@ mod tests {
         .unwrap()
     }
 
-    fn lan_config(temp: &barge::testing::TempDir) -> Config {
+    pub(super) fn lan_config(temp: &barge::testing::TempDir) -> Config {
         Config::parse(
             format!(
                 r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{}}}"#,
@@ -2821,6 +2831,37 @@ mod tests {
             "{}",
             refusal.1
         );
+    }
+
+    #[test]
+    fn only_a_caller_on_this_machine_learns_where_the_control_socket_is() {
+        let temp = barge::testing::TempDir::new("barged-control-location").unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(None));
+        let daemon = Daemon::new(&lan_config(&temp), controller, peers, clock).unwrap();
+        let request = Request {
+            method: "GET".to_string(),
+            url: "/v1/control-socket".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+        };
+
+        let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let (status, body) = daemon.route(&request, Some(local), Surface::Lan).unwrap();
+        assert_eq!(status, 200);
+        let socket = temp.child("control.sock");
+        assert!(
+            body.contains(&serde_json::to_string(&socket).unwrap()),
+            "{body}"
+        );
+
+        let remote: SocketAddr = "192.0.2.50:40000".parse().unwrap();
+        for peer in [Some(remote), None] {
+            let refused = daemon.route(&request, peer, Surface::Lan).unwrap_err();
+            assert_eq!(refused.0, 404, "{peer:?}");
+            assert!(!refused.1.contains("control.sock"), "{}", refused.1);
+        }
     }
 
     #[test]

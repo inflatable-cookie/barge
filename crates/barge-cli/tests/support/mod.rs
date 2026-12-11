@@ -79,8 +79,7 @@ impl Fixture {
             .args(arguments)
             .env("BARGE_STATE_DIR", &self.state)
             .env("BARGE_TEST_VOLUME_UUID", TEST_UUID)
-            .env("HOME", &self.home)
-            .env_remove("XDG_STATE_HOME");
+            .env("HOME", &self.home);
         command
     }
 

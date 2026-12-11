@@ -6,14 +6,17 @@
 //! does. It serves the pairing decision endpoints and nothing else.
 
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
+use barge_machine::{ControlSocketLocation, CONTROL_SOCKET_SCHEMA};
+
 use super::{
-    failure, find_header, method_not_allowed, read_request_body, read_request_head,
-    write_json_response, Daemon, Handled, PairRoute, Refusal, MAX_BODY, READ_TIMEOUT,
+    encode, failure, method_not_allowed, read_request_body, read_request_head, write_json_response,
+    Daemon, Handled, PairRoute, Refusal, MAX_BODY, READ_TIMEOUT,
 };
 use crate::{Error, Result};
 
@@ -22,33 +25,24 @@ use crate::{Error, Result};
 struct Admission {
     daemon: u32,
     owner: Option<u32>,
-    /// What an owner this process cannot see appears as: set only when the
-    /// daemon is in a user namespace that does not map the owner's uid, as the
-    /// packaged systemd user unit's is. The socket directory's permissions,
-    /// which the kernel checks outside the namespace, are then the gate.
-    unmapped_owner: Option<u32>,
 }
 
 impl Admission {
     fn current(owner: Option<u32>) -> Self {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let daemon = unsafe { libc::geteuid() };
-        let unmapped_owner = owner
-            .filter(|owner| {
-                std::fs::read_to_string("/proc/self/uid_map")
-                    .is_ok_and(|map| !maps_uid(&map, *owner))
-            })
-            .map(|_| overflow_uid());
-        Self {
-            daemon,
-            owner,
-            unmapped_owner,
-        }
+        Self { daemon, owner }
     }
 
     fn admits(&self, uid: u32) -> bool {
-        uid == self.daemon || self.owner == Some(uid) || self.unmapped_owner == Some(uid)
+        uid == self.daemon || self.owner == Some(uid)
     }
+}
+
+/// In a user namespace that does not map the owner's uid, every other account
+/// reads as the same `nobody`, so the owner could not be told from anyone else.
+fn owner_is_visible(owner: u32) -> bool {
+    !std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| !maps_uid(&map, owner))
 }
 
 /// Whether a `uid_map` (`inside outside count` lines) covers `uid`.
@@ -62,13 +56,6 @@ fn maps_uid(map: &str, uid: u32) -> bool {
         };
         (inside..inside.saturating_add(count)).contains(&u64::from(uid))
     })
-}
-
-fn overflow_uid() -> u32 {
-    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(65534)
 }
 
 /// The bound control socket. Dropping it removes the file.
@@ -90,7 +77,12 @@ impl ControlSocket {
                 path.display()
             ))
         };
-        if owner.is_some() {
+        if let Some(owner) = owner {
+            if !owner_is_visible(owner) {
+                return Err(refused(
+                    "barged is in a user namespace that hides the owner's uid; turn off the unit's sandbox settings (docs/install-barged.md)".to_string(),
+                ));
+            }
             let parent = path.parent().unwrap_or_else(|| Path::new("/"));
             let mode = std::fs::metadata(parent)
                 .map_err(|error| refused(format!("its directory: {error}")))?
@@ -203,6 +195,25 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 impl Daemon {
+    /// Tell a caller on this machine where the control socket is, whatever the
+    /// config calls it. Others learn nothing about this filesystem.
+    pub(super) fn control_location(
+        &self,
+        peer: Option<SocketAddr>,
+    ) -> std::result::Result<(u16, String), Refusal> {
+        if !peer.is_some_and(|peer| self.is_local_address(peer.ip())) {
+            return Err((
+                404,
+                failure("not_found", "the control socket is for this machine only"),
+            ));
+        }
+        let location = ControlSocketLocation {
+            schema: CONTROL_SOCKET_SCHEMA.to_string(),
+            socket: self.control.socket.clone(),
+        };
+        Ok((200, encode(&location)?))
+    }
+
     /// Answer one control connection. The caller's uid is checked before
     /// anything it sent is read.
     pub(super) fn handle_control(&self, socket: &ControlSocket, mut stream: UnixStream) {
@@ -245,9 +256,7 @@ impl Daemon {
             ));
         }
         let head = read_request_head(stream)?;
-        if find_header(&head.headers, "origin").is_some() {
-            return Err(super::guard::browser_refusal());
-        }
+        self.refuse_browser(&head.headers)?;
         let deadline = head.deadline;
         let request = read_request_body(stream, head, MAX_BODY, deadline)?;
         let path = request.url.split(['?', '#']).next().unwrap_or("");
@@ -269,9 +278,13 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
 
+    use super::super::tests::{lan_config, FixedLookup, NoPower};
     use super::*;
+    use crate::{PowerController, SystemClock};
 
     /// A socket file nothing answers on: bound and never listening. Dropping a
     /// listener instead races any child another test is spawning, which holds
@@ -300,12 +313,50 @@ mod tests {
         }
     }
 
+    /// What the socket answers a real connection from this test's account,
+    /// when the daemon is told it runs as `daemon` for `owner`.
+    fn answer_to_this_account(daemon: Option<u32>, owner: Option<u32>) -> String {
+        let temp = barge::testing::TempDir::new("ctl").unwrap();
+        let alias = temp.short_alias().unwrap();
+        let clock = Arc::new(SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(None));
+        let served = Daemon::new(&lan_config(&temp), controller, peers, clock).unwrap();
+        let path = alias.child("c.sock");
+        let mut socket = ControlSocket::bind(&path, None).unwrap();
+        socket.admission = Admission {
+            daemon: daemon.unwrap_or(socket.admission.daemon),
+            owner,
+        };
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .write_all(b"GET /v1/pair/pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        served.handle_control(&socket, socket.accept().unwrap().unwrap());
+        let mut response = Vec::new();
+        // A refusal closes with the request unread, which may reset the stream.
+        let _ = client.read_to_end(&mut response);
+        String::from_utf8(response).unwrap()
+    }
+
+    #[test]
+    fn a_peer_is_judged_by_the_uid_the_kernel_reports() {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let other = me + 1;
+        assert!(answer_to_this_account(None, None).starts_with("HTTP/1.1 200 "));
+        assert!(answer_to_this_account(Some(other), Some(me)).starts_with("HTTP/1.1 200 "));
+        for owner in [None, Some(other)] {
+            let refused = answer_to_this_account(Some(other), owner);
+            assert!(refused.starts_with("HTTP/1.1 403 "), "{refused}");
+        }
+    }
+
     #[test]
     fn only_the_daemon_and_its_owner_are_admitted() {
         let alone = Admission {
             daemon: 992,
             owner: None,
-            unmapped_owner: None,
         };
         assert!(alone.admits(992));
         for other in [0, 1000, 65534] {
@@ -321,17 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_outside_the_user_namespace_is_recognised_as_unmapped() {
+    fn a_uid_map_covers_only_its_ranges() {
         assert!(maps_uid("         0          0 4294967295\n", 1000));
         assert!(!maps_uid("992 992 1\n", 1000));
         assert!(maps_uid("992 992 1\n", 992));
-        let namespaced = Admission {
-            daemon: 992,
-            owner: Some(1000),
-            unmapped_owner: Some(65534),
-        };
-        assert!(namespaced.admits(65534));
-        assert!(!namespaced.admits(1001));
     }
 
     #[test]

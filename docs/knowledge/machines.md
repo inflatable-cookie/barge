@@ -1021,8 +1021,9 @@ the PC, not a terminal):
   Check the code against the requesting client before entering its ID.
 - **On the daemon host**, `barged pair --approve` uses the control socket and
   can approve the first client. So does `barge machine approve|deny` for an
-  unpaired record whose hostname is `localhost` or a loopback address, when
-  this account's `barged` has its socket at the default path.
+  unpaired record that names this machine by any of its names or addresses,
+  wherever the config puts the socket. The app asks only machines it is paired
+  with for pending requests, and signs its decisions.
 - `barge machine clients <name>` (`GET /v1/clients`) and the app's details
   dialog list a machine's paired clients and can revoke one (`barge machine
   revoke <name> <client>`, `DELETE /v1/clients/<id>`, or locally `barged
@@ -1038,9 +1039,15 @@ the PC, not a terminal):
 A LAN `barged` serves a Unix socket, by default `control.sock` in its state
 directory, mode `0600`. It speaks the same HTTP and answers only
 `GET /v1/pair/pending`, `POST /v1/pair/<id>/approve` and
-`POST /v1/pair/<id>/deny`, without authentication headers. The daemon checks the
-connecting process's uid (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and
-admits its own account.
+`POST /v1/pair/<id>/deny`, without authentication headers, under the same
+`Origin` and `Host` rules as TCP. The daemon checks the connecting process's uid
+(`SO_PEERCRED` on Linux, `getpeereid` on macOS) and admits its own account.
+
+A local client learns the path from `GET /v1/control-socket` over TCP
+(`barge.control-socket/1`, with a `socket` field). It needs no signature and
+answers only a caller connecting from this machine; others get `404`. `barge`
+asks only a record that resolves to this machine, so another host cannot send
+it to a local socket.
 
 A managed host also admits the desktop owner, with both set:
 
@@ -1050,10 +1057,14 @@ A managed host also admits the desktop owner, with both set:
 
 The operator makes the directory mode `0750`, owned by the daemon account and
 its group, and adds the owner to that group; `barged` refuses a directory open
-to other accounts, and makes the socket `0660`. The directory's group is part of
-the gate: the packaged systemd user unit runs `barged` in a user namespace where
-another account's uid reads as `nobody`, so there the owner is admitted because
-only that group can reach the socket. Keep nobody else in it.
+to other accounts, and makes the socket `0660`. Reaching the socket is not
+enough: another member of the group is still refused by uid.
+
+A sandboxed systemd user unit runs in a user namespace, where every other
+account's uid reads as `nobody`. `barged` cannot tell the owner apart there, so
+it refuses to start with `control.owner` set. The managed install's
+[drop-in](../install-barged.md#pairing-approval-for-the-desktop-owner) turns off
+the unit settings that create the namespace.
 
 Run containers don't see the socket: it isn't mounted, and `runs.mounts` may
 not overlap its directory. Native runs, without `runs.image`, execute as the

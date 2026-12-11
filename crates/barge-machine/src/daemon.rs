@@ -21,7 +21,7 @@ mod control;
 mod tunnel;
 
 #[cfg(unix)]
-pub use control::{default_control_socket, CONTROL_SOCKET_NAME};
+pub use control::CONTROL_SOCKET_NAME;
 
 use crate::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, Error, ErrorKind, Machine,

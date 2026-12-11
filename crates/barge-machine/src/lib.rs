@@ -19,7 +19,7 @@ mod state;
 mod wol;
 pub use barge::run::UserActivitySource;
 #[cfg(unix)]
-pub use daemon::{default_control_socket, CONTROL_SOCKET_NAME};
+pub use daemon::CONTROL_SOCKET_NAME;
 pub use daemon::{request_power, AssumeYes, Confirmation, DaemonClient};
 pub use discover::{
     backfill, browse_at, follow_addresses, match_registered_with, Backfilled, DiscoveredMachine,
@@ -31,14 +31,14 @@ pub use pair::{
     local_hostname, parse_public_key, verification_code, DerivedPairing, KeyPair, PairRole,
 };
 pub use protocol::{
-    Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, MachineLoad, PairApproved,
-    PairDecision, PairDenied, PairRequest, PairResponse, PairStatus, PairStatusResponse,
-    PairedClient, Pending, PendingPairList, PendingPairRequest, PowerActionKind, PowerRequest,
-    PowerResult, PowerState, PresenceHold, PresenceResult, RunCancelRequest, RunCancelResponse,
-    RunFinishResponse, RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest,
-    RunHaveResponse, RunImage, RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding,
-    RunSourceUpload, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
-    RunUploadRequest, RunUploadResponse, State,
+    Cancel, CancelResult, ClientList, ClientRevoked, ControlSocketLocation, DaemonError,
+    MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairResponse, PairStatus,
+    PairStatusResponse, PairedClient, Pending, PendingPairList, PendingPairRequest,
+    PowerActionKind, PowerRequest, PowerResult, PowerState, PresenceHold, PresenceResult,
+    RunCancelRequest, RunCancelResponse, RunFinishResponse, RunGitCredentialRequest,
+    RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage, RunLogResponse, RunMount,
+    RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest, RunStartResponse,
+    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse, State,
 };
 pub use seal::{
     git_relay_seal_purpose, seal, seal_json, unseal, unseal_json, SealContext, SealedPayload,
@@ -115,6 +115,8 @@ pub const PAIR_REQUEST_SCHEMA: &str = "barge.pair-request/1";
 pub const PAIR_RESPONSE_SCHEMA: &str = "barge.pair-response/1";
 /// The schema of `barged`'s response to `GET /v1/pair/<id>`.
 pub const PAIR_STATUS_SCHEMA: &str = "barge.pair-status/1";
+/// The schema of `barged`'s response to `GET /v1/control-socket`.
+pub const CONTROL_SOCKET_SCHEMA: &str = "barge.control-socket/1";
 /// The schema of `barged`'s response to `GET /v1/pair/pending`.
 pub const PAIR_PENDING_SCHEMA: &str = "barge.pair-pending/1";
 /// The schema of an approve/deny decision sent to `barged`.

@@ -1852,40 +1852,51 @@ fn scratch_defaults_and_skill_cli_round_trip_and_surface_in_status() {
 
 #[test]
 fn an_unpaired_record_for_this_machine_approves_on_the_control_socket() {
-    let fixture = Fixture::new();
-    fixture.temp.folder("s/barged").unwrap();
-    let alias = fixture.temp.short_alias().unwrap();
-    let listener =
-        std::os::unix::net::UnixListener::bind(alias.child("s/barged/control.sock")).unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+    /// One request's head, then `body` back.
+    fn answer(stream: &mut (impl Read + Write), body: &str) -> String {
         let mut request = Vec::new();
         let mut byte = [0_u8; 1];
         while !request.ends_with(b"\r\n\r\n") {
             stream.read_exact(&mut byte).unwrap();
             request.push(byte[0]);
         }
-        let body = r#"{"schema":"barge.pair-approved/1","request_id":"req-1","client":{"id":"cid","name":"Deck","paired_at_unix_ms":1}}"#;
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
         String::from_utf8(request).unwrap()
+    }
+
+    let fixture = Fixture::new();
+    let alias = fixture.temp.short_alias().unwrap();
+    // A path no default would find: only the daemon knows it.
+    let socket = alias.child("custom.sock");
+    let control = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let lan = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    register_machine(&fixture, lan.local_addr().unwrap().port());
+    let location = format!(
+        r#"{{"schema":"barge.control-socket/1","socket":{}}}"#,
+        serde_json::to_string(&socket).unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let asked = answer(&mut lan.accept().unwrap().0, &location);
+        let approved = r#"{"schema":"barge.pair-approved/1","request_id":"req-1","client":{"id":"cid","name":"Deck","paired_at_unix_ms":1}}"#;
+        let decided = answer(&mut control.accept().unwrap().0, approved);
+        (asked, decided)
     });
-    register_machine(&fixture, 9);
 
     let approved = fixture
         .barge(&["--json", "machine", "approve", "pc", "req-1"])
-        .env("XDG_STATE_HOME", alias.child("s"))
         .output()
         .unwrap();
     assert!(approved.status.success(), "{}", stderr(&approved));
     assert_eq!(parse_document(&approved)["data"]["decision"], "approved");
-    let request = server.join().unwrap();
+    let (asked, decided) = server.join().unwrap();
+    assert!(asked.starts_with("GET /v1/control-socket "), "{asked}");
     assert!(
-        request.starts_with("POST /v1/pair/req-1/approve "),
-        "{request}"
+        decided.starts_with("POST /v1/pair/req-1/approve "),
+        "{decided}"
     );
 }

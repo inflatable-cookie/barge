@@ -1256,26 +1256,16 @@ fn lan_client(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
     )
 }
 
-/// Who decides a pairing. An unpaired record naming this machine goes to its
-/// own `barged` over the control socket; anything else signs as paired.
+/// Who decides a pairing: a paired client signs, and an unpaired one on the
+/// daemon's own machine uses its control socket.
 fn approver(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
-    let unpaired = registry
+    #[cfg(unix)]
+    if registry
         .credentials(machine.name())
         .map_err(machine_error)?
-        .is_none();
-    let this_machine = machine.hostname().eq_ignore_ascii_case("localhost")
-        || machine
-            .hostname()
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    #[cfg(unix)]
-    if unpaired && this_machine {
-        if let Some(socket) =
-            barge_machine::default_control_socket().filter(|socket| socket.exists())
-        {
-            return Ok(DaemonClient::control(socket));
-        }
+        .is_none()
+    {
+        return Ok(DaemonClient::for_local_approval(machine));
     }
     lan_client(registry, machine)
 }
