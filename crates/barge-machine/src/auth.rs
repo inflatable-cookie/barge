@@ -57,12 +57,38 @@ impl ResponseMac {
         Some(hex(&self.mac(status, kind, body)?.finalize().into_bytes()))
     }
 
+    /// Sign a response whose body arrives in pieces.
+    pub fn signer(&self, status: u16, kind: &str) -> Option<ResponseSigner> {
+        self.mac(status, kind, b"").map(ResponseSigner)
+    }
+
     /// Verify a response or stream frame in constant time.
     pub fn verify(&self, status: u16, kind: &str, body: &[u8], tag: &str) -> bool {
         decode(tag, 32).is_some_and(|tag| {
             self.mac(status, kind, body)
                 .is_some_and(|mac| mac.verify_slice(&tag).is_ok())
         })
+    }
+}
+
+/// A response signature taken over a body piece by piece.
+pub struct ResponseSigner(HmacSha256);
+
+impl std::fmt::Debug for ResponseSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseSigner").finish_non_exhaustive()
+    }
+}
+
+impl ResponseSigner {
+    /// Add the next piece of the body.
+    pub fn update(&mut self, body: &[u8]) {
+        self.0.update(body);
+    }
+
+    /// The same tag [`ResponseMac::sign`] gives the whole body.
+    pub fn finish(self) -> String {
+        hex(&self.0.finalize().into_bytes())
     }
 }
 

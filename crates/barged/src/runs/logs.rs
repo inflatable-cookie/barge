@@ -2,7 +2,7 @@
 //! SHA-256 digests and bounded time-based retention pruning.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind as IoErrorKind, Write};
+use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 
 use barge::run::{LogRef, OutputRecord, OutputStatus};
 use barge::Hold;
-use barge_machine::{auth, base64, RunLogResponse};
+use barge_machine::auth;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -44,6 +44,58 @@ pub(crate) struct RetainedOutput {
     pub(crate) file: File,
     pub(crate) bytes: u64,
     pub(crate) sha256: String,
+}
+
+/// A retained log opened for reading: its reference, and where its bytes lie
+/// in the file, oldest first. A service's ring has wrapped into two pieces.
+pub(crate) struct RetainedLog {
+    pub(crate) log: LogRef,
+    file: File,
+    spans: [(u64, u64); 2],
+}
+
+impl RetainedLog {
+    pub(crate) fn len(&self) -> u64 {
+        self.spans.iter().map(|(_, length)| length).sum()
+    }
+
+    /// The log's bytes from the start.
+    pub(crate) fn reader(&self) -> RetainedLogReader<'_> {
+        RetainedLogReader {
+            file: &self.file,
+            spans: self.spans,
+        }
+    }
+}
+
+pub(crate) struct RetainedLogReader<'a> {
+    file: &'a File,
+    spans: [(u64, u64); 2],
+}
+
+impl Read for RetainedLogReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let Some((offset, length)) = self.spans.iter_mut().find(|(_, length)| *length > 0) else {
+            return Ok(0);
+        };
+        let wanted = usize::try_from(*length).map_or(buffer.len(), |left| left.min(buffer.len()));
+        let count = self.file.read_at(&mut buffer[..wanted], *offset)?;
+        if count == 0 && wanted > 0 {
+            return Err(IoErrorKind::UnexpectedEof.into());
+        }
+        *offset += count as u64;
+        *length -= count as u64;
+        Ok(count)
+    }
+}
+
+/// Where a service ring holds its retained bytes, given its logical end.
+fn ring_spans(end: u64) -> [(u64, u64); 2] {
+    let cap = SERVICE_LOG_CAP as u64;
+    let size = end.min(cap);
+    let offset = (end - size) % cap;
+    let first = size.min(cap - offset);
+    [(offset, first), (0, size - first)]
 }
 
 /// Manages full run logs in one Barge-owned directory with bounded retention.
@@ -116,40 +168,36 @@ impl LogStore {
         })
     }
 
-    /// Fetch a retained log by `request_id`, pruning expired logs first.
-    pub(crate) fn fetch(
-        &self,
-        request_id: &str,
-        now_unix_ms: u64,
-    ) -> Result<Option<RunLogResponse>> {
+    /// Open the retained log of `request_id` for streaming, pruning expired
+    /// logs first.
+    pub(crate) fn open(&self, request_id: &str, now_unix_ms: u64) -> Result<Option<RetainedLog>> {
         self.prune_expired(now_unix_ms);
         let Some(meta) = self.read_meta(request_id)? else {
             return Ok(None);
         };
         let log_path = self.log_path(request_id);
-        let read = match meta.ring_end {
-            Some(end) => File::open(&log_path).and_then(|file| {
-                read_ring(&file, end, Some(0), SERVICE_LOG_CAP).map(|chunk| chunk.bytes)
-            }),
-            None => fs::read(&log_path),
-        };
-        let bytes = match read {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == IoErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(Error::new(format!(
-                    "cannot read log {}: {error}",
-                    log_path.display()
-                )))
-            }
-        };
-        Ok(Some(RunLogResponse::new(
-            LogRef {
-                digest: meta.digest,
-                location: meta.location,
-            },
-            base64::encode(&bytes),
-        )))
+        let opened = File::open(&log_path).and_then(|file| {
+            let spans = match meta.ring_end {
+                Some(end) => ring_spans(end),
+                None => [(0, file.metadata()?.len()), (0, 0)],
+            };
+            Ok((file, spans))
+        });
+        match opened {
+            Ok((file, spans)) => Ok(Some(RetainedLog {
+                log: LogRef {
+                    digest: meta.digest,
+                    location: meta.location,
+                },
+                file,
+                spans,
+            })),
+            Err(error) if error.kind() == IoErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::new(format!(
+                "cannot read log {}: {error}",
+                log_path.display()
+            ))),
+        }
     }
 
     pub(super) fn read_service_chunk(
@@ -540,5 +588,20 @@ mod tests {
         let caught_up = read_ring(&file, end, Some(tail.next), 10).unwrap();
         assert!(caught_up.finished);
         assert!(caught_up.bytes.is_empty());
+
+        // A fetch reads the same retained bytes, oldest first.
+        let retained = RetainedLog {
+            log: LogRef {
+                digest: String::new(),
+                location: String::new(),
+            },
+            file,
+            spans: ring_spans(end),
+        };
+        let mut bytes = Vec::new();
+        retained.reader().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, retained.len());
+        let held = read_ring(&retained.file, end, Some(0), SERVICE_LOG_CAP).unwrap();
+        assert_eq!(bytes, held.bytes);
     }
 }

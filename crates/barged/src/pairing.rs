@@ -2,6 +2,8 @@
 //! and six-digit code verification.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use barge_machine::{
@@ -15,6 +17,8 @@ use crate::state::DaemonState;
 pub const PAIR_TTL_MS: u64 = 120_000;
 const RETAIN_DECIDED_MS: u64 = 300_000;
 const MAX_PENDING: usize = 16;
+/// How many of those one source address may hold.
+const MAX_PENDING_PER_SOURCE: usize = 4;
 
 enum Decision {
     Committed {
@@ -57,6 +61,10 @@ struct Entry {
     code: String,
     created_at_ms: u64,
     expires_at_ms: u64,
+    source: Option<IpAddr>,
+    /// The order in which requests became ready to decide, which is the order
+    /// their notifications were raised.
+    ready: u64,
     decision: Decision,
 }
 
@@ -80,6 +88,15 @@ pub enum PairDecisionError {
 #[derive(Debug, Default)]
 pub struct PairingStore {
     entries: Mutex<HashMap<String, Entry>>,
+    ready: AtomicU64,
+}
+
+/// A revealed request, ready to be shown to the operator.
+#[derive(Debug)]
+pub struct Ready {
+    pub client_name: String,
+    pub code: String,
+    pub source: Option<IpAddr>,
 }
 
 impl PairingStore {
@@ -87,6 +104,7 @@ impl PairingStore {
         &self,
         client_name: &str,
         client_public_hex: &str,
+        source: Option<IpAddr>,
         now_ms: u64,
     ) -> std::result::Result<(PairResponse, String), PairStartError> {
         let client_public = parse_public_key(client_public_hex)
@@ -103,6 +121,7 @@ impl PairingStore {
                 key: zeroize::Zeroizing::new(*derived.key()),
             },
             code.clone(),
+            source,
             now_ms,
         )?;
         Ok((response, code))
@@ -112,6 +131,7 @@ impl PairingStore {
         &self,
         client_name: &str,
         commitment: &str,
+        source: Option<IpAddr>,
         now_ms: u64,
     ) -> std::result::Result<PairResponse, PairStartError> {
         if auth::decode(commitment, 32).is_none() {
@@ -128,6 +148,7 @@ impl PairingStore {
                 daemon_keys,
             },
             String::new(),
+            source,
             now_ms,
         )?;
         response.schema = PAIR_COMMIT_RESPONSE_SCHEMA.to_owned();
@@ -140,6 +161,7 @@ impl PairingStore {
         public_key: String,
         decision: Decision,
         code: String,
+        source: Option<IpAddr>,
         now_ms: u64,
     ) -> std::result::Result<PairResponse, PairStartError> {
         let client_name = client_name.trim();
@@ -163,11 +185,15 @@ impl PairingStore {
         prune(&mut entries, now_ms);
         let active = entries
             .values()
-            .filter(|entry| entry.decision.awaiting_decision())
-            .count();
-        if active >= MAX_PENDING {
+            .filter(|entry| entry.decision.awaiting_decision());
+        let from_source = active.clone().filter(|entry| entry.source == source);
+        if active.count() >= MAX_PENDING || from_source.count() >= MAX_PENDING_PER_SOURCE {
             return Err(PairStartError::TooManyPending);
         }
+        let ready = match decision {
+            Decision::Pending { .. } => self.next_ready(),
+            _ => 0,
+        };
         entries.insert(
             request_id.clone(),
             Entry {
@@ -176,6 +202,8 @@ impl PairingStore {
                 code,
                 created_at_ms: now_ms,
                 expires_at_ms,
+                source,
+                ready,
                 decision,
             },
         );
@@ -187,7 +215,7 @@ impl PairingStore {
         request_id: &str,
         public_key: &str,
         now_ms: u64,
-    ) -> std::result::Result<(String, String), PairDecisionError> {
+    ) -> std::result::Result<Ready, PairDecisionError> {
         let public_key =
             parse_public_key(public_key).map_err(|_| PairDecisionError::InvalidReveal)?;
         let mut entries = self
@@ -215,7 +243,31 @@ impl PairingStore {
         entry.decision = Decision::Pending {
             key: zeroize::Zeroizing::new(*derived.key()),
         };
-        Ok((entry.client_name.clone(), entry.code.clone()))
+        entry.ready = self.next_ready();
+        Ok(Ready {
+            client_name: entry.client_name.clone(),
+            code: entry.code.clone(),
+            source: entry.source,
+        })
+    }
+
+    /// Whether a later request from the same source has become ready, so that
+    /// source's one notification now shows the later request.
+    pub fn superseded(&self, request_id: &str) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(shown) = entries.get(request_id) else {
+            return true;
+        };
+        entries
+            .values()
+            .any(|entry| entry.source == shown.source && entry.ready > shown.ready)
+    }
+
+    fn next_ready(&self) -> u64 {
+        self.ready.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn status(&self, request_id: &str, now_ms: u64) -> Option<PairStatusResponse> {
@@ -385,4 +437,34 @@ fn prune(entries: &mut HashMap<String, Entry>, now_ms: u64) {
             now_ms.saturating_sub(expired_at_ms) < RETAIN_DECIDED_MS
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_source_cannot_fill_the_queue_and_only_its_newest_request_is_current() {
+        let store = PairingStore::default();
+        let noisy = Some(IpAddr::from([192, 0, 2, 1]));
+        let quiet = Some(IpAddr::from([192, 0, 2, 2]));
+        let public_key = "09".repeat(32);
+        let start = |source| {
+            let started = store.start("client", &public_key, source, 1_000);
+            started.map(|(response, _)| response.request_id)
+        };
+        let first = start(noisy).unwrap();
+        let other = start(quiet).unwrap();
+        let held: Vec<_> = (1..MAX_PENDING_PER_SOURCE)
+            .map(|_| start(noisy).unwrap())
+            .collect();
+        assert!(matches!(start(noisy), Err(PairStartError::TooManyPending)));
+        // A source's one notification shows its newest request, so actions on
+        // an earlier one no longer count.
+        assert!(store.superseded(&first));
+        assert!(!store.superseded(&held[held.len() - 1]));
+        assert!(!store.superseded(&other));
+        assert!(store.superseded("unknown"));
+        start(quiet).unwrap();
+    }
 }

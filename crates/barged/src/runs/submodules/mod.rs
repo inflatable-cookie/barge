@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use barge::{Area, Barge, ErrorKind, Hold, Mode};
+use barge_machine::MAX_SUBMODULE_DEPTH;
 
 use crate::runs::exec::HostEnv;
 use crate::runs::git::{self, mirror_dir};
@@ -30,9 +31,6 @@ use url::{
     read_gitlinks, read_gitmodules_urls, resolve_submodule_url as resolve_url, validate_git_url,
     validate_rel_submodule_path, Gitlink,
 };
-
-/// Maximum nesting depth for recursive submodule materialisation (1..=4 allowed).
-pub(super) const MAX_SUBMODULE_DEPTH: usize = 4;
 
 /// Poll step while waiting on contended mirror locks or mutexes.
 const MIRROR_HOLD_POLL_STEP: Duration = Duration::from_millis(20);

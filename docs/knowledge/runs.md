@@ -58,8 +58,8 @@ defaulting to `memory_gib / max / 2`, or no floor when `memory_gib` is absent),
 only for requests whose needs include `display`, and it must declare
 `capabilities.display: true`), and
 `git_relay` (`false` to disable, `true` for defaults, or
-`{"hosts": [...], "phases": [...]}` to override the [Git credential
-relay](#secrets-and-git-credential-relay) policy). These target options are
+`{"hosts": [...], "phases": [...], "repos": [...]}` to override the [Git
+credential relay](#secrets-and-git-credential-relay) policy). These target options are
 validated when `run-targets.json` is loaded. Each lease uses one
 of the machine's `max` slots. A display lease also excludes other display leases
 on that machine, even when it has more than one slot.
@@ -596,6 +596,15 @@ the remote Git process actually asks.
   `{"hosts": [...], "phases": ["prepare", "command"]}`). On `workstation`
   machines the relay is off by default (the owner's own credentials are already
   present) unless enabled in `run-targets.json`.
+- **Repositories.** On an allowed host the initiator answers only for
+  repositories the run declares: `source.repo`, and, when the run sets
+  `submodules`, the URLs in `.gitmodules` of the run's tree, including nested
+  ones where the local checkout holds them. Add any other private dependency
+  as `host/path` in `git_relay.repos`, for example
+  `"repos": ["github.com/owner/private-crate"]`; `github.com/owner/` covers
+  everything under that owner. A request that names no path is refused. Older
+  Barge clients that read the same file disable the relay for an entry with
+  `repos` and skip that remote.
 - **Disconnect and audit.** If the initiator stream disconnects, pending and new
   relay requests fail fast with no cached credential. Both sides log every relay
   decision (run ID, host, path, allowed or refused; never the value).
@@ -648,10 +657,15 @@ messages with `[secret:NAME]` (or `[secret:git-relay]` for relayed credentials).
 Redaction is best effort and cannot catch transformed encodings. Any secret
 granted to a phase is readable by every process in that phase (including
 third-party build scripts), which is why secrets default to `prepare` only and
-`command` requires explicit policy opt-in. The relayed Git credential is
-whatever the initiator's own Git holds (which may be a broad token); it is
-exposed only to Git processes in `prepare`, and `cargo fetch`-style prepare
-steps run no build scripts.
+`command` requires explicit policy opt-in.
+
+The relay is no exception. While a relayed phase runs, any process in it can
+call the credential helper, not only Git, and can name any declared repository.
+The initiator checks the phase, host and repository, but the credential it
+releases is whatever its own Git holds, often a token valid for the whole host.
+The repository check limits what can be asked for, not what the answer can do.
+For untrusted code, set `"git_relay": false` or forward a fine-grained token as
+a named `git` secret.
 
 ### Version 1 Rust and Cargo integration
 

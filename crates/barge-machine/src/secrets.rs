@@ -14,6 +14,7 @@ use barge::run::{GitRelayPolicy, RunMode, RunPhase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
+use crate::git_url::{declared_repo, declares, normalize_git_path};
 use crate::{Error, ErrorKind, Result};
 
 /// Default timeout when resolving a `{command: [...]}` secret source or
@@ -397,6 +398,9 @@ pub struct EffectiveGitRelay {
     pub phases: Vec<RunPhase>,
     /// Allowed hosts (lowercased).
     pub hosts: Vec<String>,
+    /// Repositories the run declared, as `host/path`. A path ending in `/`
+    /// covers every repository below it.
+    pub repos: Vec<String>,
 }
 
 impl EffectiveGitRelay {
@@ -408,12 +412,19 @@ impl EffectiveGitRelay {
         source_repo: &str,
     ) -> Self {
         let default_hosts = || default_relay_hosts(source_repo);
+        let source = || declared_repo(source_repo).into_iter().collect::<Vec<_>>();
+        let disabled = || Self {
+            phases: Vec::new(),
+            hosts: Vec::new(),
+            repos: Vec::new(),
+        };
         match configured {
-            Some(GitRelayPolicy::Disabled) => Self {
-                phases: Vec::new(),
-                hosts: Vec::new(),
-            },
-            Some(GitRelayPolicy::Configured { hosts, phases }) => {
+            Some(GitRelayPolicy::Disabled) => disabled(),
+            Some(GitRelayPolicy::Configured {
+                hosts,
+                phases,
+                repos,
+            }) => {
                 let hosts = hosts
                     .as_ref()
                     .map(|list| {
@@ -423,18 +434,22 @@ impl EffectiveGitRelay {
                     })
                     .unwrap_or_else(default_hosts);
                 let phases = phases.clone().unwrap_or_else(|| vec![RunPhase::Prepare]);
-                Self { phases, hosts }
+                let mut declared = source();
+                declared.extend(repos.iter().cloned());
+                Self {
+                    phases,
+                    hosts,
+                    repos: declared,
+                }
             }
             None => match mode {
                 // Default on for managed machines in prepare; off by default on workstations.
                 Some(RunMode::Managed) => Self {
                     phases: vec![RunPhase::Prepare],
                     hosts: default_hosts(),
+                    repos: source(),
                 },
-                Some(RunMode::Workstation) | Some(RunMode::Unknown) | None => Self {
-                    phases: Vec::new(),
-                    hosts: Vec::new(),
-                },
+                Some(RunMode::Workstation) | Some(RunMode::Unknown) | None => disabled(),
             },
         }
     }
@@ -444,12 +459,19 @@ impl EffectiveGitRelay {
         !self.phases.is_empty() && !self.hosts.is_empty()
     }
 
-    /// Check whether a Git credential request for `(phase, protocol, host)` is allowed.
+    /// Add a repository the run's source names, such as a submodule.
+    pub(crate) fn declare(&mut self, url: &str) {
+        self.repos.extend(declared_repo(url));
+    }
+
+    /// Check whether a Git credential request is allowed: an allowed phase,
+    /// `https`, an allowed host and a repository the run declared.
     pub fn check(
         &self,
         phase: RunPhase,
         protocol: &str,
         host: &str,
+        path: Option<&str>,
     ) -> std::result::Result<(), &'static str> {
         if !self.phases.contains(&phase) {
             return Err("phase is not allowed by git_relay policy");
@@ -464,6 +486,12 @@ impl EffectiveGitRelay {
                 .any(|allowed| allowed.eq_ignore_ascii_case(host))
         {
             return Err("host is not allowed by git_relay policy");
+        }
+        if !path
+            .and_then(normalize_git_path)
+            .is_some_and(|path| declares(&self.repos, host, &path))
+        {
+            return Err("repository is not declared by this run");
         }
         Ok(())
     }
@@ -969,18 +997,20 @@ mod tests {
         );
         assert_eq!(managed.phases, vec![RunPhase::Prepare]);
         assert_eq!(managed.hosts, vec!["git.example.com", "github.com"]);
-        assert!(managed
-            .check(RunPhase::Prepare, "https", "github.com")
-            .is_ok());
-        assert!(managed
-            .check(RunPhase::Prepare, "https", "git.example.com")
-            .is_ok());
-        assert!(managed
-            .check(RunPhase::Prepare, "https", "evil.example")
-            .is_err());
-        assert!(managed
-            .check(RunPhase::Command, "https", "github.com")
-            .is_err());
+        let source = Some("team/repo.git");
+        let check = |phase, host, path| managed.check(phase, "https", host, path);
+        assert!(check(RunPhase::Prepare, "git.example.com", source).is_ok());
+        assert!(check(RunPhase::Prepare, "evil.example", source).is_err());
+        assert!(check(RunPhase::Command, "git.example.com", source).is_err());
+        // An allowed host is not enough: the run did not declare these.
+        for path in [Some("team/other.git"), Some(""), None] {
+            assert_eq!(
+                check(RunPhase::Prepare, "git.example.com", path),
+                Err("repository is not declared by this run"),
+                "{path:?}"
+            );
+        }
+        assert!(check(RunPhase::Prepare, "github.com", source).is_err());
 
         let workstation = EffectiveGitRelay::resolve(
             None,
@@ -1000,15 +1030,22 @@ mod tests {
             Some(&GitRelayPolicy::Configured {
                 hosts: Some(vec!["gitlab.internal".into()]),
                 phases: Some(vec![RunPhase::Prepare, RunPhase::Command]),
+                repos: vec!["gitlab.internal/libs/".into()],
             }),
             Some(RunMode::Workstation),
             "https://github.com/org/repo.git",
         );
+        let listed = Some("libs/one.git");
         assert!(custom
-            .check(RunPhase::Command, "https", "gitlab.internal")
+            .check(RunPhase::Command, "https", "gitlab.internal", listed)
             .is_ok());
+        // Listing a repository does not allow its host, nor drop the source.
         assert!(custom
-            .check(RunPhase::Prepare, "https", "github.com")
+            .check(RunPhase::Prepare, "https", "github.com", Some("org/repo"))
             .is_err());
+        assert_eq!(
+            custom.repos,
+            ["github.com/org/repo.git", "gitlab.internal/libs/"]
+        );
     }
 }

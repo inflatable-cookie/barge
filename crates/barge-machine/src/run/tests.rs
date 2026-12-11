@@ -2324,13 +2324,30 @@ fn initiator_relay_handler_enforces_host_and_phase_policy_seals_and_audits_witho
     assert!(refused_phase.sealed.is_none());
     assert_eq!(*filler.calls.lock().unwrap(), 0);
 
-    // 3. Allowed host in prepare phase calls filler, seals with binding, and audits without value.
+    // 3. An unlisted repository on an allowed host is refused.
+    for path in [Some("inflatable-cookie/praxis.git"), None] {
+        let unlisted = ctx.handle(
+            "cred-unlisted".into(),
+            RunPhase::Prepare,
+            "https",
+            "git.internal.example",
+            path,
+        );
+        assert!(unlisted.sealed.is_none(), "{path:?}");
+        assert_eq!(
+            unlisted.refused_reason.as_deref(),
+            Some("repository is not declared by this run")
+        );
+    }
+    assert_eq!(*filler.calls.lock().unwrap(), 0);
+
+    // 4. The source repository in prepare calls filler, seals with binding, and audits without value.
     let allowed = ctx.handle(
         "cred-3".into(),
         RunPhase::Prepare,
         "https",
-        "github.com",
-        Some("inflatable-cookie/praxis.git"),
+        "git.internal.example",
+        Some("org/app.git"),
     );
     assert_eq!(*filler.calls.lock().unwrap(), 1);
     let sealed = allowed.sealed.expect("sealed credential");
@@ -3009,4 +3026,58 @@ fn remote_run_rejects_worktree_owner_before_source_or_contact() {
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
     assert!(!contacted.load(Ordering::Relaxed));
+}
+
+#[test]
+fn the_relay_learns_submodule_urls_from_the_run_tree_and_nested_checkouts() {
+    let checkout = tempfile::tempdir().unwrap();
+    let nested = checkout.path().join("vendor/dep");
+    std::fs::create_dir_all(&nested).unwrap();
+    let commit = |dir: &Path, modules: &str| {
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.name", "Barge"]);
+        git(dir, &["config", "user.email", "barge@example.test"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join(".gitmodules"), modules).unwrap();
+        git(dir, &["add", ".gitmodules"]);
+        git(dir, &["commit", "--quiet", "-m", "modules"]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    let nested_head = commit(
+        &nested,
+        "[submodule \"leaf\"]\n\tpath = leaf\n\turl = ../leaf.git\n",
+    );
+    commit(
+        checkout.path(),
+        concat!(
+            "[submodule \"dep\"]\n\tpath = vendor/dep\n\turl = ../dep.git\n",
+            "[submodule \"other\"]\n\tpath = other\n",
+            "\turl = https://git.internal.example/org/other.git\n",
+        ),
+    );
+    let gitlink = format!("160000,{nested_head},vendor/dep");
+    git(
+        checkout.path(),
+        &["update-index", "--add", "--cacheinfo", &gitlink],
+    );
+    git(checkout.path(), &["commit", "--quiet", "-m", "gitlink"]);
+    let head = git(checkout.path(), &["rev-parse", "HEAD"]);
+    let source = RunSource {
+        repo: "https://git.internal.example/org/app.git".into(),
+        base: head.clone(),
+        tree: git(checkout.path(), &["rev-parse", "HEAD^{tree}"]),
+        bundle: None,
+        archive: None,
+        patch: None,
+    };
+    let mut urls = super::source::submodule_urls(checkout.path(), &source);
+    urls.sort();
+    assert_eq!(
+        urls,
+        [
+            "https://git.internal.example/org/dep.git",
+            "https://git.internal.example/org/leaf.git",
+            "https://git.internal.example/org/other.git",
+        ]
+    );
 }

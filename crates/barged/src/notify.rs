@@ -13,6 +13,9 @@ pub struct PairNotification {
     pub request_id: String,
     pub client_name: String,
     pub code: String,
+    /// Notifications with the same group replace one another, so a source
+    /// that asks repeatedly keeps one on screen.
+    pub group: String,
 }
 
 /// Action clicked by the operator on a pairing notification.
@@ -47,6 +50,17 @@ impl PairingNotifier for DesktopNotifier {
     }
 }
 
+/// The notification each group has on screen.
+#[cfg(target_os = "linux")]
+fn shown() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, u32>> {
+    static SHOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+        std::sync::OnceLock::new();
+    SHOWN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(target_os = "linux")]
 fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCallback) {
     use futures_lite::future::FutureExt;
@@ -72,6 +86,7 @@ fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCal
         let summary = format!("{} wants to pair", notice.client_name);
         let body = format!("Verification code: {}", notice.code);
         let actions = vec!["approve", "Approve", "deny", "Deny"];
+        let replaces = shown().get(&notice.group).copied().unwrap_or(0);
         let hints: HashMap<&str, Variant<'_>> = HashMap::new();
         let Ok(reply) = connection
             .call_method(
@@ -81,7 +96,7 @@ fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCal
                 "Notify",
                 &(
                     "barged",
-                    0_u32,
+                    replaces,
                     "",
                     summary.as_str(),
                     body.as_str(),
@@ -98,6 +113,7 @@ fn send_freedesktop_notification(notice: &PairNotification, on_action: ActionCal
         let Ok(notification_id) = reply.body().deserialize::<u32>() else {
             return;
         };
+        shown().insert(notice.group.clone(), notification_id);
         let Some(ref mut stream) = signals else {
             return;
         };

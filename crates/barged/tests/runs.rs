@@ -2615,11 +2615,45 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
     assert_eq!(status, 400, "{body}");
     assert!(body.contains("SHA-256 mismatch"), "{body}");
 
+    // An older client signs its JSON upload over the body alone, which is
+    // accepted only after it has signed a `have` from the same address.
+    let post = |path: &str, document: &[u8], nonce: &str| {
+        let timestamp = "1700000000";
+        let signature = auth::sign(&key, "POST", path, timestamp, nonce, document).unwrap();
+        request_at(
+            lan_addr,
+            "POST",
+            path,
+            document,
+            &[
+                (auth::NONCE, nonce),
+                (auth::TIMESTAMP, timestamp),
+                (auth::SIGNATURE, &signature),
+            ],
+        )
+    };
+    let upload = serde_json::to_vec(&RunUploadRequest::new(
+        "older-upload",
+        "older.git",
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(post("/v1/runs/upload", &upload, &"04".repeat(16)).0, 401);
+    let have = serde_json::to_vec(&RunHaveRequest::new(
+        "older.git",
+        vec![fixture.head.clone()],
+    ))
+    .unwrap();
+    assert_eq!(post("/v1/runs/have", &have, &"05".repeat(16)).0, 200);
+    let (status, body) = post("/v1/runs/upload", &upload, &"06".repeat(16));
+    assert_eq!(status, 200, "{body}");
+
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();
 
-    // 2. Authorized concurrent uploads are capped at 4; the 5th gets 503 immediately
-    // while /v1/state still answers 200.
+    // 2. One source holds at most three of the upload slots; its next upload
+    // gets 503 while /v1/state still answers 200.
     let server = TestServer::start(true, 604_800, None);
     let mut held = Vec::new();
     for _ in 0..4 {
@@ -2628,16 +2662,23 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
             b"POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n{\"p\":",
         )
         .unwrap();
-        s.flush().unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
         held.push(s);
     }
 
-    // The accept loop admits these headers in connection order. The next
-    // connection must be rejected while all four request bodies are pending.
+    // Workers admit these in no fixed order, so one of the four is refused and
+    // its answer shows that the other three now hold their slots.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut refusal = [0; 12];
+    while !held.iter_mut().any(|s| s.read_exact(&mut refusal).is_ok()) {
+        assert!(Instant::now() < deadline, "no upload was refused");
+    }
+    assert_eq!(&refusal, b"HTTP/1.1 503");
+
     let (status, body) = server.request("POST", "/v1/runs/upload", Some(b"{}"));
     assert_eq!(
         status, 503,
-        "expected rejection above concurrent upload cap: {body}"
+        "expected rejection above the per-source upload cap: {body}"
     );
 
     let (status, body) = server.request("GET", "/v1/state", None);
@@ -7282,5 +7323,95 @@ touch "$BARGE_WORK_DIR/prep.mark"
             } if reason.contains("cwd")
         ),
         "expected Preparing cwd failure after submodule materialisation, got {missing_result:?}"
+    );
+}
+
+#[test]
+fn a_long_log_is_streamed_whole_with_a_valid_response_signature() {
+    let server = TestServer::start_with_auth(
+        RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            volume: Some("Builds".to_owned()),
+            ..RunsConfig::default()
+        },
+        None,
+        Arc::new(NoPower),
+        None,
+        Some(&TEST_RUN_CLIENT_KEY),
+    );
+    let sign = |method: &str, path: &str, body: &[u8], nonce: &str| {
+        let timestamp = (barged::SystemClock.now_unix_ms() / 1000).to_string();
+        let signature =
+            auth::sign(&TEST_RUN_CLIENT_KEY, method, path, &timestamp, nonce, body).unwrap();
+        let mut stream = TcpStream::connect(server.addr).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n{}: {timestamp}\r\n{}: {nonce}\r\n{}: {signature}\r\n\r\n",
+            body.len(),
+            auth::TIMESTAMP,
+            auth::NONCE,
+            auth::SIGNATURE
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        (response, signature)
+    };
+    let id = "run-long-log";
+    let fixture = GitFixture::new(&[("a.txt", "long log")]);
+    let upload = serde_json::to_vec(&RunUploadRequest::new(
+        "long-log-seed",
+        "long.git",
+        Some(base64::encode(&fixture.bundle)),
+        None,
+    ))
+    .unwrap();
+    let have = serde_json::to_vec(&RunHaveRequest::new("long.git", Vec::new())).unwrap();
+    sign("POST", "/v1/runs/have", &have, &"01".repeat(16));
+    let (response, _) = sign("POST", "/v1/runs/upload", &upload, &"02".repeat(16));
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let start = serde_json::to_vec(&RunStartRequest::new(
+        id,
+        "long.git",
+        fixture.head.clone(),
+        fixture.tree.clone(),
+        vec!["seq".to_owned(), "1".to_owned(), "40000".to_owned()],
+        BTreeMap::new(),
+        60_000,
+        0,
+        owner(),
+    ))
+    .unwrap();
+    let (response, _) = sign("POST", "/v1/runs/start", &start, &"03".repeat(16));
+    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+    // The stream ends once the run has, and its log is then retained.
+    sign(
+        "GET",
+        &format!("/v1/runs/{id}/stream"),
+        b"",
+        &"04".repeat(16),
+    );
+
+    let path = format!("/v1/runs/logs/{id}");
+    let (response, signature) = sign("GET", &path, b"", &"05".repeat(16));
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let header = |name: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .unwrap_or_else(|| panic!("no {name} in {head}"))
+    };
+    assert_eq!(header("Content-Length"), body.len().to_string());
+    let expected = auth::ResponseMac::new(&TEST_RUN_CLIENT_KEY, &signature)
+        .sign(200, "json/15", body.as_bytes())
+        .unwrap();
+    assert_eq!(header(auth::RESPONSE_SIGNATURE), expected);
+    let document: RunLogResponse = serde_json::from_str(body).unwrap();
+    let log = base64::decode(&document.content_base64).unwrap();
+    assert!(log.len() > 200_000, "{}", log.len());
+    assert_eq!(
+        document.log.digest,
+        format!("sha256:{}", auth::hex(&Sha256::digest(&log)))
     );
 }

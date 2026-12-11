@@ -885,6 +885,33 @@ fn malformed_targets_fail_closed_when_they_are_needed() {
 }
 
 #[test]
+fn git_relay_repos_are_read_and_must_name_a_host_and_repository() {
+    let fixture = Fixture::new();
+    let declare = |repo: &str| {
+        let mut target = remote("build-pc", 1);
+        target["git_relay"] = json!({ "repos": [repo] });
+        declare_remotes(&fixture, &[target]);
+        barge::run::read_git_relay_policy(fixture.barge.state_dir(), "build-pc")
+    };
+    let policy = declare("github.com/owner/private-dep").unwrap().unwrap();
+    assert!(matches!(
+        policy,
+        barge::run::GitRelayPolicy::Configured { repos, .. }
+            if repos == ["github.com/owner/private-dep"]
+    ));
+    for refused in [
+        "github.com",
+        "github.com/",
+        "https://github.com/owner/repo",
+        "github.com/owner/../other",
+        "github.com/owner/repo?ref=main",
+    ] {
+        let error = declare(refused).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownState, "{refused}");
+    }
+}
+
+#[test]
 fn duplicate_remote_machine_ids_cannot_declare_separate_capacity() {
     let fixture = Fixture::new();
     declare_remotes(&fixture, &[remote("build-pc", 1), remote("build-pc", 2)]);

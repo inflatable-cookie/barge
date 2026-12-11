@@ -43,6 +43,7 @@ const SOURCE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 /// A retained output can be a gigabyte, so its whole transfer gets longer.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(900);
 const RUNS_PATH: &str = "/v1/runs";
+const UPLOAD_PATH: &str = "/v1/runs/upload";
 const STATE_PATH: &str = "/v1/state";
 const STATE_WITH_LOAD_PATH: &str = "/v1/state?load=1";
 const POWER_PATH: &str = "/v1/power";
@@ -794,7 +795,14 @@ impl DaemonClient {
                 format!("cannot encode request: {error}"),
             )
         })?;
-        let request = request.header("content-type", "application/json");
+        let mut request = request.header("content-type", "application/json");
+        // `barged` verifies this digest's MAC before it reads an upload.
+        if path == UPLOAD_PATH {
+            request = request.header(
+                crate::source_upload::SHA256_HEADER,
+                crate::auth::hex(&Sha256::digest(encoded.as_bytes())),
+            );
+        }
         let (request, mac) = if sign {
             self.apply_auth(request, "POST", path, encoded.as_bytes())?
         } else {

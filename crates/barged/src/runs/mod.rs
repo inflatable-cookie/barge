@@ -19,7 +19,7 @@ mod submodules;
 pub(crate) mod transient;
 mod upload;
 
-pub(crate) use logs::{LogChunk, RetainedOutput};
+pub(crate) use logs::{LogChunk, RetainedLog, RetainedOutput};
 use submodules::{MaterializeConfig, MaterializedSubmodules, SubmoduleFailure};
 
 use std::collections::BTreeMap;
@@ -41,8 +41,8 @@ use barge_machine::{
     auth, base64, default_relay_hosts, git_relay_seal_purpose, unseal_json, KeyPair,
     RelayedGitCredential, ResolvedSecret, RunCancelResponse, RunFinishResponse,
     RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
-    RunLogResponse, RunOutputStream, RunStartRequest, RunStreamEventKind, RunUploadRequest,
-    RunUploadResponse, SealContext, SecretPresentation,
+    RunOutputStream, RunStartRequest, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    SealContext, SecretPresentation,
 };
 use sha2::{Digest, Sha256};
 
@@ -796,12 +796,12 @@ impl RunManager {
     }
 
     /// Handle `GET /v1/runs/logs/<id>`.
-    pub fn fetch_log(&self, request_id: &str) -> std::result::Result<RunLogResponse, RunError> {
+    pub(crate) fn open_log(&self, request_id: &str) -> std::result::Result<RetainedLog, RunError> {
         validate_request_id(request_id)?;
         let store = self.retained_logs(request_id)?;
         let now = self.clock.now_unix_ms();
         store
-            .fetch(request_id, now)
+            .open(request_id, now)
             .map_err(|e| RunError::Internal(e.to_string()))?
             .ok_or_else(|| RunError::NotFound(format!("no log retained for run {request_id:?}")))
     }

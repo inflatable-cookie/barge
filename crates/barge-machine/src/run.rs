@@ -36,7 +36,7 @@ use crate::{
 };
 
 pub use self::output::{fetch_output, FetchedOutput, OutputSelector};
-use self::source::Source;
+use self::source::{submodule_urls, Source};
 use self::upload::{BinaryUpload, Transfer};
 use self::wake::{
     record_waking_time, sleep_wake_poll, wait_until_awake, wake_timeout_error, WakeWait, WakeWindow,
@@ -587,8 +587,13 @@ fn prepare_start(
             Error::refused("remote daemon does not advertise a sealing key for secrets").into(),
         );
     }
-    let effective_relay =
+    let mut effective_relay =
         EffectiveGitRelay::resolve(git_relay_config, identity.mode, &request.source.repo);
+    if request.submodules.is_some() && effective_relay.is_enabled() {
+        for url in submodule_urls(&checkout(&request.owner)?, &request.source) {
+            effective_relay.declare(&url);
+        }
+    }
     if matches!(git_relay_config, Some(GitRelayPolicy::Configured { .. }))
         && effective_relay.is_enabled()
         && identity.sealing_public_key.is_none()
@@ -1187,7 +1192,7 @@ impl RelayContext<'_> {
     ) -> RunGitCredentialRequest {
         let safe_host = sanitize_audit(host);
         let safe_path = path.map(sanitize_audit).unwrap_or_default();
-        if let Err(reason) = self.policy.check(phase, protocol, host) {
+        if let Err(reason) = self.policy.check(phase, protocol, host, path) {
             (self.audit)(&format!(
                 "barge: git credential relay run={} phase={} host={} path={} decision=refused reason={reason:?}",
                 self.run_id,

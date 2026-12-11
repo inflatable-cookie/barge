@@ -61,6 +61,7 @@ fn authenticated_forward_relays_tcp_and_websocket_until_service_stop() {
     let timestamp = (barged::SystemClock.now_unix_ms() / 1000).to_string();
     let nonce = "00".repeat(16);
     let signature = auth::sign(&key, "POST", upload_path, &timestamp, &nonce, &upload).unwrap();
+    let digest = auth::hex(&Sha256::digest(&upload));
     assert_eq!(
         request_at(
             server.addr,
@@ -68,6 +69,7 @@ fn authenticated_forward_relays_tcp_and_websocket_until_service_stop() {
             upload_path,
             &upload,
             &[
+                (source_upload::SHA256_HEADER, digest.as_str()),
                 (auth::CLIENT_ID, "legacy"),
                 (auth::TIMESTAMP, &timestamp),
                 (auth::NONCE, &nonce),

@@ -266,7 +266,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 - LAN mode assigns each paired client its own 256-bit key (`clients.json`,
   owner-only). Requests carry `x-barge-client-id` alongside an HMAC of the
   method, path, timestamp, nonce and body digest; the daemon checks a
-  60-second clock window and rejects repeated nonces. On upgrade from a shared
+  60-second clock window and rejects repeated nonces, remembering up to 10,000
+  per client. It also refuses timestamps older than its own start, so a request
+  cannot be replayed across a restart; a client whose clock is behind is
+  refused for that long after one. On upgrade from a shared
   `key_file`, the existing key migrates automatically into `clients.json` as
   the `"legacy"` client so existing clients without `x-barge-client-id` keep
   working until revoked. On the client, credentials are stored separately from
@@ -292,6 +295,13 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `service-logs/framed` on the header. Each log frame has a four-byte
   big-endian payload length, a 64-byte hex tag of kind `service-log/<seq>` and
   the payload. Sequence starts at 0, and a signed empty frame ends the stream.
+- Callers who have proved nothing cannot hold up the others. The accept loop
+  only queues connections. Sixteen workers read them, at most four per source
+  address, so idle or slow connections delay only their own source. Before a
+  body is read, its headers must name a paired client with a fresh timestamp
+  and unused nonce, or come from an allowed tailnet node; only starting and
+  revealing a pairing are open. The full signature is checked once the body's
+  digest is known.
 - LAN HTTP remains plaintext. A network observer can read traffic, including
   source and logs. A caller holding its own shared key can authenticate requests
   and verify which responses belong to them. Keep clocks synchronized. Bind a
@@ -812,10 +822,17 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    also carries the base and shallow boundaries. The `x-barge-upload-sha256`
    header is the SHA-256 of the whole body as lowercase hex. Paired callers
    sign that digest with the usual path, timestamp and nonce. The daemon checks
-   caller identity before reading the payload and verifies the digest before
+   caller's signature before reading the payload and verifies the digest before
    applying it. Retries reuse the same request ID and bytes with a fresh nonce.
-   The commit probe and both upload endpoints share an off-loop concurrency
-   limit and return `503 service_unavailable` above it.
+   Current clients send the digest header on `/v1/runs/upload` too, with the
+   same check. An older client signs that upload over its body alone, so the
+   daemon reads it only within ten minutes of a signed `have` from the same
+   client and address, then checks the signature. Someone who can send from
+   that address in that window, knowing the client ID, can make the daemon read
+   a body it will then refuse.
+   The commit probe and both upload endpoints share four slots, at most three
+   per source, taken after the caller is checked, and return
+   `503 service_unavailable` above that.
 3. `POST /v1/runs/start` enforces slot exclusivity (refusing a second concurrent
    run on the same repo plus slot with `409 slot_busy`), holds the slot's build
    area root exclusively, validates any relative `cwd`, checks out `base`,
@@ -906,7 +923,8 @@ returning user, a client hold, a newly started game or stream, new work, or an
 idle period that restarted. The countdown also runs one final check immediately
 before logind is asked to suspend, so a condition that changed after the last
 sample still withdraws the sleep instead of suspending under a returning user.
-Run admission and the sleep request share one lock, so a run cannot be admitted
+A requested power action takes the same lock as run admission and the sleep
+request. Run admission and the sleep request share one lock, so a run cannot be admitted
 between the work check and the sleep. A run or service start always wins over
 the hand-back: it withdraws the hand-back's countdown and is admitted, where a
 caller's explicit power countdown is still refused. A run admitted during the
@@ -1028,6 +1046,11 @@ others. Any existing `key_file` shared key becomes the first entry of the list
    `GET /v1/state`, then pins the machine ID and static sealing public
    key from that response in `machines.json`. A valid signature and the
    same pinned identity are required on later state reads.
+
+The daemon holds at most 16 requests awaiting a decision, four from one source
+address. Desktop notifications from one address replace each other, and only
+the action on the newest counts; earlier requests can still be approved from the
+other places below.
 
 Existing registrations learn a `pinned_tofu: true` pin on the first
 MAC-verified state read after both sides upgrade. This trusts whoever already
