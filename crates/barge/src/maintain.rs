@@ -25,8 +25,9 @@ use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{
-    creating_id, is_creating_folder, marker_folder, read_marker, read_marker_in, write_marker,
-    MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
+    creating_id, is_creating_folder, is_marker_temp, is_minted_id, marker_folder, read_marker,
+    read_marker_in, write_marker, MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
+    ROOT_SCHEMA,
 };
 use crate::space::{SkippedRoot, SweptRoot};
 use crate::state::{validate_relative_path, StateDir};
@@ -1346,8 +1347,8 @@ fn maintain_area(
 }
 
 /// Reap creating siblings a crash left in this area's folders. Only a folder
-/// whose marker proves it is this area's half-made root for the ID in its
-/// name is touched; everything else is left for the straggler rules.
+/// proven to be this area's half-made root is touched; everything else is
+/// left for the straggler rules.
 fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_>) -> Result<bool> {
     let key = area.key().label();
     for (directory, _on_volume) in area.search_dirs()? {
@@ -1359,14 +1360,7 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
             let Some(id) = creating_id(&name) else {
                 continue;
             };
-            if !is_real_dir(&entry_path) {
-                continue;
-            }
-            let owned = matches!(
-                read_marker(&entry_path),
-                MarkerRead::Valid(marker) if marker.area == key && marker.id == id
-            );
-            if !owned {
+            if !is_real_dir(&entry_path) || !creating_leftover(&entry_path, &key, id) {
                 continue;
             }
             if process_straggler(&entry_path, &directory, Some(area), dry_run, pass)? {
@@ -1376,6 +1370,46 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
         }
     }
     Ok(false)
+}
+
+/// Whether `path` is a creating sibling a crash left in `area_key`'s folder:
+/// its name carries a minted ID, it holds nothing but Barge's own marker
+/// files (the marker itself and/or the temporary files a marker publish
+/// writes beside it), and either the marker is published and names this
+/// area and that ID (the post-marker crash) or no marker was published yet
+/// (the earlier crash: an empty sibling, or one holding only a temporary
+/// marker file). Anything else — an adopted root using the prefix, a
+/// caller's folder awaiting adoption, an unreadable marker — is not ours
+/// to reap here.
+fn creating_leftover(path: &Path, area_key: &str, id: &str) -> bool {
+    if !is_minted_id(id) {
+        return false;
+    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let metadata = match fs::symlink_metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return false;
+        }
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        if name != MARKER_NAME && !is_marker_temp(&name) {
+            return false;
+        }
+    }
+    match read_marker(path) {
+        MarkerRead::Valid(marker) => {
+            marker.schema == ROOT_SCHEMA && marker.area == area_key && marker.id == id
+        }
+        MarkerRead::Missing => true,
+        MarkerRead::Invalid(_) => false,
+    }
 }
 
 fn sweep_scratch_bounded(
@@ -2134,14 +2168,18 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
     }
     if metadata.is_dir() {
         if let MarkerRead::Valid(marker) = read_marker(entry_path) {
-            // A creating sibling whose marker names its own ID is Barge's
-            // half-made root, never a published one: past grace it is reaped
-            // like any other straggler instead of being protected by its marker.
-            let creating_leftover = entry_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(creating_id)
-                .is_some_and(|id| id == marker.id);
+            // A creating sibling whose Barge-created (v1) marker names its
+            // own ID is Barge's half-made root, never a published one: past
+            // grace it is reaped like any other straggler instead of being
+            // protected by its marker. An adopted (v2) root that merely uses
+            // the prefix as its caller-chosen name stays protected.
+            let creating_leftover = marker.schema == ROOT_SCHEMA
+                && is_minted_id(&marker.id)
+                && entry_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(creating_id)
+                    .is_some_and(|id| id == marker.id);
             if !creating_leftover {
                 return Ok(Some("a Barge root marker protects the folder".to_string()));
             }

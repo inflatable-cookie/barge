@@ -82,8 +82,12 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   replacing anything: a taken name fails and creation retries with a new ID,
   as folder creation did before. The rename is what makes the root appear,
   marker first, so a crash during creation never leaves a bare folder under a
-  final name. The sibling a crash does leave is never listed as a root;
-  maintain reaps it like a straggler once it is past grace, in every area.
+  final name. The sibling a crash does leave — empty, holding only a marker
+  temporary, or holding its marker — is never listed as a root; maintain
+  reaps it like a straggler once it is past grace, in every area. An adopted
+  root whose caller-chosen folder happens to use the creating prefix is a
+  published root, not a sibling: its recorded folder keeps it listed,
+  holdable and counted.
 - **Unknown is never safe.** A volume whose identity can't be read, a marker
   that can't be parsed, a lock that can't be tested, or a pin that can't be
   inspected all count as "keep".

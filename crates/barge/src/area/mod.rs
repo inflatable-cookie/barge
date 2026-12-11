@@ -327,6 +327,20 @@ impl Area {
         let key = self.key().label();
         for (directory, on_volume, path, marker_read) in self.scan()? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // A creating sibling that is not a valid adopted root is a
+            // half-created root a crash left behind: never listed, as root
+            // or straggler; maintain reaps it past grace. An adopted root
+            // keeps its caller-chosen name, creating prefix included, and
+            // its recorded folder proves it is published, not a leftover.
+            let adopted = matches!(
+                &marker_read,
+                MarkerRead::Valid(marker)
+                    if marker.schema == root::ADOPTED_ROOT_SCHEMA
+                        && marker.folder.as_deref() == Some(name.as_ref())
+            );
+            if is_creating_folder(&name) && !adopted {
+                continue;
+            }
             let barge = directory.join(BARGE_DIR);
             let locks = barge.join(LOCKS_DIR);
             let activity = barge.join(ACTIVITY_DIR);
@@ -449,11 +463,7 @@ impl Area {
                 if matches!(entry.file_name().to_str(), Some(BARGE_DIR | TRASH_DIR)) {
                     continue;
                 }
-                // A half-created root a crash left behind is never listed:
-                // maintain reaps it like a straggler once it is past grace.
-                if is_creating_folder(&entry.file_name().to_string_lossy()) {
-                    continue;
-                }
+
                 let path = entry.path();
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
@@ -1101,6 +1111,13 @@ fn publish_new_root(
         }
         Err(source) => return Err(Error::io("cannot create a root in", path, &source)),
     }
+    #[cfg(test)]
+    CREATE_BEFORE_MARKER_HOOK.with(|hook| {
+        let callback = hook.borrow_mut().take();
+        if let Some(hook) = callback {
+            hook();
+        }
+    });
     if let Err(error) = root::write_marker(&sibling, marker) {
         let _ = crate::trash::remove_half_made(&sibling);
         return Err(error);
@@ -1207,6 +1224,8 @@ thread_local! {
     pub(crate) static PIN_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ADOPT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static CREATE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static CREATE_BEFORE_MARKER_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
     static LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

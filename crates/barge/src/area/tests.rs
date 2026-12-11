@@ -1109,6 +1109,60 @@ fn a_crash_after_the_marker_before_publish_leaves_no_visible_root() {
 }
 
 #[test]
+fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    CREATE_BEFORE_MARKER_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("simulated crash")));
+    });
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // The sibling exists but holds no marker file at all, and listing
+    // ignores it exactly like the post-marker leftover.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    assert!(
+        fs::read_dir(&siblings[0]).unwrap().next().is_none(),
+        "no marker was published"
+    );
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+}
+
+#[test]
+fn an_adopted_root_may_use_the_creating_prefix_as_its_folder_name() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(directory.join(".barge-creating-foo")).unwrap();
+
+    // A caller-chosen folder with the creating prefix, adopted before or
+    // after atomic creation existed, is a published root: its recorded
+    // folder distinguishes it from a half-created sibling.
+    let root = area
+        .adopt_root(".barge-creating-foo", "slot", "adopted-1")
+        .unwrap();
+    let listing = area.list_without_bytes().unwrap();
+    assert_eq!(listing.roots.len(), 1, "{listing:?}");
+    assert_eq!(listing.roots[0].id, root.id);
+    assert_eq!(listing.roots[0].path, root.path);
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert_eq!(area.resolve("adopted-1").unwrap().path, root.path);
+
+    // Duplicate-ID checks see it too, so a second root cannot take its ID.
+    fs::create_dir(directory.join("other")).unwrap();
+    let error = area.adopt_root("other", "slot", "adopted-1").unwrap_err();
+    assert_eq!(error.kind(), crate::error::ErrorKind::Refused);
+    assert!(error.message().contains("already used"), "{error}");
+}
+
+#[test]
 fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();

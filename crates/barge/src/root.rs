@@ -221,6 +221,21 @@ pub(crate) fn is_creating_folder(name: &str) -> bool {
     creating_id(name).is_some()
 }
 
+/// Whether `id` has the shape `mint_id` produces (eight random bytes as hex).
+/// A creating sibling carrying such an ID is one Barge itself began.
+pub(crate) fn is_minted_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether `name` is the temporary file a marker publish writes beside the
+/// marker (`state::publish` names it `.{marker}.<unique>.tmp`).
+pub(crate) fn is_marker_temp(name: &str) -> bool {
+    name.starts_with(&format!(".{MARKER_NAME}.")) && name.ends_with(".tmp")
+}
+
 /// Validate a label a consumer supplies for a root.
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     let mut bytes = label.bytes();
