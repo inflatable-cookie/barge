@@ -48,7 +48,10 @@ impl Inspector {
         }
         #[cfg(target_os = "macos")]
         {
-            Ok((platform::inspect(self.group, sockets)?, true))
+            Ok((
+                platform::inspect(&platform::members(self.group)?, sockets)?,
+                true,
+            ))
         }
     }
     /// Confirm a negative result across the whole process group. On Linux the
@@ -74,7 +77,7 @@ impl Inspector {
         }
         #[cfg(target_os = "macos")]
         {
-            platform::inspect(self.group, sockets)
+            platform::inspect(&platform::members(self.group)?, sockets)
         }
     }
 }
@@ -132,13 +135,20 @@ mod platform {
     // Only fixed-width fields are read; unknown or short records fail closed.
     const SIZE: usize = 792;
 
-    fn process_vanished(pid: i32) -> bool {
-        // SAFETY: signal 0 only probes whether the process exists.
-        (unsafe { libc::kill(pid, 0) }) == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    fn last_errno() -> i32 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
-    pub(super) fn inspect(group: u32, wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    fn clear_errno() {
+        // SAFETY: errno is thread-local; clear it before a call whose zero result is checked.
+        unsafe {
+            *libc::__error() = 0;
+        }
+    }
+
+    /// Process ids in a process group. A member can exit or become an unreaped
+    /// zombie after this list is taken; `inspect` treats that as gone.
+    pub(super) fn members(group: u32) -> io::Result<Vec<u32>> {
         // A bounded snapshot: a full buffer is ambiguous, so fail closed.
         let mut pids = vec![0_i32; 4096];
         let bytes = i32::try_from(pids.len() * size_of::<i32>()).map_err(io::Error::other)?;
@@ -149,9 +159,43 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         pids.truncate(count as usize / size_of::<i32>());
-        let mut incomplete = false;
-        let mut found = vec![false; wanted.len()];
-        for pid in pids.into_iter().filter(|pid| *pid > 0) {
+        Ok(pids
+            .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .collect())
+    }
+
+    /// Why a query failed. Only a process that is gone or a descriptor that is
+    /// closed can be skipped; any other failure leaves the scan incomplete.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Miss {
+        /// The process exited or is an unreaped zombie, so it holds no descriptors.
+        Gone,
+        /// The descriptor closed after the table was read.
+        Closed,
+        /// Anything else, such as a permission failure: unknown, so incomplete.
+        Other,
+    }
+
+    /// The descriptor-table and socket queries, behind a seam so failure paths can be tested.
+    pub(super) trait Procs {
+        fn fd_table(&self, pid: i32) -> Result<Vec<libc::proc_fdinfo>, Miss>;
+        fn socket_info(&self, pid: i32, fd: i32) -> Result<[u8; SIZE], Miss>;
+    }
+
+    /// The real libproc queries.
+    struct Live;
+
+    fn classify(errno: i32) -> Miss {
+        if errno == libc::ESRCH {
+            Miss::Gone
+        } else {
+            Miss::Other
+        }
+    }
+
+    impl Procs for Live {
+        fn fd_table(&self, pid: i32) -> Result<Vec<libc::proc_fdinfo>, Miss> {
             let mut fds = vec![
                 libc::proc_fdinfo {
                     proc_fd: 0,
@@ -160,7 +204,8 @@ mod platform {
                 8192
             ];
             let bytes = i32::try_from(fds.len() * size_of::<libc::proc_fdinfo>())
-                .map_err(io::Error::other)?;
+                .map_err(|_| Miss::Other)?;
+            clear_errno();
             // SAFETY: fds is writable for bytes and the call retains no pointer.
             let count = unsafe {
                 libc::proc_pidinfo(
@@ -171,41 +216,73 @@ mod platform {
                     bytes,
                 )
             };
-            if count <= 0 || count >= bytes {
-                if !process_vanished(pid) {
-                    incomplete = true;
-                }
-                continue;
+            // A full buffer is ambiguous, so it fails closed.
+            if count >= bytes {
+                return Err(Miss::Other);
             }
-            fds.truncate(count as usize / size_of::<libc::proc_fdinfo>());
+            if count > 0 {
+                fds.truncate(count as usize / size_of::<libc::proc_fdinfo>());
+                return Ok(fds);
+            }
+            // A zero count with no error is an empty table; ESRCH is an exited process.
+            let errno = last_errno();
+            if count == 0 && errno == 0 {
+                return Ok(Vec::new());
+            }
+            Err(classify(errno))
+        }
+
+        fn socket_info(&self, pid: i32, fd: i32) -> Result<[u8; SIZE], Miss> {
+            let mut data = [0_u8; SIZE];
+            clear_errno();
+            // SAFETY: data is writable for SIZE bytes, and the call retains no pointer.
+            let count = unsafe {
+                libc::proc_pidfdinfo(pid, fd, SOCKET_INFO, data.as_mut_ptr().cast(), SIZE as i32)
+            };
+            if count == SIZE as i32 {
+                return Ok(data);
+            }
+            // A descriptor closed since enumeration cannot still own this socket.
+            if count == 0 && matches!(last_errno(), libc::EBADF | libc::ENOENT) {
+                return Err(Miss::Closed);
+            }
+            Err(classify(last_errno()))
+        }
+    }
+
+    pub(super) fn inspect(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
+        inspect_with(pids, wanted, &Live)
+    }
+
+    pub(super) fn inspect_with(
+        pids: &[u32],
+        wanted: &[Socket],
+        procs: &impl Procs,
+    ) -> io::Result<Vec<bool>> {
+        let mut incomplete = false;
+        let mut found = vec![false; wanted.len()];
+        for &pid in pids {
+            let pid = i32::try_from(pid).map_err(io::Error::other)?;
+            let fds = match procs.fd_table(pid) {
+                Ok(fds) => fds,
+                Err(Miss::Gone | Miss::Closed) => continue,
+                Err(Miss::Other) => {
+                    incomplete = true;
+                    continue;
+                }
+            };
             for fd in fds
                 .into_iter()
                 .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
             {
-                let mut data = [0_u8; SIZE];
-                // SAFETY: errno is thread-local; clear it before checking a zero result.
-                unsafe {
-                    *libc::__error() = 0;
-                }
-                // SAFETY: data is writable for SIZE bytes, and the call retains no pointer.
-                let count = unsafe {
-                    libc::proc_pidfdinfo(
-                        pid,
-                        fd.proc_fd,
-                        SOCKET_INFO,
-                        data.as_mut_ptr().cast(),
-                        SIZE as i32,
-                    )
-                };
-                if count != SIZE as i32 {
-                    let errno = io::Error::last_os_error().raw_os_error();
-                    // A descriptor closed since enumeration cannot still own this socket.
-                    let closed = count == 0 && matches!(errno, Some(libc::EBADF | libc::ENOENT));
-                    if !closed && !process_vanished(pid) {
+                let data = match procs.socket_info(pid, fd.proc_fd) {
+                    Ok(data) => data,
+                    Err(Miss::Gone | Miss::Closed) => continue,
+                    Err(Miss::Other) => {
                         incomplete = true;
+                        continue;
                     }
-                    continue;
-                }
+                };
                 let int = |offset: usize| {
                     i32::from_ne_bytes([
                         data[offset],
@@ -247,6 +324,135 @@ mod platform {
             return Err(io::Error::other("incomplete process socket inspection"));
         }
         Ok(found)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::Ipv4Addr;
+
+        type Table = Result<Vec<libc::proc_fdinfo>, Miss>;
+        type Detail = Result<[u8; SIZE], Miss>;
+
+        /// Scripted queries: a failure at either call is set per pid or descriptor.
+        struct Scripted {
+            table: fn(i32) -> Table,
+            detail: fn(i32, i32) -> Detail,
+        }
+
+        impl Procs for Scripted {
+            fn fd_table(&self, pid: i32) -> Table {
+                (self.table)(pid)
+            }
+
+            fn socket_info(&self, pid: i32, fd: i32) -> Detail {
+                (self.detail)(pid, fd)
+            }
+        }
+
+        fn socket_fd(fd: i32) -> libc::proc_fdinfo {
+            libc::proc_fdinfo {
+                proc_fd: fd,
+                proc_fdtype: libc::PROX_FDTYPE_SOCKET as u32,
+            }
+        }
+
+        fn address() -> SocketAddrV4 {
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5353)
+        }
+
+        /// A socket record for a TCP listener on `address`, in the layout `inspect_with` reads.
+        fn listener_record() -> [u8; SIZE] {
+            let mut data = [0_u8; SIZE];
+            data[256..260].copy_from_slice(&2_i32.to_ne_bytes());
+            data[288] = 1;
+            data[268..270].copy_from_slice(&address().port().to_be().to_ne_bytes());
+            data[324..328].copy_from_slice(&address().ip().octets());
+            data[344..348].copy_from_slice(&1_i32.to_ne_bytes());
+            data
+        }
+
+        fn wanted() -> [Socket; 1] {
+            [Socket::Listener(address())]
+        }
+
+        fn incomplete_error(result: io::Result<Vec<bool>>) -> bool {
+            result
+                .err()
+                .is_some_and(|error| error.to_string() == "incomplete process socket inspection")
+        }
+
+        #[test]
+        fn unreadable_member_leaves_a_missing_socket_incomplete() {
+            let procs = Scripted {
+                table: |_| Err(Miss::Other),
+                detail: |_, _| Err(Miss::Other),
+            };
+            assert!(incomplete_error(inspect_with(&[7], &wanted(), &procs)));
+        }
+
+        #[test]
+        fn unreadable_socket_detail_leaves_a_missing_socket_incomplete() {
+            let procs = Scripted {
+                table: |_| Ok(vec![socket_fd(3)]),
+                detail: |_, _| Err(Miss::Other),
+            };
+            assert!(incomplete_error(inspect_with(&[7], &wanted(), &procs)));
+        }
+
+        #[test]
+        fn found_socket_is_owned_even_when_another_member_is_unreadable() {
+            let procs = Scripted {
+                table: |pid| {
+                    if pid == 7 {
+                        Err(Miss::Other)
+                    } else {
+                        Ok(vec![socket_fd(4)])
+                    }
+                },
+                detail: |_, _| Ok(listener_record()),
+            };
+            assert_eq!(inspect_with(&[7, 8], &wanted(), &procs).unwrap(), [true]);
+        }
+
+        #[test]
+        fn gone_member_and_closed_descriptor_are_skipped_not_incomplete() {
+            let procs = Scripted {
+                table: |pid| {
+                    if pid == 7 {
+                        Err(Miss::Gone)
+                    } else {
+                        Ok(vec![socket_fd(3)])
+                    }
+                },
+                detail: |_, _| Err(Miss::Closed),
+            };
+            assert_eq!(inspect_with(&[7, 8], &wanted(), &procs).unwrap(), [false]);
+        }
+
+        #[test]
+        fn member_gone_during_socket_read_is_skipped_not_incomplete() {
+            let procs = Scripted {
+                table: |_| Ok(vec![socket_fd(3)]),
+                detail: |_, _| Err(Miss::Gone),
+            };
+            assert_eq!(inspect_with(&[7], &wanted(), &procs).unwrap(), [false]);
+        }
+
+        #[test]
+        fn live_table_lists_own_descriptors() {
+            let pid = std::process::id() as i32;
+            let fds = Live.fd_table(pid).unwrap();
+            assert!(!fds.is_empty());
+        }
+
+        #[test]
+        fn live_table_reports_a_reaped_process_as_gone() {
+            let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let pid = child.id() as i32;
+            child.wait().unwrap();
+            assert!(matches!(Live.fd_table(pid), Err(Miss::Gone)));
+        }
     }
 }
 
@@ -621,6 +827,20 @@ pub(super) fn owns(group: u32, socket: Socket) -> io::Result<bool> {
         .ok_or_else(|| io::Error::other("missing socket result"))
 }
 
+/// Inspects only `pids`, so a test never depends on what else shares its process group.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn inspect_pids(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    platform::inspect(pids, wanted)
+}
+
+/// Inspects only `pids`, so a test never depends on what else shares its process group.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn inspect_pids(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    // SAFETY: getpgrp has no arguments or side effects.
+    let group = unsafe { libc::getpgrp() } as u32;
+    platform::inspect(group, wanted, pids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,24 +853,18 @@ mod tests {
             std::net::SocketAddr::V4(a) => a,
             _ => unreachable!(),
         };
-        // SAFETY: getpgrp has no arguments or side effects.
-        let group = unsafe { libc::getpgrp() } as u32;
-        assert!(owns(group, Socket::Listener(address)).unwrap());
+        // Inspect only this process: the result must not depend on the rest of the test's group.
+        let own = [std::process::id()];
+        assert_eq!(
+            inspect_pids(&own, &[Socket::Listener(address)]).unwrap(),
+            [true]
+        );
         let client = TcpStream::connect(address).unwrap();
         let (accepted, _) = listener.accept().unwrap();
         let client_address = match client.local_addr().unwrap() {
             std::net::SocketAddr::V4(a) => a,
             _ => unreachable!(),
         };
-        assert!(owns(
-            group,
-            Socket::Connection {
-                server: address,
-                client: client_address
-            }
-        )
-        .unwrap());
-        let mut inspector = Inspector::new(group);
         let sockets = [
             Socket::Listener(address),
             Socket::Connection {
@@ -658,17 +872,19 @@ mod tests {
                 client: client_address,
             },
         ];
-        let (found, _) = inspector.inspect(&sockets).unwrap();
-        assert_eq!(found, [true, true]);
+        assert_eq!(inspect_pids(&own, &sockets).unwrap(), [true, true]);
         let wrong = SocketAddrV4::new(*client_address.ip(), client_address.port().wrapping_add(1));
-        assert!(!owns(
-            group,
-            Socket::Connection {
-                server: address,
-                client: wrong
-            }
-        )
-        .unwrap());
+        assert_eq!(
+            inspect_pids(
+                &own,
+                &[Socket::Connection {
+                    server: address,
+                    client: wrong
+                }]
+            )
+            .unwrap(),
+            [false]
+        );
         drop(accepted);
     }
     #[test]
@@ -715,15 +931,44 @@ mod tests {
                 break;
             }
         }
-        // SAFETY: getpgrp has no arguments or side effects.
-        let group = unsafe { libc::getpgrp() } as u32;
-        let ours = owns(group, Socket::Listener(address));
+        let ours = inspect_pids(&[std::process::id()], &[Socket::Listener(address)]);
         let theirs = owns(child.id(), Socket::Listener(address));
         let _ = child.stdin.take().unwrap().write_all(&[1]);
         let status = child.wait().unwrap();
         assert!(ready && status.success());
-        assert!(!ours.unwrap());
+        assert_eq!(ours.unwrap(), [false]);
         assert!(theirs.unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exited_unreaped_group_member_is_gone_not_incomplete() {
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = match reservation.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        drop(reservation);
+        // The child exits but stays a zombie in this group until it is reaped.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        // SAFETY: siginfo_t is plain data; WNOWAIT leaves the child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid writes into info and retains no pointer.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let found = inspect_pids(
+            &[std::process::id(), child.id()],
+            &[Socket::Listener(address)],
+        );
+        child.wait().unwrap();
+        assert_eq!(waited, 0);
+        assert_eq!(found.unwrap(), [false]);
     }
 }
 
