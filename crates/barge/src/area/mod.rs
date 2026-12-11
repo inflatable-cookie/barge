@@ -341,7 +341,10 @@ impl Area {
             match marker_read {
                 MarkerRead::Missing => listing.stragglers.push(Straggler {
                     path,
-                    reason: format!("no {}", root::MARKER_NAME),
+                    reason: format!(
+                        "no {}: Barge did not create this folder, so it is not a root",
+                        root::MARKER_NAME
+                    ),
                 }),
                 MarkerRead::Invalid(reason) => listing.stragglers.push(Straggler { path, reason }),
                 MarkerRead::Valid(marker) if marker.area != key => {

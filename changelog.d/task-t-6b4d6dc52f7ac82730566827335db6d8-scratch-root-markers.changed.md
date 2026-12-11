@@ -1,0 +1,1 @@
+`barge root list` now says a folder with no Barge marker is not a root because Barge did not create it. `barge doctor` lists, per area, the count and first five such entries in `straggler_areas`, without counting them as problems. Roots come only from `barge scratch new`; the resources doc now says so.

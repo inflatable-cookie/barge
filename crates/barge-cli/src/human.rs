@@ -189,6 +189,26 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
             area.found.display()
         );
     }
+    for area in &report.straggler_areas {
+        let examples = area
+            .examples
+            .iter()
+            .map(|straggler| straggler.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "area {} keeps {} entr{} that {} not Barge roots, for example {examples}",
+            area.area,
+            area.count,
+            if area.count == 1 { "y" } else { "ies" },
+            if area.count == 1 { "is" } else { "are" },
+        );
+    }
+    if !report.straggler_areas.is_empty() {
+        println!(
+            "  only Barge creates roots (barge scratch new for scratch); a folder made by hand is kept and never counted as a root"
+        );
+    }
     for binding in &report.binding_reports {
         println!(
             "binding {} {} {} at {}: {}",

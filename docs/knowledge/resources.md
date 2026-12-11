@@ -99,6 +99,26 @@ reserves `release` for ending a lease on a run, service or container, and
 storage library terminology uses "release" for dropping a cooperative `flock`
 hold.
 
+### Roots come only from Barge
+
+Callers must create roots through Barge: `barge scratch new` on the command
+line, or `Barge::scratch_new` and `Scratch::create` in the library. Barge writes
+the root's marker, its ID and its activity record, and that ID is what pins and
+`scratch done` use. A folder a caller makes with `mkdir`, including one
+recreated by hand after its volume was lost or ejected, has none of these. It is
+not a root:
+
+- `barge root list` and `barge doctor` name it as a kept straggler, with the
+  reason `no .barge-root.json`;
+- `barge maintain` keeps it in report mode. In delete mode it follows the
+  straggler rule below: it is deleted only once nothing in it has changed within
+  the grace period and no hold is taken. A pin cannot protect it, because pins
+  are keyed by root ID;
+- Barge never treats it as a root, so it is never evicted as one.
+
+To recreate a root Barge lost, call `barge scratch new` again, not `mkdir`. A
+recreated folder keeps no pins or activity from the root it replaces.
+
 ### Global skill
 
 Per Tom's 2026-12-06 [ruling](vision.md#direction), agent guidance lives in a
@@ -547,7 +567,10 @@ Rejected:
 - each binding: `ok`, `drifted` (with the observed and expected values),
   `missing`, or `unavailable` (volume absent);
 - each leftover `workflow` binding (`AGENTS.local.md` or pointer in `AGENTS.md`):
-  reported stale without modifying files.
+  reported stale without modifying files;
+- each area with entries that are not Barge roots: the count and the first five,
+  each with its reason. See [roots come only from Barge](#roots-come-only-from-barge).
+  These are reported in `straggler_areas` and do not make doctor exit 1.
 
 `--json` uses the usual schema contract. Exit codes: 0 when everything is ok,
 1 when anything drifted. Doctor changes nothing.

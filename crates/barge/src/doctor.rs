@@ -15,8 +15,12 @@ use crate::error::Result;
 use crate::init;
 use crate::layout::{Class, Layout};
 use crate::ram::RamSource;
+use crate::root::Straggler;
 use crate::volume::{Volume, VolumeState};
 use crate::Barge;
+
+/// How many non-root entries doctor names for each area.
+const STRAGGLER_EXAMPLES: usize = 5;
 
 /// Everything doctor found, and whether it is all ok.
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +32,21 @@ pub struct DoctorReport {
     /// Areas whose recorded folder is missing while their roots sit elsewhere on
     /// the volume: a relocation that stopped between its rename and its record.
     pub misplaced_areas: Vec<MisplacedArea>,
+    /// Entries in an area that are not Barge roots, such as a folder a caller
+    /// made by hand. Barge keeps them and never deletes them as roots. They are
+    /// reported for the operator, but they are not drift, so they do not make
+    /// doctor fail.
+    pub straggler_areas: Vec<AreaStragglers>,
+}
+
+/// The entries an area holds that are not Barge roots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaStragglers {
+    pub area: String,
+    /// How many entries of the area are not roots.
+    pub count: usize,
+    /// The first few of them, each with the reason it is not a root.
+    pub examples: Vec<Straggler>,
 }
 
 impl DoctorReport {
@@ -217,12 +236,25 @@ impl Barge {
             bindings.push(binding);
         }
         let mut misplaced_areas = Vec::new();
+        let mut straggler_areas = Vec::new();
         for area in self.areas()? {
             if let Some(found) = area.displaced_folder()? {
                 misplaced_areas.push(MisplacedArea {
                     area: area.key().label(),
                     recorded: area.volume().base().join(area.record().effective_folder()),
                     found,
+                });
+            }
+            let listing = area.list_without_bytes()?;
+            if !listing.stragglers.is_empty() {
+                straggler_areas.push(AreaStragglers {
+                    area: area.key().label(),
+                    count: listing.stragglers.len(),
+                    examples: listing
+                        .stragglers
+                        .into_iter()
+                        .take(STRAGGLER_EXAMPLES)
+                        .collect(),
                 });
             }
         }
@@ -234,6 +266,7 @@ impl Barge {
             volume_reports: volumes,
             binding_reports: bindings,
             misplaced_areas,
+            straggler_areas,
         })
     }
 
