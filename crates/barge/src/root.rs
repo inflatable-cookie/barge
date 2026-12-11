@@ -1,7 +1,7 @@
 //! Roots: a directory Barge created inside an area, its marker, and what a
 //! listing reports about it.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -224,6 +224,94 @@ pub(crate) fn creating_id(name: &str) -> Option<&str> {
 /// reported like any other foreign folder.
 pub(crate) fn is_creating_leftover(name: &str, marker: &RootMarker) -> bool {
     marker.schema == ROOT_SCHEMA && creating_id(name).is_some_and(|id| id == marker.id)
+}
+
+/// The schema name of a creating-intent record.
+pub(crate) const CREATING_SCHEMA: &str = "barge.creating/1";
+
+/// A record, published inside the area's `.barge/creating/` folder before
+/// the creating sibling is made, that root creation for `id` has begun.
+/// It is what proves ownership of a sibling whose marker was never
+/// published: a crash in that window leaves the record behind, recoverable
+/// by a later pass, while no record means Barge never began the sibling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CreatingRecord {
+    pub schema: String,
+    /// `<namespace>/<area>`.
+    pub area: String,
+    pub id: String,
+    pub created_unix_ms: u64,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
+}
+
+/// The intent record `directory` holds for a root being created with `id`.
+pub(crate) fn creating_record_path(directory: &Path, id: &str) -> PathBuf {
+    directory
+        .join(crate::area::BARGE_DIR)
+        .join(crate::area::CREATING_DIR)
+        .join(format!("{id}.json"))
+}
+
+/// Publish a creating-intent record by atomic rename.
+pub(crate) fn write_creating_record(directory: &Path, record: &CreatingRecord) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(record).map_err(|source| {
+        Error::unknown_state(format!("cannot encode a creating record: {source}"))
+    })?;
+    publish(&creating_record_path(directory, &record.id), &bytes)
+}
+
+/// Read the creating-intent record for `id`, when one was published.
+pub(crate) fn read_creating_record(directory: &Path, id: &str) -> Option<CreatingRecord> {
+    let bytes = fs::read(creating_record_path(directory, id)).ok()?;
+    let record: CreatingRecord = serde_json::from_slice(&bytes).ok()?;
+    (record.schema == CREATING_SCHEMA && record.id == id).then_some(record)
+}
+
+/// Whether `name` is the temporary file a marker publish writes beside the
+/// marker (`state::publish` names it `.{marker}.<unique>.tmp`). Used only
+/// to limit what an intent-proven sibling may hold, never as proof itself.
+pub(crate) fn is_marker_temp(name: &str) -> bool {
+    name.starts_with(&format!(".{MARKER_NAME}.")) && name.ends_with(".tmp")
+}
+
+/// Whether every entry in `path` is a regular marker temporary file: the
+/// only contents a sibling can hold before its marker is published.
+fn creating_contents_are_marker_temps(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries.flatten().all(|entry| {
+        entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            && is_marker_temp(&entry.file_name().to_string_lossy())
+    })
+}
+
+/// Whether the creating-prefixed folder `name` inside `directory` is a
+/// proven half-created root of `area`: either its published v1 marker
+/// proves it, or no marker was published but the creating-intent record
+/// for the ID in its name does — and it holds nothing but marker
+/// temporaries. Anything else is not Barge's to suppress or reap.
+pub(crate) fn proven_creating_leftover(
+    directory: &Path,
+    name: &str,
+    marker: &MarkerRead,
+    area: &str,
+) -> bool {
+    match marker {
+        MarkerRead::Valid(marker) => marker.area == area && is_creating_leftover(name, marker),
+        MarkerRead::Missing => {
+            let Some(id) = creating_id(name) else {
+                return false;
+            };
+            read_creating_record(directory, id).is_some_and(|record| record.area == area)
+                && creating_contents_are_marker_temps(&directory.join(name))
+        }
+        MarkerRead::Invalid(_) => false,
+    }
 }
 
 /// Validate a label a consumer supplies for a root.

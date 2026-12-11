@@ -40,6 +40,7 @@ pub(crate) const TRASH_DIR: &str = ".trash";
 pub(crate) const LOCKS_DIR: &str = "locks";
 pub(crate) const PINS_DIR: &str = "pins";
 pub(crate) const ACTIVITY_DIR: &str = "activity";
+pub(crate) const CREATING_DIR: &str = "creating";
 const AREA_LOCK: &str = "area.lock";
 /// How many attempts a non-waiting hold makes at a refusal that may be transient,
 /// and the pause between them. The count is what bounds the retry, not a clock:
@@ -327,19 +328,15 @@ impl Area {
         let key = self.key().label();
         for (directory, on_volume, path, marker_read) in self.scan()? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            // A proven half-created root (its published v1 marker names
-            // this area and the ID in its creating name) is never listed,
-            // as root or straggler; maintain reaps it past grace. Every
-            // other creating-prefixed entry — no marker, an unreadable
-            // marker, another area's marker, or a published adopted root
-            // using the prefix as its caller-chosen name — is reported
-            // exactly like any other folder above.
-            let proven_leftover = matches!(
-                &marker_read,
-                MarkerRead::Valid(marker)
-                    if marker.area == key && root::is_creating_leftover(&name, marker)
-            );
-            if proven_leftover {
+            // A proven half-created root (its published v1 marker, or the
+            // creating-intent record published before its folder was made,
+            // names this area and the ID in its creating name) is never
+            // listed, as root or straggler; maintain reaps it past grace.
+            // Every other creating-prefixed entry — no proof at all, an
+            // unreadable marker, another area's marker, or a published
+            // adopted root using the prefix as its caller-chosen name —
+            // is reported exactly like any other folder above.
+            if root::proven_creating_leftover(&directory, &name, &marker_read, &key) {
                 continue;
             }
             let barge = directory.join(BARGE_DIR);
@@ -949,6 +946,7 @@ impl Area {
             barge.join(LOCKS_DIR),
             barge.join(PINS_DIR),
             barge.join(ACTIVITY_DIR),
+            barge.join(CREATING_DIR),
         ] {
             if scoped {
                 self.volume.check_scratch_directory(&folder)?;
@@ -1096,21 +1094,37 @@ enum RootPublish {
 /// onto `path` without replacing anything already there. The marker therefore
 /// exists before the root is ever visible under its final name: a crash
 /// mid-creation leaves only the hidden sibling, never a bare root folder.
-/// A half-made sibling is deleted through the owned walk, so a replacement at
-/// its path is never walked.
+/// Before the sibling is made, a creating-intent record is published inside
+/// the area, so even a crash before the marker leaves recoverable proof
+/// that Barge began this sibling; the record is removed once creation
+/// settles, and maintain reaps any a crash left behind. A half-made sibling
+/// is deleted through the owned walk, so a replacement at its path is
+/// never walked.
 fn publish_new_root(
     directory: &Path,
     path: &Path,
     id: &str,
     marker: &RootMarker,
 ) -> Result<RootPublish> {
+    let record = root::CreatingRecord {
+        schema: root::CREATING_SCHEMA.to_string(),
+        area: marker.area.clone(),
+        id: id.to_string(),
+        created_unix_ms: marker.created_unix_ms,
+        extra: crate::Extra::new(),
+    };
+    root::write_creating_record(directory, &record)?;
     let sibling = directory.join(creating_folder(id));
     match fs::create_dir(&sibling) {
         Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_creating_record(directory, id);
             return Ok(RootPublish::Occupied(source));
         }
-        Err(source) => return Err(Error::io("cannot create a root in", path, &source)),
+        Err(source) => {
+            remove_creating_record(directory, id);
+            return Err(Error::io("cannot create a root in", path, &source));
+        }
     }
     #[cfg(test)]
     CREATE_BEFORE_MARKER_HOOK.with(|hook| {
@@ -1121,6 +1135,7 @@ fn publish_new_root(
     });
     if let Err(error) = root::write_marker(&sibling, marker) {
         let _ = crate::trash::remove_half_made(&sibling);
+        remove_creating_record(directory, id);
         return Err(error);
     }
     #[cfg(test)]
@@ -1136,15 +1151,31 @@ fn publish_new_root(
             if let Ok(directory) = File::open(directory) {
                 let _ = directory.sync_all();
             }
+            remove_creating_record(directory, id);
             Ok(RootPublish::Published)
         }
         Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = crate::trash::remove_half_made(&sibling);
+            remove_creating_record(directory, id);
             Ok(RootPublish::Occupied(source))
         }
         Err(source) => {
             let _ = crate::trash::remove_half_made(&sibling);
+            remove_creating_record(directory, id);
             Err(Error::io("cannot create a root in", path, &source))
+        }
+    }
+}
+
+/// Forget a creating-intent record once creation has settled, syncing its
+/// folder best-effort. A record a crash leaves behind is reaped by
+/// maintain once its sibling is gone and it is past grace.
+fn remove_creating_record(directory: &Path, id: &str) {
+    let path = root::creating_record_path(directory, id);
+    let _ = fs::remove_file(&path);
+    if let Some(parent) = path.parent() {
+        if let Ok(parent) = File::open(parent) {
+            let _ = parent.sync_all();
         }
     }
 }

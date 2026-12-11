@@ -1009,8 +1009,9 @@ fn many_holds_flush_sizes_but_not_acquisition_timestamps() {
     let roots: Vec<_> = (0..256)
         .map(|_| area.create_root("slot").unwrap())
         .collect();
-    // Each root's ownership marker remains durable in its own directory.
-    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (256, 256));
+    // Each root's ownership marker and creating-intent record each remain
+    // durable: one file sync and one folder sync apiece, per root.
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (512, 512));
     crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
     let holds: Vec<_> = roots
         .iter()
@@ -1122,19 +1123,29 @@ fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
     }));
     assert!(crashed.is_err(), "the simulated crash stops creation");
 
-    // The sibling exists but holds no marker file at all. Nothing proves
-    // Barge owns it, so listing reports it as an ordinary straggler —
-    // never as a root — exactly like any foreign folder.
+    // The sibling exists but holds no marker file at all. The intent
+    // record published before the sibling was made still proves Barge
+    // began it, so listing suppresses it exactly like the post-marker
+    // leftover — never a root, never a straggler.
     let siblings = creating_siblings(&directory);
     assert_eq!(siblings.len(), 1);
     assert!(
         fs::read_dir(&siblings[0]).unwrap().next().is_none(),
         "no marker was published"
     );
+    let sibling_name = siblings[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let id = root::creating_id(&sibling_name).expect("a creating sibling");
+    assert!(
+        root::creating_record_path(&directory, id).is_file(),
+        "the intent record survives the crash"
+    );
     let listing = area.list_without_bytes().unwrap();
     assert!(listing.roots.is_empty(), "{listing:?}");
-    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
-    assert_eq!(listing.stragglers[0].path, siblings[0]);
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
 }
 
 #[test]
@@ -1218,6 +1229,11 @@ fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
     );
     assert!(!occupied.join(root::MARKER_NAME).exists());
     assert!(creating_siblings(&directory).is_empty());
+    let records = directory.join(BARGE_DIR).join(CREATING_DIR);
+    assert!(
+        fs::read_dir(&records).unwrap().next().is_none(),
+        "settled creations forget their intent records"
+    );
     assert_eq!(area.list_without_bytes().unwrap().roots.len(), 1);
 }
 

@@ -374,6 +374,102 @@ fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted
     assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
 }
 
+#[test]
+fn a_markerless_sibling_with_an_intent_record_is_reaped_in_a_non_scratch_area() {
+    let setup = setup("root-markers-creating-intent");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+
+    // The pre-marker crash state in a non-scratch area: an empty sibling
+    // plus the intent record published before it was made.
+    let sibling = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&sibling).unwrap();
+    let record = directory.join(".barge/creating/0123456789abcdef.json");
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(
+        &record,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"0123456789abcdef","created_unix_ms":1}"#,
+    )
+    .unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    for entry in [&sibling, &record] {
+        set_mtime(entry, NOW_MS - DAY_MS);
+    }
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(sibling.exists(), "inside grace");
+
+    for entry in [&sibling, &record] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        swept
+            .stragglers
+            .iter()
+            .any(|s| s.path == sibling && s.action == StragglerAction::Deleted),
+        "{:?}",
+        swept.stragglers
+    );
+    assert!(!sibling.exists());
+    assert!(!record.exists(), "the settled intent record is forgotten");
+}
+
+#[test]
+fn an_interrupted_creating_cleanup_resumes_in_a_non_scratch_area() {
+    use std::os::unix::fs::MetadataExt;
+
+    let setup = setup("root-markers-creating-resume");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    let root = area.create_root("slot").unwrap();
+    // A proven leftover, claimed into a synthetic trash wrapper by a pass
+    // that then stopped before deleting it (crash or pause after the move).
+    let sibling = directory.join(format!(".barge-creating-{}", root.id));
+    fs::rename(&root.path, &sibling).unwrap();
+    fs::write(sibling.join("data.bin"), b"payload").unwrap();
+    let trash_dir = directory.join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let wrapper = trash_dir.join(".barge-straggler-aaaaaaaaaaaaaaaa");
+    fs::create_dir(&wrapper).unwrap();
+    let payload = wrapper.join("payload");
+    fs::rename(&sibling, &payload).unwrap();
+    let identity = fs::symlink_metadata(&payload).unwrap();
+    fs::write(
+        wrapper.join(MARKER),
+        format!(
+            concat!(
+                "{{\"schema\":\"barge.root/2\",\"area\":\"barge/stragglers\",",
+                "\"id\":\"aaaaaaaaaaaaaaaa\",\"label\":\"straggler\",",
+                "\"created_unix_ms\":1,\"folder\":\".barge-straggler-aaaaaaaaaaaaaaaa\",",
+                "\"payload_dev\":{},\"payload_ino\":{}}}"
+            ),
+            identity.dev(),
+            identity.ino()
+        ),
+    )
+    .unwrap();
+
+    // The next pass resumes the claim where the interrupted one stopped.
+    let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(!wrapper.exists(), "resumed claim deleted: {report:?}");
+    assert!(report.deleted.iter().any(|d| d.path == wrapper));
+}
+
 /// Restores a folder's mode so the fixture can still be removed.
 struct ModeGuard(PathBuf);
 
