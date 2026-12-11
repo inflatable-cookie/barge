@@ -520,10 +520,11 @@ on state changes and 5-minute heartbeats.
 
 Install the daemon as the owner using the Linux user unit or the macOS
 LaunchAgent below. The owner sets up tools and credentials. Runs can use
-everything that account can access. Export tool paths in the shell's
-non-interactive login startup files. When using a session SSH agent, start
-the service with the owner's `SSH_AUTH_SOCK` in its environment. Restart the
-service after changing the service manager's environment. Set
+everything that account can access, including pairing and approving clients
+([trust boundary](knowledge/machines.md#remote-runs)). Export tool paths in the
+shell's non-interactive login startup files. When using a session SSH agent,
+start the service with the owner's `SSH_AUTH_SOCK` in its environment. Restart
+the service after changing the service manager's environment. Set
 `runs.git_https_rewrite` to `false` to use SSH for Git dependencies.
 
 On Linux, use this workstation drop-in in

@@ -631,6 +631,14 @@ platform runs and execute commands it is sent, strictly within these limits:
   must set `runs.mode` to `managed` (dedicated service account) or `workstation`
   (the owner's account) when enabling runs on any OS. The daemon keeps the
   account it starts with for all runs.
+- **Trust boundary:** a native run can do anything the daemon account can,
+  including pairing and approving clients, through the
+  [control socket](#control-socket) or `clients.json`. A socket, token or opt-in
+  setting held by that account would not change this. The boundaries are
+  container runs and a different account. A run is native when `runs.image` is
+  unset and the request names no image, and always on macOS. A LAN-serving
+  machine that runs untrusted code should set `runs.image`, so every run is a
+  container run.
 - **Command:** explicit `argv` only, with no shell.
 - **Environment:** managed runs start with the service account's `HOME`,
   `USER` and system `PATH`. Workstation runs start with the owner's login
@@ -1067,9 +1075,8 @@ it refuses to start with `control.owner` set. The managed install's
 the unit settings that create the namespace.
 
 Run containers don't see the socket: it isn't mounted, and `runs.mounts` may
-not overlap its directory. Native runs, without `runs.image`, execute as the
-daemon's own account and are inside its trust boundary: they can use the
-socket, and could already read and write `clients.json`.
+not overlap its directory. Native runs are not kept out; see the
+[trust boundary](#remote-runs).
 
 ### Rulings
 
