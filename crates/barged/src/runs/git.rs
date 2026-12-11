@@ -1,14 +1,13 @@
 //! Git bare-mirror management, bundle ingestion, patch application, submodule
 //! and LFS refusal, and exact tree verification.
 //!
-//! Every `git` invocation passes an explicit argv with no shell, clears the
-//! inherited environment (`env_clear`), and supplies only `HOME`, `PATH`,
-//! `USER` and `GIT_TERMINAL_PROMPT=0`.
+//! Host Git runs with an explicit argv and a cleared environment. Checkout
+//! operations use fresh local metadata and disable ambient Git configuration.
 
 pub(super) mod seed;
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -186,39 +185,21 @@ pub(crate) fn sync_checkout(
         ));
     }
 
-    prepare_slot_repo(host, &mirror, checkout_dir, base, allow_submodules)?;
+    prepare_slot_repo(host, &mirror, checkout_dir, base)?;
 
-    if let Some(patch_bytes) = patch {
-        if !patch_bytes.is_empty() {
-            apply_patch(
-                host,
-                checkout_dir,
-                &checkout_dir.join(".git").join("barge-run.patch"),
-                patch_bytes,
-                true,
-                None,
-            )?;
-        }
+    let git = || slot_git_command(host, checkout_dir);
+    if let Some(patch_bytes) = patch.filter(|bytes| !bytes.is_empty()) {
+        apply_patch(&mut git(), patch_bytes, &checkout_dir.join(".git"), true)?;
     }
 
     if !allow_submodules {
-        reject_submodules(host, checkout_dir, Some(checkout_dir))?;
+        reject_submodules(checkout_dir, Some(&mut git()))?;
     }
-    reject_lfs(host, checkout_dir, None)?;
+    reject_lfs(checkout_dir, &mut git())?;
 
-    let head = git_stdout(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["rev-parse", "HEAD"]),
-        "git rev-parse HEAD",
-    )?;
+    let head = git_stdout(git().args(["rev-parse", "HEAD"]), "git rev-parse HEAD")?;
     let resolved_base = git_stdout(
-        git_command(host).arg("-C").arg(checkout_dir).args([
-            "rev-parse",
-            "--verify",
-            &format!("{base}^{{commit}}"),
-        ]),
+        git().args(["rev-parse", "--verify", &format!("{base}^{{commit}}")]),
         "git rev-parse base",
     )?;
     if head != resolved_base {
@@ -227,13 +208,7 @@ pub(crate) fn sync_checkout(
         )));
     }
 
-    let actual_tree = git_stdout(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .arg("write-tree"),
-        "git write-tree",
-    )?;
+    let actual_tree = git_stdout(git().arg("write-tree"), "git write-tree")?;
     verify_tree_matches(&head, &actual_tree, expected_tree, false)
 }
 
@@ -242,7 +217,6 @@ pub(crate) fn sync_checkout(
 /// resulting tree matches `expected_tree`. Returns the verified tree SHA.
 pub(crate) fn sync_archive_checkout(
     host: &HostEnv,
-    request_id: &str,
     checkout_dir: &Path,
     base: &str,
     archive: &ArchiveBody,
@@ -250,10 +224,8 @@ pub(crate) fn sync_archive_checkout(
     expected_tree: &str,
 ) -> Result<String> {
     validate_commit_sha(base)?;
-    if checkout_dir.exists() || fs::symlink_metadata(checkout_dir).is_ok() {
-        remove_checkout_path(checkout_dir)?;
-    }
-    fs::create_dir_all(checkout_dir).map_err(|error| {
+    remove_checkout_path(checkout_dir)?;
+    fs::create_dir(checkout_dir).map_err(|error| {
         Error::new(format!(
             "cannot create checkout directory {}: {error}",
             checkout_dir.display()
@@ -262,107 +234,50 @@ pub(crate) fn sync_archive_checkout(
 
     archive.unpack(checkout_dir)?;
 
-    let scratch = TempSyncDir::create(
-        &checkout_dir.with_file_name(format!(".barge-archive-verify-{request_id}")),
-    )?;
-
-    if let Some(patch_bytes) = patch {
-        if !patch_bytes.is_empty() {
-            let canonical_checkout = fs::canonicalize(checkout_dir).map_err(|error| {
-                Error::new(format!(
-                    "cannot resolve checkout directory {}: {error}",
-                    checkout_dir.display()
-                ))
-            })?;
-            let ceiling = canonical_checkout.parent().map(Path::to_path_buf);
-            apply_patch(
-                host,
-                checkout_dir,
-                &scratch.path.join("barge-run.patch"),
-                patch_bytes,
-                false,
-                ceiling.as_deref(),
-            )?;
-        }
-    }
-
-    let verify_git = scratch.path.join("verify.git");
+    let slot_dir = checkout_dir
+        .parent()
+        .ok_or_else(|| Error::new("archive checkout has no slot directory"))?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".barge-archive-verify-")
+        .tempdir_in(slot_dir)
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot create archive verification directory: {error}"
+            ))
+        })?;
+    let verify_git = scratch.path().join("verify.git");
     let object_format = expected_object_format(expected_tree);
     run_git(
-        git_command(host)
+        isolated_git_command(host)
             .arg("init")
             .arg("--bare")
             .arg("--quiet")
+            .arg("--template=")
             .arg(format!("--object-format={object_format}"))
             .arg(&verify_git),
         "git init --bare",
     )?;
-    run_git(
-        git_command(host)
-            .arg("--git-dir")
-            .arg(&verify_git)
-            .arg("--work-tree")
-            .arg(checkout_dir)
-            .args(["add", "-A", "-f"]),
-        "git add",
-    )?;
+    let git = || worktree_git_command(host, checkout_dir, &verify_git);
+    if let Some(patch_bytes) = patch.filter(|bytes| !bytes.is_empty()) {
+        apply_patch(&mut git(), patch_bytes, scratch.path(), false)?;
+    }
+    run_git(git().args(["add", "-A", "-f"]), "git add")?;
 
-    reject_submodules(host, checkout_dir, None)?;
-    reject_lfs(host, checkout_dir, Some(&verify_git))?;
+    reject_submodules(checkout_dir, None)?;
+    reject_lfs(checkout_dir, &mut git())?;
 
-    let actual_tree = git_stdout(
-        git_command(host)
-            .arg("--git-dir")
-            .arg(&verify_git)
-            .arg("write-tree"),
-        "git write-tree",
-    )?;
+    let actual_tree = git_stdout(git().arg("write-tree"), "git write-tree")?;
     verify_tree_matches(base, &actual_tree, expected_tree, true)
 }
 
-struct TempSyncDir {
-    path: PathBuf,
-}
-
-impl TempSyncDir {
-    fn create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            fs::remove_dir_all(path).map_err(|error| {
-                Error::new(format!(
-                    "cannot clear temporary sync directory {}: {error}",
-                    path.display()
-                ))
-            })?;
-        }
-        fs::create_dir_all(path).map_err(|error| {
-            Error::new(format!(
-                "cannot create temporary sync directory {}: {error}",
-                path.display()
-            ))
-        })?;
-        Ok(Self {
-            path: path.to_path_buf(),
-        })
-    }
-}
-
-impl Drop for TempSyncDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 fn remove_checkout_path(checkout_dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(checkout_dir).map_err(|error| {
-        Error::new(format!(
-            "cannot inspect checkout {}: {error}",
-            checkout_dir.display()
-        ))
-    })?;
-    if meta.is_dir() {
-        fs::remove_dir_all(checkout_dir)
-    } else {
-        fs::remove_file(checkout_dir)
+    // The build hold excludes other runs. Unlink a symlink at the root and
+    // let remove_dir_all unlink links inside the directory without following them.
+    match fs::symlink_metadata(checkout_dir) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(checkout_dir),
+        Ok(_) => fs::remove_file(checkout_dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
     .map_err(|error| {
         Error::new(format!(
@@ -402,15 +317,10 @@ fn verify_tree_matches(
     Ok(actual_tree.to_string())
 }
 
-const SUBMODULE_MARKER_NAME: &str = "barge-submodules";
-
-fn prepare_slot_repo(
-    host: &HostEnv,
-    mirror: &Path,
-    checkout_dir: &Path,
-    base: &str,
-    allow_submodules: bool,
-) -> Result<()> {
+fn prepare_slot_repo(host: &HostEnv, mirror: &Path, checkout_dir: &Path, base: &str) -> Result<()> {
+    // Old runs could write both the work tree and .git. Start clean before
+    // invoking any Git process against the slot, including after an upgrade.
+    remove_checkout_path(checkout_dir)?;
     let shallow = match fs::read(mirror.join("shallow")) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -420,76 +330,28 @@ fn prepare_slot_repo(
             )))
         }
     };
-    let slot_git = checkout_dir.join(".git");
-    let ready = fs::symlink_metadata(checkout_dir).is_ok_and(|meta| meta.is_dir())
-        && fs::symlink_metadata(&slot_git).is_ok_and(|meta| meta.is_dir());
-    let needs_clone = if ready {
-        sync_slot_boundaries(&slot_git, shallow.as_deref())?;
-        let clean_submodules = allow_submodules || slot_git.join(SUBMODULE_MARKER_NAME).exists();
-        let has_base = git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !has_base {
-            let _ = git_command(host)
-                .arg("-C")
-                .arg(checkout_dir)
-                .args(["fetch", "--no-tags", "--update-shallow"])
-                .arg(mirror)
-                .arg(base)
-                .status();
-        }
-        reset_and_checkout(host, checkout_dir, base, clean_submodules).is_err()
+    if let Some(shallow) = shallow {
+        create_shallow_slot(host, mirror, checkout_dir, &shallow)?;
     } else {
-        true
-    };
-
-    if needs_clone {
-        if fs::symlink_metadata(checkout_dir).is_ok() {
-            remove_checkout_path(checkout_dir)?;
-        }
-        if let Some(shallow) = shallow.as_deref() {
-            create_shallow_slot(host, mirror, checkout_dir, shallow)?;
-        } else {
-            run_git(
-                git_command(host)
-                    .args(["clone", "--shared", "--no-checkout", "--quiet"])
-                    .arg(mirror)
-                    .arg(checkout_dir),
-                "git clone --shared",
-            )?;
-        }
         run_git(
-            git_command(host)
-                .arg("-C")
-                .arg(checkout_dir)
-                .args(["checkout", "--force", "--detach", "--quiet", base]),
-            "git checkout",
+            isolated_git_command(host)
+                .args(["-c", "protocol.file.allow=always"])
+                .args([
+                    "clone",
+                    "--shared",
+                    "--no-checkout",
+                    "--quiet",
+                    "--template=",
+                ])
+                .arg(mirror)
+                .arg(checkout_dir),
+            "git clone --shared",
         )?;
     }
-    sync_submodule_marker(&slot_git, allow_submodules)?;
-    Ok(())
-}
-
-fn sync_submodule_marker(slot_git: &Path, allow_submodules: bool) -> Result<()> {
-    let marker = slot_git.join(SUBMODULE_MARKER_NAME);
-    if allow_submodules {
-        fs::write(&marker, b"checkout\n").map_err(|error| {
-            Error::new(format!(
-                "cannot record submodule marker {}: {error}",
-                marker.display()
-            ))
-        })?;
-    } else if let Err(error) = fs::remove_file(&marker) {
-        if error.kind() != io::ErrorKind::NotFound {
-            return Err(Error::new(format!(
-                "cannot clear submodule marker {}: {error}",
-                marker.display()
-            )));
-        }
-    }
+    run_git(
+        slot_git_command(host, checkout_dir).args(["checkout", "--detach", "--quiet", base]),
+        "git checkout",
+    )?;
     Ok(())
 }
 
@@ -502,14 +364,14 @@ fn create_shallow_slot(
     // Git's local clone path does not install shared alternates for a shallow
     // source. Initialize the same layout explicitly and copy its boundaries.
     let format = git_stdout(
-        git_command(host)
+        isolated_git_command(host)
             .arg("--git-dir")
             .arg(mirror)
             .args(["rev-parse", "--show-object-format"]),
         "git rev-parse --show-object-format",
     )?;
     run_git(
-        git_command(host)
+        isolated_git_command(host)
             .args(["init", "--quiet", "--template="])
             .arg(format!("--object-format={format}"))
             .arg(checkout),
@@ -523,13 +385,14 @@ fn create_shallow_slot(
     }
     alternate.push(b'\n');
     let slot_git = checkout.join(".git");
-    fs::write(slot_git.join("objects/info/alternates"), alternate)
+    File::create_new(slot_git.join("objects/info/alternates"))
+        .and_then(|mut file| file.write_all(&alternate))
         .map_err(|error| Error::new(format!("cannot set shallow checkout alternate: {error}")))?;
-    sync_slot_boundaries(&slot_git, Some(boundaries))?;
+    File::create_new(slot_git.join("shallow"))
+        .and_then(|mut file| file.write_all(boundaries))
+        .map_err(|error| Error::new(format!("cannot write checkout shallow file: {error}")))?;
     run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout)
+        slot_git_command(host, checkout)
             .args(["remote", "add", "origin"])
             .arg(mirror),
         "git remote add origin",
@@ -537,110 +400,39 @@ fn create_shallow_slot(
     Ok(())
 }
 
-fn sync_slot_boundaries(slot_git: &Path, boundaries: Option<&[u8]>) -> Result<()> {
-    let path = slot_git.join("shallow");
-    let write = || -> io::Result<()> {
-        if let Some(boundaries) = boundaries {
-            let mut file = tempfile::NamedTempFile::new_in(slot_git)?;
-            file.write_all(boundaries)?;
-            file.persist(path)?;
-        } else if let Err(error) = fs::remove_file(path) {
-            if error.kind() != io::ErrorKind::NotFound {
-                return Err(error);
-            }
-        }
-        Ok(())
-    };
-    write().map_err(|error| Error::new(format!("cannot update checkout shallow file: {error}")))
-}
-
-fn reset_and_checkout(
-    host: &HostEnv,
-    checkout_dir: &Path,
-    base: &str,
-    clean_submodules: bool,
-) -> Result<()> {
-    let _ = git_command(host)
-        .arg("-C")
-        .arg(checkout_dir)
-        .args(["reset", "--hard", "--quiet"])
-        .status();
-    let clean_flag = if clean_submodules { "-ffdx" } else { "-fdx" };
-    run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["clean", clean_flag, "--quiet"]),
-        "git clean",
-    )?;
-    run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(checkout_dir)
-            .args(["checkout", "--force", "--detach", "--quiet", base]),
-        "git checkout",
-    )?;
-    if clean_submodules {
-        // Clean again after switching commits so any tracked submodule directory
-        // removed in `base` (which contains its own `.git`) is removed too.
-        run_git(
-            git_command(host)
-                .arg("-C")
-                .arg(checkout_dir)
-                .args(["clean", "-ffdx", "--quiet"]),
-            "git clean",
-        )?;
-    }
-    Ok(())
-}
-
 fn apply_patch(
-    host: &HostEnv,
-    checkout_dir: &Path,
-    patch_path: &Path,
+    cmd: &mut Command,
     patch_bytes: &[u8],
+    scratch: &Path,
     update_index: bool,
-    ceiling: Option<&Path>,
 ) -> Result<()> {
-    fs::write(patch_path, patch_bytes).map_err(|error| {
-        Error::new(format!(
-            "cannot write patch file {}: {error}",
-            patch_path.display()
-        ))
-    })?;
-    let mut cmd = git_command(host);
-    if let Some(dir) = ceiling {
-        cmd.env("GIT_CEILING_DIRECTORIES", dir);
-    }
-    cmd.arg("-C").arg(checkout_dir).arg("apply");
+    let mut patch = tempfile::tempfile_in(scratch)
+        .map_err(|error| Error::new(format!("cannot create patch input: {error}")))?;
+    patch
+        .write_all(patch_bytes)
+        .and_then(|()| patch.rewind())
+        .map_err(|error| Error::new(format!("cannot stage patch input: {error}")))?;
+    cmd.arg("apply");
     if update_index {
         cmd.arg("--index");
     }
-    cmd.arg(patch_path);
+    cmd.arg("-").stdin(patch);
     let label = if update_index {
         "git apply --index"
     } else {
         "git apply"
     };
-    let outcome = run_git(&mut cmd, label);
-    let _ = fs::remove_file(patch_path);
-    outcome.map(|_| ())
+    run_git(cmd, label).map(|_| ())
 }
 
-fn reject_submodules(host: &HostEnv, checkout_dir: &Path, repo_dir: Option<&Path>) -> Result<()> {
+fn reject_submodules(checkout_dir: &Path, cmd: Option<&mut Command>) -> Result<()> {
     if checkout_dir.join(".gitmodules").exists() {
         return Err(Error::new(
             "submodules (.gitmodules) are not supported for remote runs",
         ));
     }
-    if let Some(dir) = repo_dir {
-        let output = run_git(
-            git_command(host)
-                .arg("-C")
-                .arg(dir)
-                .args(["ls-files", "--stage"]),
-            "git ls-files --stage",
-        )?;
+    if let Some(cmd) = cmd {
+        let output = run_git(cmd.args(["ls-files", "--stage"]), "git ls-files --stage")?;
         let listing = String::from_utf8_lossy(&output.stdout);
         if listing.lines().any(|line| line.starts_with("160000 ")) {
             return Err(Error::new(
@@ -651,22 +443,13 @@ fn reject_submodules(host: &HostEnv, checkout_dir: &Path, repo_dir: Option<&Path
     Ok(())
 }
 
-fn reject_lfs(host: &HostEnv, checkout_dir: &Path, git_dir: Option<&Path>) -> Result<()> {
+fn reject_lfs(checkout_dir: &Path, cmd: &mut Command) -> Result<()> {
     let gitattributes = checkout_dir.join(".gitattributes");
     if let Ok(contents) = fs::read_to_string(&gitattributes) {
         if contents.contains("filter=lfs") {
             return Err(Error::new(
                 "Git LFS (.gitattributes filter=lfs) is not supported for remote runs",
             ));
-        }
-    }
-    let mut cmd = git_command(host);
-    match git_dir {
-        Some(dir) => {
-            cmd.arg("--git-dir").arg(dir);
-        }
-        None => {
-            cmd.arg("-C").arg(checkout_dir);
         }
     }
     let output = run_git(cmd.args(["ls-files", "-z"]), "git ls-files")?;
@@ -707,6 +490,38 @@ pub(super) fn git_command(host: &HostEnv) -> Command {
     cmd
 }
 
+/// Git for local checkout operations, which use daemon-owned mirrors and
+/// checkout metadata created with an empty template.
+pub(super) fn isolated_git_command(host: &HostEnv) -> Command {
+    let mut cmd = git_command(host);
+    cmd.current_dir("/")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.allow=never",
+        ]);
+    cmd
+}
+
+fn worktree_git_command(host: &HostEnv, checkout_dir: &Path, git_dir: &Path) -> Command {
+    let mut cmd = isolated_git_command(host);
+    cmd.arg("-C")
+        .arg(checkout_dir)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree=.");
+    cmd
+}
+
+pub(super) fn slot_git_command(host: &HostEnv, checkout_dir: &Path) -> Command {
+    worktree_git_command(host, checkout_dir, Path::new(".git"))
+}
+
 pub(super) fn run_git(cmd: &mut Command, label: &str) -> Result<Output> {
     let output = cmd
         .output()
@@ -731,7 +546,160 @@ pub(super) fn git_stdout(cmd: &mut Command, label: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barge::testing::TempDir;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn resync_replaces_previous_checkout_and_git_metadata() {
+        let temp = TempDir::new("barged-resync").unwrap();
+        let host = HostEnv {
+            home: temp.child("home"),
+            path: std::env::var("PATH").unwrap(),
+            user: "tester".into(),
+            transient_units: false,
+        };
+        fs::create_dir(&host.home).unwrap();
+        let source = temp.child("source");
+        run_git(
+            isolated_git_command(&host)
+                .args(["init", "--quiet", "--template="])
+                .arg(&source),
+            "git init fixture",
+        )
+        .unwrap();
+        fs::write(source.join("tracked.txt"), "from the mirror\n").unwrap();
+        let git = || slot_git_command(&host, &source);
+        run_git(git().args(["add", "tracked.txt"]), "git add fixture").unwrap();
+        run_git(
+            git().args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ]),
+            "git commit fixture",
+        )
+        .unwrap();
+        let base = git_stdout(git().args(["rev-parse", "HEAD"]), "git rev-parse").unwrap();
+        let tree = git_stdout(git().arg("write-tree"), "git write-tree").unwrap();
+        let mirror_root = temp.child("mirror-root");
+        fs::create_dir(&mirror_root).unwrap();
+        run_git(
+            isolated_git_command(&host)
+                .args(["-c", "protocol.file.allow=always"])
+                .args(["clone", "--bare", "--quiet", "--template="])
+                .arg(&source)
+                .arg(mirror_dir(&mirror_root)),
+            "git clone fixture mirror",
+        )
+        .unwrap();
+
+        let checkout = host.home.join("checkout");
+        assert_eq!(
+            sync_checkout(&host, &mirror_root, &checkout, &base, None, &tree, false).unwrap(),
+            tree
+        );
+
+        fs::write(source.join("tracked.txt"), "from the patch\n").unwrap();
+        let patch = run_git(git().args(["diff", "--binary", "HEAD"]), "git diff fixture")
+            .unwrap()
+            .stdout;
+        run_git(git().args(["add", "tracked.txt"]), "git add fixture").unwrap();
+        let patched_tree = git_stdout(git().arg("write-tree"), "git write-tree").unwrap();
+
+        let stale_git = checkout.join(".git");
+        fs::create_dir(stale_git.join("hooks")).unwrap();
+        fs::write(stale_git.join("hooks/post-checkout"), "inert fixture\n").unwrap();
+        let outside = host.home.join("outside-checkout");
+        fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel.txt");
+        fs::write(&sentinel, "sentinel\n").unwrap();
+        for (key, value) in [
+            ("core.fsmonitor", outside.join("missing-monitor")),
+            ("core.worktree", outside.clone()),
+        ] {
+            run_git(
+                slot_git_command(&host, &checkout)
+                    .args(["config", "--local", key])
+                    .arg(value),
+                "git config fixture",
+            )
+            .unwrap();
+        }
+        // The old patch path must be ignored. Its target is a directory, so
+        // even an attempted regular-file write cannot overwrite the sentinel.
+        symlink(&outside, stale_git.join("barge-run.patch")).unwrap();
+        fs::remove_file(checkout.join("tracked.txt")).unwrap();
+        symlink(&sentinel, checkout.join("tracked.txt")).unwrap();
+
+        let bin = temp.child("bin");
+        fs::create_dir(&bin).unwrap();
+        let guard = bin.join("git");
+        // Refuse the first Git call unless the old checkout is already gone.
+        // Keep a trace so a fallback re-clone cannot hide an early call.
+        fs::write(
+            &guard,
+            r#"#!/bin/sh
+set -e
+if [ ! -e "$HOME/git-saw-clean" ]; then
+    if [ -e "$HOME/checkout" ]; then
+        : > "$HOME/git-saw-stale"
+        exit 1
+    fi
+    : > "$HOME/git-saw-clean"
+fi
+exec /usr/bin/env "PATH=${PATH#*:}" git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        let guarded_host = HostEnv {
+            path: format!("{}:{}", bin.display(), host.path),
+            ..host
+        };
+        let synced = sync_checkout(
+            &guarded_host,
+            &mirror_root,
+            &checkout,
+            &base,
+            Some(&patch),
+            &patched_tree,
+            false,
+        );
+        assert!(
+            !guarded_host.home.join("git-saw-stale").exists(),
+            "host Git was invoked before the old checkout was removed"
+        );
+        assert!(
+            guarded_host.home.join("git-saw-clean").is_file(),
+            "the Git guard did not see a clean checkout boundary"
+        );
+        assert_eq!(synced.unwrap(), patched_tree);
+        for entry in ["hooks/post-checkout", "barge-run.patch"] {
+            assert!(matches!(
+                fs::symlink_metadata(stale_git.join(entry)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            ));
+        }
+        let config = git_stdout(
+            slot_git_command(&guarded_host, &checkout).args(["config", "--local", "--list"]),
+            "git config --local --list",
+        )
+        .unwrap();
+        assert!(!config.contains("core.fsmonitor"), "{config}");
+        assert!(!config.contains("core.worktree"), "{config}");
+        assert_eq!(
+            fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "from the patch\n"
+        );
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "sentinel\n");
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+    }
 
     #[test]
     fn git_command_clears_environment_and_sets_only_allowed_vars() {

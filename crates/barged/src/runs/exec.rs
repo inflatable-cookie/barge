@@ -261,6 +261,7 @@ pub(crate) fn container_name(request_id: &str, phase: ContainerPhase) -> String 
 /// Host Cargo lock files ensured and bind-mounted on top of the shared Barge
 /// Cargo home so concurrent container slots AND host Cargo processes always
 /// share the exact same lock inodes for the shared `registry` and `git` caches.
+const CARGO_SHARED_CACHE_DIRS: [&str; 2] = ["registry", "git"];
 const CARGO_SHARED_LOCK_FILES: &[&str] =
     &[".package-cache", ".package-cache-mutate", ".global-cache"];
 
@@ -270,7 +271,7 @@ const CARGO_SHARED_LOCK_FILES: &[&str] =
 pub(crate) fn ensure_cargo_cache_dirs(home: &Path) {
     let cargo_home = home.join(".cargo");
     if cargo_home.is_dir() {
-        for sub in ["registry", "git"] {
+        for sub in CARGO_SHARED_CACHE_DIRS {
             let _ = fs::create_dir_all(cargo_home.join(sub));
         }
         for lock_file in CARGO_SHARED_LOCK_FILES {
@@ -350,33 +351,25 @@ pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBu
             ))
         })?;
         let helper_path = dir.join("exec-helper");
-        if fs::read(&helper_path).is_ok_and(|bytes| bytes == STATIC_EXEC_HELPER) {
+        if fs::symlink_metadata(&helper_path).is_ok_and(|meta| meta.is_file())
+            && fs::read(&helper_path).is_ok_and(|bytes| bytes == STATIC_EXEC_HELPER)
+        {
             return Ok(helper_path);
         }
-        let tmp_path = dir.join(format!("exec-helper.{}.tmp", container.name));
-        fs::write(&tmp_path, STATIC_EXEC_HELPER).map_err(|error| {
+        let mut helper = tempfile::NamedTempFile::new_in(&dir).map_err(|error| {
             Error::new(format!(
-                "cannot write static exec helper {}: {error}",
-                tmp_path.display()
+                "cannot stage static exec helper in {}: {error}",
+                dir.display()
             ))
         })?;
-        let mut perms = fs::metadata(&tmp_path)
-            .map_err(|error| {
-                Error::new(format!(
-                    "cannot stat static exec helper {}: {error}",
-                    tmp_path.display()
-                ))
-            })?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp_path, perms).map_err(|error| {
-            Error::new(format!(
-                "cannot chmod static exec helper {}: {error}",
-                tmp_path.display()
-            ))
-        })?;
-        fs::rename(&tmp_path, &helper_path).map_err(|error| {
-            let _ = fs::remove_file(&tmp_path);
+        helper
+            .write_all(STATIC_EXEC_HELPER)
+            .map_err(|error| Error::new(format!("cannot write static exec helper: {error}")))?;
+        helper
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|error| Error::new(format!("cannot chmod static exec helper: {error}")))?;
+        helper.persist(&helper_path).map_err(|error| {
             Error::new(format!(
                 "cannot install static exec helper {}: {error}",
                 helper_path.display()
@@ -592,7 +585,7 @@ fn mount_legacy_toolchain(
         // Always ensure and mount the shared host cache dirs and lock files so
         // concurrent slots and host Cargo share one stable lock inode even if
         // a run starts before host Cargo has created `.package-cache`.
-        for sub in ["registry", "git"] {
+        for sub in CARGO_SHARED_CACHE_DIRS {
             let dir = cargo_home.join(sub);
             fs::create_dir_all(&dir).map_err(|error| {
                 Error::new(format!(
@@ -622,14 +615,20 @@ fn mount_legacy_toolchain(
         for name in mount_names {
             let target = cargo_home.join(&name);
             if target.exists() {
-                push_volume_mount(mounts, &target, false);
+                // Cargo needs to populate its caches and open the shared locks
+                // for writing. Tools, configuration and other entries are inputs.
+                let writable = CARGO_SHARED_CACHE_DIRS
+                    .into_iter()
+                    .chain(CARGO_SHARED_LOCK_FILES.iter().copied())
+                    .any(|entry| name == entry);
+                push_volume_mount(mounts, &target, !writable);
             }
         }
     }
 
     let rustup_home = home.join(".rustup");
     if rustup_home.exists() {
-        push_volume_mount(mounts, &rustup_home, false);
+        push_volume_mount(mounts, &rustup_home, true);
     }
     Ok(())
 }
@@ -1282,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_podman_mounts_operator_tools_and_fails_if_one_disappears() {
+    fn generic_podman_mounts_tools_read_only_by_default_and_fails_if_missing() {
         use barge::FakeOs;
         use barge::{Barge, VolumeRegistration};
         let temp = TempDir::new("barged-generic-mounts").unwrap();
@@ -1290,8 +1289,9 @@ mod tests {
         let build = temp.child("build");
         let checkout = build.join("checkout");
         let read_only = temp.child("tools-ro");
+        let rustup_home = temp.child(".rustup");
         let writable = temp.child("tools-rw");
-        for path in [&volume, &checkout, &read_only, &writable] {
+        for path in [&volume, &checkout, &read_only, &rustup_home, &writable] {
             fs::create_dir_all(path).unwrap();
         }
         let os = Arc::new(FakeOs::with_volume(
@@ -1311,10 +1311,8 @@ mod tests {
         let places = RunPlaces::create(&barge, "Builds", &build)
             .unwrap_or_else(|error| panic!("{}", error.reason));
         let mounts = vec![
-            barge_machine::RunMount {
-                path: read_only.clone(),
-                writable: false,
-            },
+            serde_json::from_value(serde_json::json!({ "path": read_only })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "path": rustup_home })).unwrap(),
             barge_machine::RunMount {
                 path: writable.clone(),
                 writable: true,
@@ -1347,11 +1345,13 @@ mod tests {
         )
         .unwrap();
         let args: Vec<_> = args.arguments().map(OsStr::to_owned).collect();
-        assert!(args.contains(&OsString::from(format!(
-            "{}:{}:ro",
-            read_only.display(),
-            read_only.display()
-        ))));
+        for path in [&read_only, &rustup_home] {
+            assert!(args.contains(&OsString::from(format!(
+                "{}:{}:ro",
+                path.display(),
+                path.display()
+            ))));
+        }
         assert!(args.contains(&OsString::from(format!(
             "{}:{}",
             writable.display(),
@@ -1403,7 +1403,11 @@ mod tests {
         )
         .expect("write credentials.toml");
         let cargo_config = cargo_home.join("config.toml");
+        let legacy_cargo_config = cargo_home.join("config");
+        let other_cargo_entry = cargo_home.join("extra-tools");
         fs::write(&cargo_config, "[net]\nretry = 2\n").expect("write cargo config.toml");
+        fs::write(&legacy_cargo_config, "[net]\nretry = 2\n").expect("write legacy config");
+        fs::create_dir(&other_cargo_entry).expect("create extra tools directory");
         fs::write(
             cargo_home.join("credentials"),
             "[registry]\ntoken = \"legacy-secret\"\n",
@@ -1496,17 +1500,21 @@ mod tests {
             .contains(&format!("{}:{}:ro", mirror_dir.display(), mirror_dir.display()).as_str()));
         assert!(volumes
             .contains(&format!("{}:{}", shared_cargo.display(), cargo_home.display()).as_str()));
-        assert!(
-            volumes.contains(&format!("{}:{}", cargo_bin.display(), cargo_bin.display()).as_str())
-        );
+        for tool in [
+            &cargo_bin,
+            &cargo_config,
+            &legacy_cargo_config,
+            &other_cargo_entry,
+            &rustup_home,
+        ] {
+            assert!(volumes.contains(&format!("{}:{}:ro", tool.display(), tool.display()).as_str()));
+        }
         assert!(volumes.contains(
             &format!("{}:{}", cargo_registry.display(), cargo_registry.display()).as_str()
         ));
         assert!(
             volumes.contains(&format!("{}:{}", cargo_git.display(), cargo_git.display()).as_str())
         );
-        assert!(volumes
-            .contains(&format!("{}:{}", cargo_config.display(), cargo_config.display()).as_str()));
         for lock_file in CARGO_SHARED_LOCK_FILES {
             let lock_path = cargo_home.join(lock_file);
             assert!(
@@ -1519,8 +1527,24 @@ mod tests {
                 "expected {lock_file} bind mount for cross-slot/host lock sharing: {volumes:?}"
             );
         }
-        assert!(volumes
-            .contains(&format!("{}:{}", rustup_home.display(), rustup_home.display()).as_str()));
+        for volume in &volumes {
+            let (source, _) = volume
+                .split_once(':')
+                .expect("bind mount uses source:target");
+            if let Ok(entry) = Path::new(source).strip_prefix(&cargo_home) {
+                let writable = [
+                    "registry",
+                    "git",
+                    ".package-cache",
+                    ".package-cache-mutate",
+                    ".global-cache",
+                ];
+                assert!(
+                    volume.ends_with(":ro") || writable.iter().any(|name| entry == Path::new(name)),
+                    "unexpected writable host Cargo mount: {volume}"
+                );
+            }
+        }
         assert!(
             !volumes.iter().any(|v| {
                 v.contains(".config/barged")

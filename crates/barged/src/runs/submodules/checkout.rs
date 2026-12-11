@@ -1,11 +1,11 @@
 //! Shallow/alternates submodule checkout against shared bare mirrors.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
 
 use crate::runs::exec::HostEnv;
-use crate::runs::git::{git_command, git_stdout, run_git};
+use crate::runs::git::{git_stdout, isolated_git_command, run_git, slot_git_command};
 use crate::runs::submodules::url::ensure_no_symlinks;
 use crate::{Error, Result};
 
@@ -24,14 +24,14 @@ pub(super) fn checkout_submodule(
     clear_existing_target(sub_dir)?;
 
     let format = git_stdout(
-        git_command(host)
+        isolated_git_command(host)
             .arg("--git-dir")
             .arg(mirror)
             .args(["rev-parse", "--show-object-format"]),
         "git rev-parse --show-object-format",
     )?;
     run_git(
-        git_command(host)
+        isolated_git_command(host)
             .args(["init", "--quiet", "--template="])
             .arg(format!("--object-format={format}"))
             .arg(sub_dir),
@@ -45,20 +45,24 @@ pub(super) fn checkout_submodule(
     }
     alternate.push(b'\n');
     let sub_git = sub_dir.join(".git");
-    fs::write(sub_git.join("objects/info/alternates"), alternate).map_err(|error| {
-        Error::new(format!(
-            "cannot set submodule object alternate {}: {error}",
-            sub_git.display()
-        ))
-    })?;
+    File::create_new(sub_git.join("objects/info/alternates"))
+        .and_then(|mut file| file.write_all(&alternate))
+        .map_err(|error| {
+            Error::new(format!(
+                "cannot set submodule object alternate {}: {error}",
+                sub_git.display()
+            ))
+        })?;
     match fs::read(mirror.join("shallow")) {
         Ok(boundaries) => {
-            fs::write(sub_git.join("shallow"), boundaries).map_err(|error| {
-                Error::new(format!(
-                    "cannot copy shallow boundaries for {}: {error}",
-                    sub_dir.display()
-                ))
-            })?;
+            File::create_new(sub_git.join("shallow"))
+                .and_then(|mut file| file.write_all(&boundaries))
+                .map_err(|error| {
+                    Error::new(format!(
+                        "cannot copy shallow boundaries for {}: {error}",
+                        sub_dir.display()
+                    ))
+                })?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -68,24 +72,15 @@ pub(super) fn checkout_submodule(
         }
     }
     run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(sub_dir)
-            .args(["remote", "add", "origin", "--", safe_url]),
+        slot_git_command(host, sub_dir).args(["remote", "add", "origin", "--", safe_url]),
         "git remote add origin",
     )?;
     run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(sub_dir)
-            .args(["checkout", "--force", "--detach", "--quiet", oid]),
+        slot_git_command(host, sub_dir).args(["checkout", "--force", "--detach", "--quiet", oid]),
         "git checkout submodule",
     )?;
     let head = git_stdout(
-        git_command(host)
-            .arg("-C")
-            .arg(sub_dir)
-            .args(["rev-parse", "HEAD"]),
+        slot_git_command(host, sub_dir).args(["rev-parse", "HEAD"]),
         "git rev-parse HEAD",
     )?;
     if head != oid {

@@ -4552,15 +4552,13 @@ exit 1
             .any(|l| { l.ends_with(&format!("/cargo-home/shared:{}", cargo_dir.display())) }),
         "expected volume-wide shared Barge Cargo-home mount: {recorded}"
     );
-    assert!(
-        lines.iter().any(|l| *l
-            == format!(
-                "{}:{}",
-                cargo_dir.join("config.toml").display(),
-                cargo_dir.join("config.toml").display()
-            )),
-        "expected ~/.cargo/config.toml bind mount: {recorded}"
-    );
+    for tool in [&cargo_bin, &cargo_dir.join("config.toml"), &rustup_dir] {
+        assert!(
+            lines.contains(&format!("{}:{}:ro", tool.display(), tool.display()).as_str()),
+            "expected read-only tool mount for {}: {recorded}",
+            tool.display()
+        );
+    }
     assert!(
         lines.iter().any(|l| *l
             == format!(
@@ -4574,10 +4572,6 @@ exit 1
         !lines.iter().any(|l| l.contains("credentials")
             || *l == format!("{}:{}", cargo_dir.display(), cargo_dir.display())),
         "host ~/.cargo directory itself and credentials* must never be mounted: {recorded}"
-    );
-    assert!(
-        lines.iter().any(|l| l.contains(".rustup:")),
-        "expected .rustup bind mount: {recorded}"
     );
     assert!(
         !lines.iter().any(|l| l.contains(".config/barged")),
@@ -6889,7 +6883,7 @@ test "$(git -C self_child rev-parse HEAD)" = "{c_self}"
 }
 
 #[test]
-fn v1_runs_preserve_git_config_count_and_untracked_nested_repos() {
+fn v1_runs_preserve_git_config_count_and_get_a_fresh_checkout() {
     let server = TestServer::start(true, 60, None);
     let fixture = GitFixture::new(&[("a.txt", "hello\n")]);
     let repo = "https://example.invalid/v1-unchanged.git";
@@ -6900,6 +6894,7 @@ fn v1_runs_preserve_git_config_count_and_untracked_nested_repos() {
     let mut r1 = sleep_run("v1-check-1", repo, &fixture, 0, 15_000);
     r1.command = shell_argv(
         r#"
+set -e
 test "$GIT_CONFIG_COUNT" = "2"
 test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
 git init --quiet nested_untracked
@@ -6909,13 +6904,14 @@ printf 'keep\n' > nested_untracked/keep.txt
     let res1 = run_and_wait(&server, &r1);
     assert_eq!(res1.outcome, RunOutcome::Exited { code: 0 }, "{res1:?}");
 
-    // Second v1 run on the same warm slot uses `git clean -fdx` (not `-ffdx`),
-    // so `nested_untracked/` and its contents survive across slot reset.
+    // The warm slot keeps its build cache, but the next sync discards the
+    // entire old checkout, including any Git metadata in nested repos.
     let mut r2 = sleep_run("v1-check-2", repo, &fixture, 0, 15_000);
     r2.command = shell_argv(
         r#"
+set -e
 test "$GIT_CONFIG_COUNT" = "2"
-test "$(cat nested_untracked/keep.txt)" = "keep"
+test ! -e nested_untracked
 "#,
     );
     let res2 = run_and_wait(&server, &r2);
