@@ -39,23 +39,29 @@ impl Admission {
     }
 }
 
-/// In a user namespace that does not map the owner's uid, every other account
-/// reads as the same `nobody`, so the owner could not be told from anyone else.
-fn owner_is_visible(owner: u32) -> bool {
-    !std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| !maps_uid(&map, owner))
+/// The `uid_map` that maps every uid to itself, as outside a user namespace.
+const IDENTITY_UID_MAP: [&str; 3] = ["0", "0", "4294967295"];
+
+/// A peer's uid arrives as this namespace numbers it, while `control.owner` is
+/// looked up in the account database. Only where every uid maps to itself are
+/// the two known to mean the same account.
+fn check_owner_can_be_identified(uid_map: io::Result<String>) -> std::result::Result<(), String> {
+    let map = uid_map.map_err(|error| format!("cannot read /proc/self/uid_map: {error}"))?;
+    if map.split_whitespace().eq(IDENTITY_UID_MAP) {
+        return Ok(());
+    }
+    Err("barged is in a user namespace, so a caller's uid cannot be matched to control.owner; turn off the unit's sandbox settings (docs/install-barged.md)".to_string())
 }
 
-/// Whether a `uid_map` (`inside outside count` lines) covers `uid`.
-fn maps_uid(map: &str, uid: u32) -> bool {
-    map.lines().any(|line| {
-        let mut fields = line.split_whitespace().map(str::parse::<u64>);
-        let (Some(Ok(inside)), Some(Ok(_)), Some(Ok(count))) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        (inside..inside.saturating_add(count)).contains(&u64::from(uid))
-    })
+#[cfg(target_os = "linux")]
+fn own_uid_map() -> io::Result<String> {
+    std::fs::read_to_string("/proc/self/uid_map")
+}
+
+/// Only Linux has user namespaces.
+#[cfg(not(target_os = "linux"))]
+fn own_uid_map() -> io::Result<String> {
+    Ok(IDENTITY_UID_MAP.join(" "))
 }
 
 /// The bound control socket. Dropping it removes the file.
@@ -71,18 +77,18 @@ impl ControlSocket {
     /// `owner`, the directory must already exist and deny other accounts: the
     /// operator makes it with the group the owner belongs to.
     pub(super) fn bind(path: &Path, owner: Option<u32>) -> Result<Self> {
+        Self::bind_mapped(path, owner, own_uid_map())
+    }
+
+    fn bind_mapped(path: &Path, owner: Option<u32>, uid_map: io::Result<String>) -> Result<Self> {
         let refused = |what: String| {
             Error::new(format!(
                 "cannot serve the control socket {}: {what}",
                 path.display()
             ))
         };
-        if let Some(owner) = owner {
-            if !owner_is_visible(owner) {
-                return Err(refused(
-                    "barged is in a user namespace that hides the owner's uid; turn off the unit's sandbox settings (docs/install-barged.md)".to_string(),
-                ));
-            }
+        if owner.is_some() {
+            check_owner_can_be_identified(uid_map).map_err(&refused)?;
             let parent = path.parent().unwrap_or_else(|| Path::new("/"));
             let mode = std::fs::metadata(parent)
                 .map_err(|error| refused(format!("its directory: {error}")))?
@@ -371,11 +377,38 @@ mod tests {
         assert!(!owned.admits(1001) && !owned.admits(65534));
     }
 
+    /// The map outside any user namespace, whatever this test runs in.
+    fn unmapped() -> io::Result<String> {
+        Ok("         0          0 4294967295\n".to_string())
+    }
+
     #[test]
-    fn a_uid_map_covers_only_its_ranges() {
-        assert!(maps_uid("         0          0 4294967295\n", 1000));
-        assert!(!maps_uid("992 992 1\n", 1000));
-        assert!(maps_uid("992 992 1\n", 992));
+    fn an_owner_is_refused_unless_every_uid_maps_to_itself() {
+        let temp = barge::testing::TempDir::new("ctl").unwrap();
+        let alias = temp.short_alias().unwrap();
+        let path = alias.child("c.sock");
+        for map in [
+            // The owner's number is inside the range but names another account.
+            "1000 100999 1\n",
+            "0 100000 65536\n",
+            // An identity range that leaves other uids unaccounted for.
+            "1000 1000 1\n",
+            "0 0 1000\n1000 100999 1\n",
+            "",
+        ] {
+            let refused =
+                ControlSocket::bind_mapped(&path, Some(1000), Ok(map.to_string())).unwrap_err();
+            assert!(
+                refused.message().contains("user namespace"),
+                "{map:?} {refused}"
+            );
+        }
+        let unread = Err(io::Error::from(io::ErrorKind::NotFound));
+        let refused = ControlSocket::bind_mapped(&path, Some(1000), unread).unwrap_err();
+        assert!(refused.message().contains("uid_map"), "{refused}");
+        assert!(!path.exists());
+        // Without an owner only the daemon is admitted, in any namespace.
+        drop(ControlSocket::bind_mapped(&path, None, Ok("1000 100999 1\n".to_string())).unwrap());
     }
 
     #[test]
@@ -413,11 +446,11 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("c.sock");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let open = ControlSocket::bind(&path, Some(1000)).unwrap_err();
+        let open = ControlSocket::bind_mapped(&path, Some(1000), unmapped()).unwrap_err();
         assert!(open.message().contains("0750"), "{open}");
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let socket = ControlSocket::bind(&path, Some(1000)).unwrap();
+        let socket = ControlSocket::bind_mapped(&path, Some(1000), unmapped()).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o660);
         drop(socket);

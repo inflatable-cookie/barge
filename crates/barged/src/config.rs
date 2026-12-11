@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use barge::run::RunMode;
 use serde::{Deserialize, Serialize};
 
+use crate::runs::private::PrivatePaths;
 use crate::{Error, Result};
 
 /// Where tailscaled's local API socket lives on a Linux install.
@@ -650,6 +651,14 @@ impl Config {
         }
     }
 
+    /// What no run container may see.
+    pub(crate) fn private_paths(&self) -> PrivatePaths {
+        let mut held = vec![self.control_socket()];
+        held.extend(self.config_dir.clone());
+        held.extend(self.key_path());
+        PrivatePaths::new(self.resolved_state_dir(), held)
+    }
+
     pub(crate) fn control_settings(&self) -> Result<ControlSettings> {
         let owner = self
             .control
@@ -777,7 +786,7 @@ fn validate_image_reference(field: &str, image: &str) -> Result<()> {
 }
 
 // Resolve existing ancestors too, so protection works before state files exist.
-fn resolved_path(path: &Path) -> PathBuf {
+pub(crate) fn resolved_path(path: &Path) -> PathBuf {
     if let Ok(path) = fs::canonicalize(path) {
         return path;
     }

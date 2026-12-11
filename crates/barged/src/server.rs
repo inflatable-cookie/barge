@@ -539,6 +539,7 @@ impl Daemon {
             .with_power(controller.clone())
             .with_keep_awake_after_s(config.power.keep_awake_after_s)
             .with_state_dir(state_dir)
+            .with_private_paths(config.private_paths())
             .with_sealing_key(
                 state.machine_id().to_string(),
                 Arc::clone(state.sealing_key()),
@@ -2639,6 +2640,38 @@ mod tests {
             .unwrap();
         daemon.presence_release("{}", &first).unwrap();
         assert!(read()["load"].get("presence_hold").is_none());
+    }
+
+    #[test]
+    fn runs_are_given_the_paths_the_daemon_keeps_private() {
+        let temp = barge::testing::TempDir::new("barged-private-wiring").unwrap();
+        let config = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
+                serde_json::to_string(&temp.child("state")).unwrap(),
+                serde_json::to_string(&temp.child("sockets/c.sock")).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(None));
+        let daemon = Daemon::new(&config, controller, peers, clock).unwrap();
+        let mount = |dir: &str| {
+            let source = temp.child(dir);
+            daemon
+                .runs
+                .private_paths()
+                .check(&[barge_containers::BindMount {
+                    target: source.clone(),
+                    source,
+                    read_only: true,
+                }])
+        };
+        assert!(mount("sockets").is_err());
+        assert!(mount("state").is_err());
+        assert!(mount("tools").is_ok());
     }
 
     #[test]

@@ -1069,14 +1069,17 @@ its group, and adds the owner to that group; `barged` refuses a directory open
 to other accounts, and makes the socket `0660`. Reaching the socket is not
 enough: another member of the group is still refused by uid.
 
-A sandboxed systemd user unit runs in a user namespace, where every other
-account's uid reads as `nobody`. `barged` cannot tell the owner apart there, so
-it refuses to start with `control.owner` set. The managed install's
+A sandboxed systemd user unit runs in a user namespace, where a caller's uid
+need not be the account database's: another account can read as `nobody`, or as
+the owner's number. `barged` refuses to start with `control.owner` set unless
+every uid maps to itself. The managed install's
 [drop-in](../install-barged.md#pairing-approval-for-the-desktop-owner) turns off
 the unit settings that create the namespace.
 
-Run containers don't see the socket: it isn't mounted, and `runs.mounts` may
-not overlap its directory. Native runs are not kept out; see the
+Run containers don't see the socket. A container runs as the daemon's uid, so
+`barged` refuses to build one whose mounts, automatic toolchain mounts and
+`runs.mounts` alike, would include the socket, state directory, config directory
+or key file. Native runs are not kept out; see the
 [trust boundary](#remote-runs).
 
 ### Rulings

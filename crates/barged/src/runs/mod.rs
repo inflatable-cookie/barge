@@ -10,6 +10,7 @@ pub mod git_credentials;
 mod logs;
 mod outputs;
 mod places;
+pub(crate) mod private;
 pub(crate) mod registry;
 mod service;
 pub(crate) use service::{ServiceInspector, ServiceTunnel};
@@ -218,6 +219,8 @@ pub struct RunManager {
     keep_awake_after_s: u64,
     /// Daemon state directory, where the podman-use marker lives.
     state_dir: Option<PathBuf>,
+    /// What no run container may mount.
+    private: private::PrivatePaths,
     machine_id: String,
     sealing_key: Option<Arc<KeyPair>>,
     audit_log: AuditLogger,
@@ -271,6 +274,7 @@ impl RunManager {
             images: config.images.clone(),
             keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
             state_dir: None,
+            private: private::PrivatePaths::default(),
             machine_id: String::new(),
             sealing_key: None,
             audit_log: git_credentials::default_audit_logger(),
@@ -471,6 +475,17 @@ impl RunManager {
     }
 
     /// Set the daemon state directory, where the podman-use marker is kept.
+    /// Refuse a run container whose mounts would expose one of these.
+    pub(crate) fn with_private_paths(mut self, private: private::PrivatePaths) -> Self {
+        self.private = private;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn private_paths(&self) -> &private::PrivatePaths {
+        &self.private
+    }
+
     pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
         self.state_dir = Some(dir);
         self
@@ -1235,6 +1250,7 @@ impl RunManager {
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
                     secrets_dir: None,
+                    private: &self.private,
                 });
         let command_container =
             image
@@ -1251,6 +1267,7 @@ impl RunManager {
                     exec_helper: &self.exec_helper,
                     cred_socket: None,
                     secrets_dir: None,
+                    private: &self.private,
                 });
 
         if handle.cancel_flag().load(Ordering::SeqCst) {
@@ -1572,6 +1589,7 @@ impl RunManager {
                 exec_helper: &self.exec_helper,
                 cred_socket: phase_secrets.cred_socket(),
                 secrets_dir: phase_secrets.secrets_dir(),
+                private: &self.private,
             });
             if let Some(cred_socket) = phase_secrets.cred_socket() {
                 let helper_path = match container.as_ref() {
