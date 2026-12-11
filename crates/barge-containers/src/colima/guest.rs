@@ -151,12 +151,9 @@ fn cache_drop_warning(
     let detail = match result {
         Ok(output) if output.status.success() => return (true, None),
         Ok(output) => {
-            let status = output.status.code().map_or_else(
-                || "the process ended without an exit code".to_owned(),
-                |code| format!("exit code {code}"),
-            );
+            let status = crate::Error::failed("command", output.status).to_string();
             format!(
-                "command returned {status}; stderr excerpt: {}",
+                "{status}; stderr excerpt: {}",
                 stderr_excerpt(&output.stderr)
             )
         }

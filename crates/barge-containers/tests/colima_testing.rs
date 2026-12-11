@@ -105,7 +105,7 @@ esac
     fs::remove_file(home.join("large")).unwrap();
     fs::write(home.join("fail"), "").unwrap();
     assert!(
-        matches!(colima.stop_profile("workspace"), Err(ColimaError::CommandFailed { code: Some(9), stdout, stderr, .. }) if stdout == "out put" && stderr == "error detail")
+        matches!(colima.stop_profile("workspace"), Err(ColimaError::CommandFailed { status, stdout, stderr, .. }) if status.code() == Some(9) && stdout == "out put" && stderr == "error detail")
     );
     fs::remove_file(home.join("fail")).unwrap();
     colima.stop_profile("workspace").unwrap();
@@ -167,5 +167,69 @@ fn advice_names_the_caller() {
             .with_caller_name(" ")
             .caller_name(),
         "Barge"
+    );
+}
+
+#[test]
+fn status_survives_removed_caller_directory() {
+    const CHILD: &str = "BARGE_REMOVED_CWD_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        let cwd = root.join("cwd");
+        std::env::set_current_dir(&cwd).unwrap();
+        fs::remove_dir(&cwd).unwrap();
+        let colima = Colima::new(root.join("home"), "containerd")
+            .with_host_os("macos")
+            .with_program(root.join("colima"));
+        assert_eq!(
+            colima.observe_detail("workspace").unwrap(),
+            ColimaObservationDetail::Running
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("cwd")).unwrap();
+    fs::create_dir(root.path().join("home")).unwrap();
+    let program = root.path().join("colima");
+    fs::write(&program, "#!/bin/sh\necho 'colima is running'\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "status_survives_removed_caller_directory",
+            "--nocapture",
+        ])
+        .env(CHILD, root.path())
+        .status()
+        .unwrap();
+    assert!(result.success());
+}
+
+#[test]
+fn colima_failure_reports_the_signal() {
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("colima");
+    fs::write(&program, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let colima = Colima::new(root.path(), "containerd")
+        .with_host_os("macos")
+        .with_program(program)
+        .with_managed(ManagedProfile::new(
+            "workspace",
+            GibRange::new(4, 4),
+            GibRange::new(4, 4),
+            100,
+            "# swap",
+        ))
+        .unwrap();
+    let error = colima.stop_profile("workspace").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("colima stop was killed by SIGKILL (9)"),
+        "{error}"
+    );
+    assert!(
+        matches!(error, ColimaError::CommandFailed { status, .. } if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL))
     );
 }

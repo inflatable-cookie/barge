@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,8 +67,8 @@ pub enum ColimaError {
     CommandFailed {
         /// Static operation label.
         operation: &'static str,
-        /// Exit code, if the process exited normally.
-        code: Option<i32>,
+        /// Full process exit status, including a terminating signal.
+        status: ExitStatus,
         /// Bounded, sanitized standard output.
         stdout: String,
         /// Bounded, sanitized standard error.
@@ -122,14 +122,8 @@ impl fmt::Display for ColimaError {
         match self {
             Self::Engine(error) => write!(f, "{error}"),
             Self::CommandFailed {
-                operation, code, ..
-            } => match code {
-                Some(code) => write!(f, "{operation} failed (exit code {code})"),
-                None => write!(
-                    f,
-                    "{operation} failed (no exit code: the command ended on a signal)"
-                ),
-            },
+                operation, status, ..
+            } => crate::format_failure(f, operation, *status),
             Self::Timeout { operation, timeout } => write!(
                 f,
                 "{operation} timed out after {}: owned capture child terminated and reaped",
@@ -164,7 +158,7 @@ impl std::error::Error for ColimaError {
 /// the bounded public [`ColimaError::CommandFailed`].
 pub(super) struct CapturedCommandFailure {
     pub(super) operation: &'static str,
-    pub(super) code: Option<i32>,
+    pub(super) status: ExitStatus,
     pub(super) stdout: String,
     pub(super) stderr: String,
 }
@@ -173,7 +167,7 @@ impl CapturedCommandFailure {
     fn into_public_error(self) -> ColimaError {
         ColimaError::CommandFailed {
             operation: self.operation,
-            code: self.code,
+            status: self.status,
             stdout: sanitize_output(&self.stdout),
             stderr: sanitize_output(&self.stderr),
         }
@@ -1606,7 +1600,7 @@ pub(super) fn run_capture_raw(
     if !output.status.success() {
         return Err(RawRunError::Failed(CapturedCommandFailure {
             operation,
-            code: output.status.code(),
+            status: output.status,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }));

@@ -72,7 +72,7 @@ fn docker_compose_routes_operations_and_delivers_exec_secrets_privately() {
             "docker",
             r#"
 [ "$1 $2 $3" = '--context builder compose' ] || exit 90
-[ "$PWD" -ef "$root" ] || exit 91
+[ "$PWD" = / ] || exit 91
 [ "$INTERPOLATION" = fixture-interpolation-token ] || exit 92
 if read -r unexpected; then exit 93; fi
 case " $* " in
@@ -177,7 +177,7 @@ esac
     assert!(!format!("{error:?} {error}").contains("fixture-exec-token"));
 
     let calls = fixture.calls().unwrap();
-    assert!(calls.contains("--file compose.yml --file compose.test.yml --env-file base.env --env-file local.env --profile test"));
+    assert!(calls.contains(&format!("--project-directory {0} --file {0}/compose.yml --file {0}/compose.test.yml --env-file {0}/base.env --env-file {0}/local.env --profile test", fixture.0.path().display())));
     assert!(calls.contains(" up --detach --build --remove-orphans --force-recreate --no-deps --pull=missing api _worker"));
     assert!(calls.lines().any(|line| line.ends_with(" down")));
     assert!(calls.contains(" down --volumes --remove-orphans --timeout=5"));
@@ -558,8 +558,8 @@ esac
     down.remove_volumes = true;
     compose.down(&down, TIMEOUT).unwrap();
     let calls = fixture.calls().unwrap();
-    assert!(calls.contains("--env-file local.env stop --timeout=2"));
-    assert!(calls.contains("--env-file local.env down --volumes"));
+    assert!(calls.contains("/local.env stop --timeout=2"));
+    assert!(calls.contains("/local.env down --volumes"));
     assert!(!calls.contains("down --timeout"));
 }
 
@@ -690,8 +690,8 @@ fn colima_compose_preserves_profile_and_relays_secrets_on_stdin() {
     let program = fixture.engine("colima", r#"
 [ "$1 $2 $3 $4 $5 $6 $7 $8" = 'ssh --profile vm -- sudo -n -u root' ] || exit 90
 case " $* " in
-  *'/guest checkout nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) interactive=false ;;
-  *'/guest checkout nerdctl compose '*' exec -T --env WORKLOAD api command '*) interactive=true ;;
+  *'nerdctl compose '*' exec -T --interactive=false --env WORKLOAD api command '*) interactive=false ;;
+  *'nerdctl compose '*' exec -T --env WORKLOAD api command '*) interactive=true ;;
   *) exit 91 ;;
 esac
 while [ "$#" -gt 0 ] && [ "$1" != barge-env-relay ]; do shift; done

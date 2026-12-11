@@ -536,30 +536,31 @@ impl Compose {
         if !self.is_nerdctl() {
             command.push("--ansi=never".into());
         }
-        let workdir = self.spec.working_dir.as_deref();
-        // The Colima wrapper cannot chdir inside the guest before exec. Give
-        // Compose the guest project directory and resolve its explicit inputs.
-        let guest_dir = workdir.filter(|_| self.is_colima() && env.0.is_empty());
-        if let Some(dir) = guest_dir {
+        // Resolve project inputs before launching so Compose never depends on
+        // the engine client's inherited working directory.
+        let workdir = self
+            .spec
+            .working_dir
+            .as_deref()
+            .map(std::path::absolute)
+            .transpose()
+            .map_err(|source| Error::Io { operation, source })?;
+        if let Some(dir) = &workdir {
             command.extend(["--project-directory".into(), dir.as_os_str().into()]);
         }
         for file in &self.spec.files {
-            command.extend(["--file".into(), compose_path(file, guest_dir)]);
+            let path = resolve_compose_path(file, workdir.as_deref(), operation)?;
+            command.extend(["--file".into(), path.into_os_string()]);
         }
         for file in &self.spec.env_files {
-            command.extend(["--env-file".into(), compose_path(file, guest_dir)]);
+            let path = resolve_compose_path(file, workdir.as_deref(), operation)?;
+            command.extend(["--env-file".into(), path.into_os_string()]);
         }
         for profile in &self.spec.profiles {
             command.extend(["--profile".into(), profile.into()]);
         }
         command.extend_from_slice(args);
-        self.prepare(
-            command,
-            env.clone(),
-            workdir.filter(|_| guest_dir.is_none()),
-            budget,
-            operation,
-        )
+        self.prepare(command, env.clone(), None, budget, operation)
     }
 
     fn runtime(
@@ -678,11 +679,13 @@ fn validate_service(service: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn compose_path(path: &Path, guest_dir: Option<&Path>) -> OsString {
-    guest_dir.map_or_else(
-        || path.as_os_str().into(),
-        |dir| dir.join(path).into_os_string(),
-    )
+fn resolve_compose_path(
+    path: &Path,
+    workdir: Option<&Path>,
+    operation: &'static str,
+) -> Result<PathBuf, Error> {
+    let path = workdir.map_or_else(|| path.to_path_buf(), |dir| dir.join(path));
+    std::path::absolute(path).map_err(|source| Error::Io { operation, source })
 }
 
 fn validate_env(env: &Environment) -> Result<(), Error> {

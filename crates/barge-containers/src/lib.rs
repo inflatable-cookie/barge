@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
@@ -69,8 +70,52 @@ impl fmt::Display for Error {
             Self::Cancelled(operation) => write!(f, "{operation} was cancelled"),
             Self::Failed {
                 operation, status, ..
-            } => write!(f, "{operation} failed ({status})"),
+            } => format_failure(f, operation, *status),
         }
+    }
+}
+
+pub(crate) fn format_failure(
+    f: &mut fmt::Formatter<'_>,
+    operation: &str,
+    status: ExitStatus,
+) -> fmt::Result {
+    if let Some(signal) = status.signal() {
+        let name = match signal {
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGINT => "SIGINT",
+            libc::SIGQUIT => "SIGQUIT",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGPIPE => "SIGPIPE",
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGALRM => "SIGALRM",
+            libc::SIGILL => "SIGILL",
+            libc::SIGBUS => "SIGBUS",
+            libc::SIGFPE => "SIGFPE",
+            libc::SIGUSR1 => "SIGUSR1",
+            libc::SIGUSR2 => "SIGUSR2",
+            libc::SIGCHLD => "SIGCHLD",
+            libc::SIGCONT => "SIGCONT",
+            libc::SIGSTOP => "SIGSTOP",
+            libc::SIGTSTP => "SIGTSTP",
+            libc::SIGTTIN => "SIGTTIN",
+            libc::SIGTTOU => "SIGTTOU",
+            libc::SIGTRAP => "SIGTRAP",
+            libc::SIGURG => "SIGURG",
+            libc::SIGXCPU => "SIGXCPU",
+            libc::SIGXFSZ => "SIGXFSZ",
+            libc::SIGVTALRM => "SIGVTALRM",
+            libc::SIGPROF => "SIGPROF",
+            libc::SIGWINCH => "SIGWINCH",
+            _ => "signal",
+        };
+        write!(f, "{operation} was killed by {name} ({signal})")
+    } else if let Some(code) = status.code() {
+        write!(f, "{operation} failed (exit code {code})")
+    } else {
+        write!(f, "{operation} failed ({status})")
     }
 }
 

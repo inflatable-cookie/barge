@@ -113,7 +113,7 @@ impl Colima {
             } else {
                 ColimaError::CommandFailed {
                     operation: PRUNE_OPERATION,
-                    code: output.status.code(),
+                    status: output.status,
                     stdout: super::runtime::sanitize_output(&stdout),
                     stderr: super::runtime::sanitize_output(&String::from_utf8_lossy(
                         &output.stderr,

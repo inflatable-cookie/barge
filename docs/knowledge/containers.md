@@ -124,3 +124,9 @@ After a successful drop, Barge samples surviving workspace handles every
 sample, with the final count and whether that count fell while settling. The
 caller chooses whether to run this maintenance because it knows which profile
 the teardown used. The operation is macOS-only and refuses undeclared profiles.
+
+Container engine clients run from `/` unless a transport explicitly requests a
+working directory. Compose receives its project directory and file paths
+explicitly. Spawn errors distinguish a missing program from a missing working
+directory when possible; command failures retain the exit status, including a
+terminating signal.

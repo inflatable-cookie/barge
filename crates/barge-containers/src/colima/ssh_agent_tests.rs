@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -615,7 +616,7 @@ fn mounting_workload_refuses_when_the_repair_cannot_run() {
         || {
             Err(ColimaError::CommandFailed {
                 operation: "colima SSH-agent symlink repair",
-                code: Some(1),
+                status: std::process::ExitStatus::from_raw(1 << 8),
                 stdout: String::new(),
                 stderr: String::new(),
             })
@@ -657,7 +658,7 @@ fn repair_failure_never_exposes_secret_bearing_stderr() {
     .expect_err("failing colima ssh must return Err");
     assert!(matches!(
         error,
-        ColimaError::CommandFailed { code: Some(23), .. }
+        ColimaError::CommandFailed { status, .. } if status.code() == Some(23)
     ));
     let error = error.to_string();
     assert!(
