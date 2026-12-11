@@ -12,17 +12,23 @@ ROOT = Path(__file__).resolve().parent.parent / "packaging" / "barged"
 
 
 def main():
-    if platform.system() == "Darwin" and shutil.which("plutil"):
-        subprocess.run(["plutil", "-lint", *sorted(map(str, ROOT.glob("*.plist")))], check=True)
+    plists = sorted(ROOT.glob("*.plist"))
+    services = sorted(ROOT.glob("*.service"))
+    if not plists:
+        print("Skipping plist lint (no packaged plists)", flush=True)
+    elif platform.system() == "Darwin" and shutil.which("plutil"):
+        subprocess.run(["plutil", "-lint", *map(str, plists)], check=True)
     else:
         print("Skipping plist lint (macOS plutil unavailable)", flush=True)
 
-    if platform.system() == "Linux" and shutil.which("systemd-analyze"):
+    if not services:
+        print("Skipping systemd unit verification (no packaged units)", flush=True)
+    elif platform.system() == "Linux" and shutil.which("systemd-analyze"):
         # The packaged commands point into an operator's home. Verify the unit
         # directives without requiring Barge to be installed on the checking host.
         with tempfile.TemporaryDirectory(prefix="barge-units-") as directory:
             units = []
-            for source in sorted(ROOT.glob("*.service")):
+            for source in services:
                 target = Path(directory) / source.name
                 lines = source.read_text().splitlines(keepends=True)
                 target.write_text("".join(

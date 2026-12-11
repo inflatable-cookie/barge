@@ -1,1 +1,1 @@
-Correct installation and consumption guidance and add MSRV and packaging checks.
+Correct installation and consumption guidance, drop the setting adapter design, and add MSRV and packaging checks.

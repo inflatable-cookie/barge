@@ -619,9 +619,6 @@ by default. Compose exec lets the caller request interactive input or a terminal
 
 Designed separately, not yet built:
 
-- **Tool adapters** for cache and kept placements ([resources](resources.md#adapters)).
-  Link and workflow bindings, `init`, `move` and `doctor` are built; the
-  `setting` adapters are not.
 - **The machine daemon's later steps:** the remote-control replacement and
   Tailscale sign-ins ([machines](machines.md#build-order)). Machine control
   steps 1-3 are built.

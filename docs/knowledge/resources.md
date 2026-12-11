@@ -1,9 +1,8 @@
 # Resources and bindings
 
-Status: design approved by Tom, 2026-11-18. Steps 1, 2, 3 and 5 are built;
-step 4 remains planned. The lean storage core in
-[architecture](architecture.md) is the mechanism this design builds on and does
-not change.
+Status: design approved by Tom, 2026-11-18. Tom dropped the `setting`
+adapter design on 2026-12-11. The lean storage core in
+[architecture](architecture.md) is the mechanism this design builds on.
 
 ## Volume registration
 
@@ -36,10 +35,9 @@ changed something that matters in a different place:
 - Colima profile mounts: they remain operator-managed unless Barge provisions
   the profile, in which case it applies Effigy's typed mount inputs (Q-009).
 
-Nothing records these links, nothing checks them, and each new tool adds
-another. Barge's job is to make this one small policy surface: declare where
-each kind of data lives, record how every consumer is pointed at it, and report
-when one drifts.
+Barge provides a small policy surface to declare where each kind of data lives,
+record managed links, and report when those links drift. Operators manage other
+tools' own location settings.
 
 ## Model
 
@@ -401,24 +399,22 @@ volume for each class.
 
 ### Bindings
 
-A **binding** records how one consumer is pointed at a class. There are five
-kinds:
+Consumers reach a class in several ways. Barge records `link` bindings and
+retains legacy `workflow` records:
 
 | Kind | How the consumer learns the location | Barge's part |
 |---|---|---|
 | `linked` | links the library and asks it | none: always current |
 | `queried` | runs `barge path <class>` or `eval "$(barge env)"` | none: always current |
-| `setting` | its own configuration file | an adapter writes, reads back and undoes the value |
 | `link` | a symlink at the tool's own path | Barge owns the link, records it, and can undo it |
 | `workflow` (retired) | legacy `AGENTS.local.md` in a repository | retired by Tom's 2026-12-06 ruling; `barge init --remove` deletes Barge-written copies and `doctor` / `init --check` report leftovers as stale |
 
-`linked` and `queried` are preferred: they can't drift. The other three exist
-because most tools can't be changed to ask Barge.
+`linked` and `queried` consumers ask Barge for their location; `link` bindings
+serve tools that use their own paths. Barge does not write tool settings.
 
 Bindings are per machine, stored in account state (`bindings.json`,
-`barge.bindings/1`). Each record holds the consumer, class, kind, target (file
-and key, link path, or repository), the value Barge applied, when it applied
-it, and what was there before, so link undo restores it exactly.
+`barge.bindings/1`). Each record holds the consumer, class, kind, target (link path or repository), the value Barge applied, when it applied it,
+and what was there before, so link undo restores it exactly.
 
 The `link` kind's rules:
 
@@ -478,8 +474,7 @@ The `workflow` kind is **retired** (Tom, 2026-12-06: replaced by the global
 - Existing `workflow` records in `bindings.json` remain readable for forward
   compatibility (`barge bind undo` can forget them).
 
-**Cache and kept placements** are `link` or `setting` bindings for tool-owned
-data:
+**Cache and kept placements** use `link` bindings for tool-owned data:
 
 - A **cache placement** moves a tool's cache onto the class folder and points
   the tool there, for example `~/.cargo/registry → <volume>/caches/cargo/registry`.
@@ -499,34 +494,6 @@ Parallels opens its VMs by path, so `vms/parallels` needs no binding. Barge
 applies Effigy's typed mounts to profiles it provisions; it never edits a
 profile it does not own (Q-009).
 
-### Adapters
-
-An adapter is a small module for one tool's configuration:
-
-```rust
-trait Adapter {
-    fn observe(&self) -> Result<Observed>;                  // current value, or the shape it can't read
-    fn plan(&self, desired: &Path) -> Result<Change>;       // exact before and after
-    fn apply(&self, change: &Change) -> Result<Applied>;    // only on an explicit adopt (Q-003)
-    fn undo(&self, applied: &Applied) -> Result<()>;
-}
-```
-
-Rules:
-- An adapter refuses a configuration file whose shape it doesn't recognise,
-  rather than guessing.
-- It changes one key and preserves everything else in the file.
-- Its tests run on temporary copies, never on the real file.
-
-First adapters, from today's real bindings:
-- **Paseo:** worktree root.
-- **Nucleus:** `workRoot`.
-- **Effigy:** scratch root.
-- **Shell environment variables for caches:** a managed block in a file Barge
-  owns, which the operator sources once.
-
-The Cargo `registry` and `git` symlinks become `link` bindings.
-
 ### Reaching tools and agents without coupling
 
 Tom (2026-11-18): don't complicate Nucleus or Effigy, or tie them to Barge.
@@ -535,14 +502,13 @@ never back.** No tool needs Barge installed, linked or running.
 
 - **A tool keeps the one location setting it already has.** Nucleus has
   `workRoot`, Paseo its worktree root, Effigy its scratch root in
-  `~/.effigy/config.toml`. Barge sets those values through a `setting` binding,
-  and doctor checks them. The tool reads its own config as it does today and
-  never learns that Barge exists.
+  `~/.effigy/config.toml`. The operator manages these settings; Barge does not
+  write or check them. The tool reads its own config without depending on Barge.
 - **A process gets its location from whatever started it.** Nucleus already
   gives each run its own `TMPDIR` under `workRoot`, and Effigy gives each
   selector its own scratch. Those values already come from the settings above,
-  so Barge's layout reaches every run with no injection and no code change in
-  either tool. `TMPDIR` is the standard contract every program already honours.
+  so operator-configured locations reach each run without Barge injecting them.
+  `TMPDIR` is the standard contract every program already honours.
 - **Interactive agents get a global skill.** `barge skill install` installs the
   bundled general-purpose `barge` skill into `~/.agents/skills/barge/` (with a
   `~/.claude/skills/barge` symlink), and `barge scratch defaults` configures the
@@ -680,7 +646,7 @@ its sections above say what each built step does.
   reports; the operator applies.
 - No process scanning. A stopped consumer is either proved by holds or
   confirmed by the operator.
-- No adapter writes a setting without an explicit adopt for that tool.
+- Storage bindings do not write or check other tools' location settings.
 - No knowledge of a consumer's contents. Barge knows where a tool's cache
   lives, not what is in it.
 
@@ -691,10 +657,9 @@ Each step is its own brief, reviewed as usual.
 1. **Built:** classes and the layout manifest; `path` and `env`; `survey`.
 2. **Built:** binding records, the `link` kind and `doctor`. Adopting the real
    Cargo links is the operator's step after merge.
-3. **Built:** `init` with the local scratch file. Adopting this repository, then
-   Effigy's, is the operator's step after merge.
-4. Adapters: Paseo, Nucleus, Effigy, shell environment.
-5. **Built:** `move --plan|--apply`; the volume-layout migration then uses it item by item.
+3. **Retired:** the local scratch file created by `init`; the global skill and
+   account scratch defaults replace it.
+4. **Built:** `move --plan|--apply`; the volume-layout migration uses it item by item.
 
 ## Questions
 
@@ -703,5 +668,5 @@ Each step is its own brief, reviewed as usual.
 - [Q-014](questions.md#q-014--where-does-the-layout-manifest-live): the account
   layout is the authority; the volume record describes the drive.
 - [Q-015](questions.md#q-015--how-do-agents-get-their-scratch-and-worktree-locations):
-  through each tool's own setting and the standard `TMPDIR`, with no
-  injection. See [Reaching tools and agents](#reaching-tools-and-agents-without-coupling).
+  through operator-managed tool settings and the standard `TMPDIR`, with no
+  injection; interactive agents can use the global Barge skill. See [Reaching tools and agents](#reaching-tools-and-agents-without-coupling).

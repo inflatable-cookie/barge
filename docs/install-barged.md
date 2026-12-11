@@ -1036,8 +1036,9 @@ rm -f ~/.config/systemd/user/barged.service \
 systemctl --user daemon-reload
 ```
 
-Remove `~/.local/bin/barged` and `~/.config/barged/config.json` if no longer
-needed. If this install enabled lingering solely for Barge, disable it with
+Remove `~/.local/bin/barged`, `~/.local/bin/barge` and
+`~/.config/barged/config.json` if no longer needed; keep `barge` if you still
+use the CLI. If this install enabled lingering solely for Barge, disable it with
 `sudo loginctl disable-linger "$USER"`. Remove `/etc/polkit-1/rules.d/50-barged-power.rules` with `sudo rm` only if no
 remaining daemon uses it.
 
@@ -1082,8 +1083,9 @@ launchctl bootout "gui/$(id -u)/com.barge.barged"
 rm -f ~/Library/LaunchAgents/com.barge.barged.plist
 ```
 
-Remove `~/.local/bin/barged` and `~/.config/barged/config.json` if no longer
-needed. The agent's log is `~/Library/Logs/barged.log`.
+Remove `~/.local/bin/barged`, `~/.local/bin/barge` and
+`~/.config/barged/config.json` if no longer needed; keep `barge` if you still
+use the CLI. The agent's log is `~/Library/Logs/barged.log`.
 
 ### Desktop presence agents
 
