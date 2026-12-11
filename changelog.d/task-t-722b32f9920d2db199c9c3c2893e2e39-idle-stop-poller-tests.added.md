@@ -1,0 +1,1 @@
+Cover the tray poller's automatic idle-stop step: a failed refresh takes and stops nothing, a failed recheck leaves the machine for a later poll, a passed recheck stops it once, and one stop's error is reported without skipping the others.

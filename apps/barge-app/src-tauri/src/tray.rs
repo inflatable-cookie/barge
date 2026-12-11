@@ -12,13 +12,14 @@ use crate::{
         window,
     },
     machine_state::FAST_POLL_MS,
-    machines::now_ms,
+    machines::{now_ms, Observations},
     menu_plan::{self, Entry, Storage},
     network::{self, NetworkSummary},
     preferences::Store,
     storage,
     work::{self, WorkMenuState},
 };
+use barge_machine::Machine;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIcon,
@@ -77,6 +78,50 @@ pub fn error_text(parts: &[&str]) -> String {
         .join(" · ")
 }
 
+/// Take the idle stops that are due after this poll and stop each machine a
+/// fresh check still reports idle. The recheck and the stop are passed in so
+/// the poll's decision is tested without a daemon or a subprocess; the returned
+/// lines are what the poller logs. A refresh that failed observes nothing, so it
+/// claims and stops nothing.
+///
+/// The recheck only reduces the race with a run admitted between it and the
+/// host-side stop, as [`crate::machines::recheck_idle_stop`] records; it does not
+/// close it.
+fn run_idle_stops<Recheck, Stop, E>(
+    observations: &Mutex<Observations>,
+    refreshed: bool,
+    now: u64,
+    mut recheck: Recheck,
+    mut stop: Stop,
+) -> Vec<String>
+where
+    Recheck: FnMut(&Machine) -> bool,
+    Stop: FnMut(&Machine) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    if !refreshed {
+        return Vec::new();
+    }
+    let due = observations
+        .lock()
+        .map(|mut store| store.take_idle_stops(now))
+        .unwrap_or_default();
+    let mut log = Vec::new();
+    for machine in due {
+        if !recheck(&machine) {
+            continue;
+        }
+        match stop(&machine) {
+            Ok(()) => log.push(format!("stopped idle machine {}", machine.name())),
+            Err(error) => log.push(format!(
+                "could not stop idle machine {}: {error}",
+                machine.name()
+            )),
+        }
+    }
+    log
+}
+
 pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Result<()> {
     let shared: SharedState = SharedState::default();
     let poll_wake: PollWake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -114,23 +159,14 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
         let notifier = poll_app.state::<NotifierState>().0.clone();
         loop {
             let result = crate::machines::refresh_all(&observations, &pending, notifier.as_ref());
-            if result.is_ok() {
-                let due = observations
-                    .lock()
-                    .map(|mut store| store.take_idle_stops(now_ms()))
-                    .unwrap_or_default();
-                for machine in due {
-                    if !crate::machines::recheck_idle_stop(&observations, &machine) {
-                        continue;
-                    }
-                    match barge_machine::stop_configured(&machine) {
-                        Ok(()) => eprintln!("barge: stopped idle machine {}", machine.name()),
-                        Err(error) => eprintln!(
-                            "barge: could not stop idle machine {}: {error}",
-                            machine.name()
-                        ),
-                    }
-                }
+            for line in run_idle_stops(
+                &observations,
+                result.is_ok(),
+                now_ms(),
+                |machine| crate::machines::recheck_idle_stop(&observations, machine),
+                barge_machine::stop_configured,
+            ) {
+                eprintln!("barge: {line}");
             }
             if let Ok(prompts) = pending.lock().map(|store| store.snapshot()) {
                 let _ = poll_app.emit("pending-pairs-changed", &prompts);
@@ -421,11 +457,147 @@ fn confirm(name: &str, operation: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::error_text;
+    use super::{error_text, run_idle_stops};
+    use crate::machines::{Observations, Poll};
+    use barge_machine::{Machine, PowerState, State};
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    const T0: u64 = 1_000_000;
 
     #[test]
     fn error_row_joins_only_the_errors_that_exist() {
         assert_eq!(error_text(&["", "", ""]), "");
         assert_eq!(error_text(&["poll", "", "doctor"]), "poll · doctor");
+    }
+
+    fn stop_machine(name: &str) -> Machine {
+        Machine::new(name, "127.0.0.1", "00:11:22:33:44:55")
+            .unwrap()
+            .with_stop_command(Some(vec!["true".into()]))
+            .unwrap()
+            .with_idle_stop_s(Some(60))
+            .unwrap()
+    }
+
+    fn awake_poll(machine: &Machine, at: u64) -> Poll {
+        Poll {
+            machine: machine.clone(),
+            lan: true,
+            path: None,
+            started_at_ms: at,
+            result: Ok(State::new(PowerState::Awake, at)),
+        }
+    }
+
+    fn stop_ok(_: &Machine) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_refresh_takes_and_stops_nothing() {
+        let pc = stop_machine("pc");
+        let observations = Mutex::new(Observations::default());
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![awake_poll(&pc, T0)]);
+
+        let rechecks = Cell::new(0);
+        let log = run_idle_stops(
+            &observations,
+            false,
+            T0 + 60_000,
+            |_| {
+                rechecks.set(rechecks.get() + 1);
+                true
+            },
+            stop_ok,
+        );
+        assert!(log.is_empty());
+        assert_eq!(rechecks.get(), 0);
+
+        // Nothing was claimed either, so the next good poll takes the same stop.
+        let log = run_idle_stops(&observations, true, T0 + 60_000, |_| true, stop_ok);
+        assert_eq!(log, ["stopped idle machine pc"]);
+    }
+
+    #[test]
+    fn a_machine_whose_recheck_fails_is_left_for_a_later_poll() {
+        let pc = stop_machine("pc");
+        let observations = Mutex::new(Observations::default());
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![awake_poll(&pc, T0)]);
+
+        // A failed recheck also clears the idle mark in the real poller (tested
+        // in `crate::machines`), so the machine has to earn the interval again;
+        // its claim still holds off a new attempt for a minute.
+        let log = run_idle_stops(&observations, true, T0 + 60_000, |_| false, stop_ok);
+        assert!(log.is_empty());
+
+        // The minute since the claim has not passed.
+        let log = run_idle_stops(&observations, true, T0 + 119_999, |_| true, stop_ok);
+        assert!(log.is_empty());
+
+        // Still idle, and now the claim has expired: the stop runs once.
+        let log = run_idle_stops(&observations, true, T0 + 120_000, |_| true, stop_ok);
+        assert_eq!(log, ["stopped idle machine pc"]);
+    }
+
+    #[test]
+    fn only_a_machine_whose_recheck_passes_is_stopped_once() {
+        let (pc, vm) = (stop_machine("pc"), stop_machine("vm"));
+        let observations = Mutex::new(Observations::default());
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![awake_poll(&pc, T0), awake_poll(&vm, T0)]);
+
+        let log = run_idle_stops(
+            &observations,
+            true,
+            T0 + 60_000,
+            |machine| machine.name() == "pc",
+            stop_ok,
+        );
+        assert_eq!(log, ["stopped idle machine pc"]);
+
+        // Both claims are spent, the skipped one too, so the next poll in the
+        // same minute stops neither.
+        let log = run_idle_stops(&observations, true, T0 + 60_000, |_| true, stop_ok);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn a_failed_stop_is_reported_and_the_other_machines_still_stop() {
+        let (pc, vm) = (stop_machine("pc"), stop_machine("vm"));
+        let observations = Mutex::new(Observations::default());
+        observations
+            .lock()
+            .unwrap()
+            .apply(vec![awake_poll(&pc, T0), awake_poll(&vm, T0)]);
+
+        let log = run_idle_stops(
+            &observations,
+            true,
+            T0 + 60_000,
+            |_| true,
+            |machine: &Machine| {
+                if machine.name() == "pc" {
+                    Err("stop command for pc exited with 1")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            log,
+            [
+                "could not stop idle machine pc: stop command for pc exited with 1",
+                "stopped idle machine vm",
+            ]
+        );
     }
 }
