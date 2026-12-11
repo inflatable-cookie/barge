@@ -11,6 +11,8 @@ use crate::{
 };
 
 const MARKER: &str = ".barge-ram-volume";
+const FSEVENTS_DIR: &str = ".fseventsd";
+const NO_LOG: &str = "no_log";
 const MIN_DEFAULT_RESERVE: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,7 +349,15 @@ impl Volume {
                 )?;
             }
         }
-        self.require_present().map(|_| ())
+        let mount = self.require_present()?;
+        if ram.source == RamSource::Managed && !fsevents_disabled(&mount) {
+            return Err(Error::refused(format!(
+                "RAM volume {} has no FSEvents opt-out. Save any needed contents and run `barge volume eject {}` while it is idle. The next use recreates it with FSEvents logging disabled",
+                self.name(),
+                self.name()
+            )));
+        }
+        Ok(())
     }
 
     /// Keep a verified mount open across placement to prevent ordinary unmount
@@ -402,6 +412,59 @@ impl Volume {
         }
         Ok(())
     }
+}
+
+fn fsevents_disabled(mount: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(device) = crate::os::path_device(mount) else {
+        return false;
+    };
+    crate::os::open_marker(&mount.join(FSEVENTS_DIR), NO_LOG)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0 && metadata.dev() == device)
+}
+
+/// macOS reads the opt-out when it mounts the volume. Publish it before the
+/// ownership remount and close both directories so ordinary unmount can proceed.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn remount_without_fsevents(
+    mount: &Path,
+    root: File,
+    remount: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let journal = mount.join(FSEVENTS_DIR);
+    match fs::create_dir(&journal) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(Error::io(
+                "cannot create FSEvents directory",
+                &journal,
+                &error,
+            ));
+        }
+    }
+    let directory = crate::os::open_directory(&journal)
+        .map_err(|error| Error::io("cannot open FSEvents directory", &journal, &error))?;
+    let device = |file, path| {
+        crate::os::file_identity(file)
+            .map(|(device, _)| device)
+            .map_err(|error| Error::io("cannot identify directory", path, &error))
+    };
+    if device(&root, mount)? != device(&directory, &journal)? {
+        return Err(Error::refused("FSEvents directory is on another volume"));
+    }
+    crate::os::create_empty_file_at(&directory, NO_LOG).map_err(|error| {
+        Error::io(
+            "cannot create FSEvents opt-out",
+            &journal.join(NO_LOG),
+            &error,
+        )
+    })?;
+    drop(directory);
+    drop(root);
+    remount()
 }
 
 pub(crate) fn state(os: &dyn Os, spec: &VolumeSpec, ram: &RamSpec) -> Result<VolumeState> {

@@ -48,6 +48,15 @@ file.
   in the sweeps produced false positives, such as a "failing" format check
   and a "broken" macOS identity call that worked on the real drive.
 
+## Rust test temp
+
+Keep peak test temp below 300 MB for `effigy rust:test`. Give each fixture
+its own temporary directory and clean it up on success and panic. Exercise
+size boundaries with small fixtures and check production limits separately.
+
+The full suite peaked at 11.63 MB on a dedicated macOS APFS RAM volume on
+2026-12-11, measured by the increase in allocated volume space during the run.
+
 ## Sweeps
 
 A sweep is a whole-repository read by independent readers, who aren't shown

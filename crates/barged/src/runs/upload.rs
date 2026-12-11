@@ -228,6 +228,41 @@ mod tests {
     use flate2::{write::GzEncoder, Compression};
 
     #[test]
+    fn upload_framing_enforces_production_size_limits_before_reading_payloads() {
+        let seed_limit = crate::config::RunsConfig::default().max_seed_bytes;
+        let patch_bytes = 1024;
+        for (source, limit) in [
+            (
+                RunSourceEncoding::Seed {
+                    base: "b".repeat(40),
+                    boundaries: vec!["a".repeat(40)],
+                },
+                512 << 20,
+            ),
+            (RunSourceEncoding::Bundle {}, 512 << 20),
+            (RunSourceEncoding::ArchiveGzip {}, (47 << 20) - patch_bytes),
+        ] {
+            let read = |source_bytes| {
+                let metadata = RunSourceUpload {
+                    schema: source_upload::SCHEMA.into(),
+                    request_id: "upload-limit".into(),
+                    repo: "https://example.invalid/repo.git".into(),
+                    source: source.clone(),
+                    source_bytes,
+                    patch_bytes,
+                };
+                let json = serde_json::to_vec(&metadata).unwrap();
+                let mut header = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
+                header.extend(json);
+                let content_length = header.len() as u64 + source_bytes + patch_bytes;
+                read_metadata(&mut header.as_slice(), content_length, seed_limit)
+            };
+            assert_eq!(read(limit).unwrap().source_bytes, limit);
+            assert!(matches!(read(limit + 1), Err(RunError::TooLarge(_))));
+        }
+    }
+
+    #[test]
     fn archive_expansion_respects_the_volume_budget() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.tar.gz");

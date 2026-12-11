@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,7 +36,7 @@ impl TempDir {
             "barge-{label}-{}-{nanos}-{unique}",
             std::process::id()
         ));
-        fs::create_dir_all(&path)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self { path })
     }
 
@@ -59,7 +60,37 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        // Permission tests may unwind before restoring a directory's mode.
+        // The owned-tree walk repairs permissions without following links.
+        if fs::remove_dir_all(&self.path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        {
+            let _ = crate::os::Tree::open(&self.path).and_then(crate::os::Tree::remove);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn temporary_directory_cleans_up_restricted_fixtures_on_panic() {
+        let temp = TempDir::new("restricted-cleanup").unwrap();
+        let path = temp.path().to_owned();
+        let hidden = temp.folder("hidden").unwrap();
+        fs::write(hidden.join("fixture"), b"payload").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = std::panic::catch_unwind(move || {
+            let _temp = temp;
+            panic!("fixture assertion failed");
+        });
+
+        assert!(result.is_err());
+        assert!(!path.exists());
     }
 }
 

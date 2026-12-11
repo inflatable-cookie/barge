@@ -18,6 +18,7 @@ struct Platform {
     mounts: PathBuf,
     os: FakeOs,
     creates: AtomicU32,
+    remounts: AtomicU32,
     create_fails: AtomicBool,
 }
 
@@ -43,6 +44,12 @@ impl Os for Platform {
             return Err(Error::refused("RAM attach unavailable"));
         }
         fs::create_dir(mount).unwrap();
+        let root = crate::os::open_directory(mount).unwrap();
+        remount_without_fsevents(mount, root, || {
+            assert_eq!(fs::read(mount.join(".fseventsd/no_log")).unwrap(), b"");
+            self.remounts.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(mount, fs::Permissions::from_mode(0o775)).unwrap();
         let directory = crate::os::open_directory(mount)
@@ -84,6 +91,7 @@ impl Fixture {
             mounts: temp.path().to_path_buf(),
             os: FakeOs::with_volume(&disk, DISK_UUID, 20 * GIB),
             creates: AtomicU32::new(0),
+            remounts: AtomicU32::new(0),
             create_fails: AtomicBool::new(false),
         });
         let clock = Arc::new(ManualClock::new(1000));
@@ -249,6 +257,7 @@ fn creates_lazily_reuses_and_recreates_after_loss() {
     assert_eq!(direct.area().key(), on_ram.area().key());
     direct.create("direct", Duration::from_secs(60)).unwrap();
     assert_eq!(fixture.os.creates.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.os.remounts.load(Ordering::Relaxed), 1);
 
     let mount = &volume.spec().mount;
     fixture.os.eject_ram_disk(mount, RAM_UUID).unwrap();
@@ -263,6 +272,28 @@ fn creates_lazily_reuses_and_recreates_after_loss() {
     assert_eq!(on_ram.area().volume().name(), "RAM");
     assert_ne!(first.id, next.id);
     assert_eq!(fixture.os.creates.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.os.remounts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn older_managed_volume_prompts_recreation_and_keeps_existing_scratch() {
+    let fixture = Fixture::new();
+    let mount = &fixture.ram.spec().mount;
+    let (_, root) = fixture.preferred("repo").unwrap();
+    let journal = mount.join(FSEVENTS_DIR);
+    fs::remove_file(journal.join(NO_LOG)).unwrap();
+    let log = journal.join("0000000000000001");
+    fs::write(&log, b"old journal").unwrap();
+
+    let error = fixture.ram.ensure_ram_mounted().unwrap_err();
+    assert!(
+        error.message().contains("barge volume eject RAM"),
+        "{error}"
+    );
+    assert_eq!(fixture.ram.state().unwrap(), VolumeState::Present);
+    assert!(root.path.is_dir());
+    assert_eq!(fs::read(&log).unwrap(), b"old journal");
+    assert_eq!(fixture.os.remounts.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -267,6 +267,21 @@ pub(crate) fn set_directory_mode(directory: &File, mode: u32) -> std::io::Result
 
 /// Open a file inside an open folder, without following a symlink at it.
 pub(crate) fn open_marker_at(directory: &File, name: &str) -> std::io::Result<File> {
+    open_file_at(directory, name, libc::O_RDONLY | libc::O_NONBLOCK)
+}
+
+/// Create a marker in an open directory, refusing an existing name.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn create_empty_file_at(directory: &File, name: &str) -> std::io::Result<()> {
+    open_file_at(
+        directory,
+        name,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )
+    .map(drop)
+}
+
+fn open_file_at(directory: &File, name: &str, flags: libc::c_int) -> std::io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
 
@@ -278,7 +293,8 @@ pub(crate) fn open_marker_at(directory: &File, name: &str) -> std::io::Result<Fi
         libc::openat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644 as libc::c_int,
         )
     };
     if fd < 0 {
