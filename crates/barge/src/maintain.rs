@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -25,9 +26,8 @@ use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{
-    creating_id, is_creating_folder, is_marker_temp, is_minted_id, marker_folder, read_marker,
-    read_marker_in, write_marker, MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
-    ROOT_SCHEMA,
+    creating_id, is_creating_leftover, marker_folder, read_marker, read_marker_in, write_marker,
+    MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
 };
 use crate::space::{SkippedRoot, SweptRoot};
 use crate::state::{validate_relative_path, StateDir};
@@ -1346,9 +1346,12 @@ fn maintain_area(
     None
 }
 
-/// Reap creating siblings a crash left in this area's folders. Only a folder
-/// proven to be this area's half-made root is touched; everything else is
-/// left for the straggler rules.
+/// Reap creating siblings a crash left in this area's folders. Only a
+/// proven half-created root — its published v1 marker names this area and
+/// the ID in its name — is touched here, in every area. A sibling whose
+/// marker was never published carries no proof of ownership: it is left
+/// to the ordinary straggler rules (reported everywhere, reaped only
+/// inside the scratch class folders, like any foreign folder).
 fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_>) -> Result<bool> {
     let key = area.key().label();
     for (directory, _on_volume) in area.search_dirs()? {
@@ -1357,13 +1360,35 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
         }
         for entry_path in sorted_dir_entries(&directory)? {
             let name = entry_name(&entry_path);
-            let Some(id) = creating_id(&name) else {
-                continue;
-            };
-            if !is_real_dir(&entry_path) || !creating_leftover(&entry_path, &key, id) {
+            if creating_id(&name).is_none() || !is_real_dir(&entry_path) {
                 continue;
             }
-            if process_straggler(&entry_path, &directory, Some(area), dry_run, pass)? {
+            let proven = matches!(
+                read_marker(&entry_path),
+                MarkerRead::Valid(marker)
+                    if marker.area == key && is_creating_leftover(&name, &marker)
+            );
+            if !proven {
+                continue;
+            }
+            // Capture the folder's identity with the classification. The
+            // deletion revalidates both on the folder it actually opened,
+            // so a replacement at this path is never claimed by mistake.
+            let identity = fs::symlink_metadata(&entry_path)
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .unwrap_or_default();
+            let revalidate_key = key.clone();
+            let revalidate = move |tree: &Tree, path: &Path| {
+                creating_revalidated(tree, path, &revalidate_key, identity)
+            };
+            if process_straggler(
+                &entry_path,
+                &directory,
+                Some(area),
+                dry_run,
+                pass,
+                Some(&revalidate),
+            )? {
                 return Ok(true);
             }
             pass.bounded.did_work = true;
@@ -1372,44 +1397,22 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
     Ok(false)
 }
 
-/// Whether `path` is a creating sibling a crash left in `area_key`'s folder:
-/// its name carries a minted ID, it holds nothing but Barge's own marker
-/// files (the marker itself and/or the temporary files a marker publish
-/// writes beside it), and either the marker is published and names this
-/// area and that ID (the post-marker crash) or no marker was published yet
-/// (the earlier crash: an empty sibling, or one holding only a temporary
-/// marker file). Anything else — an adopted root using the prefix, a
-/// caller's folder awaiting adoption, an unreadable marker — is not ours
-/// to reap here.
-fn creating_leftover(path: &Path, area_key: &str, id: &str) -> bool {
-    if !is_minted_id(id) {
-        return false;
-    }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
+/// Whether the folder `tree` was opened on is still the proven half-created
+/// root classified for `area_key`: same device and inode, and its marker —
+/// read through the opened descriptor — still proves it.
+fn creating_revalidated(tree: &Tree, path: &Path, area_key: &str, identity: (u64, u64)) -> bool {
+    let opened = match tree.directory().metadata() {
+        Ok(metadata) => metadata,
         Err(_) => return false,
     };
-    for entry in entries.flatten() {
-        let metadata = match fs::symlink_metadata(entry.path()) {
-            Ok(metadata) => metadata,
-            Err(_) => return false,
-        };
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return false;
-        }
-        let raw_name = entry.file_name();
-        let name = raw_name.to_string_lossy();
-        if name != MARKER_NAME && !is_marker_temp(&name) {
-            return false;
-        }
+    if (opened.dev(), opened.ino()) != identity {
+        return false;
     }
-    match read_marker(path) {
-        MarkerRead::Valid(marker) => {
-            marker.schema == ROOT_SCHEMA && marker.area == area_key && marker.id == id
-        }
-        MarkerRead::Missing => true,
-        MarkerRead::Invalid(_) => false,
-    }
+    matches!(
+        read_marker_in(tree.directory(), path),
+        MarkerRead::Valid(marker)
+            if marker.area == area_key && is_creating_leftover(&entry_name(path), &marker)
+    )
 }
 
 fn sweep_scratch_bounded(
@@ -1651,11 +1654,20 @@ fn scan_straggler_dir(
         if matches!(name.as_str(), BARGE_DIR | TRASH_DIR) {
             continue;
         }
-        // Inside an area, creating siblings are reaped by
+        // Inside an area, proven half-created roots are reaped by
         // `sweep_creating_folders`, which runs for every area; the scratch
-        // straggler scan must not process them twice.
-        if area.is_some() && is_creating_folder(&name) {
-            continue;
+        // straggler scan must not process them twice. Every other
+        // creating-prefixed entry is an ordinary straggler here.
+        if let Some(area) = area {
+            let proven = matches!(
+                read_marker(&entry_path),
+                MarkerRead::Valid(marker)
+                    if marker.area == area.key().label()
+                        && is_creating_leftover(&name, &marker)
+            );
+            if proven {
+                continue;
+            }
         }
         if rel_prefix.is_empty() && name == ".preferred" {
             continue;
@@ -1734,7 +1746,7 @@ fn scan_straggler_dir(
                 continue;
             }
         }
-        if process_straggler(&entry_path, trash_parent, area, dry_run, pass)? {
+        if process_straggler(&entry_path, trash_parent, area, dry_run, pass, None)? {
             *last_entry = Some(rel_path);
             return Ok(true);
         }
@@ -1750,6 +1762,7 @@ fn process_straggler(
     area: Option<&Area>,
     dry_run: bool,
     pass: &mut MaintainPass<'_>,
+    revalidate: Option<&Revalidate<'_>>,
 ) -> Result<bool> {
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
         pass.bounded.report.kept.push(SkippedRoot {
@@ -1884,7 +1897,7 @@ fn process_straggler(
         return Ok(false);
     }
 
-    match delete_straggler(entry_path, trash_parent, area, &pass.bounded)? {
+    match delete_straggler(entry_path, trash_parent, area, &pass.bounded, revalidate)? {
         DeleteOutcome::Gone => {}
         DeleteOutcome::Kept(reason) => {
             pass.bounded.report.kept.push(SkippedRoot {
@@ -1930,6 +1943,11 @@ fn process_straggler(
     Ok(false)
 }
 
+/// Revalidation run on the opened tree, under its lock, immediately before
+/// a folder classified by its contents is claimed for deletion.
+type Revalidate<'a> = dyn Fn(&Tree, &Path) -> bool + 'a;
+
+#[derive(Debug)]
 enum DeleteOutcome {
     Gone,
     Kept(String),
@@ -1942,6 +1960,7 @@ fn delete_straggler(
     trash_parent: &Path,
     area: Option<&Area>,
     sweep: &BoundedSweep<'_>,
+    revalidate: Option<&Revalidate<'_>>,
 ) -> Result<DeleteOutcome> {
     if sweep.clock.now_monotonic() >= sweep.deadline {
         return Ok(DeleteOutcome::Paused { bytes: 0 });
@@ -1995,6 +2014,17 @@ fn delete_straggler(
             }
             if let Some(reason) = marker_protection_reason(entry_path, Some(area))? {
                 return Ok(DeleteOutcome::Kept(reason));
+            }
+        }
+        // A caller that classified this folder by its contents (a proven
+        // creating leftover) revalidates ownership and identity on the
+        // folder actually opened, still under its lock, immediately
+        // before it is claimed: a replacement at this path is kept.
+        if let Some(revalidate) = revalidate {
+            if !revalidate(&tree, entry_path) {
+                return Ok(DeleteOutcome::Kept(
+                    "changed while maintain was inspecting it".to_string(),
+                ));
             }
         }
         let (tree, _source_tree, trash_path) =
@@ -2173,13 +2203,10 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
             // grace it is reaped like any other straggler instead of being
             // protected by its marker. An adopted (v2) root that merely uses
             // the prefix as its caller-chosen name stays protected.
-            let creating_leftover = marker.schema == ROOT_SCHEMA
-                && is_minted_id(&marker.id)
-                && entry_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(creating_id)
-                    .is_some_and(|id| id == marker.id);
+            let creating_leftover = entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_creating_leftover(name, &marker));
             if !creating_leftover {
                 return Ok(Some("a Barge root marker protects the folder".to_string()));
             }
@@ -2387,6 +2414,68 @@ mod tests {
         assert!(!resume_straggler_trash(&parent, &mut resumed).unwrap());
         assert!(!trash_path.exists());
         assert!(resumed.reclaimed_bytes() > 0);
+    }
+
+    #[test]
+    fn creating_leftover_deletion_revalidates_the_folder_it_opened() {
+        let temp = crate::testing::TempDir::new("maintain-creating-revalidate").unwrap();
+        let parent = temp.path().join("area");
+        fs::create_dir(&parent).unwrap();
+        let candidate = parent.join(".barge-creating-0123456789abcdef");
+        let proven = |folder: &Path| {
+            fs::create_dir(folder).unwrap();
+            write_marker(
+                folder,
+                &RootMarker {
+                    schema: crate::root::ROOT_SCHEMA.to_string(),
+                    area: "test/roots".to_string(),
+                    id: "0123456789abcdef".to_string(),
+                    label: "slot".to_string(),
+                    created_unix_ms: 1,
+                    expires_unix_ms: None,
+                    folder: None,
+                    extra: crate::Extra::new(),
+                },
+            )
+            .unwrap();
+            let metadata = fs::symlink_metadata(folder).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let clock = crate::clock::SystemClock;
+        let sweep = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+
+        // The folder classified as a proven leftover is replaced wholesale
+        // before deletion claims it: the opened replacement must be kept.
+        let identity = proven(&candidate);
+        fs::remove_dir_all(&candidate).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("mine.txt"), b"foreign").unwrap();
+        let revalidate =
+            |tree: &Tree, path: &Path| creating_revalidated(tree, path, "test/roots", identity);
+        let outcome =
+            delete_straggler(&candidate, &parent, None, &sweep, Some(&revalidate)).unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::Kept(_)),
+            "a replacement is never claimed: {outcome:?}"
+        );
+        assert_eq!(fs::read(candidate.join("mine.txt")).unwrap(), b"foreign");
+
+        // The same folder, unreplaced, passes revalidation and is claimed.
+        fs::remove_dir_all(&candidate).unwrap();
+        let identity = proven(&candidate);
+        let revalidate =
+            |tree: &Tree, path: &Path| creating_revalidated(tree, path, "test/roots", identity);
+        let outcome =
+            delete_straggler(&candidate, &parent, None, &sweep, Some(&revalidate)).unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::Deleted { .. }),
+            "the classified folder itself is claimed: {outcome:?}"
+        );
+        assert!(!candidate.exists());
     }
 
     #[test]

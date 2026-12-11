@@ -216,24 +216,14 @@ pub(crate) fn creating_id(name: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Whether `name` is a creating folder Barge builds roots in.
-pub(crate) fn is_creating_folder(name: &str) -> bool {
-    creating_id(name).is_some()
-}
-
-/// Whether `id` has the shape `mint_id` produces (eight random bytes as hex).
-/// A creating sibling carrying such an ID is one Barge itself began.
-pub(crate) fn is_minted_id(id: &str) -> bool {
-    id.len() == 16
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// Whether `name` is the temporary file a marker publish writes beside the
-/// marker (`state::publish` names it `.{marker}.<unique>.tmp`).
-pub(crate) fn is_marker_temp(name: &str) -> bool {
-    name.starts_with(&format!(".{MARKER_NAME}.")) && name.ends_with(".tmp")
+/// Whether a creating-prefixed folder carrying `marker` is a proven
+/// half-created root: a Barge-created (v1) marker naming the ID in its own
+/// name. The marker is the ownership proof — a name alone proves nothing,
+/// so a sibling whose marker was never published (or is unreadable, or
+/// belongs to another area) is not a leftover by this test and stays
+/// reported like any other foreign folder.
+pub(crate) fn is_creating_leftover(name: &str, marker: &RootMarker) -> bool {
+    marker.schema == ROOT_SCHEMA && creating_id(name).is_some_and(|id| id == marker.id)
 }
 
 /// Validate a label a consumer supplies for a root.

@@ -12,8 +12,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use barge::testing::TempDir;
 use barge::{
-    Absent, Barge, Class, FakeOs, MaintainConfig, MaintainOptions, ManualClock, Placement,
-    StragglerAction, StragglerMode, VolumeRegistration,
+    Absent, AreaSpec, Barge, Class, FakeOs, MaintainConfig, MaintainOptions, ManualClock,
+    Placement, StragglerAction, StragglerMode, VolumeRegistration,
 };
 
 const GIB: u64 = 1 << 30;
@@ -289,11 +289,17 @@ fn markerless_creating_leftovers_are_reaped_by_maintain_after_grace() {
     let temp_file = temp_only.join("..barge-root.json.4242.7.tmp");
     fs::write(&temp_file, b"{\"schema\":\"barge.root/1\"").unwrap();
 
+    // No marker was ever published, so nothing proves Barge owns these:
+    // listing reports them as ordinary stragglers, never as roots.
     let listing = scratch.roots().unwrap();
     assert_eq!(listing.roots.len(), 1, "{listing:?}");
     assert_eq!(listing.roots[0].id, live.id);
-    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 2, "{listing:?}");
+    assert!(listing.stragglers.iter().any(|s| s.path == empty));
+    assert!(listing.stragglers.iter().any(|s| s.path == temp_only));
 
+    // Inside the scratch class folder the ordinary straggler grace rule
+    // applies to them, exactly as to any foreign folder.
     setup
         .barge
         .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
@@ -322,6 +328,50 @@ fn markerless_creating_leftovers_are_reaped_by_maintain_after_grace() {
     }
     assert!(live.path.join(MARKER).is_file());
     assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted() {
+    let setup = setup("root-markers-creating-foreign");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+
+    // A caller-owned folder whose name and contents merely resemble a
+    // crash leftover: a minted-looking suffix and a file whose name looks
+    // like a marker temporary. Neither proves Barge created it.
+    let foreign = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&foreign).unwrap();
+    let notes = foreign.join("..barge-root.json.notes.tmp");
+    fs::write(&notes, b"the caller's own notes").unwrap();
+    for entry in [&foreign, &notes] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, foreign);
+
+    // Past grace, in delete mode, maintain still leaves it alone outside
+    // the scratch class folders: unproven folders are never deleted there.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        !report
+            .stragglers
+            .iter()
+            .any(|s| s.path == foreign && s.action == StragglerAction::Deleted),
+        "{:?}",
+        report.stragglers
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
 }
 
 /// Restores a folder's mode so the fixture can still be removed.

@@ -1048,7 +1048,7 @@ fn creating_siblings(directory: &Path) -> Vec<PathBuf> {
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| root::is_creating_folder(&path.file_name().unwrap().to_string_lossy()))
+        .filter(|path| root::creating_id(&path.file_name().unwrap().to_string_lossy()).is_some())
         .collect();
     found.sort();
     found
@@ -1122,8 +1122,9 @@ fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
     }));
     assert!(crashed.is_err(), "the simulated crash stops creation");
 
-    // The sibling exists but holds no marker file at all, and listing
-    // ignores it exactly like the post-marker leftover.
+    // The sibling exists but holds no marker file at all. Nothing proves
+    // Barge owns it, so listing reports it as an ordinary straggler —
+    // never as a root — exactly like any foreign folder.
     let siblings = creating_siblings(&directory);
     assert_eq!(siblings.len(), 1);
     assert!(
@@ -1132,7 +1133,36 @@ fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
     );
     let listing = area.list_without_bytes().unwrap();
     assert!(listing.roots.is_empty(), "{listing:?}");
-    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, siblings[0]);
+}
+
+#[test]
+fn unknown_creating_prefix_entries_are_reported_as_stragglers() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    // A foreign folder that merely starts with the prefix.
+    let foreign = directory.join(".barge-creating-backup");
+    fs::create_dir(&foreign).unwrap();
+    // A damaged sibling: unreadable marker next to unrelated contents.
+    let damaged = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join(root::MARKER_NAME), b"not a marker").unwrap();
+    fs::write(damaged.join("notes.txt"), b"mine").unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 2, "{listing:?}");
+    assert!(listing
+        .stragglers
+        .iter()
+        .any(|s| s.path == foreign && s.reason.contains("not a recognized Barge root")));
+    assert!(listing
+        .stragglers
+        .iter()
+        .any(|s| s.path == damaged && s.reason.contains("cannot parse")));
 }
 
 #[test]

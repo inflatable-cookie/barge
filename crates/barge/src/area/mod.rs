@@ -23,8 +23,8 @@ use crate::hold::{self, Hold, Mode};
 use crate::os::TreeSize;
 use crate::pin::pin_state;
 use crate::root::{
-    self, creating_folder, derived_folder, is_creating_folder, mint_id, read_marker, tree_bytes,
-    Listing, MarkerRead, Root, RootInfo, RootMarker, Straggler, ROOT_SCHEMA,
+    self, creating_folder, derived_folder, mint_id, read_marker, tree_bytes, Listing, MarkerRead,
+    Root, RootInfo, RootMarker, Straggler, ROOT_SCHEMA,
 };
 use crate::space::{SkippedRoot, SweepReport, SweptRoot};
 use crate::volume::{Volume, VolumeState};
@@ -327,18 +327,19 @@ impl Area {
         let key = self.key().label();
         for (directory, on_volume, path, marker_read) in self.scan()? {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            // A creating sibling that is not a valid adopted root is a
-            // half-created root a crash left behind: never listed, as root
-            // or straggler; maintain reaps it past grace. An adopted root
-            // keeps its caller-chosen name, creating prefix included, and
-            // its recorded folder proves it is published, not a leftover.
-            let adopted = matches!(
+            // A proven half-created root (its published v1 marker names
+            // this area and the ID in its creating name) is never listed,
+            // as root or straggler; maintain reaps it past grace. Every
+            // other creating-prefixed entry — no marker, an unreadable
+            // marker, another area's marker, or a published adopted root
+            // using the prefix as its caller-chosen name — is reported
+            // exactly like any other folder above.
+            let proven_leftover = matches!(
                 &marker_read,
                 MarkerRead::Valid(marker)
-                    if marker.schema == root::ADOPTED_ROOT_SCHEMA
-                        && marker.folder.as_deref() == Some(name.as_ref())
+                    if marker.area == key && root::is_creating_leftover(&name, marker)
             );
-            if is_creating_folder(&name) && !adopted {
+            if proven_leftover {
                 continue;
             }
             let barge = directory.join(BARGE_DIR);
