@@ -13,6 +13,13 @@ pub trait Clock: fmt::Debug + Send + Sync {
     fn now_monotonic(&self) -> Instant {
         Instant::now()
     }
+
+    /// Whether [`Clock::now_monotonic`] advances with real wall-clock time.
+    /// Synthetic monotonic clocks override this to `false` so deadline waits
+    /// observe manual advances instead of sleeping for the whole budget.
+    fn uses_realtime_monotonic(&self) -> bool {
+        true
+    }
 }
 
 /// The real clock.

@@ -259,19 +259,33 @@ mod platform {
 
     const MAX_PROCESSES: usize = 65_536;
 
-    fn process_group(pid: u32) -> io::Result<Option<u32>> {
-        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+    fn is_vanished(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn parse_process_group(stat: &str) -> io::Result<Option<u32>> {
         let group = stat
             .rsplit_once(')')
             .and_then(|(_, tail)| tail.split_whitespace().nth(2))
-            .and_then(|value| value.parse().ok());
+            .ok_or_else(|| io::Error::other("invalid process group"))?;
+        // Linux writes -1 for pgrp in /proc/<pid>/stat once a dying task is
+        // unhashed (!pid_alive); treat it as vanished so it never fails or counts as owned.
+        if group == "-1" {
+            return Ok(None);
+        }
         group
+            .parse()
             .map(Some)
-            .ok_or_else(|| io::Error::other("invalid process group"))
+            .map_err(|_| io::Error::other("invalid process group"))
+    }
+
+    fn process_group(pid: u32) -> io::Result<Option<u32>> {
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if is_vanished(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        parse_process_group(&stat)
     }
 
     // The optional children interface avoids a system-wide scan on common
@@ -298,21 +312,18 @@ mod platform {
             }
             let tasks = match fs::read_dir(format!("/proc/{pid}/task")) {
                 Ok(tasks) => tasks,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && process_group(pid)?.is_none() =>
-                {
-                    continue
-                }
+                Err(error) if is_vanished(&error) && process_group(pid)?.is_none() => continue,
                 Err(error) => return Err(error),
             };
             for task in tasks {
                 let task = match task {
                     Ok(task) => task,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) if is_vanished(&error) => continue,
                     Err(error) => return Err(error),
                 };
                 let children = match read_children(&task.path().join("children")) {
                     Ok(children) => children,
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
                     Err(error)
                         if error.kind() == io::ErrorKind::NotFound && !task.path().exists() =>
                     {
@@ -345,7 +356,11 @@ mod platform {
         let mut members = Vec::new();
         let mut examined = 0;
         for entry in fs::read_dir("/proc")? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if is_vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
             let Some(pid) = entry
                 .file_name()
                 .to_str()
@@ -373,17 +388,14 @@ mod platform {
             }
             let fds = match fs::read_dir(format!("/proc/{pid}/fd")) {
                 Ok(fds) => fds,
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound && process_group(pid)?.is_none() =>
-                {
-                    continue
-                }
+                Err(error) if is_vanished(&error) && process_group(pid)?.is_none() => continue,
                 Err(error) => return Err(error),
             };
             for fd in fds {
                 let link = match fd.and_then(|fd| fs::read_link(fd.path())) {
                     Ok(link) => link,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) if is_vanished(&error) && process_group(pid)?.is_none() => continue,
                     Err(_) => {
                         incomplete = true;
                         continue;
@@ -569,6 +581,32 @@ mod platform {
                 inspect(group, &[Socket::Listener(address)], &found.pids).unwrap(),
                 [true]
             );
+        }
+
+        #[test]
+        fn vanished_task_children_esrch_does_not_fail_or_force_scan() {
+            // SAFETY: getpgrp has no arguments or side effects.
+            let group = unsafe { libc::getpgrp() } as u32;
+            let found = members(group, |_| Err(io::Error::from_raw_os_error(libc::ESRCH))).unwrap();
+            assert!(found.pids.contains(&group));
+            assert!(!found.complete);
+        }
+
+        #[test]
+        fn exiting_process_stat_with_negative_pgrp_is_vanished_and_malformed_fails_closed() {
+            let dead = "5442 (true) X 0 -1 -1 0 -1 4227340 51 0 0 0 0 0 0 0 20 0 0 0 76836783";
+            assert_eq!(parse_process_group(dead).unwrap(), None);
+
+            let with_parens = "5442 (a)b) X 0 -1 -1 0";
+            assert_eq!(parse_process_group(with_parens).unwrap(), None);
+
+            let live = "5442 (server) S 1 5442 5442 0 -1";
+            assert_eq!(parse_process_group(live).unwrap(), Some(5442));
+
+            for bad in ["", "5442 (true", "5442 (true) S 1", "5442 (true) S 1 nope"] {
+                let err = parse_process_group(bad).unwrap_err();
+                assert_eq!(err.to_string(), "invalid process group");
+            }
         }
     }
 }
