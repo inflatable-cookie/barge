@@ -83,6 +83,15 @@ fn run(arguments: &[String]) -> Result<()> {
 
     let config_path = parse_config_only(arguments)?;
     let config = Config::load(&config_path)?;
+    // Record this daemon's identity before any inhibitor lock exists, so the
+    // presence helper never reads the first lock as user activity. Failing to
+    // record it only leaves the helper's reading as it was before.
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(error) = barged::daemon_identity::publish(&config.resolved_state_dir()) {
+            eprintln!("barged: warning: presence cannot tell barged's own locks apart: {error}");
+        }
+    }
     if cfg!(not(target_os = "linux")) && config.runs.enabled && config.runs.image.is_some() {
         return Err(Error::new(
             "runs.image requires Linux; remove it for native managed runs",

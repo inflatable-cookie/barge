@@ -295,7 +295,7 @@ fn write_clients(path: &Path, clients: &[ClientRecord]) -> Result<()> {
     write_atomic(path, &bytes, 0o600)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::new("state path has no parent"))?;

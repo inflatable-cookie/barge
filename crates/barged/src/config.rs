@@ -688,19 +688,7 @@ impl Config {
         {
             return parent;
         }
-        if let Some(dir) = std::env::var_os("BARGED_STATE_DIR").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
-        }
-        if let Some(dir) = std::env::var_os("STATE_DIRECTORY").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
-        }
-        if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir).join("barged");
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(home).join(".local/state/barged");
-        }
-        PathBuf::from("/var/lib/barged")
+        fallback_state_dir()
     }
 
     /// Display name advertised in mDNS TXT records.
@@ -745,6 +733,26 @@ impl Config {
             max_age_s: presence.max_age_s,
         })
     }
+}
+
+/// The state directory when `state_dir` is unset and no key file names one:
+/// `BARGED_STATE_DIR`, then systemd's `STATE_DIRECTORY`, then
+/// `$XDG_STATE_HOME/barged`, then `~/.local/state/barged`, then `/var/lib/barged`.
+/// The presence helper reads the daemon's identity from here too.
+pub fn fallback_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BARGED_STATE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("STATE_DIRECTORY").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("barged");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/state/barged");
+    }
+    PathBuf::from("/var/lib/barged")
 }
 
 impl RunsConfig {

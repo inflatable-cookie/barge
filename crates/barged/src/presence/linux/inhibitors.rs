@@ -1,5 +1,6 @@
 //! Desktop and system idle inhibitors are independent of the chosen idle source.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -9,6 +10,7 @@ use zbus::Connection;
 
 use super::super::InhibitorSource;
 use super::{bus, gnome, logind};
+use crate::daemon_identity;
 
 pub(super) const POWERDEVIL: &str = "org.kde.Solid.PowerManagement.PolicyAgent";
 const POWERDEVIL_PATH: &str = "/org/kde/Solid/PowerManagement/PolicyAgent";
@@ -56,16 +58,25 @@ pub(super) struct Inhibitors {
     pub(super) system: Connection,
     pub(super) own_uid: u32,
     pub(super) session: Option<Connection>,
+    /// Where the daemon records its identity, so its own locks are not read
+    /// as the user's activity.
+    identity_dir: PathBuf,
     snapshot: Mutex<Snapshot>,
     session_live: AtomicBool,
 }
 
 impl Inhibitors {
-    pub(super) fn new(system: Connection, own_uid: u32, session: Option<Connection>) -> Self {
+    pub(super) fn new(
+        system: Connection,
+        own_uid: u32,
+        session: Option<Connection>,
+        identity_dir: PathBuf,
+    ) -> Self {
         Self {
             system,
             own_uid,
             session,
+            identity_dir,
             snapshot: Mutex::default(),
             session_live: AtomicBool::new(false),
         }
@@ -74,8 +85,11 @@ impl Inhibitors {
     pub(super) fn refresh(&self, session_live: bool) -> bool {
         self.session_live.store(session_live, Ordering::Relaxed);
         let session = self.session.as_ref().filter(|_| session_live);
+        // Read per refresh, so a daemon restart is picked up without a restart
+        // of the helper.
+        let daemon = daemon_identity::read(&self.identity_dir);
         let snapshot = Snapshot {
-            logind: logind::idle_inhibited(&self.system, self.own_uid),
+            logind: logind::idle_inhibited(&self.system, self.own_uid, daemon),
             gnome: session.and_then(|conn| {
                 gnome::idle_inhibited(conn, &bus::name_owner(conn, gnome::SESSION_MANAGER)?)
             }),

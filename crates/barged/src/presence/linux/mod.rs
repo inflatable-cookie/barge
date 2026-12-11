@@ -405,7 +405,12 @@ pub(super) fn run(output: &Path, stop_rx: mpsc::Receiver<()>) -> Result<()> {
     )
     .ok();
     let desktop = session_conn.as_ref().map(subscribe_desktop).transpose()?;
-    let inhibitors = Arc::new(Inhibitors::new(system_conn, own_uid, session_conn));
+    let inhibitors = Arc::new(Inhibitors::new(
+        system_conn,
+        own_uid,
+        session_conn,
+        crate::config::fallback_state_dir(),
+    ));
     inhibitors.refresh(desktop.is_some());
     let mut session = Session {
         env: SessionEnvironment::read(),

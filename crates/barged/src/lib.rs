@@ -15,6 +15,8 @@
 use std::fmt;
 
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod daemon_identity;
 pub(crate) mod idle_suspend;
 pub mod mdns;
 pub mod net;
