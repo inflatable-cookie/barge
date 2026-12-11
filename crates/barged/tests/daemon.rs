@@ -25,7 +25,7 @@ use barge_machine::{
     STATE_SCHEMA,
 };
 use barged::{
-    ActionCallback, Allowlist, Clock, Config, Daemon, InterfaceInfo, MdnsAdvertiser,
+    ActionCallback, Allowlist, Clock, Config, ControlConfig, Daemon, InterfaceInfo, MdnsAdvertiser,
     MdnsRegistration, NetworkLookup, PairAction, PairNotification, PairingNotifier, PeerError,
     PeerLookup, PeerNode, PowerBackend, PowerController, Result, ServiceAdvertisement, TailnetSelf,
     TailnetStatus, Timing,
@@ -188,6 +188,7 @@ fn quick_timing() -> Timing {
 /// A daemon on loopback, its client, its fakes and its stop flag.
 struct Harness {
     _temp: barge::testing::TempDir,
+    _alias: barge::testing::ShortAlias,
     daemon: Arc<Daemon>,
     client: DaemonClient,
     address: SocketAddr,
@@ -288,12 +289,18 @@ impl Harness {
 
     fn start(
         temp: barge::testing::TempDir,
-        config: Config,
+        mut config: Config,
         identity: Option<PeerNode>,
         fail_mdns: bool,
         tailnet: Option<FakeTailnet>,
         backend: Arc<RecordingBackend>,
     ) -> Self {
+        // The control socket goes through a short alias of the fixture.
+        let alias = temp.short_alias().unwrap();
+        config.control = Some(ControlConfig {
+            socket: Some(alias.child("c.sock")),
+            owner: None,
+        });
         let clock = Arc::new(FakeClock::default());
         clock.at(1_000_000);
         let performer: Arc<dyn PowerBackend> = backend.clone();
@@ -332,6 +339,7 @@ impl Harness {
         });
         Self {
             _temp: temp,
+            _alias: alias,
             daemon,
             client: DaemonClient::at(format!("http://{address}")),
             address,
@@ -356,6 +364,20 @@ impl Harness {
 
     fn state(&self) -> State {
         self.client.state().unwrap()
+    }
+
+    /// The approver on the daemon's own machine, once the daemon serves it.
+    fn local(&self) -> DaemonClient {
+        let socket = self.daemon.control_socket();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the control socket never appeared"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        DaemonClient::control(socket)
     }
 
     /// One raw request, for the cases the typed client cannot express.
@@ -506,7 +528,7 @@ fn a_caller_not_on_the_allowlist_is_refused_and_changes_nothing() {
     assert!(harness.backend.called().is_empty());
 
     let (status, body) =
-        harness.raw("GET /v1/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        harness.raw("GET /v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert_eq!(status, 403);
     assert!(body.contains(DAEMON_ERROR_SCHEMA), "{body}");
 }
@@ -550,7 +572,7 @@ fn the_backend_is_called_with_only_the_three_allowed_actions() {
         r#"{"schema":"barge.power-request/2","action":"sleep","delay_s":0}"#,
     ] {
         let request = format!(
-            "POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let (status, answer) = harness.raw(&request);
@@ -578,7 +600,7 @@ fn power_on_a_build_without_a_backend_is_refused_as_unsupported_before_any_count
 
     let body = r#"{"schema":"barge.power-request/1","action":"sleep","delay_s":0}"#;
     let (status, answer) = harness.raw(&format!(
-        "POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     ));
     assert_eq!(status, 501, "{answer}");
@@ -597,7 +619,7 @@ fn cancel_on_a_build_without_a_backend_is_refused_as_unsupported_and_runs_nothin
 
     let body = r#"{"schema":"barge.power-cancel/1"}"#;
     let (status, answer) = harness.raw(&format!(
-        "POST /v1/power/cancel HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /v1/power/cancel HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     ));
     assert_eq!(status, 501, "{answer}");
@@ -612,11 +634,11 @@ fn cancel_on_a_build_without_a_backend_is_refused_as_unsupported_and_runs_nothin
 fn unknown_paths_and_methods_answer_with_an_error_document() {
     let harness = Harness::new();
     let (status, body) =
-        harness.raw("GET /v1/nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        harness.raw("GET /v1/nothing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     assert_eq!(status, 404);
     assert!(body.contains(DAEMON_ERROR_SCHEMA), "{body}");
     let (status, body) = harness.raw(
-        "POST /v1/state HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST /v1/state HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 405);
     assert!(body.contains(DAEMON_ERROR_SCHEMA), "{body}");
@@ -626,7 +648,7 @@ fn unknown_paths_and_methods_answer_with_an_error_document() {
 fn a_document_that_is_not_json_is_a_bad_request() {
     let harness = Harness::new();
     let (status, body) = harness.raw(
-        "POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnope!!\n",
+        "POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnope!!\n",
     );
     assert_eq!(status, 400);
     assert!(body.contains(DAEMON_ERROR_SCHEMA), "{body}");
@@ -645,6 +667,109 @@ fn an_absent_daemon_is_unreachable_and_never_read_as_asleep() {
     assert_eq!(error.kind(), barge_machine::ErrorKind::Unreachable);
     assert!(error.message().contains("is unreachable"), "{error}");
     assert!(!error.message().contains("asleep"), "{error}");
+}
+
+#[test]
+fn a_browser_or_a_foreign_host_is_refused_before_anything_runs() {
+    let harness = Harness::new();
+    let power = r#"{"schema":"barge.power-request/1","action":"sleep","delay_s":15}"#;
+    let send = |headers: &str| {
+        harness.raw(&format!(
+            "POST /v1/power HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{power}",
+            power.len()
+        ))
+    };
+    for headers in [
+        "Host: localhost\r\nOrigin: http://localhost\r\n",
+        "Host: 127.0.0.1\r\nOrigin: null\r\n",
+        "Host: evil.example:9777\r\n",
+        "Host: 0.0.0.0\r\nOrigin: http://evil.example\r\n",
+        "Host: localhost\r\nHost: evil.example\r\n",
+        "",
+    ] {
+        let (status, body) = send(headers);
+        assert_eq!(status, 403, "{headers:?} {body}");
+        assert!(body.contains(DAEMON_ERROR_SCHEMA), "{body}");
+    }
+    assert_eq!(harness.state().pending, None);
+    // Reads are refused too, which is what DNS rebinding would be after.
+    let (status, _) =
+        harness.raw("GET /v1/state HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n");
+    assert_eq!(status, 403);
+    assert_eq!(send("Host: [::1]:9777\r\n").0, 202);
+}
+
+#[test]
+fn a_tailnet_only_daemon_answers_to_its_magicdns_name_and_listed_hosts() {
+    let tailnet = FakeTailnet::default();
+    tailnet.up(pc_node());
+    let temp = barge::testing::TempDir::new("barged-names").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","allowed_nodes":["macbook.tailnet.ts.net"],"hosts":["pc.example.internal","203.0.113.9"],"state_dir":{}}}"#,
+            serde_json::to_string(temp.path()).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let harness = Harness::start(
+        temp,
+        config,
+        Some(PeerNode::new("n1", "macbook.tailnet.ts.net")),
+        false,
+        Some(tailnet),
+        Arc::default(),
+    );
+    let status = |host: &str| {
+        harness
+            .raw(&format!(
+                "GET /v1/state HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            ))
+            .0
+    };
+    for host in [
+        "pc.tail1234.ts.net:9777",
+        "PC.Tail1234.ts.net.",
+        "pc.example.internal",
+        "203.0.113.9:9777",
+    ] {
+        assert_eq!(status(host), 200, "{host}");
+    }
+    assert_eq!(status("pc.tail9999.ts.net"), 403);
+}
+
+#[test]
+fn the_control_socket_serves_only_pairing_decisions() {
+    let temp = barge::testing::TempDir::new("barged-control").unwrap();
+    let config = Config::parse(
+        format!(
+            r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{}}}"#,
+            serde_json::to_string(temp.path()).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut harness = Harness::lan(temp, config, false);
+    let local = harness.local();
+    let socket = harness.daemon.control_socket().to_path_buf();
+    let raw = |request: &str| {
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    let state = raw("GET /v1/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(state.starts_with("HTTP/1.1 404 "), "{state}");
+    let browser =
+        raw("GET /v1/pair/pending HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n");
+    assert!(browser.starts_with("HTTP/1.1 403 "), "{browser}");
+    assert!(local.approve_pair("unknown").is_err());
+
+    // The socket goes when the daemon does.
+    harness.running.store(false, Ordering::SeqCst);
+    harness.server.take().unwrap().join().unwrap();
+    assert!(!socket.exists());
 }
 
 #[test]
@@ -687,7 +812,7 @@ fn check_lan_pairing(harness: &mut Harness) {
         );
     }
 
-    // 1. Pair first client ("MacBook") and approve via localhost.
+    // 1. Pair first client ("MacBook") and approve on the daemon's machine.
     let keys1 = KeyPair::generate().unwrap();
     let started1 = harness
         .client
@@ -717,10 +842,21 @@ fn check_lan_pairing(harness: &mut Harness) {
         assert_eq!(notices[0].0.code, derived1.code());
     }
 
-    let pending = harness.client.pending_pairs().unwrap();
+    // A loopback connection proves nothing: unsigned, it can neither read the
+    // pending codes nor decide.
+    for unsigned in [
+        harness.client.pending_pairs().map(drop),
+        harness.client.approve_pair(&started1.request_id).map(drop),
+        harness.client.deny_pair(&started1.request_id).map(drop),
+    ] {
+        let error = unsigned.unwrap_err();
+        assert!(error.to_string().contains("HTTP 401"), "{error}");
+    }
+    let local = harness.local();
+    let pending = local.pending_pairs().unwrap();
     assert_eq!(pending.requests.len(), 1);
     assert_eq!(pending.requests[0].code, derived1.code());
-    let approved1 = harness.client.approve_pair(&started1.request_id).unwrap();
+    let approved1 = local.approve_pair(&started1.request_id).unwrap();
     assert_eq!(approved1.client.name, "MacBook");
 
     let status1 = harness.client.pair_status(&started1.request_id).unwrap();
@@ -828,7 +964,7 @@ fn check_lan_pairing(harness: &mut Harness) {
             .status,
         PairStatus::Denied
     );
-    assert!(harness.client.approve_pair(&started3.request_id).is_err());
+    assert!(local.approve_pair(&started3.request_id).is_err());
 
     // 4. Pair fourth client and let it expire after 2 minutes (120,000 ms).
     harness.clock.at(harness.clock.now());
@@ -846,7 +982,7 @@ fn check_lan_pairing(harness: &mut Harness) {
             .status,
         PairStatus::Expired
     );
-    assert!(harness.client.approve_pair(&started4.request_id).is_err());
+    assert!(local.approve_pair(&started4.request_id).is_err());
     harness.clock.follow_system_time();
 
     // 5. List clients and revoke client1; client2 still works, client1 is rejected.
@@ -944,7 +1080,7 @@ fn legacy_shared_key_migrates_and_signed_requests_keep_working() {
             signed_body.as_bytes(),
         )
         .unwrap();
-        format!("POST /v1/power/cancel HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\nx-barge-timestamp: {ts}\r\nx-barge-nonce: {nonce}\r\nx-barge-signature: {sig}\r\n\r\n{body}", body.len())
+        format!("POST /v1/power/cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nx-barge-timestamp: {ts}\r\nx-barge-nonce: {nonce}\r\nx-barge-signature: {sig}\r\n\r\n{body}", body.len())
     };
     let raw = |request: &str| {
         let mut stream = TcpStream::connect(address).unwrap();
@@ -970,7 +1106,8 @@ fn legacy_shared_key_migrates_and_signed_requests_keep_working() {
     assert!(raw(&signed.replacen("/v1/power/cancel", "/v1/power", 1)).contains(" 401 "));
     assert!(raw(&signed.replacen("POST", "GET", 1)).contains(" 401 "));
     assert!(
-        raw("GET /v1/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").contains(" 401 ")
+        raw("GET /v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .contains(" 401 ")
     );
 
     // Local `barged clients list` and `barged clients remove` work and immediately
@@ -999,7 +1136,7 @@ fn legacy_shared_key_migrates_and_signed_requests_keep_working() {
 fn oversized_body_is_rejected() {
     let harness = Harness::new();
     let request =
-        "POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Length: 16385\r\nConnection: close\r\n\r\n";
+        "POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16385\r\nConnection: close\r\n\r\n";
     let (status, _) = harness.raw(request);
     assert_eq!(status, 413);
 }
@@ -1011,7 +1148,7 @@ fn stalled_body_times_out_and_the_next_client_is_served() {
     // stalled connection and its successor are queued in that order.
     assert_eq!(harness.state().power, PowerState::Awake);
     let mut slow = TcpStream::connect(harness.address).unwrap();
-    slow.write_all(b"POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
+    slow.write_all(b"POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
         .unwrap();
     let start = std::time::Instant::now();
     assert_eq!(harness.state().power, PowerState::Awake);
@@ -1037,7 +1174,7 @@ fn the_tailnet_listener_refuses_pairing_and_serves_a_paired_client_with_no_allow
     // Pairing is a LAN act: the tailnet listener refuses it outright.
     let (status, body) = raw_at(
         tailnet_address,
-        "POST /v1/pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST /v1/pair HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 400);
     assert!(body.contains("served only on the LAN address"), "{body}");
@@ -1054,7 +1191,7 @@ fn the_tailnet_listener_refuses_pairing_and_serves_a_paired_client_with_no_allow
             PairRole::Client,
         )
         .unwrap();
-    let approved = harness.client.approve_pair(&started.request_id).unwrap();
+    let approved = harness.local().approve_pair(&started.request_id).unwrap();
 
     // Its signed requests work on the tailnet, though the tailnet allowlist is
     // empty: the paired client is the credential. The state names the node.
@@ -1142,7 +1279,7 @@ fn lan_keeps_serving_while_tailscale_is_down_and_the_tailnet_listener_comes_up_l
     // half answers all the same.
     thread::sleep(Duration::from_millis(30));
     assert_eq!(harness.daemon.tailnet_address(), None);
-    assert!(harness.client.pending_pairs().unwrap().requests.is_empty());
+    assert!(harness.local().pending_pairs().unwrap().requests.is_empty());
 
     // Tailscale comes up with an IPv4 address; the listener follows.
     tailnet.up(TailnetSelf {
@@ -1259,7 +1396,7 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
     let pending_result = client.power(PowerActionKind::Sleep, 15).unwrap();
     let (status, pre_load_body) = raw_at(
         addr,
-        "GET /v1/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /v1/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 200);
     let frozen: PreLoadState = serde_json::from_str(&pre_load_body).unwrap();
@@ -1624,7 +1761,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
 
     let (status, body) = raw_at(
         addr,
-        "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /v1/state?load=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 200);
     let current: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1701,7 +1838,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
         raw_at(
             addr,
             &format!(
-                "POST /v1/presence/allow HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /v1/presence/allow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -1717,7 +1854,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
 
     let (status, body) = raw_at(
         addr,
-        "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /v1/state?load=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(status, 200);
     let legacy: Pre196State = serde_json::from_str(&body).unwrap();
@@ -1738,7 +1875,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
     let assert_automatic = || {
         let (status, body) = raw_at(
             addr,
-            "GET /v1/state?load=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            "GET /v1/state?load=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(status, 200);
         let state: serde_json::Value = serde_json::from_str(&body).unwrap();

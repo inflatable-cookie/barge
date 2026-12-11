@@ -72,12 +72,19 @@ ports such as 9777; on other distributions, open the port, for example with
 New clients pair one at a time without printing a key on the server: start
 pairing on the client (for example `barge machine pair pc`), check that the
 six-digit code matches, and approve it either from the desktop notification on
-the PC, the Decky plugin on localhost, another already-paired client, or in a
+the PC, the Decky plugin on the PC, another already-paired client, or in a
 terminal with:
 
 ```sh
 ~/.local/bin/barged pair --approve --config ~/.config/barged/config.json
 ```
+
+Approving on the PC goes through the
+[control socket](knowledge/machines.md#control-socket), which only the daemon's
+account (and, on a managed host, the configured owner) can use. `barged` also
+refuses a request whose `Host` is not one of the PC's names or addresses; if a
+client dials another name, such as a router DNS entry on a different suffix,
+add `"hosts": ["pc.example.internal"]` to the config.
 
 To inspect or revoke paired clients locally on the PC:
 
@@ -299,6 +306,29 @@ tmpfiles, sudoers) still need the owner's password.
   desktop. See
   [keeping awake](knowledge/machines.md#remote-runs) for the conditions.
 
+##### Pairing approval for the desktop owner
+
+`sudo -Hu barge … barged pair --approve` works as installed. For the desktop
+account to approve without `sudo` (the Decky plugin does), give it the control
+socket. Add the owner to group `barge` (log out and back in), make the
+directory, and let the unit write there:
+
+```sh
+sudo usermod -aG barge "$USER"
+echo 'd /run/barge-control 0750 barge barge -' |
+  sudo tee /etc/tmpfiles.d/barge-control.conf >/dev/null
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/barge-control.conf
+printf '[Service]\nReadWritePaths=/run/barge-control\n' |
+  sudo -u barge tee "$service_home/.config/systemd/user/barged.service.d/control.conf" >/dev/null
+```
+
+Add this to `barged`'s config, with the desktop account's name, then reload and
+restart the unit:
+
+```json
+"control": {"socket": "/run/barge-control/control.sock", "owner": "alice"}
+```
+
 ##### Desktop presence on managed Linux
 
 Because `barged` runs as `barge` and cannot read the desktop user's session bus,
@@ -415,6 +445,18 @@ sudo tail /var/lib/barge/barged.log
 
 Pair by address and approve on the target with
 `sudo -Hu barge /usr/local/bin/barged pair --approve --config /var/lib/barge/.config/barged/config.json`.
+
+For the desktop account to approve without `sudo`, create the shared `barge`
+group ([presence](#desktop-presence-on-managed-macos), step 1), make the socket
+directory, add the `control` block to the config and restart the daemon:
+
+```sh
+sudo install -d -m 0750 -o barge -g barge "/Library/Application Support/barge/control"
+```
+
+```json
+"control": {"socket": "/Library/Application Support/barge/control/control.sock", "owner": "alice"}
+```
 Use the [operator's wake setup](knowledge/machines.md#wake-commands).
 macOS reports `power_supported: false` in opt-in state.
 

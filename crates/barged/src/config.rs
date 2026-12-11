@@ -16,7 +16,7 @@
 //! interface.
 
 use std::collections::BTreeMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -86,6 +86,13 @@ pub struct Config {
     /// The tailnet listener of the combined shape.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
+    /// Extra names this machine answers to, beyond its host name, local
+    /// suffixes and tailnet name. A request naming any other `Host` is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// The local control socket where a pairing is approved on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ControlConfig>,
     /// Opaque labels advertised in opt-in machine state and run results.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -101,6 +108,29 @@ pub struct Config {
     /// Directory of the loaded config file (not serialized).
     #[serde(skip)]
     config_dir: Option<PathBuf>,
+}
+
+/// The local control socket (`control` block in `config.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlConfig {
+    /// Where the socket goes; defaults to `control.sock` in the state
+    /// directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// The desktop account that may approve besides the daemon's own, on a
+    /// managed host. Needs `socket` in a directory that account can reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// The control socket the daemon serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ControlSettings {
+    pub(crate) socket: PathBuf,
+    pub(crate) owner: Option<u32>,
+    /// Whether the config asked for it, so failing to serve it stops startup.
+    pub(crate) configured: bool,
 }
 
 /// Configuration for reading desktop user presence files (`presence` block in
@@ -423,6 +453,23 @@ impl Config {
             }
         }
         self.runs.validate_mode()?;
+        if self.hosts.iter().any(|host| host.trim().is_empty()) {
+            return Err(Error::new("hosts entries must not be empty"));
+        }
+        if let Some(control) = &self.control {
+            if control.owner.is_some() && control.socket.is_none() {
+                return Err(Error::new(
+                    "control.owner needs control.socket, in a directory that account can reach",
+                ));
+            }
+            if control
+                .socket
+                .as_deref()
+                .is_some_and(|socket| !expand_tilde(socket).is_absolute())
+            {
+                return Err(Error::new("control.socket must be an absolute path"));
+            }
+        }
         if self.power.keep_awake_after_s > MAX_KEEP_AWAKE_AFTER_S {
             return Err(Error::new(format!(
                 "power.keep_awake_after_s must be 0-{MAX_KEEP_AWAKE_AFTER_S} seconds"
@@ -494,6 +541,10 @@ impl Config {
         }
         let state = self.resolved_state_dir();
         let mut protected = vec![state.clone()];
+        let control = self.control_socket();
+        if let Some(dir) = control.parent() {
+            protected.push(dir.to_path_buf());
+        }
         if let Some(dir) = &self.config_dir {
             protected.push(dir.clone());
         }
@@ -542,7 +593,7 @@ impl Config {
                     .any(|p| canonical.starts_with(p) || p.starts_with(&canonical))
             {
                 return Err(Error::new(format!(
-                    "runs.mounts path {} overlaps protected config, state or run volume base",
+                    "runs.mounts path {} overlaps protected config, state, control socket or run volume base",
                     path.display()
                 )));
             }
@@ -589,6 +640,30 @@ impl Config {
         self.key_file.as_deref().map(expand_tilde)
     }
 
+    /// Where the local control socket is.
+    pub fn control_socket(&self) -> PathBuf {
+        match self.control.as_ref().and_then(|c| c.socket.as_deref()) {
+            Some(socket) => expand_tilde(socket),
+            None => self
+                .resolved_state_dir()
+                .join(barge_machine::CONTROL_SOCKET_NAME),
+        }
+    }
+
+    pub(crate) fn control_settings(&self) -> Result<ControlSettings> {
+        let owner = self
+            .control
+            .as_ref()
+            .and_then(|control| control.owner.as_deref())
+            .map(user_id)
+            .transpose()?;
+        Ok(ControlSettings {
+            socket: self.control_socket(),
+            owner,
+            configured: self.control.is_some(),
+        })
+    }
+
     /// The directory where `barged` persists `machine-id` and `clients.json`.
     pub fn resolved_state_dir(&self) -> PathBuf {
         if let Some(dir) = self.state_dir.as_deref() {
@@ -625,7 +700,12 @@ impl Config {
         {
             return name.to_string();
         }
-        system_hostname().unwrap_or_else(|| "barged".to_string())
+        os_hostname()
+            .and_then(|name| {
+                let short = name.split('.').next().unwrap_or_default().trim();
+                (!short.is_empty()).then(|| short.to_string())
+            })
+            .unwrap_or_else(|| "barged".to_string())
     }
 
     /// The tailnet allowlist this config declares.
@@ -725,7 +805,37 @@ fn expand_tilde(path: &Path) -> PathBuf {
     }
 }
 
-fn system_hostname() -> Option<String> {
+/// The user id of a configured account.
+fn user_id(name: &str) -> Result<u32> {
+    let unknown = || {
+        Error::new(format!(
+            "control.owner {name:?} is not a user on this machine"
+        ))
+    };
+    let account = CString::new(name).map_err(|_| unknown())?;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `account` is NUL-terminated, and `entry`, `buffer` (of the length
+    // passed) and `found` are live and writable for the call.
+    let status = unsafe {
+        libc::getpwnam_r(
+            account.as_ptr(),
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return Err(unknown());
+    }
+    // SAFETY: a non-null result means `getpwnam_r` filled `entry`.
+    Ok(unsafe { entry.assume_init() }.pw_uid)
+}
+
+/// This machine's host name as the OS reports it.
+pub(crate) fn os_hostname() -> Option<String> {
     let mut buf = [0 as libc::c_char; 256];
     // SAFETY: `buf` is a live, writable buffer of `buf.len()` bytes.
     if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } != 0 {
@@ -737,12 +847,7 @@ fn system_hostname() -> Option<String> {
         .to_string_lossy()
         .trim()
         .to_string();
-    let short = name.split('.').next().unwrap_or("").trim().to_string();
-    if short.is_empty() {
-        None
-    } else {
-        Some(short)
-    }
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
@@ -752,6 +857,43 @@ mod tests {
 
     fn document(listen: &str, nodes: &str) -> Vec<u8> {
         format!(r#"{{"listen":"{listen}","allowed_nodes":{nodes}}}"#).into_bytes()
+    }
+
+    #[test]
+    fn a_control_owner_needs_a_socket_it_can_reach_and_runs_never_see_it() {
+        let parse = |control: &str| {
+            Config::parse(
+                format!(r#"{{"listen":"127.0.0.1:0","mode":"lan","control":{control}}}"#)
+                    .as_bytes(),
+            )
+        };
+        assert!(parse(r#"{"owner":"root"}"#).is_err());
+        assert!(parse(r#"{"socket":"relative.sock"}"#).is_err());
+        let unknown = parse(r#"{"owner":"no-such-barge-user","socket":"/run/c/c.sock"}"#)
+            .unwrap()
+            .control_settings()
+            .unwrap_err();
+        assert!(unknown.message().contains("not a user"), "{unknown}");
+        let owned = parse(r#"{"owner":"root","socket":"/run/c/c.sock"}"#)
+            .unwrap()
+            .control_settings()
+            .unwrap();
+        assert_eq!(owned.owner, Some(0));
+        assert!(owned.configured);
+
+        let temp = barge::testing::TempDir::new("barged-control-mount").unwrap();
+        let dir = temp.folder("control").unwrap();
+        let mounted = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}},"runs":{{"mounts":[{{"path":{}}}]}}}}"#,
+                serde_json::to_string(&temp.child("state")).unwrap(),
+                serde_json::to_string(&dir.join("c.sock")).unwrap(),
+                serde_json::to_string(&dir).unwrap(),
+            )
+            .as_bytes(),
+        )
+        .unwrap_err();
+        assert!(mounted.message().contains("overlaps"), "{mounted}");
     }
 
     #[test]

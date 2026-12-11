@@ -29,8 +29,8 @@ pub mod state;
 pub mod tailnet;
 
 pub use config::{
-    AuthMode, Config, PowerConfig, PresenceConfig, RunsConfig, Serving, TailnetListen,
-    TailscaleConfig, DEFAULT_IDLE_SUSPEND_AFTER_S, DEFAULT_KEEP_AWAKE_AFTER_S,
+    AuthMode, Config, ControlConfig, PowerConfig, PresenceConfig, RunsConfig, Serving,
+    TailnetListen, TailscaleConfig, DEFAULT_IDLE_SUSPEND_AFTER_S, DEFAULT_KEEP_AWAKE_AFTER_S,
     DEFAULT_PRESENCE_MAX_AGE_S, DEFAULT_RUN_LOG_RETENTION_S, MAX_IDLE_SUSPEND_AFTER_S,
     MAX_KEEP_AWAKE_AFTER_S,
 };

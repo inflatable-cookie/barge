@@ -18,6 +18,8 @@ mod service_forward;
 mod state;
 mod wol;
 pub use barge::run::UserActivitySource;
+#[cfg(unix)]
+pub use daemon::{default_control_socket, CONTROL_SOCKET_NAME};
 pub use daemon::{request_power, AssumeYes, Confirmation, DaemonClient};
 pub use discover::{
     backfill, browse_at, follow_addresses, match_registered_with, Backfilled, DiscoveredMachine,

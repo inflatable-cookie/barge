@@ -49,6 +49,23 @@ impl TempDir {
         self.path.join(name)
     }
 
+    /// A short alias for this directory, for Unix socket names, which have
+    /// about a hundred bytes however deep `$TMPDIR` is.
+    #[cfg(unix)]
+    pub fn short_alias(&self) -> io::Result<ShortAlias> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = PathBuf::from(format!(
+            "/tmp/barge-{}-{nanos}-{unique}",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&self.path, &path)?;
+        Ok(ShortAlias { path })
+    }
+
     /// A path inside the directory, created as a folder.
     pub fn folder(&self, name: &str) -> io::Result<PathBuf> {
         let path = self.child(name);
@@ -60,6 +77,28 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A symlink in `/tmp` to a [`TempDir`], removed when it is dropped.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct ShortAlias {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ShortAlias {
+    /// A path inside the aliased directory.
+    pub fn child(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortAlias {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

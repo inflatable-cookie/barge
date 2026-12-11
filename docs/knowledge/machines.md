@@ -210,6 +210,8 @@ serves and who may call on it:
   `400`.
 - **Client management** (`/v1/clients`) is also LAN only. An authenticated
   paired client gets `400` on the tailnet.
+- **Browsers** are refused on both surfaces ([protocol and
+  trust](#protocol-and-trust)).
 - **On the LAN,** a caller is a paired client whose HMAC signature checks out.
 - **On the tailnet,** a request is accepted when it carries a paired client's
   signature, with the same credentials as on the LAN and no allowlist entry
@@ -247,6 +249,18 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
 
 ## Protocol and trust
 
+- **A loopback address proves nothing.** Run containers share the host network
+  and every local account can dial it, so an unsigned loopback request is
+  treated like one from the LAN. Local approval uses the
+  [control socket](#control-socket).
+- **No browsers.** Every request over TCP is checked before it is routed: one
+  carrying an `Origin` header, or a `Host` that is not this machine's, is
+  refused `403`. This stops cross-site posts and DNS rebinding. A `Host` may be
+  a loopback address, `localhost`, the listen or tailnet address, an address on
+  one of the machine's interfaces, its config `name`, its host name or tailnet
+  name (alone or on `.local`, `.lan`, `.home`, `.home.arpa` or
+  `.localdomain`), or a name listed in the config's `hosts`. List there any
+  other DNS name or hosts-file alias a client dials.
 - LAN mode assigns each paired client its own 256-bit key (`clients.json`,
   owner-only). Requests carry `x-barge-client-id` alongside an HMAC of the
   method, path, timestamp, nonce and body digest; the daemon checks a
@@ -985,8 +999,9 @@ others. Any existing `key_file` shared key becomes the first entry of the list
    `status` is `approved` (which returns `client_id`), `denied` or `expired`.
 4. Someone approves or denies the request on a trusted surface after checking
    the codes match (`GET /v1/pair/pending`, `POST /v1/pair/<id>/approve`,
-   `POST /v1/pair/<id>/deny`), allowed for any signed paired client or callers
-   on localhost (`127.0.0.1` / `::1`).
+   `POST /v1/pair/<id>/deny`), allowed for a signed paired client over the LAN
+   listener, or for a local account over the [control socket](#control-socket).
+   Unsigned over TCP they are `401`, from loopback too.
 
 Where approval happens (Tom, 2026-11-20: a seamless experience needs a UI on
 the PC, not a terminal):
@@ -994,7 +1009,8 @@ the PC, not a terminal):
 - **On the PC, in Gaming Mode:** the Barge Decky plugin, installed on the PC
   as well as the Deck, shows "Steam Deck wants to pair" with the code, and
   Approve or Deny. The PC runs Decky Loader, so this reuses the plugin; on
-  the PC it talks to its own `barged` over localhost.
+  the PC it talks to its own `barged` over the
+  [control socket](#control-socket).
 - **On the PC, in Desktop Mode:** `barged` sends a desktop notification with
   the code and Approve and Deny actions, through the session's
   `org.freedesktop.Notifications` service (no-op when absent). It already runs
@@ -1003,9 +1019,10 @@ the PC, not a terminal):
   `barge machine approve <name> [request]` or `barge machine deny <name> [request]`.
   Omit the request ID to see pending requests and their verification codes.
   Check the code against the requesting client before entering its ID.
-- **On the daemon host**, `barged pair --approve` uses the loopback listener and
-  can approve the first client.
-
+- **On the daemon host**, `barged pair --approve` uses the control socket and
+  can approve the first client. So does `barge machine approve|deny` for an
+  unpaired record whose hostname is `localhost` or a loopback address, when
+  this account's `barged` has its socket at the default path.
 - `barge machine clients <name>` (`GET /v1/clients`) and the app's details
   dialog list a machine's paired clients and can revoke one (`barge machine
   revoke <name> <client>`, `DELETE /v1/clients/<id>`, or locally `barged
@@ -1015,6 +1032,33 @@ the PC, not a terminal):
   `"legacy"` when the header is omitted).
 - Out of scope: discovery across networks (Tailscale has its own names) and
   pairing over Tailscale, which already identifies callers through `whois`.
+
+#### Control socket
+
+A LAN `barged` serves a Unix socket, by default `control.sock` in its state
+directory, mode `0600`. It speaks the same HTTP and answers only
+`GET /v1/pair/pending`, `POST /v1/pair/<id>/approve` and
+`POST /v1/pair/<id>/deny`, without authentication headers. The daemon checks the
+connecting process's uid (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and
+admits its own account.
+
+A managed host also admits the desktop owner, with both set:
+
+```json
+"control": {"socket": "/run/barge-control/control.sock", "owner": "alice"}
+```
+
+The operator makes the directory mode `0750`, owned by the daemon account and
+its group, and adds the owner to that group; `barged` refuses a directory open
+to other accounts, and makes the socket `0660`. The directory's group is part of
+the gate: the packaged systemd user unit runs `barged` in a user namespace where
+another account's uid reads as `nobody`, so there the owner is admitted because
+only that group can reach the socket. Keep nobody else in it.
+
+Run containers don't see the socket: it isn't mounted, and `runs.mounts` may
+not overlap its directory. Native runs, without `runs.image`, execute as the
+daemon's own account and are inside its trust boundary: they can use the
+socket, and could already read and write `clients.json`.
 
 ### Rulings
 

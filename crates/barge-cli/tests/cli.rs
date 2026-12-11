@@ -14,6 +14,7 @@ use support::{
     stub_daemon_routes, Fixture, TEST_UUID,
 };
 
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1846,5 +1847,45 @@ fn scratch_defaults_and_skill_cli_round_trip_and_surface_in_status() {
     assert_eq!(
         fixture.run(&["skill", "install", "--check"]).status.code(),
         Some(1)
+    );
+}
+
+#[test]
+fn an_unpaired_record_for_this_machine_approves_on_the_control_socket() {
+    let fixture = Fixture::new();
+    fixture.temp.folder("s/barged").unwrap();
+    let alias = fixture.temp.short_alias().unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(alias.child("s/barged/control.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let body = r#"{"schema":"barge.pair-approved/1","request_id":"req-1","client":{"id":"cid","name":"Deck","paired_at_unix_ms":1}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    register_machine(&fixture, 9);
+
+    let approved = fixture
+        .barge(&["--json", "machine", "approve", "pc", "req-1"])
+        .env("XDG_STATE_HOME", alias.child("s"))
+        .output()
+        .unwrap();
+    assert!(approved.status.success(), "{}", stderr(&approved));
+    assert_eq!(parse_document(&approved)["data"]["decision"], "approved");
+    let request = server.join().unwrap();
+    assert!(
+        request.starts_with("POST /v1/pair/req-1/approve "),
+        "{request}"
     );
 }

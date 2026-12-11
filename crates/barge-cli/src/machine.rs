@@ -937,7 +937,7 @@ fn decide_pair<S: DatagramSender, B: MdnsBrowser>(
     };
     let registry = (env.discover)()?;
     let machine = find_machine(&registry, name)?;
-    let client = lan_client(&registry, &machine)?;
+    let client = approver(&registry, &machine)?;
     let request = match request {
         Some(id) => id,
         None => prompt_pair_request(&client, verb)?,
@@ -1254,6 +1254,30 @@ fn lan_client(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
             None => DaemonClient::for_lan_unauthenticated(machine),
         },
     )
+}
+
+/// Who decides a pairing. An unpaired record naming this machine goes to its
+/// own `barged` over the control socket; anything else signs as paired.
+fn approver(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
+    let unpaired = registry
+        .credentials(machine.name())
+        .map_err(machine_error)?
+        .is_none();
+    let this_machine = machine.hostname().eq_ignore_ascii_case("localhost")
+        || machine
+            .hostname()
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    #[cfg(unix)]
+    if unpaired && this_machine {
+        if let Some(socket) =
+            barge_machine::default_control_socket().filter(|socket| socket.exists())
+        {
+            return Ok(DaemonClient::control(socket));
+        }
+    }
+    lan_client(registry, machine)
 }
 
 /// Remember the route that reached a machine, so it is tried first next time.

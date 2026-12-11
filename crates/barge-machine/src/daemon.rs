@@ -15,8 +15,13 @@ use sha2::{Digest, Sha256};
 
 use ureq::Timeout;
 
+#[cfg(unix)]
+mod control;
 #[cfg(feature = "async")]
 mod tunnel;
+
+#[cfg(unix)]
+pub use control::{default_control_socket, CONTROL_SOCKET_NAME};
 
 use crate::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, Error, ErrorKind, Machine,
@@ -93,6 +98,8 @@ pub struct DaemonClient {
     base: String,
     client_id: Option<String>,
     key: Option<Vec<u8>>,
+    /// Set for the local control socket, which replaces HTTP over TCP.
+    socket: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -127,6 +134,7 @@ impl DaemonClient {
             base: base.into(),
             client_id: None,
             key: None,
+            socket: None,
         }
     }
 
@@ -350,13 +358,13 @@ impl DaemonClient {
         self.decode(status, &body, PAIR_STATUS_SCHEMA)
     }
 
-    /// `GET /v1/pair/pending` (signed or localhost).
+    /// `GET /v1/pair/pending` (signed, or on the control socket).
     pub fn pending_pairs(&self) -> Result<PendingPairList> {
         let (status, body) = self.get(PAIR_PENDING_PATH, true)?;
         self.decode(status, &body, PAIR_PENDING_SCHEMA)
     }
 
-    /// `POST /v1/pair/<request_id>/approve` (signed or localhost).
+    /// `POST /v1/pair/<request_id>/approve` (signed, or on the control socket).
     pub fn approve_pair(&self, request_id: &str) -> Result<PairApproved> {
         validate_path_segment(request_id, "request_id")?;
         let (status, body) = self.post(
@@ -367,7 +375,7 @@ impl DaemonClient {
         self.decode(status, &body, PAIR_APPROVED_SCHEMA)
     }
 
-    /// `POST /v1/pair/<request_id>/deny` (signed or localhost).
+    /// `POST /v1/pair/<request_id>/deny` (signed, or on the control socket).
     pub fn deny_pair(&self, request_id: &str) -> Result<PairDenied> {
         validate_path_segment(request_id, "request_id")?;
         let (status, body) = self.post(
@@ -628,6 +636,10 @@ impl DaemonClient {
     }
 
     fn get(&self, path: &str, sign: bool) -> Result<(u16, String)> {
+        #[cfg(unix)]
+        if let Some(socket) = &self.socket {
+            return self.exchange(socket, "GET", path, "");
+        }
         let mut request = self.ordinary_request(self.agent.get(&self.url(path)));
         if sign {
             request = self.apply_auth(request, "GET", path, b"")?;
@@ -642,6 +654,16 @@ impl DaemonClient {
     }
 
     fn post(&self, path: &str, document: &impl Serialize, sign: bool) -> Result<(u16, String)> {
+        #[cfg(unix)]
+        if let Some(socket) = &self.socket {
+            let body = serde_json::to_string(document).map_err(|error| {
+                Error::new(
+                    ErrorKind::UnknownState,
+                    format!("cannot encode request: {error}"),
+                )
+            })?;
+            return self.exchange(socket, "POST", path, &body);
+        }
         let request = self.ordinary_request(self.agent.post(&self.url(path)));
         self.send_post(request, path, document, sign)
     }
