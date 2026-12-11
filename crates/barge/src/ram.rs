@@ -274,32 +274,13 @@ impl Barge {
     }
 }
 
-/// A held RAM volume lock. Dropping it unlocks explicitly instead of merely
-/// closing the descriptor: closing alone keeps a `flock` while a forked child
-/// still has its copy of the descriptor open before exec, so a parallel
-/// test's spawn could keep the volume "busy" after this process let go.
-/// RAM locks are never handed to children (unlike [`Hold`](crate::Hold)),
-/// so releasing here cannot drop a live inheritance.
-#[derive(Debug)]
-pub(crate) struct RamLock {
-    file: Option<File>,
-}
-
-impl Drop for RamLock {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = file.unlock();
-        }
-    }
-}
-
 impl Volume {
     /// Serializes eject and first-use attachment with RAM area writes.
-    pub(crate) fn ram_lock(&self, mode: Mode) -> Result<Option<RamLock>> {
+    pub(crate) fn ram_lock(&self, mode: Mode) -> Result<Option<crate::os::LockHold>> {
         self.lock_ram(mode, mode == Mode::Shared)
     }
 
-    fn lock_ram(&self, mode: Mode, wait: bool) -> Result<Option<RamLock>> {
+    fn lock_ram(&self, mode: Mode, wait: bool) -> Result<Option<crate::os::LockHold>> {
         if self.spec().ram.is_none() {
             return Ok(None);
         }
@@ -327,7 +308,7 @@ impl Volume {
                 self.name()
             )));
         }
-        Ok(Some(RamLock { file: Some(file) }))
+        Ok(Some(crate::os::LockHold::new(file)))
     }
 
     pub(crate) fn ensure_ram_mounted(&self) -> Result<()> {

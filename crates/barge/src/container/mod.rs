@@ -4,7 +4,6 @@
 mod profiles;
 mod records;
 
-use std::fs::File;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -55,14 +54,15 @@ pub enum ContainerLeaseOutcome {
 }
 
 /// The reserved stack and, when requested, its shared advisory lock. Dropping
-/// this value releases the hold. The reservation persists until returned.
+/// this value releases the hold explicitly, so a fork-inherited descriptor
+/// cannot keep it past the drop. The reservation persists until returned.
 #[derive(Debug)]
 pub struct ContainerLease {
     state: StateDir,
     /// Boxed so returning a lease by value stays cheap: the record carries the
     /// kept unknown fields of a file a newer Barge may have written.
     record: Box<LeaseRecord>,
-    hold: Option<File>,
+    hold: Option<crate::os::LockHold>,
 }
 
 impl ContainerLease {

@@ -52,12 +52,22 @@ pub(crate) fn io_error(action: &str, path: &Path, source: &io::Error) -> Error {
 /// The held account state lock.
 ///
 /// The `lock` file is the one `barge::state` also takes, so registry writes and
-/// storage writes exclude each other. Closing the descriptor releases the lock,
-/// which is why there is no explicit unlock and no `Drop` body.
+/// storage writes exclude each other. Dropping unlocks explicitly instead of
+/// merely closing: a child another thread forked but has not execed yet keeps
+/// a copy of the descriptor open, and closing alone would keep this lock alive
+/// past its release. The lock is never handed to children, so releasing here
+/// cannot drop a live inheritance.
 #[derive(Debug)]
 pub(crate) struct StateLock {
     /// Held only for the lock its descriptor carries; never read.
     _file: File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = self._file.unlock();
+    }
 }
 
 impl StateLock {
@@ -65,11 +75,14 @@ impl StateLock {
         fs::create_dir_all(root)
             .map_err(|e| io_error("cannot create state directory", root, &e))?;
         let path = root.join("lock");
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_CLOEXEC);
+        }
+        let file = options
             .open(&path)
             .map_err(|e| io_error("cannot open account state lock", &path, &e))?;
         #[cfg(unix)]

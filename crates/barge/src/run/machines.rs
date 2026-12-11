@@ -2,7 +2,6 @@
 //! returning a slot.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -36,7 +35,9 @@ enum TryLease {
     NeedProbe(Vec<String>),
 }
 
-/// One reserved remote slot. Dropping the lease releases its cooperative hold.
+/// One reserved remote slot. Dropping the lease releases its cooperative
+/// hold explicitly, so a descriptor a fork inherited cannot keep the slot
+/// reserved past the drop.
 #[derive(Debug)]
 #[must_use]
 pub struct MachineLease {
@@ -45,7 +46,7 @@ pub struct MachineLease {
     slot: u32,
     platform: Platform,
     state_dir: PathBuf,
-    _hold: File,
+    _hold: crate::os::LockHold,
 }
 
 impl MachineLease {

@@ -1,6 +1,5 @@
 //! Local display availability and its single cooperative reservation.
 
-use std::fs::File;
 use std::time::{Duration, Instant};
 
 use super::machine_state::{self, LeaseRecord, MachineState, SlotRecord};
@@ -32,11 +31,13 @@ impl DisplayLock for DefaultDisplay {
 }
 
 /// A held host display reservation. Return its ID with `machine_return` after work stops.
+/// Dropping it releases the hold explicitly, so a fork-inherited descriptor
+/// cannot keep the host display reserved past the drop.
 #[derive(Debug)]
 #[must_use]
 pub struct DisplayLease {
     pub(super) id: String,
-    pub(super) _hold: File,
+    pub(super) _hold: crate::os::LockHold,
 }
 impl DisplayLease {
     pub fn id(&self) -> &str {

@@ -431,7 +431,7 @@ fn ram_lock_release_is_not_kept_alive_by_a_duplicate_descriptor() {
     // A child that another thread spawns keeps a copy of every descriptor open
     // at its fork until it execs; a duplicate in this process is the same.
     let guard = fixture.ram.ram_lock(Mode::Shared).unwrap().unwrap();
-    let inherited = guard.file.as_ref().unwrap().try_clone().unwrap();
+    let inherited = guard.file().try_clone().unwrap();
     drop(guard);
     // Closing alone would keep the shared lock alive through `inherited`; the
     // guard unlocks explicitly, so an exclusive probe lands at once.

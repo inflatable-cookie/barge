@@ -1356,6 +1356,60 @@ mod tests {
         path
     }
 
+    /// Stage the static helper through a temporary name in the same
+    /// directory, then rename into place — the same shape production
+    /// `prepare_exec_helper` uses (it persists a `NamedTempFile` instead,
+    /// closing the returned file after the rename).
+    #[cfg(has_static_exec_helper)]
+    fn stage_static_helper(dir: &Path) -> PathBuf {
+        let helper = dir.join("exec-helper");
+        let staged = dir.join(".exec-helper.staged");
+        fs::write(&staged, STATIC_EXEC_HELPER).expect("write static helper");
+        let mut perms = fs::metadata(&staged).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&staged, perms).expect("chmod 755");
+        fs::rename(&staged, &helper).expect("rename static helper into place");
+        helper
+    }
+
+    /// Retry an exec that lost the race with a fork-inherited write
+    /// descriptor. A child another thread forked while this test was staging
+    /// the helper still holds a copy of the staging write descriptor until
+    /// it execs, and execve of a file open for writing fails ETXTBSY until
+    /// then. The copy clears at that child's exec, which in these tests is
+    /// milliseconds away; the bounded retry (100 attempts, 2 ms apart)
+    /// covers that ordinary fork-to-exec gap, but a child parked pre-exec
+    /// for longer would still fail. It narrows the race to a sub-second
+    /// window rather than eliminating it in principle.
+    #[cfg(has_static_exec_helper)]
+    fn retry_text_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        for attempt in 0..100 {
+            match run() {
+                Ok(value) => return Ok(value),
+                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && attempt + 1 < 100 => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the loop returns on every path")
+    }
+
+    #[cfg(has_static_exec_helper)]
+    fn helper_spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+        retry_text_busy(|| command.spawn())
+    }
+
+    #[cfg(has_static_exec_helper)]
+    fn helper_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+        retry_text_busy(|| command.status())
+    }
+
+    #[cfg(has_static_exec_helper)]
+    fn helper_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+        retry_text_busy(|| command.output())
+    }
+
     #[test]
     fn generic_podman_mounts_tools_read_only_by_default_and_fails_if_missing() {
         use barge::FakeOs;
@@ -1756,19 +1810,18 @@ mod tests {
         let temp = barge::testing::TempDir::new("barged-helper-env").expect("temp dir");
         let status = temp.child("status");
         let values = BTreeMap::from([("PAYLOAD".to_string(), " first\nsecond\r".to_string())]);
-        let helper = temp.child("exec-helper");
-        fs::write(&helper, STATIC_EXEC_HELPER).unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(helper)
-            .arg(EXEC_WAIT_SUBCOMMAND)
-            .arg(&status)
-            .args(["--read-env", "--", "/bin/sh", "-c",
-                r#"if IFS= read -r unused; then exit 20; fi; printf '%s/%s' "$PAYLOAD" "$IMAGE_VAR""#])
-            .env("PAYLOAD", "image default")
-            .env("IMAGE_VAR", "kept")
-            .stdin(stage_helper_env(&values).unwrap())
-            .output()
-            .unwrap();
+        let helper = stage_static_helper(temp.path());
+        let output = helper_output(
+            Command::new(&helper)
+                .arg(EXEC_WAIT_SUBCOMMAND)
+                .arg(&status)
+                .args(["--read-env", "--", "/bin/sh", "-c",
+                    r#"if IFS= read -r unused; then exit 20; fi; printf '%s/%s' "$PAYLOAD" "$IMAGE_VAR""#])
+                .env("PAYLOAD", "image default")
+                .env("IMAGE_VAR", "kept")
+                .stdin(stage_helper_env(&values).unwrap()),
+        )
+        .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b" first\nsecond\r/kept");
         assert_eq!(fs::read_to_string(status).unwrap(), "exit 0\n");
@@ -1780,30 +1833,27 @@ mod tests {
         use std::io::{BufRead, BufReader};
 
         let temp = barge::testing::TempDir::new("barged-static-helper-sig").expect("temp dir");
-        let helper = temp.child("exec-helper");
-        fs::write(&helper, STATIC_EXEC_HELPER).expect("write static helper");
-        let mut perms = fs::metadata(&helper).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&helper, perms).expect("chmod 755");
+        let helper = stage_static_helper(temp.path());
 
         let status_path = temp.child("status");
         let trap_out = temp.child("sigterm-seen");
-        let mut child = Command::new(&helper)
-            .args([
-                EXEC_WAIT_SUBCOMMAND,
-                status_path.to_str().expect("utf8 status"),
-                "--",
-                "/bin/sh",
-                "-c",
-                &format!(
-                    "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
-                    trap_out.display()
-                ),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn static helper");
+        let mut child = helper_spawn(
+            Command::new(&helper)
+                .args([
+                    EXEC_WAIT_SUBCOMMAND,
+                    status_path.to_str().expect("utf8 status"),
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    &format!(
+                        "trap 'echo got-sigterm > \"{}\"; exit 0' TERM; echo ready; while true; do sleep 0.05; done",
+                        trap_out.display()
+                    ),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .expect("spawn static helper");
 
         let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
         let mut line = String::new();
@@ -1823,32 +1873,28 @@ mod tests {
 
         // Also verify exit 143 vs SIGTERM distinction directly in the static helper.
         let status_143 = temp.child("status-143");
-        let out_143 = Command::new(&helper)
-            .args([
-                EXEC_WAIT_SUBCOMMAND,
-                status_143.to_str().expect("utf8 status"),
-                "--",
-                "/bin/sh",
-                "-c",
-                "exit 143",
-            ])
-            .status()
-            .expect("run exit 143");
+        let out_143 = helper_status(Command::new(&helper).args([
+            EXEC_WAIT_SUBCOMMAND,
+            status_143.to_str().expect("utf8 status"),
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 143",
+        ]))
+        .expect("run exit 143");
         assert_eq!(out_143.code(), Some(143));
         assert_eq!(fs::read_to_string(&status_143).unwrap().trim(), "exit 143");
 
         let status_sig = temp.child("status-sig");
-        let out_sig = Command::new(&helper)
-            .args([
-                EXEC_WAIT_SUBCOMMAND,
-                status_sig.to_str().expect("utf8 status"),
-                "--",
-                "/bin/sh",
-                "-c",
-                "kill -TERM $$",
-            ])
-            .status()
-            .expect("run sigterm");
+        let out_sig = helper_status(Command::new(&helper).args([
+            EXEC_WAIT_SUBCOMMAND,
+            status_sig.to_str().expect("utf8 status"),
+            "--",
+            "/bin/sh",
+            "-c",
+            "kill -TERM $$",
+        ]))
+        .expect("run sigterm");
         assert_eq!(out_sig.code(), Some(143));
         assert_eq!(fs::read_to_string(&status_sig).unwrap().trim(), "signal 15");
 
@@ -1886,7 +1932,7 @@ mod tests {
             });
         }
         let race_start = Instant::now();
-        let race_status = race_cmd.status().expect("run startup-race helper");
+        let race_status = helper_status(&mut race_cmd).expect("run startup-race helper");
         assert!(
             race_start.elapsed() < Duration::from_secs(5),
             "pending startup SIGTERM was lost (took {:?})",
@@ -2359,11 +2405,7 @@ exit 1
         use zeroize::Zeroizing;
 
         let temp = barge::testing::TempDir::new("barged-static-git-cred").expect("temp dir");
-        let helper = temp.child("exec-helper");
-        fs::write(&helper, STATIC_EXEC_HELPER).expect("write static helper");
-        let mut perms = fs::metadata(&helper).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&helper, perms).expect("chmod 755");
+        let helper = stage_static_helper(temp.path());
 
         let build_root = temp.folder("build").expect("build dir");
         let sentinel = "ghp_STATIC_HELPER_SECRET_777";
@@ -2388,17 +2430,18 @@ exit 1
         .expect("start cred server");
         let sock_path = phase_secrets.cred_socket().expect("cred socket");
 
-        let mut get_ok = Command::new(&helper)
-            .args([
-                GIT_CREDENTIAL_SUBCOMMAND,
-                sock_path.to_str().expect("utf8 sock"),
-                "get",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn static helper get");
+        let mut get_ok = helper_spawn(
+            Command::new(&helper)
+                .args([
+                    GIT_CREDENTIAL_SUBCOMMAND,
+                    sock_path.to_str().expect("utf8 sock"),
+                    "get",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("spawn static helper get");
         get_ok
             .stdin
             .as_mut()
@@ -2412,17 +2455,18 @@ exit 1
             format!("username=x-access-token\npassword={sentinel}\n")
         );
 
-        let mut get_denied = Command::new(&helper)
-            .args([
-                GIT_CREDENTIAL_SUBCOMMAND,
-                sock_path.to_str().expect("utf8 sock"),
-                "get",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn static helper denied");
+        let mut get_denied = helper_spawn(
+            Command::new(&helper)
+                .args([
+                    GIT_CREDENTIAL_SUBCOMMAND,
+                    sock_path.to_str().expect("utf8 sock"),
+                    "get",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("spawn static helper denied");
         get_denied
             .stdin
             .as_mut()
@@ -2433,16 +2477,17 @@ exit 1
         assert!(out_denied.status.success());
         assert_eq!(String::from_utf8_lossy(&out_denied.stdout), "quit=1\n");
 
-        let store_status = Command::new(&helper)
-            .args([
-                GIT_CREDENTIAL_SUBCOMMAND,
-                sock_path.to_str().expect("utf8 sock"),
-                "store",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .status()
-            .expect("spawn static helper store");
+        let store_status = helper_status(
+            Command::new(&helper)
+                .args([
+                    GIT_CREDENTIAL_SUBCOMMAND,
+                    sock_path.to_str().expect("utf8 sock"),
+                    "store",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
+        )
+        .expect("spawn static helper store");
         assert!(store_status.success());
     }
 

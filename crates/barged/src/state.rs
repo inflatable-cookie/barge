@@ -327,14 +327,29 @@ struct StateLock {
     _file: File,
 }
 
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // Unlock explicitly instead of merely closing: a child another thread
+        // forked but has not execed yet keeps a copy of the descriptor open,
+        // and closing alone would keep this lock alive past its release. The
+        // lock is never handed to children, so this cannot drop a live
+        // inheritance.
+        #[cfg(unix)]
+        let _ = self._file.unlock();
+    }
+}
+
 impl StateLock {
     fn acquire(dir: &Path) -> Result<Self> {
         let path = dir.join("state.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_CLOEXEC);
+        }
+        let file = options
             .open(&path)
             .map_err(|e| Error::new(format!("cannot open state lock {}: {e}", path.display())))?;
         #[cfg(unix)]

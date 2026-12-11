@@ -590,6 +590,12 @@ pub(crate) fn kill_process_group(child: &mut std::process::Child) {
 }
 
 /// Open a persistent lock file without truncating it.
+///
+/// The descriptor is close-on-exec: a lock is never handed to a child
+/// process by inheritance (root [`Hold`](crate::Hold)s clear the flag
+/// explicitly when a consumer asks for that). Close-on-exec does not cover
+/// a child another thread forked but has not execed yet, which is why
+/// [`LockHold`] also unlocks explicitly on drop.
 pub(crate) fn open_lock(path: &Path, context: &str) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -597,9 +603,56 @@ pub(crate) fn open_lock(path: &Path, context: &str) -> Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| Error::io(context, path, &e))
+}
+
+/// A held advisory lock on an open lock file.
+///
+/// Dropping it unlocks explicitly instead of merely closing the descriptor:
+/// closing alone keeps a `flock` while a forked child still has its copy of
+/// the descriptor open before exec, so a parallel thread's spawn could keep
+/// a released lease or lock "held" past its release. These locks are never
+/// handed to children (unlike root holds, which stay close-only so an
+/// inherited descriptor keeps the root held), so releasing here cannot drop
+/// a live inheritance.
+#[derive(Debug)]
+pub(crate) struct LockHold {
+    file: File,
+}
+
+impl LockHold {
+    pub(crate) fn new(file: File) -> Self {
+        Self { file }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Unlock without closing, retrying an interrupted call.
+    pub(crate) fn unlock(&self) -> std::io::Result<()> {
+        unlock_file(&self.file)
+    }
+}
+
+impl Drop for LockHold {
+    fn drop(&mut self) {
+        let _ = self.unlock();
+    }
+}
+
+/// Unlock `file` explicitly, retrying an interrupted call. A no-op when the
+/// descriptor holds no lock.
+pub(crate) fn unlock_file(file: &File) -> std::io::Result<()> {
+    loop {
+        match file.unlock() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Rename only if the destination is absent, without a check-then-rename race.

@@ -51,32 +51,22 @@ impl LeaseRecord {
         (&self.profile, &self.project)
     }
 
-    pub(super) fn take_hold(&self, state: &Path) -> Result<File> {
+    pub(super) fn take_hold(&self, state: &Path) -> Result<os::LockHold> {
         let dir = state.join(DIR);
         fs::create_dir_all(&dir).map_err(|error| Error::io("cannot create", &dir, &error))?;
         let path = hold_path(state, &self.id);
         let file = os::open_lock(&path, "cannot open the container hold")?;
         os::flock(&file, Mode::Shared, true)?;
-        Ok(file)
+        Ok(os::LockHold::new(file))
     }
 
-    pub(super) fn release_hold(&self, state: &Path, file: &File) -> Result<()> {
+    pub(super) fn release_hold(&self, state: &Path, hold: &os::LockHold) -> Result<()> {
         // Unlock the shared file description even if a concurrent fork still
         // has its copy of the descriptor open before exec.
-        loop {
-            match file.unlock() {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    let path = hold_path(state, &self.id);
-                    return Err(Error::io(
-                        "cannot release the container hold",
-                        &path,
-                        &error,
-                    ));
-                }
-            }
-        }
+        hold.unlock().map_err(|error| {
+            let path = hold_path(state, &self.id);
+            Error::io("cannot release the container hold", &path, &error)
+        })
     }
 
     pub(super) fn is_held(&self, state: &Path) -> Result<bool> {
@@ -196,11 +186,36 @@ mod tests {
         };
         let record = LeaseRecord::new(&request, None).unwrap();
         let hold = record.take_hold(state.path()).unwrap();
-        let inherited = hold.try_clone().unwrap();
+        let inherited = hold.file().try_clone().unwrap();
         assert!(record.is_held(state.path()).unwrap());
         record.release_hold(state.path(), &hold).unwrap();
         drop(hold);
         assert!(!record.is_held(state.path()).unwrap());
+        drop(inherited);
+    }
+
+    #[test]
+    fn dropping_the_hold_releases_it_despite_a_duplicate_descriptor() {
+        let state = TempDir::new("container-drop").unwrap();
+        let request = ContainerLeaseRequest {
+            profile: "test-profile".to_owned(),
+            project: "test-project".to_owned(),
+            owner: ContainerOwner::Checkout(state.path().to_path_buf()),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        };
+        let record = LeaseRecord::new(&request, None).unwrap();
+        let hold = record.take_hold(state.path()).unwrap();
+        let inherited = hold.file().try_clone().unwrap();
+        assert!(record.is_held(state.path()).unwrap());
+        // No explicit release: dropping the lease's hold must unlock, or the
+        // duplicate (a forked child's pre-exec copy) keeps it held.
+        drop(hold);
+        assert!(
+            !record.is_held(state.path()).unwrap(),
+            "a duplicate descriptor kept the container hold after drop"
+        );
         drop(inherited);
     }
 }

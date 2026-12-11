@@ -1465,7 +1465,7 @@ fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result
         );
         if !owned {
             if matches!(&marker, MarkerRead::Missing) && name.starts_with(STRAGGLER_TRASH_PREFIX) {
-                if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+                if !tree.try_lock_exclusive()? {
                     continue;
                 }
                 if tree.holds_only(&[])? {
@@ -1481,7 +1481,7 @@ fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result
             }
             continue;
         }
-        if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+        if !tree.try_lock_exclusive()? {
             sweep.report.kept.push(SkippedRoot {
                 path,
                 reason: "another sweep is deleting it".to_string(),
@@ -1513,7 +1513,7 @@ fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result
             Err(error) => return Err(Error::io("cannot inspect", &payload_path, &error)),
         };
         if let Some(payload) = payload_tree.as_ref() {
-            if !crate::os::flock(payload.directory(), Mode::Exclusive, false)? {
+            if !payload.try_lock_exclusive()? {
                 sweep.report.kept.push(SkippedRoot {
                     path,
                     reason: "the straggler payload is held".to_string(),
@@ -1884,7 +1884,7 @@ fn delete_straggler(
             Err(_error) if !entry_path.exists() => return Ok(DeleteOutcome::Gone),
             Err(error) => return Err(error),
         };
-        if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+        if !tree.try_lock_exclusive()? {
             return Ok(DeleteOutcome::Kept("held".to_string()));
         }
         if let Some(area) = area {
@@ -1934,7 +1934,11 @@ fn delete_straggler(
         if !crate::os::flock(&file, Mode::Exclusive, false)? {
             return Ok(DeleteOutcome::Kept("held".to_string()));
         }
+        // Dropping the guard below unlocks explicitly, so a descriptor a
+        // fork inherited cannot keep this file held past the deletion.
+        let file = crate::os::LockHold::new(file);
         let bytes = file
+            .file()
             .metadata()
             .map(|meta| {
                 use std::os::unix::fs::MetadataExt;
@@ -2072,7 +2076,7 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
             return Ok(Some("a Barge root marker protects the folder".to_string()));
         }
         let tree = Tree::open(entry_path)?;
-        if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+        if !tree.try_lock_exclusive()? {
             return Ok(Some("held".to_string()));
         }
     } else if metadata.is_file() {
