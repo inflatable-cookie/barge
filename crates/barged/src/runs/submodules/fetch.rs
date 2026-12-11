@@ -174,6 +174,7 @@ fn run_bounded_fetch(
         if key == "GIT_CONFIG_COUNT"
             || key.starts_with("GIT_CONFIG_KEY_")
             || key.starts_with("GIT_CONFIG_VALUE_")
+            || key == "SSH_AUTH_SOCK"
         {
             cmd.env(key, value);
         }
@@ -324,4 +325,77 @@ fn dir_apparent_bytes(root: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use barge::testing::TempDir;
+
+    use super::*;
+    use crate::power::SystemClock;
+
+    #[test]
+    fn run_bounded_fetch_forwards_ssh_auth_sock_and_git_config_from_git_env() {
+        let temp = TempDir::new("barged-sub-fetch-env").unwrap();
+        let bin = temp.folder("bin").unwrap();
+        let mirror = temp.folder("mirror.git").unwrap();
+        let objects_dir = mirror.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let log_path = temp.child("git-env.log");
+        let fake_git = bin.join("git");
+        fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nprintf 'SSH_AUTH_SOCK=%s\\nGIT_CONFIG_COUNT=%s\\nHOME=%s\\nUNRELATED=%s\\n' \"${{SSH_AUTH_SOCK-}}\" \"${{GIT_CONFIG_COUNT-}}\" \"${{HOME-}}\" \"${{UNRELATED_SECRET-}}\" > \"{}\"\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host = HostEnv {
+            home: temp.child("owner-home"),
+            path: format!("{}:/usr/bin:/bin", bin.display()),
+            user: "owner".to_string(),
+            transient_units: false,
+        };
+        let git_env = BTreeMap::from([
+            (
+                "SSH_AUTH_SOCK".to_string(),
+                "/tmp/owner-agent.sock".to_string(),
+            ),
+            ("GIT_CONFIG_COUNT".to_string(), "0".to_string()),
+            ("UNRELATED_SECRET".to_string(), "must-not-leak".to_string()),
+        ]);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let redactor = SecretRedactor::from_secrets(&[]);
+        let clock = SystemClock;
+        let ctx = FetchContext {
+            host: &host,
+            mirror: &mirror,
+            git_env: &git_env,
+            objects_dir: &objects_dir,
+            before_bytes: 0,
+            budget: RunBudget::start(&clock, Duration::from_secs(5)),
+            cancelled: &cancelled,
+            sub_path: "vendor/priv",
+            safe_url: "ssh://git@github.com/org/priv.git",
+            redactor: &redactor,
+        };
+
+        assert!(run_bounded_fetch(&ctx, &["fetch"], 1024).is_ok());
+        let recorded = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            recorded.contains("SSH_AUTH_SOCK=/tmp/owner-agent.sock"),
+            "{recorded}"
+        );
+        assert!(recorded.contains("GIT_CONFIG_COUNT=0"), "{recorded}");
+        assert!(
+            recorded.contains(&format!("HOME={}", host.home.display())),
+            "{recorded}"
+        );
+        assert!(recorded.contains("UNRELATED=\n"), "{recorded}");
+    }
 }

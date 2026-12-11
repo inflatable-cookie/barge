@@ -522,10 +522,25 @@ Install the daemon as the owner using the Linux user unit or the macOS
 LaunchAgent below. The owner sets up tools and credentials. Runs can use
 everything that account can access, including pairing and approving clients
 ([trust boundary](knowledge/machines.md#remote-runs)). Export tool paths in the
-shell's non-interactive login startup files. When using a session SSH agent,
-start the service with the owner's `SSH_AUTH_SOCK` in its environment. Restart
-the service after changing the service manager's environment. Set
-`runs.git_https_rewrite` to `false` to use SSH for Git dependencies.
+shell's non-interactive login startup files.
+
+In `workstation` mode, `runs.git_https_rewrite` defaults to `false`, so SSH Git
+URLs and the owner's `~/.ssh` config and keys are used directly instead of being
+rewritten to anonymous HTTPS (set `runs.git_https_rewrite: true` or
+`runs.git_https_rewrite_hosts` to opt back in; enabling `git_relay` in
+`run-targets.json` while leaving `runs.git_https_rewrite` unset still rewrites
+relay-enabled hosts during relay phases). For private SSH dependencies:
+
+- Keep the owner's SSH keys and `known_hosts` in `~/.ssh` (`ProtectHome=false`
+  in `runs.conf` below keeps `~/.ssh` readable).
+- When using a session SSH agent, start `barged` with `SSH_AUTH_SOCK` in its
+  environment (or export it in the shell's non-interactive login startup files),
+  and restart `barged` after updating the service manager's environment
+  (`PrivateTmp=false` in `runs.conf` keeps `/tmp` agent sockets reachable).
+- Ensure Cargo uses the `git` CLI so fetches honour `~/.ssh` and `SSH_AUTH_SOCK`:
+  `barged` sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` automatically for version 1
+  runs; for version 2 runs, set `CARGO_NET_GIT_FETCH_WITH_CLI=true` in the run
+  request, `runs.env`, or `[net] git-fetch-with-cli = true` in `~/.cargo/config.toml`.
 
 On Linux, use this workstation drop-in in
 `~/.config/systemd/user/barged.service.d/runs.conf` for the owner's writable
@@ -801,8 +816,10 @@ local Podman storage before restarting `barged`.
 the [on-demand Git credential relay](knowledge/runs.md#secrets-and-git-credential-relay)
 during the `prepare` phase by default, resolving credentials from the
 initiating machine's own `git credential fill` and sealing them to `barged`'s
-static X25519 key. Non-Git secrets are configured on the initiator in
-`secrets.json`.
+static X25519 key. On `workstation` machines, the relay is off by default and
+`runs.git_https_rewrite` defaults to `false`, so runs use the owner's own SSH
+keys and `SSH_AUTH_SOCK` directly. Non-Git secrets are configured on the
+initiator in `secrets.json`.
 
 **Migration from `runs.git_credentials`:** the former `runs.git_credentials`
 config block and token file on `barged` have been removed. Delete

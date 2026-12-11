@@ -103,7 +103,7 @@ impl LoginEnvironment {
         self.snapshot_with(mode, || capture_login(&self.shell, host))
     }
 
-    fn snapshot_with(
+    pub(super) fn snapshot_with(
         &self,
         mode: RunMode,
         capture: impl FnMut() -> Result<Variables>,

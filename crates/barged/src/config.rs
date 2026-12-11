@@ -254,11 +254,14 @@ pub struct RunsConfig {
     #[serde(default = "default_run_max_submodule_bytes")]
     pub max_submodule_bytes: u64,
     /// Rewrite SSH Git URLs for these hosts to anonymous HTTPS for run commands.
-    #[serde(default = "default_run_git_https_rewrite")]
-    pub git_https_rewrite: bool,
+    /// Absent defaults to `true` in `managed` mode and `false` in `workstation`
+    /// mode (unless `git_https_rewrite_hosts` is set explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_https_rewrite: Option<bool>,
     /// Git hosts rewritten when `git_https_rewrite` is enabled.
-    #[serde(default = "default_run_git_https_rewrite_hosts")]
-    pub git_https_rewrite_hosts: Vec<String>,
+    /// Absent defaults to `["github.com"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_https_rewrite_hosts: Option<Vec<String>>,
     /// Optional local podman image reference (for example
     /// `localhost/barge-run:fedora45`) for runs without a named profile.
     #[serde(default)]
@@ -288,11 +291,8 @@ impl Default for RunsConfig {
             outputs_max_bytes: DEFAULT_RUN_OUTPUTS_MAX_BYTES,
             max_seed_bytes: DEFAULT_RUN_MAX_SEED_BYTES,
             max_submodule_bytes: DEFAULT_RUN_MAX_SUBMODULE_BYTES,
-            git_https_rewrite: true,
-            git_https_rewrite_hosts: DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
-                .iter()
-                .map(|host| (*host).to_string())
-                .collect(),
+            git_https_rewrite: None,
+            git_https_rewrite_hosts: None,
             image: None,
             images: BTreeMap::new(),
             env: BTreeMap::new(),
@@ -315,17 +315,6 @@ fn default_run_max_seed_bytes() -> u64 {
 
 fn default_run_max_submodule_bytes() -> u64 {
     DEFAULT_RUN_MAX_SUBMODULE_BYTES
-}
-
-fn default_run_git_https_rewrite() -> bool {
-    true
-}
-
-fn default_run_git_https_rewrite_hosts() -> Vec<String> {
-    DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
-        .iter()
-        .map(|host| (*host).to_string())
-        .collect()
 }
 
 /// The tailnet half of a combined config.
@@ -760,6 +749,40 @@ pub fn fallback_state_dir() -> PathBuf {
 }
 
 impl RunsConfig {
+    /// Whether operator-configured SSH-to-HTTPS rewrites apply.
+    ///
+    /// Explicit `git_https_rewrite` always wins. When left unset,
+    /// `workstation` mode disables operator rewrites unless
+    /// `git_https_rewrite_hosts` is explicitly configured; `managed` mode
+    /// keeps rewrites on by default.
+    pub fn effective_git_https_rewrite(&self) -> bool {
+        match self.git_https_rewrite {
+            Some(enabled) => enabled,
+            None => {
+                self.git_https_rewrite_hosts.is_some() || self.mode != Some(RunMode::Workstation)
+            }
+        }
+    }
+
+    /// Whether relay-enabled hosts may be rewritten to HTTPS in relay phases.
+    ///
+    /// Explicit `git_https_rewrite: false` disables all rewrites, including
+    /// relay hosts; leaving it unset still lets a relay-enabled target rewrite
+    /// its relay hosts so the HTTPS relay works out of the box.
+    pub fn allows_relay_git_https_rewrite(&self) -> bool {
+        self.git_https_rewrite != Some(false)
+    }
+
+    /// Effective operator host list when `effective_git_https_rewrite` is true.
+    pub fn effective_git_https_rewrite_hosts(&self) -> Vec<String> {
+        self.git_https_rewrite_hosts.clone().unwrap_or_else(|| {
+            DEFAULT_RUN_GIT_HTTPS_REWRITE_HOSTS
+                .iter()
+                .map(|host| (*host).to_string())
+                .collect()
+        })
+    }
+
     pub(crate) fn validate_mode(&self) -> Result<()> {
         if self.mode == Some(RunMode::Unknown) {
             return Err(Error::new(
@@ -1065,8 +1088,13 @@ mod tests {
             config.runs.max_submodule_bytes,
             DEFAULT_RUN_MAX_SUBMODULE_BYTES
         );
-        assert!(config.runs.git_https_rewrite);
-        assert_eq!(config.runs.git_https_rewrite_hosts, ["github.com"]);
+        assert_eq!(config.runs.git_https_rewrite, None);
+        assert!(config.runs.effective_git_https_rewrite());
+        assert!(config.runs.allows_relay_git_https_rewrite());
+        assert_eq!(
+            config.runs.effective_git_https_rewrite_hosts(),
+            ["github.com"]
+        );
 
         let missing_volume =
             br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed"}}"#;
@@ -1207,8 +1235,52 @@ mod tests {
     fn git_https_rewrite_can_be_disabled_and_hosts_configured() {
         let bytes = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"git_https_rewrite":false,"git_https_rewrite_hosts":["github.example.com"]}}"#;
         let config = Config::parse(bytes).unwrap();
-        assert!(!config.runs.git_https_rewrite);
-        assert_eq!(config.runs.git_https_rewrite_hosts, ["github.example.com"]);
+        assert_eq!(config.runs.git_https_rewrite, Some(false));
+        assert!(!config.runs.effective_git_https_rewrite());
+        assert!(!config.runs.allows_relay_git_https_rewrite());
+        assert_eq!(
+            config.runs.effective_git_https_rewrite_hosts(),
+            ["github.example.com"]
+        );
+    }
+
+    #[test]
+    fn git_https_rewrite_defaults_by_run_mode_and_supports_explicit_opt_in() {
+        let managed = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds"}}"#;
+        let managed_cfg = Config::parse(managed).unwrap();
+        assert!(managed_cfg.runs.effective_git_https_rewrite());
+        assert!(managed_cfg.runs.allows_relay_git_https_rewrite());
+        assert_eq!(
+            managed_cfg.runs.effective_git_https_rewrite_hosts(),
+            ["github.com"]
+        );
+
+        let workstation_default = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"workstation","volume":"Builds"}}"#;
+        let ws_default = Config::parse(workstation_default).unwrap();
+        assert_eq!(ws_default.runs.git_https_rewrite, None);
+        assert!(!ws_default.runs.effective_git_https_rewrite());
+        assert!(ws_default.runs.allows_relay_git_https_rewrite());
+
+        let workstation_opt_in = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"workstation","volume":"Builds","git_https_rewrite":true}}"#;
+        let ws_opt_in = Config::parse(workstation_opt_in).unwrap();
+        assert!(ws_opt_in.runs.effective_git_https_rewrite());
+        assert_eq!(
+            ws_opt_in.runs.effective_git_https_rewrite_hosts(),
+            ["github.com"]
+        );
+
+        let workstation_hosts = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"workstation","volume":"Builds","git_https_rewrite_hosts":["git.corp.example"]}}"#;
+        let ws_hosts = Config::parse(workstation_hosts).unwrap();
+        assert!(ws_hosts.runs.effective_git_https_rewrite());
+        assert_eq!(
+            ws_hosts.runs.effective_git_https_rewrite_hosts(),
+            ["git.corp.example"]
+        );
+
+        let workstation_explicit_off = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"workstation","volume":"Builds","git_https_rewrite":false}}"#;
+        let ws_off = Config::parse(workstation_explicit_off).unwrap();
+        assert!(!ws_off.runs.effective_git_https_rewrite());
+        assert!(!ws_off.runs.allows_relay_git_https_rewrite());
     }
 
     #[test]

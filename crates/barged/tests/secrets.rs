@@ -97,6 +97,10 @@ impl SecretTestServer {
     }
 
     fn start_with_path(mode: RunMode, path: String) -> Self {
+        Self::start_with_options(mode, path, None)
+    }
+
+    fn start_with_options(mode: RunMode, path: String, git_https_rewrite: Option<bool>) -> Self {
         let temp = TempDir::new("barged-secrets-e2e").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -123,6 +127,7 @@ impl SecretTestServer {
             mode: Some(mode),
             volume: Some("Builds".to_string()),
             barge_state_dir: Some(barge_state),
+            git_https_rewrite,
             ..RunsConfig::default()
         };
         let key_file = temp.child("lan.key");
@@ -1379,4 +1384,105 @@ test "$(git ls-remote --get-url git@evil.example:org/dep.git)" = "git@evil.examp
         "{audit}"
     );
     assert!(!audit.contains(ssh_sentinel), "{audit}");
+}
+
+#[test]
+fn workstation_relay_enabled_rewrites_only_relay_hosts_and_explicit_false_disables_all() {
+    let fixture = GitFixture::new(&[("README.md", "ws-relay\n")]);
+    let repo = "ssh://git@git.internal.example/org/app.git";
+
+    // Workstation with `git_https_rewrite` unset: relay-enabled phases rewrite
+    // only the relay hosts, leaving other hosts (like `github.com`) and
+    // non-relay phases untouched.
+    let server_default = SecretTestServer::start(RunMode::Workstation);
+    let run_id = "ws-relay-unset-1";
+    upload_fixture(&server_default, run_id, repo, &fixture);
+    let mut req = RunStartRequest::new(
+        run_id,
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        shell_argv(
+            r#"
+test "${GIT_CONFIG_COUNT-unset}" = "unset"
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "ssh://git@git.internal.example/org/dep.git"
+test "$(git ls-remote --get-url ssh://git@github.com/org/dep.git)" = "ssh://git@github.com/org/dep.git"
+"#,
+        ),
+        BTreeMap::new(),
+        20_000,
+        0,
+        RunOwner::Worktree("wt-ws-relay".into()),
+    );
+    req.version = RunVersion::V2;
+    req.git_relay_phases = vec![RunPhase::Prepare];
+    req.git_relay_hosts = vec!["git.internal.example".into()];
+    req.prepare = Some(shell_argv(
+        r#"
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "https://git.internal.example/org/dep.git"
+test "$(git ls-remote --get-url git@git.internal.example:org/dep.git)" = "https://git.internal.example/org/dep.git"
+test "$(git ls-remote --get-url ssh://git@github.com/org/dep.git)" = "ssh://git@github.com/org/dep.git"
+"#,
+    ));
+
+    let (status, body) = server_default.post_json("/v1/runs/start", &req);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (_, mut reader) = server_default.open_stream(&started.stream_path);
+    let mut finished = None;
+    while let Some(ev) = SecretTestServer::read_next_chunked_event(&mut reader) {
+        if let RunStreamEventKind::Finished { result } = ev.event {
+            finished = Some(*result);
+            break;
+        }
+    }
+    assert_eq!(finished.unwrap().outcome, RunOutcome::Exited { code: 0 });
+
+    // Workstation with explicit `git_https_rewrite: false`: disables all
+    // automatic SSH-to-HTTPS rewrites, including relay hosts.
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let server_off = SecretTestServer::start_with_options(RunMode::Workstation, path, Some(false));
+    let off_id = "ws-relay-off-1";
+    upload_fixture(&server_off, off_id, repo, &fixture);
+    let mut req_off = RunStartRequest::new(
+        off_id,
+        repo,
+        &fixture.head,
+        &fixture.tree,
+        shell_argv(
+            r#"
+test "${GIT_CONFIG_COUNT-unset}" = "unset"
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "ssh://git@git.internal.example/org/dep.git"
+"#,
+        ),
+        BTreeMap::new(),
+        20_000,
+        0,
+        RunOwner::Worktree("wt-ws-relay-off".into()),
+    );
+    req_off.version = RunVersion::V2;
+    req_off.git_relay_phases = vec![RunPhase::Prepare];
+    req_off.git_relay_hosts = vec!["git.internal.example".into()];
+    req_off.prepare = Some(shell_argv(
+        r#"
+test "$GIT_CONFIG_COUNT" = "3"
+test "$(git ls-remote --get-url ssh://git@git.internal.example/org/dep.git)" = "ssh://git@git.internal.example/org/dep.git"
+"#,
+    ));
+
+    let (status, body) = server_off.post_json("/v1/runs/start", &req_off);
+    assert_eq!(status, 202, "{body}");
+    let started: RunStartResponse = serde_json::from_str(&body).unwrap();
+    let (_, mut reader) = server_off.open_stream(&started.stream_path);
+    let mut finished_off = None;
+    while let Some(ev) = SecretTestServer::read_next_chunked_event(&mut reader) {
+        if let RunStreamEventKind::Finished { result } = ev.event {
+            finished_off = Some(*result);
+            break;
+        }
+    }
+    assert_eq!(
+        finished_off.unwrap().outcome,
+        RunOutcome::Exited { code: 0 }
+    );
 }

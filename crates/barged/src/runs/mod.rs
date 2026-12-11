@@ -213,6 +213,7 @@ pub struct RunManager {
     env: BTreeMap<String, String>,
     mounts: Vec<barge_machine::RunMount>,
     git_https_rewrite: bool,
+    relay_git_https_rewrite: bool,
     git_https_rewrite_hosts: Vec<String>,
     image: Option<String>,
     images: BTreeMap<String, String>,
@@ -242,6 +243,7 @@ impl fmt::Debug for RunManager {
             .field("machine_name", &self.machine_name)
             .field("log_retention_s", &self.log_retention_s)
             .field("git_https_rewrite", &self.git_https_rewrite)
+            .field("relay_git_https_rewrite", &self.relay_git_https_rewrite)
             .field("git_https_rewrite_hosts", &self.git_https_rewrite_hosts)
             .field("image", &self.image)
             .field("has_sealing_key", &self.sealing_key.is_some())
@@ -268,8 +270,9 @@ impl RunManager {
             max_submodule_bytes: config.max_submodule_bytes,
             env: config.env.clone(),
             mounts: config.mounts.clone(),
-            git_https_rewrite: config.git_https_rewrite,
-            git_https_rewrite_hosts: config.git_https_rewrite_hosts.clone(),
+            git_https_rewrite: config.effective_git_https_rewrite(),
+            relay_git_https_rewrite: config.allows_relay_git_https_rewrite(),
+            git_https_rewrite_hosts: config.effective_git_https_rewrite_hosts(),
             image: config.image.clone(),
             images: config.images.clone(),
             keep_awake_after_s: DEFAULT_KEEP_AWAKE_AFTER_S,
@@ -1357,10 +1360,14 @@ impl RunManager {
     }
 
     fn resolve_rewrite_hosts(&self, request: &RunStartRequest, phase: RunPhase) -> Vec<String> {
-        if !self.git_https_rewrite {
+        if !self.relay_git_https_rewrite {
             return Vec::new();
         }
-        let mut hosts = self.git_https_rewrite_hosts.clone();
+        let mut hosts = if self.git_https_rewrite {
+            self.git_https_rewrite_hosts.clone()
+        } else {
+            Vec::new()
+        };
         if request.git_relay_phases.contains(&phase) {
             let relay_hosts = if request.git_relay_hosts.is_empty() {
                 default_relay_hosts(&request.repo)
@@ -2075,8 +2082,8 @@ mod tests {
         let config = RunsConfig {
             enabled: true,
             mode: Some(RunMode::Managed),
-            git_https_rewrite: true,
-            git_https_rewrite_hosts: vec!["corp.example".into()],
+            git_https_rewrite: Some(true),
+            git_https_rewrite_hosts: Some(vec!["corp.example".into()]),
             ..RunsConfig::default()
         };
         let (runs, _state) = manager(&temp, &config);
@@ -2101,5 +2108,151 @@ mod tests {
             runs.resolve_rewrite_hosts(&req, RunPhase::Command),
             vec!["corp.example".to_string()]
         );
+    }
+
+    #[test]
+    fn resolve_rewrite_hosts_defaults_off_for_workstation_except_explicit_or_relay() {
+        let temp = TempDir::new("barged-ws-rewrite-hosts").expect("temp dir");
+        let base_req = || {
+            RunStartRequest::new(
+                "rw-ws",
+                "ssh://git@origin.example/org/app.git",
+                "0123456789abcdef0123456789abcdef01234567",
+                "0123456789abcdef0123456789abcdef01234567",
+                vec!["true".into()],
+                BTreeMap::new(),
+                10_000,
+                0,
+                barge::run::RunOwner::Worktree("wt".into()),
+            )
+        };
+
+        // Workstation default: no rewrites when relay is off.
+        let ws_default = RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            ..RunsConfig::default()
+        };
+        let (runs_default, _) = manager(&temp, &ws_default);
+        let req_no_relay = base_req();
+        assert!(runs_default
+            .resolve_rewrite_hosts(&req_no_relay, RunPhase::Prepare)
+            .is_empty());
+        assert!(runs_default
+            .resolve_rewrite_hosts(&req_no_relay, RunPhase::Command)
+            .is_empty());
+
+        // Workstation default with relay enabled: rewrites relay hosts in relay phases only.
+        let mut req_with_relay = base_req();
+        req_with_relay.git_relay_phases = vec![RunPhase::Prepare];
+        req_with_relay.git_relay_hosts = vec!["relay.example".into()];
+        assert_eq!(
+            runs_default.resolve_rewrite_hosts(&req_with_relay, RunPhase::Prepare),
+            vec!["relay.example".to_string()]
+        );
+        assert!(runs_default
+            .resolve_rewrite_hosts(&req_with_relay, RunPhase::Command)
+            .is_empty());
+
+        // Workstation explicit opt-in via git_https_rewrite: true.
+        let ws_opt_in = RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            git_https_rewrite: Some(true),
+            ..RunsConfig::default()
+        };
+        let (runs_opt_in, _) = manager(&temp, &ws_opt_in);
+        assert_eq!(
+            runs_opt_in.resolve_rewrite_hosts(&req_no_relay, RunPhase::Command),
+            vec!["github.com".to_string()]
+        );
+
+        // Workstation explicit opt-in via git_https_rewrite_hosts.
+        let ws_hosts = RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            git_https_rewrite_hosts: Some(vec!["corp.example".into()]),
+            ..RunsConfig::default()
+        };
+        let (runs_hosts, _) = manager(&temp, &ws_hosts);
+        assert_eq!(
+            runs_hosts.resolve_rewrite_hosts(&req_no_relay, RunPhase::Command),
+            vec!["corp.example".to_string()]
+        );
+
+        // Workstation explicit false disables all rewrites, including relay hosts.
+        let ws_explicit_off = RunsConfig {
+            enabled: true,
+            mode: Some(RunMode::Workstation),
+            git_https_rewrite: Some(false),
+            ..RunsConfig::default()
+        };
+        let (runs_off, _) = manager(&temp, &ws_explicit_off);
+        assert!(runs_off
+            .resolve_rewrite_hosts(&req_with_relay, RunPhase::Prepare)
+            .is_empty());
+    }
+
+    #[test]
+    fn workstation_login_ssh_agent_and_home_keys_reach_native_runs() {
+        let temp = TempDir::new("barged-ws-ssh-env").expect("temp dir");
+        let owner_home = temp.folder("owner-home").expect("home");
+        let ssh_dir = owner_home.join(".ssh");
+        fs::create_dir_all(&ssh_dir).expect("ssh dir");
+        fs::write(ssh_dir.join("id_ed25519"), "fake-key-material\n").expect("key");
+        let build_root = temp.folder("build").expect("build");
+        let checkout = temp.folder("build/checkout").expect("checkout");
+
+        let host = HostEnv {
+            home: owner_home.clone(),
+            path: "/usr/bin:/bin".to_string(),
+            user: "owner".to_string(),
+            transient_units: false,
+        };
+        let login = LoginEnvironment::default();
+        let env = login
+            .snapshot_with(RunMode::Workstation, || {
+                Ok(BTreeMap::from([(
+                    "SSH_AUTH_SOCK".to_string(),
+                    "/tmp/owner-ssh-agent.sock".to_string(),
+                )]))
+            })
+            .and_then(|login_vars| {
+                exec::build_run_env(
+                    &host,
+                    login_vars,
+                    &BTreeMap::new(),
+                    &build_root,
+                    None,
+                    false,
+                    &["github.com".to_string()],
+                )
+            })
+            .expect("build workstation env");
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&output);
+        let outcome = exec::run_command(
+            &checkout,
+            &[
+                "/bin/sh".to_string(),
+                "-ec".to_string(),
+                r#"
+test "$SSH_AUTH_SOCK" = "/tmp/owner-ssh-agent.sock"
+test "$CARGO_NET_GIT_FETCH_WITH_CLI" = "true"
+test -r "$HOME/.ssh/id_ed25519"
+test "${GIT_CONFIG_COUNT-unset}" = "unset"
+printf 'ssh-ok\n'
+"#
+                .to_string(),
+            ],
+            &env,
+            Duration::from_secs(5),
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+            move |_stream, bytes| lock(&captured).extend_from_slice(&bytes),
+        );
+        assert_eq!(outcome, RunOutcome::Exited { code: 0 });
+        assert_eq!(String::from_utf8_lossy(&lock(&output)), "ssh-ok\n");
     }
 }

@@ -722,7 +722,8 @@ platform runs and execute commands it is sent, strictly within these limits:
 - **Command:** explicit `argv` only, with no shell.
 - **Environment:** managed runs start with the service account's `HOME`,
   `USER` and system `PATH`. Workstation runs start with the owner's login
-  shell environment, including `SSH_AUTH_SOCK` when available. The daemon
+  shell environment, including `SSH_AUTH_SOCK` when available (forwarded to
+  run phases and v2 submodule fetches). The daemon
   takes that snapshot at startup and refreshes it on the first run after a
   minute. Request variables, [`runs.env`](../install-barged.md#run-environment-runsenv)
   and [executor-managed variables](runs.md#request-versions) apply on top.
@@ -750,20 +751,25 @@ platform runs and execute commands it is sent, strictly within these limits:
   awake** paragraphs below list every condition. On macOS
   `barged` takes no idle-sleep assertion, so remote-run awake behavior is
   unchanged there.
-- **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true`. For run
-  phases, `barged` rewrites both
-  `ssh://git@HOST/...` and `git@HOST:...` to `https://HOST/...` for the hosts in
-  `runs.git_https_rewrite_hosts`, which defaults to `["github.com"]`. This
-  lets public SSH-pinned dependencies fetch anonymously. Version 1 also sets
-  `CARGO_NET_GIT_FETCH_WITH_CLI=true`. Caller-supplied
-  `GIT_CONFIG_COUNT` entries remain in place and Barge appends the rewrite
-  entries after them. Set `runs.git_https_rewrite` to `false` to disable all
-  automatic SSH-to-HTTPS rewrites (including relay hosts). In phases covered
-  by the request's Git credential relay (`git_relay_phases`, including v2
-  submodule materialisation), `barged` unions `runs.git_https_rewrite_hosts`
-  with hosts allowed by `git_relay_hosts` (when `runs.git_https_rewrite` is
-  true), leaving other hosts unchanged. These environment settings do not change
-  the host's Git config.
+- **Git dependency URLs:** `runs.git_https_rewrite` defaults to `true` in
+  `managed` mode and `false` in `workstation` mode (when both
+  `runs.git_https_rewrite` and `runs.git_https_rewrite_hosts` are unset). When
+  enabled, `barged` rewrites both `ssh://git@HOST/...` and `git@HOST:...` to
+  `https://HOST/...` for the hosts in `runs.git_https_rewrite_hosts`, which
+  defaults to `["github.com"]`. Version 1 also sets
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true` (whether or not rewrites are active, so
+  workstation Cargo fetches use the owner's SSH agent and `~/.ssh` via the
+  `git` CLI). Caller-supplied `GIT_CONFIG_COUNT` entries remain in place and
+  Barge appends the rewrite entries after them. Set `runs.git_https_rewrite` to
+  `false` to disable all automatic SSH-to-HTTPS rewrites (including relay
+  hosts). In phases covered by the request's Git credential relay
+  (`git_relay_phases`, including v2 submodule materialisation), `barged` unions
+  active `runs.git_https_rewrite_hosts` with hosts allowed by `git_relay_hosts`
+  unless `runs.git_https_rewrite` is explicitly `false` (so a `workstation`
+  with `git_relay` enabled in `run-targets.json` and `runs.git_https_rewrite`
+  left unset still rewrites relay-enabled hosts in relay phases), leaving other
+  hosts unchanged. These environment settings do not change the host's Git
+  config.
 - **Placement:** mirrors (`barged/mirrors`), build areas (`barged/builds`, keyed
   by repo plus slot), the shared v2 cache (`barged/shared-cache`), the v1
   container Cargo home (`barged/cargo-home/shared`),
