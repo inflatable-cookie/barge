@@ -582,8 +582,13 @@ impl Daemon {
             }
             self.accept(&listeners, control.as_ref(), &queue, running)
         });
-        // The workers are done, so nothing more is authorized.
-        self.replay.finish();
+        // With the workers done, only upload handlers can still authorize. The
+        // record is not marked clean while one might.
+        if self.upload_slots.drain(uploads::DRAIN_WAIT) {
+            self.replay.finish();
+        } else {
+            eprintln!("barged: an upload is still being handled; the next start holds longer");
+        }
         served?;
         self.stop_idle_suspend();
         self.runs.shutdown(RUN_SHUTDOWN_WAIT);

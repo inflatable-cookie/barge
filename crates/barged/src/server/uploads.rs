@@ -2,8 +2,8 @@
 //! runs on its own thread, in a slot taken only after the caller is checked.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use barge_machine::{
@@ -28,6 +28,8 @@ const SOURCE_UPLOAD_READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// Concurrent `have` and upload handlers, and how many one source may hold.
 const MAX_SLOTS: usize = 4;
 const MAX_SLOTS_PER_SOURCE: usize = 3;
+/// How long shutdown waits for handlers once they have stopped reading.
+pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(20);
 const HAVE_PATH: &str = "/v1/runs/have";
 const UPLOAD_PATH: &str = "/v1/runs/upload";
 
@@ -36,40 +38,75 @@ pub(super) fn is_upload_path(path: &str) -> bool {
     matches!(path, HAVE_PATH | UPLOAD_PATH | source_upload::PATH)
 }
 
-/// The slots in use, by source.
+/// The handlers holding a slot, which are all that can still authorize a
+/// request once the request workers have stopped.
 #[derive(Debug, Default, Clone)]
-pub(super) struct UploadSlots(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub(super) struct UploadSlots(Arc<Slots>);
+
+#[derive(Debug, Default)]
+struct Slots {
+    held: Mutex<Held>,
+    freed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    next: u64,
+    /// Each handler's source and the connection it reads from.
+    handlers: HashMap<u64, (IpAddr, Option<TcpStream>)>,
+}
 
 struct UploadSlot {
     slots: UploadSlots,
-    source: IpAddr,
+    id: u64,
 }
 
 impl UploadSlots {
-    fn try_acquire(&self, source: IpAddr) -> Option<UploadSlot> {
-        let mut held = lock(&self.0);
-        if held.values().sum::<usize>() >= MAX_SLOTS
-            || held.get(&source).copied().unwrap_or(0) >= MAX_SLOTS_PER_SOURCE
-        {
+    fn try_acquire(&self, source: IpAddr, stream: Option<TcpStream>) -> Option<UploadSlot> {
+        let mut held = lock(&self.0.held);
+        let from_source = held
+            .handlers
+            .values()
+            .filter(|(from, _)| *from == source)
+            .count();
+        if held.handlers.len() >= MAX_SLOTS || from_source >= MAX_SLOTS_PER_SOURCE {
             return None;
         }
-        *held.entry(source).or_default() += 1;
+        held.next += 1;
+        let id = held.next;
+        held.handlers.insert(id, (source, stream));
         Some(UploadSlot {
             slots: self.clone(),
-            source,
+            id,
         })
+    }
+
+    /// Stop every handler reading, then wait for them all to finish. One that
+    /// already has its body still authorizes and answers it. False when one is
+    /// still running after `wait`.
+    pub(super) fn drain(&self, wait: Duration) -> bool {
+        let held = lock(&self.0.held);
+        for stream in held
+            .handlers
+            .values()
+            .filter_map(|(_, stream)| stream.as_ref())
+        {
+            // Wakes a blocked read, and leaves the answer able to be sent.
+            let _ = stream.shutdown(Shutdown::Read);
+        }
+        let (held, _) = self
+            .0
+            .freed
+            .wait_timeout_while(held, wait, |held| !held.handlers.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        held.handlers.is_empty()
     }
 }
 
 impl Drop for UploadSlot {
     fn drop(&mut self) {
-        let mut held = lock(&self.slots.0);
-        if let Some(count) = held.get_mut(&self.source) {
-            *count -= 1;
-            if *count == 0 {
-                held.remove(&self.source);
-            }
-        }
+        lock(&self.slots.0.held).handlers.remove(&self.id);
+        self.slots.0.freed.notify_all();
     }
 }
 
@@ -96,15 +133,18 @@ impl Daemon {
             if !self.runs.is_enabled() {
                 return Err(run_refusal(RunError::Disabled));
             }
-            let slot = self.upload_slots.try_acquire(peer.ip()).ok_or_else(|| {
-                (
-                    503,
-                    failure(
-                        "service_unavailable",
-                        "too many concurrent upload or have requests",
-                    ),
-                )
-            })?;
+            let slot = self
+                .upload_slots
+                .try_acquire(peer.ip(), stream.try_clone().ok())
+                .ok_or_else(|| {
+                    (
+                        503,
+                        failure(
+                            "service_unavailable",
+                            "too many concurrent upload or have requests",
+                        ),
+                    )
+                })?;
             Ok((proof, slot))
         });
         let (proof, slot) = match admitted {
@@ -256,12 +296,25 @@ mod tests {
         let noisy: IpAddr = [192, 0, 2, 1].into();
         let quiet: IpAddr = [192, 0, 2, 2].into();
         let held: Vec<_> = (0..MAX_SLOTS_PER_SOURCE)
-            .map(|_| slots.try_acquire(noisy).unwrap())
+            .map(|_| slots.try_acquire(noisy, None).unwrap())
             .collect();
-        assert!(slots.try_acquire(noisy).is_none());
-        let other = slots.try_acquire(quiet).unwrap();
-        assert!(slots.try_acquire(quiet).is_none(), "all slots are taken");
+        assert!(slots.try_acquire(noisy, None).is_none());
+        let other = slots.try_acquire(quiet, None).unwrap();
+        assert!(
+            slots.try_acquire(quiet, None).is_none(),
+            "all slots are taken"
+        );
         drop((held, other));
-        assert!(slots.try_acquire(noisy).is_some());
+        assert!(slots.try_acquire(noisy, None).is_some());
+    }
+
+    #[test]
+    fn draining_waits_for_every_handler_and_says_when_one_stays() {
+        let slots = UploadSlots::default();
+        let slot = slots.try_acquire([192, 0, 2, 1].into(), None).unwrap();
+        assert!(!slots.drain(Duration::from_millis(10)));
+        let release = std::thread::spawn(move || drop(slot));
+        assert!(slots.drain(Duration::from_secs(5)));
+        release.join().unwrap();
     }
 }

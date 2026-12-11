@@ -283,7 +283,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   first start has no earlier run and only holds what is older than itself.
 - The record is marked as a serving daemon's before the first request, and only
   a clean stop clears the mark, so a state directory that turns unwritable
-  cannot leave a stale record that is trusted. A daemon that cannot write the
+  cannot leave a stale record that is trusted. A stop is clean once nothing can
+  authorize any more: uploads still sending their body are cut off first, and if
+  a handler has not finished within 20 seconds the mark stays. A daemon that cannot write the
   mark does not serve, and while the record cannot be written no paired request
   is accepted.
 - A held request gets no reply: a client waiting for a machine to wake tries

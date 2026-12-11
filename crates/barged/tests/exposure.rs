@@ -69,17 +69,24 @@ impl Server {
     }
 
     fn configured(temp: &TempDir, now_s: u64, refuse_unsigned_bodies: bool) -> Self {
+        let extra = serde_json::json!({ "refuse_unsigned_bodies": refuse_unsigned_bodies });
+        Self::with(temp, now_s, &extra)
+    }
+
+    /// The same daemon with `extra` added to its config.
+    fn with(temp: &TempDir, now_s: u64, extra: &serde_json::Value) -> Self {
         let key_file = temp.child("lan.key");
         if !key_file.exists() {
             auth::write_key(&key_file, &auth::hex(&KEY)).unwrap();
         }
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "listen": "127.0.0.1:0",
             "mode": "lan",
             "key_file": key_file,
             "state_dir": temp.child("state"),
-            "refuse_unsigned_bodies": refuse_unsigned_bodies,
         });
+        let extra = extra.as_object().unwrap().clone();
+        config.as_object_mut().unwrap().extend(extra);
         let config = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
         let clock = Arc::new(FixedClock(AtomicU64::new(now_s * 1000)));
         let controller = PowerController::new(Arc::new(NoPower), clock.clone());
@@ -437,6 +444,78 @@ fn a_refusal_that_could_not_be_recorded_holds_after_a_restart() {
     let restarted = Server::start(&temp, START_S + 20);
     restarted.set_clock(START_S + 30);
     assert_eq!(restarted.reply(&early), None);
+}
+
+/// Four older clients' `have`s with their bodies held back. Returns the three
+/// whose handlers are reading, known by the fourth finding no slot.
+fn held_haves(server: &Server) -> Vec<TcpStream> {
+    let mut open: Vec<TcpStream> = (1..=4)
+        .map(|nonce| {
+            let timestamp = START_S.to_string();
+            let nonce = auth::hex(&[nonce; 16]);
+            let path = "/v1/runs/have";
+            let signature = auth::sign(&KEY, "POST", path, &timestamp, &nonce, b"{}").unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n{}: {timestamp}\r\n{}: {nonce}\r\n{}: {signature}\r\n\r\n",
+                auth::TIMESTAMP,
+                auth::NONCE,
+                auth::SIGNATURE,
+            );
+            let mut stream = TcpStream::connect(server.address).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            stream
+        })
+        .collect();
+    for _ in 0..500 {
+        if let Some(index) = open
+            .iter()
+            .position(|stream| stream.peek(&mut [0]).is_ok_and(|count| count > 0))
+        {
+            open.remove(index);
+            return open;
+        }
+    }
+    panic!("no request was turned away");
+}
+
+#[test]
+fn shutdown_ends_uploads_still_sending_before_the_record_is_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let runs = serde_json::json!({
+        "runs": { "enabled": true, "mode": "workstation", "volume": "none" }
+    });
+    for unwritable in [false, true] {
+        let temp = TempDir::new("barged-exposure-drain").unwrap();
+        let set = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(temp.child("state"), permissions).unwrap();
+        };
+        let server = Server::with(&temp, START_S, &runs);
+        assert_eq!(server.status(&signed_state(START_S, 9)), 200);
+        let held = held_haves(&server);
+        if unwritable {
+            set(0o500);
+        }
+        drop(server);
+        // Each handler had answered by the time serving ended.
+        for mut stream in held {
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        set(0o700);
+        let restarted = Server::start(&temp, START_S + 20);
+        restarted.set_clock(START_S + 30);
+        let later = signed_state(START_S + 30, 10);
+        if unwritable {
+            assert_eq!(restarted.reply(&later), None);
+        } else {
+            assert_eq!(restarted.status(&later), 200);
+        }
+    }
 }
 
 #[test]
