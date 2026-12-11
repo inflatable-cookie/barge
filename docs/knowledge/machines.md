@@ -647,7 +647,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   minute. Request variables, [`runs.env`](../install-barged.md#run-environment-runsenv)
   and [executor-managed variables](runs.md#request-versions) apply on top.
   Internal source sync Git operations receive `HOME`, the system `PATH`,
-  `USER` and `GIT_TERMINAL_PROMPT=0`.
+  `USER` and `GIT_TERMINAL_PROMPT=0`, with the checkout protections described
+  in [remote execution](runs.md#remote-execution).
 - **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
   when enabled, operator `labels` when present, `power_supported`,
   `sealing_public_key`, `run_mounts`, and `run_capabilities` (advertising
@@ -717,8 +718,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   by default). Podman reads the run environment from a private input descriptor.
   The exec helper reads the same descriptor when values need a format that
   preserves newlines. Run images are used locally without registry pulls.
-  V1 mounts its work tree,
-  target dir, temporary directory and `~/.rustup` at their host paths.
+  V1 mounts its work tree, target dir and temporary directory at their host
+  paths. It mounts `~/.rustup` read-only.
   `--security-opt=label=disable` lets enforcing
   SELinux hosts (such as Bazzite) access bind mounts without relabeling host
   files. Config, state and run-volume paths are refused as operator mounts.
@@ -726,10 +727,10 @@ platform runs and execute commands it is sent, strictly within these limits:
   home (`barged/cargo-home/shared` on `runs.volume`, held `Mode::Shared`)
   read-write at `~/.cargo`, pre-creates host `~/.cargo`'s cache directories
   (`registry`, `git`) and lock files (`.package-cache`, `.package-cache-mutate`,
-  `.global-cache`), and bind-mounts those plus all other enumerated
-  non-credential host entries (`bin`, `config.toml`, `config`, etc.) on top
-  (failing closed if `~/.cargo` cannot be read). That preserves new top-level
-  non-secret Cargo files across all repositories and slots and guarantees one
+  `.global-cache`), and bind-mounts those read-write on top. Other enumerated
+  non-credential entries (`bin`, `config.toml`, `config`, etc.) are read-only.
+  The run fails closed if `~/.cargo` cannot be read. The shared home preserves
+  new top-level Cargo files across all repositories and slots and guarantees one
   stable lock inode across concurrent slots and host Cargo, while keeping
   existing credentials, atomic replacements, and newly created `credentials.*`
   variants completely outside the container's mount namespace. Exit codes and

@@ -1038,7 +1038,6 @@ impl RunManager {
                 })?;
                 let tree = git::sync_archive_checkout(
                     &self.host_env,
-                    &request.request_id,
                     &checkout_dir,
                     &request.base,
                     &archive.data,

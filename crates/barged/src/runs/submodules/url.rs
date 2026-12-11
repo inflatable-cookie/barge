@@ -2,12 +2,12 @@
 //! resolution, mirror key normalisation, and credential redaction.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
 use crate::runs::exec::HostEnv;
-use crate::runs::git::{git_command, run_git};
+use crate::runs::git::{isolated_git_command, run_git, slot_git_command};
 use crate::{Error, Result};
 
 /// A parsed gitlink entry (`160000`) from an index.
@@ -20,10 +20,7 @@ pub(super) struct Gitlink {
 /// Read all `160000` gitlink entries from the checked-out index in `dir`.
 pub(super) fn read_gitlinks(host: &HostEnv, dir: &Path) -> Result<Vec<Gitlink>> {
     let output = run_git(
-        git_command(host)
-            .arg("-C")
-            .arg(dir)
-            .args(["ls-files", "--stage", "-z"]),
+        slot_git_command(host, dir).args(["ls-files", "--stage", "-z"]),
         "git ls-files --stage",
     )?;
     let mut links = Vec::new();
@@ -67,16 +64,11 @@ pub(super) fn read_gitmodules_urls(host: &HostEnv, dir: &Path) -> Result<BTreeMa
     if !meta.is_file() {
         return Err(Error::new(".gitmodules must be a regular file"));
     }
-    // Open once without following symlinks so `git config` reads the regular file.
-    let _file = OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .map_err(|error| Error::new(format!("cannot open .gitmodules: {error}")))?;
     let output = run_git(
-        git_command(host)
+        isolated_git_command(host)
             .args(["config", "--file"])
             .arg(&path)
-            .args(["--list", "-z"]),
+            .args(["--no-includes", "--list", "-z"]),
         "git config --file .gitmodules",
     )?;
     parse_gitmodules_list_z(&output.stdout)
