@@ -794,13 +794,20 @@ mod platform {
             // inspects processes this test owns, never ambient supervisor
             // processes in the test runner's process group.
             let program = "import socket,sys; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); sys.stdin.read(1)";
-            let child = Command::new("python3")
+            let child = match Command::new("python3")
                 .args(["-u", "-c", program])
                 .process_group(0)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
-                .unwrap();
+            {
+                Ok(child) => child,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("skipping ownership fallback test: python3 is not installed");
+                    return;
+                }
+                Err(err) => panic!("failed to spawn python3 listener: {err}"),
+            };
             let mut group = Group(child);
             let group_id = group.0.id();
             let mut line = String::new();

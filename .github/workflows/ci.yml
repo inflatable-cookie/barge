@@ -58,7 +58,7 @@ jobs:
           echo "channel=${channel}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10, 1.100.1)
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt, clippy
@@ -78,7 +78,8 @@ jobs:
       - name: Check workspace compilation
         run: cargo check --workspace --all-targets --all-features --locked
 
-      # Mirrors `effigy rust:test` (`[test.suites.rust]`)
+      # Mirrors `effigy rust:test` (`[test.suites.rust]`); hosted runners rely on
+      # the 25-minute job timeout instead of Oxide's admission/execution budgets.
       - name: Run workspace test suite
         shell: bash
         run: |
@@ -109,20 +110,27 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Install MSRV Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10, 1.100.1)
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         with:
           key: msrv-${{ steps.msrv.outputs.version }}
 
-      # Mirrors `effigy rust:msrv` (checks consumer library crates on MSRV)
+      # Mirrors `effigy rust:msrv` (`-p barge -p barge-machine --no-default-features --locked`)
+      # and also checks the other library crates on MSRV. `RUSTUP_TOOLCHAIN`
+      # overrides `rust-toolchain.toml` so cargo actually invokes the MSRV toolchain.
       - name: Check library crates on MSRV
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
         run: |
-          cargo check -p barge -p barge-containers -p barge-gateway -p barge-machine --locked
+          rustc --version
           cargo check -p barge -p barge-machine --no-default-features --locked
+          cargo check -p barge -p barge-containers -p barge-gateway -p barge-machine --locked
 
   audit:
     name: Audit

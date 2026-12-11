@@ -248,28 +248,6 @@ impl ManagedProfileFixture {
             .expect("managed profiles")
     }
 
-    #[cfg(target_os = "macos")]
-    fn state(&self, name: &str) {
-        fs::write(self.root.join(name), "").expect("fixture state");
-    }
-
-    #[cfg(target_os = "macos")]
-    fn has_state(&self, name: &str) -> bool {
-        self.root.join(name).is_file()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_colima_config(&self, body: &str) {
-        self.write_colima_profile_config("dev", body);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_colima_profile_config(&self, name: &str, body: &str) {
-        let profile = self.colima_home.join(name);
-        fs::create_dir_all(&profile).expect("mkdir profile");
-        fs::write(profile.join("colima.yaml"), body).expect("write colima config");
-    }
-
     fn calls(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("colima-calls"))
             .unwrap_or_default()
@@ -277,8 +255,28 @@ impl ManagedProfileFixture {
             .map(str::to_owned)
             .collect()
     }
+}
 
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+impl ManagedProfileFixture {
+    fn state(&self, name: &str) {
+        fs::write(self.root.join(name), "").expect("fixture state");
+    }
+
+    fn has_state(&self, name: &str) -> bool {
+        self.root.join(name).is_file()
+    }
+
+    fn write_colima_config(&self, body: &str) {
+        self.write_colima_profile_config("dev", body);
+    }
+
+    fn write_colima_profile_config(&self, name: &str, body: &str) {
+        let profile = self.colima_home.join(name);
+        fs::create_dir_all(&profile).expect("mkdir profile");
+        fs::write(profile.join("colima.yaml"), body).expect("write colima config");
+    }
+
     fn clear_calls(&self) {
         let _ = fs::remove_file(self.root.join("colima-calls"));
     }
