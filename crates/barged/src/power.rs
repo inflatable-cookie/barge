@@ -1090,13 +1090,14 @@ type InhibitorRow = (String, String, String, String, u32, u32);
 /// `idle` inhibitor that is not barged's own.
 ///
 /// `delay`-mode inhibitors only postpone a sleep their holder was asked for,
-/// and the `barged` rows are the locks this daemon is about to release, so
-/// neither counts.
+/// and this daemon's own locks are the ones about to be released, so neither
+/// counts. Own locks are matched by PID, `own_pid`, never by the `who` string:
+/// any process can call itself `barged`.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn has_foreign_block_inhibitor(rows: &[InhibitorRow]) -> bool {
-    rows.iter().any(|(what, who, _why, mode, _uid, _pid)| {
+fn has_foreign_block_inhibitor(rows: &[InhibitorRow], own_pid: u32) -> bool {
+    rows.iter().any(|(what, _who, _why, mode, _uid, pid)| {
         mode == "block"
-            && who != "barged"
+            && *pid != own_pid
             && what
                 .split(':')
                 .any(|kind| kind == "sleep" || kind == "idle")
@@ -1210,7 +1211,7 @@ impl PowerBackend for Logind {
                 .body()
                 .deserialize()
                 .map_err(|error| Error::new(format!("logind sent no inhibitor list: {error}")))?;
-            Ok(has_foreign_block_inhibitor(&rows))
+            Ok(has_foreign_block_inhibitor(&rows, std::process::id()))
         }))
     }
 
@@ -1811,43 +1812,53 @@ mod tests {
 
     #[test]
     fn only_foreign_block_sleep_or_idle_inhibitors_count() {
-        let row = |what: &str, who: &str, mode: &str| {
+        // The row's PID is 42; the daemon in these tests is 7.
+        let row = |what: &str, who: &str, mode: &str, pid: u32| {
             (
                 what.to_string(),
                 who.to_string(),
                 "why".to_string(),
                 mode.to_string(),
                 1000,
-                42,
+                pid,
             )
         };
-        assert!(!has_foreign_block_inhibitor(&[]));
-        // barged's own locks are the ones about to be released.
-        assert!(!has_foreign_block_inhibitor(&[row(
-            "sleep:idle",
-            "barged",
-            "block"
-        )]));
+        assert!(!has_foreign_block_inhibitor(&[], 7));
+        // The daemon's own locks are the ones about to be released.
+        assert!(!has_foreign_block_inhibitor(
+            &[row("sleep:idle", "barged", "block", 7)],
+            7
+        ));
+        // A process that calls itself "barged" is foreign: only the PID counts.
+        assert!(has_foreign_block_inhibitor(
+            &[row("sleep:idle", "barged", "block", 42)],
+            7
+        ));
         // A delay inhibitor only postpones a sleep its holder asked for.
-        assert!(!has_foreign_block_inhibitor(&[row(
-            "sleep:idle",
-            "player",
-            "delay"
-        )]));
+        assert!(!has_foreign_block_inhibitor(
+            &[row("sleep:idle", "player", "delay", 42)],
+            7
+        ));
         // Shutdown-only and handle-power-key inhibitors are unrelated.
-        assert!(!has_foreign_block_inhibitor(&[row(
-            "shutdown", "updater", "block"
-        )]));
-        assert!(has_foreign_block_inhibitor(&[row(
-            "idle", "streamer", "block"
-        )]));
-        assert!(has_foreign_block_inhibitor(&[row(
-            "sleep", "game", "block"
-        )]));
-        assert!(has_foreign_block_inhibitor(&[
-            row("sleep:idle", "barged", "block"),
-            row("idle", "game", "block")
-        ]));
+        assert!(!has_foreign_block_inhibitor(
+            &[row("shutdown", "updater", "block", 42)],
+            7
+        ));
+        assert!(has_foreign_block_inhibitor(
+            &[row("idle", "streamer", "block", 42)],
+            7
+        ));
+        assert!(has_foreign_block_inhibitor(
+            &[row("sleep", "game", "block", 42)],
+            7
+        ));
+        assert!(has_foreign_block_inhibitor(
+            &[
+                row("sleep:idle", "barged", "block", 7),
+                row("idle", "game", "block", 42)
+            ],
+            7
+        ));
     }
 
     /// Accepts every action, and reports the same end for each one.

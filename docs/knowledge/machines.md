@@ -561,6 +561,16 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   updated on `InhibitionsChanged`. KDE routes ScreenSaver requests through
   PowerDevil. Linux also re-queries these sources every 60 seconds, so a
   missed change signal does not leave stale inhibitor state indefinitely.
+  barged's own keep-awake locks are not user activity. Workstation barged
+  runs as the desk user, so its `sleep:idle` lock has the same UID as the
+  user's. The daemon writes its PID and process start time to
+  `daemon-identity.json` in its state directory (`$XDG_STATE_HOME/barged`, or
+  `~/.local/state/barged`, when `state_dir` is unset), and the helper excludes
+  an idle block row only when its PID and start time match that daemon. The
+  row's `who` string is ignored, since any process can name itself `barged`.
+  A helper reads only the default state directory, so a daemon with a custom
+  `state_dir` is not recognised and its locks read as activity, as before.
+  GNOME and KDE never see barged's logind lock, so they are unchanged.
   The standard `org.freedesktop.ScreenSaver` API exposes no query for inhibit
   state. The helper uses these desktop APIs for queryable state.
   [PowerDevil policy enum](https://github.com/KDE/powerdevil/blob/v6.3.6/daemon/powerdevilpolicyagent.h#L62-L66)
@@ -893,8 +903,9 @@ fires only when all of these hold:
   is not zero;
 - no other application holds a `sleep` or `idle` **block** inhibitor in
   logind's `ListInhibitors` (games, streams and media keep the machine up in
-  their own right). barged's own `barged` locks and `delay`-mode inhibitors do
-  not count, and an unreadable list declines rather than guessing;
+  their own right). barged's own locks, matched by PID rather than by name,
+  and `delay`-mode inhibitors do not count, and an unreadable list declines
+  rather than guessing;
 - no run, service run, client presence hold or power countdown is active.
 
 The countdown uses the same path as `POST /v1/power` and the same polkit rule,
