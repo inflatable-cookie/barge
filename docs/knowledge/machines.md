@@ -791,7 +791,14 @@ platform runs and execute commands it is sent, strictly within these limits:
   all, so a fresh install starts even with the tools installed and the manager
   down. With the marker, a tool missing from `PATH` or a failed check refuses
   startup. Off Linux, podman runs directly
-  and startup does not clear its runs.
+  and startup does not clear its runs. Native-run commands instead inherit
+  `barged`'s own sandbox: while `ProtectKernelTunables`,
+  `ProtectKernelModules`, `ProtectControlGroups`, `LockPersonality` or a
+  non-empty `ReadWritePaths` remains in force, rootless Podman started from a
+  native run cannot create its pause user namespace (`newuidmap` cannot write
+  `uid_map`), even though container runs through transient units still work.
+  The workstation `runs.conf` drop-in resets all five; see
+  [installing `barged`](../install-barged.md#workstation).
 - **Sealed secrets and Git credential relay:** `barged` persists a static X25519
   sealing key (`sealing.key`, mode `0600`) in its state directory and reports
   its public key in signed state. Version 2 runs accept optional

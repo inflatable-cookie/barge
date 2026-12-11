@@ -2797,9 +2797,18 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     request
         .env
         .insert("TARGET_LITERAL".into(), "$BARGE_CACHE_DIR/target".into());
+    // Hold the prepare phase until the test stream is attached. A fast host
+    // can finish the whole run before an ungated attach is accepted, and a
+    // stream opened after finish replays only the log, with no stage events.
+    let stream_attached = server._temp.child("stream-attached-generic");
+    request.env.insert(
+        "STREAM_ATTACHED".into(),
+        stream_attached.to_str().unwrap().into(),
+    );
     request.prepare = Some(shell_argv(
         r#"
         set -eu
+        while [ ! -f "$STREAM_ATTACHED" ]; do sleep 0.01; done
         test a.txt -ef "$BARGE_WORK_DIR/a.txt"
         test "$BARGE_SCRATCH_DIR" = "$TMPDIR"
         test "$TMPDIR" = "$TMP"
@@ -2856,7 +2865,9 @@ fn v2_prepare_and_command_share_places_and_stream_in_order() {
     let (status, body) = server.post_json("/v1/runs/start", &request);
     assert_eq!(status, 202, "{body}");
     let started: RunStartResponse = serde_json::from_str(&body).unwrap();
-    let (status, events) = server.stream_events(&started.stream_path);
+    let (status, events) = server.stream_events_after_attach(&started.stream_path, || {
+        fs::write(&stream_attached, []).unwrap();
+    });
     assert_eq!(status, 200);
     let mut stages = Vec::new();
     let mut prepare_output = Vec::new();
@@ -5168,11 +5179,25 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
             return;
         }
         Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Inside a native run, this process inherits barged's systemd
+            // sandbox (a private mount namespace and seccomp filters from
+            // properties the runs drop-in does not reset). Rootless podman
+            // then cannot create its pause user namespace: newuidmap cannot
+            // write uid_map. That environment cannot exercise real container
+            // runs at all (barged's own podman calls escape the sandbox in
+            // transient units), so skip instead of failing operationally.
+            if stderr.contains("newuidmap") && stderr.contains("uid_map") {
+                eprintln!(
+                    "skipping real podman test: rootless user namespaces are not usable in this environment (newuidmap cannot write uid_map)"
+                );
+                return;
+            }
             panic!(
                 "podman image exists {image:?} failed operationally (status={}):\nstdout: {}\nstderr: {}",
                 out.status,
                 String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
+                stderr,
             );
         }
     }
