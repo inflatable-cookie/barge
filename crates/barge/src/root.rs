@@ -1,7 +1,7 @@
 //! Roots: a directory Barge created inside an area, its marker, and what a
 //! listing reports about it.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,11 @@ pub(crate) const ADOPTED_ROOT_SCHEMA: &str = "barge.root/2";
 
 /// The marker file that makes a folder a Barge-owned root.
 pub(crate) const MARKER_NAME: &str = ".barge-root.json";
+
+/// The hidden sibling a root is built in before it is published under its
+/// final name (`<prefix><id>`). A crash leaves one of these behind; it is
+/// never listed as a root, and maintain reaps it like a straggler.
+pub(crate) const CREATING_PREFIX: &str = ".barge-creating-";
 
 const MAX_ID: usize = 64;
 const MINT_ID_BYTES: usize = 8;
@@ -198,6 +203,222 @@ pub(crate) fn write_marker(folder: &Path, marker: &RootMarker) -> Result<()> {
 /// The folder name of an owned root.
 pub(crate) fn derived_folder(label: &str, id: &str) -> String {
     format!("{label}-{id}")
+}
+
+/// The hidden sibling folder a root with `id` is built in before publication.
+pub(crate) fn creating_folder(id: &str) -> String {
+    format!("{CREATING_PREFIX}{id}")
+}
+
+/// The root ID a creating folder name carries, when `name` is one.
+pub(crate) fn creating_id(name: &str) -> Option<&str> {
+    name.strip_prefix(CREATING_PREFIX)
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether a creating-prefixed folder carrying `marker` is a proven
+/// half-created root: a Barge-created (v1) marker naming the ID in its own
+/// name. The marker is the ownership proof — a name alone proves nothing,
+/// so a sibling whose marker was never published (or is unreadable, or
+/// belongs to another area) is not a leftover by this test and stays
+/// reported like any other foreign folder.
+pub(crate) fn is_creating_leftover(name: &str, marker: &RootMarker) -> bool {
+    marker.schema == ROOT_SCHEMA && creating_id(name).is_some_and(|id| id == marker.id)
+}
+
+/// The schema name of a creating sibling's ownership file.
+pub(crate) const CREATING_SCHEMA: &str = "barge.creating/1";
+
+/// The ownership file a creating sibling holds as its first content,
+/// written immediately after Barge makes the sibling folder and removed
+/// again once the root marker exists. It is what proves ownership of a
+/// sibling whose marker was never published. A folder Barge did not make
+/// never receives one: the file is written only inside a sibling this
+/// creation just made, so its presence — like the marker's — is proof,
+/// and its absence means nothing is proven.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CreatingOwnership {
+    pub schema: String,
+    /// `<namespace>/<area>`.
+    pub area: String,
+    pub id: String,
+    pub created_unix_ms: u64,
+    /// Fields this build does not know, kept so a write puts them back.
+    #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
+    pub extra: crate::Extra,
+}
+
+/// The ownership file name inside a creating sibling.
+pub(crate) const CREATING_NAME: &str = ".barge-creating.json";
+
+/// Publish the ownership file into a just-made creating sibling.
+pub(crate) fn write_creating_ownership(folder: &Path, ownership: &CreatingOwnership) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(ownership).map_err(|source| {
+        Error::unknown_state(format!("cannot encode a creating ownership file: {source}"))
+    })?;
+    publish(&folder.join(CREATING_NAME), &bytes)
+}
+
+/// Parse ownership bytes, when they are a complete record for `id`.
+fn parse_creating_ownership(bytes: &[u8], id: &str) -> Option<CreatingOwnership> {
+    let ownership: CreatingOwnership = serde_json::from_slice(bytes).ok()?;
+    (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
+}
+
+/// Read a proof file's bytes through an open descriptor, when it opened
+/// as a regular file. The open never follows a symlink and never blocks
+/// on a special file, whatever sits at the path.
+fn read_opened(file: std::io::Result<File>) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut file = file.ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Read the ownership proof in a creating sibling, when it holds a valid
+/// one for `id`: the ownership file itself, or — when a crash stopped its
+/// publish after the temporary file was completely written but before it
+/// was renamed into place — that temporary file. Recovery is by content,
+/// never by name alone: a temporary counts only when its bytes parse as a
+/// complete ownership record for this ID, so an incomplete write proves
+/// nothing. A present-but-invalid ownership file is never skipped over.
+/// Every candidate is opened as a regular file without following links,
+/// so a special file at a proof name can neither block nor prove.
+pub(crate) fn read_creating_ownership(folder: &Path, id: &str) -> Option<CreatingOwnership> {
+    let final_path = folder.join(CREATING_NAME);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        let bytes = read_opened(crate::os::open_regular_nofollow(&final_path))?;
+        return parse_creating_ownership(&bytes, id);
+    }
+    let mut temps: Vec<PathBuf> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_temp_of(name, CREATING_NAME))
+        })
+        .collect();
+    temps.sort();
+    temps.into_iter().find_map(|path| {
+        read_opened(crate::os::open_regular_nofollow(&path))
+            .and_then(|bytes| parse_creating_ownership(&bytes, id))
+    })
+}
+
+/// Read the ownership proof through an already-open sibling folder, for
+/// revalidation: names come from listing the folder, but every candidate
+/// is opened relative to the opened descriptor, without following links.
+pub(crate) fn read_creating_ownership_in(
+    directory: &File,
+    folder: &Path,
+    id: &str,
+) -> Option<CreatingOwnership> {
+    match crate::os::open_marker_at(directory, CREATING_NAME) {
+        Ok(file) => {
+            return read_opened(Ok(file)).and_then(|bytes| parse_creating_ownership(&bytes, id));
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut temps: Vec<String> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_temp_of(name, CREATING_NAME))
+        .collect();
+    temps.sort();
+    temps.into_iter().find_map(|name| {
+        read_opened(crate::os::open_marker_at(directory, &name))
+            .and_then(|bytes| parse_creating_ownership(&bytes, id))
+    })
+}
+
+/// Whether `name` is the temporary file a publish writes beside `base`
+/// (`state::publish` names it `.{base}.<unique>.tmp`). Used only to limit
+/// what a proven sibling may hold, never as proof itself.
+fn is_temp_of(name: &str, base: &str) -> bool {
+    name.starts_with(&format!(".{base}.")) && name.ends_with(".tmp")
+}
+
+/// Whether `name` is a temporary file of the marker or ownership publish.
+fn is_creating_temp(name: &str) -> bool {
+    is_temp_of(name, MARKER_NAME) || is_temp_of(name, CREATING_NAME)
+}
+
+/// Whether every entry in `path` is the ownership file or a temporary file
+/// of the two publishes a sibling undergoes before its marker exists: the
+/// only contents a sibling can hold before its marker is published.
+fn creating_contents_are_barges(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    entries.flatten().all(|entry| {
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+            && (name == CREATING_NAME || is_creating_temp(&name))
+    })
+}
+
+/// Whether the creating-prefixed folder `name` inside `directory` is a
+/// proven half-created root of `area`: either its published v1 marker
+/// proves it, or no marker was published but the ownership file written
+/// as the sibling's first content does — and it holds nothing beyond
+/// Barge's own publish files. Anything else (including the empty folder
+/// a crash in the instant after creation leaves, before the ownership
+/// file could be written) is not Barge's to suppress or reap.
+pub(crate) fn proven_creating_leftover(
+    directory: &Path,
+    name: &str,
+    marker: &MarkerRead,
+    area: &str,
+) -> bool {
+    match marker {
+        MarkerRead::Valid(marker) => marker.area == area && is_creating_leftover(name, marker),
+        MarkerRead::Missing => {
+            let Some(id) = creating_id(name) else {
+                return false;
+            };
+            let sibling = directory.join(name);
+            read_creating_ownership(&sibling, id).is_some_and(|own| own.area == area)
+                && creating_contents_are_barges(&sibling)
+        }
+        MarkerRead::Invalid(_) => false,
+    }
+}
+
+/// Whether an opened creating sibling is still a proven half-created root
+/// of `area`, reading its ownership proof through the opened descriptor.
+/// The caller has already established the opened folder's identity; this
+/// is the same proof test as [`proven_creating_leftover`] over that folder.
+pub(crate) fn proven_creating_leftover_in(
+    opened: &File,
+    directory: &Path,
+    name: &str,
+    marker: &MarkerRead,
+    area: &str,
+) -> bool {
+    match marker {
+        MarkerRead::Valid(marker) => marker.area == area && is_creating_leftover(name, marker),
+        MarkerRead::Missing => {
+            let Some(id) = creating_id(name) else {
+                return false;
+            };
+            let sibling = directory.join(name);
+            read_creating_ownership_in(opened, &sibling, id).is_some_and(|own| own.area == area)
+                && creating_contents_are_barges(&sibling)
+        }
+        MarkerRead::Invalid(_) => false,
+    }
 }
 
 /// Validate a label a consumer supplies for a root.

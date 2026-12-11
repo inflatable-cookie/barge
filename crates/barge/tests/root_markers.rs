@@ -12,8 +12,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use barge::testing::TempDir;
 use barge::{
-    Absent, Barge, Class, FakeOs, MaintainConfig, MaintainOptions, ManualClock, Placement,
-    StragglerAction, StragglerMode, VolumeRegistration,
+    Absent, AreaSpec, Barge, Class, FakeOs, MaintainConfig, MaintainOptions, ManualClock,
+    Placement, StragglerAction, StragglerMode, VolumeRegistration,
 };
 
 const GIB: u64 = 1 << 30;
@@ -213,6 +213,268 @@ fn doctor_names_folders_made_by_hand_without_counting_them_as_drift() {
 
     fs::remove_dir(&by_hand).unwrap();
     assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
+}
+
+#[test]
+fn a_half_created_root_is_ignored_by_listing_and_reaped_by_maintain_after_grace() {
+    let setup = setup("root-markers-creating");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let half = scratch
+        .create("half", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+
+    // A crash after the marker but before publication leaves the root in its
+    // hidden creating sibling, under no final name.
+    let leftover = half
+        .path
+        .parent()
+        .unwrap()
+        .join(format!(".barge-creating-{}", half.id));
+    fs::rename(&half.path, &leftover).unwrap();
+    assert!(leftover.join(MARKER).is_file());
+
+    // Listing and doctor ignore it entirely: not a root, not a straggler.
+    let listing = scratch.roots().unwrap();
+    assert_eq!(listing.roots.len(), 1);
+    assert_eq!(listing.roots[0].id, live.id);
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
+
+    // Inside grace maintain keeps it; past grace it reaps it like a straggler.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    for entry in [&leftover, &leftover.join(MARKER)] {
+        set_mtime(entry, NOW_MS - DAY_MS);
+    }
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(leftover.exists(), "a leftover inside grace is kept");
+
+    for entry in [&leftover, &leftover.join(MARKER)] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        swept
+            .stragglers
+            .iter()
+            .any(|s| s.path == leftover && s.action == StragglerAction::Deleted),
+        "{:?}",
+        swept.stragglers
+    );
+    assert!(!leftover.exists());
+    assert!(live.path.join(MARKER).is_file());
+    assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn markerless_creating_leftovers_are_reaped_by_maintain_after_grace() {
+    let setup = setup("root-markers-creating-markerless");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let area_dir = live.path.parent().unwrap().to_path_buf();
+
+    // The two pre-marker crash states: an empty sibling, and one holding
+    // only the temporary file a marker publish writes beside the marker.
+    let empty = area_dir.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&empty).unwrap();
+    let temp_only = area_dir.join(".barge-creating-fedcba9876543210");
+    fs::create_dir(&temp_only).unwrap();
+    let temp_file = temp_only.join("..barge-root.json.4242.7.tmp");
+    fs::write(&temp_file, b"{\"schema\":\"barge.root/1\"").unwrap();
+
+    // No marker was ever published, so nothing proves Barge owns these:
+    // listing reports them as ordinary stragglers, never as roots.
+    let listing = scratch.roots().unwrap();
+    assert_eq!(listing.roots.len(), 1, "{listing:?}");
+    assert_eq!(listing.roots[0].id, live.id);
+    assert_eq!(listing.stragglers.len(), 2, "{listing:?}");
+    assert!(listing.stragglers.iter().any(|s| s.path == empty));
+    assert!(listing.stragglers.iter().any(|s| s.path == temp_only));
+
+    // Inside the scratch class folder the ordinary straggler grace rule
+    // applies to them, exactly as to any foreign folder.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    for entry in [&empty, &temp_only, &temp_file] {
+        set_mtime(entry, NOW_MS - DAY_MS);
+    }
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(empty.exists() && temp_only.exists(), "inside grace");
+
+    for entry in [&empty, &temp_only, &temp_file] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    for leftover in [&empty, &temp_only] {
+        assert!(
+            swept
+                .stragglers
+                .iter()
+                .any(|s| &s.path == leftover && s.action == StragglerAction::Deleted),
+            "{} not reaped: {:?}",
+            leftover.display(),
+            swept.stragglers
+        );
+        assert!(!leftover.exists());
+    }
+    assert!(live.path.join(MARKER).is_file());
+    assert_eq!(scratch.roots().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted() {
+    let setup = setup("root-markers-creating-foreign");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+
+    // A caller-owned folder whose name and contents merely resemble a
+    // crash leftover: a minted-looking suffix and a file whose name looks
+    // like a marker temporary. Neither proves Barge created it.
+    let foreign = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&foreign).unwrap();
+    let notes = foreign.join("..barge-root.json.notes.tmp");
+    fs::write(&notes, b"the caller's own notes").unwrap();
+    // Even a special file at the ownership name must not block maintain's
+    // proof check or count as proof.
+    let fifo = foreign.join(".barge-creating.json");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    for entry in [&foreign, &notes] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, foreign);
+
+    // Past grace, in delete mode, maintain still leaves it alone outside
+    // the scratch class folders: unproven folders are never deleted there.
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        !report
+            .stragglers
+            .iter()
+            .any(|s| s.path == foreign && s.action == StragglerAction::Deleted),
+        "{:?}",
+        report.stragglers
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
+    assert!(fs::symlink_metadata(&fifo).is_ok(), "the FIFO is untouched");
+}
+
+#[test]
+fn a_markerless_sibling_with_an_ownership_file_is_reaped_in_a_non_scratch_area() {
+    let setup = setup("root-markers-creating-ownership");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+
+    // The pre-marker crash state in a non-scratch area: a sibling holding
+    // only the ownership file written as its first content.
+    let sibling = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&sibling).unwrap();
+    let ownership = sibling.join(".barge-creating.json");
+    fs::write(
+        &ownership,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"0123456789abcdef","created_unix_ms":1}"#,
+    )
+    .unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+
+    setup
+        .barge
+        .set_maintain_config(&delete_mode(7 * DAY_MS / 1000))
+        .unwrap();
+    for entry in [&sibling, &ownership] {
+        set_mtime(entry, NOW_MS - DAY_MS);
+    }
+    setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(sibling.exists(), "inside grace");
+
+    for entry in [&sibling, &ownership] {
+        set_mtime(entry, NOW_MS - 8 * DAY_MS);
+    }
+    let swept = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        swept
+            .stragglers
+            .iter()
+            .any(|s| s.path == sibling && s.action == StragglerAction::Deleted),
+        "{:?}",
+        swept.stragglers
+    );
+    assert!(!sibling.exists());
+}
+
+#[test]
+fn an_interrupted_creating_cleanup_resumes_in_a_non_scratch_area() {
+    use std::os::unix::fs::MetadataExt;
+
+    let setup = setup("root-markers-creating-resume");
+    let area = setup
+        .barge
+        .area(AreaSpec::new("test", "roots", "Stash"))
+        .unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    let root = area.create_root("slot").unwrap();
+    // A proven leftover, claimed into a synthetic trash wrapper by a pass
+    // that then stopped before deleting it (crash or pause after the move).
+    let sibling = directory.join(format!(".barge-creating-{}", root.id));
+    fs::rename(&root.path, &sibling).unwrap();
+    fs::write(sibling.join("data.bin"), b"payload").unwrap();
+    let trash_dir = directory.join(".trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let wrapper = trash_dir.join(".barge-straggler-aaaaaaaaaaaaaaaa");
+    fs::create_dir(&wrapper).unwrap();
+    let payload = wrapper.join("payload");
+    fs::rename(&sibling, &payload).unwrap();
+    let identity = fs::symlink_metadata(&payload).unwrap();
+    fs::write(
+        wrapper.join(MARKER),
+        format!(
+            concat!(
+                "{{\"schema\":\"barge.root/2\",\"area\":\"barge/stragglers\",",
+                "\"id\":\"aaaaaaaaaaaaaaaa\",\"label\":\"straggler\",",
+                "\"created_unix_ms\":1,\"folder\":\".barge-straggler-aaaaaaaaaaaaaaaa\",",
+                "\"payload_dev\":{},\"payload_ino\":{}}}"
+            ),
+            identity.dev(),
+            identity.ino()
+        ),
+    )
+    .unwrap();
+
+    // The next pass resumes the claim where the interrupted one stopped.
+    let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(!wrapper.exists(), "resumed claim deleted: {report:?}");
+    assert!(report.deleted.iter().any(|d| d.path == wrapper));
 }
 
 /// Restores a folder's mode so the fixture can still be removed.

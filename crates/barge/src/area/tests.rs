@@ -1009,8 +1009,9 @@ fn many_holds_flush_sizes_but_not_acquisition_timestamps() {
     let roots: Vec<_> = (0..256)
         .map(|_| area.create_root("slot").unwrap())
         .collect();
-    // Each root's ownership marker remains durable in its own directory.
-    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (256, 256));
+    // Each root's marker and sibling ownership file each remain durable:
+    // one file sync and one folder sync apiece, per root.
+    assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (512, 512));
     crate::state::SYNC_COUNTS.with(|counts| counts.set((0, 0)));
     let holds: Vec<_> = roots
         .iter()
@@ -1040,4 +1041,386 @@ fn clearing_a_cached_size_is_durable() {
     hold::record_activity(&activity, &root.id, 3, hold::RecordedSize::Unknown).unwrap();
     assert_eq!(crate::state::SYNC_COUNTS.with(Cell::get), (1, 1));
     assert_eq!(hold::read_activity_bytes(&activity, &root.id), None);
+}
+
+/// The hidden creating siblings currently inside `directory`, sorted.
+fn creating_siblings(directory: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| root::creating_id(&path.file_name().unwrap().to_string_lossy()).is_some())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Create the final folder the in-flight root is about to publish onto, as a
+/// racing writer that took the name first would. Returns that folder.
+fn occupy_final_name(directory: &Path) -> PathBuf {
+    let sibling = creating_siblings(directory)
+        .into_iter()
+        .next()
+        .expect("the creating sibling exists");
+    let MarkerRead::Valid(marker) = root::read_marker(&sibling) else {
+        panic!("the marker is written before publication");
+    };
+    let occupied = directory.join(root::derived_folder(&marker.label, &marker.id));
+    fs::create_dir(&occupied).unwrap();
+    occupied
+}
+
+/// Occupy the final name on every publish attempt, as hooks are one-shot.
+fn install_occupy_hook(directory: PathBuf) {
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            occupy_final_name(&directory);
+            install_occupy_hook(directory);
+        }));
+    });
+}
+
+#[test]
+fn a_crash_after_the_marker_before_publish_leaves_no_visible_root() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("simulated crash")));
+    });
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // The marker exists, but only inside the hidden sibling: nothing is
+    // visible under a final root name, and listing ignores the sibling.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    let MarkerRead::Valid(marker) = root::read_marker(&siblings[0]) else {
+        panic!("the crash left a readable marker in the sibling");
+    };
+    assert!(!directory
+        .join(root::derived_folder(&marker.label, &marker.id))
+        .exists());
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+}
+
+#[test]
+fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    CREATE_BEFORE_MARKER_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| panic!("simulated crash")));
+    });
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // The sibling exists and holds its ownership file — written as its
+    // first content — but no marker. The ownership file proves Barge
+    // made it, so listing suppresses it exactly like the post-marker
+    // leftover: never a root, never a straggler.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    let entries: Vec<String> = fs::read_dir(&siblings[0])
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, [root::CREATING_NAME], "no marker was published");
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+}
+
+#[test]
+fn a_crash_before_the_ownership_rename_still_proves_the_sibling_by_its_complete_temporary() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    // Stop the ownership publish after its temporary file is completely
+    // written and synced, before it is renamed into place.
+    crate::state::set_before_rename(Some(Box::new(|| panic!("simulated crash"))));
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // Only the temporary remains: no ownership file at its final name, no
+    // marker. Its complete content is the proof, so listing suppresses
+    // the sibling exactly like a renamed ownership file would.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    let temporary = siblings[0]
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(temporary.len(), 1, "{temporary:?}");
+    let temporary_name = temporary[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        temporary_name.starts_with("..barge-creating.json.") && temporary_name.ends_with(".tmp"),
+        "{temporary_name}"
+    );
+    assert!(!siblings[0].join(root::CREATING_NAME).exists());
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+
+    // An incomplete temporary proves nothing by its name: truncated to a
+    // partial record, the same sibling is reported as a straggler.
+    fs::write(&temporary[0], b"{\"schema\":\"barge.creating/1\"").unwrap();
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, siblings[0]);
+}
+
+#[test]
+fn special_files_at_proof_names_neither_block_nor_prove() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    let mkfifo = |path: &Path| {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+    };
+
+    // A FIFO at the ownership file name: reading it must not block, and
+    // it proves nothing.
+    let fifo_final = directory.join(".barge-creating-aaaaaaaaaaaaaaaa");
+    fs::create_dir(&fifo_final).unwrap();
+    mkfifo(&fifo_final.join(root::CREATING_NAME));
+
+    // A FIFO at an ownership temporary name.
+    let fifo_temp = directory.join(".barge-creating-bbbbbbbbbbbbbbbb");
+    fs::create_dir(&fifo_temp).unwrap();
+    mkfifo(&fifo_temp.join("..barge-creating.json.4242.1.tmp"));
+
+    // A symlink at the ownership name pointing at a complete, valid
+    // ownership record elsewhere: following it would prove the folder,
+    // so the read must refuse to follow.
+    let linked = directory.join(".barge-creating-cccccccccccccccc");
+    fs::create_dir(&linked).unwrap();
+    let target = directory.join("elsewhere.json");
+    fs::write(
+        &target,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"cccccccccccccccc","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, linked.join(root::CREATING_NAME)).unwrap();
+
+    // A symlink at a temporary name, likewise refused.
+    let linked_temp = directory.join(".barge-creating-dddddddddddddddd");
+    fs::create_dir(&linked_temp).unwrap();
+    let target2 = directory.join("elsewhere2.json");
+    fs::write(
+        &target2,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"dddddddddddddddd","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &target2,
+        linked_temp.join("..barge-creating.json.4242.1.tmp"),
+    )
+    .unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 4, "{listing:?}");
+    for sibling in [&fifo_final, &fifo_temp, &linked, &linked_temp] {
+        assert!(
+            listing.stragglers.iter().any(|s| &s.path == sibling),
+            "{} reported unproven",
+            sibling.display()
+        );
+    }
+}
+
+#[test]
+fn unknown_creating_prefix_entries_are_reported_as_stragglers() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    // A foreign folder that merely starts with the prefix.
+    let foreign = directory.join(".barge-creating-backup");
+    fs::create_dir(&foreign).unwrap();
+    // A damaged sibling: unreadable marker next to unrelated contents.
+    let damaged = directory.join(".barge-creating-0123456789abcdef");
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join(root::MARKER_NAME), b"not a marker").unwrap();
+    fs::write(damaged.join("notes.txt"), b"mine").unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 2, "{listing:?}");
+    assert!(listing
+        .stragglers
+        .iter()
+        .any(|s| s.path == foreign && s.reason.contains("not a recognized Barge root")));
+    assert!(listing
+        .stragglers
+        .iter()
+        .any(|s| s.path == damaged && s.reason.contains("cannot parse")));
+}
+
+#[test]
+fn an_adopted_root_may_use_the_creating_prefix_as_its_folder_name() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(directory.join(".barge-creating-foo")).unwrap();
+
+    // A caller-chosen folder with the creating prefix, adopted before or
+    // after atomic creation existed, is a published root: its recorded
+    // folder distinguishes it from a half-created sibling.
+    let root = area
+        .adopt_root(".barge-creating-foo", "slot", "adopted-1")
+        .unwrap();
+    let listing = area.list_without_bytes().unwrap();
+    assert_eq!(listing.roots.len(), 1, "{listing:?}");
+    assert_eq!(listing.roots[0].id, root.id);
+    assert_eq!(listing.roots[0].path, root.path);
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+    assert_eq!(area.resolve("adopted-1").unwrap().path, root.path);
+
+    // Duplicate-ID checks see it too, so a second root cannot take its ID.
+    fs::create_dir(directory.join("other")).unwrap();
+    let error = area.adopt_root("other", "slot", "adopted-1").unwrap_err();
+    assert_eq!(error.kind(), crate::error::ErrorKind::Refused);
+    assert!(error.message().contains("already used"), "{error}");
+}
+
+#[test]
+fn a_pre_existing_sibling_is_never_claimed_as_ours() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    // A foreign folder already occupies the sibling name this creation
+    // would mint, holding only a file whose name resembles a marker
+    // temporary. Creation must discover the collision at `create_dir` —
+    // before writing anything — and leave the occupant exactly as found.
+    let id = "0123456789abcdef";
+    let foreign = directory.join(root::creating_folder(id));
+    fs::create_dir(&foreign).unwrap();
+    let notes = foreign.join("..barge-root.json.notes.tmp");
+    fs::write(&notes, b"the caller's own notes").unwrap();
+    let marker = RootMarker {
+        schema: root::ROOT_SCHEMA.to_string(),
+        area: area.key().label(),
+        id: id.to_string(),
+        label: "slot".to_string(),
+        created_unix_ms: 1,
+        expires_unix_ms: None,
+        folder: None,
+        extra: crate::Extra::new(),
+    };
+    let final_path = directory.join(format!("slot-{id}"));
+    let outcome = publish_new_root(&directory, &final_path, id, &marker).unwrap();
+    assert!(
+        matches!(outcome, RootPublish::Occupied(_)),
+        "the occupied sibling is refused, not claimed"
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
+    assert!(
+        !foreign.join(root::CREATING_NAME).exists(),
+        "no ownership file was written into a folder Barge did not make"
+    );
+    assert!(!final_path.exists());
+    // And it stays reported, never suppressed as a leftover.
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, foreign);
+}
+
+#[test]
+fn a_taken_final_name_is_not_clobbered_and_creation_retries() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    let occupied = Rc::new(RefCell::new(None));
+    let hook_occupied = occupied.clone();
+    let hook_directory = directory.clone();
+    CREATE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *hook_occupied.borrow_mut() = Some(occupy_final_name(&hook_directory));
+        }));
+    });
+
+    let root = area.create_root("slot").unwrap();
+
+    let occupied = occupied.borrow().clone().expect("the hook ran");
+    assert_ne!(root.path, occupied);
+    assert!(occupied.is_dir(), "the occupant stays");
+    assert!(
+        fs::read_dir(&occupied).unwrap().next().is_none(),
+        "nothing was published into the occupant"
+    );
+    assert!(!occupied.join(root::MARKER_NAME).exists());
+    assert!(creating_siblings(&directory).is_empty());
+    let published: Vec<String> = fs::read_dir(&root.path)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        published,
+        [root::MARKER_NAME],
+        "the ownership file is removed once the marker exists"
+    );
+    assert_eq!(area.list_without_bytes().unwrap().roots.len(), 1);
+}
+
+#[test]
+fn creation_gives_up_after_three_taken_final_names_without_touching_them() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    install_occupy_hook(directory.clone());
+
+    let error = area.create_root("slot").unwrap_err();
+
+    assert!(error.message().contains("cannot create a root"), "{error}");
+    assert!(creating_siblings(&directory).is_empty());
+    let occupants: Vec<PathBuf> = fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("slot-")
+        })
+        .collect();
+    assert_eq!(occupants.len(), 3, "{occupants:?}");
+    for occupant in occupants {
+        assert!(
+            fs::read_dir(&occupant).unwrap().next().is_none(),
+            "{} was not clobbered",
+            occupant.display()
+        );
+    }
 }

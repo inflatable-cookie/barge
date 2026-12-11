@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -25,7 +26,8 @@ use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{
-    marker_folder, read_marker, read_marker_in, write_marker, MarkerRead, RootMarker,
+    creating_id, is_creating_leftover, marker_folder, proven_creating_leftover,
+    proven_creating_leftover_in, read_marker, read_marker_in, write_marker, MarkerRead, RootMarker,
     ADOPTED_ROOT_SCHEMA, MARKER_NAME,
 };
 use crate::space::{SkippedRoot, SweptRoot};
@@ -1246,24 +1248,33 @@ fn maintain_area(
         }
     }
 
-    if !dry_run && crate::scratch::is_scratch(area) {
-        let area_dir = area.volume().base().join(area.record().effective_folder());
-        if class_dir.is_some_and(|class_dir| area_dir.starts_with(class_dir)) && area_dir.is_dir() {
-            match resume_straggler_trash(&area_dir, &mut pass.bounded) {
-                Ok(true) => {
-                    return Some(MaintainCursor {
-                        volume: volume_name,
-                        area: area_label,
-                        phase: MaintainPhase::Stragglers,
-                        dir_index: None,
-                        entry: area_cursor
-                            .filter(|cursor| cursor.phase == MaintainPhase::Stragglers)
-                            .and_then(|cursor| cursor.entry.clone()),
-                        class_stragglers: false,
-                    });
+    // Finish straggler claims an earlier pass moved into this area's
+    // trash. Every area that creates such claims resumes them — scratch
+    // areas through their class folder, proven creating leftovers in any
+    // area through the creating sweep — or an interrupted deletion would
+    // strand its wrapper where ordinary trash sweeping refuses it.
+    if !dry_run {
+        if let Ok(directories) = area.search_dirs() {
+            for (directory, _on_volume) in directories {
+                if !directory.is_dir() {
+                    continue;
                 }
-                Ok(false) => {}
-                Err(error) => record_error(first_error, error),
+                match resume_straggler_trash(&directory, &mut pass.bounded) {
+                    Ok(true) => {
+                        return Some(MaintainCursor {
+                            volume: volume_name,
+                            area: area_label,
+                            phase: MaintainPhase::Stragglers,
+                            dir_index: None,
+                            entry: area_cursor
+                                .filter(|cursor| cursor.phase == MaintainPhase::Stragglers)
+                                .and_then(|cursor| cursor.entry.clone()),
+                            class_stragglers: false,
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(error) => record_error(first_error, error),
+                }
             }
         }
     }
@@ -1320,7 +1331,102 @@ fn maintain_area(
         }
     }
 
+    // Half-created roots a crash left in any area (scratch or not) are reaped
+    // like stragglers once past grace. This runs last in the area pass and is
+    // not cursor-gated: on a resumed pass it simply re-examines the few
+    // creating siblings, and a pause returns a Stragglers cursor, which no
+    // earlier phase of a resumed pass still needs.
+    if pass.config.straggler_grace_s > 0 {
+        match sweep_creating_folders(area, dry_run, pass) {
+            Ok(true) => {
+                return Some(MaintainCursor {
+                    volume: volume_name,
+                    area: area_label,
+                    phase: MaintainPhase::Stragglers,
+                    dir_index: None,
+                    entry: None,
+                    class_stragglers: false,
+                });
+            }
+            Ok(false) => {}
+            Err(error) => pass.record_straggler_error(first_error, error),
+        }
+    }
+
     None
+}
+
+/// Reap creating siblings a crash left in this area's folders. A sibling
+/// is touched only when proven: its published v1 marker names this area
+/// and the ID in its name, or no marker was published but the ownership
+/// file written as its first content still proves Barge made it (and it
+/// holds nothing beyond Barge's own publish files). Everything else —
+/// including the empty sibling a crash in the instant after creation
+/// leaves — is left to the ordinary straggler rules. Runs in every area.
+fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_>) -> Result<bool> {
+    let key = area.key().label();
+    for (directory, _on_volume) in area.search_dirs()? {
+        if !is_real_dir(&directory) {
+            continue;
+        }
+        for entry_path in sorted_dir_entries(&directory)? {
+            let name = entry_name(&entry_path);
+            if creating_id(&name).is_none() || !is_real_dir(&entry_path) {
+                continue;
+            }
+            let proven =
+                proven_creating_leftover(&directory, &name, &read_marker(&entry_path), &key);
+            if !proven {
+                continue;
+            }
+            // Capture the folder's identity with the classification. The
+            // deletion revalidates both on the folder it actually opened,
+            // so a replacement at this path is never claimed by mistake.
+            let identity = fs::symlink_metadata(&entry_path)
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .unwrap_or_default();
+            let revalidate_key = key.clone();
+            let revalidate = move |tree: &Tree, path: &Path| {
+                creating_revalidated(tree, path, &revalidate_key, identity)
+            };
+            if process_straggler(
+                &entry_path,
+                &directory,
+                Some(area),
+                dry_run,
+                pass,
+                Some(&revalidate),
+            )? {
+                return Ok(true);
+            }
+            pass.bounded.did_work = true;
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the folder `tree` was opened on is still the proven half-created
+/// root classified for `area_key`: same device and inode, and its proof —
+/// the marker read through the opened descriptor, or the sibling's own
+/// ownership file — still proves it.
+fn creating_revalidated(tree: &Tree, path: &Path, area_key: &str, identity: (u64, u64)) -> bool {
+    let opened = match tree.directory().metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if (opened.dev(), opened.ino()) != identity {
+        return false;
+    }
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    proven_creating_leftover_in(
+        tree.directory(),
+        directory,
+        &entry_name(path),
+        &read_marker_in(tree.directory(), path),
+        area_key,
+    )
 }
 
 fn sweep_scratch_bounded(
@@ -1513,6 +1619,37 @@ fn resume_straggler_trash(parent: &Path, sweep: &mut BoundedSweep<'_>) -> Result
             Err(error) => return Err(Error::io("cannot inspect", &payload_path, &error)),
         };
         if let Some(payload) = payload_tree.as_ref() {
+            // The claim marker records the claimed folder's identity: a
+            // payload that no longer matches it was replaced after the
+            // claim (or after a crash) and is refused, never deleted.
+            // Claims written before identities were recorded carry none
+            // and resume as before.
+            let claimed = match &marker {
+                MarkerRead::Valid(marker) => {
+                    let dev = marker.extra.get("payload_dev").and_then(|v| v.as_u64());
+                    let ino = marker.extra.get("payload_ino").and_then(|v| v.as_u64());
+                    match (dev, ino) {
+                        (Some(dev), Some(ino)) => Some((dev, ino)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(claimed) = claimed {
+                let actual = payload
+                    .directory()
+                    .metadata()
+                    .map(|metadata| (metadata.dev(), metadata.ino()))
+                    .unwrap_or_default();
+                if actual != claimed {
+                    sweep.report.kept.push(SkippedRoot {
+                        path,
+                        reason: "the straggler payload changed after it was claimed".to_string(),
+                    });
+                    sweep.did_work = true;
+                    continue;
+                }
+            }
             if !payload.try_lock_exclusive()? {
                 sweep.report.kept.push(SkippedRoot {
                     path,
@@ -1561,6 +1698,16 @@ fn scan_straggler_dir(
         let name = entry_name(&entry_path);
         if matches!(name.as_str(), BARGE_DIR | TRASH_DIR) {
             continue;
+        }
+        // Inside an area, proven half-created roots are reaped by
+        // `sweep_creating_folders`, which runs for every area; the scratch
+        // straggler scan must not process them twice. Every other
+        // creating-prefixed entry is an ordinary straggler here.
+        if let Some(area) = area {
+            if proven_creating_leftover(dir, &name, &read_marker(&entry_path), &area.key().label())
+            {
+                continue;
+            }
         }
         if rel_prefix.is_empty() && name == ".preferred" {
             continue;
@@ -1639,7 +1786,7 @@ fn scan_straggler_dir(
                 continue;
             }
         }
-        if process_straggler(&entry_path, trash_parent, area, dry_run, pass)? {
+        if process_straggler(&entry_path, trash_parent, area, dry_run, pass, None)? {
             *last_entry = Some(rel_path);
             return Ok(true);
         }
@@ -1655,6 +1802,7 @@ fn process_straggler(
     area: Option<&Area>,
     dry_run: bool,
     pass: &mut MaintainPass<'_>,
+    revalidate: Option<&Revalidate<'_>>,
 ) -> Result<bool> {
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
         pass.bounded.report.kept.push(SkippedRoot {
@@ -1789,7 +1937,7 @@ fn process_straggler(
         return Ok(false);
     }
 
-    match delete_straggler(entry_path, trash_parent, area, &pass.bounded)? {
+    match delete_straggler(entry_path, trash_parent, area, &pass.bounded, revalidate)? {
         DeleteOutcome::Gone => {}
         DeleteOutcome::Kept(reason) => {
             pass.bounded.report.kept.push(SkippedRoot {
@@ -1835,6 +1983,19 @@ fn process_straggler(
     Ok(false)
 }
 
+/// Revalidation run on the opened tree, under its lock, immediately before
+/// a folder classified by its contents is claimed for deletion.
+type Revalidate<'a> = dyn Fn(&Tree, &Path) -> bool + 'a;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after revalidation, immediately before a classified folder is
+    /// claimed, so a test can replace it in that last window.
+    static BEFORE_CLAIM_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[derive(Debug)]
 enum DeleteOutcome {
     Gone,
     Kept(String),
@@ -1847,6 +2008,7 @@ fn delete_straggler(
     trash_parent: &Path,
     area: Option<&Area>,
     sweep: &BoundedSweep<'_>,
+    revalidate: Option<&Revalidate<'_>>,
 ) -> Result<DeleteOutcome> {
     if sweep.clock.now_monotonic() >= sweep.deadline {
         return Ok(DeleteOutcome::Paused { bytes: 0 });
@@ -1902,8 +2064,55 @@ fn delete_straggler(
                 return Ok(DeleteOutcome::Kept(reason));
             }
         }
+        // A caller that classified this folder by its contents (a proven
+        // creating leftover) revalidates ownership and identity on the
+        // folder actually opened, still under its lock, immediately
+        // before it is claimed: a replacement at this path is kept.
+        let claimed_identity = tree
+            .directory()
+            .metadata()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .unwrap_or_default();
+        if let Some(revalidate) = revalidate {
+            if !revalidate(&tree, entry_path) {
+                return Ok(DeleteOutcome::Kept(
+                    "changed while maintain was inspecting it".to_string(),
+                ));
+            }
+        }
+        #[cfg(test)]
+        BEFORE_CLAIM_HOOK.with(|hook| {
+            let callback = hook.borrow_mut().take();
+            if let Some(hook) = callback {
+                hook();
+            }
+        });
         let (tree, _source_tree, trash_path) =
             move_straggler_tree_to_trash(tree, entry_path, &trash_dir, sweep.clock.now_unix_ms())?;
+        // The claim renames by path, so verify the payload that landed in
+        // the wrapper is still the opened folder. A replacement swapped in
+        // after revalidation is renamed back to its path and kept; the
+        // wrapper goes with it. If the rollback rename fails, the wrapper
+        // (whose marker records the claimed identity) stays for a later
+        // pass to refuse, never to delete blindly.
+        if revalidate.is_some() {
+            let payload = trash_path.join("payload");
+            let payload_identity = fs::symlink_metadata(&payload)
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .unwrap_or_default();
+            if payload_identity != claimed_identity {
+                let rolled_back = crate::os::rename_no_replace(&payload, entry_path).is_ok();
+                if rolled_back {
+                    let _ = fs::remove_file(trash_path.join(MARKER_NAME));
+                    let _ = fs::remove_dir(&trash_path);
+                }
+                drop(tree);
+                drop(_area_lock);
+                return Ok(DeleteOutcome::Kept(
+                    "changed while maintain was inspecting it".to_string(),
+                ));
+            }
+        }
         drop(_area_lock);
         let removed = tree.remove_until(sweep.deadline, sweep.clock)?;
         if area.is_none() && removed.removed {
@@ -2002,6 +2211,22 @@ fn move_straggler_tree_to_trash(
     let trash_path = trash_dir.join(&folder);
     fs::create_dir(&trash_path)
         .map_err(|error| Error::io("cannot create a straggler claim at", &trash_path, &error))?;
+    // Record the opened source folder's identity in the claim marker, so a
+    // resumed pass can prove the payload it deletes is still the folder
+    // that was claimed — even after a crash between the rename and the
+    // deletion. Wrappers written before this field existed carry no
+    // identity and are resumed as before.
+    let mut extra = Extra::new();
+    if let Ok(identity) = source_tree.directory().metadata() {
+        extra.insert(
+            "payload_dev".to_string(),
+            serde_json::Value::from(identity.dev()),
+        );
+        extra.insert(
+            "payload_ino".to_string(),
+            serde_json::Value::from(identity.ino()),
+        );
+    }
     let marker = RootMarker {
         schema: ADOPTED_ROOT_SCHEMA.to_string(),
         area: STRAGGLER_TRASH_AREA.to_string(),
@@ -2010,7 +2235,7 @@ fn move_straggler_tree_to_trash(
         created_unix_ms,
         expires_unix_ms: None,
         folder: Some(folder),
-        extra: Extra::new(),
+        extra,
     };
     if let Err(error) = write_marker(&trash_path, &marker) {
         let _ = fs::remove_dir(&trash_path);
@@ -2072,8 +2297,19 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
         return Ok(Some("a symbolic link, never followed".to_string()));
     }
     if metadata.is_dir() {
-        if matches!(read_marker(entry_path), MarkerRead::Valid(_)) {
-            return Ok(Some("a Barge root marker protects the folder".to_string()));
+        if let MarkerRead::Valid(marker) = read_marker(entry_path) {
+            // A creating sibling whose Barge-created (v1) marker names its
+            // own ID is Barge's half-made root, never a published one: past
+            // grace it is reaped like any other straggler instead of being
+            // protected by its marker. An adopted (v2) root that merely uses
+            // the prefix as its caller-chosen name stays protected.
+            let creating_leftover = entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_creating_leftover(name, &marker));
+            if !creating_leftover {
+                return Ok(Some("a Barge root marker protects the folder".to_string()));
+            }
         }
         let tree = Tree::open(entry_path)?;
         if !tree.try_lock_exclusive()? {
@@ -2278,6 +2514,166 @@ mod tests {
         assert!(!resume_straggler_trash(&parent, &mut resumed).unwrap());
         assert!(!trash_path.exists());
         assert!(resumed.reclaimed_bytes() > 0);
+    }
+
+    #[test]
+    fn creating_leftover_deletion_revalidates_the_folder_it_opened() {
+        let temp = crate::testing::TempDir::new("maintain-creating-revalidate").unwrap();
+        let parent = temp.path().join("area");
+        fs::create_dir(&parent).unwrap();
+        let candidate = parent.join(".barge-creating-0123456789abcdef");
+        let proven = |folder: &Path| {
+            fs::create_dir(folder).unwrap();
+            write_marker(
+                folder,
+                &RootMarker {
+                    schema: crate::root::ROOT_SCHEMA.to_string(),
+                    area: "test/roots".to_string(),
+                    id: "0123456789abcdef".to_string(),
+                    label: "slot".to_string(),
+                    created_unix_ms: 1,
+                    expires_unix_ms: None,
+                    folder: None,
+                    extra: crate::Extra::new(),
+                },
+            )
+            .unwrap();
+            let metadata = fs::symlink_metadata(folder).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let clock = crate::clock::SystemClock;
+        let sweep = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+
+        // The folder classified as a proven leftover is replaced wholesale
+        // before deletion claims it: the opened replacement must be kept.
+        let identity = proven(&candidate);
+        fs::remove_dir_all(&candidate).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("mine.txt"), b"foreign").unwrap();
+        let revalidate =
+            |tree: &Tree, path: &Path| creating_revalidated(tree, path, "test/roots", identity);
+        let outcome =
+            delete_straggler(&candidate, &parent, None, &sweep, Some(&revalidate)).unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::Kept(_)),
+            "a replacement is never claimed: {outcome:?}"
+        );
+        assert_eq!(fs::read(candidate.join("mine.txt")).unwrap(), b"foreign");
+
+        // The same folder, unreplaced, passes revalidation and is claimed.
+        fs::remove_dir_all(&candidate).unwrap();
+        let identity = proven(&candidate);
+        let revalidate =
+            |tree: &Tree, path: &Path| creating_revalidated(tree, path, "test/roots", identity);
+        let outcome =
+            delete_straggler(&candidate, &parent, None, &sweep, Some(&revalidate)).unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::Deleted { .. }),
+            "the classified folder itself is claimed: {outcome:?}"
+        );
+        assert!(!candidate.exists());
+    }
+
+    /// A proven creating leftover at `folder`, returning its identity.
+    fn proven_creating_folder(folder: &Path) -> (u64, u64) {
+        fs::create_dir(folder).unwrap();
+        write_marker(
+            folder,
+            &RootMarker {
+                schema: crate::root::ROOT_SCHEMA.to_string(),
+                area: "test/roots".to_string(),
+                id: "0123456789abcdef".to_string(),
+                label: "slot".to_string(),
+                created_unix_ms: 1,
+                expires_unix_ms: None,
+                folder: None,
+                extra: crate::Extra::new(),
+            },
+        )
+        .unwrap();
+        let metadata = fs::symlink_metadata(folder).unwrap();
+        (metadata.dev(), metadata.ino())
+    }
+
+    #[test]
+    fn creating_leftover_claim_rolls_back_a_replacement_swapped_after_revalidation() {
+        let temp = crate::testing::TempDir::new("maintain-creating-claim-swap").unwrap();
+        let parent = temp.path().join("area");
+        fs::create_dir(&parent).unwrap();
+        let candidate = parent.join(".barge-creating-0123456789abcdef");
+        let identity = proven_creating_folder(&candidate);
+        let clock = crate::clock::SystemClock;
+        let sweep = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        // Swap the path wholesale after revalidation, in the last window
+        // before the claim rename: the rename then moves the replacement,
+        // the post-move identity check refuses it, and the rollback puts
+        // it back where it was.
+        let swap_path = candidate.clone();
+        BEFORE_CLAIM_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::remove_dir_all(&swap_path).unwrap();
+                fs::create_dir(&swap_path).unwrap();
+                fs::write(swap_path.join("mine.txt"), b"foreign").unwrap();
+            }));
+        });
+        let revalidate =
+            |tree: &Tree, path: &Path| creating_revalidated(tree, path, "test/roots", identity);
+        let outcome =
+            delete_straggler(&candidate, &parent, None, &sweep, Some(&revalidate)).unwrap();
+        assert!(
+            matches!(outcome, DeleteOutcome::Kept(_)),
+            "a post-revalidation replacement is never claimed: {outcome:?}"
+        );
+        assert_eq!(fs::read(candidate.join("mine.txt")).unwrap(), b"foreign");
+        let trash = parent.join(TRASH_DIR);
+        let wrappers_left = fs::read_dir(&trash)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        assert!(!wrappers_left, "the claim wrapper was rolled back");
+    }
+
+    #[test]
+    fn resumed_straggler_claim_refuses_a_payload_replaced_after_claim() {
+        let temp = crate::testing::TempDir::new("maintain-resume-payload-swap").unwrap();
+        let parent = temp.path().join("area");
+        fs::create_dir(&parent).unwrap();
+        let source = parent.join("loose-old");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("data.bin"), b"payload").unwrap();
+        let source_tree = Tree::open(&source).unwrap();
+        let (wrapper_tree, _source_tree, trash_path) =
+            move_straggler_tree_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
+                .unwrap();
+        drop(wrapper_tree);
+        drop(_source_tree);
+
+        // Replace the claimed payload wholesale, as a crash-window swap
+        // would leave it: resume must refuse its recorded identity.
+        let payload = trash_path.join("payload");
+        fs::remove_dir_all(&payload).unwrap();
+        fs::create_dir(&payload).unwrap();
+        fs::write(payload.join("mine.txt"), b"foreign").unwrap();
+
+        let clock = crate::clock::SystemClock;
+        let mut sweep = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        assert!(!resume_straggler_trash(&parent, &mut sweep).unwrap());
+        assert!(sweep.report.kept.iter().any(|item| {
+            item.path == trash_path
+                && item.reason == "the straggler payload changed after it was claimed"
+        }));
+        assert_eq!(fs::read(payload.join("mine.txt")).unwrap(), b"foreign");
     }
 
     #[test]

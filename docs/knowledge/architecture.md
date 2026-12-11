@@ -76,6 +76,39 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   A claim a crash leaves behind is finished by a later sweep; a claim locked by a
   live deletion is left alone, so no tree is deleted or counted twice and a large
   delete never stalls a hold. No journal is needed.
+- **Creation publishes atomically.** A new root is built in a hidden sibling
+  (`.barge-creating-<id>`) inside the same area, its marker synced there, and
+  the sibling is then renamed onto its final `<label>-<id>` name without
+  replacing anything: a taken name fails and creation retries with a new ID,
+  as folder creation did before. The rename is what makes the root appear,
+  marker first, so a crash during creation never leaves a bare folder under a
+  final name. The sibling a crash does leave is never listed as a root, and
+  its ownership is proven, never inferred from its name: either its
+  published marker, or — if the crash came before the marker — the
+  ownership file written as the sibling's first content, immediately after
+  Barge makes the folder and before anything else (a sibling holding
+  anything beyond Barge's own publish files is not proven by the file
+  alone). There is no journal: the proof lives inside the folder it proves,
+  so a folder Barge did not make never receives one, and a taken sibling
+  name is discovered before anything is written. The one window no proof
+  can cover is the instant before that first write completes: a crash
+  during it leaves an empty folder or an incomplete temporary, nothing
+  proves either, and it is reported as a straggler like any foreign folder
+  and retained outside the scratch class — never wrongly deleting matters
+  more than cleaning that window. (A crash after the write completes but
+  before its rename is still recoverable: the complete temporary file is
+  proof by its content, never by its name.)
+  Listing ignores a proven sibling and maintain reaps it like a straggler
+  once it is past grace, in every area. The deletion claims
+  the folder it opened: identity and proof are revalidated under its lock
+  before the claim rename, the payload identity is recorded in the claim
+  marker and verified after the rename (a replacement is rolled back and
+  kept), and a later pass resumes the claim only if the payload still
+  matches. A sibling with neither proof is reported as a straggler like any
+  foreign folder and reaped only where stragglers are. An adopted root whose
+  caller-chosen folder happens to use the creating prefix is a published
+  root, not a sibling: its recorded folder keeps it listed, holdable and
+  counted.
 - **Unknown is never safe.** A volume whose identity can't be read, a marker
   that can't be parsed, a lock that can't be tested, or a pin that can't be
   inspected all count as "keep".
@@ -117,6 +150,7 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
 <mount>/<root_dir>/
   <namespace>/<area>/          one declared area
     <label>-<id>/              a Barge-created root, with .barge-root.json
+    .barge-creating-<id>/      a root being created; never listed as a root
     <caller-folder>/           an adopted root, with .barge-root.json
     .trash/                    evicted roots awaiting deletion
     .barge/area.lock           the area lock pinning, eviction and sweeps take
