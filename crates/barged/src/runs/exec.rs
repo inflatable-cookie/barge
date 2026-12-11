@@ -1356,9 +1356,10 @@ mod tests {
         path
     }
 
-    /// Stage the static helper the way `prepare_exec_helper` does in
-    /// production: write through a temporary name in the same directory,
-    /// close it, then rename into place.
+    /// Stage the static helper through a temporary name in the same
+    /// directory, then rename into place — the same shape production
+    /// `prepare_exec_helper` uses (it persists a `NamedTempFile` instead,
+    /// closing the returned file after the rename).
     #[cfg(has_static_exec_helper)]
     fn stage_static_helper(dir: &Path) -> PathBuf {
         let helper = dir.join("exec-helper");
@@ -1375,8 +1376,11 @@ mod tests {
     /// descriptor. A child another thread forked while this test was staging
     /// the helper still holds a copy of the staging write descriptor until
     /// it execs, and execve of a file open for writing fails ETXTBSY until
-    /// then. The copy clears at that child's exec, so a bounded retry is
-    /// deterministic rather than a timing guess.
+    /// then. The copy clears at that child's exec, which in these tests is
+    /// milliseconds away; the bounded retry (100 attempts, 2 ms apart)
+    /// covers that ordinary fork-to-exec gap, but a child parked pre-exec
+    /// for longer would still fail. It narrows the race to a sub-second
+    /// window rather than eliminating it in principle.
     #[cfg(has_static_exec_helper)]
     fn retry_text_busy<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         for attempt in 0..100 {

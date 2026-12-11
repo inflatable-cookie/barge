@@ -1189,6 +1189,85 @@ fn host_display_reclaims_a_released_lease_at_placement() {
     fixture.barge.machine_return(lease.id()).unwrap();
 }
 
+/// The barge#298 failure, deterministically: another thread's spawn forks a
+/// child while the display lease is held, and that child sits pre-exec —
+/// holding a copy of every descriptor, the lease hold included — while the
+/// lease is dropped. The preview right after the drop must already see the
+/// host free; a close-only release leaves the inherited copy keeping the
+/// lease held until the child execs.
+#[test]
+fn a_display_lease_dropped_while_a_spawned_child_is_pre_exec_frees_the_host() {
+    use barge::run::{DisplayLock, LockState};
+    use std::io::{Read, Write};
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    struct Unlocked;
+    impl DisplayLock for Unlocked {
+        fn lock_state(&self) -> LockState {
+            LockState::Unlocked
+        }
+    }
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.barge.state_dir().join("run-targets.json"),
+        r#"{"host":{"display":true}}"#,
+    )
+    .unwrap();
+    let mut requested = request(&fixture, PlatformConstraint::Local);
+    requested.needs.display = true;
+    let Resolution::LocalDisplay { lease, .. } = fixture
+        .barge
+        .run_resolve_with_display(&requested, None, &mut |_| {}, &Unlocked)
+        .unwrap()
+    else {
+        panic!("expected display lease")
+    };
+
+    // Fork a child that pauses before exec until released below. It keeps a
+    // copy of the lease hold descriptor for exactly that window. The spawn
+    // runs on its own thread: `Command::spawn` blocks reading the exec-error
+    // pipe until the child execs, so spawning here would deadlock against
+    // the release below.
+    let (mut forked, forked_writer) = std::io::pipe().unwrap();
+    let (go_reader, mut go) = std::io::pipe().unwrap();
+    let (spawned_tx, spawned_rx) = std::sync::mpsc::channel();
+    let spawner = std::thread::spawn(move || {
+        let mut command = std::process::Command::new("true");
+        // SAFETY: the hook calls only `write` and `read` on descriptors it
+        // owns, with pointers to one-byte arrays that live across each call.
+        // Both are async-signal-safe, and the hook allocates nothing.
+        #[allow(unsafe_code)]
+        unsafe {
+            command.pre_exec(move || {
+                let reported = *b"f";
+                libc::write(forked_writer.as_raw_fd(), reported.as_ptr().cast(), 1);
+                let mut released = [0u8];
+                libc::read(go_reader.as_raw_fd(), released.as_mut_ptr().cast(), 1);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let _ = spawned_tx.send(());
+        child.wait().unwrap()
+    });
+    let mut reported = [0u8];
+    forked.read_exact(&mut reported).unwrap();
+
+    drop(lease);
+    let preview = fixture
+        .barge
+        .run_preview_with_display(&requested, &Unlocked)
+        .unwrap();
+    // Release the paused child before asserting, so a failure cannot hang.
+    go.write_all(b"g").unwrap();
+    spawned_rx.recv().unwrap();
+    assert!(spawner.join().unwrap().success());
+
+    assert!(
+        matches!(preview, RunPreview::LocalDisplay { .. }),
+        "preview after the drop, while a pre-exec child holds the descriptor: {preview:?}"
+    );
+}
+
 #[test]
 fn concurrent_display_reservations_share_one_host_slot() {
     use barge::run::{DisplayLock, LockState};

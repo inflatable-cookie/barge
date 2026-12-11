@@ -544,7 +544,7 @@ fn handle_opened_trash(
 ) -> Result<Option<Claimed>> {
     match opened {
         Opened::Owned(tree) => {
-            if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+            if !tree.try_lock_exclusive()? {
                 kept(
                     report,
                     reported_kept,
@@ -564,7 +564,7 @@ fn handle_opened_trash(
         // while no deletion holds it: a live one holds this same exclusive
         // lock between removing its marker and removing the folder.
         Opened::Unmarked(tree) => {
-            if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+            if !tree.try_lock_exclusive()? {
                 kept(
                     report,
                     reported_kept,
@@ -1136,6 +1136,32 @@ mod tests {
         assert_eq!(report.deleted[0].path, leftover);
         assert_eq!(report.deleted[0].bytes, 0);
         assert!(!leftover.exists(), "the released leftover is reaped");
+    }
+
+    #[test]
+    fn a_paused_deletion_releases_its_guard_despite_a_duplicate_descriptor() {
+        let (_temp, area) = fixture("trash-paused-guard");
+        let trash = empty_trash(&area);
+        let leftover = trash.join("slot-0123456789abcdef");
+        fs::create_dir(&leftover).unwrap();
+        let tree = crate::os::Tree::open(&leftover).unwrap();
+        assert!(tree.try_lock_exclusive().unwrap());
+        // A child another thread forked keeps a copy of every descriptor open
+        // at its fork until it execs; a duplicate here is the same. Closing
+        // the tree's descriptor alone would leave the guard held through it.
+        let inherited = tree.directory().try_clone().unwrap();
+        // The deletion pauses before finishing: its tree drops, folder stays.
+        drop(tree);
+
+        let report = area.sweep_trash().unwrap();
+
+        assert!(report.kept.is_empty(), "{:#?}", report.kept);
+        assert_eq!(report.deleted.len(), 1);
+        assert!(
+            !leftover.exists(),
+            "the paused deletion's guard was released"
+        );
+        drop(inherited);
     }
 
     #[test]

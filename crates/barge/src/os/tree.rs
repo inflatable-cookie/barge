@@ -29,10 +29,12 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::clock::Clock;
 use crate::error::{Error, Result};
+use crate::hold::Mode;
 use crate::root::MARKER_NAME;
 
 use super::open_directory;
@@ -104,6 +106,10 @@ pub(crate) enum Reaped {
 pub(crate) struct Tree {
     directory: File,
     path: PathBuf,
+    /// Set by [`Tree::try_lock_exclusive`]: this descriptor holds this
+    /// tree's exclusive deletion lock, so dropping the tree must unlock
+    /// explicitly (see the `Drop` impl).
+    locked: AtomicBool,
 }
 
 impl Tree {
@@ -114,12 +120,26 @@ impl Tree {
         Ok(Self {
             directory,
             path: path.to_path_buf(),
+            locked: AtomicBool::new(false),
         })
     }
 
     /// The descriptor the marker is read through and the walk descends.
     pub(crate) fn directory(&self) -> &File {
         &self.directory
+    }
+
+    /// Take the exclusive deletion lock on this tree's descriptor without
+    /// waiting, reporting whether it was free. Dropping the tree releases it
+    /// explicitly (see the `Drop` impl), so the lock is held from here until
+    /// the tree is consumed or dropped on every path — finished, paused,
+    /// kept, or failed — and never longer.
+    pub(crate) fn try_lock_exclusive(&self) -> Result<bool> {
+        let locked = super::flock(&self.directory, Mode::Exclusive, false)?;
+        if locked {
+            self.locked.store(true, Ordering::Relaxed);
+        }
+        Ok(locked)
     }
 
     /// Whether the folder holds nothing but entries named in `allowed`, read
@@ -149,11 +169,10 @@ impl Tree {
     /// atomic step: an entry a writer adds, before this call or between it and
     /// the removal, makes it refuse rather than be deleted.
     pub(crate) fn remove_if_empty(self) -> Result<Reaped> {
-        let Tree { directory, path } = self;
-        if !names_opened(&directory, &path) {
+        if !names_opened(&self.directory, &self.path) {
             return Ok(Reaped::Replaced);
         }
-        match std::fs::remove_dir(&path) {
+        match std::fs::remove_dir(&self.path) {
             Ok(()) => Ok(Reaped::Removed),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Reaped::Removed),
             // An entry is inside it, so it is not the empty residue a deletion
@@ -161,7 +180,7 @@ impl Tree {
             Err(source) if source.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
                 Ok(Reaped::HoldsEntry)
             }
-            Err(source) => Err(Error::io("cannot remove", &path, &source)),
+            Err(source) => Err(Error::io("cannot remove", &self.path, &source)),
         }
     }
 
@@ -184,6 +203,21 @@ impl Tree {
     #[cfg(test)]
     pub(crate) fn remove_with(self, device: DeviceFn<'_>) -> Result<Removed> {
         remove_opened(self, device, None)
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.locked.load(Ordering::Relaxed) {
+            // Deletion guards are released by closing this descriptor, but
+            // closing alone keeps the flock while a child another thread
+            // forked still has its copy open before exec — so a sweep that
+            // paused or finished would read as still deleting until that
+            // child execs. Unlock the shared description explicitly at the
+            // same moment the descriptor closes: the guard above holds the
+            // lock until here on every path, and no longer.
+            let _ = super::unlock_file(&self.directory);
+        }
     }
 }
 
@@ -222,9 +256,12 @@ fn remove_opened(
     device: DeviceFn<'_>,
     deadline: Option<(&dyn Clock, Instant)>,
 ) -> Result<Removed> {
-    let Tree { directory, path } = tree;
+    // The tree stays whole for the walk so its `Drop` releases any deletion
+    // guard exactly when this walk ends, on every return path below.
+    let directory = &tree.directory;
+    let path = &tree.path;
     let root_device =
-        device_of(&directory).map_err(|source| Error::io("cannot inspect", &path, &source))?;
+        device_of(directory).map_err(|source| Error::io("cannot inspect", path, &source))?;
     let walk = Walk {
         root_device,
         device,
@@ -239,15 +276,15 @@ fn remove_opened(
     // marker goes last; only the empty folder is left after it.
     let entries = walk
         .recovery
-        .read_names(&directory, &path)
-        .map_err(|source| Error::io("cannot list", &path, &source))?;
+        .read_names(directory, path)
+        .map_err(|source| Error::io("cannot list", path, &source))?;
     if walk.expired() {
         removed.paused = true;
         return Ok(removed);
     }
     let mut empty = true;
     for name in entries.iter().filter(|name| name.as_os_str() != marker) {
-        let child_empty = remove_child(&directory, name, &path.join(name), &walk, 0, &mut removed)?;
+        let child_empty = remove_child(directory, name, &path.join(name), &walk, 0, &mut removed)?;
         empty &= child_empty;
         if removed.paused {
             return Ok(removed);
@@ -256,14 +293,14 @@ fn remove_opened(
     // Something stayed, so the marker must stay too: the folder is still owned
     // trash that the next pass can finish.
     if !empty {
-        removed.skipped.push(path);
+        removed.skipped.push(path.clone());
         return Ok(removed);
     }
     // The folder holds nothing but its marker, and the marker has to go before
     // the folder can: what is left if this step stops is an empty folder, which
     // the trash sweep reaps.
     let marker_removed = remove_child(
-        &directory,
+        directory,
         marker,
         &path.join(marker),
         &walk,
@@ -274,7 +311,7 @@ fn remove_opened(
         return Ok(removed);
     }
     if !marker_removed {
-        removed.skipped.push(path);
+        removed.skipped.push(path.clone());
         return Ok(removed);
     }
     if walk.expired() {
@@ -283,15 +320,15 @@ fn remove_opened(
     }
     // Remove the empty folder only while the path still names the folder this
     // walk was opened on, checked immediately before the removal.
-    if !names_opened(&directory, &path) {
-        removed.skipped.push(path);
+    if !names_opened(directory, path) {
+        removed.skipped.push(path.clone());
         return Ok(removed);
     }
     if walk.expired() {
         removed.paused = true;
         return Ok(removed);
     }
-    std::fs::remove_dir(&path).map_err(|source| Error::io("cannot remove", &path, &source))?;
+    std::fs::remove_dir(path).map_err(|source| Error::io("cannot remove", path, &source))?;
     removed.removed = true;
     Ok(removed)
 }

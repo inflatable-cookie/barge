@@ -710,7 +710,7 @@ impl Area {
                 trash_path.display()
             ))
         })?;
-        if !crate::os::flock(tree.directory(), Mode::Exclusive, false)? {
+        if !tree.try_lock_exclusive()? {
             return Err(Error::unknown_state(format!(
                 "{} is held by another deletion; the evicted root stays in the trash for a sweep",
                 trash_path.display()

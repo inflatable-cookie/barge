@@ -627,26 +627,31 @@ impl LockHold {
         Self { file }
     }
 
-    #[cfg(test)]
     pub(crate) fn file(&self) -> &File {
         &self.file
     }
 
     /// Unlock without closing, retrying an interrupted call.
     pub(crate) fn unlock(&self) -> std::io::Result<()> {
-        loop {
-            match self.file.unlock() {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+        unlock_file(&self.file)
     }
 }
 
 impl Drop for LockHold {
     fn drop(&mut self) {
         let _ = self.unlock();
+    }
+}
+
+/// Unlock `file` explicitly, retrying an interrupted call. A no-op when the
+/// descriptor holds no lock.
+pub(crate) fn unlock_file(file: &File) -> std::io::Result<()> {
+    loop {
+        match file.unlock() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
     }
 }
 
