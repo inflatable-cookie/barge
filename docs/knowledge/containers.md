@@ -127,6 +127,8 @@ the teardown used. The operation is macOS-only and refuses undeclared profiles.
 
 Container engine clients run from `/` unless a transport explicitly requests a
 working directory. Compose receives its project directory and file paths
-explicitly. Spawn errors distinguish a missing program from a missing working
+explicitly. A specified Compose project directory controls `.env` lookup and
+relative paths in the model, including when its first file is in a subdirectory.
+Without one, relative file arguments resolve from the caller’s directory. Spawn errors distinguish a missing program from a missing working
 directory when possible; command failures retain the exit status, including a
 terminating signal.

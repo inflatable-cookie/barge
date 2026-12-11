@@ -1707,3 +1707,64 @@ esac
         vec!["demo_data".to_string()]
     );
 }
+
+#[test]
+fn relative_compose_inputs_use_caller_directory_for_all_engines() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine("engine", "[ \"$PWD\" = / ] || exit 90")
+        .unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let targets: Vec<barge_containers::compose::ComposeTarget> = vec![
+        Docker::new().with_program(&program).into(),
+        Nerdctl::direct().with_program(&program).into(),
+        Nerdctl::colima(
+            Colima::new(fixture.0.path(), "containerd").with_program(&program),
+            "vm",
+        )
+        .unwrap()
+        .into(),
+    ];
+    for target in targets {
+        let mut spec = ComposeSpec::new(target, "demo", vec!["subdir/compose.yml".into()]);
+        spec.env_files.push("config/local.env".into());
+        let compose = Compose::new(spec).unwrap();
+        compose.up(&UpOptions::default(), TIMEOUT, |_| {}).unwrap();
+    }
+    let calls = fixture.calls().unwrap();
+    let expected = format!(
+        "--file {} --env-file {}",
+        cwd.join("subdir/compose.yml").display(),
+        cwd.join("config/local.env").display()
+    );
+    assert_eq!(calls.lines().count(), 3);
+    assert!(
+        calls.lines().all(|line| line.contains(&expected)),
+        "{calls}"
+    );
+}
+
+#[test]
+fn explicit_project_directory_is_retained_for_subdirectory_compose_file() {
+    let fixture = Fixture::new().unwrap();
+    let program = fixture
+        .engine("docker", "[ \"$PWD\" = / ] || exit 90")
+        .unwrap();
+    let mut spec = ComposeSpec::new(
+        Docker::new().with_program(program),
+        "demo",
+        vec!["subdir/compose.yml".into()],
+    );
+    spec.working_dir = Some(fixture.0.path().to_owned());
+    let compose = Compose::new(spec).unwrap();
+    compose.up(&UpOptions::default(), TIMEOUT, |_| {}).unwrap();
+    let calls = fixture.calls().unwrap();
+    assert!(
+        calls.contains(&format!(
+            "--project-directory {} --file {}",
+            fixture.0.path().display(),
+            fixture.path("subdir/compose.yml").display()
+        )),
+        "{calls}"
+    );
+}

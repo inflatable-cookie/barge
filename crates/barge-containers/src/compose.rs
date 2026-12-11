@@ -65,7 +65,9 @@ pub struct ComposeSpec {
     /// Ordered Compose files, readable by the client. An empty list supports
     /// engine-level inventory through [`Compose::ps`].
     pub files: Vec<PathBuf>,
-    /// Working directory of the Compose client, inside the VM for Colima.
+    /// Compose project directory, inside the VM for Colima. Relative file
+    /// paths resolve from here; otherwise they resolve from the caller's directory.
+    /// Docker and nerdctl use it for project-relative paths and `.env` lookup.
     pub working_dir: Option<PathBuf>,
     /// Interpolation overrides, delivered through the client environment.
     pub env: Environment,
@@ -684,8 +686,10 @@ fn resolve_compose_path(
     workdir: Option<&Path>,
     operation: &'static str,
 ) -> Result<PathBuf, Error> {
-    let path = workdir.map_or_else(|| path.to_path_buf(), |dir| dir.join(path));
-    std::path::absolute(path).map_err(|source| Error::Io { operation, source })
+    match workdir {
+        Some(dir) => Ok(dir.join(path)),
+        None => std::path::absolute(path).map_err(|source| Error::Io { operation, source }),
+    }
 }
 
 fn validate_env(env: &Environment) -> Result<(), Error> {

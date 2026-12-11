@@ -109,6 +109,7 @@ pub(crate) fn format_failure(
             libc::SIGVTALRM => "SIGVTALRM",
             libc::SIGPROF => "SIGPROF",
             libc::SIGWINCH => "SIGWINCH",
+            libc::SIGSYS => "SIGSYS",
             _ => "signal",
         };
         write!(f, "{operation} was killed by {name} ({signal})")
