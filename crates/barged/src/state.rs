@@ -1,6 +1,7 @@
 //! Daemon persistent state: stable machine ID, per-client LAN keys, and
 //! one-time migration of a legacy shared `lan.key` file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -16,6 +17,7 @@ use zeroize::Zeroizing;
 use crate::{Error, Result};
 
 const CLIENTS_SCHEMA: &str = "barge.daemon-clients/1";
+const REPLAY_SCHEMA: &str = "barge.daemon-replay/1";
 pub const LEGACY_CLIENT_ID: &str = "legacy";
 
 /// Stored record for one paired LAN client, including its 256-bit HMAC key.
@@ -59,6 +61,14 @@ impl ClientRecord {
 struct ClientsDocument {
     schema: String,
     clients: Vec<ClientRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayDocument {
+    schema: String,
+    /// By client ID, the newest request timestamp accepted, in Unix seconds.
+    last_accepted: HashMap<String, u64>,
 }
 
 /// Persistent daemon state under `state_dir`.
@@ -134,6 +144,39 @@ impl DaemonState {
     /// Lowercase 64-character hex public key matching [`Self::sealing_key`].
     pub fn sealing_public_key_hex(&self) -> String {
         self.sealing_key.public_key_hex()
+    }
+
+    /// The newest request timestamp accepted from each client.
+    pub(crate) fn last_accepted(&self) -> Result<HashMap<String, u64>> {
+        let _lock = StateLock::acquire(&self.dir)?;
+        let path = self.dir.join("replay.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => {
+                return Err(Error::new(format!("cannot read {}: {e}", path.display())));
+            }
+        };
+        let document: ReplayDocument = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::new(format!("cannot parse {}: {e}", path.display())))?;
+        if document.schema != REPLAY_SCHEMA {
+            return Err(Error::new(format!(
+                "{} has schema {}, not {REPLAY_SCHEMA}",
+                path.display(),
+                document.schema
+            )));
+        }
+        Ok(document.last_accepted)
+    }
+
+    pub(crate) fn save_last_accepted(&self, last_accepted: &HashMap<String, u64>) -> Result<()> {
+        let bytes = serde_json::to_vec(&ReplayDocument {
+            schema: REPLAY_SCHEMA.to_string(),
+            last_accepted: last_accepted.clone(),
+        })
+        .map_err(|e| Error::new(format!("cannot encode accepted timestamps: {e}")))?;
+        let _lock = StateLock::acquire(&self.dir)?;
+        write_atomic(&self.dir.join("replay.json"), &bytes, 0o600)
     }
 
     pub fn list_clients(&self) -> Result<Vec<ClientRecord>> {

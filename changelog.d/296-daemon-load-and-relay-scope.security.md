@@ -1,1 +1,1 @@
-`barged` stays responsive under unauthenticated LAN load, reads no body from an unproven caller and refuses replays across restarts. The Git credential relay answers only for repositories the run declares; list other private dependencies in `git_relay.repos`.
+`barged` stays responsive under unauthenticated LAN load, verifies a current client's signature before reading its request body and refuses replays across restarts. The Git credential relay answers only for repositories the run declares; list other private dependencies in `git_relay.repos`.

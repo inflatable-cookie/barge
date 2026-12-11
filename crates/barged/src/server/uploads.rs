@@ -12,13 +12,14 @@ use barge_machine::{
 };
 use sha2::{Digest, Sha256};
 
-use super::auth_context::AuthContext;
+use super::auth_context::{bad_digest, AuthContext};
 use super::{
     encode, failure, find_header, lock, parse_document, read_request_body, refuse_unread,
     run_refusal, schema_mismatch, write_authenticated_json, Answer, Daemon, Refusal, RequestBody,
     RequestHead, Surface, MAX_BODY,
 };
 use crate::runs::{RunError, RunManager};
+use crate::PeerNode;
 
 /// The largest request body accepted on `POST /v1/runs/upload` (64 MiB).
 const MAX_UPLOAD_BODY: u64 = 64 * 1024 * 1024;
@@ -75,7 +76,7 @@ impl Drop for UploadSlot {
 /// What let this request's body be read.
 enum Proof {
     /// The MAC over this body digest was verified, so the body must match it.
-    Digest(String),
+    Digest { sha256: String, caller: PeerNode },
     /// Only the headers were checked; the MAC is verified over the body.
     Headers,
 }
@@ -139,8 +140,7 @@ fn prove(
     response_mac: &mut Option<auth::ResponseMac>,
 ) -> std::result::Result<Proof, Refusal> {
     let path = head.path();
-    let digest =
-        find_header(&head.headers, source_upload::SHA256_HEADER).filter(|_| path != HAVE_PATH);
+    let digest = find_header(&head.headers, source_upload::SHA256_HEADER);
     let Some(sha256) = digest else {
         if path == UPLOAD_PATH {
             auth.precheck_unsigned_upload(&head.headers, peer, surface)?;
@@ -156,23 +156,20 @@ fn prove(
     if auth::decode(sha256, 32).is_none() {
         return Err(bad_digest());
     }
-    auth.authorize_caller_digest(
-        &head.method,
-        &head.url,
-        &head.headers,
-        sha256,
-        Some(peer),
-        surface,
-    )?
-    .authenticate_response(response_mac);
-    Ok(Proof::Digest(sha256.to_owned()))
-}
-
-fn bad_digest() -> Refusal {
-    (
-        400,
-        failure("bad_request", "missing or invalid source upload digest"),
-    )
+    let caller = auth
+        .authorize_caller_digest(
+            &head.method,
+            &head.url,
+            &head.headers,
+            sha256,
+            Some(peer),
+            surface,
+        )?
+        .authenticate_response(response_mac);
+    Ok(Proof::Digest {
+        sha256: sha256.to_owned(),
+        caller,
+    })
 }
 
 fn receive(
@@ -186,7 +183,7 @@ fn receive(
 ) -> Answer {
     let path = head.path().to_owned();
     if path == source_upload::PATH {
-        let Proof::Digest(sha256) = proof else {
+        let Proof::Digest { sha256, .. } = proof else {
             return Err(bad_digest());
         };
         // The receiver verifies the signed digest before applying anything.
@@ -204,20 +201,19 @@ fn receive(
         (MAX_BODY, head.deadline)
     };
     let request = read_request_body(stream, head, max_body, deadline)?;
-    match proof {
-        Proof::Digest(sha256) => {
+    let caller = match proof {
+        Proof::Digest { sha256, caller } => {
             if auth::hex(&Sha256::digest(request.body.as_bytes())) != sha256 {
                 return Err(bad_digest());
             }
+            caller
         }
-        Proof::Headers => {
-            let caller = auth
-                .authorize_caller(&request, Some(peer), surface)?
-                .authenticate_response(response_mac);
-            if path == HAVE_PATH && response_mac.is_some() {
-                auth.grant_upload(&caller, peer.ip());
-            }
-        }
+        Proof::Headers => auth
+            .authorize_caller(&request, Some(peer), surface)?
+            .authenticate_response(response_mac),
+    };
+    if path == HAVE_PATH && response_mac.is_some() {
+        auth.grant_upload(&caller, peer.ip());
     }
     if path == UPLOAD_PATH {
         return upload(runs, &request.body);

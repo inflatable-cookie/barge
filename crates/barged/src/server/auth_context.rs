@@ -5,64 +5,17 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use barge_machine::auth;
+use barge_machine::{auth, source_upload};
 use sha2::{Digest, Sha256};
 
+use super::replay::{ReplayGuard, CLOCK_WINDOW_S};
 use super::{failure, find_header, lock, Refusal, Request, Surface};
 use crate::config::Serving;
 use crate::state::{ClientRecord, DaemonState, LEGACY_CLIENT_ID};
 use crate::{Allowlist, Clock, PeerLookup, PeerNode};
 
-/// How far a request's timestamp may be from the daemon's clock, and so how
-/// long its nonce is remembered.
-const CLOCK_WINDOW_S: u64 = 60;
-/// Nonces remembered per client inside that window.
-const MAX_NONCES_PER_CLIENT: usize = 10_000;
 /// How long a signed `have` lets an older client at that address upload.
 const UPLOAD_GRANT_MS: u64 = 600_000;
-
-/// Nonces seen inside the replay window, capped per client so that one client
-/// cannot fill the cache for the rest. Only verified requests are recorded.
-#[derive(Debug)]
-pub(super) struct NonceCache {
-    per_client: usize,
-    clients: Mutex<HashMap<String, HashMap<String, u64>>>,
-}
-
-impl Default for NonceCache {
-    fn default() -> Self {
-        Self::capped(MAX_NONCES_PER_CLIENT)
-    }
-}
-
-impl NonceCache {
-    fn capped(per_client: usize) -> Self {
-        Self {
-            per_client,
-            clients: Mutex::default(),
-        }
-    }
-
-    fn seen(&self, client: &str, nonce: &str, now_s: u64) -> bool {
-        lock(&self.clients)
-            .get(client)
-            .and_then(|nonces| nonces.get(nonce))
-            .is_some_and(|expiry| *expiry >= now_s)
-    }
-
-    /// Record `nonce`. False when it was already used or the client's share
-    /// of the cache is full.
-    fn admit(&self, client: &str, nonce: &str, expiry_s: u64, now_s: u64) -> bool {
-        let mut clients = lock(&self.clients);
-        let nonces = clients.entry(client.to_owned()).or_default();
-        nonces.retain(|_, expiry| *expiry >= now_s);
-        if nonces.len() >= self.per_client || nonces.contains_key(nonce) {
-            return false;
-        }
-        nonces.insert(nonce.to_owned(), expiry_s);
-        true
-    }
-}
 
 /// Clients that recently proved themselves from an address with a signed
 /// `have`. An older client signs an upload only over its whole body, so this is
@@ -95,10 +48,7 @@ pub(super) struct AuthContext {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) state: Arc<DaemonState>,
     pub(super) serving: Serving,
-    /// When this daemon started, in Unix seconds. Its nonce cache is empty of
-    /// anything signed before, so older requests are refused outright.
-    pub(super) started_s: u64,
-    pub(super) nonces: Arc<NonceCache>,
+    pub(super) replay: Arc<ReplayGuard>,
     pub(super) grants: Arc<UploadGrants>,
 }
 
@@ -114,7 +64,7 @@ struct ValidatedLanHeaders<'a> {
     signature: &'a str,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct AuthorizedCaller {
     node: PeerNode,
     response_mac: Option<auth::ResponseMac>,
@@ -130,7 +80,22 @@ impl AuthorizedCaller {
     }
 }
 
-fn refused() -> Refusal {
+/// A caller whose signature over this body digest was verified before the body
+/// was read.
+#[derive(Debug)]
+pub(super) struct Proven {
+    pub(super) caller: AuthorizedCaller,
+    pub(super) sha256: String,
+}
+
+pub(super) fn bad_digest() -> Refusal {
+    (
+        400,
+        failure("bad_request", "missing or invalid body digest"),
+    )
+}
+
+pub(super) fn refused() -> Refusal {
     (401, failure("not_authorized", "authentication failed"))
 }
 
@@ -146,10 +111,37 @@ impl AuthContext {
         matches!(self.serving, Serving::Lan | Serving::Both)
     }
 
-    /// The gate every body passes before it is read: the headers name a paired
-    /// client with a fresh, unused nonce, or Tailscale vouches for the peer.
-    /// Returns the paired client's id when it was the headers that passed.
-    /// The full MAC is still checked once the body's digest is known.
+    /// What a request with a body must pass before it is read. A client that
+    /// sends the body's digest has its signature verified now. Without one only
+    /// the headers can be checked, and the signature once the body is in.
+    pub(super) fn screen_body(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        peer: SocketAddr,
+        surface: Surface,
+    ) -> std::result::Result<Option<Proven>, Refusal> {
+        let digest = find_header(headers, source_upload::SHA256_HEADER)
+            .filter(|_| headers_have_auth(headers));
+        let Some(sha256) = digest else {
+            self.precheck_caller(headers, Some(peer), surface)?;
+            return Ok(None);
+        };
+        if auth::decode(sha256, 32).is_none() {
+            return Err(bad_digest());
+        }
+        let caller =
+            self.authorize_caller_digest(method, url, headers, sha256, Some(peer), surface)?;
+        Ok(Some(Proven {
+            caller,
+            sha256: sha256.to_owned(),
+        }))
+    }
+
+    /// The headers name a paired client with a fresh, unused nonce, or
+    /// Tailscale vouches for the peer. Returns the paired client's id when it
+    /// was the headers that passed.
     pub(super) fn precheck_caller(
         &self,
         headers: &[(String, String)],
@@ -224,11 +216,11 @@ impl AuthContext {
         let signature = find_header(headers, auth::SIGNATURE).ok_or_else(refused)?;
         let seconds: u64 = timestamp.parse().map_err(|_| refused())?;
         let now = self.clock.now_unix_ms() / 1000;
-        if seconds < self.started_s
+        if self.replay.predates_start(&client.id, seconds)
             || seconds.abs_diff(now) > CLOCK_WINDOW_S
             || auth::decode(nonce, 16).is_none()
             || auth::decode(signature, 32).is_none()
-            || self.nonces.seen(&client.id, nonce, now)
+            || self.replay.seen(&client.id, nonce, now)
         {
             return Err(refused());
         }
@@ -249,6 +241,9 @@ impl AuthContext {
         peer: Option<SocketAddr>,
         surface: Surface,
     ) -> std::result::Result<AuthorizedCaller, Refusal> {
+        if let Some(caller) = &request.proven {
+            return Ok(caller.clone());
+        }
         self.authorize_caller_digest(
             &request.method,
             &request.url,
@@ -256,6 +251,25 @@ impl AuthContext {
             &auth::hex(&Sha256::digest(request.body.as_bytes())),
             peer,
             surface,
+        )
+    }
+
+    /// Like [`Self::authorize_caller`], but only a paired client's signature
+    /// counts.
+    pub(super) fn authorize_signed(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
+        if let Some(caller) = &request.proven {
+            if caller.response_mac.is_some() {
+                return Ok(caller.clone());
+            }
+        }
+        self.authorize_lan_digest(
+            &request.method,
+            &request.url,
+            &request.headers,
+            &auth::hex(&Sha256::digest(request.body.as_bytes())),
         )
     }
 
@@ -343,13 +357,19 @@ impl AuthContext {
             lan.nonce,
             sha256,
             lan.signature,
-        ) || !self.nonces.admit(
-            &lan.client.id,
-            lan.nonce,
-            lan.seconds.saturating_add(CLOCK_WINDOW_S),
-            lan.now,
         ) {
             return Err(refused());
+        }
+        match self
+            .replay
+            .admit(&lan.client.id, lan.nonce, lan.seconds, lan.now)
+        {
+            Ok(true) => {}
+            Ok(false) => return Err(refused()),
+            Err(error) => {
+                eprintln!("barged: cannot record an accepted request: {error}");
+                return Err((500, failure("internal", "cannot record the request")));
+            }
         }
         Ok(AuthorizedCaller {
             node: PeerNode::new(lan.client.id, lan.client.name),
@@ -361,20 +381,6 @@ impl AuthContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_client_cannot_fill_the_nonce_cache_for_another() {
-        let cache = NonceCache::capped(2);
-        assert!(cache.admit("noisy", "a", 100, 50));
-        assert!(!cache.admit("noisy", "a", 100, 50), "a replay");
-        assert!(cache.admit("noisy", "b", 100, 50));
-        assert!(!cache.admit("noisy", "c", 100, 50), "its share is full");
-        assert!(cache.admit("quiet", "c", 100, 50));
-        assert!(cache.seen("noisy", "a", 50));
-        assert!(!cache.seen("quiet", "a", 50));
-        // Expiry frees the share.
-        assert!(cache.admit("noisy", "c", 200, 101));
-    }
 
     #[test]
     fn an_upload_grant_is_for_one_client_at_one_address_for_a_while() {

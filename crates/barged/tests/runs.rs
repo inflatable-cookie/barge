@@ -2649,6 +2649,28 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
     let (status, body) = post("/v1/runs/upload", &upload, &"06".repeat(16));
     assert_eq!(status, 200, "{body}");
 
+    // The grant that `have` left does not let a forged digest through: the
+    // request is refused with its body still unsent.
+    let mut forged = TcpStream::connect(lan_addr).unwrap();
+    forged
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        forged,
+        "POST /v1/runs/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n{}: 1700000000\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n\r\n",
+        auth::TIMESTAMP,
+        auth::NONCE,
+        "07".repeat(16),
+        auth::SIGNATURE,
+        "00".repeat(32),
+        source_upload::SHA256_HEADER,
+        "00".repeat(32),
+    )
+    .unwrap();
+    let mut refusal = String::new();
+    forged.read_to_string(&mut refusal).unwrap();
+    assert!(refusal.starts_with("HTTP/1.1 401 "), "{refusal}");
+
     running.store(false, Ordering::SeqCst);
     handle.join().unwrap();
 

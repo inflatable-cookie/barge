@@ -602,7 +602,9 @@ the remote Git process actually asks.
   ones where the local checkout holds them. Add any other private dependency
   as `host/path` in `git_relay.repos`, for example
   `"repos": ["github.com/owner/private-crate"]`; `github.com/owner/` covers
-  everything under that owner. A request that names no path is refused. Older
+  everything under that owner. Otherwise an entry is that one repository and its
+  Git LFS endpoint, not paths nested below it. A request that names no path is
+  refused. Older
   Barge clients that read the same file disable the relay for an entry with
   `repos` and skip that remote.
 - **Disconnect and audit.** If the initiator stream disconnects, pending and new

@@ -10,6 +10,7 @@ mod auth_context;
 mod control;
 mod guard;
 mod pool;
+mod replay;
 mod services;
 mod transfer;
 mod uploads;
@@ -39,9 +40,10 @@ use barge_machine::{
 
 use sha2::{Digest, Sha256};
 
-use self::auth_context::{AuthContext, AuthorizedCaller, NonceCache, UploadGrants};
+use self::auth_context::{refused, AuthContext, AuthorizedCaller, Proven, UploadGrants};
 use self::control::ControlSocket;
 use self::pool::{ConnectionQueue, Source};
+use self::replay::ReplayGuard;
 use self::uploads::UploadSlots;
 use crate::config::{ControlSettings, PresenceConfig, Serving, TailnetListen};
 use crate::idle_suspend::{Handback, HandbackSettings, Work};
@@ -202,10 +204,8 @@ pub struct Daemon {
     /// Asks tailscaled for this node's name in the tailnet-only shape, which
     /// has no tailnet side to learn it from.
     node_status: Option<Box<dyn TailnetStatus>>,
-    nonces: Arc<NonceCache>,
+    replay: Arc<ReplayGuard>,
     grants: Arc<UploadGrants>,
-    /// When this daemon started, in Unix seconds.
-    started_s: u64,
     runs: Arc<RunManager>,
     upload_slots: UploadSlots,
     load_probe: Arc<dyn LoadProbe>,
@@ -335,7 +335,11 @@ impl Daemon {
             config.resolved_presence(),
             Arc::clone(&clock),
         ));
-        let started_s = clock.now_unix_ms() / 1000;
+        let state = Arc::new(state);
+        let replay = Arc::new(ReplayGuard::open(
+            Arc::clone(&state),
+            clock.now_unix_ms() / 1000,
+        )?);
         let mut daemon = Self {
             listen: config.listen,
             display_name,
@@ -345,7 +349,7 @@ impl Daemon {
             peers,
             allowlist: config.allowlist(),
             clock,
-            state: Arc::new(state),
+            state,
             pairing: Arc::new(PairingStore::default()),
             refuse_legacy_pairing: config.refuse_legacy_pairing,
             network: Arc::new(SystemNetworkLookup),
@@ -357,9 +361,8 @@ impl Daemon {
             node_status: (config.serving() == Serving::Tailnet).then(|| {
                 Box::new(TailscaleStatus::new(config.tailnet_socket())) as Box<dyn TailnetStatus>
             }),
-            nonces: Arc::default(),
+            replay,
             grants: Arc::default(),
-            started_s,
             runs,
             upload_slots: UploadSlots::default(),
             load_probe,
@@ -773,35 +776,35 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             state: Arc::clone(&self.state),
             serving: self.serving,
-            started_s: self.started_s,
-            nonces: Arc::clone(&self.nonces),
+            replay: Arc::clone(&self.replay),
             grants: Arc::clone(&self.grants),
         }
     }
 
     /// What a request must pass before its body is read. Starting and
     /// revealing a pairing are open to anyone on the LAN; the rest is not.
+    /// Returns the caller when its signature could already be verified.
     fn screen(
         &self,
         head: &RequestHead,
         peer: SocketAddr,
         surface: Surface,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<Option<Proven>, Refusal> {
         self.refuse_browser(&head.headers)?;
         let path = head.path();
         let mut surface = surface;
         if path == "/v1/pair" || path.starts_with("/v1/pair/") {
             require_lan_surface(surface)?;
             if PairRoute::parse(path).is_none() {
-                return Ok(());
+                return Ok(None);
             }
             surface = Surface::Lan;
         }
-        if head.content_length > 0 {
-            self.auth_context()
-                .precheck_caller(&head.headers, Some(peer), surface)?;
+        if head.content_length == 0 {
+            return Ok(None);
         }
-        Ok(())
+        self.auth_context()
+            .screen_body(&head.method, &head.url, &head.headers, peer, surface)
     }
 
     fn handle(
@@ -828,14 +831,17 @@ impl Daemon {
         // Uploads screen themselves: they may sign their body's digest.
         let upload = head.method == "POST" && uploads::is_upload_path(head.path());
         let screened = if upload {
-            self.refuse_browser(&head.headers)
+            self.refuse_browser(&head.headers).map(|()| None)
         } else {
             self.screen(&head, peer, surface)
         };
-        if let Err((status, body)) = screened {
-            refuse_unread(&mut stream, &head, status, &body, None);
-            return;
-        }
+        let proven = match screened {
+            Ok(proven) => proven,
+            Err((status, body)) => {
+                refuse_unread(&mut stream, &head, status, &body, None);
+                return;
+            }
+        };
         if upload {
             self.handle_upload(stream, head, peer, surface);
             return;
@@ -869,9 +875,11 @@ impl Daemon {
         let deadline = head.deadline;
         let mut response_mac = None;
         let local = stream.local_addr().ok();
-        let result = read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
-            self.dispatch(&request, Some(peer), surface, local, &mut response_mac)
-        });
+        let result = read_request_body(&mut stream, head, max_body, deadline)
+            .and_then(|request| hold_to_digest(request, proven))
+            .and_then(|request| {
+                self.dispatch(&request, Some(peer), surface, local, &mut response_mac)
+            });
         match result {
             Ok(Handled::Stream(request_id, attach)) => {
                 let runs = Arc::clone(&self.runs);
@@ -1150,12 +1158,7 @@ impl Daemon {
         &self,
         request: &Request,
     ) -> std::result::Result<AuthorizedCaller, Refusal> {
-        self.auth_context().authorize_lan_digest(
-            &request.method,
-            &request.url,
-            &request.headers,
-            &auth::hex(&Sha256::digest(request.body.as_bytes())),
-        )
+        self.auth_context().authorize_signed(request)
     }
 
     /// Answer a pairing decision endpoint for a caller already authorized.
@@ -1455,18 +1458,11 @@ impl Daemon {
             }
             PAIR_REQUEST_SCHEMA if !self.refuse_legacy_pairing => {
                 let document: PairRequest = self.document(body)?;
-                let (response, code) = self
+                let (response, ready) = self
                     .pairing
                     .start(&document.client_name, &document.public_key, source, now_ms)
                     .map_err(pair_start_refusal)?;
-                self.notify_pair(
-                    &response.request_id,
-                    Ready {
-                        client_name: document.client_name.trim().to_owned(),
-                        code,
-                        source,
-                    },
-                );
+                self.notify_pair(&response.request_id, ready);
                 Ok((202, encode(&response)?))
             }
             PAIR_REQUEST_SCHEMA => Err((
@@ -1498,6 +1494,7 @@ impl Daemon {
             group: ready
                 .source
                 .map_or_else(String::new, |source| source.to_string()),
+            order: ready.order,
         };
         let pairing = Arc::clone(&self.pairing);
         let state = Arc::clone(&self.state);
@@ -2049,6 +2046,22 @@ struct Request {
     url: String,
     headers: Vec<(String, String)>,
     body: String,
+    /// Set when the caller's signature was verified before the body was read.
+    proven: Option<AuthorizedCaller>,
+}
+
+/// A body whose digest was verified ahead of it must be the one that was signed.
+fn hold_to_digest(
+    mut request: Request,
+    proven: Option<Proven>,
+) -> std::result::Result<Request, Refusal> {
+    if let Some(proven) = proven {
+        if auth::hex(&Sha256::digest(request.body.as_bytes())) != proven.sha256 {
+            return Err(refused());
+        }
+        request.proven = Some(proven.caller);
+    }
+    Ok(request)
 }
 
 struct RequestHead {
@@ -2228,6 +2241,7 @@ fn read_request_body(
         .map_err(|_| bad())?;
     let body = String::from_utf8(bytes).map_err(|_| bad())?;
     Ok(Request {
+        proven: None,
         method: head.method,
         url: head.url,
         headers: head.headers,
@@ -2498,6 +2512,7 @@ mod tests {
             );
         }
         let unauthorized = Request {
+            proven: None,
             method: "POST".into(),
             url: "/v1/presence/hold".into(),
             headers: vec![],
@@ -2631,6 +2646,7 @@ mod tests {
             daemon
                 .route(
                     &Request {
+                        proven: None,
                         method: "GET".into(),
                         url: url.into(),
                         headers: Vec::new(),
@@ -2800,6 +2816,7 @@ mod tests {
         let post = |path: &str, body: String| {
             daemon.route(
                 &Request {
+                    proven: None,
                     method: "POST".to_owned(),
                     url: path.to_owned(),
                     headers: Vec::new(),
@@ -2875,6 +2892,7 @@ mod tests {
         let peers = Arc::new(FixedLookup(None));
         let daemon = Daemon::new(&lan_config(&temp), controller, peers, clock).unwrap();
         let request = Request {
+            proven: None,
             method: "GET".to_string(),
             url: "/v1/control-socket".to_string(),
             headers: Vec::new(),
@@ -2920,6 +2938,7 @@ mod tests {
             ("POST", "/v1/pair/req1/deny"),
         ] {
             let req = Request {
+                proven: None,
                 method: method.to_string(),
                 url: url.to_string(),
                 headers: Vec::new(),
@@ -2933,6 +2952,7 @@ mod tests {
 
         // And on the other protected routes.
         let state_req = Request {
+            proven: None,
             method: "GET".to_string(),
             url: "/v1/state".to_string(),
             headers: Vec::new(),
@@ -2991,6 +3011,7 @@ mod tests {
                 (auth::SIGNATURE.to_string(), sig),
             ];
             let req = Request {
+                proven: None,
                 method: "POST".to_string(),
                 url: "/v1/runs/upload".to_string(),
                 headers: headers.clone(),

@@ -267,9 +267,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   owner-only). Requests carry `x-barge-client-id` alongside an HMAC of the
   method, path, timestamp, nonce and body digest; the daemon checks a
   60-second clock window and rejects repeated nonces, remembering up to 10,000
-  per client. It also refuses timestamps older than its own start, so a request
-  cannot be replayed across a restart; a client whose clock is behind is
-  refused for that long after one. On upgrade from a shared
+  per client. So that a restart forgets nothing that matters, it also refuses
+  timestamps older than its own start, and any up to the newest it accepted
+  from that client before (`replay.json` in its state directory). After a
+  restart, a client is therefore refused until its timestamps pass both. On upgrade from a shared
   `key_file`, the existing key migrates automatically into `clients.json` as
   the `"legacy"` client so existing clients without `x-barge-client-id` keep
   working until revoked. On the client, credentials are stored separately from
@@ -297,11 +298,12 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   the payload. Sequence starts at 0, and a signed empty frame ends the stream.
 - Callers who have proved nothing cannot hold up the others. The accept loop
   only queues connections. Sixteen workers read them, at most four per source
-  address, so idle or slow connections delay only their own source. Before a
-  body is read, its headers must name a paired client with a fresh timestamp
-  and unused nonce, or come from an allowed tailnet node; only starting and
-  revealing a pairing are open. The full signature is checked once the body's
-  digest is known.
+  address, so idle or slow connections delay only their own source. A signing
+  client sends its body's digest in `x-barge-upload-sha256`, and the daemon
+  verifies the signature before reading the body. An older client signs the
+  body without sending the digest, so only its headers can be checked first (a
+  known client ID, a fresh timestamp, an unused nonce) and its signature after.
+  Only starting and revealing a pairing need no signature or tailnet identity.
 - LAN HTTP remains plaintext. A network observer can read traffic, including
   source and logs. A caller holding its own shared key can authenticate requests
   and verify which responses belong to them. Keep clocks synchronized. Bind a
@@ -824,8 +826,7 @@ Run metadata uses versioned JSON documents (`barge.run-have-request/1`,
    sign that digest with the usual path, timestamp and nonce. The daemon checks
    caller's signature before reading the payload and verifies the digest before
    applying it. Retries reuse the same request ID and bytes with a fresh nonce.
-   Current clients send the digest header on `/v1/runs/upload` too, with the
-   same check. An older client signs that upload over its body alone, so the
+   The other endpoints take the same header from current clients. An older client signs that upload over its body alone, so the
    daemon reads it only within ten minutes of a signed `have` from the same
    client and address, then checks the signature. Someone who can send from
    that address in that window, knowing the client ID, can make the daemon read

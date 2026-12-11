@@ -17,6 +17,7 @@ use barged::config::Config;
 use barged::{
     Clock, Daemon, PeerError, PeerLookup, PeerNode, PowerBackend, PowerController, PowerTransition,
 };
+use sha2::{Digest, Sha256};
 
 const KEY: [u8; 32] = [0x51; 32];
 const START_S: u64 = 1_700_000_000;
@@ -178,6 +179,59 @@ fn announced(path: &str, headers: &str) -> String {
 }
 
 #[test]
+fn a_forged_signature_over_a_digest_is_refused_before_the_body_is_read() {
+    let temp = TempDir::new("barged-exposure-forged").unwrap();
+    let server = Server::start(&temp, START_S);
+    // Everything an observer can copy or invent: the headers are well formed
+    // and only the signature is wrong.
+    let headers = format!(
+        "{}: {START_S}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
+        auth::TIMESTAMP,
+        auth::NONCE,
+        auth::hex(&[2; 16]),
+        auth::SIGNATURE,
+        auth::hex(&[3; 32]),
+        source_upload::SHA256_HEADER,
+        auth::hex(&[7; 32]),
+    );
+    for path in [
+        "/v1/power",
+        "/v1/runs/start",
+        "/v1/runs/have",
+        "/v1/runs/upload",
+        source_upload::PATH,
+    ] {
+        assert_eq!(server.status(&announced(path, &headers)), 401, "{path}");
+    }
+}
+
+#[test]
+fn a_body_signed_by_its_digest_must_be_the_one_sent() {
+    let temp = TempDir::new("barged-exposure-digest").unwrap();
+    let server = Server::start(&temp, START_S);
+    let signed = serde_json::json!({ "schema": barge_machine::CANCEL_SCHEMA }).to_string();
+    let request = |sent: &str, nonce: u8| {
+        let timestamp = START_S.to_string();
+        let nonce = auth::hex(&[nonce; 16]);
+        let path = "/v1/power/cancel";
+        let signature =
+            auth::sign(&KEY, "POST", path, &timestamp, &nonce, signed.as_bytes()).unwrap();
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{}: {timestamp}\r\n{}: {nonce}\r\n{}: {signature}\r\n{}: {}\r\n\r\n{sent}",
+            sent.len(),
+            auth::TIMESTAMP,
+            auth::NONCE,
+            auth::SIGNATURE,
+            source_upload::SHA256_HEADER,
+            auth::hex(&Sha256::digest(&signed)),
+        )
+    };
+    assert_eq!(server.status(&request(&signed, 6)), 200);
+    let altered = signed.replace("/1", "/2");
+    assert_eq!(server.status(&request(&altered, 7)), 401);
+}
+
+#[test]
 fn one_source_cannot_fill_the_pairing_queue() {
     let temp = TempDir::new("barged-exposure-pair").unwrap();
     let server = Server::start(&temp, START_S);
@@ -200,13 +254,21 @@ fn one_source_cannot_fill_the_pairing_queue() {
 #[test]
 fn a_request_from_before_a_restart_cannot_be_replayed() {
     let temp = TempDir::new("barged-exposure-replay").unwrap();
-    let request = signed_state(START_S, 4);
+    // One signed in the daemon's own second, one by a clock running ahead.
+    let current = signed_state(START_S, 4);
+    let ahead = signed_state(START_S + 50, 5);
     let first = Server::start(&temp, START_S);
-    assert_eq!(first.status(&request), 200);
-    assert_eq!(first.status(&request), 401);
+    assert_eq!(first.status(&current), 200);
+    assert_eq!(first.status(&current), 401);
+    assert_eq!(first.status(&ahead), 200);
     drop(first);
-    // Still inside the clock window, but signed before this daemon started.
-    let restarted = Server::start(&temp, START_S + 5);
-    assert_eq!(restarted.status(&request), 401);
-    assert_eq!(restarted.status(&signed_state(START_S + 5, 5)), 200);
+    // Restarted within the same second, then a little later.
+    for (now, later) in [(START_S, 51), (START_S + 5, 52)] {
+        let restarted = Server::start(&temp, now);
+        assert_eq!(restarted.status(&current), 401, "{now}");
+        assert_eq!(restarted.status(&ahead), 401, "{now}");
+        // A second the daemon has not yet accepted is still good.
+        let fresh = signed_state(START_S + later, later as u8);
+        assert_eq!(restarted.status(&fresh), 200, "{now}");
+    }
 }

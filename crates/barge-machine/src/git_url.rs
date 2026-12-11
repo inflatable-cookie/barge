@@ -28,9 +28,9 @@ pub fn normalize_git_path(raw: &str) -> Option<String> {
     Some(without_git.to_ascii_lowercase())
 }
 
-/// Whether a [normalised](normalize_git_path) path falls under `raw_prefix`. A
-/// prefix ending in `/` covers everything below it; any other names one
-/// repository and what is served under it, such as Git LFS.
+/// Whether a [normalised](normalize_git_path) path falls under `raw_prefix`:
+/// the prefix itself or anything below it. For the path lists an operator
+/// writes; a run's declared repositories are matched exactly.
 pub fn git_path_matches(normalized_path: &str, raw_prefix: &str) -> bool {
     let trimmed = raw_prefix.strip_prefix('/').unwrap_or(raw_prefix);
     let clean = trimmed
@@ -43,8 +43,26 @@ pub fn git_path_matches(normalized_path: &str, raw_prefix: &str) -> bool {
     if clean.ends_with('/') {
         return normalized_path.starts_with(&clean);
     }
-    normalized_path.strip_prefix(&clean).is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with('/') || rest == ".git" || rest.starts_with(".git/")
+    normalized_path
+        .strip_prefix(&clean)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What Git LFS asks credentials for beside the repository itself.
+const LFS_SUFFIXES: [&str; 4] = [
+    ".git/info/lfs",
+    ".git/info/lfs/objects/batch",
+    ".git/info/lfs/locks",
+    ".git/info/lfs/locks/verify",
+];
+
+/// Whether a normalised path is the repository `raw_repo` or its LFS endpoint.
+/// Hosts nest repositories, so nothing else below it counts.
+fn is_repository(normalized_path: &str, raw_repo: &str) -> bool {
+    normalize_git_path(raw_repo).is_some_and(|repo| {
+        normalized_path
+            .strip_prefix(&repo)
+            .is_some_and(|rest| rest.is_empty() || LFS_SUFFIXES.contains(&rest))
     })
 }
 
@@ -63,7 +81,8 @@ pub(crate) fn declared_repo(url: &str) -> Option<String> {
 }
 
 /// Whether one of the `host/path` entries in `repos` covers `path` on `host`.
-/// The caller has already held `host` to its allowed hosts, port included.
+/// An entry ending in `/` covers everything under that owner; any other is one
+/// repository. The caller has already held `host` to its allowed hosts.
 pub(crate) fn declares(repos: &[String], host: &str, path: &str) -> bool {
     let bare = |host: &str| -> String {
         let name = match host.rsplit_once(':') {
@@ -73,8 +92,13 @@ pub(crate) fn declares(repos: &[String], host: &str, path: &str) -> bool {
         name.to_ascii_lowercase()
     };
     repos.iter().any(|repo| {
-        repo.split_once('/').is_some_and(|(declared, prefix)| {
-            bare(declared) == bare(host) && git_path_matches(path, prefix)
+        repo.split_once('/').is_some_and(|(declared, entry)| {
+            bare(declared) == bare(host)
+                && if entry.ends_with('/') {
+                    git_path_matches(path, entry)
+                } else {
+                    is_repository(path, entry)
+                }
         })
     })
 }
@@ -178,7 +202,12 @@ mod tests {
         let covers = |host: &str, path: &str| {
             normalize_git_path(path).is_some_and(|path| declares(&repos, host, &path))
         };
-        for path in ["org/repo", "ORG/Repo.git", "org/repo.git/info/lfs"] {
+        for path in [
+            "org/repo",
+            "ORG/Repo.git",
+            "org/repo.git/info/lfs",
+            "org/repo.git/info/lfs/locks/verify",
+        ] {
             assert!(covers("GitHub.com", path), "{path}");
         }
         assert!(covers("git.example:8443", "team/anything.git"));
@@ -186,6 +215,10 @@ mod tests {
             "org",
             "org/repo2",
             "org/repo.github",
+            "org/repo/other",
+            "org/repo.git/other",
+            "org/repo/info/lfs",
+            "org/repo.git/info/lfs/other",
             "other/repo",
             "org/repo/../x",
         ] {

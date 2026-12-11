@@ -97,6 +97,8 @@ pub struct Ready {
     pub client_name: String,
     pub code: String,
     pub source: Option<IpAddr>,
+    /// Higher for a request that became ready later.
+    pub order: u64,
 }
 
 impl PairingStore {
@@ -106,7 +108,7 @@ impl PairingStore {
         client_public_hex: &str,
         source: Option<IpAddr>,
         now_ms: u64,
-    ) -> std::result::Result<(PairResponse, String), PairStartError> {
+    ) -> std::result::Result<(PairResponse, Ready), PairStartError> {
         let client_public = parse_public_key(client_public_hex)
             .map_err(|e| PairStartError::InvalidInput(e.message().to_string()))?;
         let daemon_keys = new_keypair()?;
@@ -114,7 +116,7 @@ impl PairingStore {
             .derive(&client_public, PairRole::Daemon)
             .map_err(|e| PairStartError::InvalidInput(e.message().to_string()))?;
         let code = derived.code().to_owned();
-        let response = self.insert(
+        let (response, order) = self.insert(
             client_name,
             daemon_keys.public_key_hex(),
             Decision::Pending {
@@ -124,7 +126,13 @@ impl PairingStore {
             source,
             now_ms,
         )?;
-        Ok((response, code))
+        let ready = Ready {
+            client_name: client_name.trim().to_owned(),
+            code,
+            source,
+            order,
+        };
+        Ok((response, ready))
     }
 
     pub fn commit(
@@ -140,7 +148,7 @@ impl PairingStore {
             ));
         }
         let daemon_keys = new_keypair()?;
-        let mut response = self.insert(
+        let (mut response, _) = self.insert(
             client_name,
             daemon_keys.public_key_hex(),
             Decision::Committed {
@@ -163,7 +171,7 @@ impl PairingStore {
         code: String,
         source: Option<IpAddr>,
         now_ms: u64,
-    ) -> std::result::Result<PairResponse, PairStartError> {
+    ) -> std::result::Result<(PairResponse, u64), PairStartError> {
         let client_name = client_name.trim();
         if client_name.is_empty()
             || client_name.len() > 64
@@ -207,7 +215,10 @@ impl PairingStore {
                 decision,
             },
         );
-        Ok(PairResponse::new(request_id, public_key, expires_at_ms))
+        Ok((
+            PairResponse::new(request_id, public_key, expires_at_ms),
+            ready,
+        ))
     }
 
     pub fn reveal(
@@ -248,6 +259,7 @@ impl PairingStore {
             client_name: entry.client_name.clone(),
             code: entry.code.clone(),
             source: entry.source,
+            order: entry.ready,
         })
     }
 

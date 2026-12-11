@@ -25,6 +25,7 @@ pub(crate) fn key_fingerprint(key: &[u8]) -> [u8; 32] {
 /// Authenticate a daemon's replies to one verified request. The request MAC
 /// binds the method, URL, nonce and request body. A separate domain prevents
 /// a reply from being used as a signed request.
+#[derive(Clone)]
 pub struct ResponseMac {
     key: zeroize::Zeroizing<Vec<u8>>,
     request: String,
