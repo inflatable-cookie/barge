@@ -1,0 +1,220 @@
+name: CI
+
+# Hosted runners invoke cargo, bun and python3 directly with the same flags as
+# the local Effigy selectors in `effigy.toml`. Local runs go through `effigy`
+# and `oxide` (which manage local external-drive target pools), while hosted CI
+# uses standard `cargo` with `Swatinem/rust-cache`. Each step notes its
+# matching Effigy selector.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux Tauri system libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Read pinned Rust toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(python3 -c 'import pathlib, re; text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"); m = re.search(r"^channel\s*=\s*\"([^\"]+)\"", text, re.M); assert m, "channel missing in rust-toolchain.toml"; print(m.group(1))')
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Mirrors `effigy rust:format`
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # Mirrors `effigy rust:lint`
+      - name: Check Clippy lints
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # Mirrors `effigy rust:compile`
+      - name: Check workspace compilation
+        run: cargo check --workspace --all-targets --all-features --locked
+
+      # Mirrors `effigy rust:test` (`[test.suites.rust]`)
+      - name: Run workspace test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "${RUNNER_TEMP}/barge-test.XXXXXX")
+          chmod 700 "$scratch"
+          scratch=$(cd "$scratch" && pwd -P)
+          trap 'rm -rf -- "$scratch"' EXIT
+          export TMPDIR="$scratch"
+          export TMP="$scratch"
+          export TEMP="$scratch"
+          cargo test --workspace --all-targets --locked
+
+  msrv:
+    name: MSRV (1.97.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read workspace MSRV
+        id: msrv
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import pathlib, re; text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8"); m = re.search(r"^rust-version\s*=\s*\"([^\"]+)\"", text, re.M); assert m, "rust-version missing in Cargo.toml"; print(m.group(1))')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install MSRV Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+
+      # Mirrors `effigy rust:msrv` (checks consumer library crates on MSRV)
+      - name: Check library crates on MSRV
+        run: |
+          cargo check -p barge -p barge-containers -p barge-gateway -p barge-machine --locked
+          cargo check -p barge -p barge-machine --no-default-features --locked
+
+  audit:
+    name: Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install cargo-deny and cargo-machete
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-deny,cargo-machete
+
+      # Mirrors `effigy rust:audit`
+      - name: Check dependency advisories
+        run: cargo deny check advisories
+
+      # Mirrors `effigy rust:audit`
+      - name: Check unused dependencies
+        run: cargo machete
+
+  app:
+    name: App (Svelte renderer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/barge-app
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Cache Bun package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('apps/barge-app/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install locked renderer dependencies
+        run: bun install --frozen-lockfile
+
+      # Mirrors `effigy app:check`
+      - name: Typecheck Svelte renderer
+        run: bun run check
+
+      # Mirrors `effigy app:lint`
+      - name: Lint Svelte renderer
+        run: bun run lint
+
+      # Mirrors `effigy app:format`
+      - name: Check Svelte renderer formatting
+        run: bun run format:check
+
+      # Mirrors `effigy app:knip`
+      - name: Check unused files, exports and dependencies
+        run: bun run knip
+
+      # Mirrors `effigy app:test`
+      - name: Run Svelte renderer tests
+        run: bun run test
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Mirrors `effigy docs:check` except for Northstar's link check
+      # (`scripts/check-docs.py check-links`), which requires the locally
+      # installed `northstar-docs` skill not present on hosted runners. Local
+      # `effigy docs:check` continues to run it.
+      - name: Check changelog fragments
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/changelog.py check
+
+      # Mirrors `effigy docs:check`
+      - name: Check git diff whitespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check HEAD
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            git diff --check "${{ github.event.before }}..HEAD"
+          fi

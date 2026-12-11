@@ -57,6 +57,31 @@ size boundaries with small fixtures and check production limits separately.
 The full suite peaked at 11.63 MB on a dedicated macOS APFS RAM volume on
 2026-12-11, measured by the increase in allocated volume space during the run.
 
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on pull requests and pushes to
+`main` (and on manual dispatch), invoking the underlying tools with the same
+flags as the local Effigy selectors:
+
+- **Rust (`ubuntu-latest` and `macos-latest`):** formatting (`cargo fmt --all
+  -- --check`), Clippy with the workspace lints (`cargo clippy --workspace
+  --all-targets --all-features --locked -- -D warnings`), workspace compilation
+  (`cargo check --workspace --all-targets --all-features --locked`), and the
+  unit and integration suites (`cargo test --workspace --all-targets --locked`),
+  using the toolchain pinned in `rust-toolchain.toml`.
+- **MSRV (`ubuntu-latest`):** checks the consumer library crates on Rust
+  `1.97.1` (`rust-version` in `Cargo.toml`).
+- **Audit (`ubuntu-latest`):** `cargo deny check advisories` and `cargo machete`.
+- **App (`ubuntu-latest`):** installs locked dependencies with Bun
+  (`bun install --frozen-lockfile`) and runs `svelte-check`, `oxlint`, `oxfmt`,
+  `knip`, and the renderer tests.
+- **Docs (`ubuntu-latest`):** `scripts/changelog.py check` and `git diff --check`.
+  Northstar's link check requires the locally installed `northstar-docs` skill
+  and remains in local `effigy docs:check` rather than hosted CI.
+
+Hosted runners have no real external volumes, Podman daemon, or logged-in user
+session; tests that depend on host hardware or services skip cleanly.
+
 ## Sweeps
 
 A sweep is a whole-repository read by independent readers, who aren't shown
