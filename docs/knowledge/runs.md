@@ -891,8 +891,8 @@ early, or a digest mismatch, fails and removes the temporary file, so nothing
 appears at `dest`. A path is resolved through the run result, so it works only
 while that result is retained. An index needs only the log reference.
 
-Declared outputs apply to remote runs. A local placement runs in the caller's
-own tree and ignores them.
+Declared outputs apply to remote runs. `run_local` refuses requests with
+declared outputs or an outputs cap; local native work runs in the caller's tree.
 
 ## Result record
 

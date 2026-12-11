@@ -15,12 +15,13 @@ them.
 - **`crates/barge-containers`**: standalone container engine library (Podman,
   Docker, nerdctl, Colima lifecycle, compose, readiness probes, leases,
   transport, and environment records).
+- **`crates/barge-gateway`**: the shared local DNS and HTTPS gateway.
 - **`crates/barge-machine`** and **`crates/barged`**: control of other machines
   and remote runs. `barged` runs on Linux and macOS machines to report state,
   manage power (logind on Linux), and execute remote runs; `barge machine` and
   `barge run` drive it over LAN or Tailscale.
-- **`apps/barge-app`**: a menu-bar app for machines and storage, built with
-  Tauri and Svelte.
+- **`apps/barge-app`**: a menu-bar app for Storage, Machines, Work and Network,
+  built with Tauri and Svelte.
 
 Start with the [documentation index](docs/README.md). The
 [architecture](docs/knowledge/architecture.md) explains the design.
@@ -70,4 +71,7 @@ Contributors run the checks through `oxide` and `effigy`, as described in
 
 - [Documentation index](docs/README.md)
 - [Install `barged` on a Linux or macOS machine](docs/install-barged.md)
+- [Install the local gateway](docs/install-gateway.md)
+- [Schedule storage housekeeping](docs/install-maintain.md)
+- [Set up RAM-backed scratch](docs/install-scratch.md)
 - [Licence](LICENSE): MIT

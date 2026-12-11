@@ -1022,11 +1022,88 @@ display runs use it; ordinary macOS runs stay on the host:
 
 ## Removing it
 
+Stop active runs first. Remove only the installation you made; retain the run
+volume, account, credentials and other data until you have decided how to
+handle them. Unpair the machine on each client when retiring it.
+
+### Linux workstation
+
 ```sh
 systemctl --user disable --now barged
-sudo rm /etc/polkit-1/rules.d/50-barged-power.rules
-rm ~/.local/bin/barged ~/.config/barged/config.json
-# In LAN mode also remove ~/.local/state/barged (and any ~/.config/barged/lan.key) and unpair on the Mac.
-rm ~/.config/systemd/user/barged.service
+rm -f ~/.config/systemd/user/barged.service \
+  ~/.config/systemd/user/barged.service.d/runs.conf \
+  ~/.config/systemd/user/barged.service.d/zz-control.conf
 systemctl --user daemon-reload
 ```
+
+Remove `~/.local/bin/barged` and `~/.config/barged/config.json` if no longer
+needed. If this install enabled lingering solely for Barge, disable it with
+`sudo loginctl disable-linger "$USER"`. Remove `/etc/polkit-1/rules.d/50-barged-power.rules` with `sudo rm` only if no
+remaining daemon uses it.
+
+### Managed Linux
+
+Use the service home chosen at installation (`/var/home/barge` in the example):
+
+```sh
+service_home=/var/home/barge
+sudo systemctl --user --machine=barge@.host disable --now barged
+sudo rm -f "$service_home/.config/systemd/user/barged.service" \
+  "$service_home/.config/systemd/user/barged.service.d/runs.conf" \
+  "$service_home/.config/systemd/user/barged.service.d/zz-control.conf"
+sudo systemctl --user --machine=barge@.host daemon-reload
+sudo loginctl disable-linger barge
+```
+
+If installed solely for this daemon, remove
+`/etc/sudoers.d/50-barge-deploy`, `/etc/tmpfiles.d/barge-control.conf`,
+`/etc/tmpfiles.d/barge-presence.conf`, and
+`/etc/polkit-1/rules.d/50-barged-power.rules` with `sudo rm`. Remove the
+presence unit below before retiring its shared directory. Review the `barge`
+group membership, service account, toolchains, images, binaries, configuration,
+state and run volume separately; they may be shared or contain data.
+
+### Managed macOS
+
+```sh
+sudo launchctl bootout system/com.barge.barged.managed
+sudo rm -f /Library/LaunchDaemons/com.barge.barged.managed.plist
+```
+
+Remove the presence agent below if installed. Review `/usr/local/bin/barged`,
+`/usr/local/bin/barge`, `/var/lib/barge`, the `barge` user and group, the
+shared control and presence directories under `/Library/Application Support/barge`,
+and the run volume separately before removing anything shared or persistent.
+
+### macOS workstation
+
+```sh
+launchctl bootout "gui/$(id -u)/com.barge.barged"
+rm -f ~/Library/LaunchAgents/com.barge.barged.plist
+```
+
+Remove `~/.local/bin/barged` and `~/.config/barged/config.json` if no longer
+needed. The agent's log is `~/Library/Logs/barged.log`.
+
+### Desktop presence agents
+
+On Linux, as the desktop user:
+
+```sh
+systemctl --user disable --now barged-presence
+rm -f ~/.config/systemd/user/barged-presence.service
+systemctl --user daemon-reload
+```
+
+On macOS, in the desktop user's GUI session:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.barge.barged-presence"
+rm -f ~/Library/LaunchAgents/com.barge.barged-presence.plist
+```
+
+Remove any compositor startup command added to start the Linux presence unit.
+Presence files and control sockets may remain in their shared directories; review
+them and group membership before removal. LAN credentials and pairing state can
+also remain in `~/.local/state/barged` and `~/.config/barged`; retain or remove
+them deliberately, along with logs and run data.
