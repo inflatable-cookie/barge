@@ -541,9 +541,26 @@ RestrictNamespaces=no
 MemoryDenyWriteExecute=no
 SystemCallFilter=
 RestrictAddressFamilies=
+ProtectKernelTunables=no
+ProtectKernelModules=no
+ProtectControlGroups=no
+LockPersonality=no
+ReadWritePaths=
 ```
 
 Reload the user units and restart `barged`.
+
+The last five lines matter for native runs: a native run's commands are
+children of `barged`, so they inherit its mount namespace and seccomp
+filters, and a child cannot drop either. Any of `ProtectKernelTunables`,
+`ProtectKernelModules`, `ProtectControlGroups`, `LockPersonality` or a
+non-empty `ReadWritePaths` left in force puts `barged` in a private mount
+namespace (with seccomp filters), where rootless Podman cannot create its
+pause user namespace because `newuidmap` cannot write `uid_map`. Podman
+started inside a native run then fails while `barged`'s own container runs
+still work, because those start in transient units outside the sandbox.
+Reset all five, as above, or accept that rootless containers cannot start
+from a native run.
 
 ### Run environment (`runs.env`)
 
