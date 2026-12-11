@@ -334,7 +334,7 @@ impl Colima {
         {
             return Err(RawRunError::Failed(CapturedCommandFailure {
                 operation: "colima status",
-                code: output.status.code(),
+                status: output.status,
                 stdout: stdout.into_owned(),
                 stderr: stderr.into_owned(),
             }));

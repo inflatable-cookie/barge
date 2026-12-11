@@ -57,7 +57,11 @@ struct PrefixedInput {
 impl Invocation {
     /// Wrap a local command, such as a service-manager control call. The
     /// supplied operation is a static label safe to include in diagnostics.
-    pub fn new(command: Command, operation: &'static str, timeout: Duration) -> Self {
+    /// Commands without an explicit working directory run from `/`.
+    pub fn new(mut command: Command, operation: &'static str, timeout: Duration) -> Self {
+        if command.get_current_dir().is_none() {
+            command.current_dir("/");
+        }
         Self {
             command,
             operation,
@@ -285,9 +289,16 @@ impl Invocation {
                 Ok(())
             });
         }
-        let child = self.command.spawn().map_err(|source| Error::Io {
-            operation: self.operation,
-            source,
+        let child = self.command.spawn().map_err(|source| {
+            let source = if source.kind() == io::ErrorKind::NotFound {
+                missing_spawn_reason(&self.command, source)
+            } else {
+                source
+            };
+            Error::Io {
+                operation: self.operation,
+                source,
+            }
         })?;
         let mut running = Running {
             child,
@@ -337,6 +348,37 @@ impl Invocation {
             source,
         }
     }
+}
+
+// ENOENT can also mean a missing script interpreter or dynamic loader. Only
+// identify the executable or directory when the filesystem supports it.
+fn missing_spawn_reason(command: &Command, source: io::Error) -> io::Error {
+    let dir = command
+        .get_current_dir()
+        .unwrap_or_else(|| std::path::Path::new("/"));
+    let program = std::path::Path::new(command.get_program());
+    let path = command
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .map_or_else(
+            || std::env::var_os("PATH"),
+            |(_, value)| value.map(OsStr::to_os_string),
+        );
+    let exists = if program.components().count() > 1 || program.is_absolute() {
+        dir.join(program).exists()
+    } else {
+        path.into_iter()
+            .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .any(|entry| dir.join(entry).join(program).exists())
+    };
+    let detail = if !dir.is_dir() {
+        format!("working directory {} is missing", dir.display())
+    } else if !exists {
+        format!("program {} was not found", program.display())
+    } else {
+        format!("program or its interpreter could not be started: {source}")
+    };
+    io::Error::new(io::ErrorKind::NotFound, detail)
 }
 
 /// The subprocess stream that supplied an observed line.
@@ -417,6 +459,7 @@ impl Running {
         // File reads and pipe backpressure stay in a subprocess which the
         // invocation can stop and reap. Inherited stdin preserves the offset.
         let feeder = Command::new("/bin/cat")
+            .current_dir("/")
             .stdin(file)
             .stdout(pipe)
             .stderr(Stdio::null())

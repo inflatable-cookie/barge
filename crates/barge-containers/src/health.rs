@@ -250,10 +250,10 @@ pub enum ProbeFailure {
     /// The peer sent no complete HTTP status line before it closed, or sent
     /// something that is not one.
     NoStatusLine,
-    /// The command exited unsuccessfully. `None` when a signal ended it.
+    /// The command exited unsuccessfully.
     CommandFailed {
-        /// The exit code, if the command exited rather than being signalled.
-        code: Option<i32>,
+        /// Full process exit status, including a terminating signal.
+        status: ExitStatus,
     },
     /// A per-attempt resolver could not name a target this time, such as a
     /// failed name lookup. Only [`wait_until_ready_with`](readiness::wait_until_ready_with)
@@ -268,10 +268,7 @@ impl fmt::Display for ProbeFailure {
             Self::TimedOut => f.write_str("the attempt ran past its timeout"),
             Self::NoStatusLine => f.write_str("the peer sent no complete HTTP status line"),
             Self::Unresolved => f.write_str("no target could be resolved for the attempt"),
-            Self::CommandFailed { code: Some(code) } => {
-                write!(f, "the command exited with status {code}")
-            }
-            Self::CommandFailed { code: None } => f.write_str("the command was ended by a signal"),
+            Self::CommandFailed { status } => crate::format_failure(f, "the command", *status),
         }
     }
 }
@@ -536,7 +533,7 @@ fn probe_exec<T: CommandProbeTransport + ?Sized>(
     match transport.command_status(&request) {
         Ok(status) if status.success() => Ok(ProbeOutcome::Ready),
         Ok(status) => Ok(ProbeOutcome::NotReady(ProbeFailure::CommandFailed {
-            code: status.code(),
+            status,
         })),
         Err(Error::Deadline(_)) => Ok(ProbeOutcome::NotReady(ProbeFailure::TimedOut)),
         Err(error) => Err(HealthError::Command(error)),

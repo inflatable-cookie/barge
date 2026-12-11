@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -236,7 +237,9 @@ fn a_command_probe_passes_on_exit_zero_and_names_its_exit_code() {
     let outcome = run_probe(&command("exit 3", SHORT), &transport).expect("valid probe");
     assert_eq!(
         outcome,
-        ProbeOutcome::NotReady(ProbeFailure::CommandFailed { code: Some(3) })
+        ProbeOutcome::NotReady(ProbeFailure::CommandFailed {
+            status: std::process::ExitStatus::from_raw(3 << 8)
+        })
     );
 }
 
@@ -294,7 +297,7 @@ fn diagnostics_never_show_command_output_or_environment_values() {
     assert!(
         matches!(
             outcome,
-            ProbeOutcome::NotReady(ProbeFailure::CommandFailed { code: Some(4) })
+            ProbeOutcome::NotReady(ProbeFailure::CommandFailed { status }) if status.code() == Some(4)
         ),
         "{outcome:?}"
     );
@@ -417,7 +420,9 @@ fn a_noisy_command_is_discarded_and_its_status_still_reported() {
     let outcome = run_probe(&probe, &LocalTransport::new()).expect("valid probe");
     assert_eq!(
         outcome,
-        ProbeOutcome::NotReady(ProbeFailure::CommandFailed { code: Some(1) })
+        ProbeOutcome::NotReady(ProbeFailure::CommandFailed {
+            status: std::process::ExitStatus::from_raw(1 << 8)
+        })
     );
     assert!(
         started.elapsed() < Duration::from_secs(10),

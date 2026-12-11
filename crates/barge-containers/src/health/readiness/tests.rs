@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,8 +101,18 @@ fn a_wait_becomes_ready_after_repeated_failures() {
         seen.into_inner(),
         vec![
             (1, None),
-            (2, Some(ProbeFailure::CommandFailed { code: Some(1) })),
-            (3, Some(ProbeFailure::CommandFailed { code: Some(1) })),
+            (
+                2,
+                Some(ProbeFailure::CommandFailed {
+                    status: std::process::ExitStatus::from_raw(1 << 8)
+                })
+            ),
+            (
+                3,
+                Some(ProbeFailure::CommandFailed {
+                    status: std::process::ExitStatus::from_raw(1 << 8)
+                })
+            ),
         ]
     );
 }
@@ -128,7 +139,9 @@ fn a_wait_times_out_with_its_last_failure() {
     assert!(attempts >= 2, "retried within the budget: {attempts}");
     assert_eq!(
         last_failure,
-        Some(ProbeFailure::CommandFailed { code: Some(7) })
+        Some(ProbeFailure::CommandFailed {
+            status: std::process::ExitStatus::from_raw(7 << 8)
+        })
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),

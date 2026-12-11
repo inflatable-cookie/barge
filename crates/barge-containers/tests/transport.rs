@@ -497,3 +497,28 @@ fn a_local_transport_can_hold_release_and_return_a_real_lease() {
     assert_eq!(resource.lease_state(), LeaseState::Returned);
     assert!(account.container_status().unwrap().is_empty());
 }
+
+#[test]
+fn spawn_errors_distinguish_missing_program_and_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut missing = Command::new("barge-missing-test-program");
+    missing.env("PATH", root.path());
+    let error = Invocation::new(missing, "test command", BUDGET)
+        .status()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("program barge-missing-test-program was not found"),
+        "{error}"
+    );
+    let mut missing_dir = Command::new("/bin/sh");
+    missing_dir.current_dir(root.path().join("missing"));
+    let error = Invocation::new(missing_dir, "test command", BUDGET)
+        .status()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("working directory") && error.to_string().contains("is missing"),
+        "{error}"
+    );
+}

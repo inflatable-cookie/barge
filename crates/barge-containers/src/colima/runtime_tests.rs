@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -352,7 +353,7 @@ fn colima_profile_discovery_skips_explicit_non_containerd_runtimes() {
 fn degraded_failure(stderr: &str) -> CapturedCommandFailure {
     CapturedCommandFailure {
         operation: "colima start",
-        code: Some(1),
+        status: std::process::ExitStatus::from_raw(1 << 8),
         stdout: String::new(),
         stderr: stderr.to_owned(),
     }
@@ -460,7 +461,7 @@ fn degraded_start_refuses_when_the_repair_command_cannot_run() {
             calls.borrow_mut().push("repair");
             Err(ColimaError::CommandFailed {
                 operation: "colima SSH-agent symlink repair",
-                code: Some(1),
+                status: std::process::ExitStatus::from_raw(1 << 8),
                 stdout: String::new(),
                 stderr: String::new(),
             })
@@ -2393,9 +2394,9 @@ fn explicit_recovery_retries_once_for_an_empty_runtime() {
         error,
         ColimaError::CommandFailed {
             operation: "colima status",
-            code: Some(1),
+            status,
             ..
-        }
+        } if status.code() == Some(1)
     ));
     assert_eq!(
         fixture
