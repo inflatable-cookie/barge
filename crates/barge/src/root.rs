@@ -259,12 +259,36 @@ pub(crate) fn write_creating_ownership(folder: &Path, ownership: &CreatingOwners
     publish(&folder.join(CREATING_NAME), &bytes)
 }
 
-/// Read the ownership file in a creating sibling, when it holds a valid one
-/// for `id`.
+/// Read the ownership proof in a creating sibling, when it holds a valid
+/// one for `id`: the ownership file itself, or — when a crash stopped its
+/// publish after the temporary file was completely written but before it
+/// was renamed into place — that temporary file. Recovery is by content,
+/// never by name alone: a temporary counts only when its bytes parse as a
+/// complete ownership record for this ID, so an incomplete write proves
+/// nothing. A present-but-invalid ownership file is never skipped over.
 pub(crate) fn read_creating_ownership(folder: &Path, id: &str) -> Option<CreatingOwnership> {
-    let bytes = fs::read(folder.join(CREATING_NAME)).ok()?;
-    let ownership: CreatingOwnership = serde_json::from_slice(&bytes).ok()?;
-    (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
+    let parse = |bytes: &[u8]| -> Option<CreatingOwnership> {
+        let ownership: CreatingOwnership = serde_json::from_slice(bytes).ok()?;
+        (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
+    };
+    let final_path = folder.join(CREATING_NAME);
+    if fs::symlink_metadata(&final_path).is_ok() {
+        return fs::read(&final_path).ok().and_then(|bytes| parse(&bytes));
+    }
+    let mut temps: Vec<PathBuf> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| is_temp_of(name, CREATING_NAME))
+        })
+        .collect();
+    temps.sort();
+    temps
+        .into_iter()
+        .find_map(|path| fs::read(&path).ok().and_then(|bytes| parse(&bytes)))
 }
 
 /// Whether `name` is the temporary file a publish writes beside `base`

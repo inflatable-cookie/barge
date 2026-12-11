@@ -1141,6 +1141,55 @@ fn a_crash_before_the_marker_leaves_only_an_empty_sibling() {
 }
 
 #[test]
+fn a_crash_before_the_ownership_rename_still_proves_the_sibling_by_its_complete_temporary() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    // Stop the ownership publish after its temporary file is completely
+    // written and synced, before it is renamed into place.
+    crate::state::set_before_rename(Some(Box::new(|| panic!("simulated crash"))));
+    let crashed_area = area.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crashed_area.create_root("slot");
+    }));
+    assert!(crashed.is_err(), "the simulated crash stops creation");
+
+    // Only the temporary remains: no ownership file at its final name, no
+    // marker. Its complete content is the proof, so listing suppresses
+    // the sibling exactly like a renamed ownership file would.
+    let siblings = creating_siblings(&directory);
+    assert_eq!(siblings.len(), 1);
+    let temporary = siblings[0]
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(temporary.len(), 1, "{temporary:?}");
+    let temporary_name = temporary[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        temporary_name.starts_with("..barge-creating.json.") && temporary_name.ends_with(".tmp"),
+        "{temporary_name}"
+    );
+    assert!(!siblings[0].join(root::CREATING_NAME).exists());
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert!(listing.stragglers.is_empty(), "{listing:?}");
+
+    // An incomplete temporary proves nothing by its name: truncated to a
+    // partial record, the same sibling is reported as a straggler.
+    fs::write(&temporary[0], b"{\"schema\":\"barge.creating/1\"").unwrap();
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 1, "{listing:?}");
+    assert_eq!(listing.stragglers[0].path, siblings[0]);
+}
+
+#[test]
 fn unknown_creating_prefix_entries_are_reported_as_stragglers() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();

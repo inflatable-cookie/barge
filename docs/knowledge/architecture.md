@@ -91,10 +91,13 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   alone). There is no journal: the proof lives inside the folder it proves,
   so a folder Barge did not make never receives one, and a taken sibling
   name is discovered before anything is written. The one window no proof
-  can cover is the instant between making the sibling and writing that
-  file: a crash there leaves an empty folder nothing proves, reported as
-  a straggler like any foreign folder and retained outside the scratch
-  class — never wrongly deleting matters more than cleaning that window.
+  can cover is the instant before that first write completes: a crash
+  during it leaves an empty folder or an incomplete temporary, nothing
+  proves either, and it is reported as a straggler like any foreign folder
+  and retained outside the scratch class — never wrongly deleting matters
+  more than cleaning that window. (A crash after the write completes but
+  before its rename is still recoverable: the complete temporary file is
+  proof by its content, never by its name.)
   Listing ignores a proven sibling and maintain reaps it like a straggler
   once it is past grace, in every area. The deletion claims
   the folder it opened: identity and proof are revalidated under its lock
