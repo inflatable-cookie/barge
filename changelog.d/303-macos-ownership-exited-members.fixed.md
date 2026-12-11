@@ -1,0 +1,1 @@
+A macOS service ownership check no longer reports an incomplete inspection when a process in the service's group exits or lingers as a zombie mid-scan. Such a process holds no sockets, so it counts as gone, as on Linux; unreadable live members still fail closed.

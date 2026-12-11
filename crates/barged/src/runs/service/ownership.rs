@@ -48,7 +48,10 @@ impl Inspector {
         }
         #[cfg(target_os = "macos")]
         {
-            Ok((platform::inspect(self.group, sockets)?, true))
+            Ok((
+                platform::inspect(&platform::members(self.group)?, sockets)?,
+                true,
+            ))
         }
     }
     /// Confirm a negative result across the whole process group. On Linux the
@@ -74,7 +77,7 @@ impl Inspector {
         }
         #[cfg(target_os = "macos")]
         {
-            platform::inspect(self.group, sockets)
+            platform::inspect(&platform::members(self.group)?, sockets)
         }
     }
 }
@@ -132,13 +135,20 @@ mod platform {
     // Only fixed-width fields are read; unknown or short records fail closed.
     const SIZE: usize = 792;
 
-    fn process_vanished(pid: i32) -> bool {
-        // SAFETY: signal 0 only probes whether the process exists.
-        (unsafe { libc::kill(pid, 0) }) == -1
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    fn last_errno() -> i32 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 
-    pub(super) fn inspect(group: u32, wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    fn clear_errno() {
+        // SAFETY: errno is thread-local; clear it before a call whose zero result is checked.
+        unsafe {
+            *libc::__error() = 0;
+        }
+    }
+
+    /// Process ids in a process group. A member can exit or become an unreaped
+    /// zombie after this list is taken; `inspect` treats that as gone.
+    pub(super) fn members(group: u32) -> io::Result<Vec<u32>> {
         // A bounded snapshot: a full buffer is ambiguous, so fail closed.
         let mut pids = vec![0_i32; 4096];
         let bytes = i32::try_from(pids.len() * size_of::<i32>()).map_err(io::Error::other)?;
@@ -149,9 +159,17 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         pids.truncate(count as usize / size_of::<i32>());
+        Ok(pids
+            .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .collect())
+    }
+
+    pub(super) fn inspect(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
         let mut incomplete = false;
         let mut found = vec![false; wanted.len()];
-        for pid in pids.into_iter().filter(|pid| *pid > 0) {
+        for &pid in pids {
+            let pid = i32::try_from(pid).map_err(io::Error::other)?;
             let mut fds = vec![
                 libc::proc_fdinfo {
                     proc_fd: 0,
@@ -161,6 +179,8 @@ mod platform {
             ];
             let bytes = i32::try_from(fds.len() * size_of::<libc::proc_fdinfo>())
                 .map_err(io::Error::other)?;
+            // SAFETY: fds is writable for bytes and the call retains no pointer.
+            clear_errno();
             // SAFETY: fds is writable for bytes and the call retains no pointer.
             let count = unsafe {
                 libc::proc_pidinfo(
@@ -172,7 +192,11 @@ mod platform {
                 )
             };
             if count <= 0 || count >= bytes {
-                if !process_vanished(pid) {
+                // ESRCH: the process exited or is an unreaped zombie, and its
+                // descriptors are gone. A zero count with no error is an empty table.
+                let errno = last_errno();
+                let gone = errno == libc::ESRCH || (count == 0 && errno == 0);
+                if count >= bytes || !gone {
                     incomplete = true;
                 }
                 continue;
@@ -183,10 +207,7 @@ mod platform {
                 .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
             {
                 let mut data = [0_u8; SIZE];
-                // SAFETY: errno is thread-local; clear it before checking a zero result.
-                unsafe {
-                    *libc::__error() = 0;
-                }
+                clear_errno();
                 // SAFETY: data is writable for SIZE bytes, and the call retains no pointer.
                 let count = unsafe {
                     libc::proc_pidfdinfo(
@@ -198,10 +219,11 @@ mod platform {
                     )
                 };
                 if count != SIZE as i32 {
-                    let errno = io::Error::last_os_error().raw_os_error();
-                    // A descriptor closed since enumeration cannot still own this socket.
-                    let closed = count == 0 && matches!(errno, Some(libc::EBADF | libc::ENOENT));
-                    if !closed && !process_vanished(pid) {
+                    let errno = last_errno();
+                    // A descriptor closed since enumeration cannot still own this socket,
+                    // and a process that exited mid-scan (ESRCH) holds none.
+                    let closed = count == 0 && matches!(errno, libc::EBADF | libc::ENOENT);
+                    if !closed && errno != libc::ESRCH {
                         incomplete = true;
                     }
                     continue;
@@ -621,6 +643,20 @@ pub(super) fn owns(group: u32, socket: Socket) -> io::Result<bool> {
         .ok_or_else(|| io::Error::other("missing socket result"))
 }
 
+/// Inspects only `pids`, so a test never depends on what else shares its process group.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn inspect_pids(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    platform::inspect(pids, wanted)
+}
+
+/// Inspects only `pids`, so a test never depends on what else shares its process group.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn inspect_pids(pids: &[u32], wanted: &[Socket]) -> io::Result<Vec<bool>> {
+    // SAFETY: getpgrp has no arguments or side effects.
+    let group = unsafe { libc::getpgrp() } as u32;
+    platform::inspect(group, wanted, pids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,24 +669,18 @@ mod tests {
             std::net::SocketAddr::V4(a) => a,
             _ => unreachable!(),
         };
-        // SAFETY: getpgrp has no arguments or side effects.
-        let group = unsafe { libc::getpgrp() } as u32;
-        assert!(owns(group, Socket::Listener(address)).unwrap());
+        // Inspect only this process: the result must not depend on the rest of the test's group.
+        let own = [std::process::id()];
+        assert_eq!(
+            inspect_pids(&own, &[Socket::Listener(address)]).unwrap(),
+            [true]
+        );
         let client = TcpStream::connect(address).unwrap();
         let (accepted, _) = listener.accept().unwrap();
         let client_address = match client.local_addr().unwrap() {
             std::net::SocketAddr::V4(a) => a,
             _ => unreachable!(),
         };
-        assert!(owns(
-            group,
-            Socket::Connection {
-                server: address,
-                client: client_address
-            }
-        )
-        .unwrap());
-        let mut inspector = Inspector::new(group);
         let sockets = [
             Socket::Listener(address),
             Socket::Connection {
@@ -658,17 +688,19 @@ mod tests {
                 client: client_address,
             },
         ];
-        let (found, _) = inspector.inspect(&sockets).unwrap();
-        assert_eq!(found, [true, true]);
+        assert_eq!(inspect_pids(&own, &sockets).unwrap(), [true, true]);
         let wrong = SocketAddrV4::new(*client_address.ip(), client_address.port().wrapping_add(1));
-        assert!(!owns(
-            group,
-            Socket::Connection {
-                server: address,
-                client: wrong
-            }
-        )
-        .unwrap());
+        assert_eq!(
+            inspect_pids(
+                &own,
+                &[Socket::Connection {
+                    server: address,
+                    client: wrong
+                }]
+            )
+            .unwrap(),
+            [false]
+        );
         drop(accepted);
     }
     #[test]
@@ -715,15 +747,44 @@ mod tests {
                 break;
             }
         }
-        // SAFETY: getpgrp has no arguments or side effects.
-        let group = unsafe { libc::getpgrp() } as u32;
-        let ours = owns(group, Socket::Listener(address));
+        let ours = inspect_pids(&[std::process::id()], &[Socket::Listener(address)]);
         let theirs = owns(child.id(), Socket::Listener(address));
         let _ = child.stdin.take().unwrap().write_all(&[1]);
         let status = child.wait().unwrap();
         assert!(ready && status.success());
-        assert!(!ours.unwrap());
+        assert_eq!(ours.unwrap(), [false]);
         assert!(theirs.unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exited_unreaped_group_member_is_gone_not_incomplete() {
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = match reservation.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        drop(reservation);
+        // The child exits but stays a zombie in this group until it is reaped.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        // SAFETY: siginfo_t is plain data; WNOWAIT leaves the child unreaped.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid writes into info and retains no pointer.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let found = inspect_pids(
+            &[std::process::id(), child.id()],
+            &[Socket::Listener(address)],
+        );
+        child.wait().unwrap();
+        assert_eq!(waited, 0);
+        assert_eq!(found.unwrap(), [false]);
     }
 }
 
