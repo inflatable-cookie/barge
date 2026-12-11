@@ -21,8 +21,8 @@ use std::path::PathBuf;
 use std::thread;
 
 use support::{
-    parse_document, register_machine, run_with_stdin, stderr, stdout, stub_daemon_routes, Contract,
-    Fixture,
+    parse_document, register_machine, run_with_stdin, stderr, stdout, stub_daemon_routes,
+    stub_paired_daemon_routes, Contract, Fixture,
 };
 
 use serde_json::{json, Value};
@@ -1037,16 +1037,11 @@ fn every_documented_success_document_matches_its_commands_output() {
     parse_document(&fixture.json(&["skill", "uninstall"]));
 
     // The machine documents, against a loopback daemon.
-    let (port, _requests) = stub_daemon_routes(vec![
+    let (port, _requests) = stub_paired_daemon_routes(vec![
         (
             "/v1/pair/req-1",
             200,
             r#"{"schema":"barge.pair-status/1","request_id":"req-1","status":"approved","client_id":"cid-1"}"#,
-        ),
-        (
-            "/v1/pair",
-            202,
-            r#"{"schema":"barge.pair-response/1","request_id":"req-1","public_key":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","expires_at_unix_ms":9999999999999}"#,
         ),
         (
             "/v1/clients/cid-1",
@@ -1081,7 +1076,7 @@ fn every_documented_success_document_matches_its_commands_output() {
         (
             "/v1/state",
             200,
-            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1","load":{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"presence_file","presence_source":"inhibitor"}}"#,
+            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042},"machine_id":"mid-1","sealing_public_key":"1111111111111111111111111111111111111111111111111111111111111111","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1","load":{"user_active":true,"user_active_source":"idle_monitor","user_active_via":"presence_file","presence_source":"inhibitor"}}"#,
         ),
     ]);
     register_machine(&fixture, port);

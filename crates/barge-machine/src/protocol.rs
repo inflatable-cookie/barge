@@ -2,7 +2,7 @@
 //! response documents ignore unknown fields so additive daemon changes remain
 //! compatible with older clients.
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use barge::run::{
     LogRef, OutputSpec, RunMode, RunOwner, RunPhase, RunResult, RunSourceMode, RunStage,
@@ -132,6 +132,9 @@ pub struct State {
     /// The broadcast address of the interface `barged` binds, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broadcast: Option<Ipv4Addr>,
+    /// The destination of the signed TCP state request on the LAN listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_endpoint: Option<SocketAddr>,
     /// The node's MagicDNS name on the tailnet, when `barged` serves there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_name: Option<String>,
@@ -158,7 +161,7 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_supported: Option<bool>,
     /// Daemon's static X25519 public key (64 lowercase hex chars) for sealing
-    /// run secrets and relayed Git credentials, requested with `?runs=1`.
+    /// run secrets and relayed Git credentials, included in signed state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealing_public_key: Option<String>,
     /// When the daemon will release its post-run idle-sleep lock, requested
@@ -180,6 +183,9 @@ pub struct State {
     /// Operator-allowlisted image profile names, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_images: Vec<String>,
+    /// Local evidence that the HTTP client verified the response MAC.
+    #[serde(skip)]
+    pub(crate) authenticated_key: Option<[u8; 32]>,
 }
 
 impl State {
@@ -193,6 +199,7 @@ impl State {
             machine_id: String::new(),
             mac: None,
             broadcast: None,
+            lan_endpoint: None,
             tailscale_name: None,
             tailscale_ip: None,
             load: None,
@@ -208,7 +215,13 @@ impl State {
             max_services: None,
             services: Vec::new(),
             run_images: Vec::new(),
+            authenticated_key: None,
         }
+    }
+
+    /// Whether the HTTP client verified this state's response MAC.
+    pub fn is_authenticated(&self) -> bool {
+        self.authenticated_key.is_some()
     }
 
     /// Record live memory, load and user-activity metrics.
@@ -424,6 +437,28 @@ impl Default for Cancel {
             schema: CANCEL_SCHEMA.to_string(),
         }
     }
+}
+
+/// First message of a v2 pairing, sent to `POST /v1/pair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairCommit {
+    /// The v2 pairing request schema.
+    pub schema: String,
+    /// Display name of the client requesting pairing.
+    pub client_name: String,
+    /// SHA-256 commitment to the client's ephemeral public key.
+    pub commitment: String,
+}
+
+/// Second message of a v2 pairing, sent to `POST /v1/pair/<id>/reveal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairReveal {
+    /// The v2 pairing reveal schema.
+    pub schema: String,
+    /// The committed X25519 public key in lowercase hex.
+    pub public_key: String,
 }
 
 /// A pairing request sent to `POST /v1/pair`.

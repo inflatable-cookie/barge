@@ -469,8 +469,11 @@ infrastructure failure.
 
 The machine needs [`barged` installed](../install-barged.md#run-modes) with
 runs enabled, a run mode and a writable registered volume. The machine's
-operator selects the mode in the daemon's config. The caller must use a
-paired identity or an allowlisted tailnet node.
+operator selects the mode in the daemon's config. The Barge client requires a
+paired identity and verifies signed state before source sync, including for
+plain runs. Upgrade the daemon first. A tailnet-only deployment can sign with
+an existing client key and still requires the tailnet allowlist. Daemons accept
+legacy clients under the existing request authorization rules.
 A native run is inside the daemon account's
 [trust boundary](machines.md#remote-runs): it can pair and approve clients.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
@@ -558,8 +561,10 @@ See the [migration example](contracts/consumption.md#migrating-remote-runs-to-v2
 
 Version 2 remote runs can extend the initiator's own credentials into a single
 remote run without storing secrets on the remote machine. `barged` persists a
-static X25519 sealing key (`sealing.key`, mode `0600`) in its state directory
-and advertises its public key in `GET /v1/state?runs=1`.
+static X25519 sealing key (`sealing.key`, mode `0600`) in its state directory.
+The client verifies the [pinned identity and signed state](machines.md#pairing)
+before syncing source, then uses that pinned key to seal named secrets and Git
+credentials. Only verified run stream events can trigger credential relay.
 
 **On-demand Git credential relay (primary).** For managed machines, `barge-machine`
 enables an on-demand Git credential relay during `prepare` by default, with no

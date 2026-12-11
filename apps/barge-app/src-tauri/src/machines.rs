@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_filters_registered_machines_and_follows_moved_addresses() {
+    fn discover_filters_registered_machines_without_following_unsigned_addresses() {
         struct FakeBrowser(Vec<DiscoveredMachine>);
         impl MdnsBrowser for FakeBrowser {
             fn browse(
@@ -1456,12 +1456,12 @@ mod tests {
         assert_eq!(found[0].name, "SteamDeck");
 
         let updated = registry.get("linux-pc").unwrap();
-        assert_eq!(updated.hostname(), "192.0.2.99");
-        assert_eq!(updated.daemon_port(), 9888);
+        assert_eq!(updated.hostname(), "192.0.2.20");
+        assert_eq!(updated.daemon_port(), 9777);
 
         let views = observations.lock().unwrap().snapshot(now_ms());
-        assert_eq!(views[0].address, "192.0.2.99");
-        assert_eq!(views[0].daemon_port, 9888);
+        assert_eq!(views[0].address, "192.0.2.20");
+        assert_eq!(views[0].daemon_port, 9777);
     }
 
     #[test]
@@ -1581,7 +1581,8 @@ mod tests {
     }
 
     #[test]
-    fn refresh_records_the_id_and_mac_a_registered_machine_reports() {
+    fn refresh_records_the_identity_a_signed_daemon_reports() {
+        use barge_machine::auth;
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -1597,17 +1598,31 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+        let key = [7; 32];
+        registry.pair_client("linux-pc", "fixture", &key).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _request = read_http_request(&mut stream).unwrap();
-            let body = r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","mac":"aa:bb:cc:dd:ee:ff","broadcast":"192.0.2.255"}"#;
+            let request = String::from_utf8(read_http_request(&mut stream).unwrap()).unwrap();
+            let signature = request
+                .lines()
+                .find_map(|line| line.strip_prefix("x-barge-signature: "))
+                .unwrap();
+            let body = serde_json::json!({
+                "schema": "barge.machine-state/2", "power": "awake",
+                "observed_at_unix_ms": 42, "machine_id": "mid-1",
+                "mac": "aa:bb:cc:dd:ee:ff", "broadcast": "192.0.2.255",
+                "sealing_public_key": "11".repeat(32),
+            })
+            .to_string();
+            let tag = auth::ResponseMac::new(&key, signature)
+                .sign(200, "json", body.as_bytes())
+                .unwrap();
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\n{}: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                auth::RESPONSE_SIGNATURE,
                 body.len(),
-                body
-            )
-            .unwrap();
+            ).unwrap();
         });
 
         let observations = Mutex::new(Observations::default());

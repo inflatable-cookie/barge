@@ -17,9 +17,9 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::{
-    encode, failure, json_response, method_not_allowed, peer_disconnected, run_refusal,
-    schema_mismatch, valid_segment, Daemon, Handled, Refusal, RequestHead, RouteOutcome, Surface,
-    STREAM_POLL, STREAM_WRITE_TIMEOUT,
+    authenticated_json_response, encode, failure, method_not_allowed, peer_disconnected,
+    response_signature_header, run_refusal, schema_mismatch, valid_segment, Daemon, Handled,
+    Refusal, RequestHead, RouteOutcome, Surface, STREAM_POLL, STREAM_WRITE_TIMEOUT,
 };
 use crate::runs::{LogChunk, RunError, RunManager, ServiceInspector, ServiceTunnel};
 
@@ -58,22 +58,24 @@ impl Daemon {
     pub(super) fn prepare_service_tunnel(
         &self,
         head: &RequestHead,
-        peer: SocketAddr,
-        surface: Surface,
+        (peer, surface): (SocketAddr, Surface),
         id: &str,
         port: &str,
+        response_mac: &mut Option<auth::ResponseMac>,
     ) -> Result<ServiceTunnel, Refusal> {
         if head.content_length != 0 {
             return Err((400, failure("bad_request", "a service upgrade has no body")));
         }
-        self.auth_context().authorize_caller_digest(
-            &head.method,
-            &head.url,
-            &head.headers,
-            &auth::hex(&Sha256::digest([])),
-            Some(peer),
-            surface,
-        )?;
+        self.auth_context()
+            .authorize_caller_digest(
+                &head.method,
+                &head.url,
+                &head.headers,
+                &auth::hex(&Sha256::digest([])),
+                Some(peer),
+                surface,
+            )?
+            .authenticate_response(response_mac);
         if !self.runs.is_enabled() {
             return Err(run_refusal(RunError::Disabled));
         }
@@ -174,10 +176,15 @@ impl Daemon {
     }
 }
 
-pub(super) async fn connect(socket: TcpStream, head: RequestHead, tunnel: ServiceTunnel) {
+pub(super) async fn connect(
+    socket: TcpStream,
+    head: RequestHead,
+    tunnel: ServiceTunnel,
+    mac: Option<auth::ResponseMac>,
+) {
     static INSPECTIONS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let slots = Arc::clone(INSPECTIONS.get_or_init(|| Arc::new(Semaphore::new(4))));
-    connect_with_slots(socket, head, tunnel, slots).await;
+    connect_with_slots(socket, head, tunnel, slots, mac).await;
 }
 
 async fn connect_with_slots(
@@ -185,6 +192,7 @@ async fn connect_with_slots(
     head: RequestHead,
     tunnel: ServiceTunnel,
     slots: Arc<Semaphore>,
+    mac: Option<auth::ResponseMac>,
 ) {
     let Ok(mut client) = socket
         .set_nonblocking(true)
@@ -212,7 +220,7 @@ async fn connect_with_slots(
     let mut backend = match backend {
         Ok(backend) => backend,
         Err((status, body)) => {
-            let response = json_response(status, &body);
+            let response = authenticated_json_response(status, &body, mac.as_ref());
             let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
             return;
         }
@@ -282,14 +290,15 @@ async fn connect_with_slots(
             } else {
                 "service_port_unverified"
             };
-            let response = json_response(502, &failure(code, reason));
+            let response = authenticated_json_response(502, &failure(code, reason), mac.as_ref());
             let _ = timeout(STREAM_WRITE_TIMEOUT, client.write_all(response.as_bytes())).await;
             return;
         }
     }
     let relay = async {
+        let signature = response_signature_header(mac.as_ref(), 101, "service-upgrade", b"");
         let upgrade = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n\r\n"
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n{signature}\r\n"
         );
         timeout(STREAM_WRITE_TIMEOUT, client.write_all(upgrade.as_bytes())).await??;
         // A peer may pipeline binary bytes in the same read as its request.
@@ -303,23 +312,40 @@ async fn connect_with_slots(
     }
 }
 
-pub(super) fn stream_logs(mut stream: TcpStream, runs: &RunManager, id: &str, mut chunk: LogChunk) {
+pub(super) fn stream_logs(
+    mut stream: TcpStream,
+    runs: &RunManager,
+    id: &str,
+    mut chunk: LogChunk,
+    mac: Option<auth::ResponseMac>,
+    framed: bool,
+) {
     let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-    let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    if stream.write_all(header).is_err() {
+    let frame_mac = mac.as_ref().filter(|_| framed);
+    let kind = if frame_mac.is_some() {
+        "service-logs/framed"
+    } else {
+        "service-logs"
+    };
+    let signature = response_signature_header(mac.as_ref(), 200, kind, b"");
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n{signature}Connection: close\r\n\r\n");
+    if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
+    let mut seq = 0;
     loop {
         if !chunk.bytes.is_empty()
-            && (write!(stream, "{:x}\r\n", chunk.bytes.len())
-                .and_then(|()| stream.write_all(&chunk.bytes))
-                .and_then(|()| stream.write_all(b"\r\n"))
-                .and_then(|()| stream.flush()))
-            .is_err()
+            && write_log_chunk(&mut stream, &chunk.bytes, frame_mac, seq).is_err()
         {
             return;
         }
+        if !chunk.bytes.is_empty() {
+            seq += 1;
+        }
         if chunk.finished {
+            if frame_mac.is_some() && write_log_chunk(&mut stream, b"", frame_mac, seq).is_err() {
+                return;
+            }
             let _ = stream.write_all(b"0\r\n\r\n");
             let _ = stream.flush();
             return;
@@ -338,6 +364,30 @@ pub(super) fn stream_logs(mut stream: TcpStream, runs: &RunManager, id: &str, mu
             }
         }
     }
+}
+
+fn write_log_chunk(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    mac: Option<&auth::ResponseMac>,
+    seq: u64,
+) -> std::io::Result<()> {
+    if let Some(mac) = mac {
+        let length = u32::try_from(bytes.len())
+            .map_err(std::io::Error::other)?
+            .to_be_bytes();
+        let tag = mac
+            .sign(200, &format!("service-log/{seq}"), bytes)
+            .ok_or_else(|| std::io::Error::other("cannot sign log frame"))?;
+        write!(stream, "{:x}\r\n", length.len() + tag.len() + bytes.len())?;
+        stream.write_all(&length)?;
+        stream.write_all(tag.as_bytes())?;
+    } else {
+        write!(stream, "{:x}\r\n", bytes.len())?;
+    }
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
 }
 
 #[cfg(test)]
@@ -368,7 +418,7 @@ mod inspection_tests {
             header_end: 0,
             deadline: std::time::Instant::now() + Duration::from_secs(5),
         };
-        connect_with_slots(socket, head, tunnel, slots).await;
+        connect_with_slots(socket, head, tunnel, slots, None).await;
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(

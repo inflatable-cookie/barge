@@ -7,6 +7,8 @@
 //! to be (docs/knowledge/machines.md, "Behaviour").
 
 use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -17,12 +19,14 @@ use ureq::Timeout;
 
 #[cfg(unix)]
 mod control;
+mod logs;
 #[cfg(feature = "async")]
 mod tunnel;
 
 #[cfg(unix)]
 pub use control::CONTROL_SOCKET_NAME;
 
+use crate::auth::{self, ResponseMac};
 use crate::{
     Cancel, CancelResult, ClientList, ClientRevoked, DaemonError, Error, ErrorKind, Machine,
     PairApproved, PairDecision, PairDenied, PairRequest, PairResponse, PairStatusResponse,
@@ -90,6 +94,15 @@ struct AuthHeaders<'a> {
     signature: String,
 }
 
+type HttpResponse = ureq::http::Response<ureq::Body>;
+
+struct JsonResponse {
+    status: u16,
+    body: String,
+    authenticated: bool,
+    keepalive: bool,
+}
+
 /// A client for one machine's `barged`.
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -98,6 +111,8 @@ pub struct DaemonClient {
     base: String,
     client_id: Option<String>,
     key: Option<Vec<u8>>,
+    require_response_mac: Arc<AtomicBool>,
+    expected_identity: Option<crate::registry::DaemonPin>,
     /// Set for the local control socket, which replaces HTTP over TCP.
     socket: Option<std::path::PathBuf>,
 }
@@ -134,6 +149,8 @@ impl DaemonClient {
             base: base.into(),
             client_id: None,
             key: None,
+            require_response_mac: Arc::default(),
+            expected_identity: None,
             socket: None,
         }
     }
@@ -150,7 +167,7 @@ impl DaemonClient {
     pub fn for_machine(machine: &Machine) -> Self {
         let host = machine.daemon_host();
         let host = bracket_host(host);
-        Self::at(format!("http://{host}:{}", machine.daemon_port()))
+        Self::at(format!("http://{host}:{}", machine.daemon_port())).with_machine_identity(machine)
     }
 
     /// Authenticate requests using a legacy shared LAN key (no client ID header).
@@ -176,7 +193,9 @@ impl DaemonClient {
     pub fn for_lan(machine: &Machine, key: Vec<u8>) -> Self {
         let host = machine.hostname();
         let host = bracket_host(host);
-        Self::at(format!("http://{host}:{}", machine.daemon_port())).with_key(key)
+        Self::at(format!("http://{host}:{}", machine.daemon_port()))
+            .with_key(key)
+            .with_machine_identity(machine)
     }
 
     /// Connect to the machine's LAN hostname using a per-client ID and key.
@@ -184,6 +203,7 @@ impl DaemonClient {
         let host = bracket_host(machine.hostname());
         Self::at(format!("http://{host}:{}", machine.daemon_port()))
             .with_credentials(client_id, key)
+            .with_machine_identity(machine)
     }
 
     /// Connect to the machine's tailnet name `name` with a paired client's
@@ -197,6 +217,12 @@ impl DaemonClient {
         let host = bracket_host(name);
         Self::at(format!("http://{host}:{}", machine.daemon_port()))
             .with_credentials(client_id, key)
+            .with_machine_identity(machine)
+    }
+
+    pub(crate) fn with_machine_identity(mut self, machine: &Machine) -> Self {
+        self.expected_identity = machine.daemon_pin().cloned();
+        self
     }
 
     /// Sign requests as `client_id` (or the legacy shared key when `None`).
@@ -246,39 +272,45 @@ impl DaemonClient {
 
     /// `GET /v1/state`.
     pub fn state(&self) -> Result<State> {
-        let (status, body) = self.get(STATE_PATH, true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state(STATE_PATH)
     }
 
     /// `GET /v1/state?load=1`, including the optional live load block.
     pub fn state_with_load(&self) -> Result<State> {
-        let (status, body) = self.get(STATE_WITH_LOAD_PATH, true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state(STATE_WITH_LOAD_PATH)
     }
 
     /// `GET /v1/state?load=1&power=1`, including presence and the awake deadline.
     pub fn state_with_load_and_power(&self) -> Result<State> {
-        let (status, body) = self.get("/v1/state?load=1&power=1", true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state("/v1/state?load=1&power=1")
     }
 
     /// `GET /v1/state?load=1&runs=1`, including load and run metadata.
     pub fn state_with_runs(&self) -> Result<State> {
-        let (status, body) = self.get("/v1/state?load=1&runs=1", true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state("/v1/state?load=1&runs=1")
     }
 
     /// `GET /v1/state?load=1&runs=1&power=1`, including load, run metadata
     /// and the opt-in post-run awake deadline.
     pub fn state_with_runs_and_power(&self) -> Result<State> {
-        let (status, body) = self.get("/v1/state?load=1&runs=1&power=1", true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state("/v1/state?load=1&runs=1&power=1")
     }
 
     /// `GET /v1/state?power=1`, including the post-run awake deadline.
     pub fn state_with_power(&self) -> Result<State> {
-        let (status, body) = self.get("/v1/state?power=1", true)?;
-        self.decode(status, &body, STATE_SCHEMA)
+        self.read_state("/v1/state?power=1")
+    }
+
+    fn read_state(&self, path: &str) -> Result<State> {
+        let response = self.get_json(path, true)?;
+        let mut state: State = self.decode(response.status, &response.body, STATE_SCHEMA)?;
+        if response.authenticated {
+            if let Some(expected) = &self.expected_identity {
+                expected.check(&state)?;
+            }
+            state.authenticated_key = self.key.as_deref().map(auth::key_fingerprint);
+        }
+        Ok(state)
     }
 
     /// Set or refresh this client's bounded presence hold.
@@ -341,7 +373,44 @@ impl DaemonClient {
         self.decode(status, &body, CANCEL_RESULT_SCHEMA)
     }
 
-    /// `POST /v1/pair` (unauthenticated).
+    /// Start v2 pairing, revealing the client's key only after receiving the
+    /// daemon's key. Show the returned code and wait for operator approval.
+    /// After approval, verify signed state with the derived key before saving it.
+    pub fn begin_pairing(
+        &self,
+        client_name: &str,
+    ) -> Result<(PairResponse, crate::DerivedPairing)> {
+        let keys = crate::KeyPair::generate()?;
+        let commit = crate::PairCommit {
+            schema: crate::PAIR_COMMIT_SCHEMA.to_owned(),
+            client_name: client_name.to_owned(),
+            commitment: crate::pairing_commitment(&keys.public_key_bytes()),
+        };
+        let (status, body) = self.post(PAIR_PATH, &commit, false)?;
+        let started: PairResponse =
+            self.decode(status, &body, crate::PAIR_COMMIT_RESPONSE_SCHEMA)?;
+        validate_path_segment(&started.request_id, "request_id")?;
+        let daemon_key = crate::parse_public_key(&started.public_key)?;
+        let derived = keys.derive_v2(&daemon_key, crate::PairRole::Client)?;
+        let reveal = crate::PairReveal {
+            schema: crate::PAIR_REVEAL_SCHEMA.to_owned(),
+            public_key: keys.public_key_hex(),
+        };
+        let (status, body) = self.post(
+            &format!("{PAIR_PATH}/{}/reveal", started.request_id),
+            &reveal,
+            false,
+        )?;
+        let revealed: PairStatusResponse = self.decode(status, &body, PAIR_STATUS_SCHEMA)?;
+        if revealed.request_id != started.request_id {
+            return Err(Error::refused(
+                "daemon answered the reveal with a different pairing request ID",
+            ));
+        }
+        Ok((started, derived))
+    }
+
+    /// Start legacy v1 pairing. New clients should use [Self::begin_pairing].
     pub fn start_pair(&self, client_name: &str, public_key_hex: &str) -> Result<PairResponse> {
         let (status, body) = self.post(
             PAIR_PATH,
@@ -355,7 +424,13 @@ impl DaemonClient {
     pub fn pair_status(&self, request_id: &str) -> Result<PairStatusResponse> {
         validate_path_segment(request_id, "request_id")?;
         let (status, body) = self.get(&format!("{PAIR_PATH}/{request_id}"), false)?;
-        self.decode(status, &body, PAIR_STATUS_SCHEMA)
+        let response: PairStatusResponse = self.decode(status, &body, PAIR_STATUS_SCHEMA)?;
+        if response.request_id != request_id {
+            return Err(Error::refused(
+                "daemon answered with a different pairing request ID",
+            ));
+        }
+        Ok(response)
     }
 
     /// `GET /v1/pair/pending` (signed, or on the control socket).
@@ -415,8 +490,11 @@ impl DaemonClient {
     }
 
     pub(crate) fn service_log_stream(&self, path: &str) -> Result<impl Read + use<>> {
-        let response = self.run_response(path, None, None)?;
-        Ok(response.into_body().into_reader())
+        let (response, mac) = self.run_response(&format!("{path}?mac=1"), None, None)?;
+        let authenticated =
+            self.verify_response(&response, mac.as_ref(), "service-logs/framed", b"")?;
+        let body = response.into_body().into_reader();
+        Ok(logs::LogReader::new(body, mac.filter(|_| authenticated)))
     }
 
     pub(crate) fn run_post<T: DeserializeOwned>(
@@ -482,16 +560,12 @@ impl DaemonClient {
             .header("content-type", "application/octet-stream")
             .header("content-length", length.to_string())
             .header(crate::source_upload::SHA256_HEADER, sha256);
-        let mut response = self
-            .apply_auth_digest(request, "POST", path, sha256)?
+        let (request, mac) = self.apply_auth_digest(request, "POST", path, sha256)?;
+        let response = request
             .send(ureq::SendBody::from_reader(body))
             .map_err(|error| self.unreachable(error))?;
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| self.response_body_error(status, error))?;
-        self.decode(status, &body, crate::RUN_UPLOAD_RESPONSE_SCHEMA)
+        let json = self.read_json(response, mac.as_ref(), None)?;
+        self.decode(json.status, &json.body, crate::RUN_UPLOAD_RESPONSE_SCHEMA)
     }
 
     pub(crate) fn run_get<T: DeserializeOwned>(&self, path: &str, schema: &str) -> Result<T> {
@@ -504,16 +578,10 @@ impl DaemonClient {
         schema: &str,
         timeout: Duration,
     ) -> Result<T> {
-        let mut response = self.run_response(path, Some(timeout), None)?;
+        let (response, mac) = self.run_response(path, Some(timeout), None)?;
         // A retained log can exceed ureq's default 10 MiB convenience limit.
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(u64::MAX)
-            .read_to_string()
-            .map_err(|error| self.response_body_error(status, error))?;
-        self.decode(status, &body, schema)
+        let json = self.read_json(response, mac.as_ref(), Some(u64::MAX))?;
+        self.decode(json.status, &json.body, schema)
     }
 
     pub(crate) fn run_stream(
@@ -523,8 +591,11 @@ impl DaemonClient {
         idle_timeout: Option<Duration>,
         on_event: &mut dyn FnMut(crate::RunStreamEvent) -> Result<bool>,
     ) -> Result<()> {
-        let response = self.run_response(path, Some(timeout), idle_timeout)?;
+        let (response, mac) = self.run_response(path, Some(timeout), idle_timeout)?;
         let status = response.status().as_u16();
+        let authenticated = self.verify_response(&response, mac.as_ref(), "run-stream", b"")?;
+        let mac = mac.as_ref().filter(|_| authenticated);
+        let mut next_seq = 1;
         let mut reader = BufReader::new(response.into_body().into_reader());
         let mut line = String::new();
         loop {
@@ -541,7 +612,25 @@ impl DaemonClient {
                     "run stream ended before Finished",
                 ));
             }
-            let event = self.decode(status, &line, crate::RUN_STREAM_EVENT_SCHEMA)?;
+            let event: crate::RunStreamEvent = if let Some(mac) = mac {
+                let (body, tag) = line
+                    .strip_suffix("\"}\n")
+                    .and_then(|line| line.rsplit_once(r#","response_mac":""#))
+                    .ok_or_else(|| self.invalid_response_mac())?;
+                let body = format!("{body}}}");
+                if !mac.verify(status, "run-event", body.as_bytes(), tag) {
+                    return Err(self.invalid_response_mac());
+                }
+                let event: crate::RunStreamEvent =
+                    self.decode(status, &body, crate::RUN_STREAM_EVENT_SCHEMA)?;
+                if event.seq != next_seq {
+                    return Err(self.invalid_response_mac());
+                }
+                next_seq += 1;
+                event
+            } else {
+                self.decode(status, &line, crate::RUN_STREAM_EVENT_SCHEMA)?
+            };
             if on_event(event)? {
                 return Ok(());
             }
@@ -551,7 +640,7 @@ impl DaemonClient {
     /// Fetch a retained output as raw bytes. The body is read by the caller, so
     /// a large file is never held in memory here.
     pub(crate) fn run_get_file(&self, path: &str) -> Result<RunFile> {
-        let response = self.run_response(path, Some(OUTPUT_TIMEOUT), None)?;
+        let (response, mac) = self.run_response(path, Some(OUTPUT_TIMEOUT), None)?;
         let length = header_text(&response, "content-length").and_then(|v| v.parse().ok());
         let sha256 = header_text(&response, RUN_OUTPUT_SHA256_HEADER);
         let (Some(length), Some(sha256)) = (length, sha256) else {
@@ -560,6 +649,8 @@ impl DaemonClient {
                 "daemon sent an output without its recorded size and digest",
             ));
         };
+        let metadata = format!("{length}\n{sha256}");
+        self.verify_response(&response, mac.as_ref(), "run-output", metadata.as_bytes())?;
         Ok(RunFile {
             length,
             sha256,
@@ -572,7 +663,7 @@ impl DaemonClient {
         path: &str,
         timeout: Option<Duration>,
         idle_timeout: Option<Duration>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<(HttpResponse, Option<ResponseMac>)> {
         let request = self
             .agent
             .get(&self.url(path))
@@ -583,19 +674,13 @@ impl DaemonClient {
             .proxy(None)
             .max_redirects(0)
             .build();
-        let mut response = self
-            .apply_auth(request, "GET", path, b"")?
-            .call()
-            .map_err(|error| self.unreachable(error))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            let body = response
-                .body_mut()
-                .read_to_string()
-                .map_err(|error| self.response_body_error(status, error))?;
-            return Err(self.refusal(status, &body));
+        let (request, mac) = self.apply_auth(request, "GET", path, b"")?;
+        let response = request.call().map_err(|error| self.unreachable(error))?;
+        if !response.status().is_success() {
+            let json = self.read_json(response, mac.as_ref(), None)?;
+            return Err(self.refusal(json.status, &json.body));
         }
-        Ok(response)
+        Ok((response, mac))
     }
 
     fn apply_auth<B>(
@@ -604,9 +689,9 @@ impl DaemonClient {
         method: &str,
         path: &str,
         body: &[u8],
-    ) -> Result<ureq::RequestBuilder<B>> {
+    ) -> Result<(ureq::RequestBuilder<B>, Option<ResponseMac>)> {
         if self.key.is_none() {
-            return Ok(request);
+            return Ok((request, None));
         }
         self.apply_auth_digest(
             request,
@@ -622,8 +707,8 @@ impl DaemonClient {
         method: &str,
         path: &str,
         sha256: &str,
-    ) -> Result<ureq::RequestBuilder<B>> {
-        if let Some(auth) = self.auth_headers(method, path, sha256)? {
+    ) -> Result<(ureq::RequestBuilder<B>, Option<ResponseMac>)> {
+        if let (Some(key), Some(auth)) = (&self.key, self.auth_headers(method, path, sha256)?) {
             if let Some(client_id) = auth.client_id {
                 request = request.header(crate::auth::CLIENT_ID, client_id);
             }
@@ -631,26 +716,35 @@ impl DaemonClient {
                 .header(crate::auth::TIMESTAMP, &auth.timestamp)
                 .header(crate::auth::NONCE, &auth.nonce)
                 .header(crate::auth::SIGNATURE, &auth.signature);
+            return Ok((request, Some(ResponseMac::new(key, &auth.signature))));
         }
-        Ok(request)
+        Ok((request, None))
     }
 
     fn get(&self, path: &str, sign: bool) -> Result<(u16, String)> {
+        let json = self.get_json(path, sign)?;
+        Ok((json.status, json.body))
+    }
+
+    fn get_json(&self, path: &str, sign: bool) -> Result<JsonResponse> {
         #[cfg(unix)]
         if let Some(socket) = &self.socket {
-            return self.exchange(socket, "GET", path, "");
+            let (status, body) = self.exchange(socket, "GET", path, "")?;
+            return Ok(JsonResponse {
+                status,
+                body,
+                authenticated: false,
+                keepalive: false,
+            });
         }
-        let mut request = self.ordinary_request(self.agent.get(&self.url(path)));
-        if sign {
-            request = self.apply_auth(request, "GET", path, b"")?;
-        }
-        let mut response = request.call().map_err(|error| self.unreachable(error))?;
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| self.response_body_error(status, error))?;
-        Ok((status, body))
+        let request = self.ordinary_request(self.agent.get(&self.url(path)));
+        let (request, mac) = if sign {
+            self.apply_auth(request, "GET", path, b"")?
+        } else {
+            (request, None)
+        };
+        let response = request.call().map_err(|error| self.unreachable(error))?;
+        self.read_json(response, mac.as_ref(), None)
     }
 
     fn post(&self, path: &str, document: &impl Serialize, sign: bool) -> Result<(u16, String)> {
@@ -700,35 +794,110 @@ impl DaemonClient {
                 format!("cannot encode request: {error}"),
             )
         })?;
-        let mut request = request.header("content-type", "application/json");
-        if sign {
-            request = self.apply_auth(request, "POST", path, encoded.as_bytes())?;
-        }
-        let mut response = request
+        let request = request.header("content-type", "application/json");
+        let (request, mac) = if sign {
+            self.apply_auth(request, "POST", path, encoded.as_bytes())?
+        } else {
+            (request, None)
+        };
+        let response = request
             .send(encoded.as_str())
             .map_err(|error| self.unreachable(error))?;
+        let json = self.read_json(response, mac.as_ref(), None)?;
+        Ok((json.status, json.body, json.keepalive))
+    }
+
+    fn delete(&self, path: &str) -> Result<(u16, String)> {
+        let request = self.ordinary_request(self.agent.delete(&self.url(path)));
+        let (request, mac) = self.apply_auth(request, "DELETE", path, b"")?;
+        let response = request.call().map_err(|error| self.unreachable(error))?;
+        let json = self.read_json(response, mac.as_ref(), None)?;
+        Ok((json.status, json.body))
+    }
+
+    fn read_json(
+        &self,
+        mut response: HttpResponse,
+        mac: Option<&ResponseMac>,
+        limit: Option<u64>,
+    ) -> Result<JsonResponse> {
         let status = response.status().as_u16();
         let keepalive = response
             .headers()
             .get(crate::RUN_KEEPALIVE_HEADER)
             .is_some_and(|value| value == "15");
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| self.response_body_error(status, error))?;
-        Ok((status, body, keepalive))
+        let result = if let Some(limit) = limit {
+            response
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_string()
+        } else {
+            response.body_mut().read_to_string()
+        };
+        let body = result.map_err(|error| self.response_body_error(status, error))?;
+        let kind = if keepalive { "json/15" } else { "json" };
+        let authenticated = self.verify_response(&response, mac, kind, body.as_bytes())?;
+        Ok(JsonResponse {
+            status,
+            body,
+            authenticated,
+            keepalive,
+        })
     }
 
-    fn delete(&self, path: &str) -> Result<(u16, String)> {
-        let request = self.ordinary_request(self.agent.delete(&self.url(path)));
-        let request = self.apply_auth(request, "DELETE", path, b"")?;
-        let mut response = request.call().map_err(|error| self.unreachable(error))?;
-        let status = response.status().as_u16();
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| self.response_body_error(status, error))?;
-        Ok((status, body))
+    fn verify_response(
+        &self,
+        response: &HttpResponse,
+        mac: Option<&ResponseMac>,
+        kind: &str,
+        body: &[u8],
+    ) -> Result<bool> {
+        self.verify_response_tag(
+            mac,
+            response.status().as_u16(),
+            kind,
+            body,
+            response
+                .headers()
+                .get(auth::RESPONSE_SIGNATURE)
+                .map(|tag| tag.to_str().unwrap_or_default()),
+        )
+    }
+
+    fn verify_response_tag(
+        &self,
+        mac: Option<&ResponseMac>,
+        status: u16,
+        kind: &str,
+        body: &[u8],
+        tag: Option<&str>,
+    ) -> Result<bool> {
+        if let (Some(mac), Some(tag)) = (mac, tag) {
+            if !mac.verify(status, kind, body, tag) {
+                return Err(self.invalid_response_mac());
+            }
+            self.require_response_mac.store(true, Ordering::Relaxed);
+            return Ok(true);
+        }
+        if tag.is_some()
+            || (mac.is_some()
+                && (self.expected_identity.is_some()
+                    || self.require_response_mac.load(Ordering::Relaxed)))
+        {
+            return Err(self.invalid_response_mac());
+        }
+        Ok(false)
+    }
+
+    fn invalid_response_mac(&self) -> Error {
+        Error::after_response(
+            ErrorKind::UnknownState,
+            format!(
+                "missing or invalid daemon response authentication from {}",
+                self.base
+            ),
+        )
     }
 
     fn url(&self, path: &str) -> String {
@@ -1109,6 +1278,99 @@ mod tests {
 
     fn state_document() -> &'static str {
         r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"pending":{"action":"sleep","deadline_unix_ms":15042,"future_pending":true},"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"192.0.2.255","load":{"mem_available_bytes":1048576,"future_metric":1},"future_state":true}"#
+    }
+
+    #[test]
+    fn checks_signed_state_and_rejects_tampering_replay_and_downgrade() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = [7; 32];
+        let server = thread::spawn(move || {
+            let mut previous = String::new();
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let signature = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-barge-signature: "))
+                    .unwrap();
+                let mac = ResponseMac::new(&key, signature);
+                let tag = mac.sign(200, "json", state_document().as_bytes()).unwrap();
+                let body = if step == 1 {
+                    state_document().replace("mid-1", "mid-2")
+                } else {
+                    state_document().to_owned()
+                };
+                let header = match step {
+                    2 => format!("{}: {previous}\r\n", auth::RESPONSE_SIGNATURE),
+                    3 => String::new(),
+                    _ => format!("{}: {tag}\r\n", auth::RESPONSE_SIGNATURE),
+                };
+                previous = tag;
+                write!(stream, "HTTP/1.1 200 OK\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let client = DaemonClient::at(format!("http://{address}")).with_key(key.to_vec());
+        assert!(client.state().unwrap().is_authenticated());
+        for _ in 0..3 {
+            let error = client.state().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownState);
+            assert!(error.message().contains("daemon response authentication"));
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn signed_run_stream_refuses_changed_or_out_of_order_events_before_delivery() {
+        use crate::{RunStreamEvent, RunStreamEventKind};
+        use barge::run::RunStage;
+
+        for (seq, tamper) in [(1, false), (1, true), (2, false)] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let key = [7; 32];
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let signature = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-barge-signature: "))
+                    .unwrap();
+                let mac = ResponseMac::new(&key, signature);
+                let tag = mac.sign(200, "run-stream", b"").unwrap();
+                let start = format!(
+                    "HTTP/1.1 200 OK\r\n{}: {tag}\r\nConnection: close\r\n\r\n",
+                    auth::RESPONSE_SIGNATURE
+                );
+                stream.write_all(start.as_bytes()).unwrap();
+                let event = RunStreamEvent::new(
+                    seq,
+                    42,
+                    RunStreamEventKind::Stage {
+                        stage: RunStage::Running,
+                    },
+                );
+                let mut body = serde_json::to_string(&event).unwrap();
+                let tag = mac.sign(200, "run-event", body.as_bytes()).unwrap();
+                if tamper {
+                    body = body.replace("running", "syncing");
+                }
+                body.pop();
+                writeln!(stream, r#"{body},"response_mac":"{tag}"}}"#).unwrap();
+            });
+            let client = DaemonClient::at(format!("http://{address}")).with_key(key.to_vec());
+            let mut called = false;
+            let result = client.run_stream("/v1/runs/run-1/stream", TIMEOUT, None, &mut |_| {
+                called = true;
+                Ok(true)
+            });
+            assert_eq!(called, seq == 1 && !tamper);
+            assert_eq!(result.is_ok(), called);
+            if let Err(error) = result {
+                assert!(error.message().contains("daemon response authentication"));
+            }
+            server.join().unwrap();
+        }
     }
 
     #[test]

@@ -204,8 +204,7 @@ A config takes one of three shapes ([install guide](../install-barged.md#3-confi
 Both listeners serve the same state, power and countdown. What each surface
 serves and who may call on it:
 
-- **Pairing** (`POST /v1/pair`, `GET /v1/pair/<id>` and the pending, approve
-  and deny endpoints) is served only on the LAN listener. Pairing is a LAN act,
+- **Pairing** (start, reveal, status, pending, approve and deny) is served only on the LAN listener. Pairing is a LAN act,
   so physical presence keeps counting. The tailnet listener refuses it with
   `400`.
 - **Client management** (`/v1/clients`) is also LAN only. An authenticated
@@ -216,7 +215,8 @@ serves and who may call on it:
 - **On the tailnet,** a request is accepted when it carries a paired client's
   signature, with the same credentials as on the LAN and no allowlist entry
   needed, or when its Tailscale `whois` matches `tailscale.allowed_nodes`.
-  Anything else gets the same `403` as before.
+  A tailnet-only daemon still requires the allowlist and can authenticate its
+  responses when the caller also signs with a stored client key.
 - **Tailscale not up yet:** the LAN starts regardless. The tailnet side retries
   with a backoff that starts at one second and doubles to a cap of one minute,
   logs once when it fails and once when it comes up, re-reads its address every
@@ -242,8 +242,10 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   first next time.
 - `barge machine status` and the app show the route in use, as `LAN` or
   `Tailscale`.
-- The tailnet name is stored from the daemon's state the first time a paired
-  daemon reports one, and again if it changes. Nobody types it.
+- A verified state response from the paired daemon updates its tailnet name.
+  An mDNS reply can suggest a new LAN address or port. The client saves it
+  after the daemon confirms that destination in the signed `lan_endpoint`
+  field. The daemon gets the endpoint from the accepted LAN connection.
 - Wake stays LAN broadcast only. Listing and revoking clients and pairing use
   the LAN route alone. An unpaired machine uses the one address its record names.
 
@@ -270,15 +272,37 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   working until revoked. On the client, credentials are stored separately from
   `machines.json`, owner-only. Removing a machine removes its stored
   credentials before the name can be reused.
-- LAN HTTP authenticates requests but does not encrypt them. Someone on the LAN
-  can see that a power action happened, but cannot forge or replay it. Keep
-  clocks synchronized. Bind a specific LAN address; wildcard binding requires
-  `allow_wildcard` and produces a warning.
+- After verifying a paired request, the daemon signs its HTTP response with
+  the same client key. `x-barge-response-signature` advertises support and
+  carries the lowercase hex HMAC-SHA256 tag. The signed bytes are
+  `"barge-response-v1\n" || request_signature || "\n" || status || "\n" ||
+  kind || "\n" || payload`. Here `request_signature` is the request's
+  lowercase hex HMAC and `status` is the decimal HTTP status. JSON replies
+  use kind `json/15` with the 15-second keepalive header, otherwise `json`,
+  and cover the exact body bytes. Refusals before authenticating a request
+  and responses authorized only through Tailscale `whois` carry no tag.
+  A client that has learned response authentication support or has a stored
+  daemon pin requires valid tags on paired responses.
+- A run stream header signs an empty payload with kind `run-stream`. Each
+  event has kind `run-event` and signs the original JSON object, before its
+  final `response_mac` field is appended. The client checks consecutive event
+  sequence numbers from 1. A retained output signs its length, a newline and
+  its digest with kind `run-output`. The client checks the file bytes against
+  the digest. A signed service log follow with `?mac=1` uses
+  `service-logs/framed` on the header. Each log frame has a four-byte
+  big-endian payload length, a 64-byte hex tag of kind `service-log/<seq>` and
+  the payload. Sequence starts at 0, and a signed empty frame ends the stream.
+- LAN HTTP remains plaintext. A network observer can read traffic, including
+  source and logs. A caller holding its own shared key can authenticate requests
+  and verify which responses belong to them. Keep clocks synchronized. Bind a
+  specific LAN address. Wildcard binding requires `allow_wildcard` and produces
+  a warning.
 - [Service tunnels](runs.md#forward-a-service-port) try LAN first, then
   tailnet if the LAN connection could not be made. They inherit that route's
-  transport. Tailscale encrypts tailnet traffic. LAN HTTP authenticates the
-  upgrade and carries the tunneled bytes without encryption. Use the tailnet
-  across untrusted networks.
+  transport. Tailscale encrypts tailnet traffic. A paired HTTP upgrade signs
+  status 101 with kind `service-upgrade` and an empty payload. After the
+  upgrade, LAN tunnels carry plaintext TCP bytes. Use the tailnet across
+  untrusted networks.
 - Endpoints: `GET /v1/state` (`barge.machine-state/2`, reporting `machine_id`,
   the bound interface's `mac` and `broadcast` when known), `GET /v1/state?load=1`
   to additionally request the optional `load` block cached for five seconds
@@ -759,8 +783,8 @@ platform runs and execute commands it is sent, strictly within these limits:
   startup. Off Linux, podman runs directly
   and startup does not clear its runs.
 - **Sealed secrets and Git credential relay:** `barged` persists a static X25519
-  sealing key (`sealing.key`, mode `0600`) in its state directory and advertises
-  its public key in `GET /v1/state?runs=1`. Version 2 runs accept optional
+  sealing key (`sealing.key`, mode `0600`) in its state directory and reports
+  its public key in signed state. Version 2 runs accept optional
   `sealed_secrets` (X25519 + HKDF-SHA256 + XChaCha20-Poly1305 bound to the run
   ID, machine ID and request digest, with replay refusal) and `git_relay_phases`.
   `barged` decrypts secrets into memory only, presents each secret only in its
@@ -952,8 +976,9 @@ keys.
   that they haven't paired, with an Add button. They can't lean on the
   system resolver: SteamOS doesn't resolve `.local` names (found setting up
   the Deck on 2026-11-20), so the client carries its own mDNS browser and
-  connects to the address it found. A paired machine is matched by ID, so an
-  address change after a DHCP renewal updates itself.
+  connects to the address it found. A matching ID makes a new address a
+  candidate. The client follows it after proving the daemon's identity as
+  described under [routes](#routes).
 - A found machine is matched to a registered record by the first rule that
   hits:
   1. the machine ID;
@@ -967,11 +992,9 @@ keys.
   Rules 2 to 4 consider only records with no ID yet. A record that holds another
   ID is a different machine, so it is listed as found and never matched by name,
   address or MAC.
-- A registered machine that answers `GET /v1/state` has the machine ID, MAC and
-  broadcast it reports recorded where the record lacks them, so rule 1 holds
-  from then on. An ID already on the record is never overwritten; a different
-  ID is logged, nothing is written from that machine, and the found machine is
-  listed separately.
+- Verified `GET /v1/state` backfills a registered machine's ID, MAC and
+  broadcast where the record lacks them. A record with an ID keeps it. A
+  different ID is reported and the found machine is listed separately.
 
 ### Pairing
 
@@ -979,38 +1002,57 @@ Each client gets its own key, so adding or removing one never touches the
 others. Any existing `key_file` shared key becomes the first entry of the list
 (`id = "legacy"`, `name = "legacy"`) on upgrade, so existing clients keep working.
 
-1. The client sends `POST /v1/pair` (`barge.pair-request/1`) with
-   `client_name` and `public_key` (32-byte X25519 public key as 64 lowercase
-   hex characters). The daemon replies `202` (`barge.pair-response/1`) with
-   `request_id`, its ephemeral `public_key` (64 lowercase hex characters), and
-   `expires_at_unix_ms` (two minutes from creation).
-2. Both sides derive the 256-bit HMAC key and the 6-digit verification code as
-   follows:
-   - **Shared secret:** `shared = X25519(local_secret, peer_public)` (32 bytes;
-     reject all-zero / non-contributory outputs).
-   - **Key derivation:** `HKDF-SHA256` (RFC 5869) with `IKM = shared`,
-     `salt = client_public || daemon_public` (64 bytes, raw client public key
-     followed by raw daemon public key), `info = "barge-pair-v1"` (ASCII),
-     output length `32` bytes.
-   - **Six-digit code:**
-     `digest = SHA-256("barge-pair-code-v1\0" || client_public || daemon_public)`
-     (19-byte prefix including the NUL byte, followed by the two 32-byte raw
-     public keys). Interpret `digest[0..4]` as a big-endian unsigned 32-bit
-     integer `n`, and format `n % 1_000_000` as 6 zero-padded decimal digits.
-   - **Fixed test vector** (for cross-client verification):
-     - `client_secret`: `77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a`
-     - `client_public`: `8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a`
-     - `daemon_secret`: `5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb`
-     - `daemon_public`: `de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f`
-     - `derived_key`: `18d60e9b82dc130c6972596a7b47f3c1381520faa8704ded8429c85231323ea8`
-     - `code`: `340092`
-3. The client polls `GET /v1/pair/<request_id>` (`barge.pair-status/1`) until
-   `status` is `approved` (which returns `client_id`), `denied` or `expired`.
-4. Someone approves or denies the request on a trusted surface after checking
-   the codes match (`GET /v1/pair/pending`, `POST /v1/pair/<id>/approve`,
-   `POST /v1/pair/<id>/deny`), allowed for a signed paired client over the LAN
-   listener, or for a local account over the [control socket](#control-socket).
-   Unsigned over TCP they are `401`, from loopback too.
+1. The client generates a fresh ephemeral X25519 key and sends
+   `POST /v1/pair` (`barge.pair-request/2`) with `client_name` and a
+   lowercase hex `commitment` computed as
+   `SHA-256("barge-pair-commit-v2\0" || client_public)`, using the raw
+   32-byte public key. The daemon replies `202` (`barge.pair-response/2`)
+   with `request_id`, its own ephemeral `public_key` in lowercase hex
+   and `expires_at_unix_ms` (two minutes from creation).
+2. After receiving the daemon key, the client sends its lowercase hex
+   `public_key` to `POST /v1/pair/<id>/reveal` (`barge.pair-reveal/2`).
+   A matching reveal makes the request eligible for approval and returns
+   the same status document as polling. Before the reveal, approval is
+   refused and the request is absent from the pending list.
+3. Both sides reject non-contributory X25519 outputs and derive the shared
+   client key with HKDF-SHA256. The input is the X25519 shared secret,
+   the salt is `client_public || daemon_public` (raw bytes), the info is
+   `barge-pair-v2`, and the output is 32 bytes. The displayed code is
+   the first four bytes of
+   `SHA-256("barge-pair-code-v2\0" || client_public || daemon_public)` as
+   a big-endian unsigned integer, reduced modulo one million and padded to
+   six decimal digits. Both public keys are fixed before the client's
+   reveal, so substitutions require guessing the code for that attempt.
+4. The client polls `GET /v1/pair/<id>` (`barge.pair-status/1`). Approval
+   returns `client_id`. The client uses it and the derived key to verify
+   `GET /v1/state`, then pins the machine ID and static sealing public
+   key from that response in `machines.json`. A valid signature and the
+   same pinned identity are required on later state reads.
+
+Existing registrations learn a `pinned_tofu: true` pin on the first
+MAC-verified state read after both sides upgrade. This trusts whoever already
+holds the stored client key. Re-pairing with v2 and comparing the code
+establishes a fresh client key and sets `pinned_tofu: false`. Re-pair with the
+same machine ID after an intentional sealing key rotation. Re-register a
+replacement daemon that has a new machine ID.
+
+Legacy v1 is enabled by default for older pairing clients. It sends
+`public_key` in the initial `barge.pair-request/1`, returns
+`barge.pair-response/1`, and uses the v1 HKDF and code domains. An
+interceptor can choose a key after seeing its peer's key, so the v1 six
+digits provide weaker assurance. Set `refuse_legacy_pairing: true` in the
+daemon config once pairing clients support v2. Existing paired requests
+continue to work after v1 pairing is disabled. New Barge clients initiate v2.
+
+| Fixed pairing vector | Value |
+| --- | --- |
+| Client secret | `77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a` |
+| Client public | `8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a` |
+| Daemon secret | `5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb` |
+| Daemon public | `de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f` |
+| v2 commitment | `3aea9664b1e19c32e2b34574162cbbdaa2b0c5bc5e280bf55bf627acd9e04563` |
+| v2 key and code | `a405a97d11abae39d350ef5611bf08e9b9607f5ec4725cb8f16712852b87bc70`, `249111` |
+| v1 key and code | `18d60e9b82dc130c6972596a7b47f3c1381520faa8704ded8429c85231323ea8`, `340092` |
 
 Where approval happens (Tom, 2026-11-20: a seamless experience needs a UI on
 the PC, not a terminal):
@@ -1037,9 +1079,6 @@ the PC, not a terminal):
   dialog list a machine's paired clients and can revoke one (`barge machine
   revoke <name> <client>`, `DELETE /v1/clients/<id>`, or locally `barged
   clients remove <id>`).
-- Requests stay HMAC-signed as today, with each client's own key; the client
-  sends `x-barge-client-id: <id>` and the daemon picks the matching key (or
-  `"legacy"` when the header is omitted).
 - Out of scope: discovery across networks (Tailscale has its own names) and
   pairing over Tailscale, which already identifies callers through `whois`.
 

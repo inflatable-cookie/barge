@@ -2,7 +2,7 @@
 use crate::state::{io_error, publish, StateLock};
 use crate::wol::{format_mac, parse_mac};
 use crate::{
-    auth, Error, ErrorKind, Result, DEFAULT_BROADCAST, DEFAULT_DAEMON_PORT, DEFAULT_PORT,
+    auth, Error, ErrorKind, Result, State, DEFAULT_BROADCAST, DEFAULT_DAEMON_PORT, DEFAULT_PORT,
     REGISTRY_SCHEMA,
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ use std::{collections::BTreeMap, fmt, fs, io, net::Ipv4Addr, path::PathBuf};
 pub struct Machine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon_pin: Option<DaemonPin>,
     name: String,
     hostname: String,
     tailscale_name: Option<String>,
@@ -49,6 +51,51 @@ pub struct Machine {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// The public identity bound to a client's pairing, or learned from its
+/// first MAC-verified state when upgrading an existing pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DaemonPin {
+    machine_id: String,
+    sealing_public_key: String,
+    pinned_tofu: bool,
+}
+
+impl DaemonPin {
+    fn from_state(state: &State, pinned_tofu: bool) -> Result<Self> {
+        let sealing_public_key = state
+            .sealing_public_key
+            .as_deref()
+            .filter(|key| auth::decode(key, 32).is_some())
+            .ok_or_else(|| {
+                Error::refused("authenticated daemon did not report a valid sealing key")
+            })?;
+        if state.machine_id.trim().is_empty() {
+            return Err(Error::refused(
+                "authenticated daemon did not report a machine ID",
+            ));
+        }
+        Ok(Self {
+            machine_id: state.machine_id.clone(),
+            sealing_public_key: sealing_public_key.to_owned(),
+            pinned_tofu,
+        })
+    }
+
+    pub(crate) fn check(&self, state: &State) -> Result<()> {
+        if state.machine_id != self.machine_id {
+            return Err(Error::refused(
+                "daemon machine ID differs from its stored pin",
+            ));
+        }
+        if state.sealing_public_key.as_deref() != Some(&self.sealing_public_key) {
+            return Err(Error::refused(
+                "daemon sealing key differs from its stored pin. Verify and re-pair",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The route a client reaches a machine's `barged` by: the LAN address, or the
 /// tailnet name. Both carry the same paired-client credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +122,10 @@ fn default_daemon_port() -> u16 {
 }
 
 impl Machine {
+    pub(crate) fn daemon_pin(&self) -> Option<&DaemonPin> {
+        self.daemon_pin.as_ref()
+    }
+
     /// A machine with the default broadcast address, WoL port and daemon port.
     ///
     /// The name, hostname and MAC address are operator input, so a bad value is
@@ -96,6 +147,7 @@ impl Machine {
         }
         Ok(Self {
             id: None,
+            daemon_pin: None,
             name,
             hostname,
             tailscale_name: None,
@@ -137,6 +189,7 @@ impl Machine {
         }
         Ok(Self {
             id: Some(id),
+            daemon_pin: None,
             name,
             hostname,
             tailscale_name: None,
@@ -463,14 +516,84 @@ impl Registry {
 
     /// Store a per-client ID and 256-bit LAN key in owner-only storage.
     pub fn pair_client(&self, name: &str, client_id: &str, key: &[u8]) -> Result<()> {
+        let _lock = StateLock::acquire(&self.state_dir)?;
+        self.get(name)?;
+        self.write_client_key(name, client_id, key)
+    }
+
+    /// Save a newly approved pairing after verifying state with its derived
+    /// key. A verified pairing may replace the sealing key for the same ID.
+    pub fn pair_verified(
+        &self,
+        name: &str,
+        client_id: &str,
+        key: &[u8],
+        state: &State,
+        route: Option<(&str, u16)>,
+    ) -> Result<()> {
+        if client_id.trim().is_empty() || key.len() != 32 {
+            return Err(Error::usage("pairing requires a client ID and 32-byte key"));
+        }
+        if state.authenticated_key != Some(auth::key_fingerprint(key)) {
+            return Err(Error::refused(
+                "pairing requires state authenticated by the new client key",
+            ));
+        }
+        let pin = DaemonPin::from_state(state, false)?;
+        let _lock = StateLock::acquire(&self.state_dir)?;
+        // Publish the pin first. If saving the new credentials fails, the
+        // client can still never use the previously pinned sealing key.
+        self.update_locked(name, |record| {
+            check_state_id(record, state)?;
+            let mut next = crate::discover::fill(record, state)?;
+            if let Some((address, port)) = route {
+                next = next.with_hostname(address)?.with_daemon_port(port)?;
+            }
+            next.daemon_pin = Some(pin);
+            *record = next;
+            Ok(())
+        })?;
+        self.write_client_key(name, client_id, key)
+    }
+
+    pub(crate) fn observe_state(
+        &self,
+        name: &str,
+        state: &State,
+        edit: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<Machine> {
+        let Some(fingerprint) = state.authenticated_key else {
+            return Err(Error::refused(
+                "daemon state is unsigned. Update barged and use a paired client",
+            ));
+        };
+        let _lock = StateLock::acquire(&self.state_dir)?;
+        if !self
+            .credentials(name)?
+            .is_some_and(|credentials| auth::key_fingerprint(&credentials.key) == fingerprint)
+        {
+            return Err(Error::refused(
+                "machine credentials changed during the state request",
+            ));
+        }
+        self.update_locked(name, |record| {
+            check_state_id(record, state)?;
+            if let Some(pin) = &record.daemon_pin {
+                pin.check(state)?;
+            } else {
+                record.daemon_pin = Some(DaemonPin::from_state(state, true)?);
+            }
+            edit(record)
+        })
+    }
+
+    fn write_client_key(&self, name: &str, client_id: &str, key: &[u8]) -> Result<()> {
         if client_id.trim().is_empty() {
             return Err(Error::usage("client_id must not be empty"));
         }
         if key.len() != 32 {
             return Err(Error::usage("client key must be 32 bytes"));
         }
-        let _lock = StateLock::acquire(&self.state_dir)?;
-        self.get(name)?;
         let encoded = serde_json::to_string(&StoredCredentials {
             client_id: client_id.trim().to_string(),
             key: auth::hex(key),
@@ -582,6 +705,14 @@ impl Registry {
         edit: impl FnOnce(&mut Machine) -> Result<()>,
     ) -> Result<Machine> {
         let _lock = StateLock::acquire(&self.state_dir)?;
+        self.update_locked(name, edit)
+    }
+
+    fn update_locked(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut Machine) -> Result<()>,
+    ) -> Result<Machine> {
         let mut machines = self.read()?;
         let index = machines
             .iter()
@@ -594,6 +725,20 @@ impl Registry {
                 "machine {:?} is not valid: {fault}",
                 updated.name
             )));
+        }
+        if let Some(id) = updated.id().filter(|id| Some(*id) != machines[index].id()) {
+            if machines
+                .iter()
+                .enumerate()
+                .any(|(i, machine)| i != index && machine.id() == Some(id))
+            {
+                return Err(Error::refused(format!(
+                    "machine id {id:?} is already registered"
+                )));
+            }
+        }
+        if machines[index] == updated {
+            return Ok(updated);
         }
         machines[index] = updated.clone();
         machines.sort_by(|a, b| a.name.cmp(&b.name));
@@ -716,11 +861,26 @@ impl Registry {
     }
 }
 
+fn check_state_id(record: &Machine, state: &State) -> Result<()> {
+    if record.id().is_some_and(|id| id != state.machine_id) {
+        return Err(Error::refused(
+            "daemon machine ID differs from the registered machine",
+        ));
+    }
+    Ok(())
+}
+
 /// What is wrong with `machine` as a registry record, if anything.
 ///
 /// The caller decides the kind: a value read from disk is an unknown state,
 /// while the same value given by an operator is a usage error.
 fn fault(machine: &Machine) -> Option<&'static str> {
+    if machine.daemon_pin.as_ref().is_some_and(|pin| {
+        machine.id() != Some(pin.machine_id.as_str())
+            || auth::decode(&pin.sealing_public_key, 32).is_none()
+    }) {
+        return Some("daemon pin must hold the registered ID and a valid sealing key");
+    }
     if let Some(id) = &machine.id {
         if id.trim().is_empty() {
             return Some("machine id must not be empty");

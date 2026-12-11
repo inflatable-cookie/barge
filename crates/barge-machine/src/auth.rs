@@ -13,8 +13,58 @@ pub const TIMESTAMP: &str = "x-barge-timestamp";
 pub const NONCE: &str = "x-barge-nonce";
 /// MAC request header.
 pub const SIGNATURE: &str = "x-barge-signature";
+/// Presence on a paired response advertises response authentication v1.
+pub const RESPONSE_SIGNATURE: &str = "x-barge-response-signature";
 
 type HmacSha256 = Hmac<Sha256>;
+
+pub(crate) fn key_fingerprint(key: &[u8]) -> [u8; 32] {
+    Sha256::digest(key).into()
+}
+
+/// Authenticate a daemon's replies to one verified request. The request MAC
+/// binds the method, URL, nonce and request body. A separate domain prevents
+/// a reply from being used as a signed request.
+pub struct ResponseMac {
+    key: zeroize::Zeroizing<Vec<u8>>,
+    request: String,
+}
+
+impl std::fmt::Debug for ResponseMac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseMac").finish_non_exhaustive()
+    }
+}
+
+impl ResponseMac {
+    /// Bind replies to the given request MAC.
+    pub fn new(key: &[u8], request_signature: &str) -> Self {
+        Self {
+            key: zeroize::Zeroizing::new(key.to_vec()),
+            request: request_signature.to_owned(),
+        }
+    }
+
+    fn mac(&self, status: u16, kind: &str, body: &[u8]) -> Option<HmacSha256> {
+        let mut mac = HmacSha256::new_from_slice(&self.key).ok()?;
+        mac.update(format!("barge-response-v1\n{}\n{status}\n{kind}\n", self.request).as_bytes());
+        mac.update(body);
+        Some(mac)
+    }
+
+    /// Sign an HTTP response or one frame in its stream.
+    pub fn sign(&self, status: u16, kind: &str, body: &[u8]) -> Option<String> {
+        Some(hex(&self.mac(status, kind, body)?.finalize().into_bytes()))
+    }
+
+    /// Verify a response or stream frame in constant time.
+    pub fn verify(&self, status: u16, kind: &str, body: &[u8], tag: &str) -> bool {
+        decode(tag, 32).is_some_and(|tag| {
+            self.mac(status, kind, body)
+                .is_some_and(|mac| mac.verify_slice(&tag).is_ok())
+        })
+    }
+}
 
 /// Encode bytes as lowercase hexadecimal.
 pub fn hex(bytes: &[u8]) -> String {

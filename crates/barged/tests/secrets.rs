@@ -23,8 +23,8 @@ use barge::testing::TempDir;
 use barge::{Barge, FakeOs, ManualClock as BargeClock, VolumeRegistration};
 use barge_machine::daemon::with_loopback_completion;
 use barge_machine::{
-    base64, git_relay_seal_purpose, parse_public_key, run_remote, seal_json, DaemonClient, Machine,
-    PowerActionKind, Registry, RelayedGitCredential, ResolvedSecret, RunEvent,
+    auth, base64, git_relay_seal_purpose, parse_public_key, run_remote, seal_json, DaemonClient,
+    Machine, PowerActionKind, Registry, RelayedGitCredential, ResolvedSecret, RunEvent,
     RunGitCredentialRequest, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
     RunUploadRequest, SealContext, SecretPresentation, SEAL_PURPOSE_RUN_SECRETS,
 };
@@ -76,6 +76,8 @@ impl Clock for FixtureClock {
     }
 }
 
+const TEST_RUN_CLIENT_KEY: [u8; 32] = [0x39; 32];
+
 struct SecretTestServer {
     addr: SocketAddr,
     machine_id: String,
@@ -123,9 +125,12 @@ impl SecretTestServer {
             barge_state_dir: Some(barge_state),
             ..RunsConfig::default()
         };
+        let key_file = temp.child("lan.key");
+        auth::write_key(&key_file, &auth::hex(&TEST_RUN_CLIENT_KEY)).unwrap();
         let config_json = serde_json::json!({
             "listen": "127.0.0.1:0",
             "allowed_nodes": ["mac.tailnet.ts.net"],
+            "key_file": key_file,
             "state_dir": state_dir,
             "runs": runs_cfg,
         });
@@ -136,7 +141,7 @@ impl SecretTestServer {
             &config,
             controller.clone(),
             Arc::new(FixedPeer(Some(PeerNode::new("n1", "mac.tailnet.ts.net")))),
-            clock.clone(),
+            Arc::new(barged::SystemClock),
         )
         .unwrap();
         let machine_id = daemon.state_store().machine_id().to_string();
@@ -385,6 +390,9 @@ fn named_secrets_phase_scoping_file_cleanup_git_scope_and_redaction() {
         .with_daemon_port(server.addr.port())
         .unwrap();
     registry.add(machine).unwrap();
+    registry
+        .pair("bazzite", &auth::hex(&TEST_RUN_CLIENT_KEY))
+        .unwrap();
     fs::write(
         account.child("run-targets.json"),
         serde_json::json!({

@@ -11,7 +11,7 @@ mod support;
 
 use support::{
     parse_document, register_machine, run_with_stdin, stderr, stdout, stub_daemon,
-    stub_daemon_routes, Fixture, TEST_UUID,
+    stub_daemon_routes, stub_paired_daemon_routes, Fixture, TEST_UUID,
 };
 
 use std::io::{Read, Write};
@@ -1249,21 +1249,16 @@ fn machine_pair_writes_owner_only_credentials_and_unpair_removes_them() {
     use std::process::Command;
     let temp = barge::testing::TempDir::new("cli-pair").unwrap();
     let state = temp.path();
-    let (port, _requests) = stub_daemon_routes(vec![
+    let (port, _requests) = stub_paired_daemon_routes(vec![
         (
             "/v1/pair/req-1",
             200,
             r#"{"schema":"barge.pair-status/1","request_id":"req-1","status":"approved","client_id":"cid-1"}"#,
         ),
         (
-            "/v1/pair",
-            202,
-            r#"{"schema":"barge.pair-response/1","request_id":"req-1","public_key":"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f","expires_at_unix_ms":9999999999999}"#,
-        ),
-        (
             "/v1/state",
             200,
-            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1"}"#,
+            r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-1","sealing_public_key":"1111111111111111111111111111111111111111111111111111111111111111","mac":"00:11:22:33:44:ff","broadcast":"127.0.0.1"}"#,
         ),
     ]);
     let run = |args: &[&str]| {

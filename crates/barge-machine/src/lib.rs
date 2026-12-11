@@ -28,17 +28,19 @@ pub use discover::{
 };
 pub use link::{remember_path, MachineLink, Reached, LAN_CONNECT_TIMEOUT};
 pub use pair::{
-    local_hostname, parse_public_key, verification_code, DerivedPairing, KeyPair, PairRole,
+    local_hostname, pairing_commitment, parse_public_key, verification_code, DerivedPairing,
+    KeyPair, PairRole,
 };
 pub use protocol::{
     Cancel, CancelResult, ClientList, ClientRevoked, ControlSocketLocation, DaemonError,
-    MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairResponse, PairStatus,
-    PairStatusResponse, PairedClient, Pending, PendingPairList, PendingPairRequest,
-    PowerActionKind, PowerRequest, PowerResult, PowerState, PresenceHold, PresenceResult,
-    RunCancelRequest, RunCancelResponse, RunFinishResponse, RunGitCredentialRequest,
-    RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage, RunLogResponse, RunMount,
-    RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest, RunStartResponse,
-    RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse, State,
+    MachineLoad, PairApproved, PairCommit, PairDecision, PairDenied, PairRequest, PairResponse,
+    PairReveal, PairStatus, PairStatusResponse, PairedClient, Pending, PendingPairList,
+    PendingPairRequest, PowerActionKind, PowerRequest, PowerResult, PowerState, PresenceHold,
+    PresenceResult, RunCancelRequest, RunCancelResponse, RunFinishResponse,
+    RunGitCredentialRequest, RunGitCredentialResponse, RunHaveRequest, RunHaveResponse, RunImage,
+    RunLogResponse, RunMount, RunOutputStream, RunSourceEncoding, RunSourceUpload, RunStartRequest,
+    RunStartResponse, RunStreamEvent, RunStreamEventKind, RunUploadRequest, RunUploadResponse,
+    State,
 };
 pub use seal::{
     git_relay_seal_purpose, seal, seal_json, unseal, unseal_json, SealContext, SealedPayload,
@@ -109,6 +111,12 @@ pub const POWER_RESULT_SCHEMA: &str = "barge.power-result/1";
 pub const CANCEL_SCHEMA: &str = "barge.power-cancel/1";
 /// The schema of `barged`'s answer to a cancel.
 pub const CANCEL_RESULT_SCHEMA: &str = "barge.power-cancel-result/1";
+/// The schema of the commitment sent before revealing a pairing key.
+pub const PAIR_COMMIT_SCHEMA: &str = "barge.pair-request/2";
+/// The schema of the daemon's response to a pairing commitment.
+pub const PAIR_COMMIT_RESPONSE_SCHEMA: &str = "barge.pair-response/2";
+/// The schema of the pairing key reveal sent after the daemon answers.
+pub const PAIR_REVEAL_SCHEMA: &str = "barge.pair-reveal/2";
 /// The schema of a pairing initiation request sent to `barged`.
 pub const PAIR_REQUEST_SCHEMA: &str = "barge.pair-request/1";
 /// The schema of `barged`'s response to `POST /v1/pair`.

@@ -73,6 +73,9 @@ pub struct Config {
     /// Legacy shared key file; migrated into the per-client list on first start.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
+    /// Refuse new v1 pairing requests after all pairing clients support v2.
+    #[serde(default)]
+    pub refuse_legacy_pairing: bool,
     /// Permit a wildcard `listen` address, which binds every interface.
     #[serde(default)]
     pub allow_wildcard: bool,

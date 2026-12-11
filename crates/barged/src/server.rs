@@ -22,14 +22,15 @@ use std::time::{Duration, Instant};
 use barge::run::UserActivitySource;
 use barge_machine::{
     auth, base64, source_upload, Cancel, CancelResult, ClientList, ClientRevoked, DaemonError,
-    MachineLoad, PairApproved, PairDecision, PairDenied, PairRequest, PairStatus, PowerRequest,
-    PowerResult, PowerState, PresenceHold, PresenceResult, RunCancelRequest,
-    RunGitCredentialRequest, RunHaveRequest, RunOutputStream, RunStartRequest, RunStreamEvent,
-    RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA, DEFAULT_PRESENCE_ALLOW_TTL_S,
-    PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_ALLOW_TTL_S,
-    PRESENCE_RESULT_SCHEMA, RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA,
-    RUN_HAVE_REQUEST_SCHEMA, RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER,
-    RUN_START_REQUEST_SCHEMA, RUN_UPLOAD_REQUEST_SCHEMA,
+    MachineLoad, PairApproved, PairCommit, PairDecision, PairDenied, PairRequest, PairReveal,
+    PairStatus, PowerRequest, PowerResult, PowerState, PresenceHold, PresenceResult,
+    RunCancelRequest, RunGitCredentialRequest, RunHaveRequest, RunOutputStream, RunStartRequest,
+    RunStreamEvent, RunStreamEventKind, RunUploadRequest, State, CANCEL_SCHEMA,
+    DEFAULT_PRESENCE_ALLOW_TTL_S, PAIR_COMMIT_SCHEMA, PAIR_DECISION_SCHEMA, PAIR_REQUEST_SCHEMA,
+    PAIR_REVEAL_SCHEMA, POWER_REQUEST_SCHEMA, PRESENCE_ALLOW_TTL_S, PRESENCE_RESULT_SCHEMA,
+    RUN_CANCEL_REQUEST_SCHEMA, RUN_GIT_CREDENTIAL_REQUEST_SCHEMA, RUN_HAVE_REQUEST_SCHEMA,
+    RUN_KEEPALIVE_HEADER, RUN_OUTPUT_SHA256_HEADER, RUN_START_REQUEST_SCHEMA,
+    RUN_UPLOAD_REQUEST_SCHEMA,
 };
 
 use sha2::{Digest, Sha256};
@@ -188,6 +189,7 @@ pub struct Daemon {
     clock: Arc<dyn Clock>,
     state: Arc<DaemonState>,
     pairing: Arc<PairingStore>,
+    refuse_legacy_pairing: bool,
     network: Arc<dyn NetworkLookup>,
     notifier: Arc<dyn PairingNotifier>,
     advertiser: Arc<dyn MdnsAdvertiser>,
@@ -270,6 +272,19 @@ struct ValidatedLanHeaders<'a> {
     now: u64,
     nonce: &'a str,
     signature: &'a str,
+}
+
+#[derive(Debug)]
+struct AuthorizedCaller {
+    node: PeerNode,
+    response_mac: Option<auth::ResponseMac>,
+}
+
+impl AuthorizedCaller {
+    fn authenticate_response(self, response_mac: &mut Option<auth::ResponseMac>) -> PeerNode {
+        *response_mac = self.response_mac;
+        self.node
+    }
 }
 
 impl AuthContext {
@@ -357,7 +372,7 @@ impl AuthContext {
         request: &Request,
         peer: Option<SocketAddr>,
         surface: Surface,
-    ) -> std::result::Result<PeerNode, Refusal> {
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
         self.authorize_caller_digest(
             &request.method,
             &request.url,
@@ -376,13 +391,29 @@ impl AuthContext {
         sha256: &str,
         peer: Option<SocketAddr>,
         surface: Surface,
-    ) -> std::result::Result<PeerNode, Refusal> {
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
+        let tailnet = || {
+            self.authorize(peer).map(|node| AuthorizedCaller {
+                node,
+                response_mac: None,
+            })
+        };
         match surface {
             Surface::Lan => self.authorize_lan_digest(method, url, headers, sha256),
             Surface::Tailnet if self.has_lan() => self
                 .authorize_lan_digest(method, url, headers, sha256)
-                .or_else(|_| self.authorize(peer)),
-            Surface::Tailnet => self.authorize(peer),
+                .or_else(|_| tailnet()),
+            Surface::Tailnet => {
+                let mut caller = tailnet()?;
+                // A tailnet-only listener still requires whois. A valid
+                // paired key also lets it authenticate the response.
+                if headers_have_auth(headers) {
+                    caller.response_mac = self
+                        .authorize_lan_digest(method, url, headers, sha256)?
+                        .response_mac;
+                }
+                Ok(caller)
+            }
         }
     }
 
@@ -423,7 +454,7 @@ impl AuthContext {
         url: &str,
         headers: &[(String, String)],
         sha256: &str,
-    ) -> std::result::Result<PeerNode, Refusal> {
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
         let refused = || (401, failure("not_authorized", "authentication failed"));
         let lan = self.validate_lan_headers(headers)?;
         if !auth::verify_digest(
@@ -447,7 +478,10 @@ impl AuthContext {
             return Err(refused());
         }
         nonces.insert(replay_key, lan.seconds.saturating_add(60));
-        Ok(PeerNode::new(lan.client.id, lan.client.name))
+        Ok(AuthorizedCaller {
+            node: PeerNode::new(lan.client.id, lan.client.name),
+            response_mac: Some(auth::ResponseMac::new(&lan.key, lan.signature)),
+        })
     }
 }
 
@@ -563,6 +597,7 @@ impl Daemon {
             clock,
             state: Arc::new(state),
             pairing: Arc::new(PairingStore::default()),
+            refuse_legacy_pairing: config.refuse_legacy_pairing,
             network: Arc::new(SystemNetworkLookup),
             notifier: default_notifier(),
             advertiser: default_advertiser(),
@@ -967,11 +1002,14 @@ impl Daemon {
         // power actions, cancel requests or pairing approvals.
         let path = head.url.split(['?', '#']).next().unwrap_or("");
         if let Some((id, port)) = services::connect_path(path) {
-            match self.prepare_service_tunnel(&head, peer, surface, id, port) {
+            let mut response_mac = None;
+            match self.prepare_service_tunnel(&head, (peer, surface), id, port, &mut response_mac) {
                 Ok(tunnel) => {
-                    tunnels.spawn(services::connect(stream, head, tunnel));
+                    tunnels.spawn(services::connect(stream, head, tunnel, response_mac));
                 }
-                Err((status, body)) => write_json_response(&mut stream, status, &body),
+                Err((status, body)) => {
+                    write_authenticated_json(&mut stream, status, &body, response_mac.as_ref())
+                }
             }
             return;
         }
@@ -993,27 +1031,43 @@ impl Daemon {
         } else {
             MAX_BODY
         };
+        let framed_service_logs = head
+            .url
+            .split_once('?')
+            .is_some_and(|(_, query)| query == "mac=1");
         let deadline = head.deadline;
-        let result = read_request_body(&mut stream, head, max_body, deadline)
-            .and_then(|request| self.dispatch(&request, Some(peer), surface));
+        let mut response_mac = None;
+        let local = stream.local_addr().ok();
+        let result = read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
+            self.dispatch(&request, Some(peer), surface, local, &mut response_mac)
+        });
         match result {
             Ok(Handled::Stream(request_id, attach)) => {
                 let runs = Arc::clone(&self.runs);
                 std::thread::spawn(move || {
-                    stream_run_response(stream, runs, request_id, attach);
+                    stream_run_response(stream, runs, request_id, attach, response_mac);
                 });
             }
             Ok(Handled::ServiceLogs(id, first)) => {
                 let runs = Arc::clone(&self.runs);
-                std::thread::spawn(move || services::stream_logs(stream, &runs, &id, first));
+                std::thread::spawn(move || {
+                    services::stream_logs(
+                        stream,
+                        &runs,
+                        &id,
+                        first,
+                        response_mac,
+                        framed_service_logs,
+                    )
+                });
             }
             Ok(Handled::File(output)) => {
                 // A large output would stall the accept loop, so it streams on
                 // its own thread.
-                std::thread::spawn(move || stream_output_response(stream, output));
+                std::thread::spawn(move || stream_output_response(stream, output, response_mac));
             }
             Ok(Handled::Json(status, body)) | Err((status, body)) => {
-                write_json_response(&mut stream, status, &body);
+                write_authenticated_json(&mut stream, status, &body, response_mac.as_ref());
             }
         }
     }
@@ -1046,9 +1100,17 @@ impl Daemon {
         let runs = Arc::clone(&self.runs);
         std::thread::spawn(move || {
             let _guard = guard;
+            let mut response_mac = None;
             let path = head.url.split(['?', '#']).next().unwrap_or("");
             let answer = if path == source_upload::PATH {
-                handle_binary_upload(&runs, &auth, &head, &mut stream, peer, surface)
+                handle_binary_upload(
+                    &runs,
+                    &auth,
+                    &head,
+                    &mut stream,
+                    (peer, surface),
+                    &mut response_mac,
+                )
             } else {
                 let is_upload = path == "/v1/runs/upload";
                 let (max_body, deadline) = if is_upload {
@@ -1057,7 +1119,8 @@ impl Daemon {
                     (MAX_BODY, head.deadline)
                 };
                 read_request_body(&mut stream, head, max_body, deadline).and_then(|request| {
-                    let _caller = auth.authorize_caller(&request, Some(peer), surface)?;
+                    auth.authorize_caller(&request, Some(peer), surface)?
+                        .authenticate_response(&mut response_mac);
                     if is_upload {
                         handle_runs_upload(&runs, &request.body)
                     } else {
@@ -1069,13 +1132,13 @@ impl Daemon {
                 })
             };
             let (status, body) = answer.unwrap_or_else(|refusal| refusal);
-            write_json_response(&mut stream, status, &body);
+            write_authenticated_json(&mut stream, status, &body, response_mac.as_ref());
         });
     }
 
     #[cfg(test)]
     fn route(&self, request: &Request, peer: Option<SocketAddr>, surface: Surface) -> Answer {
-        match self.dispatch(request, peer, surface)? {
+        match self.dispatch(request, peer, surface, None, &mut None)? {
             Handled::Json(status, body) => Ok((status, body)),
             Handled::Stream(_, _) | Handled::ServiceLogs(_, _) | Handled::File(_) => {
                 Ok((200, String::new()))
@@ -1088,6 +1151,8 @@ impl Daemon {
         request: &Request,
         peer: Option<SocketAddr>,
         surface: Surface,
+        local: Option<SocketAddr>,
+        response_mac: &mut Option<auth::ResponseMac>,
     ) -> RouteOutcome {
         let body = &request.body;
         let url = request.url.to_string();
@@ -1122,12 +1187,19 @@ impl Daemon {
 
         if let Some(route) = PairRoute::parse(&path) {
             require_lan_surface(surface)?;
-            self.authorize_signed(request)?;
+            self.authorize_signed(request)?
+                .authenticate_response(response_mac);
             return self.pair_route(route, method, &path, body);
         }
 
         if let Some(rest) = path.strip_prefix("/v1/pair/") {
             require_lan_surface(surface)?;
+            if let Some(id) = rest.strip_suffix("/reveal").filter(|id| valid_segment(id)) {
+                return match method {
+                    "POST" => self.pair_reveal(id, body).map(|(s, b)| Handled::Json(s, b)),
+                    _ => Err(method_not_allowed(path, method)),
+                };
+            }
             if valid_segment(rest) {
                 return match method {
                     "GET" => self.pair_status(rest).map(|(s, b)| Handled::Json(s, b)),
@@ -1136,7 +1208,9 @@ impl Daemon {
             }
         }
 
-        let caller = self.authorize_caller(request, peer, surface)?;
+        let caller = self
+            .authorize_caller(request, peer, surface)?
+            .authenticate_response(response_mac);
 
         if path == "/v1/clients" {
             require_lan_surface(surface)?;
@@ -1166,9 +1240,14 @@ impl Daemon {
         }
 
         let answer = match (method, path.as_str()) {
-            ("GET", "/v1/state") => {
-                self.state_answer(request_load, request_image, request_runs, request_power)
-            }
+            ("GET", "/v1/state") => self.state_answer(
+                request_load,
+                request_image,
+                request_runs,
+                request_power,
+                response_mac.is_some(),
+                local.filter(|_| surface == Surface::Lan && response_mac.is_some()),
+            ),
             ("POST", "/v1/presence/hold") => self.presence_hold(body, &caller),
             ("POST", "/v1/presence/release") => self.presence_release(body, &caller),
             ("POST", "/v1/presence/allow") => self.presence_allow(body),
@@ -1282,13 +1361,16 @@ impl Daemon {
         request: &Request,
         peer: Option<SocketAddr>,
         surface: Surface,
-    ) -> std::result::Result<PeerNode, Refusal> {
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
         self.auth_context().authorize_caller(request, peer, surface)
     }
 
     /// Pairing decisions over TCP need a paired client's signature, wherever
     /// the connection came from.
-    fn authorize_signed(&self, request: &Request) -> std::result::Result<PeerNode, Refusal> {
+    fn authorize_signed(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<AuthorizedCaller, Refusal> {
         self.auth_context().authorize_lan_digest(
             &request.method,
             &request.url,
@@ -1345,6 +1427,8 @@ impl Daemon {
         include_image: bool,
         include_runs: bool,
         include_power: bool,
+        signed: bool,
+        lan_endpoint: Option<SocketAddr>,
     ) -> Answer {
         let now = self.clock.now_unix_ms();
         let info = self.network.interface_for(self.listen.ip());
@@ -1358,11 +1442,15 @@ impl Daemon {
                 tailnet.as_ref().and_then(|node| node.dns_name.clone()),
                 tailnet.and_then(|node| node.ipv4),
             );
+        state.lan_endpoint = lan_endpoint;
         if include_load {
             state = state.with_load(self.load_with_presence(now));
         }
         if include_image {
             state = state.with_run_image(self.runs.run_image());
+        }
+        if signed || include_runs {
+            state.sealing_public_key = Some(self.state.sealing_public_key_hex());
         }
         if include_runs {
             state.run_mounts = self.runs.mounts().to_vec();
@@ -1370,7 +1458,6 @@ impl Daemon {
             state.labels = self.runs.labels().to_vec();
             state.active_runs = Some(u32::try_from(self.runs.active_runs()).unwrap_or(u32::MAX));
             state.power_supported = Some(self.controller.supported());
-            state.sealing_public_key = Some(self.state.sealing_public_key_hex());
             if self.runs.is_enabled() {
                 state.run_capabilities = vec![
                     "cwd".to_string(),
@@ -1570,26 +1657,59 @@ impl Daemon {
     }
 
     fn pair_start(&self, body: &str) -> Answer {
-        let document: PairRequest = self.document(body)?;
-        if document.schema != PAIR_REQUEST_SCHEMA {
-            return Err(schema_mismatch(PAIR_REQUEST_SCHEMA, &document.schema));
+        #[derive(serde::Deserialize)]
+        struct PairSchema {
+            schema: String,
         }
+        let header: PairSchema = self.document(body)?;
         let now_ms = self.clock.now_unix_ms();
-        let (response, code) = self
-            .pairing
-            .start(&document.client_name, &document.public_key, now_ms)
-            .map_err(|error| match error {
-                PairStartError::InvalidInput(msg) => (400, failure("bad_request", msg)),
-                PairStartError::TooManyPending => (
-                    409,
-                    failure("too_many_pending", "too many pending pairing requests"),
-                ),
-                PairStartError::Internal(msg) => (500, failure("internal", msg)),
-            })?;
+        match header.schema.as_str() {
+            PAIR_COMMIT_SCHEMA => {
+                let document: PairCommit = self.document(body)?;
+                let response = self
+                    .pairing
+                    .commit(&document.client_name, &document.commitment, now_ms)
+                    .map_err(pair_start_refusal)?;
+                Ok((202, encode(&response)?))
+            }
+            PAIR_REQUEST_SCHEMA if !self.refuse_legacy_pairing => {
+                let document: PairRequest = self.document(body)?;
+                let (response, code) = self
+                    .pairing
+                    .start(&document.client_name, &document.public_key, now_ms)
+                    .map_err(pair_start_refusal)?;
+                self.notify_pair(
+                    &response.request_id,
+                    document.client_name.trim().to_owned(),
+                    code,
+                );
+                Ok((202, encode(&response)?))
+            }
+            PAIR_REQUEST_SCHEMA => Err((
+                403,
+                failure("legacy_pairing_disabled", "use commit-reveal pairing (v2)"),
+            )),
+            actual => Err(schema_mismatch(PAIR_COMMIT_SCHEMA, actual)),
+        }
+    }
 
+    fn pair_reveal(&self, request_id: &str, body: &str) -> Answer {
+        let document: PairReveal = self.document(body)?;
+        if document.schema != PAIR_REVEAL_SCHEMA {
+            return Err(schema_mismatch(PAIR_REVEAL_SCHEMA, &document.schema));
+        }
+        let (client_name, code) = self
+            .pairing
+            .reveal(request_id, &document.public_key, self.clock.now_unix_ms())
+            .map_err(decision_refusal)?;
+        self.notify_pair(request_id, client_name, code);
+        self.pair_status(request_id)
+    }
+
+    fn notify_pair(&self, request_id: &str, client_name: String, code: String) {
         let notice = PairNotification {
-            request_id: response.request_id.clone(),
-            client_name: document.client_name.trim().to_string(),
+            request_id: request_id.to_owned(),
+            client_name,
             code,
         };
         let pairing = Arc::clone(&self.pairing);
@@ -1611,8 +1731,6 @@ impl Daemon {
             }
         });
         self.notifier.notify(notice, callback);
-
-        Ok((202, encode(&response)?))
     }
 
     fn pair_status(&self, request_id: &str) -> Answer {
@@ -1856,8 +1974,8 @@ fn handle_binary_upload(
     auth: &AuthContext,
     head: &RequestHead,
     stream: &mut TcpStream,
-    peer: SocketAddr,
-    surface: Surface,
+    (peer, surface): (SocketAddr, Surface),
+    response_mac: &mut Option<auth::ResponseMac>,
 ) -> Answer {
     let sha256 = find_header(&head.headers, source_upload::SHA256_HEADER)
         .filter(|digest| auth::decode(digest, 32).is_some())
@@ -1869,14 +1987,15 @@ fn handle_binary_upload(
         })?;
     // Check the MAC and consume the nonce before streaming. The receiver
     // verifies the signed digest against the body before applying anything.
-    let _caller = auth.authorize_caller_digest(
+    auth.authorize_caller_digest(
         &head.method,
         &head.url,
         &head.headers,
         sha256,
         Some(peer),
         surface,
-    )?;
+    )?
+    .authenticate_response(response_mac);
     let deadline = Instant::now() + SOURCE_UPLOAD_READ_TIMEOUT;
     let mut body = RequestBody::new(stream, head, deadline);
     let response = runs
@@ -1904,18 +2023,40 @@ fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Re
 }
 
 fn write_json_response(stream: &mut impl Write, status: u16, body: &str) {
-    let response = json_response(status, body);
+    write_authenticated_json(stream, status, body, None);
+}
+
+fn write_authenticated_json(
+    stream: &mut impl Write,
+    status: u16,
+    body: &str,
+    mac: Option<&auth::ResponseMac>,
+) {
+    let response = authenticated_json_response(status, body, mac);
     if let Err(error) = stream.write_all(response.as_bytes()) {
         eprintln!("barged: cannot answer the client: {error}");
     }
 }
 
-fn json_response(status: u16, body: &str) -> String {
+fn authenticated_json_response(status: u16, body: &str, mac: Option<&auth::ResponseMac>) -> String {
+    let signature = response_signature_header(mac, status, "json/15", body.as_bytes());
     format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{RUN_KEEPALIVE_HEADER}: 15\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{RUN_KEEPALIVE_HEADER}: 15\r\n{signature}Connection: close\r\n\r\n{body}",
         reason(status),
         body.len()
     )
+}
+
+fn response_signature_header(
+    mac: Option<&auth::ResponseMac>,
+    status: u16,
+    kind: &str,
+    body: &[u8],
+) -> String {
+    mac.and_then(|mac| mac.sign(status, kind, body))
+        .map_or_else(String::new, |tag| {
+            format!("{}: {tag}\r\n", auth::RESPONSE_SIGNATURE)
+        })
 }
 
 fn run_refusal(error: RunError) -> Refusal {
@@ -1940,9 +2081,11 @@ fn stream_run_response(
     runs: Arc<RunManager>,
     request_id: String,
     attach: StreamAttach,
+    response_mac: Option<auth::ResponseMac>,
 ) {
     let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let signature = response_signature_header(response_mac.as_ref(), 200, "run-stream", b"");
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n{signature}Connection: close\r\n\r\n");
     if stream.write_all(header.as_bytes()).is_err() {
         if let StreamAttach::Live(guard) = attach {
             guard.handle().disconnect();
@@ -1965,7 +2108,7 @@ fn stream_run_response(
                                 data_base64: base64::encode(chunk),
                             },
                         );
-                        if !write_stream_event(&mut stream, &event) {
+                        if !write_stream_event(&mut stream, &event, response_mac.as_ref()) {
                             return;
                         }
                         seq += 1;
@@ -1977,7 +2120,7 @@ fn stream_run_response(
                 result.finished_ms,
                 RunStreamEventKind::Finished { result },
             );
-            if write_stream_event(&mut stream, &finished) {
+            if write_stream_event(&mut stream, &finished, response_mac.as_ref()) {
                 let _ = stream.write_all(b"0\r\n\r\n");
                 let _ = stream.flush();
             }
@@ -1992,7 +2135,7 @@ fn stream_run_response(
                 for mut event in events {
                     seq += 1;
                     event.seq = seq;
-                    if !write_stream_event(&mut stream, &event) {
+                    if !write_stream_event(&mut stream, &event, response_mac.as_ref()) {
                         if !handle.is_finished() {
                             handle.disconnect();
                         }
@@ -2015,7 +2158,7 @@ fn stream_run_response(
                             stage: barge::run::RunStage::Syncing,
                         },
                     );
-                    if !write_stream_event(&mut stream, &keepalive) {
+                    if !write_stream_event(&mut stream, &keepalive, response_mac.as_ref()) {
                         handle.disconnect();
                         return;
                     }
@@ -2031,10 +2174,16 @@ fn stream_run_response(
 }
 
 /// Sends a retained output as a fixed-length body, with its recorded digest.
-fn stream_output_response(mut stream: TcpStream, output: RetainedOutput) {
+fn stream_output_response(
+    mut stream: TcpStream,
+    output: RetainedOutput,
+    mac: Option<auth::ResponseMac>,
+) {
     let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
+    let metadata = format!("{}\n{}", output.bytes, output.sha256);
+    let signature = response_signature_header(mac.as_ref(), 200, "run-output", metadata.as_bytes());
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{RUN_OUTPUT_SHA256_HEADER}: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{RUN_OUTPUT_SHA256_HEADER}: {}\r\n{signature}Connection: close\r\n\r\n",
         output.bytes, output.sha256
     );
     if stream.write_all(head.as_bytes()).is_err() {
@@ -2045,10 +2194,18 @@ fn stream_output_response(mut stream: TcpStream, output: RetainedOutput) {
     let _ = stream.flush();
 }
 
-fn write_stream_event(stream: &mut TcpStream, event: &RunStreamEvent) -> bool {
+fn write_stream_event(
+    stream: &mut TcpStream,
+    event: &RunStreamEvent,
+    mac: Option<&auth::ResponseMac>,
+) -> bool {
     let Ok(mut line) = serde_json::to_string(event) else {
         return false;
     };
+    if let Some(tag) = mac.and_then(|mac| mac.sign(200, "run-event", line.as_bytes())) {
+        line.pop(); // The serialized event is a JSON object.
+        line.push_str(&format!(r#","response_mac":"{tag}"}}"#));
+    }
     line.push('\n');
     let chunk = format!("{:x}\r\n{line}\r\n", line.len());
     stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
@@ -2069,8 +2226,30 @@ fn peer_disconnected(stream: &TcpStream) -> bool {
     disconnected
 }
 
+fn pair_start_refusal(error: PairStartError) -> Refusal {
+    match error {
+        PairStartError::InvalidInput(msg) => (400, failure("bad_request", msg)),
+        PairStartError::TooManyPending => (
+            409,
+            failure("too_many_pending", "too many pending pairing requests"),
+        ),
+        PairStartError::Internal(msg) => (500, failure("internal", msg)),
+    }
+}
+
 fn decision_refusal(error: PairDecisionError) -> Refusal {
     match error {
+        PairDecisionError::AwaitingReveal => (
+            409,
+            failure("awaiting_reveal", "client has not revealed its pairing key"),
+        ),
+        PairDecisionError::InvalidReveal => (
+            400,
+            failure(
+                "invalid_reveal",
+                "pairing key reveal does not match a pending commitment",
+            ),
+        ),
         PairDecisionError::NotFound => (404, failure("not_found", "unknown pairing request")),
         PairDecisionError::AlreadyDecided(PairStatus::Approved) => (
             409,
@@ -2600,8 +2779,13 @@ mod tests {
             .presence_hold(r#"{"ttl_s":30,"reason":"game"}"#, &first)
             .unwrap();
         let read = || -> serde_json::Value {
-            serde_json::from_str(&daemon.state_answer(true, false, false, false).unwrap().1)
-                .unwrap()
+            serde_json::from_str(
+                &daemon
+                    .state_answer(true, false, false, false, false, None)
+                    .unwrap()
+                    .1,
+            )
+            .unwrap()
         };
         let state = read();
         assert_eq!(state["load"]["user_active"], true);
@@ -2863,6 +3047,87 @@ mod tests {
             refusal.1.contains("is not on the allowlist"),
             "{}",
             refusal.1
+        );
+    }
+
+    #[test]
+    fn v2_pairing_checks_the_reveal_before_approval_and_can_disable_v1() {
+        use barge_machine::{KeyPair, PairResponse, PairRole, PAIR_COMMIT_RESPONSE_SCHEMA};
+
+        let temp = barge::testing::TempDir::new("barged-pair-commit").unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let mut config = lan_config(&temp);
+        assert!(!config.refuse_legacy_pairing);
+        config.refuse_legacy_pairing = true;
+        let daemon = Daemon::new(&config, controller, Arc::new(FixedLookup(None)), clock).unwrap();
+        let post = |path: &str, body: String| {
+            daemon.route(
+                &Request {
+                    method: "POST".to_owned(),
+                    url: path.to_owned(),
+                    headers: Vec::new(),
+                    body,
+                },
+                None,
+                Surface::Lan,
+            )
+        };
+        let client = KeyPair::generate().unwrap();
+        let (_, refusal) = post(
+            "/v1/pair",
+            encode(&PairRequest::new("client", client.public_key_hex())).unwrap(),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("legacy_pairing_disabled"));
+        let commit = PairCommit {
+            schema: PAIR_COMMIT_SCHEMA.to_owned(),
+            client_name: "client".to_owned(),
+            commitment: barge_machine::pairing_commitment(&client.public_key_bytes()),
+        };
+        let (status, body) = post("/v1/pair", encode(&commit).unwrap()).unwrap();
+        assert_eq!(status, 202);
+        let started: PairResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(started.schema, PAIR_COMMIT_RESPONSE_SCHEMA);
+        let id = &started.request_id;
+        let reveal = |public_key| {
+            post(
+                &format!("/v1/pair/{id}/reveal"),
+                encode(&PairReveal {
+                    schema: PAIR_REVEAL_SCHEMA.to_owned(),
+                    public_key,
+                })
+                .unwrap(),
+            )
+        };
+        assert!(daemon
+            .pairing
+            .pending(daemon.clock.now_unix_ms())
+            .is_empty());
+        let (status, _) = reveal(KeyPair::generate().unwrap().public_key_hex()).unwrap_err();
+        assert_eq!(status, 400);
+        let (status, body) = daemon.pair_approve(id, "").unwrap_err();
+        assert_eq!(status, 409);
+        assert!(body.contains("awaiting_reveal"));
+
+        reveal(client.public_key_hex()).unwrap();
+        let key = barge_machine::parse_public_key(&started.public_key).unwrap();
+        let derived = client.derive_v2(&key, PairRole::Client).unwrap();
+        let pending = daemon.pairing.pending(daemon.clock.now_unix_ms());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].code, derived.code());
+        let paired = daemon
+            .pairing
+            .approve(id, daemon.state_store(), daemon.clock.now_unix_ms())
+            .unwrap();
+        let stored = daemon
+            .state_store()
+            .find_client(&paired.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.key_bytes().as_deref(),
+            Some(derived.key().as_slice())
         );
     }
 

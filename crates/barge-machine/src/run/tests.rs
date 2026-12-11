@@ -2356,7 +2356,60 @@ fn initiator_relay_handler_enforces_host_and_phase_policy_seals_and_audits_witho
 }
 
 #[test]
-fn older_daemon_without_submodules_supported_is_refused_before_sync() {
+fn run_validates_daemon_identity_and_capabilities_before_sync() {
+    for (pinned, signed, sealing_key, reason, stage) in [
+        (true, true, "11", "submodule support", RunStage::Syncing),
+        (
+            true,
+            true,
+            "22",
+            "sealing key differs",
+            RunStage::Connecting,
+        ),
+        (
+            true,
+            false,
+            "22",
+            "missing or invalid daemon response authentication",
+            RunStage::Connecting,
+        ),
+        (
+            false,
+            false,
+            "22",
+            "remote runs require a paired daemon with signed responses",
+            RunStage::Connecting,
+        ),
+    ] {
+        check_run_refusal_before_sync(pinned, signed, sealing_key, reason, stage);
+    }
+}
+
+fn fixture_mac(request: &str) -> auth::ResponseMac {
+    #[allow(clippy::unwrap_used)]
+    let signature = request
+        .lines()
+        .find_map(|line| line.strip_prefix("x-barge-signature: "))
+        .unwrap();
+    auth::ResponseMac::new(&[7; 32], signature)
+}
+
+fn signed_json_response(request: &str, status: u16, body: &str) -> String {
+    #[allow(clippy::unwrap_used)]
+    let tag = fixture_mac(request)
+        .sign(status, "json", body.as_bytes())
+        .unwrap();
+    format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{}: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", auth::RESPONSE_SIGNATURE, body.len())
+}
+
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn check_run_refusal_before_sync(
+    pinned: bool,
+    signed: bool,
+    sealing_key: &'static str,
+    expected_reason: &str,
+    expected_stage: RunStage,
+) {
     use crate::{Machine, Registry};
     use barge::run::{RunVersion, SubmoduleMode};
     use std::net::TcpListener;
@@ -2391,12 +2444,16 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
                         .unwrap_or("")
                         .to_owned();
                     paths_srv.lock().unwrap().push(first_line);
-                    let body = r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-old","mode":"managed"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    let body = serde_json::json!({
+                        "schema": "barge.machine-state/2", "power": "awake", "observed_at_unix_ms": 42,
+                        "machine_id": "mid-old", "mode": "managed",
+                        "sealing_public_key": sealing_key.repeat(32),
+                    }).to_string();
+                    let resp = if signed {
+                        signed_json_response(&String::from_utf8_lossy(&req), 200, &body)
+                    } else {
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    };
                     let _ = stream.write_all(resp.as_bytes());
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2415,8 +2472,8 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
         Arc::new(barge::SystemClock::new()),
     )
     .unwrap();
-    Registry::open(&account)
-        .unwrap()
+    let registry = Registry::open(&account).unwrap();
+    registry
         .add(
             Machine::new_without_mac("pc", "127.0.0.1")
                 .unwrap()
@@ -2424,6 +2481,17 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
                 .unwrap(),
         )
         .unwrap();
+    registry.pair_client("pc", "fixture", &[7; 32]).unwrap();
+    if pinned {
+        let mut state = crate::State::new(PowerState::Awake, 42).with_machine_id("mid-old");
+        state.authenticated_key = Some(auth::key_fingerprint(&[7; 32]));
+        state.sealing_public_key = Some("11".repeat(32));
+        crate::backfill(&registry, "pc", &state).unwrap();
+    }
+    std::fs::write(
+        account.join("secrets.json"),
+        r#"{"secrets":{"probe":{"source":{"command":["/bin/echo","named-secret-fixture"]},"machines":["pc"],"phases":["command"],"present":{"env":"PROBE_SECRET"}}}}"#,
+    ).unwrap();
     std::fs::write(
         account.join("run-targets.json"),
         r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,
@@ -2456,7 +2524,7 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
         owner: RunOwner::Checkout(tmp.path().to_owned()),
         outputs: Vec::new(),
         outputs_max_bytes: None,
-        secrets: Vec::new(),
+        secrets: vec!["probe".to_owned()],
         submodules: Some(SubmoduleMode::Checkout),
     };
     let Resolution::Remote { lease, .. } = barge.run_resolve(&request, None, &mut |_| {}).unwrap()
@@ -2471,15 +2539,15 @@ fn older_daemon_without_submodules_supported_is_refused_before_sync() {
         matches!(
             result.outcome,
             RunOutcome::Infrastructure {
-                stage: RunStage::Syncing,
+                stage,
                 ref reason,
-            } if reason.contains("submodule support")
+            } if stage == expected_stage && reason.contains(expected_reason)
         ),
-        "expected older daemon refusal at syncing, got {result:?}"
+        "expected refusal before syncing, got {result:?}"
     );
     let seen = paths.lock().unwrap();
     assert!(
-        !seen.iter().any(|line| line.contains("/v1/runs/start")),
+        !seen.is_empty() && seen.iter().all(|line| line.starts_with("GET /v1/state?")),
         "{seen:?}"
     );
 }
@@ -2600,11 +2668,7 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
                                 state["run_capabilities"] = serde_json::json!(capabilities);
                             }
                             let body = state.to_string();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
+                            let resp = signed_json_response(&head, 200, &body);
                             let _ = stream.write_all(resp.as_bytes());
                         } else if req_line.starts_with("POST /v1/runs/have") {
                             synced_srv.store(true, Ordering::Relaxed);
@@ -2613,11 +2677,7 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
                                 vec![BASE.to_owned()],
                             ))
                             .unwrap();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
+                            let resp = signed_json_response(&head, 200, &body);
                             let _ = stream.write_all(resp.as_bytes());
                         } else if req_line.starts_with("POST /v1/runs/start") {
                             *start_json_srv.lock().unwrap() = Some(body_str.clone());
@@ -2627,11 +2687,7 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
                                 &start_req.request_id,
                             ))
                             .unwrap();
-                            let resp = format!(
-                                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
+                            let resp = signed_json_response(&head, 202, &body);
                             let _ = stream.write_all(resp.as_bytes());
                         } else if req_line.starts_with("GET /v1/runs/")
                             && req_line.contains("/stream")
@@ -2678,10 +2734,13 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
                                     result: Box::new(res),
                                 },
                             );
-                            let _ = stream.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n",
-                            );
-                            let _ = writeln!(stream, "{}", serde_json::to_string(&ev).unwrap());
+                            let mac = fixture_mac(&head);
+                            let tag = mac.sign(200, "run-stream", b"").unwrap();
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n{}: {tag}\r\nConnection: close\r\n\r\n", auth::RESPONSE_SIGNATURE);
+                            let mut body = serde_json::to_string(&ev).unwrap();
+                            let tag = mac.sign(200, "run-event", body.as_bytes()).unwrap();
+                            body.pop();
+                            let _ = writeln!(stream, r#"{body},"response_mac":"{tag}"}}"#);
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2699,8 +2758,8 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
             Arc::new(barge::SystemClock::new()),
         )
         .unwrap();
-        Registry::open(&account)
-            .unwrap()
+        let registry = Registry::open(&account).unwrap();
+        registry
             .add(
                 Machine::new_without_mac("pc", "127.0.0.1")
                     .unwrap()
@@ -2710,6 +2769,7 @@ fn cold_wake_start_checks_run_capabilities_before_sending_the_request() {
                     .unwrap(),
             )
             .unwrap();
+        registry.pair_client("pc", "fixture", &[7; 32]).unwrap();
         std::fs::write(
             account.join("run-targets.json"),
             r#"{"remote":[{"machine":"pc","platform":"linux-x86_64","max":1}]}"#,

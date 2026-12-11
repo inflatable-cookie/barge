@@ -71,36 +71,38 @@ impl RemoteStateProbe for DaemonStateProbe {
         let Ok(record) = registry.get(machine) else {
             return RemoteLiveState::Unknown;
         };
-        let credentials = registry.credentials(record.name()).ok().flatten();
+        let Ok(credentials) = registry.credentials(record.name()) else {
+            return RemoteLiveState::Unknown;
+        };
         let link = MachineLink::for_machine(&record, credentials);
-        match link.run(DaemonClient::state_with_runs) {
-            Ok(reached) => match reached.value.power {
-                PowerState::Awake => RemoteLiveState::Awake {
-                    labels: reached
-                        .value
-                        .mode
-                        .map_or_else(Vec::new, |_| reached.value.labels),
-                    run_capabilities: reached
-                        .value
-                        .mode
-                        .map_or_else(Vec::new, |_| reached.value.run_capabilities),
-                    run_images: reached.value.run_images,
-                    load: reached.value.load.map(|load| RemoteLoad {
-                        mem_available_bytes: load.mem_available_bytes,
-                        mem_total_bytes: load.mem_total_bytes,
-                        mem_pressure: load.mem_pressure,
-                        pressure_level: None,
-                        load_per_core: load.load_per_core,
-                        user_active: load.user_active,
-                        user_active_source: load.user_active_source,
-                        presence_source: load.presence_source,
-                    }),
-                },
-                PowerState::Asleep => RemoteLiveState::Asleep,
-                PowerState::Unknown => RemoteLiveState::Unknown,
+        let state = match link.run(DaemonClient::state_with_runs) {
+            Ok(reached) => reached.value,
+            Err(error) if error.kind() == ErrorKind::Unreachable => return RemoteLiveState::Asleep,
+            Err(_) => return RemoteLiveState::Unknown,
+        };
+        if !crate::backfill(&registry, record.name(), &state)
+            .is_ok_and(|saved| saved.id_mismatch.is_none())
+        {
+            return RemoteLiveState::Unknown;
+        }
+        match state.power {
+            PowerState::Awake => RemoteLiveState::Awake {
+                labels: state.mode.map_or_else(Vec::new, |_| state.labels),
+                run_capabilities: state.mode.map_or_else(Vec::new, |_| state.run_capabilities),
+                run_images: state.run_images,
+                load: state.load.map(|load| RemoteLoad {
+                    mem_available_bytes: load.mem_available_bytes,
+                    mem_total_bytes: load.mem_total_bytes,
+                    mem_pressure: load.mem_pressure,
+                    pressure_level: None,
+                    load_per_core: load.load_per_core,
+                    user_active: load.user_active,
+                    user_active_source: load.user_active_source,
+                    presence_source: load.presence_source,
+                }),
             },
-            Err(error) if error.kind() == ErrorKind::Unreachable => RemoteLiveState::Asleep,
-            Err(_) => RemoteLiveState::Unknown,
+            PowerState::Asleep => RemoteLiveState::Asleep,
+            PowerState::Unknown => RemoteLiveState::Unknown,
         }
     }
 }
@@ -241,20 +243,30 @@ fn run(
         return Ok(early_result(result, RunOutcome::Cancelled));
     }
 
-    let (machine, link) = match Registry::open_read_only(lease.state_dir())
-        .and_then(|registry| machine_link(&registry, lease.machine()))
-    {
-        Ok(target) => target,
-        Err(error) => return Ok(before_start(result, RunStage::Connecting, error, cancelled)),
-    };
+    let (registry, machine, link) =
+        match Registry::open_read_only(lease.state_dir()).and_then(|registry| {
+            let (machine, link) = machine_link(&registry, lease.machine())?;
+            Ok((registry, machine, link))
+        }) {
+            Ok(target) => target,
+            Err(error) => return Ok(before_start(result, RunStage::Connecting, error, cancelled)),
+        };
     let connection = match connect(
         machine.name(),
         || {
             link.run(|client| {
-                client.state_with_runs().and_then(|state| {
-                    let power = state.power;
-                    Ok((power, (client.clone(), RemoteIdentity::from_state(state)?)))
-                })
+                let state = client.state_with_runs()?;
+                if !state.is_authenticated() {
+                    return Err(Error::refused(
+                        "remote runs require a paired daemon with signed responses. Upgrade barged and pair",
+                    ));
+                }
+                let saved = crate::backfill(&registry, machine.name(), &state)?;
+                if saved.id_mismatch.is_some() {
+                    return Err(Error::refused("daemon machine ID differs from the registered machine"));
+                }
+                let client = client.clone().with_machine_identity(&saved.machine);
+                Ok((state.power, (client, RemoteIdentity::from_state(state)?)))
             })
             .map(|reached| reached.value)
         },
