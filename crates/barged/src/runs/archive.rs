@@ -115,11 +115,10 @@ fn unpack_archive(tar: &mut (impl Read + Seek), dest: &Path) -> Result<()> {
                 } else {
                     0o644
                 };
-                fs::set_permissions(&path, fs::Permissions::from_mode(file_mode)).map_err(
-                    |error| {
+                file.set_permissions(fs::Permissions::from_mode(file_mode))
+                    .map_err(|error| {
                         Error::new(format!("cannot set permissions on {}: {error}", entry.path))
-                    },
-                )?;
+                    })?;
             }
             EntryKind::Symlink => {
                 let (name, parent_parts) = entry

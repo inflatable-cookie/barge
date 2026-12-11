@@ -414,6 +414,14 @@ and the legacy JSON upload and compressed archive upload each cap the combined
 source and patch at 47 MiB on the client. The daemon stages the expanded tar
 on the run volume and limits expansion to the free space above the volume floor.
 
+Before each Syncing stage uses Git in a slot, `barged` removes the previous
+checkout without following links and builds a fresh work tree and `.git` from
+the daemon's mirror. The host uses the newly generated Git configuration,
+disables hooks and fsmonitor, ignores system and global Git configuration, and
+allows only the local mirror transport for checkout. Run phases can use Git
+metadata within that run. Untracked files and nested repositories are cleared
+with the checkout. The repo and slot caches persist across syncs.
+
 For archive runs, `barged` validates paths and symlinks before extracting the
 tree. It applies any patch and checks the resulting tree ID. Repositories
 using `export-ignore` or `export-subst` in `.gitattributes` can fail that
@@ -643,8 +651,9 @@ steps run no build scripts.
 Legacy Rust runs use `rustup` in `~/.cargo/bin`. The daemon supplies
 `CARGO_TARGET_DIR`, its legacy temporary directory, and
 `CARGO_NET_GIT_FETCH_WITH_CLI` when Git URL rewriting is enabled. The
-[legacy Podman mounts](machines.md#remote-runs) provide the shared Cargo home
-and host toolchains when an image is configured.
+[legacy Podman mounts](machines.md#remote-runs) provide a writable shared Cargo
+cache and read-only host toolchains and Cargo configuration when an image is
+configured. Operators install and update toolchains on the host.
 
 Version 1 progresses through `Connecting`, `Waking`, `Syncing`, `Toolchain`,
 and `Running`. The former `runs.git_credentials` fetch-phase config has been

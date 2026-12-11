@@ -273,7 +273,7 @@ tmpfiles, sudoers) still need the owner's password.
 
 ##### Keeping toolchains and paths right
 
-- **Toolchains.** Version 2 runs mount the service account's rustup read-only,
+- **Toolchains.** Container runs on this setup mount the service account's rustup read-only,
   so a run whose `rust-toolchain.toml` names a toolchain that isn't installed
   falls back to the Mac at Preparing. Keep every pinned toolchain installed
   with a daily user timer under `barge` that runs `rustup update stable` and
@@ -613,21 +613,10 @@ values for those archives.
 "image": "localhost/barge-run:custom"
 ```
 
-The base image leaves Rust installation to the operator. For v1,
-`barged` bind-mounts the host user's
-`~/.rustup` read-write and mounts one volume-wide shared Barge-managed Cargo
-home (`barged/cargo-home/shared` on `runs.volume`) read-write at `~/.cargo`,
-pre-creating and bind-mounting host `~/.cargo`'s cache directories (`registry`,
-`git`), cache lock files (`.package-cache`, `.package-cache-mutate`,
-`.global-cache`), and other enumerated non-credential entries (`bin`,
-`config.toml`, `config`, etc.) on top (failing closed if `~/.cargo` cannot be
-read). That keeps toolchains, Cargo configuration, warm caches, shared
-`.package-cache` lock inodes (across both concurrent container slots and host
-Cargo), and newly created top-level Cargo files shared across runs while
-keeping the host `~/.cargo` directory and all `credentials*` files (including
-atomic replacements or new credential-name variants created during a run)
-completely outside the container's mount namespace. For v2, the daemon mounts the
-[generic places](knowledge/runs.md#version-2-places-and-phases) and the operator's
+The base image leaves Rust installation to the operator. The
+[v1 mount contract](knowledge/machines.md#remote-runs) provides read-only host
+toolchains and Cargo configuration, plus writable Cargo caches. For v2, the
+daemon mounts the [generic places](knowledge/runs.md#version-2-places-and-phases) and the operator's
 `runs.mounts` at their host paths. Mount frequently updated host tools read-only
 so you can update them on the host without rebuilding the image. For example,
 with the Bazzite `barge` account:
@@ -649,9 +638,8 @@ volume's Barge base (its mount joined with `root_dir`), or `/`. The base itself,
 paths inside it, and its ancestors are refused; sibling paths under the same
 volume mount are allowed. Mounts default to read-only and apply to every v2
 container phase; host runs ignore them. A missing path fails the run. Preinstall
-pinned toolchains for read-only mounts. A writable rustup mount lets runs install
-toolchains, but concurrent runs share that state. Mount only paths whose
-contents may be exposed to run commands.
+pinned toolchains for read-only mounts. Mount only paths whose contents may be
+exposed to run commands.
 
 `barged` passes `--security-opt=label=disable` so enforcing SELinux hosts such
 as Bazzite can access these bind mounts without relabeling host files, and
@@ -673,10 +661,10 @@ order to map user IDs, so the packaged unit keeps every sandbox setting
 environment so `systemd-run` can reach it. If remote runs cannot start, check
 that `systemctl --user show-environment` lists `XDG_RUNTIME_DIR`.
 
-Grant the daemon write access to the run volume and Barge's state. Legacy
-Rust runs also need writable `~/.cargo` and `~/.rustup`. When enabling
-`runs.enabled`, add a user drop-in for the paths your runs need. A leading
-`-` skips a path that does not exist on the machine:
+Grant the daemon write access to the run volume and Barge's state. The daemon
+also writes to `~/.cargo` to set up shared caches and locks for v1 containers.
+When enabling `runs.enabled`, add a user drop-in for the paths your runs need.
+A leading `-` skips a path that does not exist on the machine.
 
 ```sh
 mkdir -p ~/.config/systemd/user/barged.service.d
@@ -684,17 +672,18 @@ cat > ~/.config/systemd/user/barged.service.d/runs.conf <<'EOF'
 [Service]
 # A leading "-" skips a path that does not exist on this machine.
 # ~/.local/state/barge is the Barge state directory when barge_state_dir is unset.
-ReadWritePaths=-%h/.cargo -%h/.rustup -%h/.local/state/barge -/path/to/barge-volume
+ReadWritePaths=-%h/.cargo -%h/.local/state/barge -/path/to/barge-volume
 EOF
 systemctl --user daemon-reload
 systemctl --user restart barged
 ```
 
 Replace `/path/to/barge-volume` with the mount point of the volume named in
-`runs.volume`. To update a base-only image, rebuild the base. For a customized
-image, rebuild the base first and then rebuild the custom layer so its `FROM`
-uses the new base. On managed Linux, run both builds as `barge` and restart the
-service through that account:
+`runs.volume`. Native runs that install Rust toolchains also need write access
+to the relevant Rustup directory. To update a base-only image, rebuild the
+base. For a customized image, rebuild the base first and then rebuild the
+custom layer so its `FROM` uses the new base. On managed Linux, run both builds
+as `barge` and restart the service through that account:
 
 ```sh
 sudo -Hu barge env XDG_RUNTIME_DIR="/run/user/$(id -u barge)" \
