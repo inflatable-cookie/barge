@@ -904,7 +904,9 @@ fn check_lan_pairing(harness: &mut Harness) {
     let client1 = DaemonClient::at(format!("http://{}", harness.address))
         .with_client_key(&cid1, derived1.key().to_vec());
     let state = client1.state().unwrap();
+    assert!(state.is_authenticated());
     assert_eq!(state.machine_id, harness.machine_id);
+    assert_eq!(state.lan_endpoint, Some(harness.address));
     assert_eq!(state.mac.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
     assert_eq!(state.broadcast, Some(Ipv4Addr::new(192, 0, 2, 255)));
 

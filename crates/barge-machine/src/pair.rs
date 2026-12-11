@@ -1,10 +1,8 @@
-//! Ephemeral X25519 + HKDF-SHA256 pairing key exchange and six-digit code.
+//! Ephemeral X25519 + HKDF-SHA256 pairing, with commit-reveal in v2.
 //!
-//! Both sides generate an ephemeral X25519 keypair, compute the raw shared
-//! secret, derive the 256-bit HMAC key with HKDF-SHA256 using
-//! `salt = client_pub || daemon_pub` and `info = "barge-pair-v1"`, and derive
-//! the 6-digit verification code from `SHA-256("barge-pair-code-v1\0" ||
-//! client_pub || daemon_pub)`.
+//! Both versions derive a shared key and a verification code from the two
+//! ephemeral public keys. V2 uses separate domains and commits the client key
+//! before the daemon reveals its key.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -17,6 +15,15 @@ use crate::{auth, Error, ErrorKind, Result};
 
 const HKDF_INFO: &[u8] = b"barge-pair-v1";
 const CODE_PREFIX: &[u8] = b"barge-pair-code-v1\0";
+const COMMIT_PREFIX: &[u8] = b"barge-pair-commit-v2\0";
+
+/// Commit to an ephemeral client key before receiving the daemon public key.
+pub fn pairing_commitment(client_public: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(COMMIT_PREFIX);
+    hasher.update(client_public);
+    auth::hex(&hasher.finalize())
+}
 
 /// Which side of the pairing exchange holds the local secret key, so both
 /// sides place `client_public || daemon_public` in the same order.
@@ -92,11 +99,22 @@ impl KeyPair {
     /// Derive the shared 256-bit HMAC key and 6-digit verification code with
     /// the peer's 32-byte X25519 public key.
     pub fn derive(&self, peer_public: &[u8; 32], role: PairRole) -> Result<DerivedPairing> {
-        let peer = PublicKey::from(*peer_public);
-        let shared = self.secret.diffie_hellman(&peer);
-        if !shared.was_contributory() {
-            return Err(Error::refused("invalid X25519 public key"));
-        }
+        self.derive_pairing(peer_public, role, HKDF_INFO, CODE_PREFIX)
+    }
+
+    /// Derive the v2 pairing key and code, in domains distinct from v1.
+    pub fn derive_v2(&self, peer_public: &[u8; 32], role: PairRole) -> Result<DerivedPairing> {
+        self.derive_pairing(peer_public, role, b"barge-pair-v2", b"barge-pair-code-v2\0")
+    }
+
+    fn derive_pairing(
+        &self,
+        peer_public: &[u8; 32],
+        role: PairRole,
+        info: &[u8],
+        code_prefix: &[u8],
+    ) -> Result<DerivedPairing> {
+        let shared = self.diffie_hellman(peer_public)?;
         let own = self.public.to_bytes();
         let (client_pub, daemon_pub) = match role {
             PairRole::Client => (&own, peer_public),
@@ -107,12 +125,12 @@ impl KeyPair {
         salt[..32].copy_from_slice(client_pub);
         salt[32..].copy_from_slice(daemon_pub);
 
-        let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+        let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_ref());
         let mut key = [0_u8; 32];
-        hk.expand(HKDF_INFO, &mut key)
+        hk.expand(info, &mut key)
             .map_err(|_| Error::new(ErrorKind::Io, "HKDF expansion failed"))?;
 
-        let code = verification_code(client_pub, daemon_pub);
+        let code = code_with_prefix(client_pub, daemon_pub, code_prefix);
         Ok(DerivedPairing { key, code })
     }
 }
@@ -155,8 +173,12 @@ pub fn parse_public_key(hex: &str) -> Result<[u8; 32]> {
 
 /// Compute the 6-digit verification code from `(client_pub, daemon_pub)`.
 pub fn verification_code(client_pub: &[u8; 32], daemon_pub: &[u8; 32]) -> String {
+    code_with_prefix(client_pub, daemon_pub, CODE_PREFIX)
+}
+
+fn code_with_prefix(client_pub: &[u8; 32], daemon_pub: &[u8; 32], prefix: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(CODE_PREFIX);
+    hasher.update(prefix);
     hasher.update(client_pub);
     hasher.update(daemon_pub);
     let digest = hasher.finalize();
@@ -256,5 +278,22 @@ mod tests {
             "18d60e9b82dc130c6972596a7b47f3c1381520faa8704ded8429c85231323ea8"
         );
         assert_eq!(from_client.code(), "340092");
+
+        let from_client = client
+            .derive_v2(&daemon.public_key_bytes(), PairRole::Client)
+            .unwrap();
+        let from_daemon = daemon
+            .derive_v2(&client.public_key_bytes(), PairRole::Daemon)
+            .unwrap();
+        assert_eq!(from_client, from_daemon);
+        assert_eq!(
+            pairing_commitment(&client.public_key_bytes()),
+            "3aea9664b1e19c32e2b34574162cbbdaa2b0c5bc5e280bf55bf627acd9e04563"
+        );
+        assert_eq!(
+            auth::hex(from_client.key()),
+            "a405a97d11abae39d350ef5611bf08e9b9607f5ec4725cb8f16712852b87bc70"
+        );
+        assert_eq!(from_client.code(), "249111");
     }
 }

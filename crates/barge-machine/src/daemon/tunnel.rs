@@ -39,7 +39,12 @@ impl DaemonClient {
         let mut request = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: {SERVICE_TUNNEL_PROTOCOL}\r\n"
         );
-        if let Some(headers) = self.auth_headers("GET", &path, &auth::hex(&Sha256::digest([])))? {
+        let mut mac = None;
+        if let (Some(key), Some(headers)) = (
+            &self.key,
+            self.auth_headers("GET", &path, &auth::hex(&Sha256::digest([])))?,
+        ) {
+            mac = Some(auth::ResponseMac::new(key, &headers.signature));
             if let Some(id) = headers.client_id {
                 HeaderValue::from_str(id).map_err(|_| Error::usage("invalid paired client id"))?;
                 request.push_str(&format!("{}: {id}\r\n", auth::CLIENT_ID));
@@ -72,7 +77,7 @@ impl DaemonClient {
 
         // A partial write or a lost response may have reached the daemon.
         // From here on, errors must never permit fallback to another route.
-        let upgrade = self.upgrade(stream, &request);
+        let upgrade = self.upgrade(stream, &request, mac.as_ref());
         match short_request_timeout(&self.base) {
             Some(duration) => match timeout(duration, upgrade).await {
                 Ok(result) => result,
@@ -82,7 +87,12 @@ impl DaemonClient {
         }
     }
 
-    async fn upgrade(&self, mut stream: TcpStream, request: &str) -> Result<BufReader<TcpStream>> {
+    async fn upgrade(
+        &self,
+        mut stream: TcpStream,
+        request: &str,
+        mac: Option<&auth::ResponseMac>,
+    ) -> Result<BufReader<TcpStream>> {
         stream
             .write_all(request.as_bytes())
             .await
@@ -97,6 +107,12 @@ impl DaemonClient {
                 .read_exact(&mut body)
                 .await
                 .map_err(|error| self.tunnel_io(error))?;
+            let kind = if response.keepalive {
+                "json/15"
+            } else {
+                "json"
+            };
+            self.verify_response_tag(mac, response.status, kind, &body, response.tag.as_deref())?;
             return Err(self.refusal(response.status, &String::from_utf8_lossy(&body)));
         }
         if !response.upgraded {
@@ -108,6 +124,13 @@ impl DaemonClient {
                 ),
             ));
         }
+        self.verify_response_tag(
+            mac,
+            response.status,
+            "service-upgrade",
+            b"",
+            response.tag.as_deref(),
+        )?;
         Ok(stream)
     }
 
@@ -126,6 +149,8 @@ struct Response {
     status: u16,
     upgraded: bool,
     length: usize,
+    keepalive: bool,
+    tag: Option<String>,
 }
 
 async fn read_head(stream: &mut BufReader<TcpStream>) -> io::Result<Response> {
@@ -176,5 +201,15 @@ fn parse_head(bytes: &[u8]) -> io::Result<Response> {
             && has_token("Connection", "Upgrade")
             && has_token("Upgrade", SERVICE_TUNNEL_PROTOCOL),
         length,
+        keepalive: has_token(crate::RUN_KEEPALIVE_HEADER, "15"),
+        tag: response
+            .headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(auth::RESPONSE_SIGNATURE))
+            .map(|header| {
+                std::str::from_utf8(header.value)
+                    .unwrap_or_default()
+                    .to_owned()
+            }),
     })
 }

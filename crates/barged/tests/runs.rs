@@ -165,6 +165,8 @@ impl Clock for AtomicClock {
     }
 }
 
+const TEST_RUN_CLIENT_KEY: [u8; 32] = [0x39; 32];
+
 struct TestServer {
     _temp: TempDir,
     volume_mount: PathBuf,
@@ -297,20 +299,17 @@ impl TestServer {
             "state_dir": state_dir,
             "runs": runs_cfg,
         });
-        if let Some(key) = lan_key {
-            let path = temp.child("lan.key");
-            auth::write_key(&path, &auth::hex(key)).unwrap();
+        let path = temp.child("lan.key");
+        let key = lan_key.unwrap_or(&TEST_RUN_CLIENT_KEY);
+        auth::write_key(&path, &auth::hex(key)).unwrap();
+        config_json["key_file"] = serde_json::json!(path);
+        if lan_key.is_some() {
             config_json["mode"] = serde_json::json!("lan");
-            config_json["key_file"] = serde_json::json!(path);
         }
         let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
         let clock = Arc::new(AtomicClock::new(1_700_000_000_000));
         let controller = PowerController::new(power, clock.clone());
-        let auth_clock: Arc<dyn Clock> = if lan_key.is_some() {
-            Arc::new(barged::SystemClock)
-        } else {
-            clock.clone()
-        };
+        let auth_clock = Arc::new(barged::SystemClock);
         let daemon = Daemon::new(
             &config,
             controller.clone(),
@@ -3564,6 +3563,10 @@ fn oversized_seed_falls_back_to_gzip_archive_then_uses_a_known_boundary() {
         .with_daemon_port(server.addr.port())
         .unwrap();
     Registry::open(&client_state).unwrap().add(machine).unwrap();
+    Registry::open(&client_state)
+        .unwrap()
+        .pair("test-pc", &auth::hex(&TEST_RUN_CLIENT_KEY))
+        .unwrap();
     fs::write(
         client_state.join("run-targets.json"),
         serde_json::json!({
@@ -3774,6 +3777,10 @@ fn shallow_seed_then_boundary_bundle_and_full_clone_share_one_mirror() {
                 .with_daemon_port(server.addr.port())
                 .unwrap(),
         )
+        .unwrap();
+    Registry::open(&client_state)
+        .unwrap()
+        .pair("test-pc", &auth::hex(&TEST_RUN_CLIENT_KEY))
         .unwrap();
     fs::write(
         client_state.join("run-targets.json"),
@@ -6014,6 +6021,10 @@ fn run_remote_refuses_daemon_without_cwd_capability() {
                 .with_daemon_port(server.addr.port())
                 .unwrap(),
         )
+        .unwrap();
+    Registry::open(&client_state)
+        .unwrap()
+        .pair("old-pc", &auth::hex(&TEST_RUN_CLIENT_KEY))
         .unwrap();
     fs::write(
         client_state.join("run-targets.json"),

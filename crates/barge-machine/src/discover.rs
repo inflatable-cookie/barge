@@ -162,12 +162,7 @@ pub struct Backfilled {
     pub id_mismatch: Option<String>,
 }
 
-/// Record what a registered machine reported on `GET /v1/state`: its machine
-/// ID, MAC and broadcast address where the record lacks them, and its tailnet
-/// name whenever it reports a different one.
-///
-/// An ID already on the record is never overwritten. A broadcast address is
-/// missing while the record still holds the default.
+/// Pin and record identity and routing hints from an authenticated state.
 pub fn backfill(registry: &Registry, name: &str, state: &State) -> Result<Backfilled> {
     let current = registry.get(name)?;
     if let Some(reported) = mismatched_id(&current, state) {
@@ -176,19 +171,14 @@ pub fn backfill(registry: &Registry, name: &str, state: &State) -> Result<Backfi
             id_mismatch: Some(reported.to_string()),
         });
     }
-    let filled = fill(&current, state)?;
-    if filled == current {
-        return Ok(Backfilled {
-            machine: current,
-            id_mismatch: None,
-        });
-    }
-    let machine = registry.update(name, |record| {
-        if mismatched_id(record, state).is_none() {
+    let machine = if state.is_authenticated() {
+        registry.observe_state(name, state, |record| {
             *record = fill(record, state)?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?
+    } else {
+        current
+    };
     Ok(Backfilled {
         machine,
         id_mismatch: None,
@@ -203,7 +193,7 @@ fn mismatched_id<'a>(record: &Machine, state: &'a State) -> Option<&'a str> {
     }
 }
 
-fn fill(record: &Machine, state: &State) -> Result<Machine> {
+pub(crate) fn fill(record: &Machine, state: &State) -> Result<Machine> {
     let mut next = record.clone();
     let reported = state.machine_id.trim();
     if next.id().is_none() && !reported.is_empty() {
@@ -232,10 +222,8 @@ fn fill(record: &Machine, state: &State) -> Result<Machine> {
     Ok(next)
 }
 
-/// Update any registered machine whose `machine_id` matches a discovered
-/// instance under a new IP address or daemon port.
-///
-/// Returns the names of registered machines whose address or port changed.
+/// Probe changed mDNS addresses for registered machines. Only a signed
+/// response from the recorded daemon can move its stored route.
 pub fn follow_addresses(
     registry: &Registry,
     discovered: &[DiscoveredMachine],
@@ -246,21 +234,50 @@ pub fn follow_addresses(
     let registered = registry.list()?;
     let mut updated_names = Vec::new();
     for item in discovered {
-        if let Some(existing) = registered
-            .iter()
-            .find(|machine| machine.id() == Some(item.id.as_str()))
-        {
-            if existing.hostname() != item.address || existing.daemon_port() != item.port {
-                registry.update(existing.name(), |machine| {
-                    let updated = machine
-                        .clone()
-                        .with_hostname(item.address.clone())?
-                        .with_daemon_port(item.port)?;
-                    *machine = updated;
-                    Ok(())
-                })?;
-                updated_names.push(existing.name().to_string());
+        let Some(existing) = registered.iter().find(|machine| {
+            machine.id() == Some(item.id.as_str())
+                && (machine.hostname() != item.address || machine.daemon_port() != item.port)
+        }) else {
+            continue;
+        };
+        let Some(credentials) = registry.credentials(existing.name())? else {
+            continue;
+        };
+        let Ok(ip) = item.address.parse::<IpAddr>() else {
+            continue;
+        };
+        let candidate = existing
+            .clone()
+            .with_hostname(&item.address)?
+            .with_daemon_port(item.port)?;
+        let client =
+            DaemonClient::for_lan_client(&candidate, credentials.client_id, credentials.key)
+                .with_connect_timeout(crate::LAN_CONNECT_TIMEOUT);
+        let Ok(state) = client.state() else {
+            continue;
+        };
+        let confirms_endpoint = state.lan_endpoint.is_some_and(|endpoint| {
+            endpoint.ip().to_canonical() == ip.to_canonical() && endpoint.port() == item.port
+        });
+        if !state.is_authenticated() || state.machine_id != item.id || !confirms_endpoint {
+            continue;
+        }
+        let mut changed = false;
+        registry.observe_state(existing.name(), &state, |record| {
+            // A concurrent edit may have chosen a different route while the
+            // probe was in flight.
+            if record.hostname() == existing.hostname()
+                && record.daemon_port() == existing.daemon_port()
+            {
+                *record = fill(record, &state)?
+                    .with_hostname(&item.address)?
+                    .with_daemon_port(item.port)?;
+                changed = true;
             }
+            Ok(())
+        })?;
+        if changed {
+            updated_names.push(existing.name().to_string());
         }
     }
     Ok(updated_names)
@@ -914,11 +931,16 @@ mod tests {
         assert!(!probe.mac_asked.get());
     }
 
+    const FIXTURE_KEY: &[u8; 32] = &[7; 32];
+
     fn state(machine_id: &str, mac: Option<&str>, broadcast: Option<Ipv4Addr>) -> State {
-        State::new(crate::PowerState::Awake, 42)
+        let mut state = State::new(crate::PowerState::Awake, 42)
             .with_machine_id(machine_id)
             .with_mac(mac.map(str::to_string))
-            .with_broadcast(broadcast)
+            .with_broadcast(broadcast);
+        state.sealing_public_key = Some("11".repeat(32));
+        state.authenticated_key = Some(crate::auth::key_fingerprint(FIXTURE_KEY));
+        state
     }
 
     #[test]
@@ -927,6 +949,9 @@ mod tests {
         let registry = Registry::open(temp.path()).unwrap();
         let record = Machine::discovered("mid-1", "linux-pc", "linux-pc.local", 9777).unwrap();
         registry.add(record).unwrap();
+        registry
+            .pair_client("linux-pc", "fixture", FIXTURE_KEY)
+            .unwrap();
         let reported =
             state("mid-1", None, None).with_tailscale(Some("pc.tail1234.ts.net".to_string()), None);
         let first = backfill(&registry, "linux-pc", &reported).unwrap();
@@ -964,6 +989,9 @@ mod tests {
             .unwrap()
             .with_id(None);
         registry.add(bare).unwrap();
+        registry
+            .pair_client("linux-pc", "fixture", FIXTURE_KEY)
+            .unwrap();
         let reported = state(
             "mid-1",
             Some("aa:bb:cc:dd:ee:ff"),
@@ -976,6 +1004,10 @@ mod tests {
         assert_eq!(first.machine.mac(), Some("aa:bb:cc:dd:ee:ff"));
         assert_eq!(first.machine.broadcast(), Ipv4Addr::new(192, 0, 2, 255));
         assert_eq!(registry.get("linux-pc").unwrap(), first.machine);
+        let saved = serde_json::to_value(&first.machine).unwrap();
+        assert_eq!(saved["daemon_pin"]["pinned_tofu"], true);
+        assert_eq!(saved["daemon_pin"]["machine_id"], "mid-1");
+        assert_eq!(saved["daemon_pin"]["sealing_public_key"], "11".repeat(32));
 
         let second = backfill(&registry, "linux-pc", &reported).unwrap();
         assert_eq!(second, first);
@@ -1011,29 +1043,35 @@ mod tests {
             .unwrap()
             .with_broadcast(Ipv4Addr::new(10, 0, 0, 255));
         registry.add(record.clone()).unwrap();
+        registry
+            .pair_client("linux-pc", "fixture", FIXTURE_KEY)
+            .unwrap();
         let reported = state(
             "mid-1",
             Some("aa:bb:cc:dd:ee:ff"),
             Some("192.0.2.255".parse().unwrap()),
         );
         let outcome = backfill(&registry, "linux-pc", &reported).unwrap();
-        assert_eq!(outcome.machine, record);
+        assert_eq!(outcome.machine.mac(), record.mac());
+        assert_eq!(outcome.machine.broadcast(), record.broadcast());
     }
 
     #[test]
-    fn follow_addresses_updates_matching_machine_id_and_leaves_others_alone() {
+    fn only_signed_state_can_move_a_route_or_change_the_tailnet_name() {
         let temp = barge::testing::TempDir::new("follow-addresses").unwrap();
         let registry = Registry::open(temp.path()).unwrap();
 
         // Empty / non-existent machines.json is a no-op and writes nothing.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let found = vec![
             DiscoveredMachine {
                 id: "mid-1".to_string(),
                 name: "Linux PC".to_string(),
                 mode: "lan".to_string(),
                 protocol_version: "1".to_string(),
-                address: "192.0.2.99".to_string(),
-                port: 9888,
+                address: "127.0.0.1".to_string(),
+                port,
                 host: "linux-pc.local".to_string(),
             },
             DiscoveredMachine {
@@ -1061,12 +1099,69 @@ mod tests {
             .add(Machine::discovered("mid-2", "nas", "192.0.2.30", 9777).unwrap())
             .unwrap();
 
+        assert!(follow_addresses(&registry, &found).unwrap().is_empty());
+        assert_eq!(registry.get("linux-pc").unwrap().hostname(), "192.0.2.20");
+        registry
+            .pair_client("linux-pc", "fixture", FIXTURE_KEY)
+            .unwrap();
+        let reported =
+            state("mid-1", None, None).with_tailscale(Some("new.tailnet".to_string()), None);
+        let mut unsigned = reported.clone();
+        unsigned.authenticated_key = None;
+        assert_eq!(
+            backfill(&registry, "linux-pc", &unsigned)
+                .unwrap()
+                .machine
+                .tailscale_name(),
+            None
+        );
+
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for (signed, address) in [
+                (false, "127.0.0.1"),
+                (true, "127.0.0.2"),
+                (true, "127.0.0.1"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut signature = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if let Some(value) = line.strip_prefix("x-barge-signature: ") {
+                        signature = value.trim().to_owned();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut report = reported.clone();
+                report.lan_endpoint = Some(format!("{address}:{port}").parse().unwrap());
+                let body = serde_json::to_string(&report).unwrap();
+                let header = if signed {
+                    let mac = crate::auth::ResponseMac::new(FIXTURE_KEY, &signature);
+                    let tag = mac.sign(200, "json", body.as_bytes()).unwrap();
+                    format!("{}: {tag}\r\n", crate::auth::RESPONSE_SIGNATURE)
+                } else {
+                    String::new()
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert!(follow_addresses(&registry, &found).unwrap().is_empty());
+            assert_eq!(registry.get("linux-pc").unwrap().hostname(), "192.0.2.20");
+        }
+
         let changed = follow_addresses(&registry, &found).unwrap();
         assert_eq!(changed, vec!["linux-pc".to_string()]);
 
         let updated = registry.get("linux-pc").unwrap();
-        assert_eq!(updated.hostname(), "192.0.2.99");
-        assert_eq!(updated.daemon_port(), 9888);
+        assert_eq!(updated.hostname(), "127.0.0.1");
+        assert_eq!(updated.daemon_port(), port);
+        assert_eq!(updated.tailscale_name(), Some("new.tailnet"));
+        server.join().unwrap();
         assert_eq!(updated.mac(), Some("00:11:22:33:44:ff"));
 
         let untouched = registry.get("nas").unwrap();

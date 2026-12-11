@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use barge_machine::{
-    local_hostname, parse_public_key, sanitize_machine_name, CancelResult, DaemonClient, KeyPair,
-    Machine, MachineLink, PairRole, PairStatus, Path, PowerActionKind, PresenceResult, Registry,
-    UdpSender, DEFAULT_POWER_DELAY_S, DEFAULT_PRESENCE_ALLOW_TTL_S,
+    local_hostname, sanitize_machine_name, CancelResult, DaemonClient, Machine, MachineLink,
+    PairStatus, Path, PowerActionKind, PresenceResult, Registry, UdpSender, DEFAULT_POWER_DELAY_S,
+    DEFAULT_PRESENCE_ALLOW_TTL_S,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -271,14 +271,9 @@ pub fn pair_start_in(
         return Err("Port must be 1-65535".into());
     }
     let client_name = local_hostname().unwrap_or_else(|| "Barge".to_string());
-    let keys = KeyPair::generate().map_err(|error| error.to_string())?;
     let client = DaemonClient::at(base_url(&address, input.port));
-    let started = client
-        .start_pair(&client_name, &keys.public_key_hex())
-        .map_err(|error| error.to_string())?;
-    let daemon_pub = parse_public_key(&started.public_key).map_err(|error| error.to_string())?;
-    let derived = keys
-        .derive(&daemon_pub, PairRole::Client)
+    let (started, derived) = client
+        .begin_pairing(&client_name)
         .map_err(|error| error.to_string())?;
     let display_name = input
         .existing_name
@@ -383,44 +378,32 @@ fn complete_pairing(
 ) -> Result<String, String> {
     let authed = DaemonClient::at(base).with_client_key(client_id, session.key.to_vec());
     let state = authed.state().map_err(|error| error.to_string())?;
-    let machine_id = if !state.machine_id.trim().is_empty() {
-        Some(state.machine_id.clone())
-    } else {
-        session.machine_id.clone()
-    };
-
+    if !state.is_authenticated() || state.machine_id.trim().is_empty() {
+        return Err("Daemon did not return a signed machine identity".into());
+    }
+    if session
+        .machine_id
+        .as_ref()
+        .is_some_and(|id| id != &state.machine_id)
+    {
+        return Err("Daemon identity differs from the discovered machine".into());
+    }
     let registered = registry.list().map_err(|error| error.to_string())?;
     let target_name = session.existing_name.clone().or_else(|| {
-        machine_id.as_deref().and_then(|id| {
-            registered
-                .iter()
-                .find(|entry| entry.id() == Some(id))
-                .map(|entry| entry.name().to_string())
-        })
+        registered
+            .iter()
+            .find(|entry| entry.id() == Some(&state.machine_id))
+            .map(|entry| entry.name().to_string())
     });
-
     if let Some(existing_name) = target_name {
         registry
-            .update(&existing_name, |record| {
-                let mut next = record
-                    .clone()
-                    .with_hostname(session.address.clone())?
-                    .with_daemon_port(session.port)?;
-                if let Some(id) = &machine_id {
-                    next = next.with_id(Some(id.clone()));
-                }
-                if let Some(mac) = &state.mac {
-                    next = next.with_mac(mac)?;
-                }
-                if let Some(broadcast) = state.broadcast {
-                    next = next.with_broadcast(broadcast);
-                }
-                *record = next;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
-        registry
-            .pair_client(&existing_name, client_id, &session.key)
+            .pair_verified(
+                &existing_name,
+                client_id,
+                &session.key,
+                &state,
+                Some((&session.address, session.port)),
+            )
             .map_err(|error| error.to_string())?;
         return Ok(existing_name);
     }
@@ -430,26 +413,16 @@ fn complete_pairing(
         .as_deref()
         .unwrap_or(&session.address);
     let local_name = unique_machine_name(base_name, &registered);
-    let mut machine = if let Some(id) = machine_id {
-        Machine::discovered(id, &local_name, &session.address, session.port)
-            .map_err(|error| error.to_string())?
-    } else if let Some(mac) = &state.mac {
-        Machine::new(&local_name, &session.address, mac)
-            .map_err(|error| error.to_string())?
-            .with_daemon_port(session.port)
-            .map_err(|error| error.to_string())?
-    } else {
-        return Err("Daemon did not report a machine ID or MAC address".into());
-    };
-    if let Some(mac) = &state.mac {
-        machine = machine.with_mac(mac).map_err(|error| error.to_string())?;
-    }
-    if let Some(broadcast) = state.broadcast {
-        machine = machine.with_broadcast(broadcast);
-    }
+    let machine = Machine::discovered(
+        &state.machine_id,
+        &local_name,
+        &session.address,
+        session.port,
+    )
+    .map_err(|error| error.to_string())?;
     registry.add(machine).map_err(|error| error.to_string())?;
     registry
-        .pair_client(&local_name, client_id, &session.key)
+        .pair_verified(&local_name, client_id, &session.key, &state, None)
         .map_err(|error| error.to_string())?;
     Ok(local_name)
 }
@@ -780,7 +753,10 @@ fn check_cancelled(result: &CancelResult) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barge_machine::{PairResponse, PairStatusResponse};
+    use barge_machine::{
+        auth, parse_public_key, KeyPair, PairResponse, PairReveal, PairRole, PairStatusResponse,
+        PAIR_COMMIT_RESPONSE_SCHEMA,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -921,54 +897,76 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut derived_key = None;
             let mut code = None;
-            for step in 0..4 {
+            for step in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let text = read_request(&mut stream);
                 let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-                let (status, reply) = if text.starts_with("POST /v1/pair ") {
-                    let req: barge_machine::PairRequest = serde_json::from_str(body).unwrap();
-                    let client_pub = parse_public_key(&req.public_key).unwrap();
-                    let derived = daemon_keys.derive(&client_pub, PairRole::Daemon).unwrap();
-                    derived_key = Some(derived.key().to_vec());
-                    code = Some(derived.code().to_string());
-                    (
-                        202,
-                        serde_json::to_string(&PairResponse::new("req-1", &daemon_pub, 9_999_999))
+                let (status, reply) = match step {
+                    0 => {
+                        assert!(text.starts_with("POST /v1/pair "));
+                        let mut reply = PairResponse::new("req-1", &daemon_pub, 9_999_999);
+                        reply.schema = PAIR_COMMIT_RESPONSE_SCHEMA.to_owned();
+                        (202, serde_json::to_string(&reply).unwrap())
+                    }
+                    1 => {
+                        assert!(text.starts_with("POST /v1/pair/req-1/reveal "));
+                        let req: PairReveal = serde_json::from_str(body).unwrap();
+                        let client_pub = parse_public_key(&req.public_key).unwrap();
+                        let derived = daemon_keys
+                            .derive_v2(&client_pub, PairRole::Daemon)
+                            .unwrap();
+                        derived_key = Some(*derived.key());
+                        code = Some(derived.code().to_owned());
+                        (
+                            200,
+                            serde_json::to_string(&PairStatusResponse::new(
+                                "req-1",
+                                PairStatus::Pending,
+                                None,
+                            ))
                             .unwrap(),
-                    )
-                } else if step == 1 && text.starts_with("GET /v1/pair/req-1 ") {
-                    (
-                        200,
-                        serde_json::to_string(&PairStatusResponse::new(
-                            "req-1",
-                            PairStatus::Pending,
-                            None,
-                        ))
-                        .unwrap(),
-                    )
-                } else if text.starts_with("GET /v1/pair/req-1 ") {
-                    (
-                        200,
-                        serde_json::to_string(&PairStatusResponse::new(
-                            "req-1",
-                            PairStatus::Approved,
-                            Some("cid-app".to_string()),
-                        ))
-                        .unwrap(),
-                    )
-                } else {
-                    assert!(text.contains("x-barge-client-id: cid-app"), "{text}");
-                    (
-                        200,
-                        r#"{"schema":"barge.machine-state/2","power":"awake","observed_at_unix_ms":42,"machine_id":"mid-linux-pc","mac":"aa:bb:cc:dd:ee:ff","broadcast":"192.0.2.255"}"#.to_string(),
-                    )
+                        )
+                    }
+                    2 | 3 => {
+                        assert!(text.starts_with("GET /v1/pair/req-1 "));
+                        let (phase, id) = if step == 2 {
+                            (PairStatus::Pending, None)
+                        } else {
+                            (PairStatus::Approved, Some("cid-app".to_owned()))
+                        };
+                        (
+                            200,
+                            serde_json::to_string(&PairStatusResponse::new("req-1", phase, id))
+                                .unwrap(),
+                        )
+                    }
+                    _ => {
+                        assert!(text.contains("x-barge-client-id: cid-app"), "{text}");
+                        (
+                            200,
+                            serde_json::json!({
+                                "schema": "barge.machine-state/2", "power": "awake",
+                                "observed_at_unix_ms": 42, "machine_id": "mid-linux-pc",
+                                "mac": "aa:bb:cc:dd:ee:ff", "broadcast": "192.0.2.255",
+                                "sealing_public_key": "11".repeat(32),
+                            })
+                            .to_string(),
+                        )
+                    }
                 };
+                let mac_header = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("x-barge-signature: "))
+                    .map_or_else(String::new, |signature| {
+                        let mac = auth::ResponseMac::new(&derived_key.unwrap(), signature);
+                        let tag = mac.sign(status, "json", reply.as_bytes()).unwrap();
+                        format!("{}: {tag}\r\n", auth::RESPONSE_SIGNATURE)
+                    });
                 write!(
                     stream,
-                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n{mac_header}Connection: close\r\n\r\n{reply}",
                     reply.len()
-                )
-                .unwrap();
+                ).unwrap();
             }
             (derived_key.unwrap(), code.unwrap())
         });
@@ -1025,28 +1023,24 @@ mod tests {
             let daemon_pub = daemon_keys.public_key_hex();
 
             let server = std::thread::spawn(move || {
-                for _ in 0..2 {
+                for step in 0..3 {
                     let (mut stream, _) = listener.accept().unwrap();
                     let text = read_request(&mut stream);
-                    let (status, reply) = if text.starts_with("POST /v1/pair ") {
-                        (
-                            202,
-                            serde_json::to_string(&PairResponse::new(
-                                "req-1",
-                                &daemon_pub,
-                                9_999_999,
-                            ))
-                            .unwrap(),
-                        )
+                    let (status, reply) = if step == 0 {
+                        assert!(text.starts_with("POST /v1/pair "));
+                        let mut reply = PairResponse::new("req-1", &daemon_pub, 9_999_999);
+                        reply.schema = PAIR_COMMIT_RESPONSE_SCHEMA.to_owned();
+                        (202, serde_json::to_string(&reply).unwrap())
                     } else {
+                        let status = if step == 1 {
+                            PairStatus::Pending
+                        } else {
+                            pair_status
+                        };
                         (
                             200,
-                            serde_json::to_string(&PairStatusResponse::new(
-                                "req-1",
-                                pair_status,
-                                None,
-                            ))
-                            .unwrap(),
+                            serde_json::to_string(&PairStatusResponse::new("req-1", status, None))
+                                .unwrap(),
                         )
                     };
                     write!(

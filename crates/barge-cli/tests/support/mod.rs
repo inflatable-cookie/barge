@@ -154,27 +154,77 @@ pub fn stub_daemon(status: u16, body: &'static str) -> (u16, Arc<Mutex<Vec<Strin
 }
 
 pub fn stub_daemon_routes(routes: Routes) -> (u16, Arc<Mutex<Vec<String>>>) {
+    stub_daemon_with_pairing(routes, None)
+}
+
+pub fn stub_paired_daemon_routes(routes: Routes) -> (u16, Arc<Mutex<Vec<String>>>) {
+    stub_daemon_with_pairing(routes, Some(barge_machine::KeyPair::generate().unwrap()))
+}
+
+fn stub_daemon_with_pairing(
+    routes: Routes,
+    pairing_keys: Option<barge_machine::KeyPair>,
+) -> (u16, Arc<Mutex<Vec<String>>>) {
+    use barge_machine::{
+        auth, parse_public_key, PairResponse, PairReveal, PairRole, PairStatus, PairStatusResponse,
+        PAIR_COMMIT_RESPONSE_SCHEMA,
+    };
+
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&requests);
     thread::spawn(move || {
+        let mut derived_key = None;
         for stream in listener.incoming().take(32) {
             let Ok(mut stream) = stream else { break };
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let request = String::from_utf8(read_http_request(&mut stream).unwrap()).unwrap();
+            let target = request.split_whitespace().nth(1).unwrap_or("/");
+            let (status, body) = match (target, &pairing_keys) {
+                ("/v1/pair", Some(keys)) => {
+                    let mut reply =
+                        PairResponse::new("req-1", keys.public_key_hex(), 9_999_999_999_999);
+                    reply.schema = PAIR_COMMIT_RESPONSE_SCHEMA.to_owned();
+                    (202, serde_json::to_string(&reply).unwrap())
+                }
+                ("/v1/pair/req-1/reveal", Some(keys)) => {
+                    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                    let reveal: PairReveal = serde_json::from_str(body).unwrap();
+                    let client = parse_public_key(&reveal.public_key).unwrap();
+                    derived_key = Some(*keys.derive_v2(&client, PairRole::Daemon).unwrap().key());
+                    (
+                        200,
+                        serde_json::to_string(&PairStatusResponse::new(
+                            "req-1",
+                            PairStatus::Pending,
+                            None,
+                        ))
+                        .unwrap(),
+                    )
+                }
+                _ => routes
+                    .iter()
+                    .find(|(path, _, _)| target.starts_with(path))
+                    .map_or((404, "{}".to_owned()), |(_, status, body)| {
+                        (*status, (*body).to_owned())
+                    }),
+            };
+            let signature = request
+                .lines()
+                .find_map(|line| line.strip_prefix("x-barge-signature: "));
+            let tag = derived_key
+                .zip(signature)
+                .map_or_else(String::new, |(key, signature)| {
+                    let mac = auth::ResponseMac::new(&key, signature);
+                    let tag = mac.sign(status, "json", body.as_bytes()).unwrap();
+                    format!("{}: {tag}\r\n", auth::RESPONSE_SIGNATURE)
+                });
             recorded.lock().unwrap().push(request);
-            let request = recorded.lock().unwrap().last().cloned().unwrap_or_default();
-            let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (status, body) = routes
-                .iter()
-                .find(|(path, _, _)| target.starts_with(path))
-                .map(|(_, status, body)| (*status, *body))
-                .unwrap_or((404, "{}"));
             let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{tag}connection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());

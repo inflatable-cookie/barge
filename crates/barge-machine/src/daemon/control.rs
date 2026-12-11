@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use super::{build_agent, DaemonClient, TIMEOUT};
+use super::{DaemonClient, TIMEOUT};
 use crate::{ControlSocketLocation, Error, ErrorKind, Machine, Result, CONTROL_SOCKET_SCHEMA};
 
 /// The socket's file name inside `barged`'s state directory.
@@ -22,14 +22,9 @@ impl DaemonClient {
     /// [`approve_pair`](Self::approve_pair) and [`deny_pair`](Self::deny_pair).
     pub fn control(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        Self {
-            agent: build_agent(None),
-            connect_timeout: None,
-            base: format!("control socket {}", path.display()),
-            client_id: None,
-            key: None,
-            socket: Some(path),
-        }
+        let mut client = Self::at(format!("control socket {}", path.display()));
+        client.socket = Some(path);
+        client
     }
 
     /// The client that decides `machine`'s pairings for a caller that is not
