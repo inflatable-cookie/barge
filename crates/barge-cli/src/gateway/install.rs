@@ -1136,10 +1136,13 @@ mod tests {
         );
         // A reinstall over the loaded legacy job upgrades the file instead of
         // refusing, and still restarts the agent.
+        #[cfg(target_os = "macos")]
         let jobs = platform::Jobs {
             user: true,
             ..Default::default()
         };
+        #[cfg(not(target_os = "macos"))]
+        let jobs = platform::Jobs { user: true };
         let plan = Plan::new(
             &layout,
             &installation,

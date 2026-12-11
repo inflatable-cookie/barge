@@ -1,24 +1,34 @@
 use std::cell::RefCell;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(target_os = "macos")]
+use std::fs::OpenOptions;
+#[cfg(target_os = "macos")]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use super::runtime::COLIMA_START_TIMEOUT;
 use super::runtime::{
     ensure_running_profile_runtime_ready, is_degraded_ssh_auth_start_failure,
     recover_degraded_ssh_auth_start, require_macos_host, run_capture, wait_for_runtime_readiness,
-    CapturedCommandFailure, COLIMA_START_TIMEOUT,
+    CapturedCommandFailure,
 };
+#[cfg(target_os = "macos")]
+use super::ColimaEnsureReport;
 use super::{
     colima_buildkit_probe_args, colima_profile_force_stop_advice, colima_profile_lock_path,
     colima_profile_recovery_advice, colima_runtime_probe_args, colima_stop_command,
     nerdctl_profile_names_for_all_states, parse_colima_profiles, running_nerdctl_profile_names,
-    CallerContext, Colima, ColimaAdviceMode, ColimaEnsureReport, ColimaError, GibRange,
-    ManagedProfile, SshAgentSymlinkRepair, COLIMA_UNIT_START_TIMEOUT,
+    CallerContext, Colima, ColimaAdviceMode, ColimaError, GibRange, ManagedProfile,
+    SshAgentSymlinkRepair, COLIMA_UNIT_START_TIMEOUT,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -238,6 +248,17 @@ impl ManagedProfileFixture {
             .expect("managed profiles")
     }
 
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join("colima-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ManagedProfileFixture {
     fn state(&self, name: &str) {
         fs::write(self.root.join(name), "").expect("fixture state");
     }
@@ -254,14 +275,6 @@ impl ManagedProfileFixture {
         let profile = self.colima_home.join(name);
         fs::create_dir_all(&profile).expect("mkdir profile");
         fs::write(profile.join("colima.yaml"), body).expect("write colima config");
-    }
-
-    fn calls(&self) -> Vec<String> {
-        fs::read_to_string(self.root.join("colima-calls"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
     }
 
     fn clear_calls(&self) {

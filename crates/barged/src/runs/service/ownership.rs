@@ -663,7 +663,6 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::net::TcpListener;
 
         #[test]
         fn confirmation_finds_reparented_listener_and_connection() {
@@ -776,15 +775,50 @@ mod platform {
 
         #[test]
         fn fallback_finds_listener_without_children_interface() {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-                unreachable!()
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+            use std::process::{Child, Command, Stdio};
+
+            struct Group(Child);
+            impl Drop for Group {
+                fn drop(&mut self) {
+                    // SAFETY: this child leads a private process group and has not been reaped.
+                    unsafe {
+                        libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = self.0.wait();
+                }
+            }
+
+            // Use a private process group so the `/proc` fallback scan only
+            // inspects processes this test owns, never ambient supervisor
+            // processes in the test runner's process group.
+            let program = "import socket,sys; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); sys.stdin.read(1)";
+            let child = match Command::new("python3")
+                .args(["-u", "-c", program])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("skipping ownership fallback test: python3 is not installed");
+                    return;
+                }
+                Err(err) => panic!("failed to spawn python3 listener: {err}"),
             };
-            // SAFETY: getpgrp has no arguments or side effects.
-            let group = unsafe { libc::getpgrp() } as u32;
-            let found = members(group, |_| Err(io::ErrorKind::NotFound.into())).unwrap();
+            let mut group = Group(child);
+            let group_id = group.0.id();
+            let mut line = String::new();
+            BufReader::new(group.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let port: u16 = line.trim().parse().unwrap();
+            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            let found = members(group_id, |_| Err(io::ErrorKind::NotFound.into())).unwrap();
             assert_eq!(
-                inspect(group, &[Socket::Listener(address)], &found.pids).unwrap(),
+                inspect(group_id, &[Socket::Listener(address)], &found.pids).unwrap(),
                 [true]
             );
         }

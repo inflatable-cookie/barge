@@ -556,8 +556,11 @@ fn apply_refuses_a_different_real_entry_than_the_plan() {
     let plan = bindings.plan(&binding).unwrap();
     assert!(matches!(plan.before, Observed::Directory { .. }));
 
-    // A different directory of the same shape sits at the target now.
-    fs::remove_dir_all(&link).unwrap();
+    // A different directory of the same shape sits at the target now. Keep the
+    // old directory alive under another name so ext4 cannot immediately reuse
+    // its freed inode for the replacement.
+    let displaced = home(&fixture).join("registry-old");
+    fs::rename(&link, &displaced).unwrap();
     fs::create_dir(&link).unwrap();
     let refused = bindings
         .apply(&binding, &plan, ApplyOptions { replace: true })
