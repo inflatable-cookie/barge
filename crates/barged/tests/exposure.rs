@@ -419,6 +419,27 @@ fn a_request_refused_for_being_ahead_is_never_taken_later() {
 }
 
 #[test]
+fn a_refusal_that_could_not_be_recorded_holds_after_a_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new("barged-exposure-unwritable").unwrap();
+    let set = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(temp.child("state"), permissions).unwrap();
+    };
+    let early = signed_state(START_S + 30, 1);
+    let first = Server::start(&temp, START_S);
+    assert_eq!(first.status(&signed_state(START_S, 2)), 200);
+    // The old record can be neither rewritten nor removed.
+    set(0o500);
+    assert_eq!(first.status(&early), 401);
+    drop(first);
+    set(0o700);
+    let restarted = Server::start(&temp, START_S + 20);
+    restarted.set_clock(START_S + 30);
+    assert_eq!(restarted.reply(&early), None);
+}
+
+#[test]
 fn a_client_with_a_fast_clock_is_told_so_in_a_signed_refusal() {
     let temp = TempDir::new("barged-exposure-client-skew").unwrap();
     let now_s = barged::SystemClock.now_unix_ms() / 1000;

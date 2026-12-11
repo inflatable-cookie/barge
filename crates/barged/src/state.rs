@@ -68,8 +68,10 @@ struct ClientsDocument {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplayRecord {
     schema: String,
-    /// The writer held every request signed up to this second.
-    pub(crate) held_through_s: u64,
+    /// Set only by a daemon that stopped cleanly: it held every request signed
+    /// up to this second, and `by_client` is complete. `None` while its writer
+    /// serves, and so after any other end.
+    pub(crate) held_through_s: Option<u64>,
     /// By client ID, the newest timestamp accepted, or refused while it could
     /// still be used later, in Unix seconds.
     pub(crate) by_client: HashMap<String, u64>,
@@ -185,7 +187,7 @@ impl DaemonState {
 
     pub(crate) fn save_replay_record(
         &self,
-        held_through_s: u64,
+        held_through_s: Option<u64>,
         by_client: &HashMap<String, u64>,
     ) -> Result<()> {
         let bytes = serde_json::to_vec(&ReplayRecord {
@@ -196,21 +198,6 @@ impl DaemonState {
         .map_err(|e| Error::new(format!("cannot encode the replay record: {e}")))?;
         let _lock = StateLock::acquire(&self.dir)?;
         write_atomic(&self.dir.join("replay.json"), &bytes, 0o600)
-    }
-
-    /// Remove a replay record that is out of date, so that the next daemon does
-    /// not trust it. Takes no lock: this is for when writing has failed.
-    pub(crate) fn discard_replay_record(&self) {
-        let path = self.dir.join("replay.json");
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                if let Ok(dir) = File::open(&self.dir) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("barged: cannot remove {}: {e}", path.display()),
-        }
     }
 
     pub fn list_clients(&self) -> Result<Vec<ClientRecord>> {

@@ -50,15 +50,17 @@ impl ReplayGuard {
     /// A guard for a daemon that started at `started_s`, in Unix seconds.
     pub(super) fn open(state: Arc<DaemonState>, started_s: u64) -> Result<Self> {
         let record = state.replay_record()?;
-        // Without a record to go by, hold as long as anything refused or
-        // accepted earlier could still be used.
-        let unrecorded = started_s.saturating_add(CLOCK_BEHIND_S);
+        // Only a daemon that stopped cleanly says how long to hold for. After
+        // anything else, hold as long as whatever it refused or accepted could
+        // still be used.
+        let longest = started_s.saturating_add(CLOCK_BEHIND_S);
         let held_through_s = state.ran_before().then(|| {
-            record.as_ref().map_or(unrecorded, |record| {
-                record
-                    .held_through_s
-                    .clamp(started_s.saturating_add(CLOCK_AHEAD_S), unrecorded)
-            })
+            record
+                .as_ref()
+                .and_then(|record| record.held_through_s)
+                .map_or(longest, |held| {
+                    held.clamp(started_s.saturating_add(CLOCK_AHEAD_S), longest)
+                })
         });
         let by_client = record.map(|record| record.by_client).unwrap_or_default();
         Ok(Self {
@@ -73,6 +75,28 @@ impl ReplayGuard {
             }),
             state,
         })
+    }
+
+    /// Mark the record as a serving daemon's, before the first request. Unless
+    /// [`Self::finish`] follows, even if nothing more can be written, the next
+    /// start holds the whole window.
+    pub(super) fn begin(&self) -> Result<()> {
+        let marks = lock(&self.marks);
+        self.state.save_replay_record(None, &marks.by_client)
+    }
+
+    /// Record a clean stop, once nothing more will be authorized.
+    pub(super) fn finish(&self) {
+        let marks = lock(&self.marks);
+        let held_through_s = self.held_through_s.unwrap_or_default();
+        if let Err(error) = self
+            .state
+            .save_replay_record(Some(held_through_s), &marks.by_client)
+        {
+            eprintln!(
+                "barged: cannot record a clean stop, so the next start holds longer: {error}"
+            );
+        }
     }
 
     /// Whether a request signed at `seconds` could have been sent to an earlier
@@ -137,8 +161,8 @@ impl ReplayGuard {
         }
     }
 
-    /// Persist that `client` has been heard at `seconds`. If that cannot be
-    /// written, the record is removed so that the next start holds for longer.
+    /// Persist that `client` has been heard at `seconds`, which is what holds
+    /// its requests after a restart even if the clock has gone back.
     fn record(&self, client: &str, seconds: u64, now_s: u64) -> Result<()> {
         // Held across the write, so a request in the same second waits until
         // that second is on disk.
@@ -156,13 +180,8 @@ impl ReplayGuard {
         } else if !marks.unsaved {
             return Ok(());
         }
-        let saved = self
-            .state
-            .save_replay_record(self.held_through_s.unwrap_or_default(), &marks.by_client);
+        let saved = self.state.save_replay_record(None, &marks.by_client);
         marks.unsaved = saved.is_err();
-        if saved.is_err() {
-            self.state.discard_replay_record();
-        }
         saved
     }
 }
@@ -188,108 +207,112 @@ mod tests {
         assert!(guard.admit("noisy", "c", 111, 111).unwrap());
     }
 
-    fn restarted(temp: &barge::testing::TempDir, started_s: u64) -> ReplayGuard {
+    fn serving(temp: &barge::testing::TempDir, started_s: u64) -> ReplayGuard {
         let state = Arc::new(DaemonState::open(temp.path(), None, 0).unwrap());
-        ReplayGuard::open(state, started_s).unwrap()
+        let guard = ReplayGuard::open(state, started_s).unwrap();
+        guard.begin().unwrap();
+        guard
     }
 
     #[test]
     fn a_restarted_guard_holds_what_an_earlier_run_could_have_been_sent() {
         let temp = barge::testing::TempDir::new("barged-replay-hold").unwrap();
-        let first = restarted(&temp, 100);
+        let first = serving(&temp, 100);
         // There is no earlier run to hold for.
         assert!(first.predates_start("mac", 99));
         assert!(!first.predates_start("mac", 100));
-        assert!(first.admit("deck", "a", 100, 100).unwrap());
+        first.finish();
         // Restarted within the same second.
-        let second = restarted(&temp, 100);
+        let second = serving(&temp, 100);
         assert!(second.predates_start("mac", 100 + CLOCK_AHEAD_S));
         assert!(!second.predates_start("mac", 101 + CLOCK_AHEAD_S));
     }
 
     #[test]
-    fn a_restart_with_no_record_holds_for_the_whole_window() {
-        let temp = barge::testing::TempDir::new("barged-replay-unrecorded").unwrap();
-        restarted(&temp, 100);
-        let second = restarted(&temp, 200);
+    fn a_restart_without_a_clean_stop_holds_for_the_whole_window() {
+        let temp = barge::testing::TempDir::new("barged-replay-unclean").unwrap();
+        drop(serving(&temp, 100));
+        let second = serving(&temp, 200);
         assert!(second.predates_start("mac", 200 + CLOCK_BEHIND_S));
         assert!(!second.predates_start("mac", 201 + CLOCK_BEHIND_S));
-        // Restarted again before then, the hold is not cut short.
-        assert!(second.admit("mac", "a", 261, 261).unwrap());
-        let third = restarted(&temp, 210);
-        assert!(third.predates_start("deck", 200 + CLOCK_BEHIND_S));
-        assert!(!third.predates_start("deck", 201 + CLOCK_BEHIND_S));
+        // Stopped cleanly before then, the hold is still not cut short.
+        second.finish();
+        let third = serving(&temp, 210);
+        assert!(third.predates_start("mac", 200 + CLOCK_BEHIND_S));
+        assert!(!third.predates_start("mac", 201 + CLOCK_BEHIND_S));
     }
 
     #[test]
     fn a_request_refused_for_a_full_cache_is_never_taken_later() {
         let temp = barge::testing::TempDir::new("barged-replay-full").unwrap();
-        let mut first = restarted(&temp, 100);
+        let mut first = serving(&temp, 100);
         first.per_client = 1;
         assert!(first.admit("mac", "a", 100, 100).unwrap());
         assert!(!first.admit("mac", "b", 110, 110).unwrap());
         // The share is free again, and the refused request still is not taken.
         assert!(!first.seen("mac", "b", 161));
         assert!(first.predates_start("mac", 110));
-        assert!(restarted(&temp, 105).predates_start("mac", 110));
+        first.finish();
+        assert!(serving(&temp, 104).predates_start("mac", 110));
     }
 
-    /// Run `body` while nothing can be written in the state directory, or with
-    /// `locked_only` while only its lock file cannot be opened.
-    fn unwritable(temp: &barge::testing::TempDir, locked_only: bool, body: impl FnOnce()) {
+    /// Run `body` while nothing can be created, renamed or removed in the state
+    /// directory.
+    fn unwritable(temp: &barge::testing::TempDir, body: impl FnOnce()) {
         use std::os::unix::fs::PermissionsExt;
-        let (path, denied, restored) = if locked_only {
-            (temp.child("state.lock"), 0o000, 0o600)
-        } else {
-            (temp.path().to_path_buf(), 0o500, 0o700)
-        };
         let set = |mode| {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(temp.path(), permissions).unwrap();
         };
-        set(denied);
+        set(0o500);
         body();
-        set(restored);
+        set(0o700);
     }
 
     #[test]
-    fn a_refusal_that_cannot_be_written_discards_the_stale_record() {
-        let temp = barge::testing::TempDir::new("barged-replay-discard").unwrap();
-        let first = restarted(&temp, 100);
+    fn a_stale_record_is_not_trusted_when_it_can_be_neither_written_nor_removed() {
+        let temp = barge::testing::TempDir::new("barged-replay-stale").unwrap();
+        let first = serving(&temp, 100);
         assert!(first.admit("mac", "a", 100, 100).unwrap());
-        unwritable(&temp, true, || {
+        unwritable(&temp, || {
             first.bar("mac", 130, 100);
             assert!(first.predates_start("mac", 130));
+            first.finish();
+            // Nor does a daemon serve while it cannot mark the record.
+            let state = Arc::new(DaemonState::open(temp.path(), None, 0).unwrap());
+            assert!(ReplayGuard::open(state, 101).unwrap().begin().is_err());
         });
-        // With no record to trust, the next start holds the whole window.
-        assert!(restarted(&temp, 101).predates_start("mac", 130));
+        assert!(serving(&temp, 102).predates_start("mac", 130));
     }
 
     #[test]
     fn nothing_is_taken_until_a_failed_write_succeeds() {
         let temp = barge::testing::TempDir::new("barged-replay-retry").unwrap();
-        let first = restarted(&temp, 100);
+        let first = serving(&temp, 100);
         assert!(first.admit("mac", "a", 100, 100).unwrap());
-        unwritable(&temp, false, || {
+        unwritable(&temp, || {
             first.bar("mac", 130, 100);
             assert!(first.admit("deck", "b", 101, 101).is_err());
             assert!(first.admit("deck", "c", 101, 101).is_err());
         });
         // The next write carries the refusal with it.
         assert!(first.admit("deck", "d", 101, 101).unwrap());
-        assert!(restarted(&temp, 102).predates_start("mac", 130));
+        assert!(serving(&temp, 102).predates_start("mac", 130));
     }
 
     #[test]
     fn a_restarted_guard_remembers_each_clients_newest_second_if_its_clock_goes_back() {
         let temp = barge::testing::TempDir::new("barged-replay-back").unwrap();
-        let first = restarted(&temp, 1_000);
+        let first = serving(&temp, 1_000);
         assert!(first.admit("mac", "a", 1_000, 1_000).unwrap());
         assert!(first.admit("mac", "b", 990, 1_000).unwrap());
-        let second = restarted(&temp, 500);
+        first.finish();
+        let second = serving(&temp, 500);
         assert!(second.predates_start("mac", 1_000));
         assert!(!second.predates_start("mac", 1_001));
         assert!(!second.predates_start("deck", 600));
         // A restart that saw no requests keeps the mark.
-        assert!(restarted(&temp, 501).predates_start("mac", 1_000));
+        second.finish();
+        assert!(serving(&temp, 501).predates_start("mac", 1_000));
     }
 }

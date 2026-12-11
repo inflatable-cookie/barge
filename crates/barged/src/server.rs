@@ -556,10 +556,11 @@ impl Daemon {
             .build()
             .map_err(|error| Error::new(format!("cannot start service tunnel worker: {error}")))?;
         let control = self.bind_control()?;
+        self.replay.begin()?;
         self.check_tailnet(Instant::now());
         let _mdns = self.start_mdns(listeners.first());
         let queue = ConnectionQueue::new(pool::LIMITS);
-        std::thread::scope(|scope| {
+        let served = std::thread::scope(|scope| {
             let _closer = queue.closer();
             for _ in 0..pool::WORKERS {
                 std::thread::Builder::new()
@@ -580,7 +581,10 @@ impl Daemon {
                     })?;
             }
             self.accept(&listeners, control.as_ref(), &queue, running)
-        })?;
+        });
+        // The workers are done, so nothing more is authorized.
+        self.replay.finish();
+        served?;
         self.stop_idle_suspend();
         self.runs.shutdown(RUN_SHUTDOWN_WAIT);
         Ok(())

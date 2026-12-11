@@ -274,16 +274,21 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   `machines.json`, owner-only. Removing a machine removes its stored
   credentials before the name can be reused.
 - A restarted daemon can only tell a captured request from a new one by its
-  timestamp, so it holds every paired request signed up to 5 seconds after it
-  started, whether or not the earlier run saw it. It also holds anything up to
-  the newest timestamp recorded for that client (`replay.json` in its state
-  directory), in case its clock has gone back. With no record to go by, it holds
-  for 60 seconds instead: on the first start after upgrading from a daemon that
-  kept none, or after one that could not write its record and removed it. While
-  the record cannot be written, no paired request is accepted. A first start has
-  no earlier run and only holds what is older than itself. A held request gets
-  no reply: a client waiting for a machine to wake tries again, but would give
-  up on any HTTP refusal. A client whose clock is slow waits that much longer.
+  timestamp. After a clean stop it holds every paired request signed up to 5
+  seconds after it started, whether or not the earlier run saw it. After any
+  other end it holds for 60 seconds: a crash, a power cut, a kill, a stop that
+  could not write the record, or an upgrade from a daemon that kept none. It
+  also holds anything up to the newest timestamp recorded for that client
+  (`replay.json` in its state directory), in case its clock has gone back. A
+  first start has no earlier run and only holds what is older than itself.
+- The record is marked as a serving daemon's before the first request, and only
+  a clean stop clears the mark, so a state directory that turns unwritable
+  cannot leave a stale record that is trusted. A daemon that cannot write the
+  mark does not serve, and while the record cannot be written no paired request
+  is accepted.
+- A held request gets no reply: a client waiting for a machine to wake tries
+  again, but would give up on any HTTP refusal. A client whose clock is slow
+  waits that much longer.
 - The bound on fast clocks is 5 seconds because it is also how long a restart
   holds clients. At 60 seconds the hold alone would outlast the 60 seconds a
   client waits for a wake by default. The Barge machines are expected to keep
