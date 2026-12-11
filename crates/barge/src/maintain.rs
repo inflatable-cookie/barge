@@ -26,8 +26,9 @@ use crate::hold::{self, Mode};
 use crate::os::{inspect_straggler, StragglerWalkOutcome, Tree};
 use crate::pin::pin_state;
 use crate::root::{
-    creating_id, is_creating_leftover, marker_folder, proven_creating_leftover, read_marker,
-    read_marker_in, write_marker, MarkerRead, RootMarker, ADOPTED_ROOT_SCHEMA, MARKER_NAME,
+    creating_id, is_creating_leftover, marker_folder, proven_creating_leftover,
+    proven_creating_leftover_in, read_marker, read_marker_in, write_marker, MarkerRead, RootMarker,
+    ADOPTED_ROOT_SCHEMA, MARKER_NAME,
 };
 use crate::space::{SkippedRoot, SweptRoot};
 use crate::state::{validate_relative_path, StateDir};
@@ -1419,7 +1420,8 @@ fn creating_revalidated(tree: &Tree, path: &Path, area_key: &str, identity: (u64
     let Some(directory) = path.parent() else {
         return false;
     };
-    proven_creating_leftover(
+    proven_creating_leftover_in(
+        tree.directory(),
         directory,
         &entry_name(path),
         &read_marker_in(tree.directory(), path),

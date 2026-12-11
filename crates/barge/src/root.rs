@@ -259,6 +259,27 @@ pub(crate) fn write_creating_ownership(folder: &Path, ownership: &CreatingOwners
     publish(&folder.join(CREATING_NAME), &bytes)
 }
 
+/// Parse ownership bytes, when they are a complete record for `id`.
+fn parse_creating_ownership(bytes: &[u8], id: &str) -> Option<CreatingOwnership> {
+    let ownership: CreatingOwnership = serde_json::from_slice(bytes).ok()?;
+    (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
+}
+
+/// Read a proof file's bytes through an open descriptor, when it opened
+/// as a regular file. The open never follows a symlink and never blocks
+/// on a special file, whatever sits at the path.
+fn read_opened(file: std::io::Result<File>) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut file = file.ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// Read the ownership proof in a creating sibling, when it holds a valid
 /// one for `id`: the ownership file itself, or — when a crash stopped its
 /// publish after the temporary file was completely written but before it
@@ -266,14 +287,13 @@ pub(crate) fn write_creating_ownership(folder: &Path, ownership: &CreatingOwners
 /// never by name alone: a temporary counts only when its bytes parse as a
 /// complete ownership record for this ID, so an incomplete write proves
 /// nothing. A present-but-invalid ownership file is never skipped over.
+/// Every candidate is opened as a regular file without following links,
+/// so a special file at a proof name can neither block nor prove.
 pub(crate) fn read_creating_ownership(folder: &Path, id: &str) -> Option<CreatingOwnership> {
-    let parse = |bytes: &[u8]| -> Option<CreatingOwnership> {
-        let ownership: CreatingOwnership = serde_json::from_slice(bytes).ok()?;
-        (ownership.schema == CREATING_SCHEMA && ownership.id == id).then_some(ownership)
-    };
     let final_path = folder.join(CREATING_NAME);
     if fs::symlink_metadata(&final_path).is_ok() {
-        return fs::read(&final_path).ok().and_then(|bytes| parse(&bytes));
+        let bytes = read_opened(crate::os::open_regular_nofollow(&final_path))?;
+        return parse_creating_ownership(&bytes, id);
     }
     let mut temps: Vec<PathBuf> = fs::read_dir(folder)
         .ok()?
@@ -286,9 +306,38 @@ pub(crate) fn read_creating_ownership(folder: &Path, id: &str) -> Option<Creatin
         })
         .collect();
     temps.sort();
-    temps
-        .into_iter()
-        .find_map(|path| fs::read(&path).ok().and_then(|bytes| parse(&bytes)))
+    temps.into_iter().find_map(|path| {
+        read_opened(crate::os::open_regular_nofollow(&path))
+            .and_then(|bytes| parse_creating_ownership(&bytes, id))
+    })
+}
+
+/// Read the ownership proof through an already-open sibling folder, for
+/// revalidation: names come from listing the folder, but every candidate
+/// is opened relative to the opened descriptor, without following links.
+pub(crate) fn read_creating_ownership_in(
+    directory: &File,
+    folder: &Path,
+    id: &str,
+) -> Option<CreatingOwnership> {
+    match crate::os::open_marker_at(directory, CREATING_NAME) {
+        Ok(file) => {
+            return read_opened(Ok(file)).and_then(|bytes| parse_creating_ownership(&bytes, id));
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut temps: Vec<String> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_temp_of(name, CREATING_NAME))
+        .collect();
+    temps.sort();
+    temps.into_iter().find_map(|name| {
+        read_opened(crate::os::open_marker_at(directory, &name))
+            .and_then(|bytes| parse_creating_ownership(&bytes, id))
+    })
 }
 
 /// Whether `name` is the temporary file a publish writes beside `base`
@@ -341,6 +390,31 @@ pub(crate) fn proven_creating_leftover(
             };
             let sibling = directory.join(name);
             read_creating_ownership(&sibling, id).is_some_and(|own| own.area == area)
+                && creating_contents_are_barges(&sibling)
+        }
+        MarkerRead::Invalid(_) => false,
+    }
+}
+
+/// Whether an opened creating sibling is still a proven half-created root
+/// of `area`, reading its ownership proof through the opened descriptor.
+/// The caller has already established the opened folder's identity; this
+/// is the same proof test as [`proven_creating_leftover`] over that folder.
+pub(crate) fn proven_creating_leftover_in(
+    opened: &File,
+    directory: &Path,
+    name: &str,
+    marker: &MarkerRead,
+    area: &str,
+) -> bool {
+    match marker {
+        MarkerRead::Valid(marker) => marker.area == area && is_creating_leftover(name, marker),
+        MarkerRead::Missing => {
+            let Some(id) = creating_id(name) else {
+                return false;
+            };
+            let sibling = directory.join(name);
+            read_creating_ownership_in(opened, &sibling, id).is_some_and(|own| own.area == area)
                 && creating_contents_are_barges(&sibling)
         }
         MarkerRead::Invalid(_) => false,

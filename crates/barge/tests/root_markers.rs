@@ -347,6 +347,14 @@ fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted
     fs::create_dir(&foreign).unwrap();
     let notes = foreign.join("..barge-root.json.notes.tmp");
     fs::write(&notes, b"the caller's own notes").unwrap();
+    // Even a special file at the ownership name must not block maintain's
+    // proof check or count as proof.
+    let fifo = foreign.join(".barge-creating.json");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
     for entry in [&foreign, &notes] {
         set_mtime(entry, NOW_MS - 8 * DAY_MS);
     }
@@ -372,6 +380,7 @@ fn a_foreign_creating_folder_in_a_non_scratch_area_is_reported_and_never_deleted
         report.stragglers
     );
     assert_eq!(fs::read(&notes).unwrap(), b"the caller's own notes");
+    assert!(fs::symlink_metadata(&fifo).is_ok(), "the FIFO is untouched");
 }
 
 #[test]

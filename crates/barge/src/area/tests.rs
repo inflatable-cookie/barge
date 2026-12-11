@@ -1190,6 +1190,71 @@ fn a_crash_before_the_ownership_rename_still_proves_the_sibling_by_its_complete_
 }
 
 #[test]
+fn special_files_at_proof_names_neither_block_nor_prove() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let directory = area.location().unwrap().path().unwrap().to_path_buf();
+    fs::create_dir_all(&directory).unwrap();
+    let mkfifo = |path: &Path| {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success());
+    };
+
+    // A FIFO at the ownership file name: reading it must not block, and
+    // it proves nothing.
+    let fifo_final = directory.join(".barge-creating-aaaaaaaaaaaaaaaa");
+    fs::create_dir(&fifo_final).unwrap();
+    mkfifo(&fifo_final.join(root::CREATING_NAME));
+
+    // A FIFO at an ownership temporary name.
+    let fifo_temp = directory.join(".barge-creating-bbbbbbbbbbbbbbbb");
+    fs::create_dir(&fifo_temp).unwrap();
+    mkfifo(&fifo_temp.join("..barge-creating.json.4242.1.tmp"));
+
+    // A symlink at the ownership name pointing at a complete, valid
+    // ownership record elsewhere: following it would prove the folder,
+    // so the read must refuse to follow.
+    let linked = directory.join(".barge-creating-cccccccccccccccc");
+    fs::create_dir(&linked).unwrap();
+    let target = directory.join("elsewhere.json");
+    fs::write(
+        &target,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"cccccccccccccccc","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, linked.join(root::CREATING_NAME)).unwrap();
+
+    // A symlink at a temporary name, likewise refused.
+    let linked_temp = directory.join(".barge-creating-dddddddddddddddd");
+    fs::create_dir(&linked_temp).unwrap();
+    let target2 = directory.join("elsewhere2.json");
+    fs::write(
+        &target2,
+        br#"{"schema":"barge.creating/1","area":"test/roots","id":"dddddddddddddddd","created_unix_ms":1}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &target2,
+        linked_temp.join("..barge-creating.json.4242.1.tmp"),
+    )
+    .unwrap();
+
+    let listing = area.list_without_bytes().unwrap();
+    assert!(listing.roots.is_empty(), "{listing:?}");
+    assert_eq!(listing.stragglers.len(), 4, "{listing:?}");
+    for sibling in [&fifo_final, &fifo_temp, &linked, &linked_temp] {
+        assert!(
+            listing.stragglers.iter().any(|s| &s.path == sibling),
+            "{} reported unproven",
+            sibling.display()
+        );
+    }
+}
+
+#[test]
 fn unknown_creating_prefix_entries_are_reported_as_stragglers() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
