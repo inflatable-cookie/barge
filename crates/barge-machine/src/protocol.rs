@@ -540,6 +540,16 @@ pub struct PendingPairRequest {
     pub expires_at_unix_ms: u64,
 }
 
+/// `barged`'s response to `GET /v1/control-socket`, which it gives only to
+/// callers on its own machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlSocketLocation {
+    /// The document's schema, [`CONTROL_SOCKET_SCHEMA`](crate::CONTROL_SOCKET_SCHEMA).
+    pub schema: String,
+    /// Where that daemon serves its control socket.
+    pub socket: std::path::PathBuf,
+}
+
 /// `barged`'s response to `GET /v1/pair/pending`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPairList {

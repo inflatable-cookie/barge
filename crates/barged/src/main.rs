@@ -6,7 +6,7 @@
 //! trust").
 
 use std::io::{self, BufRead, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -46,7 +46,7 @@ const USAGE: &str = "\
 usage:
   barged [--config PATH]
   barged presence --output PATH
-  barged pair --approve [--config PATH] [--request ID] [--deny] [--yes]
+  barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]
   barged clients list [--config PATH]
   barged clients remove <client-id> [--config PATH]";
 
@@ -348,7 +348,7 @@ fn run_pair(arguments: &[String]) -> Result<()> {
     let mut deny = false;
     let mut yes = false;
     let mut request_id: Option<String> = None;
-    let mut url: Option<String> = None;
+    let mut socket: Option<PathBuf> = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -369,16 +369,16 @@ fn run_pair(arguments: &[String]) -> Result<()> {
                     .ok_or_else(|| Error::new("--request needs a request ID"))?;
                 request_id = Some(id.clone());
             }
-            "--url" => {
+            "--socket" => {
                 index += 1;
-                let value = arguments
+                let path = arguments
                     .get(index)
-                    .ok_or_else(|| Error::new("--url needs a daemon URL"))?;
-                url = Some(value.clone());
+                    .ok_or_else(|| Error::new("--socket needs a path"))?;
+                socket = Some(PathBuf::from(path));
             }
             other => {
                 return Err(Error::new(format!(
-                    "unknown pair option {other:?}; usage: barged pair --approve [--config PATH] [--request ID] [--deny] [--yes]"
+                    "unknown pair option {other:?}; usage: barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]"
                 )));
             }
         }
@@ -389,8 +389,8 @@ fn run_pair(arguments: &[String]) -> Result<()> {
             "pairing no longer prints a key; start pairing from a client and run `barged pair --approve` to approve it",
         ));
     }
-    let base = match url {
-        Some(base) => base,
+    let socket = match socket {
+        Some(socket) => socket,
         None => {
             let config = Config::load(&config_path)?;
             if config.serving() == Serving::Tailnet {
@@ -398,10 +398,10 @@ fn run_pair(arguments: &[String]) -> Result<()> {
                     "pair requires a LAN address: set mode to lan, or add a tailscale block beside a LAN listen",
                 ));
             }
-            local_daemon_url(config.listen)?
+            config.control_socket()
         }
     };
-    let client = DaemonClient::at(base);
+    let client = DaemonClient::control(socket);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     run_pair_approve(
@@ -412,21 +412,6 @@ fn run_pair(arguments: &[String]) -> Result<()> {
         &mut stdin,
         &mut stdout,
     )
-}
-
-fn local_daemon_url(listen: SocketAddr) -> Result<String> {
-    if listen.port() == 0 {
-        return Err(Error::new(
-            "config listen port is 0; pass --url http://127.0.0.1:<port>",
-        ));
-    }
-    let addr = match listen.ip() {
-        IpAddr::V6(_) if listen.ip().is_loopback() || listen.ip().is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), listen.port())
-        }
-        _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port()),
-    };
-    Ok(format!("http://{addr}"))
 }
 
 fn run_pair_approve(
@@ -623,6 +608,7 @@ mod tests {
     use super::*;
     use barged::InterfaceInfo;
     use std::io::Cursor;
+    use std::net::Ipv4Addr;
     use std::thread;
 
     struct FixedNetworkLookup(InterfaceInfo);
@@ -737,10 +723,12 @@ mod tests {
     #[test]
     fn pair_approve_lists_codes_and_approves_selected_request() {
         let temp = barge::testing::TempDir::new("barged-cli-approve").unwrap();
+        let alias = temp.short_alias().unwrap();
         let config = Config::parse(
             format!(
-                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{}}}"#,
-                serde_json::to_string(temp.path()).unwrap()
+                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
+                serde_json::to_string(temp.path()).unwrap(),
+                serde_json::to_string(&alias.child("c.sock")).unwrap()
             )
             .as_bytes(),
         )
@@ -763,6 +751,7 @@ mod tests {
         let server = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
 
         let client = DaemonClient::at(format!("http://{addr}"));
+        let local = DaemonClient::control(config.control_socket());
         let keys = barge_machine::KeyPair::generate().unwrap();
         let started = client
             .start_pair("MacBook", &keys.public_key_hex())
@@ -774,9 +763,15 @@ mod tests {
             .code()
             .to_string();
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !config.control_socket().exists() {
+            assert!(std::time::Instant::now() < deadline, "no control socket");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+
         let mut output = Vec::new();
         let mut input = Cursor::new(b"1\n");
-        run_pair_approve(&client, None, false, false, &mut input, &mut output).unwrap();
+        run_pair_approve(&local, None, false, false, &mut input, &mut output).unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(text.contains("MacBook"), "{text}");
         assert!(text.contains(&expected_code), "{text}");

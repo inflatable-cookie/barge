@@ -5,12 +5,16 @@
 //! pending power action, so a thread pool would add concurrency (and races)
 //! without adding anything.
 
+mod control;
+mod guard;
 mod services;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,7 +34,8 @@ use barge_machine::{
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{PresenceConfig, Serving, TailnetListen};
+use self::control::ControlSocket;
+use crate::config::{ControlSettings, PresenceConfig, Serving, TailnetListen};
 use crate::idle_suspend::{Handback, HandbackSettings, Work};
 use crate::mdns::{MdnsAdvertiser, MdnsRegistration, ServiceAdvertisement};
 use crate::net::{NetworkLookup, SystemNetworkLookup};
@@ -173,6 +178,10 @@ pub(crate) enum Surface {
 pub struct Daemon {
     listen: SocketAddr,
     display_name: String,
+    /// Extra names a `Host` header may use for this machine.
+    hosts: Vec<String>,
+    /// The local control socket a LAN daemon serves while it runs.
+    control: ControlSettings,
     controller: PowerController,
     peers: Arc<dyn PeerLookup>,
     allowlist: Allowlist,
@@ -187,6 +196,9 @@ pub struct Daemon {
     /// combined shape; the side is built from it.
     tailnet_listen: Option<TailnetListen>,
     tailnet: Option<Mutex<TailnetSide>>,
+    /// Asks tailscaled for this node's name in the tailnet-only shape, which
+    /// has no tailnet side to learn it from.
+    node_status: Option<Box<dyn TailnetStatus>>,
     nonces: Arc<Mutex<HashMap<String, u64>>>,
     runs: Arc<RunManager>,
     offloop_in_flight: Arc<AtomicUsize>,
@@ -452,6 +464,49 @@ impl fmt::Debug for Daemon {
     }
 }
 
+/// The endpoints that decide a pairing.
+#[derive(Debug, Clone, Copy)]
+enum PairRoute<'a> {
+    Pending,
+    Approve(&'a str),
+    Deny(&'a str),
+}
+
+impl<'a> PairRoute<'a> {
+    fn parse(path: &'a str) -> Option<Self> {
+        let rest = path.strip_prefix("/v1/pair/")?;
+        if rest == "pending" {
+            return Some(Self::Pending);
+        }
+        let (id, action) = rest.split_once('/')?;
+        if !valid_segment(id) {
+            return None;
+        }
+        match action {
+            "approve" => Some(Self::Approve(id)),
+            "deny" => Some(Self::Deny(id)),
+            _ => None,
+        }
+    }
+}
+
+/// A TCP or Unix connection a request is read from.
+trait Connection: Read + Write {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl Connection for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+}
+
+impl Connection for UnixStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
+    }
+}
+
 /// A refusal: the HTTP status and the error document to send.
 type Refusal = (u16, String);
 type Answer = std::result::Result<(u16, String), Refusal>;
@@ -484,6 +539,7 @@ impl Daemon {
             .with_power(controller.clone())
             .with_keep_awake_after_s(config.power.keep_awake_after_s)
             .with_state_dir(state_dir)
+            .with_private_paths(config.private_paths())
             .with_sealing_key(
                 state.machine_id().to_string(),
                 Arc::clone(state.sealing_key()),
@@ -499,6 +555,8 @@ impl Daemon {
         let mut daemon = Self {
             listen: config.listen,
             display_name,
+            hosts: config.hosts.clone(),
+            control: config.control_settings()?,
             controller,
             peers,
             allowlist: config.allowlist(),
@@ -511,6 +569,9 @@ impl Daemon {
             serving: config.serving(),
             tailnet_listen,
             tailnet: None,
+            node_status: (config.serving() == Serving::Tailnet).then(|| {
+                Box::new(TailscaleStatus::new(config.tailnet_socket())) as Box<dyn TailnetStatus>
+            }),
             nonces: Arc::new(Mutex::new(HashMap::new())),
             runs,
             offloop_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -541,6 +602,8 @@ impl Daemon {
             self.tailnet = Some(Mutex::new(TailnetSide::new(
                 listen, lan_port, status, timing,
             )));
+        } else if self.serving == Serving::Tailnet {
+            self.node_status = Some(status);
         }
         self
     }
@@ -610,6 +673,27 @@ impl Daemon {
         self.listen
     }
 
+    /// Where a LAN daemon serves its local control socket.
+    pub fn control_socket(&self) -> &Path {
+        &self.control.socket
+    }
+
+    /// Bind the control socket for a LAN daemon, the only shape that pairs.
+    /// One the operator configured must work; the default only warns.
+    fn bind_control(&self) -> crate::Result<Option<ControlSocket>> {
+        if !self.has_lan() {
+            return Ok(None);
+        }
+        match ControlSocket::bind(&self.control.socket, self.control.owner) {
+            Ok(socket) => Ok(Some(socket)),
+            Err(error) if self.control.configured => Err(error),
+            Err(error) => {
+                eprintln!("barged: warning: {error}; local pairing approval is unavailable");
+                Ok(None)
+            }
+        }
+    }
+
     pub fn state_store(&self) -> &DaemonState {
         &self.state
     }
@@ -626,8 +710,9 @@ impl Daemon {
     }
 
     /// Bind the configured address and, when serving a specific LAN address,
-    /// also bind loopback on the same port so local callers (Decky plugin,
-    /// `barged pair --approve`) can reach `127.0.0.1:<port>`. The tailnet
+    /// also bind loopback on the same port so local clients can reach
+    /// `127.0.0.1:<port>`. A loopback caller is trusted no more than a LAN
+    /// one; local approval uses the control socket. The tailnet
     /// listener is not bound here: it comes up from the serving loop, so a
     /// tailscaled that is not running yet does not stop the LAN half.
     pub fn bind_all(&self) -> crate::Result<Vec<TcpListener>> {
@@ -678,6 +763,7 @@ impl Daemon {
             .enable_time()
             .build()
             .map_err(|error| Error::new(format!("cannot start service tunnel worker: {error}")))?;
+        let control = self.bind_control()?;
         self.check_tailnet(Instant::now());
         let _mdns = self.start_mdns(listeners.first());
         let primary = self.primary_surface();
@@ -695,6 +781,14 @@ impl Daemon {
                     Err(error) => {
                         return Err(Error::new(format!("cannot accept a request: {error}")))
                     }
+                }
+            }
+            if let Some(socket) = &control {
+                if let Some(stream) = socket.accept().map_err(|error| {
+                    Error::new(format!("cannot accept a control request: {error}"))
+                })? {
+                    accepted_any = true;
+                    self.handle_control(socket, stream);
                 }
             }
             if let Some((stream, peer)) = self.accept_tailnet()? {
@@ -863,6 +957,11 @@ impl Daemon {
             }
         };
 
+        if let Err((status, body)) = self.refuse_browser(&head.headers) {
+            write_json_response(&mut stream, status, &body);
+            return;
+        }
+
         // Run potentially large or git-invoking run endpoints off the accept
         // loop so a slow upload or commit probe never stalls `/v1/state`,
         // power actions, cancel requests or pairing approvals.
@@ -1003,6 +1102,16 @@ impl Daemon {
         let request_power = opts_in("power=1");
         let method = request.method.as_str();
 
+        if path == "/v1/control-socket" {
+            require_lan_surface(surface)?;
+            return match method {
+                "GET" => self
+                    .control_location(peer)
+                    .map(|(s, b)| Handled::Json(s, b)),
+                _ => Err(method_not_allowed(path, method)),
+            };
+        }
+
         if path == "/v1/pair" {
             require_lan_surface(surface)?;
             return match method {
@@ -1011,45 +1120,14 @@ impl Daemon {
             };
         }
 
-        if path == "/v1/pair/pending" {
+        if let Some(route) = PairRoute::parse(&path) {
             require_lan_surface(surface)?;
-            self.authorize_lan_or_localhost(request, peer)?;
-            return match method {
-                "GET" => self.pair_pending().map(|(s, b)| Handled::Json(s, b)),
-                _ => Err(method_not_allowed(path, method)),
-            };
+            self.authorize_signed(request)?;
+            return self.pair_route(route, method, &path, body);
         }
 
         if let Some(rest) = path.strip_prefix("/v1/pair/") {
             require_lan_surface(surface)?;
-            if let Some(id) = rest.strip_suffix("/approve") {
-                if !valid_segment(id) {
-                    return Err((
-                        404,
-                        failure("not_found", format!("{path} is not an endpoint")),
-                    ));
-                }
-                self.authorize_lan_or_localhost(request, peer)?;
-                return match method {
-                    "POST" => self
-                        .pair_approve(id, body)
-                        .map(|(s, b)| Handled::Json(s, b)),
-                    _ => Err(method_not_allowed(path, method)),
-                };
-            }
-            if let Some(id) = rest.strip_suffix("/deny") {
-                if !valid_segment(id) {
-                    return Err((
-                        404,
-                        failure("not_found", format!("{path} is not an endpoint")),
-                    ));
-                }
-                self.authorize_lan_or_localhost(request, peer)?;
-                return match method {
-                    "POST" => self.pair_deny(id, body).map(|(s, b)| Handled::Json(s, b)),
-                    _ => Err(method_not_allowed(path, method)),
-                };
-            }
             if valid_segment(rest) {
                 return match method {
                     "GET" => self.pair_status(rest).map(|(s, b)| Handled::Json(s, b)),
@@ -1208,20 +1286,32 @@ impl Daemon {
         self.auth_context().authorize_caller(request, peer, surface)
     }
 
-    fn authorize_lan_or_localhost(
-        &self,
-        request: &Request,
-        peer: Option<SocketAddr>,
-    ) -> std::result::Result<PeerNode, Refusal> {
-        if peer.is_some_and(|addr| addr.ip().is_loopback()) && !has_auth_headers(request) {
-            return Ok(PeerNode::new("localhost", "localhost"));
-        }
+    /// Pairing decisions over TCP need a paired client's signature, wherever
+    /// the connection came from.
+    fn authorize_signed(&self, request: &Request) -> std::result::Result<PeerNode, Refusal> {
         self.auth_context().authorize_lan_digest(
             &request.method,
             &request.url,
             &request.headers,
             &auth::hex(&Sha256::digest(request.body.as_bytes())),
         )
+    }
+
+    /// Answer a pairing decision endpoint for a caller already authorized.
+    fn pair_route(
+        &self,
+        route: PairRoute<'_>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> RouteOutcome {
+        let answer = match (route, method) {
+            (PairRoute::Pending, "GET") => self.pair_pending(),
+            (PairRoute::Approve(id), "POST") => self.pair_approve(id, body),
+            (PairRoute::Deny(id), "POST") => self.pair_deny(id, body),
+            _ => Err(method_not_allowed(path.to_string(), method)),
+        };
+        answer.map(|(status, body)| Handled::Json(status, body))
     }
 
     #[cfg(test)]
@@ -1813,7 +1903,7 @@ fn parse_document<T: serde::de::DeserializeOwned>(body: &str) -> std::result::Re
     })
 }
 
-fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
+fn write_json_response(stream: &mut impl Write, status: u16, body: &str) {
     let response = json_response(status, body);
     if let Err(error) = stream.write_all(response.as_bytes()) {
         eprintln!("barged: cannot answer the client: {error}");
@@ -2026,10 +2116,6 @@ fn headers_have_auth(headers: &[(String, String)]) -> bool {
         || find_header(headers, auth::CLIENT_ID).is_some()
 }
 
-fn has_auth_headers(request: &Request) -> bool {
-    headers_have_auth(&request.headers)
-}
-
 #[cfg(target_os = "linux")]
 fn default_notifier() -> Arc<dyn PairingNotifier> {
     Arc::new(crate::notify::DesktopNotifier)
@@ -2068,7 +2154,7 @@ struct RequestHead {
     deadline: Instant,
 }
 
-fn read_request_head(stream: &mut TcpStream) -> std::result::Result<RequestHead, Refusal> {
+fn read_request_head(stream: &mut impl Connection) -> std::result::Result<RequestHead, Refusal> {
     let bad = || {
         (
             400,
@@ -2151,15 +2237,15 @@ fn read_request_head(stream: &mut TcpStream) -> std::result::Result<RequestHead,
 
 /// Reads exactly the declared body length, including bytes prefetched with
 /// the headers. A single deadline covers the whole body regardless of progress.
-struct RequestBody<'a> {
-    stream: &'a mut TcpStream,
+struct RequestBody<'a, S> {
+    stream: &'a mut S,
     buffered: &'a [u8],
     remaining: usize,
     deadline: Instant,
 }
 
-impl<'a> RequestBody<'a> {
-    fn new(stream: &'a mut TcpStream, head: &'a RequestHead, deadline: Instant) -> Self {
+impl<'a, S: Connection> RequestBody<'a, S> {
+    fn new(stream: &'a mut S, head: &'a RequestHead, deadline: Instant) -> Self {
         Self {
             stream,
             buffered: &head.buffered[head.header_end..],
@@ -2169,7 +2255,7 @@ impl<'a> RequestBody<'a> {
     }
 }
 
-impl Read for RequestBody<'_> {
+impl<S: Connection> Read for RequestBody<'_, S> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let limit = buffer.len().min(self.remaining);
         if limit == 0 {
@@ -2201,7 +2287,7 @@ impl Read for RequestBody<'_> {
 }
 
 fn read_request_body(
-    stream: &mut TcpStream,
+    stream: &mut impl Connection,
     head: RequestHead,
     max_body: u64,
     body_deadline: Instant,
@@ -2297,7 +2383,7 @@ mod tests {
     use crate::{PeerError, Result as DaemonResult};
 
     #[derive(Debug)]
-    struct FixedLookup(Option<PeerNode>);
+    pub(super) struct FixedLookup(pub(super) Option<PeerNode>);
 
     impl PeerLookup for FixedLookup {
         fn identify(&self, _peer: SocketAddr) -> std::result::Result<PeerNode, PeerError> {
@@ -2308,7 +2394,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct NoPower;
+    pub(super) struct NoPower;
 
     impl crate::PowerBackend for NoPower {
         fn perform(
@@ -2337,7 +2423,7 @@ mod tests {
         .unwrap()
     }
 
-    fn lan_config(temp: &barge::testing::TempDir) -> Config {
+    pub(super) fn lan_config(temp: &barge::testing::TempDir) -> Config {
         Config::parse(
             format!(
                 r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{}}}"#,
@@ -2557,6 +2643,38 @@ mod tests {
     }
 
     #[test]
+    fn runs_are_given_the_paths_the_daemon_keeps_private() {
+        let temp = barge::testing::TempDir::new("barged-private-wiring").unwrap();
+        let config = Config::parse(
+            format!(
+                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
+                serde_json::to_string(&temp.child("state")).unwrap(),
+                serde_json::to_string(&temp.child("sockets/c.sock")).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(None));
+        let daemon = Daemon::new(&config, controller, peers, clock).unwrap();
+        let mount = |dir: &str| {
+            let source = temp.child(dir);
+            daemon
+                .runs
+                .private_paths()
+                .check(&[barge_containers::BindMount {
+                    target: source.clone(),
+                    source,
+                    read_only: true,
+                }])
+        };
+        assert!(mount("sockets").is_err());
+        assert!(mount("state").is_err());
+        assert!(mount("tools").is_ok());
+    }
+
+    #[test]
     fn machine_state_only_reports_run_metadata_on_opt_in() {
         let temp = barge::testing::TempDir::new("barged-run-state").unwrap();
         let mut config = tailscale_config(&temp);
@@ -2669,8 +2787,10 @@ mod tests {
             daemon.handle(stream, peer, Surface::Tailnet, runtime.handle());
         });
         let mut slow = TcpStream::connect(address).unwrap();
-        slow.write_all(b"POST /v1/power HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
-            .unwrap();
+        slow.write_all(
+            b"POST /v1/power HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{",
+        )
+        .unwrap();
         ready.recv().unwrap();
         let (stop_drip, stopped) = std::sync::mpsc::channel();
         let drip = std::thread::spawn(move || {
@@ -2747,7 +2867,38 @@ mod tests {
     }
 
     #[test]
-    fn approval_routes_refuse_unsigned_non_localhost_caller_and_allow_localhost() {
+    fn only_a_caller_on_this_machine_learns_where_the_control_socket_is() {
+        let temp = barge::testing::TempDir::new("barged-control-location").unwrap();
+        let clock = Arc::new(crate::SystemClock);
+        let controller = PowerController::new(Arc::new(NoPower), clock.clone());
+        let peers = Arc::new(FixedLookup(None));
+        let daemon = Daemon::new(&lan_config(&temp), controller, peers, clock).unwrap();
+        let request = Request {
+            method: "GET".to_string(),
+            url: "/v1/control-socket".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+        };
+
+        let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let (status, body) = daemon.route(&request, Some(local), Surface::Lan).unwrap();
+        assert_eq!(status, 200);
+        let socket = temp.child("control.sock");
+        assert!(
+            body.contains(&serde_json::to_string(&socket).unwrap()),
+            "{body}"
+        );
+
+        let remote: SocketAddr = "192.0.2.50:40000".parse().unwrap();
+        for peer in [Some(remote), None] {
+            let refused = daemon.route(&request, peer, Surface::Lan).unwrap_err();
+            assert_eq!(refused.0, 404, "{peer:?}");
+            assert!(!refused.1.contains("control.sock"), "{}", refused.1);
+        }
+    }
+
+    #[test]
+    fn approval_routes_refuse_every_unsigned_caller_including_loopback() {
         let temp = barge::testing::TempDir::new("barged-approval-auth").unwrap();
         let config = lan_config(&temp);
         let controller = PowerController::new(Arc::new(NoPower), Arc::new(crate::SystemClock));
@@ -2773,44 +2924,13 @@ mod tests {
                 headers: Vec::new(),
                 body: String::new(),
             };
-            let refused = daemon
-                .route(&req, Some(non_localhost), Surface::Lan)
-                .unwrap_err();
-            assert_eq!(refused.0, 401, "{method} {url}");
-            let no_peer = daemon.route(&req, None, Surface::Lan).unwrap_err();
-            assert_eq!(no_peer.0, 401, "{method} {url} with None peer");
+            for peer in [Some(non_localhost), Some(localhost), None] {
+                let refused = daemon.route(&req, peer, Surface::Lan).unwrap_err();
+                assert_eq!(refused.0, 401, "{method} {url} from {peer:?}");
+            }
         }
 
-        // Localhost succeeds on pending list (empty) and reaches 404 on unknown req1.
-        let pending_req = Request {
-            method: "GET".to_string(),
-            url: "/v1/pair/pending".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-        };
-        assert_eq!(
-            daemon
-                .route(&pending_req, Some(localhost), Surface::Lan)
-                .unwrap()
-                .0,
-            200
-        );
-
-        let approve_req = Request {
-            method: "POST".to_string(),
-            url: "/v1/pair/req1/approve".to_string(),
-            headers: Vec::new(),
-            body: String::new(),
-        };
-        assert_eq!(
-            daemon
-                .route(&approve_req, Some(localhost), Surface::Lan)
-                .unwrap_err()
-                .0,
-            404
-        );
-
-        // Unsigned localhost is STILL refused on protected non-approval routes.
+        // And on the other protected routes.
         let state_req = Request {
             method: "GET".to_string(),
             url: "/v1/state".to_string(),

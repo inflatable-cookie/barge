@@ -1,0 +1,1 @@
+`barged` no longer trusts unsigned loopback callers to approve pairings: local approval uses a Unix control socket with peer-credential checks, and requests with an `Origin` header or a foreign `Host` are refused.

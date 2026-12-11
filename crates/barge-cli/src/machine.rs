@@ -937,7 +937,7 @@ fn decide_pair<S: DatagramSender, B: MdnsBrowser>(
     };
     let registry = (env.discover)()?;
     let machine = find_machine(&registry, name)?;
-    let client = lan_client(&registry, &machine)?;
+    let client = approver(&registry, &machine)?;
     let request = match request {
         Some(id) => id,
         None => prompt_pair_request(&client, verb)?,
@@ -1254,6 +1254,20 @@ fn lan_client(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
             None => DaemonClient::for_lan_unauthenticated(machine),
         },
     )
+}
+
+/// Who decides a pairing: a paired client signs, and an unpaired one on the
+/// daemon's own machine uses its control socket.
+fn approver(registry: &Registry, machine: &Machine) -> Result<DaemonClient> {
+    #[cfg(unix)]
+    if registry
+        .credentials(machine.name())
+        .map_err(machine_error)?
+        .is_none()
+    {
+        return Ok(DaemonClient::for_local_approval(machine));
+    }
+    lan_client(registry, machine)
 }
 
 /// Remember the route that reached a machine, so it is tried first next time.

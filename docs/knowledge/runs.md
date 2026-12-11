@@ -471,6 +471,8 @@ The machine needs [`barged` installed](../install-barged.md#run-modes) with
 runs enabled, a run mode and a writable registered volume. The machine's
 operator selects the mode in the daemon's config. The caller must use a
 paired identity or an allowlisted tailnet node.
+A native run is inside the daemon account's
+[trust boundary](machines.md#remote-runs): it can pair and approve clients.
 See [daemon trust and execution limits](machines.md#remote-runs) for the
 container mount, credential-exclusion and cleanup contract.
 

@@ -25,6 +25,7 @@ use barge_containers::{BindMount, ContainerSpec, Engine, Network, Podman, Runnin
 use barge_machine::{RunImage, RunOutputStream};
 
 use crate::runs::places::{RunPlaces, PLACE_VARS};
+use crate::runs::private::PrivatePaths;
 use crate::runs::transient;
 use crate::runs::RunBudget;
 use crate::{Error, Result};
@@ -245,6 +246,8 @@ pub(crate) struct ContainerRun<'a> {
     pub(crate) cred_socket: Option<&'a Path>,
     /// Run-private secrets directory mounted read-only only during phases with file secrets.
     pub(crate) secrets_dir: Option<&'a Path>,
+    /// What none of this container's mounts may expose.
+    pub(super) private: &'a PrivatePaths,
 }
 
 /// Derive an unambiguous podman container name from a validated run ID and
@@ -454,6 +457,8 @@ fn build_container_spec(
     if let ContainerStorage::Legacy(cargo_home) = container.storage {
         mount_legacy_toolchain(&mut mounts, &container.host_env.home, cargo_home)?;
     }
+
+    container.private.check(&mounts)?;
 
     let env: BTreeMap<_, _> = env
         .iter()
@@ -1131,6 +1136,77 @@ mod tests {
         )
     }
 
+    /// Containers run as the daemon's uid, so a socket anywhere in a mount is
+    /// theirs to approve a pairing with.
+    #[test]
+    fn a_container_is_refused_rather_than_mount_the_socket_or_daemon_state() {
+        let temp = TempDir::new("barged-private-mounts").unwrap();
+        let host = host_env(&temp);
+        let build = temp.child("build");
+        let rustup = temp.folder("home/.rustup/barged").unwrap();
+        let cargo_tool = temp.folder("home/.cargo/tool").unwrap();
+        let linked = temp.child("linked");
+        std::os::unix::fs::symlink(&rustup, &linked).unwrap();
+        let cargo_home = temp.child("cargo-home/shared");
+        let state = temp.folder("state").unwrap();
+        let build_spec = |private: PrivatePaths| {
+            let container = ContainerRun {
+                image: "image",
+                name: "private".into(),
+                host_env: &host,
+                build_root: &build,
+                storage: ContainerStorage::Legacy(&cargo_home),
+                offline: false,
+                mirror_dir: None,
+                extra_mirror_dirs: &[],
+                exec_helper: &temp.child("helper"),
+                cred_socket: None,
+                secrets_dir: None,
+                private: &private,
+            };
+            build_container_spec(
+                &container,
+                &temp.child("helper"),
+                &temp.child("status"),
+                &build.join("checkout"),
+                &build,
+                &[],
+                &BTreeMap::new(),
+            )
+            .map(|_| ())
+        };
+        let refused = |private: PrivatePaths| {
+            let error = build_spec(private).unwrap_err();
+            assert!(error.message().contains("would expose"), "{error}");
+        };
+
+        let socket_at = |socket: PathBuf| PrivatePaths::new(vec![state.clone()], vec![socket]);
+        build_spec(socket_at(temp.child("home/c.sock"))).unwrap();
+        // The socket under each automatic toolchain mount, also by a symlink.
+        for dir in [&rustup, &cargo_tool, &linked] {
+            refused(socket_at(dir.join("c.sock")));
+        }
+        // A private directory inside a mount, and a mount inside it.
+        for tree in [rustup.clone(), temp.child("home/.cargo")] {
+            refused(PrivatePaths::new(vec![tree], Vec::new()));
+        }
+
+        // A config kept among Cargo's files is mounted by itself, from inside
+        // the config directory.
+        let config_file = temp.child("home/.cargo/barged.json");
+        fs::write(
+            &config_file,
+            serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "mode": "lan",
+                "state_dir": state,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        refused(crate::Config::load(&config_file).unwrap().private_paths());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_podman_run_args(
         container: &ContainerRun<'_>,
@@ -1333,6 +1409,7 @@ mod tests {
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
         let args = build_podman_run_args(
             &container,
@@ -1441,6 +1518,7 @@ mod tests {
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
         let argv = vec!["cargo".to_string(), "test".to_string()];
         let invocation = build_podman_run_args(
@@ -1642,6 +1720,7 @@ mod tests {
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
 
         let result = build_podman_run_args(
@@ -2086,6 +2165,7 @@ exit 1
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
 
         let cancel_after_output = matches!(scenario, ReapScenario::Cancel);
@@ -2191,6 +2271,7 @@ exit 1
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2245,6 +2326,7 @@ exit 1
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -2431,6 +2513,7 @@ exit 0
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
 
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2563,6 +2646,7 @@ exit 0
             exec_helper: &helper,
             cred_socket: None,
             secrets_dir: None,
+            private: &PrivatePaths::default(),
         };
         let invocation = build_podman_run_args(
             &container,
