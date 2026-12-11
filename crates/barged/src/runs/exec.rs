@@ -1404,8 +1404,10 @@ mod tests {
         .expect("write credentials.toml");
         let cargo_config = cargo_home.join("config.toml");
         let legacy_cargo_config = cargo_home.join("config");
+        let other_cargo_entry = cargo_home.join("extra-tools");
         fs::write(&cargo_config, "[net]\nretry = 2\n").expect("write cargo config.toml");
         fs::write(&legacy_cargo_config, "[net]\nretry = 2\n").expect("write legacy config");
+        fs::create_dir(&other_cargo_entry).expect("create extra tools directory");
         fs::write(
             cargo_home.join("credentials"),
             "[registry]\ntoken = \"legacy-secret\"\n",
@@ -1502,6 +1504,7 @@ mod tests {
             &cargo_bin,
             &cargo_config,
             &legacy_cargo_config,
+            &other_cargo_entry,
             &rustup_home,
         ] {
             assert!(volumes.contains(&format!("{}:{}:ro", tool.display(), tool.display()).as_str()));
@@ -1523,6 +1526,24 @@ mod tests {
                     .contains(&format!("{}:{}", lock_path.display(), lock_path.display()).as_str()),
                 "expected {lock_file} bind mount for cross-slot/host lock sharing: {volumes:?}"
             );
+        }
+        for volume in &volumes {
+            let (source, _) = volume
+                .split_once(':')
+                .expect("bind mount uses source:target");
+            if let Ok(entry) = Path::new(source).strip_prefix(&cargo_home) {
+                let writable = [
+                    "registry",
+                    "git",
+                    ".package-cache",
+                    ".package-cache-mutate",
+                    ".global-cache",
+                ];
+                assert!(
+                    volume.ends_with(":ro") || writable.iter().any(|name| entry == Path::new(name)),
+                    "unexpected writable host Cargo mount: {volume}"
+                );
+            }
         }
         assert!(
             !volumes.iter().any(|v| {

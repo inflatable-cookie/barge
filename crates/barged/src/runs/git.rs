@@ -548,7 +548,7 @@ mod tests {
     use super::*;
     use barge::testing::TempDir;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
     fn resync_replaces_previous_checkout_and_git_metadata() {
@@ -559,6 +559,7 @@ mod tests {
             user: "tester".into(),
             transient_units: false,
         };
+        fs::create_dir(&host.home).unwrap();
         let source = temp.child("source");
         run_git(
             isolated_git_command(&host)
@@ -598,27 +599,87 @@ mod tests {
         )
         .unwrap();
 
-        let checkout = temp.child("checkout");
-        let sync = || sync_checkout(&host, &mirror_root, &checkout, &base, None, &tree, false);
-        assert_eq!(sync().unwrap(), tree);
+        let checkout = host.home.join("checkout");
+        assert_eq!(
+            sync_checkout(&host, &mirror_root, &checkout, &base, None, &tree, false).unwrap(),
+            tree
+        );
+
+        fs::write(source.join("tracked.txt"), "from the patch\n").unwrap();
+        let patch = run_git(git().args(["diff", "--binary", "HEAD"]), "git diff fixture")
+            .unwrap()
+            .stdout;
+        run_git(git().args(["add", "tracked.txt"]), "git add fixture").unwrap();
+        let patched_tree = git_stdout(git().arg("write-tree"), "git write-tree").unwrap();
 
         let stale_git = checkout.join(".git");
         fs::create_dir(stale_git.join("hooks")).unwrap();
         fs::write(stale_git.join("hooks/post-checkout"), "inert fixture\n").unwrap();
-        for (key, value) in [("core.fsmonitor", "false"), ("core.worktree", ".")] {
+        let outside = host.home.join("outside-checkout");
+        fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel.txt");
+        fs::write(&sentinel, "sentinel\n").unwrap();
+        for (key, value) in [
+            ("core.fsmonitor", outside.join("missing-monitor")),
+            ("core.worktree", outside.clone()),
+        ] {
             run_git(
-                slot_git_command(&host, &checkout).args(["config", "--local", key, value]),
+                slot_git_command(&host, &checkout)
+                    .args(["config", "--local", key])
+                    .arg(value),
                 "git config fixture",
             )
             .unwrap();
         }
-        let outside = temp.child("outside");
-        fs::write(&outside, "sentinel\n").unwrap();
+        // The old patch path must be ignored. Its target is a directory, so
+        // even an attempted regular-file write cannot overwrite the sentinel.
         symlink(&outside, stale_git.join("barge-run.patch")).unwrap();
         fs::remove_file(checkout.join("tracked.txt")).unwrap();
-        symlink(&outside, checkout.join("tracked.txt")).unwrap();
+        symlink(&sentinel, checkout.join("tracked.txt")).unwrap();
 
-        assert_eq!(sync().unwrap(), tree);
+        let bin = temp.child("bin");
+        fs::create_dir(&bin).unwrap();
+        let guard = bin.join("git");
+        // Refuse the first Git call unless the old checkout is already gone.
+        // Keep a trace so a fallback re-clone cannot hide an early call.
+        fs::write(
+            &guard,
+            r#"#!/bin/sh
+set -e
+if [ ! -e "$HOME/git-saw-clean" ]; then
+    if [ -e "$HOME/checkout" ]; then
+        : > "$HOME/git-saw-stale"
+        exit 1
+    fi
+    : > "$HOME/git-saw-clean"
+fi
+exec /usr/bin/env "PATH=${PATH#*:}" git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+        let guarded_host = HostEnv {
+            path: format!("{}:{}", bin.display(), host.path),
+            ..host
+        };
+        let synced = sync_checkout(
+            &guarded_host,
+            &mirror_root,
+            &checkout,
+            &base,
+            Some(&patch),
+            &patched_tree,
+            false,
+        );
+        assert!(
+            !guarded_host.home.join("git-saw-stale").exists(),
+            "host Git was invoked before the old checkout was removed"
+        );
+        assert!(
+            guarded_host.home.join("git-saw-clean").is_file(),
+            "the Git guard did not see a clean checkout boundary"
+        );
+        assert_eq!(synced.unwrap(), patched_tree);
         for entry in ["hooks/post-checkout", "barge-run.patch"] {
             assert!(matches!(
                 fs::symlink_metadata(stale_git.join(entry)),
@@ -626,7 +687,7 @@ mod tests {
             ));
         }
         let config = git_stdout(
-            slot_git_command(&host, &checkout).args(["config", "--local", "--list"]),
+            slot_git_command(&guarded_host, &checkout).args(["config", "--local", "--list"]),
             "git config --local --list",
         )
         .unwrap();
@@ -634,9 +695,10 @@ mod tests {
         assert!(!config.contains("core.worktree"), "{config}");
         assert_eq!(
             fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
-            "from the mirror\n"
+            "from the patch\n"
         );
-        assert_eq!(fs::read_to_string(outside).unwrap(), "sentinel\n");
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "sentinel\n");
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
     }
 
     #[test]
