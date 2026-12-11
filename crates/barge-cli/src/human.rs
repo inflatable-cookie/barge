@@ -190,24 +190,23 @@ pub(crate) fn print_doctor(report: &DoctorReport) {
         );
     }
     for area in &report.straggler_areas {
-        let examples = area
-            .examples
-            .iter()
-            .map(|straggler| straggler.path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
         println!(
-            "area {} keeps {} entr{} that {} not Barge roots, for example {examples}",
+            "area {} keeps {} {} not recognized as Barge roots (first shown):",
             area.area,
             area.count,
-            if area.count == 1 { "y" } else { "ies" },
-            if area.count == 1 { "is" } else { "are" },
+            if area.count == 1 { "entry" } else { "entries" },
         );
+        for straggler in &area.examples {
+            println!("  {}: {}", straggler.path.display(), straggler.reason);
+        }
     }
     if !report.straggler_areas.is_empty() {
         println!(
-            "  only Barge creates roots (barge scratch new for scratch); a folder made by hand is kept and never counted as a root"
+            "  maintenance keeps these in report mode; in delete mode it removes one only after nothing in it has changed for the grace period (7 days by default; 0 turns the sweep off) and no hold is taken"
         );
+    }
+    for area in &report.unscanned_areas {
+        println!("area {} could not be listed: {}", area.area, area.reason);
     }
     for binding in &report.binding_reports {
         println!(

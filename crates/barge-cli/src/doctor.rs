@@ -20,6 +20,7 @@ pub(crate) fn doctor(arguments: &[String], json: bool) -> Result<ExitCode> {
                 ("binding_reports", json!(report.binding_reports)),
                 ("misplaced_areas", json!(report.misplaced_areas)),
                 ("straggler_areas", json!(report.straggler_areas)),
+                ("unscanned_areas", json!(report.unscanned_areas)),
             ],
         )?;
     } else {

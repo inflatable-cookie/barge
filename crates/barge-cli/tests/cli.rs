@@ -254,7 +254,7 @@ fn a_folder_made_by_hand_is_listed_and_reported_but_is_never_a_root() {
     assert!(stragglers[0]["reason"]
         .as_str()
         .unwrap()
-        .contains("not a root"));
+        .contains("not a recognized Barge root"));
 
     let doctor = fixture.json(&["doctor"]);
     let document = parse_document(&doctor);
@@ -262,6 +262,27 @@ fn a_folder_made_by_hand_is_listed_and_reported_but_is_never_a_root() {
     assert_eq!(
         document["data"]["straggler_areas"][0]["examples"][0]["path"],
         by_hand.display().to_string().as_str()
+    );
+
+    // The human report names each entry with its reason, and says what
+    // maintenance does with it in each mode.
+    let human = fixture.run(&["doctor"]);
+    let text = stdout(&human);
+    assert!(
+        text.contains(&format!(
+            "{}: no .barge-root.json: not a recognized Barge root",
+            by_hand.display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("area scratch/tests keeps 1 entry not recognized as Barge roots"),
+        "{text}"
+    );
+    assert!(text.contains("in report mode"), "{text}");
+    assert!(
+        text.contains("in delete mode it removes one only after nothing in it has changed for the grace period"),
+        "{text}"
     );
 }
 

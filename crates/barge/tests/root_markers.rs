@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs::{self, FileTimes};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -149,7 +150,9 @@ fn a_folder_made_by_hand_in_a_scratch_area_is_a_straggler_and_never_a_root() {
     assert!(listing.stragglers[0]
         .reason
         .starts_with("no .barge-root.json"));
-    assert!(listing.stragglers[0].reason.contains("not a root"));
+    assert!(listing.stragglers[0]
+        .reason
+        .contains("not a recognized Barge root"));
 
     // Report mode keeps it and names it as a candidate.
     let report = setup.barge.maintain(MaintainOptions::new()).unwrap();
@@ -203,9 +206,55 @@ fn doctor_names_folders_made_by_hand_without_counting_them_as_drift() {
     assert_eq!(area.count, 1);
     assert_eq!(area.examples.len(), 1);
     assert_eq!(area.examples[0].path, by_hand);
-    assert!(area.examples[0].reason.contains("not a root"));
+    assert!(area.examples[0]
+        .reason
+        .contains("not a recognized Barge root"));
     assert!(live.path.join(MARKER).is_file());
 
     fs::remove_dir(&by_hand).unwrap();
     assert!(setup.barge.doctor().unwrap().straggler_areas.is_empty());
+}
+
+/// Restores a folder's mode so the fixture can still be removed.
+struct ModeGuard(PathBuf);
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn an_area_that_cannot_be_listed_is_unknown_and_the_rest_of_doctor_still_reports() {
+    let setup = setup("root-markers-unlistable");
+    let scratch = setup.barge.scratch("Stash", "barge").unwrap();
+    let live = scratch
+        .create("live", Duration::from_secs(3 * 24 * 3600))
+        .unwrap();
+    let area_dir = setup.mount.join("scratch/barge");
+    fs::set_permissions(&area_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = ModeGuard(area_dir.clone());
+    if fs::read_dir(&area_dir).is_ok() {
+        return; // Running as root: the mode denies nothing, so there is no failure to test.
+    }
+
+    let report = setup
+        .barge
+        .doctor()
+        .expect("doctor returns its report when one area cannot be listed");
+    assert_eq!(report.volume_reports.len(), 1, "{report:?}");
+    assert!(report.volume_reports[0].ok(), "{report:?}");
+    assert_eq!(report.unscanned_areas.len(), 1, "{report:?}");
+    assert!(report.unscanned_areas[0].area.ends_with("/barge"));
+    assert!(!report.unscanned_areas[0].reason.is_empty());
+    assert!(report.straggler_areas.is_empty());
+    assert!(
+        !report.ok,
+        "an area that cannot be checked is unknown, not ok"
+    );
+    assert_eq!(report.problems(), 1);
+
+    drop(_restore);
+    assert!(setup.barge.doctor().unwrap().ok);
+    assert!(live.path.join(MARKER).is_file());
 }
