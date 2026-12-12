@@ -76,7 +76,6 @@ function toStorageOverview(volumes: Array<SimpleVolume>): StorageOverview {
       durability: "expendable",
     })),
     ram_volumes: [],
-    scratch: [],
     housekeeping: { last_run: null, error: null },
     usage: { volumes: [], error: null },
   };
@@ -86,7 +85,8 @@ function fixture(volumes: Array<SimpleVolume> = []) {
   let onMachinesChanged: (() => void) | undefined;
   const api: AppApi & { publishMachines: () => void } = {
     storageOverview: vi.fn().mockResolvedValue(toStorageOverview(volumes)),
-    storageScratchSizes: vi.fn().mockResolvedValue([]),
+    storageAreas: vi.fn().mockResolvedValue([]),
+    storageCleanupPreview: vi.fn(),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
     workStatus: vi.fn().mockResolvedValue(emptyWork),
     stopService: vi.fn().mockResolvedValue(undefined),

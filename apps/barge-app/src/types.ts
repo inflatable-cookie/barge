@@ -22,15 +22,86 @@ export interface RamVolumeView {
   source: "managed" | "tmpfs";
 }
 
-export interface ScratchProjectView {
+export interface StorageRoot {
+  id: string;
+  label: string;
+  path: string;
+  last_used_unix_ms: number;
+  expires_unix_ms?: number;
+  held: boolean;
+  pinned: boolean;
+  bytes: number;
+  bytes_approximate: boolean;
+  on_volume: boolean;
+}
+
+export interface AreaStatus {
   namespace: string;
-  project: string;
+  name: string;
   volume: string;
+  folder: string;
+  absent: { kind: "fail" } | { kind: "fallback"; path: string };
+  soft_cap_bytes?: number;
+  counts_toward_reserve: boolean;
+  location?: string;
+  fallback: boolean;
   roots: number;
   bytes: number;
   unmeasured_roots: number;
-  fallback: boolean;
-  unavailable: string | null;
+  stragglers: number;
+  unavailable?: string;
+}
+
+export interface StorageArea {
+  status: AreaStatus;
+  roots: Array<StorageRoot>;
+  scratch: boolean;
+}
+
+type PreviewPass<T> =
+  | { state: "ready"; report: T }
+  | { state: "skipped"; reason: string }
+  | { state: "failed"; error: string };
+
+interface PruneRoot {
+  area: string;
+  id: string;
+  label: string;
+  bytes: number;
+  bytes_approximate: boolean;
+}
+
+interface PrunePreview {
+  free_before_bytes: number;
+  free_after_bytes: number;
+  freed_bytes: number;
+  target_bytes: number;
+  floor_bytes: number;
+  evicted: Array<PruneRoot & { reason: "reserve" | "soft_cap"; path: string }>;
+  kept: Array<PruneRoot & { reason: "held" | "pinned" | "refused"; detail?: string }>;
+}
+
+interface HousekeepingPreview {
+  reclaimed_bytes: number;
+  reclaimed_entries: number;
+  complete: boolean;
+  deleted: Array<{ path: string; bytes: number }>;
+  preview_trash_paths?: Array<string>;
+  kept: Array<{ path: string; reason: string }>;
+  straggler_mode: "report" | "delete";
+  straggler_scan_incomplete: boolean;
+  stragglers: Array<{
+    path: string;
+    bytes: number;
+    bytes_approximate: boolean;
+    action: "reported" | "would_delete" | "deleted" | "kept" | "pending";
+  }>;
+  excluded: Array<{ path: string; rule: string }>;
+}
+
+export interface CleanupPreview {
+  prune: Array<{ volume: string } & PreviewPass<PrunePreview>>;
+  housekeeping: PreviewPass<HousekeepingPreview>;
 }
 
 interface MaintainRunView {
@@ -68,7 +139,6 @@ export interface VolumeUsageView {
 export interface StorageOverview {
   volumes: Array<DiskVolumeView>;
   ram_volumes: Array<RamVolumeView>;
-  scratch: Array<ScratchProjectView>;
   housekeeping: HousekeepingView;
   usage: { volumes: Array<VolumeUsageView>; error: string | null };
 }
@@ -211,7 +281,8 @@ export interface Preferences {
 
 export interface AppApi {
   storageOverview(): Promise<StorageOverview>;
-  storageScratchSizes(): Promise<Array<ScratchProjectView>>;
+  storageAreas(measureMissing: boolean): Promise<Array<StorageArea>>;
+  storageCleanupPreview(): Promise<CleanupPreview>;
   doctorStatus(): Promise<DoctorStatus>;
   workStatus(): Promise<WorkSnapshot>;
   stopService(machine: string, id: string): Promise<void>;

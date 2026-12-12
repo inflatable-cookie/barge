@@ -1,8 +1,10 @@
 //! Read-only storage projection for the app renderer and menu bar.
 
+use std::time::Duration;
+
 use barge::{
-    AreaStatus, Availability, Barge, Clock, Durability, RamSource, StragglerMode, SystemClock,
-    UsageKind, VolumeState,
+    AreaStatus, Availability, Barge, Clock, Durability, MaintainOptions, MaintainReport,
+    PruneReport, RamSource, RootInfo, StragglerMode, SystemClock, UsageKind, VolumeState,
 };
 use serde::Serialize;
 
@@ -58,57 +60,96 @@ pub struct RamVolumeView {
     pub source: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScratchProjectView {
-    pub project: String,
-    pub namespace: String,
-    pub volume: String,
-    pub roots: usize,
-    pub bytes: u64,
-    pub unmeasured_roots: usize,
-    pub fallback: bool,
-    pub unavailable: Option<String>,
+#[derive(Debug, Serialize)]
+pub struct AreaView {
+    pub status: AreaStatus,
+    pub roots: Vec<RootInfo>,
+    pub scratch: bool,
 }
 
-impl From<AreaStatus> for ScratchProjectView {
-    fn from(area: AreaStatus) -> Self {
-        Self {
-            project: area.name,
-            namespace: area.namespace,
-            volume: area.volume,
-            roots: area.roots,
-            bytes: area.bytes,
-            unmeasured_roots: area.unmeasured_roots,
-            fallback: area.fallback,
-            unavailable: area.unavailable,
+pub fn areas(barge: &Barge, measure_missing: bool) -> barge::Result<Vec<AreaView>> {
+    barge
+        .areas()?
+        .into_iter()
+        .map(|area| {
+            let (status, listing) = area.status_with_roots(measure_missing)?;
+            Ok(AreaView {
+                status,
+                roots: listing.roots,
+                scratch: area.is_scratch(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum PreviewPass<T> {
+    Ready { report: T },
+    Skipped { reason: &'static str },
+    Failed { error: String },
+}
+
+impl<T> From<barge::Result<T>> for PreviewPass<T> {
+    fn from(result: barge::Result<T>) -> Self {
+        match result {
+            Ok(report) => Self::Ready { report },
+            Err(error) => Self::Failed {
+                error: error.to_string(),
+            },
         }
     }
 }
 
-fn is_scratch(namespace: &str) -> bool {
-    namespace == "scratch" || namespace.starts_with("scratch-")
+#[derive(Debug, Serialize)]
+struct VolumePreview {
+    volume: String,
+    #[serde(flatten)]
+    pass: PreviewPass<PruneReport>,
 }
 
-fn sort_scratch(scratch: &mut [ScratchProjectView]) {
-    scratch.sort_by(|left, right| {
-        right
-            .bytes
-            .cmp(&left.bytes)
-            .then_with(|| left.project.cmp(&right.project))
-            .then_with(|| left.volume.cmp(&right.volume))
-            .then_with(|| left.namespace.cmp(&right.namespace))
-    });
+#[derive(Debug, Serialize)]
+pub struct CleanupPreview {
+    prune: Vec<VolumePreview>,
+    housekeeping: PreviewPass<MaintainReport>,
 }
 
-pub fn scratch_sizes(barge: &Barge) -> barge::Result<Vec<ScratchProjectView>> {
-    let mut scratch = barge
-        .areas()?
+pub fn cleanup_preview(barge: &Barge) -> barge::Result<CleanupPreview> {
+    let prune = barge
+        .volumes()?
         .into_iter()
-        .filter(|area| is_scratch(&area.record().namespace))
-        .map(|area| area.status_with_sizes().map(ScratchProjectView::from))
-        .collect::<barge::Result<Vec<_>>>()?;
-    sort_scratch(&mut scratch);
-    Ok(scratch)
+        .map(|volume| {
+            let name = volume.name();
+            let pass = match volume.state() {
+                Ok(VolumeState::Present) => barge.prune(name, true).into(),
+                Ok(VolumeState::Absent) => PreviewPass::Skipped {
+                    reason: "Volume absent",
+                },
+                Ok(VolumeState::Mismatch { .. }) => PreviewPass::Skipped {
+                    reason: "Mount mismatch",
+                },
+                Err(error) => Err(error).into(),
+            };
+            VolumePreview {
+                volume: name.to_owned(),
+                pass,
+            }
+        })
+        .collect();
+    let housekeeping = barge
+        .maintain_config()
+        .and_then(|config| {
+            let mut options = MaintainOptions::new().dry_run(true);
+            if let Some(budget) = config.budget_s {
+                options = options.budget(Duration::from_secs(budget));
+            }
+            barge.maintain(options)
+        })
+        .into();
+    Ok(CleanupPreview {
+        prune,
+        housekeeping,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -159,7 +200,6 @@ pub struct UsageEntryView {
 pub struct StorageOverview {
     pub volumes: Vec<DiskVolumeView>,
     pub ram_volumes: Vec<RamVolumeView>,
-    pub scratch: Vec<ScratchProjectView>,
     pub housekeeping: HousekeepingView,
     pub usage: UsageView,
 }
@@ -187,9 +227,9 @@ pub fn volumes(barge: &Barge) -> barge::Result<Vec<VolumeSummary>> {
         .collect()
 }
 
-/// Inspect disk volumes, RAM volumes and per-project scratch use without writing state.
+/// Inspect disk and RAM volume use and the last housekeeping run without writing state.
 pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
-    let statuses = barge.status()?;
+    let registered = barge.volumes()?;
     let now = SystemClock::new().now_unix_ms();
     let mut usage = UsageView::default();
     let cache = barge.usage().unwrap_or_else(|error| {
@@ -198,10 +238,16 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
     });
     let mut volumes = Vec::new();
     let mut ram_volumes = Vec::new();
-    let mut scratch = Vec::new();
 
-    for entry in statuses {
-        if let Some(measured) = cache.as_ref().and_then(|cache| cache.volume(&entry.spec)) {
+    for volume in registered {
+        let spec = volume.spec();
+        let presence = Presence::from(&volume.state()?);
+        let free_bytes = if presence == Presence::Present {
+            Some(volume.free_bytes()?)
+        } else {
+            None
+        };
+        if let Some(measured) = cache.as_ref().and_then(|cache| cache.volume(spec)) {
             usage.volumes.push(VolumeUsageView {
                 name: measured.name.clone(),
                 scanning: measured.progress.is_some(),
@@ -221,19 +267,16 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
                     .collect(),
             });
         }
-        let presence = Presence::from(&entry.state);
-        if let Some(ram) = &entry.spec.ram {
-            let used_bytes = entry
-                .free_bytes
-                .map(|free| ram.size_bytes.saturating_sub(free));
+        if let Some(ram) = &spec.ram {
+            let used_bytes = free_bytes.map(|free| ram.size_bytes.saturating_sub(free));
             ram_volumes.push(RamVolumeView {
-                name: entry.spec.name.clone(),
-                mount: entry.spec.mount.display().to_string(),
+                name: spec.name.clone(),
+                mount: spec.mount.display().to_string(),
                 presence,
                 size_bytes: ram.size_bytes,
-                free_bytes: entry.free_bytes,
+                free_bytes,
                 used_bytes,
-                reserve_bytes: entry.spec.reserve_bytes,
+                reserve_bytes: spec.reserve_bytes,
                 source: match ram.source {
                     RamSource::Managed => "managed",
                     RamSource::Tmpfs => "tmpfs",
@@ -241,28 +284,23 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
             });
         } else {
             volumes.push(DiskVolumeView {
-                name: entry.spec.name.clone(),
-                mount: entry.spec.mount.display().to_string(),
+                name: spec.name.clone(),
+                mount: spec.mount.display().to_string(),
                 presence,
-                free_bytes: entry.free_bytes,
-                reserve_bytes: entry.spec.reserve_bytes,
-                floor_bytes: entry.spec.floor_bytes,
-                availability: match entry.spec.availability {
+                free_bytes,
+                reserve_bytes: spec.reserve_bytes,
+                floor_bytes: spec.floor_bytes,
+                availability: match spec.availability {
                     Availability::Permanent => "permanent",
                     Availability::Ephemeral => "ephemeral",
                 },
-                durability: match entry.spec.durability {
+                durability: match spec.durability {
                     Durability::Expendable => "expendable",
                     Durability::Kept => "kept",
                 },
             });
         }
-
-        scratch.extend(entry.areas.into_iter().filter_map(|area| {
-            is_scratch(&area.namespace).then(|| ScratchProjectView::from(area))
-        }));
     }
-    sort_scratch(&mut scratch);
 
     let housekeeping = match barge.last_maintain() {
         Ok(last_run) => HousekeepingView {
@@ -289,7 +327,6 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
     Ok(StorageOverview {
         volumes,
         ram_volumes,
-        scratch,
         housekeeping,
         usage,
     })
@@ -297,10 +334,10 @@ pub fn overview(barge: &Barge) -> barge::Result<StorageOverview> {
 
 #[cfg(test)]
 mod tests {
+    use barge::{
+        testing::TempDir, AreaSpec, FakeOs, ManualClock, Mode, RamRegistration, VolumeRegistration,
+    };
     use std::sync::Arc;
-    use std::time::Duration;
-
-    use barge::{testing::TempDir, FakeOs, ManualClock, RamRegistration, VolumeRegistration};
 
     use super::*;
 
@@ -316,7 +353,158 @@ mod tests {
         .unwrap();
         assert!(volumes(&account).unwrap().is_empty());
         assert_eq!(overview(&account).unwrap(), StorageOverview::default());
+        assert!(areas(&account, true).unwrap().is_empty());
+        let preview = cleanup_preview(&account).unwrap();
+        assert!(preview.prune.is_empty());
+        assert!(matches!(preview.housekeeping, PreviewPass::Ready { .. }));
         assert!(!state.exists());
+    }
+
+    #[test]
+    fn areas_keep_recorded_sizes_and_measure_missing_roots_without_recording_them() {
+        let fixture = TempDir::new("app-area-sizes").unwrap();
+        let mount = fixture.folder("mount").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100_000,
+        ));
+        let clock = Arc::new(ManualClock::new(1000));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Stash", &mount))
+            .unwrap();
+        let area = writer
+            .area(AreaSpec::new("builder", "outputs", "Stash"))
+            .unwrap();
+        let recorded = area.create_root("recorded").unwrap();
+        let unmeasured = area.create_root("unmeasured").unwrap();
+        drop(area.hold(&recorded.id, Mode::Exclusive).unwrap());
+        area.pin(&recorded.id, "selected").unwrap();
+        let held = area.hold(&unmeasured.id, Mode::Shared).unwrap();
+        std::fs::write(unmeasured.path.join("output"), vec![42; 8192]).unwrap();
+
+        let reader = Barge::open_read_only_with(&state, os.clone(), clock).unwrap();
+        let read = |measure| areas(&reader, measure).unwrap().remove(0);
+        let first = read(false);
+        let by_id =
+            |view: AreaView, id: &str| view.roots.into_iter().find(|root| root.id == id).unwrap();
+        assert_eq!(first.status.unmeasured_roots, 1);
+        let recorded_bytes = first.status.bytes;
+        let recorded_before = by_id(first, &recorded.id);
+        assert!(recorded_before.pinned);
+        assert!(!recorded_before.bytes_approximate);
+        let missing = by_id(read(false), &unmeasured.id);
+        assert!(missing.held && missing.bytes_approximate);
+        assert_eq!(missing.bytes, 0);
+
+        // A complete recorded size wins even when the tree later grows.
+        std::fs::write(recorded.path.join("later"), vec![42; 8192]).unwrap();
+        let measured = read(true);
+        assert_eq!(measured.status.unmeasured_roots, 0);
+        assert!(measured.status.bytes > recorded_bytes);
+        assert_eq!(by_id(measured, &recorded.id), recorded_before);
+        assert_eq!(read(false).status.unmeasured_roots, 1);
+        drop(held);
+
+        os.set_uuid(&mount, None);
+        let unavailable = read(false);
+        assert!(unavailable.status.unavailable.is_some());
+        assert!(unavailable.roots.is_empty());
+    }
+
+    #[test]
+    fn cleanup_preview_reports_both_policies_without_removing_or_recording_anything() {
+        let fixture = TempDir::new("app-cleanup-preview").unwrap();
+        let mount = fixture.folder("mount").unwrap();
+        let absent = fixture.folder("absent").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100_000,
+        ));
+        os.add_volume(&absent, Some("11111111-2222-3333-4444-555555555555"), 0);
+        let clock = Arc::new(ManualClock::new(1000));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(
+                VolumeRegistration::new("Stash", &mount)
+                    .reserve_bytes(90_000)
+                    .floor_bytes(1),
+            )
+            .unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Archive", &absent))
+            .unwrap();
+        let build = writer
+            .area(AreaSpec::new("builder", "outputs", "Stash"))
+            .unwrap()
+            .create_root("build")
+            .unwrap();
+        std::fs::write(build.path.join("output"), vec![42; 8192]).unwrap();
+        let leftover = build.path.parent().unwrap().join(".trash").join("leftover");
+        std::fs::create_dir_all(&leftover).unwrap();
+        let scratch = writer
+            .scratch("Stash", "project")
+            .unwrap()
+            .create("expired", Duration::from_secs(1))
+            .unwrap();
+        clock.advance(2000);
+        os.set_free(&mount, 0);
+        os.set_uuid(&absent, None);
+
+        let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
+        let result = cleanup_preview(&reader).unwrap();
+        assert!(result.prune.iter().any(|pass| {
+            pass.volume == "Archive" && matches!(pass.pass, PreviewPass::Skipped { .. })
+        }));
+        assert!(result.prune.iter().any(|pass| {
+            matches!(&pass.pass, PreviewPass::Ready { report }
+                if report.dry_run && report.evicted.iter().any(|entry| entry.path == build.path))
+        }));
+        assert!(matches!(&result.housekeeping, PreviewPass::Ready { report }
+            if report.dry_run
+                && report.deleted.iter().any(|entry| entry.path == scratch.path)
+                && report.preview_trash_paths.as_slice() == std::slice::from_ref(&leftover)));
+        assert!(build.path.join("output").is_file());
+        assert!(scratch.path.is_dir());
+        assert!(leftover.is_dir());
+        assert!(!state.join("maintain.json").exists());
+        assert!(!state.join("maintain.lock").exists());
+    }
+
+    #[test]
+    fn cleanup_preview_keeps_prune_results_when_housekeeping_config_cannot_be_read() {
+        let fixture = TempDir::new("app-cleanup-config-error").unwrap();
+        let mount = fixture.folder("mount").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100_000,
+        ));
+        let clock = Arc::new(ManualClock::new(0));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Stash", &mount))
+            .unwrap();
+        let config = state.join("maintain-config.json");
+        std::fs::write(&config, "{").unwrap();
+
+        let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
+        let result = cleanup_preview(&reader).unwrap();
+        let response = serde_json::to_value(&result).unwrap();
+        assert_eq!(response["prune"][0]["state"], "ready");
+        assert_eq!(response["prune"][0]["report"]["dry_run"], true);
+        assert_eq!(response["housekeeping"]["state"], "failed");
+        assert!(response["housekeeping"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("maintain-config.json"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{");
+        assert!(!state.join("maintain.json").exists());
     }
 
     #[test]
@@ -400,10 +588,13 @@ mod tests {
         assert_eq!(full.ram_volumes[0].name, "RAM");
         assert_eq!(full.ram_volumes[0].size_bytes, 8 * 1024 * 1024 * 1024);
         assert_eq!(full.ram_volumes[0].presence, Presence::Absent);
-        assert_eq!(full.scratch.len(), 1);
-        assert_eq!(full.scratch[0].project, "effigy");
-        assert_eq!(full.scratch[0].volume, "Stash");
-        assert_eq!(full.scratch[0].roots, 1);
+        let projects = areas(&reader, false).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].scratch);
+        assert_eq!(projects[0].status.name, "effigy");
+        assert_eq!(projects[0].status.volume, "Stash");
+        assert_eq!(projects[0].roots.len(), 1);
+        assert_eq!(projects[0].roots[0].expires_unix_ms, Some(4_600_000));
         assert!(full.housekeeping.last_run.is_none());
         assert!(full.housekeeping.error.is_none());
 

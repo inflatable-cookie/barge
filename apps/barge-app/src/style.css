@@ -547,6 +547,18 @@ aside .poodle-sidebar-nav__group + .poodle-sidebar-nav__group {
   width: min(430px, 100%);
   max-height: min(calc(100vh - 28px), 42rem);
 }
+.item-detail.item-detail--scroll-body.poodle-dialog__surface {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.item-detail--scroll-body .poodle-dialog__header-row {
+  flex: none;
+}
+.item-detail--scroll-body .poodle-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+}
 .item-detail-body:focus {
   outline: none;
 }
