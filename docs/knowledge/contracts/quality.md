@@ -67,7 +67,8 @@ flags as the local Effigy selectors:
   -- --check`), Clippy with the workspace lints (`cargo clippy --workspace
   --all-targets --all-features --locked -- -D warnings`), workspace compilation
   (`cargo check --workspace --all-targets --all-features --locked`), and the
-  unit and integration suites (`cargo test --workspace --all-targets --locked`),
+  unit and integration suites (`cargo test --workspace --all-targets --locked
+  --no-fail-fast`),
   using the toolchain pinned in `rust-toolchain.toml`.
 - **Container environment relay (`ubuntu-latest`):** downloads Zig 0.17.1 from
   ziglang.org, verifies the archive against its pinned SHA-256, and rebuilds

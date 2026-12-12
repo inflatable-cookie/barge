@@ -147,7 +147,7 @@ impl Barge {
                     key.label()
                 )));
             };
-            root_locks.push(lock);
+            root_locks.push(crate::os::LockHold::new(lock));
         }
 
         #[cfg(test)]

@@ -2350,11 +2350,19 @@ fn straggler_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result
     } else if metadata.is_file() {
         let file = crate::os::open_regular_nofollow(entry_path)
             .map_err(|source| Error::io("cannot open", entry_path, &source))?;
-        if !crate::os::flock(&file, Mode::Exclusive, false)? {
+        if file_is_held(file)? {
             return Ok(Some("held".to_string()));
         }
     }
     Ok(None)
+}
+
+/// Whether `file`'s lock is already held, taking it only to read it. The
+/// momentary lock unlocks explicitly on return, so a forked child's copy of
+/// this descriptor cannot keep the file reading as held for later sweeps.
+fn file_is_held(file: fs::File) -> Result<bool> {
+    let hold = crate::os::LockHold::new(file);
+    Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
 }
 
 fn marker_protection_reason(entry_path: &Path, area: Option<&Area>) -> Result<Option<String>> {
@@ -2526,6 +2534,27 @@ mod tests {
     }
 
     #[test]
+    fn file_probe_releases_despite_a_duplicate_descriptor() {
+        let temp = crate::testing::TempDir::new("maintain-file-probe").unwrap();
+        let path = temp.path().join("straggler.bin");
+        fs::write(&path, b"data").unwrap();
+        let file = crate::os::open_regular_nofollow(&path).unwrap();
+        // A duplicate of the probe's own descriptor, as a forked child would
+        // hold it across the probe call until it execs.
+        let inherited = file.try_clone().unwrap();
+        assert!(!file_is_held(file).unwrap());
+        // The probe's momentary lock must be gone even though the duplicate
+        // is still open: only its explicit unlock releases it, so this fails
+        // on a probe that releases by closing alone.
+        let probe = crate::os::open_regular_nofollow(&path).unwrap();
+        assert!(
+            crate::os::flock(&probe, Mode::Exclusive, false).unwrap(),
+            "a duplicate of the probe descriptor kept the straggler file held"
+        );
+        drop(inherited);
+    }
+
+    #[test]
     fn resumed_straggler_trash_respects_a_hold_on_its_payload() {
         let temp = crate::testing::TempDir::new("maintain-straggler-payload-hold").unwrap();
         let parent = temp.path().join("scratch");
@@ -2537,7 +2566,10 @@ mod tests {
         }
 
         let source_tree = Tree::open(&source).unwrap();
-        assert!(crate::os::flock(source_tree.directory(), Mode::Exclusive, false).unwrap());
+        // `try_lock_exclusive` unlocks explicitly on drop; a raw flock on the
+        // descriptor would release only on close, which a child forked by a
+        // parallel test can outlive.
+        assert!(source_tree.try_lock_exclusive().unwrap());
         let (trash_tree, source_tree, trash_path) =
             move_test_straggler_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
                 .unwrap();
@@ -2556,7 +2588,8 @@ mod tests {
         assert!(payload.join("first.bin").exists());
         assert!(payload.join("second.bin").exists());
 
-        let hold = crate::testing::hold_path_exclusive(&payload).unwrap();
+        let hold = Tree::open(&payload).unwrap();
+        assert!(hold.try_lock_exclusive().unwrap());
         let mut held = BoundedSweep::new(
             Instant::now() + Duration::from_secs(30),
             &clock,

@@ -296,6 +296,9 @@ impl Volume {
                 self.name()
             )));
         }
+        // Wrap before the checks below, so every return path releases the
+        // lock explicitly instead of only on close.
+        let hold = crate::os::LockHold::new(file);
         let current = self
             .core
             .state
@@ -308,7 +311,7 @@ impl Volume {
                 self.name()
             )));
         }
-        Ok(Some(crate::os::LockHold::new(file)))
+        Ok(Some(hold))
     }
 
     pub(crate) fn ensure_ram_mounted(&self) -> Result<()> {

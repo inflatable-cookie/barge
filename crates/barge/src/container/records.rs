@@ -75,7 +75,10 @@ impl LeaseRecord {
         // absence is unknown, as an open descriptor may still hold the lock.
         let file = File::open(&path)
             .map_err(|error| Error::io("cannot open the container hold", &path, &error))?;
-        Ok(!os::flock(&file, Mode::Exclusive, false)?)
+        // Unlock explicitly on return, so a forked child's copy of this
+        // descriptor cannot keep the hold reading as held after the probe.
+        let hold = os::LockHold::new(file);
+        Ok(!os::flock(hold.file(), Mode::Exclusive, false)?)
     }
 
     pub(super) fn write(&self, state: &Path) -> Result<()> {

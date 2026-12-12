@@ -168,7 +168,10 @@ impl LeaseRecord {
         // A missing lock file cannot establish that an open descriptor is gone.
         let file = File::open(&path)
             .map_err(|error| Error::io("cannot open the machine lease hold", &path, &error))?;
-        Ok(!os::flock(&file, Mode::Exclusive, false)?)
+        // Unlock explicitly on return, so a forked child's copy of this
+        // descriptor cannot keep the hold reading as held after the probe.
+        let hold = os::LockHold::new(file);
+        Ok(!os::flock(hold.file(), Mode::Exclusive, false)?)
     }
 }
 

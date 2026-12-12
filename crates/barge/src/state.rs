@@ -172,7 +172,16 @@ impl StateDir {
                 ))
             }
         };
-        Ok(!crate::os::flock(&file, Mode::Exclusive, false)?)
+        Self::maintain_lock_held(file)
+    }
+
+    /// Whether `file`'s maintenance lock is already held, taking it only to
+    /// read it. The momentary lock unlocks explicitly on return: a forked
+    /// child's copy of this descriptor must not keep the lock held after the
+    /// probe returns and refuse the next maintenance start spuriously.
+    fn maintain_lock_held(file: File) -> Result<bool> {
+        let hold = crate::os::LockHold::new(file);
+        Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
     }
 
     /// Read `maintain.json`. A missing file means maintenance has not run yet.
@@ -706,6 +715,28 @@ mod tests {
         });
         super::publish_advisory(&path, b"new document").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"new document");
+    }
+
+    #[test]
+    fn dropping_the_hold_releases_it_despite_a_duplicate_descriptor() {
+        let tmp = crate::testing::TempDir::new("maintain-locked-probe").unwrap();
+        let state = StateDir::open(tmp.path().to_path_buf()).unwrap();
+        assert!(!state.maintain_locked().unwrap());
+        let path = tmp.path().join(MAINTAIN_LOCK_NAME);
+        let file = crate::os::open_lock(&path, "cannot open the maintenance lock").unwrap();
+        // A duplicate of the probe's own descriptor, as a forked child would
+        // hold it across the probe call until it execs.
+        let inherited = file.try_clone().unwrap();
+        assert!(!StateDir::maintain_lock_held(file).unwrap());
+        // The probe's momentary lock must be gone even though the duplicate
+        // is still open: only its explicit unlock releases it, so this fails
+        // on a probe that releases by closing alone.
+        let probe = File::open(&path).unwrap();
+        assert!(
+            crate::os::flock(&probe, Mode::Exclusive, false).unwrap(),
+            "a duplicate of the probe descriptor kept the maintenance lock held"
+        );
+        drop(inherited);
     }
 
     #[test]

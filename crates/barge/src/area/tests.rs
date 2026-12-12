@@ -512,6 +512,35 @@ fn a_hold_that_woke_on_an_evicted_lock_file_holds_the_re_adopted_root() {
 }
 
 #[test]
+fn dropping_a_hold_releases_it_despite_a_duplicate_descriptor() {
+    let (_temp, barge) = fixture();
+    let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let hold = area.hold(&root.id, Mode::Exclusive).unwrap();
+    // A duplicate of the hold descriptor, as a forked child would hold it
+    // across the drop until it execs.
+    let raw = hold.raw_fd().unwrap();
+    // SAFETY: `raw` is the live descriptor of `hold`, which stays alive
+    // across the dup; the new descriptor is owned by the File below.
+    #[allow(unsafe_code)]
+    let duplicated = unsafe { libc::dup(raw) };
+    assert!(
+        duplicated >= 0,
+        "dup failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `duplicated` is the fresh descriptor dup just returned.
+    #[allow(unsafe_code)]
+    let inherited = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(duplicated) };
+    drop(hold);
+    // The hold was never made inheritable, so its drop must unlock
+    // explicitly: the duplicate alone must not keep the root held.
+    area.evict(&root.id).unwrap();
+    assert!(!root.path.exists(), "the released root is evictable again");
+    drop(inherited);
+}
+
+#[test]
 fn a_hold_that_woke_on_an_evicted_lock_file_does_not_hold_a_missing_root() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
@@ -874,7 +903,10 @@ fn eviction_retries_a_transient_lock_probe_but_respects_a_holder() {
     let lock_path = hold_lock_path(root.path.parent().unwrap(), &root.id);
     let probe = crate::os::open_lock(&lock_path, "cannot open test lock").unwrap();
     assert!(crate::os::flock(&probe, Mode::Exclusive, false).unwrap());
-    let probe = Rc::new(RefCell::new(Some(probe)));
+    // A LockHold, so the hook's drop below unlocks explicitly: a forked
+    // child's copy of a raw descriptor would otherwise keep the probe lock
+    // held past the drop and refuse the retrying eviction.
+    let probe = Rc::new(RefCell::new(Some(crate::os::LockHold::new(probe))));
     let release = probe.clone();
     EVICT_PROBE_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
@@ -928,10 +960,11 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
     let (_temp, barge) = fixture();
     let area = barge.area(AreaSpec::new("test", "roots", "disk")).unwrap();
     let root = area.create_root("slot").unwrap();
-    let fence = area
-        .try_hold(&root.id, Mode::Exclusive)
-        .unwrap()
-        .expect("the root is free to fence");
+    let fence = Rc::new(RefCell::new(Some(
+        area.try_hold(&root.id, Mode::Exclusive)
+            .unwrap()
+            .expect("the root is free to fence"),
+    )));
 
     // Another thread's spawn forks while the fence is open. The child keeps a
     // copy of the lock descriptor until it execs, and it blocks on `go` until
@@ -960,12 +993,13 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
     });
     let mut reported = [0u8];
     forked.read_exact(&mut reported).unwrap();
-    drop(fence);
 
     // Each attempt opens the lock file, and the open hook runs once per
     // attempt before its lock is tried. The first two attempts run while the
-    // child still holds its copy. The third releases the child and waits until
-    // its exec has closed that copy, so only the third attempt can land.
+    // fence holder still holds the lock (a dropped non-inheritable hold would
+    // release it despite the child's inherited copy, so the fence stays alive
+    // until the third attempt). The third releases the child, waits for the
+    // spawn, and drops the fence, so only the third attempt can land.
     // try_hold counts its attempts rather than timing them, so this sequence
     // does not depend on how long the test thread is descheduled.
     let attempts = Rc::new(Cell::new(0));
@@ -973,6 +1007,7 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
     for attempt in (1..=3).rev() {
         let attempts = attempts.clone();
         let release = release.clone();
+        let fence = fence.clone();
         push_lock_open_hook(move || {
             attempts.set(attempts.get() + 1);
             if attempt == 3 {
@@ -980,6 +1015,7 @@ fn a_hold_lands_only_after_failed_attempts_while_a_spawn_lets_go_of_the_lock() {
                     go.write_all(b"g").unwrap();
                     spawned.recv().unwrap();
                 }
+                drop(fence.borrow_mut().take());
             }
         });
     }

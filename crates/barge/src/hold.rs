@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,13 +34,16 @@ pub enum Mode {
     Shared,
 }
 
-/// A held root lock. Dropping it records the release time and releases the lock
-/// when this process's last descriptor for it closes.
+/// A held root lock. Dropping it records the release time and releases the lock:
+/// explicitly, unless the hold was made inheritable, in which case the release
+/// waits for this process's last descriptor for it to close so a child that
+/// inherited it keeps the root held.
 #[derive(Debug)]
 pub struct Hold {
     root_id: String,
     mode: Mode,
     file: Option<File>,
+    inheritable: AtomicBool,
     root_path: PathBuf,
     marker: crate::root::RootMarker,
     root_directory: File,
@@ -59,6 +63,7 @@ impl Hold {
             root_id: marker.id.clone(),
             mode,
             file: Some(file),
+            inheritable: AtomicBool::new(false),
             root_path,
             marker,
             root_directory,
@@ -86,7 +91,9 @@ impl Hold {
             .file
             .as_ref()
             .ok_or_else(|| Error::unknown_state("hold has no descriptor"))?;
-        crate::os::set_inheritable(file, inheritable)
+        crate::os::set_inheritable(file, inheritable)?;
+        self.inheritable.store(inheritable, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Consume the hold and leave its descriptor inheritable, so a child that
@@ -107,6 +114,13 @@ impl Drop for Hold {
         let Some(file) = self.file.take() else {
             return;
         };
+        // A hold never made inheritable releases explicitly, so a copy of
+        // this descriptor a forked child still holds open before exec cannot
+        // keep the root locked past the drop. An inheritable hold keeps the
+        // close-only release, so a child that inherited it keeps the root.
+        if !self.inheritable.load(Ordering::Relaxed) {
+            let _ = crate::os::unlock_file(&file);
+        }
         drop(file);
         #[cfg(test)]
         DROP_HOOK.with(|hook| {
@@ -158,7 +172,10 @@ pub(crate) fn is_locked(path: &Path) -> Result<bool> {
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => return Err(Error::io("cannot open the hold lock", path, &source)),
     };
-    Ok(!crate::os::flock(&file, Mode::Exclusive, false)?)
+    // Unlock explicitly on return, so a forked child's copy of this
+    // descriptor cannot keep the root reading as held after the probe.
+    let hold = crate::os::LockHold::new(file);
+    Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
 }
 
 /// The hold lock file a root's ID uses inside an area directory.

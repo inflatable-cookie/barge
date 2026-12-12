@@ -1113,8 +1113,8 @@ mod tests {
         // A live deletion holds the entry's exclusive lock between removing its
         // marker and removing the folder, so another sweep must not reap from
         // under it.
-        let held = crate::os::open_directory(&leftover).unwrap();
-        assert!(crate::os::flock(&held, Mode::Exclusive, false).unwrap());
+        let held = crate::os::Tree::open(&leftover).unwrap();
+        assert!(held.try_lock_exclusive().unwrap());
 
         let busy = area.sweep_trash().unwrap();
 

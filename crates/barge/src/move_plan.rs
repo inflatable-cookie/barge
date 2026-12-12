@@ -11,7 +11,7 @@
 //! [`MoveApplyOptions::retarget_unrecorded`]; then those links are retargeted in
 //! the same transaction and rolled back with everything else.
 
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -606,7 +606,7 @@ impl Barge {
 /// follows runs with none of them held.
 struct MoveLocks {
     _state: crate::state::StateLock,
-    _roots: Vec<File>,
+    _roots: Vec<crate::os::LockHold>,
     _areas: Vec<crate::area::AreaLock>,
 }
 
@@ -733,9 +733,9 @@ impl Barge {
                         // as held, so one attempt can fail spuriously; a real
                         // holder still wins the second.
                     }
-                    root_locks.push(taken.ok_or_else(|| {
+                    root_locks.push(crate::os::LockHold::new(taken.ok_or_else(|| {
                         Error::refused(format!("root {} is held", root.path.display()))
-                    })?);
+                    })?));
                 }
             }
         }

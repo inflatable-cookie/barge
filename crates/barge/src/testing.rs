@@ -7,6 +7,8 @@
 
 use std::fs;
 use std::io;
+use std::ops::Deref;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,8 +174,52 @@ pub fn take_maintain_finalize_probe() -> Option<Box<dyn FnOnce()>> {
     MAINTAIN_FINALIZE_PROBE.with(|slot| slot.borrow_mut().take())
 }
 
+/// An exclusive advisory lock on a path, taken by [`hold_path_exclusive`].
+///
+/// Dropping it unlocks explicitly instead of merely closing the descriptor:
+/// closing alone keeps the flock while a child another thread forked still
+/// has its copy open before exec, so a later probe would read the path as
+/// held past the drop.
+#[derive(Debug)]
+pub struct PathHold {
+    file: fs::File,
+}
+
+impl PathHold {
+    /// The locked descriptor.
+    pub fn file(&self) -> &fs::File {
+        &self.file
+    }
+}
+
+impl Deref for PathHold {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.file
+    }
+}
+
+impl AsRawFd for PathHold {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
+impl AsFd for PathHold {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+impl Drop for PathHold {
+    fn drop(&mut self) {
+        let _ = crate::os::unlock_file(&self.file);
+    }
+}
+
 /// Acquire an exclusive advisory lock on a directory or lock file for testing holds.
-pub fn hold_path_exclusive(path: &Path) -> crate::Result<fs::File> {
+pub fn hold_path_exclusive(path: &Path) -> crate::Result<PathHold> {
     let file = if path.is_dir() {
         crate::os::open_directory(path)
     } else {
@@ -191,5 +237,5 @@ pub fn hold_path_exclusive(path: &Path) -> crate::Result<fs::File> {
             path.display()
         )));
     }
-    Ok(file)
+    Ok(PathHold { file })
 }
