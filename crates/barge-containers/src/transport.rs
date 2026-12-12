@@ -1,10 +1,8 @@
 //! Execute argv and move files on a host, Colima VM or container.
 
 mod colima;
-mod lease;
 
 pub use colima::ColimaTransport;
-pub use lease::{LeaseState, LeasedResource};
 
 pub use crate::process::Signal;
 pub use crate::Running as TransportProcess;

@@ -6,18 +6,11 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use barge::container::{
-    ContainerClass, ContainerEndReason, ContainerLeaseOutcome, ContainerLeaseRequest,
-    ContainerOwner,
-};
-use barge::{os, Barge, SystemClock};
 use barge_containers::colima::Colima;
 use barge_containers::transport::{
-    ColimaTransport, LeaseState, LeasedResource, LocalTransport, ProcessTransport, Signal,
-    TransportProcess, TransportSpec,
+    ColimaTransport, LocalTransport, ProcessTransport, Signal, TransportProcess, TransportSpec,
 };
 use barge_containers::{Environment, Error, Invocation};
 
@@ -457,45 +450,6 @@ fn completion_before_deadline_is_preserved_for_a_late_poll() {
     );
     assert!(process.try_wait().unwrap().unwrap().success());
     assert!(process.wait().unwrap().success());
-}
-
-#[test]
-fn a_local_transport_can_hold_release_and_return_a_real_lease() {
-    let state = tempfile::tempdir().unwrap();
-    let checkout = tempfile::tempdir().unwrap();
-    let account =
-        Barge::open_with(state.path(), os::platform(), Arc::new(SystemClock::new())).unwrap();
-    fs::write(
-        state.path().join("container-profiles.json"),
-        r#"{"profiles":[{"name":"test-profile","max":1}]}"#,
-    )
-    .unwrap();
-    let request = ContainerLeaseRequest {
-        profile: "test-profile".to_owned(),
-        project: "unit-test".to_owned(),
-        owner: ContainerOwner::Checkout(checkout.path().to_path_buf()),
-        class: ContainerClass::Worker,
-        hold: true,
-        wait: None,
-    };
-    let ContainerLeaseOutcome::Leased(lease) = account.container_lease(&request).unwrap() else {
-        panic!("expected held reservation");
-    };
-    let mut resource = LeasedResource::new(LocalTransport::new(), Some(lease));
-    assert_eq!(resource.lease_state(), LeaseState::Held);
-    assert_eq!(resource.lease().unwrap().profile(), "test-profile");
-    assert_eq!(account.container_status().unwrap()[0].ended, None);
-    assert_private_output(resource.transport(), &private_request());
-    resource.release().unwrap();
-    assert_eq!(resource.lease_state(), LeaseState::Reserved);
-    assert_eq!(
-        account.container_status().unwrap()[0].ended.unwrap().reason,
-        ContainerEndReason::HoldReleased,
-    );
-    resource.return_lease().unwrap();
-    resource.return_lease().unwrap();
-    assert_eq!(resource.lease_state(), LeaseState::Returned);
-    assert!(account.container_status().unwrap().is_empty());
 }
 
 #[test]

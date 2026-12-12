@@ -283,29 +283,26 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::environment::record_file::StoreAdmission;
 
     #[test]
-    fn lease_admission_contends_with_environment_transition_gate() {
+    fn existing_checkout_lease_records_block_environment_admission() {
         let temp = tempfile::tempdir().unwrap();
-        let record_dir = temp.path().join("records");
-        std::fs::create_dir(&record_dir).unwrap();
-        let store = RecordStore::new(&record_dir);
+        let store = RecordStore::new(temp.path());
         let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
-        let environment_admission = store.try_lock(&scope).unwrap().unwrap();
-        let lease_record = record_dir.join("dev.app");
+        let record = temp.path().join("app.json");
+        std::fs::write(&record, b"legacy-lease").unwrap();
+        assert!(store.busy(&scope).unwrap());
+        assert!(store.try_lock(&scope).unwrap().is_none());
+        assert_eq!(std::fs::read(&record).unwrap(), b"legacy-lease");
 
-        assert!(
-            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
-                .unwrap()
-                .is_none()
-        );
-        drop(environment_admission);
-        assert!(
-            StoreAdmission::try_open_strict(&lease_record, OsStr::new("app.lock"))
-                .unwrap()
-                .is_some()
-        );
+        std::fs::remove_file(&record).unwrap();
+        let sidecar_dir = temp.path().join(".barge-lease-records");
+        std::fs::create_dir(&sidecar_dir).unwrap();
+        let sidecar = sidecar_dir.join("app.json");
+        std::fs::write(&sidecar, b"sidecar-lease").unwrap();
+        assert!(store.busy(&scope).unwrap());
+        assert!(store.try_lock(&scope).unwrap().is_none());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"sidecar-lease");
     }
 
     #[test]

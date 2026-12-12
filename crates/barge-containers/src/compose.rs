@@ -29,7 +29,6 @@ use crate::{Docker, Environment, Error, FailureOutput, Invocation, Nerdctl};
 pub use crate::process::OutputStream;
 pub use inventory::{ComposeContainer, ComposePort, PsScope};
 pub use progress::{parse_progress, ProgressEvent, ProgressKind};
-pub use teardown::{ManagedStop, StopOutcome};
 
 const UP: &str = "compose up";
 const LOGS: &str = "compose logs";
@@ -763,13 +762,5 @@ impl<'cancel> Budget<'cancel> {
             invocation.capture_with_failure_tail(self.stop_requested)?,
             operation,
         )
-    }
-
-    fn capped(self, timeout: Duration) -> Result<Self, Error> {
-        let cap = Self::new(timeout.min(self.remaining()?), self.operation)?;
-        Ok(Self {
-            deadline: self.deadline.min(cap.deadline),
-            ..self
-        })
     }
 }

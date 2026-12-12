@@ -1,5 +1,5 @@
 //! Container lease coordination, wait/retry loops, ended-lease reclaim, orphan
-//! sweeps, and checkout lease-ID recording.
+//! sweeps.
 //!
 //! Coordinates per-profile worker and interactive container leases against a
 //! [`Barge`] account, tears down ended or orphaned `barge.lease` stacks through
@@ -9,7 +9,6 @@
 
 mod acquire;
 mod lock;
-mod record;
 mod runtime;
 mod sweep;
 
@@ -36,7 +35,8 @@ pub use lock::{
     acquire_profile_sweep_lock, default_sweep_lock_dir, profile_sweep_lock_path, ProfileSweepLock,
     SweepLockMode, DEFAULT_SWEEP_LOCKS_DIR,
 };
-pub use record::{lease_record_path, record_lease, recorded_lease, BARGE_LEASE_LABEL};
+/// Label identifying the Barge lease that owns a container.
+pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 pub use runtime::{LeaseRuntime, ObservedContainer, TeardownFailure, TeardownOutcome};
 pub use sweep::{
     end_reason_label, is_checkout_confirmed_gone, sweep_all_running_profiles,
@@ -45,7 +45,7 @@ pub use sweep::{
     SweptLease, SweptOrphan,
 };
 
-/// Errors returned by container lease coordination, sweeps, and record helpers.
+/// Errors returned by container lease coordination and sweeps.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LeaseError {

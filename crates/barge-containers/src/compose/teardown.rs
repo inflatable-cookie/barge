@@ -1,4 +1,4 @@
-//! Managed stop and removal of explicitly identified retained resources.
+//! Stop exec groups and remove explicitly identified retained resources.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -14,103 +14,7 @@ use crate::Error;
 
 use super::{checked_output, progress::NameConflict, Budget, Compose};
 
-/// Graceful stage of a managed project stop.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub struct ManagedStop {
-    /// Engine stop grace in seconds, passed to Compose.
-    pub grace_secs: u32,
-    /// Time allowed for Compose before checking for containers to stop by ID.
-    /// The overall operation deadline should leave time for that fallback.
-    pub graceful_timeout: Duration,
-}
-
-impl ManagedStop {
-    /// Set the container grace and the Compose client budget separately.
-    pub const fn new(grace_secs: u32, graceful_timeout: Duration) -> Self {
-        Self {
-            grace_secs,
-            graceful_timeout,
-        }
-    }
-}
-
-/// How the managed stop reached a verified stopped state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum StopOutcome {
-    /// Compose completed the stop, or the stack was already stopped.
-    Graceful,
-    /// A native stop with zero grace was issued for surviving container IDs.
-    Fallback,
-}
-
 impl Compose {
-    /// Stop the managed project, keeping its containers and volumes.
-    ///
-    /// Verify the caller's ownership labels before the stop and re-read the
-    /// runtime afterwards. Only IDs observed before the stop are eligible for
-    /// fallback. The caller serializes project operations with other writers.
-    pub fn stop_managed(
-        &self,
-        options: &ManagedStop,
-        timeout: Duration,
-    ) -> Result<StopOutcome, Error> {
-        const OP: &str = "stop managed Compose project";
-        let budget = Budget::new(timeout, OP)?;
-        if options.graceful_timeout.is_zero() {
-            return Err(Error::InvalidSpec(
-                "managed Compose stop needs a positive graceful timeout",
-            ));
-        }
-        let original = self.active_project_ids(budget)?;
-        if original.is_empty() {
-            return Ok(StopOutcome::Graceful);
-        }
-        let args = [
-            "stop".into(),
-            format!("--timeout={}", options.grace_secs).into(),
-        ];
-        let graceful = self
-            .compose(
-                &args,
-                &self.spec.env,
-                budget.capped(options.graceful_timeout)?,
-                OP,
-            )?
-            .status();
-        if matches!(
-            graceful,
-            Err(Error::Io { .. } | Error::InvalidSpec(_) | Error::InvalidOutput(_))
-        ) {
-            graceful?;
-        }
-
-        // nerdctl 2.3.1 logs errors from individual stops and can still
-        // return zero. Inspect actual state even after a successful exit.
-        let survivors = self.active_project_ids(budget)?;
-        if survivors.is_empty() {
-            return Ok(StopOutcome::Graceful);
-        }
-        if !survivors.is_subset(&original) {
-            return Err(Error::InvalidOutput(
-                "Compose containers changed during managed stop",
-            ));
-        }
-        let mut args = vec!["stop", "--time", "0"];
-        args.extend(survivors.iter().map(String::as_str));
-        // Stop with zero grace instead of kill: engines can restart a killed
-        // container with an unless-stopped policy.
-        let status = self.runtime(&args, budget, OP)?.status()?;
-        if self.active_project_ids(budget)?.is_empty() {
-            return Ok(StopOutcome::Fallback);
-        }
-        require_success(OP, status)?;
-        Err(Error::InvalidOutput(
-            "managed Compose containers are still active",
-        ))
-    }
-
     /// Stop a process group inside an explicitly owned container. The caller
     /// supplies the full container ID and the group it started there.
     ///
@@ -328,19 +232,6 @@ impl Compose {
             ));
         }
         Ok(())
-    }
-
-    fn active_project_ids(&self, budget: Budget<'_>) -> Result<BTreeSet<String>, Error> {
-        let ids = self.project_ids(budget)?;
-        let containers = self.inspect_ids(&ids.iter().map(String::as_str).collect(), budget)?;
-        for container in &containers {
-            self.require_owned(&container.labels)?;
-        }
-        Ok(containers
-            .into_iter()
-            .filter(is_active)
-            .map(|container| container.id)
-            .collect())
     }
 
     pub(super) fn current_container(
