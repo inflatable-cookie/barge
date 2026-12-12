@@ -11,13 +11,10 @@ use std::time::Duration;
 use barge::container::{ContainerClass, ContainerEndReason, ContainerLeaseRequest, ContainerOwner};
 use barge::{Barge, FakeOs, ManualClock};
 use barge_containers::leases::{
-    acquire_container_lease, find_lease, hold_existing_lease, record_lease, recorded_lease,
-    resolve_container_class, return_lease_for_project, sweep_all_running_profiles,
-    sweep_profile_leases, ContainerClassContext, LeaseAcquireOptions, LeaseAcquireOutcome,
-    LeaseError, LeaseRuntime, ObservedContainer, SweepOptions, TeardownOutcome, BARGE_LEASE_LABEL,
-};
-use barge_containers::transport::{
-    LeaseState, LeasedResource, LocalTransport, ProcessTransport, TransportSpec,
+    acquire_container_lease, find_lease, hold_existing_lease, resolve_container_class,
+    return_lease_for_project, sweep_all_running_profiles, sweep_profile_leases,
+    ContainerClassContext, LeaseAcquireOptions, LeaseAcquireOutcome, LeaseError, LeaseRuntime,
+    ObservedContainer, SweepOptions, TeardownOutcome, BARGE_LEASE_LABEL,
 };
 use serde_json::json;
 
@@ -79,12 +76,11 @@ impl LeaseRuntime for FakeRuntime {
 }
 
 #[test]
-fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
+fn bare_library_lease_acquire_sweep_and_return_without_daemon_or_cli() {
     let temp = tempfile::tempdir().expect("tempdir");
     let state_dir = temp.path().join("barge-state");
     let checkout_a = temp.path().join("checkout-a");
     let checkout_b = temp.path().join("checkout-b");
-    let record_dir = checkout_a.join(".runtime/barge-lease");
     fs::create_dir_all(&checkout_a).expect("mkdir a");
     fs::create_dir_all(&checkout_b).expect("mkdir b");
 
@@ -115,29 +111,14 @@ fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
     };
     let opts = LeaseAcquireOptions::new(Duration::from_millis(50), Duration::from_millis(10));
 
-    // 1. Acquire lease A and record its ID for `barge.lease` labelling.
-    let acquired =
-        acquire_container_lease(Some(&barge), &runtime, &req_a, &opts).expect("acquire A");
-    let resource = LeasedResource::from_acquisition(LocalTransport::new(), acquired);
-    assert_eq!(resource.lease_state(), LeaseState::Held);
-    let probe = TransportSpec::new(
-        vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
-        Duration::from_secs(5),
-        "probe lease",
-    );
-    assert!(resource
-        .transport()
-        .output(&probe)
-        .expect("run probe")
-        .status
-        .success());
-    let lease_a = resource.lease().expect("held lease");
+    // 1. Acquire lease A and use its ID for `barge.lease` labelling.
+    let LeaseAcquireOutcome::Leased(lease_a) =
+        acquire_container_lease(Some(&barge), &runtime, &req_a, &opts).expect("acquire A")
+    else {
+        panic!("expected held lease A");
+    };
+    assert!(lease_a.is_held());
     assert_eq!(BARGE_LEASE_LABEL, "barge.lease");
-    record_lease(&record_dir, "workers", "stack-a", Some(lease_a.id())).expect("record lease A");
-    assert_eq!(
-        recorded_lease(&record_dir, "workers", "stack-a").as_deref(),
-        Some(lease_a.id())
-    );
 
     // 2. While A is held, B hits capacity and receives a structured Full error naming A.
     let owner_b = ContainerOwner::Checkout(fs::canonicalize(&checkout_b).expect("canonical b"));
@@ -161,7 +142,7 @@ fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
     assert_eq!(full.holders[0].project, "stack-a");
 
     // 3. Drop A's hold; owner A can re-hold it without tearing down the stack.
-    drop(resource);
+    drop(lease_a);
     let renewed_a = hold_existing_lease(&barge, "workers", "stack-a", &owner_a)
         .expect("renew A")
         .expect("renewed lease A");
@@ -231,8 +212,6 @@ fn bare_library_lease_acquire_record_sweep_and_return_without_daemon_or_cli() {
     );
     assert!(final_sweep.returned_leases[0].remove_volumes);
 
-    // 7. Cleanup record and verify idempotent return.
-    record_lease(&record_dir, "workers", "stack-a", None).expect("clear record");
-    assert_eq!(recorded_lease(&record_dir, "workers", "stack-a"), None);
+    // 7. Verify idempotent return.
     assert!(!return_lease_for_project(Some(&barge), "workers", "stack-b").expect("already gone"));
 }
