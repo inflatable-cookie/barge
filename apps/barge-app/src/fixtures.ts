@@ -1,6 +1,8 @@
 /**
  * Fixture harness for renderer screenshots:
- *   `/fixtures.html?view=storage&scenario=populated&theme=dark`
+ *   `/fixtures.html?view=storage&scenario=normal&theme=dark`
+ * Storage frames: normal, volume-missing, low-space, cleanup-preview,
+ * nothing-reclaimable and storage-errors. Use &area or &scratch for root detail.
  *   `/fixtures.html?view=work&scenario=populated&theme=dark`
  *   `/fixtures.html?view=network&scenario=populated&theme=dark`
  *   `/fixtures.html?view=machines&scenario=awake&theme=dark`
@@ -14,6 +16,7 @@ import { mount } from "svelte";
 import App from "./App.svelte";
 import type {
   AppApi,
+  CleanupPreview,
   DiscoveredMachineView,
   DoctorStatus,
   MachineStatus,
@@ -22,7 +25,9 @@ import type {
   PairedClientView,
   PendingPairPrompt,
   Preferences,
+  StorageArea,
   StorageOverview,
+  StorageRoot,
   Theme,
   WorkSnapshot,
 } from "./types";
@@ -42,6 +47,13 @@ if (params.get("chrome") !== "native") {
 const now = Date.now();
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const storageErrors = scenario === "storage-errors";
+const archiveMissing = scenario === "volume-missing";
+const showArchive =
+  archiveMissing || storageErrors || ["populated", "findings", "stale"].includes(scenario);
+const previewFrame = scenario === "cleanup-preview" || scenario === "nothing-reclaimable";
+const lowSpace = scenario === "low-space" || previewFrame;
+const freeGiB = scenario === "nothing-reclaimable" ? 118 : lowSpace ? 96 : 214;
 
 const storagePopulated: StorageOverview = {
   volumes: [
@@ -49,22 +61,26 @@ const storagePopulated: StorageOverview = {
       name: "Stash",
       mount: "/Volumes/Stash",
       presence: "present",
-      free_bytes: 72 * GIB,
+      free_bytes: freeGiB * GIB,
       reserve_bytes: 120 * GIB,
       floor_bytes: 10 * GIB,
       availability: "permanent",
       durability: "expendable",
     },
-    {
-      name: "Archive",
-      mount: "/Volumes/Archive",
-      presence: "absent",
-      free_bytes: null,
-      reserve_bytes: 50 * GIB,
-      floor_bytes: 10 * GIB,
-      availability: "ephemeral",
-      durability: "kept",
-    },
+    ...(showArchive
+      ? [
+          {
+            name: "Archive",
+            mount: "/Volumes/Archive",
+            presence: "absent" as const,
+            free_bytes: null,
+            reserve_bytes: 50 * GIB,
+            floor_bytes: 10 * GIB,
+            availability: "ephemeral" as const,
+            durability: "kept" as const,
+          },
+        ]
+      : []),
   ],
   ram_volumes:
     scenario === "with-ram"
@@ -81,28 +97,6 @@ const storagePopulated: StorageOverview = {
           },
         ]
       : [],
-  scratch: [
-    {
-      project: "effigy",
-      namespace: "scratch",
-      volume: "Stash",
-      roots: 3,
-      bytes: 420 * MIB,
-      unmeasured_roots: 0,
-      fallback: false,
-      unavailable: null,
-    },
-    {
-      project: "oxide",
-      namespace: "scratch",
-      volume: "Stash",
-      roots: 1,
-      bytes: 128 * MIB,
-      unmeasured_roots: 0,
-      fallback: false,
-      unavailable: null,
-    },
-  ],
   usage: {
     volumes: [
       {
@@ -144,7 +138,7 @@ const storagePopulated: StorageOverview = {
   },
   housekeeping: {
     last_run:
-      scenario === "housekeeping-failed"
+      storageErrors || scenario === "housekeeping-failed"
         ? {
             finished_unix_ms: now - 8 * 60_000,
             reclaimed_bytes: 12 * MIB,
@@ -160,6 +154,190 @@ const storagePopulated: StorageOverview = {
             error: null,
           },
     error: null,
+  },
+};
+
+const HOUR = 3_600_000;
+const pool = "/Volumes/Stash/builds/oxide/pool";
+const effigy = "/Volumes/Stash/scratch/effigy";
+const outputs = "/Volumes/Stash/builds/oxide/outputs";
+const registry = "/Volumes/Stash/caches/cargo/registry";
+const makeRoot = (
+  folder: string,
+  label: string,
+  id: string,
+  bytes: number,
+  fields: Partial<StorageRoot> = {},
+): StorageRoot => ({
+  id,
+  label,
+  path: `${folder}/${label}-${id}`,
+  last_used_unix_ms: now - 2 * HOUR,
+  held: false,
+  pinned: false,
+  bytes: Math.round(bytes),
+  bytes_approximate: false,
+  on_volume: true,
+  ...fields,
+});
+
+function makeArea(
+  namespace: string,
+  name: string,
+  folder: string,
+  roots: Array<StorageRoot>,
+  fields: Partial<StorageArea["status"]> = {},
+): StorageArea {
+  const known = roots.filter((root) => !root.bytes_approximate);
+  return {
+    scratch: namespace === "scratch",
+    roots,
+    status: {
+      namespace,
+      name,
+      volume: "Stash",
+      folder,
+      location: `/Volumes/Stash/${folder}`,
+      absent: { kind: "fail" },
+      counts_toward_reserve: true,
+      fallback: false,
+      roots: roots.length,
+      bytes: known.reduce((bytes, root) => bytes + root.bytes, 0),
+      unmeasured_roots: roots.length - known.length,
+      stragglers: 0,
+      ...fields,
+    },
+  };
+}
+
+const oldSlot = makeRoot(pool, "slot-14", "a91f7d", 38.1 * GIB, {
+  last_used_unix_ms: now - 48 * HOUR,
+});
+const otherSlot = makeRoot(pool, "slot-09", "af01d2", 3.1 * GIB, {
+  last_used_unix_ms: now - 144 * HOUR,
+});
+const pinned = makeRoot(outputs, "selected-3", "12b3c4", 12 * GIB, { pinned: true });
+const held = makeRoot("/Volumes/Stash/scratch/nucleus", "run", "7c21b4", 640 * MIB, {
+  held: true,
+  expires_unix_ms: now - HOUR,
+});
+const expired = makeRoot(effigy, "test", "5def23", 224 * MIB, { expires_unix_ms: now - 2 * HOUR });
+const fallbackFolder = "/Users/kit/Library/Caches/barge/oxide";
+const storageAreas = [
+  makeArea(
+    "oxide",
+    "pool",
+    "builds/oxide/pool",
+    [
+      oldSlot,
+      otherSlot,
+      makeRoot(pool, "slot-21", "81a9f3", 0, {
+        held: true,
+        bytes_approximate: true,
+        last_used_unix_ms: now,
+      }),
+      makeRoot(pool, "slot-22", "e9c431", 370.8 * GIB, { pinned: true }),
+    ],
+    {
+      soft_cap_bytes: 500 * GIB,
+      absent: { kind: "fallback", path: "/Users/kit/Library/Caches/barge/pool" },
+      stragglers: 1,
+    },
+  ),
+  makeArea("oxide", "outputs", "builds/oxide/outputs", [
+    pinned,
+    makeRoot(outputs, "build", "da0c49", 26.4 * GIB),
+  ]),
+  makeArea("cargo", "registry", "caches/cargo/registry", [
+    makeRoot(registry, "cache", "d876fd", 21.9 * GIB, { held: true }),
+    makeRoot(registry, "index", "a4414e", 0, { held: true, bytes_approximate: true }),
+  ]),
+  makeArea("scratch", "effigy", "scratch/effigy", [
+    expired,
+    makeRoot(effigy, "build", "d8010d", 196 * MIB, { expires_unix_ms: now + 3 * HOUR }),
+  ]),
+  makeArea("scratch", "nucleus", "scratch/nucleus", [held]),
+  makeArea(
+    "scratch",
+    "oxide",
+    "scratch/oxide",
+    [
+      makeRoot(fallbackFolder, "local", "8ab4ff", 128 * MIB, {
+        on_volume: false,
+        expires_unix_ms: now + HOUR,
+      }),
+    ],
+    { location: fallbackFolder, fallback: true },
+  ),
+  ...(archiveMissing
+    ? [
+        makeArea("archive", "photos", "archives/photos", [], {
+          volume: "Archive",
+          location: undefined,
+          unavailable: "volume Archive is absent; attach it at /Volumes/Archive",
+        }),
+      ]
+    : []),
+];
+
+const emptyPreview = scenario === "nothing-reclaimable";
+const cleanupPreview: CleanupPreview = {
+  prune: [
+    {
+      state: "ready",
+      volume: "Stash",
+      report: {
+        free_before_bytes: freeGiB * GIB,
+        free_after_bytes: (emptyPreview ? freeGiB : freeGiB + 41.2) * GIB,
+        target_bytes: 120 * GIB,
+        floor_bytes: 10 * GIB,
+        freed_bytes: emptyPreview ? 0 : oldSlot.bytes + otherSlot.bytes,
+        evicted: emptyPreview
+          ? []
+          : [
+              { ...otherSlot, area: "oxide/pool", reason: "reserve" },
+              { ...oldSlot, area: "oxide/pool", reason: "reserve" },
+            ],
+        kept: emptyPreview
+          ? [
+              { ...pinned, area: "oxide/outputs", reason: "pinned" },
+              { ...held, area: "scratch/nucleus", reason: "held" },
+            ]
+          : [],
+      },
+    },
+    ...(showArchive
+      ? [{ state: "skipped" as const, volume: "Archive", reason: "Volume absent" }]
+      : []),
+  ],
+  housekeeping: {
+    state: "ready",
+    report: {
+      reclaimed_entries: emptyPreview ? 0 : 2,
+      reclaimed_bytes: emptyPreview ? 0 : expired.bytes + Math.round(2.88 * GIB),
+      complete: true,
+      straggler_scan_incomplete: false,
+      deleted: emptyPreview
+        ? []
+        : [
+            { path: expired.path, bytes: expired.bytes },
+            { path: `${pool}/.trash/slot-03-f1d82f`, bytes: Math.round(2.88 * GIB) },
+          ],
+      preview_trash_paths: emptyPreview ? [] : [`${pool}/.trash/slot-03-f1d82f`],
+      kept: [{ path: held.path, reason: "held or pinned" }],
+      straggler_mode: "report",
+      stragglers: emptyPreview
+        ? []
+        : [
+            {
+              path: "/Volumes/Stash/scratch/old-download",
+              bytes: 96 * MIB,
+              bytes_approximate: true,
+              action: "reported",
+            },
+          ],
+      excluded: [],
+    },
   },
 };
 
@@ -448,10 +626,11 @@ const discoveredFor = new Map<string, Array<DiscoveredMachineView>>([
 const pendingFor = new Map<string, Array<PendingPairPrompt>>([["approval", [approvalPrompt]]]);
 
 let reads = 0;
+let doctorReads = 0;
 const api: AppApi = {
   storageOverview: async () => {
     reads += 1;
-    if (scenario === "stale" && reads > 1) {
+    if ((scenario === "stale" || storageErrors) && reads > 1) {
       throw new Error("the volume is not mounted");
     }
     if (scenario === "failed") {
@@ -461,15 +640,25 @@ const api: AppApi = {
       return {
         volumes: [],
         ram_volumes: [],
-        scratch: [],
         housekeeping: { last_run: null, error: null },
         usage: { volumes: [], error: null },
       };
     }
     return storagePopulated;
   },
-  storageScratchSizes: async () => storagePopulated.scratch,
-  doctorStatus: async () => doctorPopulated,
+  storageAreas: async () => {
+    if (scenario === "failed" || (storageErrors && reads > 1)) {
+      throw new Error("the account state is unreadable");
+    }
+    return scenario === "empty" ? [] : storageAreas;
+  },
+  storageCleanupPreview: async () => cleanupPreview,
+  doctorStatus: async () => {
+    doctorReads += 1;
+    return storageErrors && doctorReads > 1
+      ? { observation: null, error: "account state locked by another process" }
+      : doctorPopulated;
+  },
   workStatus: async () => {
     if (scenario === "failed") {
       throw new Error("could not read account state");
@@ -557,7 +746,7 @@ if (target) {
   mount(App, { target, props: { api, initialView: view } });
 }
 
-if (scenario === "stale") {
+if (scenario === "stale" || (view === "storage" && storageErrors)) {
   setTimeout(
     () =>
       [...document.querySelectorAll("button")]
@@ -580,11 +769,25 @@ if (scenario === "pairing") {
       ?.click();
   }, 150);
 }
-if (params.has("details") && view === "storage") {
+if ((params.has("details") || scenario === "low-space") && view === "storage") {
   setTimeout(
     () => document.querySelector<HTMLButtonElement>('[data-item-key="volume:Stash"]')?.click(),
     150,
   );
+}
+if (view === "storage" && (previewFrame || params.has("area") || params.has("scratch"))) {
+  setTimeout(() => {
+    if (previewFrame) {
+      [...document.querySelectorAll("button")]
+        .find((node) => node.textContent?.trim() === "Preview cleanup")
+        ?.click();
+    } else {
+      const name = params.has("area") ? "oxide/pool" : "effigy";
+      document
+        .querySelector<HTMLButtonElement>(`button[aria-label^="Details for ${name},"]`)
+        ?.click();
+    }
+  }, 150);
 }
 if (params.has("details") && view === "machines") {
   setTimeout(() => {

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import App from "./App.svelte";
 import type {
   AppApi,
+  CleanupPreview,
   DiscoveredMachineView,
   DoctorStatus,
   MachineView,
@@ -14,7 +15,7 @@ import type {
   PendingPairPrompt,
   Preferences,
   StorageOverview,
-  ScratchProjectView,
+  StorageArea,
   WorkSnapshot,
 } from "./types";
 import "@inflatable-cookie/poodle-core/tokens/styles.css";
@@ -23,7 +24,8 @@ import "./style.css";
 
 const api: AppApi = {
   storageOverview: () => invoke<StorageOverview>("storage_overview"),
-  storageScratchSizes: () => invoke<Array<ScratchProjectView>>("storage_scratch_sizes"),
+  storageAreas: (measureMissing) => invoke<Array<StorageArea>>("storage_areas", { measureMissing }),
+  storageCleanupPreview: () => invoke<CleanupPreview>("storage_cleanup_preview"),
   doctorStatus: () => invoke<DoctorStatus>("doctor_status"),
   workStatus: () => invoke<WorkSnapshot>("work_status"),
   stopService: (machine, id) => invoke("work_service_stop", { machine, id }),

@@ -119,6 +119,11 @@ impl Area {
         &self.volume
     }
 
+    /// Whether Barge manages this area as project scratch.
+    pub fn is_scratch(&self) -> bool {
+        crate::scratch::is_scratch(self)
+    }
+
     /// Where new roots go, or why there is nowhere.
     pub fn location(&self) -> Result<Location> {
         let volume_dir = self.volume.base().join(self.record.effective_folder());
@@ -414,8 +419,7 @@ impl Area {
         let Ok(directory) = parent(&info.path) else {
             return tree_bytes(&info.path);
         };
-        let activity = directory.join(BARGE_DIR).join(ACTIVITY_DIR);
-        if let Some(bytes) = hold::read_activity_bytes(&activity, &info.id) {
+        if let Some(bytes) = recorded_bytes(info) {
             return TreeSize {
                 bytes,
                 approximate: false,
@@ -838,7 +842,7 @@ impl Area {
     ///
     /// Sizes are recorded on hold release; unrecorded roots are not measured.
     pub fn status(&self) -> Result<AreaStatus> {
-        self.status_impl(false)
+        self.status_with_roots(false).map(|(status, _)| status)
     }
 
     /// Read status, measuring roots whose size was not recorded on hold release.
@@ -846,51 +850,47 @@ impl Area {
     /// This can walk large trees. Use [Self::status] for immediate observations.
     /// Incomplete measurements are omitted and no measurements are written.
     pub fn status_with_sizes(&self) -> Result<AreaStatus> {
-        self.status_impl(true)
+        self.status_with_roots(true).map(|(status, _)| status)
     }
 
-    fn status_impl(&self, measure_missing: bool) -> Result<AreaStatus> {
+    /// Read status and the roots behind it in one scan. Prefer recorded sizes
+    /// and optionally measure missing ones. A root with no size yet has zero
+    /// approximate bytes. Incomplete sizes are omitted from the status total.
+    pub fn status_with_roots(&self, measure_missing: bool) -> Result<(AreaStatus, Listing)> {
         let location = self.location()?;
-        let (roots, bytes, unmeasured_roots, stragglers) = match location.path() {
-            Some(_) => {
-                let listing = self.list_without_bytes()?;
-                let mut bytes = 0_u64;
-                let mut unmeasured = 0;
-                for info in &listing.roots {
-                    let recorded = parent(&info.path).ok().and_then(|directory| {
-                        hold::read_activity_bytes(
-                            &directory.join(BARGE_DIR).join(ACTIVITY_DIR),
-                            &info.id,
-                        )
-                    });
-                    let size = recorded.or_else(|| {
-                        if !measure_missing {
-                            return None;
-                        }
-                        let size = tree_bytes(&info.path);
-                        (!size.approximate).then_some(size.bytes)
-                    });
-                    if let Some(size) = size {
-                        bytes = bytes.saturating_add(size);
-                    } else {
-                        unmeasured += 1;
-                    }
-                }
-                (
-                    listing.roots.len(),
-                    bytes,
-                    unmeasured,
-                    listing.stragglers.len(),
-                )
-            }
-            None => (0, 0, 0, 0),
+        let mut listing = if location.path().is_some() {
+            self.list_without_bytes()?
+        } else {
+            Listing::default()
         };
+        let mut bytes = 0_u64;
+        let mut unmeasured_roots = 0;
+        for root in &mut listing.roots {
+            let size = match recorded_bytes(root) {
+                Some(bytes) => TreeSize {
+                    bytes,
+                    approximate: false,
+                },
+                None if measure_missing => tree_bytes(&root.path),
+                None => TreeSize {
+                    bytes: 0,
+                    approximate: true,
+                },
+            };
+            root.bytes = size.bytes;
+            root.bytes_approximate = size.approximate;
+            if size.approximate {
+                unmeasured_roots += 1;
+            } else {
+                bytes = bytes.saturating_add(size.bytes);
+            }
+        }
         let (path, fallback, unavailable) = match &location {
             Location::Volume(path) => (Some(path.clone()), false, None),
             Location::Fallback(path) => (Some(path.clone()), true, None),
             Location::Unavailable(reason) => (None, false, Some(reason.clone())),
         };
-        Ok(AreaStatus {
+        let status = AreaStatus {
             namespace: self.record.namespace.clone(),
             name: self.record.name.clone(),
             volume: self.record.volume.clone(),
@@ -900,14 +900,15 @@ impl Area {
             counts_toward_reserve: self.record.counts_toward_reserve,
             location: path,
             fallback,
-            roots,
+            roots: listing.roots.len(),
             bytes,
             bytes_approximate: unmeasured_roots > 0,
             unmeasured_roots,
-            stragglers,
+            stragglers: listing.stragglers.len(),
             unavailable,
             displaced_at: None,
-        })
+        };
+        Ok((status, listing))
     }
 
     /// The directory new roots go in, refusing an unavailable area.
@@ -966,6 +967,11 @@ impl Area {
             let _ = hold::record_activity(&activity, id, unix_ms, hold::RecordedSize::Unchanged);
         }
     }
+}
+
+fn recorded_bytes(root: &RootInfo) -> Option<u64> {
+    let directory = parent(&root.path).ok()?;
+    hold::read_activity_bytes(&directory.join(BARGE_DIR).join(ACTIVITY_DIR), &root.id)
 }
 
 /// One area's line in the status document.

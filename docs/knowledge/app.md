@@ -1,6 +1,6 @@
 # Barge app
 
-Status: Four-area structure built (Storage, Machines, Work, Network) plus Settings, following Tom's 2026-12-06 surface ruling. Machines cards follow Tom's 2026-11-19 and 2026-11-20 rulings (instant wait, one countdown, one actions menu, mDNS discovery, six-digit pairing, approval prompts, paired clients). Moves, prune dry-run preview, layout/bindings/survey views and general notifications remain planned.
+Status: Four-area structure built (Storage, Machines, Work, Network) plus Settings, following Tom's 2026-12-06 surface ruling. Machines cards follow Tom's 2026-11-19 and 2026-11-20 rulings (instant wait, one countdown, one actions menu, mDNS discovery, six-digit pairing, approval prompts, paired clients). Storage includes areas, root details and a read-only cleanup preview. Layout, bindings, survey, moves and general notifications remain planned.
 
 The Barge app is a macOS menu-bar app covering Barge's four product areas:
 Storage, Machines, Work, and Network ([surface](contracts/surface.md)). It sits
@@ -263,16 +263,18 @@ The Details dialog shows a configured host stop command and idle interval. When 
 
 ### Storage
 
-  - **Storage (built: Volumes, RAM volume, Scratch, Doctor findings; planned: Layout, Bindings, Survey, Moves, Prune preview):**
   - **Volumes (built):** total free space and the worst exception lead. A row
     shows one volume's headroom and state. Detail adds its mount, durability
-    and a free-space scale with reserve and floor marked.
+    a free-space scale with reserve and floor marked, and Copy path for the mount.
   - **Folder usage (built):** disk and RAM details show the five largest
     folders from the [maintenance cache](resources.md#storage-usage), their
     measurement age, and partial, stale and cleanup candidate labels.
-  - **Scratch (built):** project, placement, bytes and fallback. Root counts
-    and diagnosis belong in detail. The first read uses recorded sizes.
-    A background read fills missing sizes without writing state.
+  - **Areas and Scratch (built):** declared areas show their volume, folder,
+    policy, soft cap and straggler count. Scratch stays grouped by project.
+    Details show availability, roots, last use, holds, pins and scratch expiry.
+    Copy path works from the folder and root details. The first read uses
+    recorded sizes and a background read measures missing sizes without
+    writing state. An unavailable area shows its diagnosis.
   - **RAM volume (built):** size, usage, reserve and attached state appear
     when configured.
   - **Doctor (built):** the count opens the structured findings when action
@@ -281,6 +283,11 @@ The Details dialog shows a configured host stop command and idle interval. When 
     last `barge maintain` run time, reclaimed space, and straggler count and
     size when present, or turns into a prominent alert banner when the last run
     failed or its state is unreadable.
+  - **Preview cleanup (built):** read-only prune dry runs on present volumes
+    and a housekeeping dry run. Each pass shows its own candidates and figures
+    because they can overlap. The overview shows the prune estimate for up to
+    one minute, or until Storage refreshes. Applying prune and housekeeping
+    stays in the CLI.
   - **Scratch cleanup stays CLI-only:** `barge scratch done <path|id>` is
     called by agents and shell runs when finishing a scratch root.
   - **Layout (planned):** each class, its volume and folder, and whether the two
@@ -292,11 +299,14 @@ The Details dialog shows a configured host stop command and idle interval. When 
   - **Moves (planned):** build a `barge move` plan from a survey item or a
     class, review it (rename, bindings, layout change, consumers to stop, manual
     steps), and apply it.
-  - **Prune (deferred):** dry-run preview is deferred to a later release;
-    applying a prune stays a CLI action until there's a reason to add it.
   - **Changing volumes stays a CLI action:** adding, ejecting and removing a
     volume are `barge volume add|add-ram|eject|remove`. The Volumes view reads
     them and reports their state.
+
+The CLI equivalents are `barge status --storage --json` for area and volume
+metadata, `barge root list <namespace/name> --bytes --json` for root metadata
+and current measurements, `barge prune --volume <name> --dry-run --json` for
+each prune pass, and `barge maintain --dry-run --json` for housekeeping.
 
 ### Work
 
@@ -503,8 +513,11 @@ locked dependencies and starts the app without bundling it.
   also covers grouped view content, recovery, detail actions and focus.
   `apps/barge-app/fixtures.html?view=<view>&scenario=<scenario>&theme=<light|dark>`
   mounts the real renderer against a fake api, so a view's states can be
-  screenshotted without a build. `&details` opens a machine's details;
-  `&menu` opens its actions menu; `&chrome=native` drops the macOS top strip.
+  screenshotted without a build. Storage scenarios include `normal`,
+  `volume-missing`, `low-space`, `cleanup-preview`, `nothing-reclaimable`
+  and `storage-errors`. Use `&area` or `&scratch` for root detail.
+  `&details` opens volume or machine details, `&menu` opens machine actions,
+  and `&chrome=native` drops the macOS top strip.
 - Rust: command tests against the fake OS identity and a loopback `barged`
   stub, as the crates already do.
 - End-to-end through Longhorn's agent-control surface, when it's added.
@@ -516,7 +529,8 @@ locked dependencies and starts the app without bundling it.
    Tom reviews it running.
 2. **Machines (built, reworked 2026-11-19):** cards, power with countdown and
    cancel, waiting states, pairing, Moonlight and the native tray menu.
-3. **Storage, read views:** volumes, layout, bindings with doctor, and survey.
+3. **Storage, read views (slice 1 built):** volumes, areas, scratch roots,
+   doctor and cleanup preview. Layout, bindings and survey remain planned.
 4. **Moves:** plan from survey, review, apply with confirmation, and progress
    through `longhorn-operation`.
 5. **Activity and notifications.**

@@ -1,6 +1,6 @@
 //! Storage commands: read-only projections the renderer can display.
 
-use crate::storage::{self, ScratchProjectView, StorageOverview};
+use crate::storage::{self, AreaView, CleanupPreview, StorageOverview};
 
 /// Reads storage without waiting for doctor.
 #[tauri::command]
@@ -12,12 +12,22 @@ pub async fn storage_overview() -> Result<StorageOverview, String> {
     .await
 }
 
-/// Fills in missing sizes on the blocking pool after the overview is visible.
+/// Read area and scratch roots, optionally measuring missing sizes on the blocking pool.
 #[tauri::command]
-pub async fn storage_scratch_sizes() -> Result<Vec<ScratchProjectView>, String> {
+pub async fn storage_areas(measure_missing: bool) -> Result<Vec<AreaView>, String> {
     super::blocking(move || {
         let account = barge::Barge::open_read_only().map_err(|error| error.to_string())?;
-        storage::scratch_sizes(&account).map_err(|error| error.to_string())
+        storage::areas(&account, measure_missing).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// Preview both policies from the read-only account.
+#[tauri::command]
+pub async fn storage_cleanup_preview() -> Result<CleanupPreview, String> {
+    super::blocking(move || {
+        let account = barge::Barge::open_read_only().map_err(|error| error.to_string())?;
+        storage::cleanup_preview(&account).map_err(|error| error.to_string())
     })
     .await
 }

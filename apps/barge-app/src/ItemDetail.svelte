@@ -8,6 +8,7 @@
     open,
     onClose,
     focusClose = false,
+    scrollBody = false,
     children,
   }: {
     title: string;
@@ -15,6 +16,7 @@
     open: boolean;
     onClose: () => void;
     focusClose?: boolean;
+    scrollBody?: boolean;
     children: Snippet;
   } = $props();
 </script>
@@ -24,7 +26,7 @@
   {title}
   description={context}
   width="md"
-  contentClassName="item-detail"
+  contentClassName={scrollBody ? "item-detail item-detail--scroll-body" : "item-detail"}
   overlayClassName="item-detail-overlay"
   showCloseButton
   closeLabel={`Close details for ${title}`}

@@ -4,7 +4,9 @@
     Button,
     Meter,
     StatusIndicator,
+    ToastStack,
   } from "@inflatable-cookie/poodle-svelte";
+  import type { ToastItem } from "@inflatable-cookie/poodle-svelte";
   import { diskIcon } from "./icons";
   import { countLabel, describeError, formatBytes } from "./format";
   import { observation } from "./observation.svelte";
@@ -12,6 +14,8 @@
   import DetailFact from "./DetailFact.svelte";
   import ItemDetail from "./ItemDetail.svelte";
   import ObservedAge from "./ObservedAge.svelte";
+  import StorageCleanupPreview from "./StorageCleanupPreview.svelte";
+  import StorageRoots from "./StorageRoots.svelte";
   import StorageUsage from "./StorageUsage.svelte";
   import OverviewGroup from "./OverviewGroup.svelte";
   import OverviewHeader from "./OverviewHeader.svelte";
@@ -19,32 +23,74 @@
   import ReadIssue from "./ReadIssue.svelte";
   import type {
     AppApi,
+    AreaStatus,
     DiskVolumeView,
     DoctorStatus,
     RamVolumeView,
-    ScratchProjectView,
+    StorageArea,
   } from "./types";
 
   let { api, visit }: { api: AppApi; visit: number } = $props();
   const storage = observation(() => api.storageOverview());
+  const areas = observation(() => api.storageAreas(false));
+  const preview = observation(() => api.storageCleanupPreview());
+  const previewLifetime = 60_000;
 
   type Selected =
     | { kind: "volume"; value: DiskVolumeView }
     | { kind: "ram"; value: RamVolumeView }
-    | { kind: "scratch"; value: ScratchProjectView }
-    | { kind: "doctor" };
+    | { kind: "area"; value: StorageArea }
+    | { kind: "doctor" }
+    | { kind: "preview" };
   const selection = itemSelection<Selected>();
 
   let doctor = $state.raw<DoctorStatus | null>(null);
   let measuring = $state(false);
-  let measured = $state.raw<Array<ScratchProjectView> | null>(null);
+  let measured = $state.raw<Array<StorageArea> | null>(null);
   let sizeError = $state<string | null>(null);
   let now = $state(Date.now());
-  let refresh = 0;
+  let refresh = $state(0);
+  let previewRefresh = $state(-1);
+  let copyResult = $state.raw<ToastItem | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let copyRequest = 0;
 
   let volumes = $derived(storage.data?.volumes ?? []);
   let ramVolumes = $derived(storage.data?.ram_volumes ?? []);
-  let scratch = $derived(measured ?? storage.data?.scratch ?? []);
+  let observedAreas = $derived(measured ?? areas.data ?? []);
+  let declared = $derived(observedAreas.filter((area) => !area.scratch));
+  let scratch = $derived(
+    observedAreas.filter((area) => area.scratch).sort((left, right) =>
+      right.status.bytes - left.status.bytes ||
+      left.status.name.localeCompare(right.status.name) ||
+      left.status.volume.localeCompare(right.status.volume)
+    ),
+  );
+  let previewFresh = $derived(
+    preview.at !== null && previewRefresh === refresh && !preview.reading &&
+    !preview.error && now - preview.at < previewLifetime,
+  );
+  let pruneSummary = $derived.by(() => {
+    if (!previewFresh || !preview.data || preview.data.prune.some((pass) => pass.state === "failed")) {
+      return 0;
+    }
+    return preview.data.prune.reduce(
+      (bytes, pass) => bytes + (pass.state === "ready" ? pass.report.freed_bytes : 0),
+      0,
+    );
+  });
+  let nothingToReclaim = $derived.by(() => {
+    const result = preview.data;
+    if (!result || !previewFresh || result.housekeeping.state !== "ready") {
+      return false;
+    }
+    const report = result.housekeeping.report;
+    return report.complete && !report.straggler_scan_incomplete &&
+      report.reclaimed_entries === 0 &&
+      !report.stragglers.some((entry) => entry.action === "would_delete" || entry.action === "pending") &&
+      result.prune.every((pass) => pass.state === "skipped" ||
+        (pass.state === "ready" && pass.report.evicted.length === 0));
+  });
   let housekeeping = $derived(storage.data?.housekeeping ?? null);
   let housekeepingRun = $derived(housekeeping?.last_run ?? null);
   let housekeepingFailure = $derived(
@@ -56,6 +102,8 @@
   );
   let hasFree = $derived(primary.some((volume) => volume.free_bytes !== null));
   let loading = $derived(storage.reading && !storage.data);
+  let loadingAreas = $derived(areas.reading && !areas.data);
+  let reading = $derived(storage.reading || areas.reading);
   let findings = $derived(doctor?.observation?.findings ?? 0);
   let worst = $derived.by(() => {
     const candidates = [...volumes, ...ramVolumes].map((volume) => ({
@@ -71,19 +119,22 @@
 
   let diagnostics = $derived([
     ...(storage.error ? [storage.error] : []),
+    ...(areas.error ? [`Areas and scratch: ${areas.error}`] : []),
     ...(doctor?.error ? [`Doctor: ${doctor.error}`] : []),
-    ...(sizeError ? [`Scratch sizes: ${sizeError}`] : []),
+    ...(sizeError ? [`Root sizes: ${sizeError}`] : []),
   ]);
   let issue = $derived(
     storage.error
       ? "Storage could not be read"
-      : doctor?.error
-        ? "Doctor unavailable"
-        : "Scratch sizes unavailable",
+      : areas.error
+        ? "Areas and scratch unavailable"
+        : doctor?.error
+          ? "Doctor unavailable"
+          : "Root sizes unavailable",
   );
   let selected = $derived.by(() => {
     const item = selection.item;
-    if (!item || item.kind === "doctor") {
+    if (!item || item.kind === "doctor" || item.kind === "preview") {
       return item;
     }
     if (item.kind === "volume") {
@@ -100,14 +151,17 @@
     }
     return {
       ...item,
-      value:
-        scratch.find((row) => scratchKey(row) === scratchKey(item.value)) ??
-        item.value,
+      value: observedAreas.find((row) => areaKey(row) === areaKey(item.value)) ?? item.value,
     };
   });
 
-  function scratchKey(item: ScratchProjectView) {
-    return JSON.stringify([item.volume, item.namespace, item.project]);
+  function areaKey(area: StorageArea) {
+    const { volume, namespace, name } = area.status;
+    return JSON.stringify([volume, namespace, name]);
+  }
+
+  function areaName(area: StorageArea) {
+    return area.scratch ? area.status.name : `${area.status.namespace}/${area.status.name}`;
   }
 
   function capacityState(volume: DiskVolumeView | RamVolumeView) {
@@ -161,24 +215,28 @@
     }
   }
 
-  async function readStorage() {
+  function readStorage() {
     const request = ++refresh;
     measuring = false;
     void readDoctor(request);
-    await storage.read();
-    if (request !== refresh || storage.error) {
+    void storage.read();
+    void readAreas(request);
+  }
+
+  async function readAreas(request: number) {
+    await areas.read();
+    if (request !== refresh || areas.error) {
       return;
     }
     now = Date.now();
     measured = null;
     sizeError = null;
-    measuring =
-      storage.data?.scratch.some((row) => row.unmeasured_roots > 0) ?? false;
+    measuring = areas.data?.some(({ status }) => status.unmeasured_roots > 0) ?? false;
     if (!measuring) {
       return;
     }
     try {
-      const sizes = await api.storageScratchSizes();
+      const sizes = await api.storageAreas(true);
       if (request === refresh) {
         measured = sizes;
       }
@@ -193,6 +251,37 @@
     }
   }
 
+  async function readPreview() {
+    if (preview.reading && previewRefresh === refresh) {
+      return;
+    }
+    previewRefresh = refresh;
+    await preview.read();
+    now = Date.now();
+  }
+
+  function clearCopy() {
+    copyRequest += 1;
+    clearTimeout(copyTimer);
+    copyResult = null;
+  }
+
+  async function copyPath(path: string) {
+    clearCopy();
+    const request = copyRequest;
+    let result: ToastItem = { id: String(request), title: "Path copied", tone: "success" };
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch (error) {
+      result = { ...result, title: "Could not copy path", tone: "danger", message: describeError(error) };
+    }
+    if (request !== copyRequest) {
+      return;
+    }
+    copyResult = result;
+    copyTimer = setTimeout(clearCopy, 3500);
+  }
+
   $effect(() => {
     void visit;
     untrack(() => void readStorage());
@@ -203,17 +292,21 @@
     return () => {
       clearInterval(clock);
       refresh += 1;
+      clearCopy();
     };
   });
 
-  function scratchState(item: ScratchProjectView) {
+  function areaState(item: AreaStatus, isScratch: boolean) {
     if (item.unavailable) {
       return { label: "Unavailable", tone: "warning" as const };
     }
     if (item.fallback) {
       return { label: "Fallback", tone: "warning" as const };
     }
-    if (item.unmeasured_roots) {
+    if (item.soft_cap_bytes !== undefined && item.bytes > item.soft_cap_bytes) {
+      return { label: "Over soft cap", tone: "warning" as const };
+    }
+    if (isScratch && item.unmeasured_roots) {
       return {
         label: measuring ? "Measuring" : "Partial size",
         tone: measuring ? ("pending" as const) : ("warning" as const),
@@ -230,7 +323,7 @@
     return `${gib.toFixed(gib >= 10 || Number.isInteger(gib) ? 0 : 1)} GiB free`;
   }
 
-  function scratchValue(item: ScratchProjectView) {
+  function areaValue(item: AreaStatus) {
     if (
       item.unavailable ||
       (item.unmeasured_roots === item.roots &&
@@ -247,8 +340,8 @@
   title="Storage"
   at={storage.at}
   {now}
-  reading={storage.reading}
-  stale={!!storage.error && !!storage.data}
+  {reading}
+  stale={!!((storage.error && storage.data) || (areas.error && areas.data))}
   retry={diagnostics.length > 0}
   onRefresh={() => void readStorage()}
 />
@@ -256,7 +349,7 @@
   <ReadIssue
     title={issue}
     {diagnostics}
-    reading={storage.reading}
+    {reading}
     onRetry={() => void readStorage()}
   />
 {/if}
@@ -279,7 +372,7 @@
   </div>
 {/if}
 
-{#if hasFree || worst || findings > 0}
+{#if hasFree || worst || findings > 0 || volumes.length || ramVolumes.length}
   <div class="overview-summary">
     {#if hasFree}<strong class="tabular">
         {formatBytes(totalFree)} free
@@ -290,7 +383,6 @@
         label={`${worst.name} · ${worst.label}`}
       />{/if}
     {#if findings > 0}
-      <div class="summary-end">
         <Button
           variant="ghost"
           size="sm"
@@ -305,6 +397,26 @@
             status="warning"
             label={countLabel(findings, "doctor finding")}
           />
+        </Button>
+    {/if}
+    {#if pruneSummary > 0}
+      <span class="tabular">≈ {formatBytes(pruneSummary)} reclaimable by prune</span>
+    {/if}
+    {#if volumes.length || ramVolumes.length}
+      <div class="summary-end">
+        <Button
+          variant={worst?.priority === 2 || worst?.priority === 4 ? "secondary" : "ghost"}
+          size="sm"
+          disabled={reading}
+          aria-haspopup="dialog"
+          onClick={(event) => {
+            if (event.currentTarget instanceof HTMLButtonElement) {
+              selection.open({ kind: "preview" }, event.currentTarget);
+              void readPreview();
+            }
+          }}
+        >
+          Preview cleanup
         </Button>
       </div>
     {/if}
@@ -340,30 +452,12 @@
       {/each}
     </ul>
   </OverviewGroup>
-  <OverviewGroup
-    title="Scratch"
-    count={scratch.length}
-    {loading}
-    empty={!scratch.length ? "No project scratch recorded" : undefined}
-  >
-    <ul class="overview-list">
-      {#each scratch as item (scratchKey(item))}
-        <OverviewRow
-          itemKey={scratchKey(item)}
-          name={item.project}
-          context={item.fallback
-            ? `Internal fallback for ${item.volume}`
-            : item.volume}
-          icon="inbox"
-          status={scratchState(item)}
-          value={scratchValue(item)}
-          selected={selection.key === scratchKey(item)}
-          onSelect={(trigger) =>
-            selection.open({ kind: "scratch", value: item }, trigger)}
-        />
-      {/each}
-    </ul>
-  </OverviewGroup>
+{/if}
+{#if loadingAreas || areas.data || areas.error}
+  {@render areaGroup("Areas", declared, "No areas declared")}
+  {@render areaGroup("Scratch", scratch, "No project scratch recorded")}
+{/if}
+{#if storage.data}
   {#if ramVolumes.length}
     <OverviewGroup title="RAM volume" count={ramVolumes.length}>
       <ul class="overview-list">
@@ -411,6 +505,39 @@
   </p>
 {/if}
 
+{#snippet areaGroup(title: string, rows: Array<StorageArea>, empty: string)}
+  <OverviewGroup
+    {title}
+    count={areas.data ? rows.length : undefined}
+    loading={loadingAreas}
+    empty={rows.length ? undefined : areas.error && !areas.data ? "Could not read" : empty}
+  >
+    <ul class="overview-list">
+      {#each rows as row (areaKey(row))}
+        {@const item = row.status}
+        <OverviewRow
+          itemKey={areaKey(row)}
+          name={areaName(row)}
+          context={item.fallback
+            ? `Internal fallback for ${item.volume}`
+            : row.scratch ? item.volume : `${item.volume} · ${item.folder}`}
+          icon={row.scratch ? "inbox" : "folder"}
+          status={areaState(item, row.scratch)}
+          value={areaValue(item)}
+          selected={selection.key === areaKey(row)}
+          onSelect={(trigger) => selection.open({ kind: "area", value: row }, trigger)}
+        />
+      {/each}
+    </ul>
+  </OverviewGroup>
+{/snippet}
+
+{#snippet copyButton(path: string, label: string)}
+  <Button size="sm" variant="ghost" ariaLabel={`Copy ${label} path`} onClick={() => void copyPath(path)}>
+    Copy path
+  </Button>
+{/snippet}
+
 {#snippet capacity(
   free: number,
   reserve: number,
@@ -450,14 +577,20 @@
 {/snippet}
 
 <ItemDetail
-  title={selected?.kind === "scratch"
-    ? selected.value.project
+  title={selected?.kind === "area"
+    ? areaName(selected.value)
     : selected?.kind === "volume" || selected?.kind === "ram"
       ? selected.value.name
-      : "Doctor"}
+      : selected?.kind === "preview"
+        ? nothingToReclaim ? "Nothing to reclaim" : "Cleanup preview"
+        : "Doctor"}
   open={selected !== null}
-  focusClose={selected?.kind === "volume" || selected?.kind === "ram"}
-  onClose={() => void selection.close()}
+  focusClose={selected !== null && selected.kind !== "doctor"}
+  scrollBody={selected?.kind === "area" || selected?.kind === "preview"}
+  onClose={() => {
+    clearCopy();
+    void selection.close();
+  }}
 >
   {#if selected?.kind === "volume" || selected?.kind === "ram"}
     {@const volume = selected.value}
@@ -477,7 +610,12 @@
       {now}
     />
     <dl class="detail-facts">
-      <DetailFact label="Mount" value={volume.mount} />
+      <DetailFact label="Mount">
+        <div class="path-fact">
+          <span>{volume.mount}</span>
+          {@render copyButton(volume.mount, "mount")}
+        </div>
+      </DetailFact>
       {#if "durability" in volume}
         <DetailFact
           label="Availability"
@@ -509,29 +647,57 @@
           value={formatBytes(volume.reserve_bytes)}
         />{/if}
     </dl>
-  {:else if selected?.kind === "scratch"}
-    {@const item = selected.value}
+  {:else if selected?.kind === "area"}
+    {@const area = selected.value}
+    {@const item = area.status}
+    {@const state = areaState(item, area.scratch)}
+    {#if state}<StatusIndicator status={state.tone} label={state.label} />{/if}
     <dl class="detail-facts">
       <DetailFact label="Volume" value={item.volume} />
-      <DetailFact
-        label="Placement"
-        value={item.fallback
-          ? "Internal fallback"
-          : item.unavailable
-            ? "Unavailable"
-            : "On volume"}
-      />
-      <DetailFact label="Space used" value={scratchValue(item)} />
-      <DetailFact label="Roots" value={String(item.roots)} />
-      {#if item.unmeasured_roots}<DetailFact
-          label="Unmeasured roots"
-          value={String(item.unmeasured_roots)}
-        />{/if}
-      {#if item.unavailable}<DetailFact
-          label="Diagnosis"
-          value={item.unavailable}
-        />{/if}
+      <DetailFact label="Folder">
+        <div class="path-fact">
+          <span>{item.fallback ? item.location : item.folder}</span>
+          {#if item.location}{@render copyButton(item.location, "folder")}{/if}
+        </div>
+      </DetailFact>
+      {#if area.scratch}
+        <DetailFact
+          label="Placement"
+          value={item.fallback ? "Internal fallback" : item.unavailable ? "Unavailable" : "On volume"}
+        />
+      {:else}
+        <DetailFact label="Absent volume" value={item.absent.kind === "fallback" ? "Internal fallback" : "Require volume"} />
+        <DetailFact label="Soft cap" value={item.soft_cap_bytes === undefined ? "None" : formatBytes(item.soft_cap_bytes)} />
+        <DetailFact label="Counts toward reserve" value={item.counts_toward_reserve ? "Yes" : "No"} />
+        {#if !item.unavailable}
+          <DetailFact label="Stragglers" value={countLabel(item.stragglers, "kept entry", "kept entries")} />
+        {/if}
+      {/if}
+      {#if item.unavailable}
+        <DetailFact label="Diagnosis" value={item.unavailable} />
+      {:else}
+        <DetailFact label="Space used" value={areaValue(item)} />
+        {#if item.unmeasured_roots}
+          <DetailFact label="Unmeasured roots" value={String(item.unmeasured_roots)} />
+        {/if}
+      {/if}
     </dl>
+    {#if !item.unavailable}
+      <StorageRoots roots={area.roots} {now} {measuring} onCopy={(path) => void copyPath(path)} />
+      {#if area.scratch && area.roots.length}
+        <p class="muted scratch-hint">Finish a root with <code>barge scratch done &lt;path|id&gt;</code>.</p>
+      {/if}
+    {/if}
+  {:else if selected?.kind === "preview"}
+    <StorageCleanupPreview
+      preview={preview.data}
+      error={preview.error}
+      reading={preview.reading}
+      at={preview.at}
+      {now}
+      fresh={previewFresh}
+      onRetry={() => void readPreview()}
+    />
   {:else if selected?.kind === "doctor" && doctor?.observation}
     <p class="muted">
       Checked {new Date(
@@ -547,9 +713,32 @@
       {/each}
     </dl>
   {/if}
+  {#if copyResult}
+    <div class="copy-toast" role="status">
+      <ToastStack items={[copyResult]} size="sm" onDismiss={clearCopy} />
+    </div>
+  {/if}
 </ItemDetail>
 
 <style>
+  .path-fact {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 4px 8px;
+  }
+  .path-fact span {
+    min-width: 0;
+  }
+  .copy-toast {
+    position: sticky;
+    bottom: 0;
+    margin-block-start: 8px;
+  }
+  .scratch-hint {
+    font-size: 12px;
+  }
   .capacity {
     margin-top: 12px;
     padding: 12px;
@@ -585,6 +774,9 @@
   }
   .housekeeping-failure {
     margin-bottom: 14px;
+  }
+  :global(.read-issue) + .housekeeping-failure {
+    margin-top: 8px;
   }
   .housekeeping-error {
     margin: 6px 0 0;

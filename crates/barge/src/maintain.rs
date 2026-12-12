@@ -381,6 +381,9 @@ pub struct MaintainReport {
     pub complete: bool,
     pub resumed: bool,
     pub deleted: Vec<SweptRoot>,
+    /// Paths in `deleted` found by the area-trash phase of a dry run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_trash_paths: Vec<PathBuf>,
     pub kept: Vec<SkippedRoot>,
     pub straggler_mode: StragglerMode,
     pub stragglers: Vec<StragglerCandidate>,
@@ -448,6 +451,7 @@ struct MaintainPass<'a> {
     bounded: BoundedSweep<'a>,
     config: &'a MaintainConfig,
     max_entries: usize,
+    preview_trash_paths: Vec<PathBuf>,
     stragglers: Vec<StragglerCandidate>,
     straggler_decisions: Vec<StragglerDecision>,
     excluded: Vec<ExcludedStraggler>,
@@ -637,6 +641,7 @@ pub(crate) fn maintain(
         bounded: BoundedSweep::new(deadline, &*core.clock, progress.clone()),
         config: &config,
         max_entries,
+        preview_trash_paths: Vec::new(),
         stragglers: Vec::new(),
         straggler_decisions: Vec::new(),
         excluded: Vec::new(),
@@ -785,6 +790,7 @@ pub(crate) fn maintain(
             complete,
             resumed,
             deleted: pass.bounded.report.deleted,
+            preview_trash_paths: pass.preview_trash_paths,
             kept: pass.bounded.report.kept,
             straggler_mode: config.straggler_mode,
             stragglers: pass.stragglers,
@@ -1212,13 +1218,20 @@ fn maintain_area(
                         .and_then(|c| c.entry.as_deref());
                     let mut last_entry = None;
                     let res = if dry_run {
-                        dry_run_trash(
+                        let before = pass.bounded.report.deleted.len();
+                        let result = dry_run_trash(
                             area,
                             &directory,
                             after_entry,
                             &mut pass.bounded,
                             &mut last_entry,
-                        )
+                        );
+                        pass.preview_trash_paths.extend(
+                            pass.bounded.report.deleted[before..]
+                                .iter()
+                                .map(|entry| entry.path.clone()),
+                        );
+                        result
                     } else {
                         sweep_trash_bounded(
                             area,
