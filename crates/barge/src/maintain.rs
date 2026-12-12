@@ -2537,7 +2537,10 @@ mod tests {
         }
 
         let source_tree = Tree::open(&source).unwrap();
-        assert!(crate::os::flock(source_tree.directory(), Mode::Exclusive, false).unwrap());
+        // `try_lock_exclusive` unlocks explicitly on drop; a raw flock on the
+        // descriptor would release only on close, which a child forked by a
+        // parallel test can outlive.
+        assert!(source_tree.try_lock_exclusive().unwrap());
         let (trash_tree, source_tree, trash_path) =
             move_test_straggler_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
                 .unwrap();
@@ -2556,7 +2559,8 @@ mod tests {
         assert!(payload.join("first.bin").exists());
         assert!(payload.join("second.bin").exists());
 
-        let hold = crate::testing::hold_path_exclusive(&payload).unwrap();
+        let hold = Tree::open(&payload).unwrap();
+        assert!(hold.try_lock_exclusive().unwrap());
         let mut held = BoundedSweep::new(
             Instant::now() + Duration::from_secs(30),
             &clock,

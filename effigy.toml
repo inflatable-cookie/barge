@@ -143,5 +143,5 @@ run = [
 # and forced exit: an expired admission window starts no child, and an expired
 # execution window stops the owned group, so a hung test or a leaked hold cannot
 # keep the run open.
-run = "oxide test --admission-budget 300s --execution-budget 600s --workspace --all-targets --locked"
+run = "oxide test --admission-budget 300s --execution-budget 600s --workspace --all-targets --locked --no-fail-fast"
 default = false

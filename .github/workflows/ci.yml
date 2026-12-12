@@ -91,7 +91,7 @@ jobs:
           export TMPDIR="$scratch"
           export TMP="$scratch"
           export TEMP="$scratch"
-          cargo test --workspace --all-targets --locked
+          cargo test --workspace --all-targets --locked --no-fail-fast
 
   msrv:
     name: MSRV (1.97.1)
