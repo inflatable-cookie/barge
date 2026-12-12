@@ -104,7 +104,10 @@ Everything Barge prunes can be rebuilt. The guarantee is sized to match:
   before the claim rename, the payload identity is recorded in the claim
   marker and verified after the rename (a replacement is rolled back and
   kept), and a later pass resumes the claim only if the payload still
-  matches. A sibling with neither proof is reported as a straggler like any
+  matches its device, inode and creation time. Claims without a readable creation
+  time, including older claims without it, are kept for operator inspection;
+  filesystems without creation times cannot start resumable straggler claims.
+  A sibling with neither proof is reported as a straggler like any
   foreign folder and reaped only where stragglers are. An adopted root whose
   caller-chosen folder happens to use the creating prefix is a published
   root, not a sibling: its recorded folder keeps it listed, holdable and

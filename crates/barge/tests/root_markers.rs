@@ -456,6 +456,11 @@ fn an_interrupted_creating_cleanup_resumes_in_a_non_scratch_area() {
     let payload = wrapper.join("payload");
     fs::rename(&sibling, &payload).unwrap();
     let identity = fs::symlink_metadata(&payload).unwrap();
+    let created = identity
+        .created()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap();
     fs::write(
         wrapper.join(MARKER),
         format!(
@@ -463,10 +468,13 @@ fn an_interrupted_creating_cleanup_resumes_in_a_non_scratch_area() {
                 "{{\"schema\":\"barge.root/2\",\"area\":\"barge/stragglers\",",
                 "\"id\":\"aaaaaaaaaaaaaaaa\",\"label\":\"straggler\",",
                 "\"created_unix_ms\":1,\"folder\":\".barge-straggler-aaaaaaaaaaaaaaaa\",",
-                "\"payload_dev\":{},\"payload_ino\":{}}}"
+                "\"payload_dev\":{},\"payload_ino\":{},",
+                "\"payload_created_s\":{},\"payload_created_ns\":{}}}"
             ),
             identity.dev(),
-            identity.ino()
+            identity.ino(),
+            created.as_secs(),
+            created.subsec_nanos()
         ),
     )
     .unwrap();
