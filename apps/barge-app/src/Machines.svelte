@@ -31,8 +31,6 @@ import type { PairingState } from './PairDialog.svelte';
     PendingPairPrompt,
   } from "./types";
 
-  /** Polls this often while a machine is waiting on an action (app.md, machines.md). */
-  const FAST_POLL_MS = 2000;
   /** Polls this often while waiting for a pairing decision. */
   const PAIR_POLL_MS = 500;
 
@@ -80,67 +78,74 @@ import type { PairingState } from './PairDialog.svelte';
   let busy = $derived(working.size > 0);
   const describe = (reason: unknown) => (reason instanceof Error ? reason.message : String(reason));
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let pairTimer: ReturnType<typeof setTimeout> | undefined;
   let mounted = true;
   let machineEpoch = 0;
-  let refreshInFlight: Promise<void> | undefined;
+  let unwatch: (() => void) | undefined;
 
-  /** What the registry names, without touching the network: shows at once. */
-  async function snapshot() {
-    const epoch = machineEpoch;
+  /** Events invalidate the local snapshot. Only the latest request can update the view. */
+  async function readMachines(read: AppApi["machines"] = api.machines) {
+    const epoch = ++machineEpoch;
     try {
-      const next = await api.machines();
-      if (epoch === machineEpoch) {
+      const next = await read();
+      if (mounted && epoch === machineEpoch) {
         machines = next;
         observed = true;
         now = Date.now();
+        pollError = "";
       }
     } catch (error_) {
-      pollError = `Could not read machines: ${describe(error_)}`;
-    } finally {
-      loaded = true;
-    }
-  }
-
-  /** Share an in-flight refresh, including any read it needs after a change. */
-  async function refresh() {
-    if (mounted) {
-      await (refreshInFlight ??= Promise.resolve().then(pollMachines));
-    }
-  }
-
-  async function pollMachines() {
-    refreshing = true;
-    try {
-      // A change can invalidate a poll while it is running. Read again before
-      // action callers resume and before scheduling the next interval.
-      while (mounted) {
-        const epoch = machineEpoch;
-        try {
-          const nextMachines = await api.refreshMachines();
-          if (!mounted || epoch !== machineEpoch) { continue; }
-          machines = nextMachines;
-          observed = true;
-          now = Date.now();
-          pollError = "";
-          void api
-            .pendingPairs()
-            .then((nextPending) => {
-              if (mounted) { pendingPairs = nextPending; }
-            })
-            .catch(() => {});
-        } catch (error_) {
-          if (mounted && epoch === machineEpoch) {
-            pollError = `Could not read machines: ${describe(error_)}`;
-          }
-        }
-        if (epoch === machineEpoch) { break; }
+      if (mounted && epoch === machineEpoch) {
+        pollError = `Could not read machines: ${describe(error_)}`;
       }
     } finally {
-      refreshInFlight = undefined;
+      if (mounted && epoch === machineEpoch) {
+        loaded = true;
+      }
+    }
+  }
+
+  /** The tray worker handles explicit retries and reads after completed actions. */
+  async function refresh() {
+    if (!mounted) {return;}
+    refreshing = true;
+    try {
+      await readMachines(api.refreshMachines);
+    } finally {
       refreshing = false;
-      schedule();
+    }
+  }
+
+  async function subscribeMachines() {
+    refreshing = true;
+    try {
+      const dispose = await api.watchMachines(() => void readMachines());
+      if (mounted) {
+        unwatch = dispose;
+        await readMachines();
+      } else {
+        dispose();
+      }
+    } catch (error_) {
+      if (mounted) {
+        loaded = true;
+        pollError = `Could not listen for machine updates: ${describe(error_)}`;
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function retryReads() {
+    if (pollError) {
+      if (unwatch) {
+        void refresh();
+      } else {
+        void subscribeMachines();
+      }
+    }
+    if (discoveryError) {
+      void discover();
     }
   }
 
@@ -160,19 +165,14 @@ import type { PairingState } from './PairDialog.svelte';
     }
   }
 
-  /** Waiting machines poll fast; everything else waits the refresh interval. */
-  function schedule() {
-    clearTimeout(timer);
-    if (!mounted) {return;}
-    const waiting = machines.some((machine) => machine.status.waiting);
-    const delay = waiting ? FAST_POLL_MS : refreshInterval * 1000;
-    timer = setTimeout(() => {
-      void refresh();
-      if (!waiting) {
-        void discover();
-      }
-    }, delay);
-  }
+  // Discovery finds unregistered machines and moved LAN addresses. Power
+  // observations arrive from the host independently of the scan.
+  let waiting = $derived(machines.some((machine) => machine.status.waiting));
+  $effect(() => {
+    if (waiting) {return;}
+    const scan = setInterval(() => void discover(), refreshInterval * 1000);
+    return () => clearInterval(scan);
+  });
 
   async function perform(machine: string, offer: Offer, isVm = false) {
     working.add(machine);
@@ -183,7 +183,6 @@ import type { PairingState } from './PairDialog.svelte';
       // machine then polls fast.
       machines = await api.beginMachineAction(machine, offer);
       now = Date.now();
-      schedule();
       await api.machineAction(machine, offer);
       error = "";
     } catch (error_) {
@@ -252,7 +251,7 @@ import type { PairingState } from './PairDialog.svelte';
         if (asked.client.this_client) {
           machineEpoch += 1;
           clients = [];
-          await snapshot();
+          await readMachines();
           await refresh();
         } else if (detailsFor === asked.machine) {
           await loadClients(asked.machine);
@@ -358,7 +357,7 @@ import type { PairingState } from './PairDialog.svelte';
       };
       if (result.status === "approved") {
         machineEpoch += 1;
-        await snapshot();
+        await readMachines();
         await refresh();
         await discover();
         if (detailsFor === result.machine_name) {
@@ -449,32 +448,40 @@ import type { PairingState } from './PairDialog.svelte';
 
   onMount(() => {
     let unlisten: (() => void) | undefined;
+    void subscribeMachines();
+    // Load pairing requests already observed while the Machines view was closed.
+    let pairUpdates = 0;
+    function readPendingPairs() {
+      const update = pairUpdates;
+      void api.pendingPairs().then((next) => {
+        if (mounted && update === pairUpdates) {
+          pendingPairs = next;
+        }
+      }).catch(() => {});
+    }
     if ("__TAURI_INTERNALS__" in window) {
       void listen<Array<PendingPairPrompt>>("pending-pairs-changed", (event) => {
+        pairUpdates += 1;
         pendingPairs = event.payload;
       }).then((dispose) => {
         if (!mounted) {
           dispose();
         } else {
           unlisten = dispose;
+          readPendingPairs();
         }
-      });
+      }).catch(readPendingPairs);
+    } else {
+      readPendingPairs();
     }
-    // The snapshot is local and fast, so the registered machines show before
-    // the first poll lands; refresh and discovery update them when they land.
-    void snapshot().then(() => {
-      if (mounted) {
-        void refresh();
-        void discover();
-      }
-    });
+    void discover();
     const clock = setInterval(() => (now = Date.now()), 1000);
     return () => {
       mounted = false;
-      clearTimeout(timer);
       clearTimeout(pairTimer);
       clearInterval(clock);
       unlisten?.();
+      unwatch?.();
       if (pairing?.status === "pending") {
         void api.cancelPair(pairing.requestId).catch(() => {});
       }
@@ -499,8 +506,9 @@ import type { PairingState } from './PairDialog.svelte';
 {#if pollError || discoveryError}
   <ReadIssue title={pollError ? (observed ? "Machine status is stale" : "Machines could not be read") :
     (discovered.length ? "Discovery results are stale" : "Discovery unavailable")}
-    diagnostics={[pollError, discoveryError].filter(Boolean)} reading={refreshing || discovering}
-    onRetry={() => { void refresh(); void discover(); }} />
+    diagnostics={[pollError, discoveryError].filter(Boolean)}
+    reading={(pollError !== "" && refreshing) || (discoveryError !== "" && discovering)}
+    onRetry={retryReads} />
 {/if}
 {#if error}<Callout tone="danger" title="Machine error" message={error} />{/if}
 

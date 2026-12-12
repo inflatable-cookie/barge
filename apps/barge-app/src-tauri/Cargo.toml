@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
 tauri-plugin-autostart.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 longhorn-core.workspace = true
 longhorn-config.workspace = true
 longhorn-settings.workspace = true
@@ -50,7 +50,6 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 barge = { workspace = true, features = ["testing"] }
 # Unlocks tauri::test (mock app and runtime) for the command-level tests below.
 tauri = { workspace = true, features = ["test"] }
-tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

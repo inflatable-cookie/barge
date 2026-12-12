@@ -137,9 +137,24 @@ fn restored(autostart: &dyn Autostart, launch_at_login: bool, message: String) -
 /// The real OS registration, through Tauri's autostart plugin.
 pub struct LoginItem(pub tauri::AppHandle);
 
+#[cfg(target_os = "macos")]
+pub fn running_in_app_bundle() -> bool {
+    objc2_foundation::NSBundle::mainBundle()
+        .bundlePath()
+        .to_string()
+        .ends_with(".app")
+}
+
 impl Autostart for LoginItem {
     fn enable(&self) -> Result<(), String> {
         use tauri_plugin_autostart::ManagerExt;
+        #[cfg(target_os = "macos")]
+        if !running_in_app_bundle() {
+            return Err(
+                "Install and open Barge.app from Applications, then turn on Launch at login."
+                    .into(),
+            );
+        }
         self.0
             .autolaunch()
             .enable()

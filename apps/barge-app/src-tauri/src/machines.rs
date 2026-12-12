@@ -335,7 +335,7 @@ impl Observations {
                 Some(index) => previous.swap_remove(index),
                 None => Entry::unseen(poll.machine.clone(), poll.lan),
             };
-            // A periodic poll can still be in flight when an action forces a refresh.
+            // The idle-stop recheck can be newer than this observation.
             if entry
                 .last_poll_started_at
                 .is_some_and(|seen| seen > poll.started_at_ms)
@@ -647,19 +647,22 @@ pub fn ensure_registry(
     registry: &Registry,
     observations: &Mutex<Observations>,
 ) -> Result<(), String> {
+    observations
+        .lock()
+        .map_err(|error| error.to_string())?
+        .sync_registry(registry_entries(registry)?);
+    Ok(())
+}
+
+fn registry_entries(registry: &Registry) -> Result<Vec<(Machine, bool)>, String> {
     let machines = registry.list().map_err(|error| error.to_string())?;
-    let keyed = machines
+    Ok(machines
         .into_iter()
         .map(|machine| {
             let lan = matches!(registry.key(machine.name()), Ok(Some(_)));
             (machine, lan)
         })
-        .collect();
-    observations
-        .lock()
-        .map_err(|error| error.to_string())?
-        .sync_registry(keyed);
-    Ok(())
+        .collect())
 }
 
 /// Browse `_barged._tcp` on the LAN, update any registered machine whose ID
@@ -776,10 +779,14 @@ pub fn refresh_registry_with(
             .then_with(|| a.machine_name.cmp(&b.machine_name))
             .then_with(|| a.request_id.cmp(&b.request_id))
     });
-    observations
-        .lock()
-        .map_err(|error| error.to_string())?
-        .apply(polls);
+    {
+        let mut observations = observations.lock().map_err(|error| error.to_string())?;
+        // An operator or CLI command may have changed the registry while the
+        // network reads ran. Publish observations with the current roster.
+        let registered = registry_entries(registry)?;
+        observations.apply(polls);
+        observations.sync_registry(registered);
+    }
     let fresh = pending
         .lock()
         .map_err(|error| error.to_string())?
@@ -1581,10 +1588,11 @@ mod tests {
     }
 
     #[test]
-    fn refresh_records_the_identity_a_signed_daemon_reports() {
+    fn signed_polls_write_only_when_the_registered_record_changes() {
         use barge_machine::auth;
         use std::io::Write;
         use std::net::TcpListener;
+        use std::os::unix::fs::MetadataExt;
 
         let temp = barge::testing::TempDir::new("app-refresh-backfill").unwrap();
         let registry = Registry::open(temp.child("state")).unwrap();
@@ -1601,38 +1609,61 @@ mod tests {
         let key = [7; 32];
         registry.pair_client("linux-pc", "fixture", &key).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let request = String::from_utf8(read_http_request(&mut stream).unwrap()).unwrap();
-            let signature = request
-                .lines()
-                .find_map(|line| line.strip_prefix("x-barge-signature: "))
-                .unwrap();
-            let body = serde_json::json!({
-                "schema": "barge.machine-state/2", "power": "awake",
-                "observed_at_unix_ms": 42, "machine_id": "mid-1",
-                "mac": "aa:bb:cc:dd:ee:ff", "broadcast": "192.0.2.255",
-                "sealing_public_key": "11".repeat(32),
-            })
-            .to_string();
-            let tag = auth::ResponseMac::new(&key, signature)
-                .sign(200, "json", body.as_bytes())
-                .unwrap();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\n{}: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                auth::RESPONSE_SIGNATURE,
-                body.len(),
-            ).unwrap();
+            for observed in [42, 43] {
+                for pending in [false, true] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request =
+                        String::from_utf8(read_http_request(&mut stream).unwrap()).unwrap();
+                    assert_eq!(request.starts_with("GET /v1/pair/pending "), pending);
+                    let signature = request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("x-barge-signature: "))
+                        .unwrap();
+                    let body = if pending {
+                        r#"{"schema":"barge.pair-pending/1","requests":[]}"#.to_owned()
+                    } else {
+                        serde_json::json!({
+                            "schema": "barge.machine-state/2", "power": "awake",
+                            "observed_at_unix_ms": observed, "machine_id": "mid-1",
+                            "mac": "aa:bb:cc:dd:ee:ff", "broadcast": "192.0.2.255",
+                            "sealing_public_key": "11".repeat(32),
+                        })
+                        .to_string()
+                    };
+                    let tag = auth::ResponseMac::new(&key, signature)
+                        .sign(200, "json", body.as_bytes())
+                        .unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\n{}: {tag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        auth::RESPONSE_SIGNATURE,
+                        body.len(),
+                    )
+                    .unwrap();
+                }
+            }
         });
 
         let observations = Mutex::new(Observations::default());
         let pending = Mutex::new(PendingPairs::default());
+        let path = temp.child("state").join("machines.json");
+        let initial_file = std::fs::File::open(&path).unwrap();
+        refresh_registry_with(&registry, &observations, &pending, &NoopNotifier).unwrap();
+        let filled_file = std::fs::File::open(&path).unwrap();
+        let filled = filled_file.metadata().unwrap();
+        assert_ne!(initial_file.metadata().unwrap().ino(), filled.ino());
+        let bytes = std::fs::read(&path).unwrap();
         refresh_registry_with(&registry, &observations, &pending, &NoopNotifier).unwrap();
         server.join().unwrap();
 
-        // The ID is recorded and the MAC it already had is kept.
+        // Keep the descriptor open so an atomic replacement cannot reuse its inode.
+        let unchanged = std::fs::metadata(&path).unwrap();
+        assert_eq!(filled.ino(), unchanged.ino());
+        assert_eq!(filled.modified().unwrap(), unchanged.modified().unwrap());
+        assert_eq!(bytes, std::fs::read(&path).unwrap());
         let record = registry.get("linux-pc").unwrap();
         assert_eq!(record.id(), Some("mid-1"));
+        assert_eq!(record.last_path(), Some(Path::Lan));
         assert_eq!(record.mac(), Some("00:11:22:33:44:55"));
         assert_eq!(record.broadcast(), std::net::Ipv4Addr::new(192, 0, 2, 255));
         assert_eq!(

@@ -82,6 +82,7 @@ fn run() -> tauri::Result<()> {
             app.manage(commands::machines::NotifierState(Arc::new(notifier)));
             app.manage(store);
             app.manage(commands::machines::MachineState::default());
+            app.manage(tray::MachinePoll::default());
             app.manage(pending_state);
             app.manage(commands::machines::PairSessionState::default());
             app.manage(commands::local::DoctorState::default());

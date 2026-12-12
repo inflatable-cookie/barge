@@ -65,10 +65,12 @@ Rust runs through `oxide` (see the block below).
 - `effigy app:format` — check Svelte renderer formatting with `oxfmt`.
 - `effigy app:knip` — check unused files, exports, and dependencies with `knip`.
 - `effigy app:test` — renderer tests with bun.
-- `effigy app:dev` — the one command that runs the app locally: it installs the
+- `effigy app:dev` — runs the app in development: it installs the
   renderer's dependencies from the committed `bun.lock`
   (`bun install --frozen-lockfile`) and starts Tauri through `oxide exec`. The
   renderer uses bun, not npm; `apps/barge-app/bun.lock` is committed.
+- `effigy app:bundle` — builds an ad-hoc signed local macOS `Barge.app`
+  with locked dependencies through `oxide exec`.
 
 These are the repository's Effigy selectors. Add one only for a check this
 section names, and run it through Effigy rather than raw `cargo`.

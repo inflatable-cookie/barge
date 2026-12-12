@@ -528,6 +528,7 @@ const api: AppApi = {
   openWindow: async () => {},
   quit: async () => {},
   machines: async () => machineFor.get(scenario) ?? [],
+  watchMachines: async () => () => {},
   refreshMachines: async () => machineFor.get(scenario) ?? [],
   discoverMachines: async () => discoveredFor.get(scenario) ?? [],
   startPair: async (input) => ({
