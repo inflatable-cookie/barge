@@ -1,1 +1,1 @@
-Typed gateway listener handoff failures with `HandoffError`, replaced string matching in `barge gateway start --replace` retries, and documented the retry policy in `docs/knowledge/gateway.md`.
+Typed gateway listener handoff failures with `HandoffError` (mapping refusals to `refused` and transfer/offer failures to `unknown_state`), replaced string matching in `barge gateway start --replace` retries, and documented the retry policy in `docs/knowledge/gateway.md`.

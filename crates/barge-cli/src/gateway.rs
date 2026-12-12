@@ -375,15 +375,14 @@ fn replace_retryable(error: &barge_gateway::Error) -> bool {
     use barge_gateway::{Error as Gateway, HandoffError};
     match error {
         Gateway::Incompatible { client, host } => host < client,
-        Gateway::Handoff(handoff) => match handoff {
+        Gateway::Handoff(
             HandoffError::DonorChanged { .. }
             | HandoffError::Refused { .. }
             | HandoffError::Aborted
             | HandoffError::NotAcknowledged
-            | HandoffError::NotCommitted => true,
-            HandoffError::InvalidOffer(_) => false,
-            _ => false,
-        },
+            | HandoffError::NotCommitted,
+        ) => true,
+        // InvalidOffer, newer hosts, and local preparation/I/O failures are non-retryable.
         _ => false,
     }
 }
@@ -972,7 +971,7 @@ mod tests {
                 msg.msg_iov = &raw mut iov;
                 msg.msg_iovlen = 1;
                 msg.msg_control = control.as_mut_ptr().cast();
-                msg.msg_controllen = space.try_into().unwrap();
+                msg.msg_controllen = space as _;
                 // SAFETY: `msg` points to the properly sized `control` buffer,
                 // and `fds` are open descriptors copied into the cmsg payload.
                 let sent = unsafe {
