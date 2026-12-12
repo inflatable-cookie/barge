@@ -349,9 +349,8 @@ Agent control, app updates, applying prune, and machine metrics beyond power sta
 - **A click answers before the network does.** The action the operator chose is
   written to the shared state as the click is accepted, so the card and the
   menu show its wait without waiting for the command or the next poll. A
-  refused send removes that record and reports the error; the next poll is
-  always the truth. When a poll overlaps a completed change, Machines reads
-  again as soon as that poll finishes.
+  refused send removes that record and reports the error. When an action
+  completes during a poll, the shared worker checks again on its next cycle.
 - **Confirmation names the target.** Restart, shutdown and applying a move
   need a confirmation that names the machine or move and what it interrupts.
   Escape cancels it.
@@ -383,11 +382,15 @@ Tauri Rust host (apps/barge-app/src-tauri)
   inside an action the operator started (pair, move apply), and is released
   when the action ends. The app holds no Barge locks or holds while idle.
 - **Refresh:**
-  - opening the window first shows what the registry names with the shared
-    observations (no network; a machine with no observation yet reads
-    Checking…), then polls once on open; while the app runs, machine state is
-    polled at the refresh interval (default 10 s), every 2 s while a machine
-    is waiting on an action;
+  - one Rust worker polls the machines for both the menu and window. It uses
+    the refresh interval (default 10 s) whether the window is open or closed,
+    and checks every 2 s while a machine is waiting on an action;
+  - the Machines view subscribes to updates and reads the registry and shared
+    observations on open. An unobserved machine shows Checking…. Retry and
+    completed actions request a cycle from the same worker. LAN discovery
+    remains a separate scan for new machines and moved addresses;
+  - authenticated identity and routing changes still use atomic registry
+    updates. A poll with the same stored fields leaves `machines.json` alone;
   - the menu's local storage summary refreshes at the refresh interval; the
     Storage view reads on open and on Refresh;
   - survey sizes and doctor's binding checks run on request, never in the
@@ -398,8 +401,8 @@ Tauri Rust host (apps/barge-app/src-tauri)
   - `longhorn-core`, `longhorn-config`, `longhorn-settings`,
     `longhorn-settings-config` and `longhorn-tauri-settings` for app preferences;
   - `longhorn-notifications` / `longhorn-tauri-notifications` (planned; pairing
-    notifications currently use `objc2-user-notifications` and `osascript`
-    directly on macOS);
+    notifications use macOS Notification Center in the bundle, with an
+    informational `osascript` banner for unbundled development);
   - `longhorn-operation` / `longhorn-tauri-operation` (planned, for a running
     move apply);
   - `longhorn-credential-keyring` (planned, if keys move to the Keychain; see
@@ -460,11 +463,29 @@ interfaces never disagree.
   links only `crates/barge`, whose dependency tree must not change because of
   the app.
 
-## Running it
+## Local macOS bundle
 
-`effigy app:dev` from the repository root installs the renderer's dependencies
-from `bun.lock` and starts the app; it is the only command needed. The window
-opens on launch, so the app is usable even when macOS hides its menu-bar item.
+Tom approved local bundling on 2026-12-12. Run `effigy app:bundle` from the
+repository root to build `target/release/bundle/macos/Barge.app` through
+Oxide. The app is signed ad hoc and uses `com.inflatable-cookie.barge` and
+the Barge app icon. The build needs no signing credentials or notarization
+and publishes nothing. Tom's 2026-11-24 ruling on
+[release tags](contracts/consumption.md) still applies.
+
+To switch from a development build, turn off **Launch at login** in that
+copy if enabled, then quit it from the menu bar. Copy `Barge.app` into
+`/Applications` and open it from there. It uses the same Barge account and
+app preferences. Turn **Launch at login** back on in Settings if wanted.
+When the first pairing request arrives, allow Barge notifications if macOS
+asks. You can approve or deny from the notification or in Machines.
+
+To update, build again, quit the installed app and replace it at the same
+path before reopening it. The login registration points to that installed
+path. If you move the app, turn off Launch at login before moving it and
+turn it back on from the new location.
+
+`effigy app:dev` is the development entry point. It installs the renderer's
+locked dependencies and starts the app without bundling it.
 
 ## Testing
 
@@ -472,12 +493,14 @@ opens on launch, so the app is usable even when macOS hides its menu-bar item.
   row against the states table, each timeout, restart passing through
   unreachable, cancel, and a stale observation. The observations (`machines.rs`)
   keep a click's wait before the daemon answers and roll it back on a refused
-  send. The menu's item set per state is tested in `menu_plan.rs`.
+  send. Signed loopback polls check atomic publication on a stored change
+  and verify that the following unchanged poll leaves the file untouched.
+  The menu's item set per state is tested in `menu_plan.rs`.
 - Renderer: Vitest and Svelte Testing Library over each machine card state and
   the actions its menu offers, the wait showing before a deferred command
-  resolves, a refused send rolling back, the countdown appearing once, plus
-  each grouped view's content, loading and recovery, and detail action and
-  focus behavior.
+  resolves, a refused send rolling back, and the countdown appearing once.
+  The Machines view reads host updates without starting a poll. The suite
+  also covers grouped view content, recovery, detail actions and focus.
   `apps/barge-app/fixtures.html?view=<view>&scenario=<scenario>&theme=<light|dark>`
   mounts the real renderer against a fake api, so a view's states can be
   screenshotted without a build. `&details` opens a machine's details;

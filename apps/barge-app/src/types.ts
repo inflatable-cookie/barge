@@ -225,7 +225,8 @@ export interface AppApi {
   openWindow(): Promise<void>;
   quit(): Promise<void>;
   machines(): Promise<Array<MachineView>>;
-  /** Polls every daemon and returns the machines as they now stand. */
+  watchMachines(onChange: () => void): Promise<() => void>;
+  /** Waits for the shared poller to refresh after a retry or change. */
   refreshMachines(): Promise<Array<MachineView>>;
   discoverMachines(): Promise<Array<DiscoveredMachineView>>;
   startPair(input: PairStartInput): Promise<PairStartView>;

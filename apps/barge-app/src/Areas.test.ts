@@ -88,6 +88,7 @@ function createApi(overrides: Partial<AppApi> = {}): AppApi {
     openWindow: vi.fn().mockResolvedValue(undefined),
     quit: vi.fn().mockResolvedValue(undefined),
     machines: vi.fn().mockResolvedValue([]),
+    watchMachines: vi.fn().mockResolvedValue(() => {}),
     refreshMachines: vi.fn().mockResolvedValue([]),
     discoverMachines: vi.fn().mockResolvedValue([]),
     startPair: vi.fn(),

@@ -17,6 +17,7 @@ use crate::machines::{
     PendingPairPrompt, PendingPairs,
 };
 use crate::notifications::{NoopNotifier, PairNotifier};
+use crate::tray::MachinePoll;
 
 #[derive(Default)]
 pub struct MachineState(pub Arc<Mutex<Observations>>);
@@ -51,39 +52,34 @@ impl Default for NotifierState {
 /// What the registry names, with the shared observations, without touching
 /// the network. The tray's poll thread fills the same observations, so the
 /// snapshot is usually current; a machine with no observation yet reads as
-/// Checking. The window shows this at once, then asks for a refresh.
+/// Checking. Opening the window only reads this local state.
 #[tauri::command]
 pub async fn machines_list(
     state: tauri::State<'_, MachineState>,
+    poll: tauri::State<'_, MachinePoll>,
 ) -> Result<Vec<MachineView>, String> {
     let observations = Arc::clone(&state.0);
+    let poll = poll.inner().clone();
     super::blocking(move || {
         machines::ensure_registered(&observations)?;
+        if let Some(result) = poll.last_result() {
+            result?;
+        }
         snapshot(&observations)
     })
     .await
 }
 
-/// Poll every daemon at once and return the machines as they now stand. One
-/// slow machine holds only its own poll, never the whole list.
+/// Wake the shared poller after a retry or completed change, then read the
+/// resulting observations.
 #[tauri::command]
 pub async fn machines_refresh(
-    app: tauri::AppHandle,
     state: tauri::State<'_, MachineState>,
-    pending: tauri::State<'_, PendingPairState>,
-    notifier: tauri::State<'_, NotifierState>,
+    poll: tauri::State<'_, MachinePoll>,
 ) -> Result<Vec<MachineView>, String> {
     let observations = Arc::clone(&state.0);
-    let pending_state = Arc::clone(&pending.0);
-    let notifier = Arc::clone(&notifier.0);
-    super::blocking(move || {
-        machines::refresh_all(&observations, &pending_state, notifier.as_ref())?;
-        if let Ok(prompts) = pending_state.lock().map(|store| store.snapshot()) {
-            let _ = app.emit("pending-pairs-changed", &prompts);
-        }
-        snapshot(&observations)
-    })
-    .await
+    poll.refresh().await?;
+    super::blocking(move || snapshot(&observations)).await
 }
 
 /// Browse `_barged._tcp` on the LAN, update moved addresses for registered
@@ -841,8 +837,9 @@ mod tests {
         let views = {
             let app = tauri::test::mock_app();
             app.manage(MachineState::default());
+            app.manage(MachinePoll::default());
             let state = app.state::<MachineState>();
-            tauri::async_runtime::block_on(machines_list(state))
+            tauri::async_runtime::block_on(machines_list(state, app.state()))
         };
         drop(_guard);
 

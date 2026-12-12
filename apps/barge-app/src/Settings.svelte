@@ -80,7 +80,12 @@
             })}
         />
       {/snippet}
-      {@render setting("launch_at_login", "Launch at login", launchAtLogin)}
+      {@render setting(
+        "launch_at_login",
+        "Launch at login",
+        launchAtLogin,
+        "Install Barge in Applications before turning this on.",
+      )}
     </div>
   </OverviewGroup>
 

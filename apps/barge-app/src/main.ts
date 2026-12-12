@@ -1,5 +1,6 @@
 import { mount } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import App from "./App.svelte";
 import type {
   AppApi,
@@ -35,6 +36,7 @@ const api: AppApi = {
   openWindow: () => invoke("open_main_window"),
   quit: () => invoke("quit_app"),
   machines: () => invoke<Array<MachineView>>("machines_list"),
+  watchMachines: (onChange) => listen("machines-changed", onChange),
   refreshMachines: () => invoke<Array<MachineView>>("machines_refresh"),
   discoverMachines: () => invoke<Array<DiscoveredMachineView>>("machines_discover"),
   startPair: (input) => invoke<PairStartView>("machines_pair_start", { input }),

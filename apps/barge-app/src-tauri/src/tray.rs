@@ -25,6 +25,7 @@ use tauri::{
     tray::TrayIcon,
     AppHandle, Emitter, Manager, Wry,
 };
+use tokio::sync::oneshot;
 
 /// What the background loops last saw. The menu reads it each second.
 struct Shared {
@@ -32,8 +33,6 @@ struct Shared {
     work: WorkMenuState,
     network: NetworkSummary,
     install_issue: Option<&'static str>,
-    machines_checked: bool,
-    poll_error: String,
     action_error: String,
 }
 
@@ -44,15 +43,68 @@ impl Default for Shared {
             work: WorkMenuState::Checking,
             network: NetworkSummary::Checking,
             install_issue: None,
-            machines_checked: false,
-            poll_error: String::new(),
             action_error: String::new(),
         }
     }
 }
 
 type SharedState = Arc<Mutex<Shared>>;
-type PollWake = Arc<(Mutex<bool>, Condvar)>;
+type PollReply = oneshot::Sender<Result<(), String>>;
+
+#[derive(Default)]
+struct PollState {
+    wake: bool,
+    replies: Vec<PollReply>,
+    last_result: Option<Result<(), String>>,
+}
+
+/// Requests all go to the tray's single worker. Requests made during a poll
+/// are answered by the following cycle, which can observe the completed action.
+#[derive(Clone, Default)]
+pub struct MachinePoll(Arc<(Mutex<PollState>, Condvar)>);
+
+impl MachinePoll {
+    pub async fn refresh(&self) -> Result<(), String> {
+        let (reply, received) = oneshot::channel();
+        self.wake(Some(reply));
+        received
+            .await
+            .map_err(|_| "Machine poll unavailable".to_owned())?
+    }
+
+    fn wake(&self, reply: Option<PollReply>) {
+        let (lock, ready) = &*self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.wake = true;
+            state.replies.extend(reply);
+            ready.notify_one();
+        }
+    }
+
+    fn wait(&self, interval: Duration) -> Option<Vec<PollReply>> {
+        let (lock, ready) = &*self.0;
+        let (mut state, _) = ready
+            .wait_timeout_while(lock.lock().ok()?, interval, |state| !state.wake)
+            .ok()?;
+        state.wake = false;
+        Some(std::mem::take(&mut state.replies))
+    }
+
+    pub fn last_result(&self) -> Option<Result<(), String>> {
+        let (lock, _) = &*self.0;
+        lock.lock().ok()?.last_result.clone()
+    }
+
+    fn complete(&self, result: Result<(), String>, replies: Vec<PollReply>) {
+        let (lock, _) = &*self.0;
+        if let Ok(mut state) = lock.lock() {
+            state.last_result = Some(result.clone());
+        }
+        for reply in replies {
+            let _ = reply.send(result.clone());
+        }
+    }
+}
 
 /// The menu as last built. It is rebuilt only when its items change; a
 /// countdown or a count of issues only updates the labels in place.
@@ -124,15 +176,13 @@ where
 
 pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Result<()> {
     let shared: SharedState = SharedState::default();
-    let poll_wake: PollWake = Arc::new((Mutex::new(false), Condvar::new()));
     let click_shared = shared.clone();
-    let click_wake = poll_wake.clone();
     let tray = tauri::tray::TrayIconBuilder::new()
         .icon_templated(icon)
         .tooltip("Barge")
         .show_menu_on_left_click(true)
         .on_menu_event(move |app, event| {
-            handle(app, event.id().as_ref(), &click_shared, &click_wake);
+            handle(app, event.id().as_ref(), &click_shared);
         })
         .build(app)?;
 
@@ -152,12 +202,13 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
     });
 
     let poll_app = app.clone();
-    let poll_shared = shared.clone();
     std::thread::spawn(move || {
         let observations = poll_app.state::<MachineState>().0.clone();
         let pending = poll_app.state::<PendingPairState>().0.clone();
         let notifier = poll_app.state::<NotifierState>().0.clone();
-        loop {
+        let poll = poll_app.state::<MachinePoll>();
+        let mut interval = Duration::ZERO;
+        while let Some(replies) = poll.wait(interval) {
             let result = crate::machines::refresh_all(&observations, &pending, notifier.as_ref());
             for line in run_idle_stops(
                 &observations,
@@ -171,33 +222,16 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
             if let Ok(prompts) = pending.lock().map(|store| store.snapshot()) {
                 let _ = poll_app.emit("pending-pairs-changed", &prompts);
             }
-            if let Ok(mut state) = poll_shared.lock() {
-                state.machines_checked = true;
-                state.poll_error = result.err().map_or_else(String::new, |error| {
-                    format!("Could not read machines: {error}")
-                });
-            }
+            poll.complete(result, replies);
+            let _ = poll_app.emit("machines-changed", ());
             let waiting = observations
                 .lock()
                 .is_ok_and(|store| store.any_waiting(now_ms()));
-            let interval = if waiting {
+            interval = if waiting {
                 Duration::from_millis(FAST_POLL_MS)
             } else {
                 Duration::from_secs(refresh_interval(&poll_app))
             };
-            let (lock, cvar) = &*poll_wake;
-            if let Ok(mut woken) = lock.lock() {
-                if !*woken {
-                    if let Ok((guard, _)) = cvar.wait_timeout(woken, interval) {
-                        woken = guard;
-                    } else {
-                        continue;
-                    }
-                }
-                *woken = false;
-            } else {
-                std::thread::sleep(interval);
-            }
         }
     });
 
@@ -255,27 +289,28 @@ fn read_network() -> (NetworkSummary, Option<&'static str>) {
 /// countdown or a timeout moves without waiting for the next poll.
 fn plan(app: &AppHandle, shared: &SharedState) -> Vec<Entry> {
     let now = now_ms();
-    let (storage, work, network, install_issue, machines_checked, poll_error, action_error) =
-        match shared.lock() {
-            Ok(state) => (
-                state.storage.clone(),
-                state.work.clone(),
-                state.network.clone(),
-                state.install_issue,
-                state.machines_checked,
-                state.poll_error.clone(),
-                state.action_error.clone(),
-            ),
-            Err(_) => (
-                Storage::Checking,
-                WorkMenuState::Checking,
-                NetworkSummary::Checking,
-                None,
-                false,
-                String::new(),
-                String::new(),
-            ),
-        };
+    let (storage, work, network, install_issue, action_error) = match shared.lock() {
+        Ok(state) => (
+            state.storage.clone(),
+            state.work.clone(),
+            state.network.clone(),
+            state.install_issue,
+            state.action_error.clone(),
+        ),
+        Err(_) => (
+            Storage::Checking,
+            WorkMenuState::Checking,
+            NetworkSummary::Checking,
+            None,
+            String::new(),
+        ),
+    };
+    let last_result = app.state::<MachinePoll>().last_result();
+    let machines_checked = last_result.is_some();
+    let poll_error = last_result
+        .and_then(Result::err)
+        .map(|error| format!("Could not read machines: {error}"))
+        .unwrap_or_default();
     let doctor = app
         .state::<DoctorState>()
         .0
@@ -355,7 +390,7 @@ fn render(
     Ok(())
 }
 
-fn handle(app: &AppHandle, id: &str, shared: &SharedState, poll_wake: &PollWake) {
+fn handle(app: &AppHandle, id: &str, shared: &SharedState) {
     match id {
         "quit" => app.exit(0),
         "open" => show_view(app, None),
@@ -367,7 +402,7 @@ fn handle(app: &AppHandle, id: &str, shared: &SharedState, poll_wake: &PollWake)
         _ if id.starts_with("storage:") => show_view(app, Some("storage")),
         _ => {
             if let Some((action, name)) = id.split_once(':') {
-                run_action(app, action, name, shared, poll_wake);
+                run_action(app, action, name, shared);
             }
         }
     }
@@ -382,26 +417,11 @@ fn show_view(app: &AppHandle, view: Option<&'static str>) {
     });
 }
 
-fn wake_poll(poll_wake: &PollWake) {
-    let (lock, cvar) = &**poll_wake;
-    if let Ok(mut woken) = lock.lock() {
-        *woken = true;
-        cvar.notify_one();
-    }
-}
-
-fn run_action(
-    app: &AppHandle,
-    action: &str,
-    name: &str,
-    shared: &SharedState,
-    poll_wake: &PollWake,
-) {
+fn run_action(app: &AppHandle, action: &str, name: &str, shared: &SharedState) {
     let app = app.clone();
     let action = action.to_owned();
     let name = name.to_owned();
     let shared = shared.clone();
-    let poll_wake = poll_wake.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let is_vm = app
             .state::<MachineState>()
@@ -433,9 +453,11 @@ fn run_action(
                 if let Ok(mut store) = observations.lock() {
                     store.begin(&name, clicked);
                 }
+                let _ = app.emit("machines-changed", ());
             }
             let outcome = machines::action(observations, &name, &action);
-            wake_poll(&poll_wake);
+            let _ = app.emit("machines-changed", ());
+            app.state::<MachinePoll>().wake(None);
             outcome
         };
         if let Ok(mut state) = shared.lock() {
@@ -457,13 +479,47 @@ fn confirm(name: &str, operation: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, run_idle_stops};
+    use super::{error_text, run_idle_stops, MachinePoll};
     use crate::machines::{Observations, Poll};
     use barge_machine::{Machine, PowerState, State};
     use std::cell::Cell;
     use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
 
     const T0: u64 = 1_000_000;
+
+    #[test]
+    fn requests_during_a_poll_share_the_next_cycle() {
+        let poll = MachinePoll::default();
+        let first_cycle = poll.wait(Duration::ZERO).unwrap();
+        let (reply_a, mut received_a) = oneshot::channel();
+        let (reply_b, mut received_b) = oneshot::channel();
+        poll.wake(Some(reply_a));
+        poll.wake(Some(reply_b));
+        poll.complete(Ok(()), first_cycle);
+        assert!(matches!(
+            received_a.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            received_b.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let next_cycle = poll.wait(Duration::ZERO).unwrap();
+        assert_eq!(next_cycle.len(), 2);
+        poll.complete(Err("unreadable registry".into()), next_cycle);
+        assert_eq!(
+            received_a.try_recv().unwrap(),
+            Err("unreadable registry".into())
+        );
+        assert_eq!(
+            received_b.try_recv().unwrap(),
+            Err("unreadable registry".into())
+        );
+        assert!(poll.wait(Duration::ZERO).unwrap().is_empty());
+    }
 
     #[test]
     fn error_row_joins_only_the_errors_that_exist() {

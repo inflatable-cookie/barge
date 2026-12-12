@@ -2,8 +2,7 @@
 //!
 //! When running as a `.app` bundle, notifications use `UNUserNotificationCenter`
 //! with Approve and Deny actions. When running unbundled (for example via
-//! `effigy app:dev`), `UNUserNotificationCenter` refuses to initialize without a
-//! bundle identifier, so notifications fall back to `osascript` `display
+//! `effigy app:dev`), notifications fall back to `osascript` `display
 //! notification` while the window carries Approve and Deny.
 
 use std::sync::Arc;
@@ -48,9 +47,7 @@ mod macos {
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2::{define_class, msg_send, AnyThread, DefinedClass};
-    use objc2_foundation::{
-        NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString,
-    };
+    use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSSet, NSString};
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
         UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
@@ -156,7 +153,9 @@ mod macos {
         }
 
         fn ensure_center(&self) -> Option<Retained<UNUserNotificationCenter>> {
-            NSBundle::mainBundle().bundleIdentifier()?;
+            if !crate::preferences::running_in_app_bundle() {
+                return None;
+            }
             let center = UNUserNotificationCenter::currentNotificationCenter();
             let delegate = self.delegate.get_or_init(|| {
                 let delegate =
@@ -182,11 +181,6 @@ mod macos {
                 );
                 let categories = NSSet::from_retained_slice(&[category]);
                 center.setNotificationCategories(&categories);
-                let auth_block = block2::RcBlock::new(|_granted: objc2::runtime::Bool, _err: *mut NSError| {});
-                center.requestAuthorizationWithOptions_completionHandler(
-                    UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
-                    &auth_block,
-                );
                 delegate
             });
             let _ = delegate;
@@ -222,8 +216,30 @@ mod macos {
                     &content,
                     None,
                 );
-                let block = block2::RcBlock::new(|_err: *mut NSError| {});
-                center.addNotificationRequest_withCompletionHandler(&request, Some(&block));
+                let delivery_center = center.clone();
+                let block = block2::RcBlock::new(
+                    move |granted: objc2::runtime::Bool, error: *mut NSError| {
+                        if !error.is_null() {
+                            eprintln!("Barge could not request notification permission");
+                        }
+                        if !granted.as_bool() {
+                            return;
+                        }
+                        let delivery = block2::RcBlock::new(|error: *mut NSError| {
+                            if !error.is_null() {
+                                eprintln!("Barge could not deliver a pairing notification");
+                            }
+                        });
+                        delivery_center.addNotificationRequest_withCompletionHandler(
+                            &request,
+                            Some(&delivery),
+                        );
+                    },
+                );
+                center.requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                    &block,
+                );
                 return;
             }
             send_osascript_notification(prompt);

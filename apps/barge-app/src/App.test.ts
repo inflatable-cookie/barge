@@ -82,8 +82,9 @@ function toStorageOverview(volumes: Array<SimpleVolume>): StorageOverview {
   };
 }
 
-function fixture(volumes: Array<SimpleVolume> = []): AppApi {
-  const api: AppApi = {
+function fixture(volumes: Array<SimpleVolume> = []) {
+  let onMachinesChanged: (() => void) | undefined;
+  const api: AppApi & { publishMachines: () => void } = {
     storageOverview: vi.fn().mockResolvedValue(toStorageOverview(volumes)),
     storageScratchSizes: vi.fn().mockResolvedValue([]),
     doctorStatus: vi.fn().mockResolvedValue({ observation: null, error: null }),
@@ -98,6 +99,13 @@ function fixture(volumes: Array<SimpleVolume> = []): AppApi {
     openWindow: vi.fn().mockResolvedValue(undefined),
     quit: vi.fn().mockResolvedValue(undefined),
     machines: vi.fn().mockResolvedValue([]),
+    watchMachines: vi.fn(async (listener: () => void) => {
+      onMachinesChanged = listener;
+      return () => {
+        onMachinesChanged = undefined;
+      };
+    }),
+    publishMachines: () => onMachinesChanged?.(),
     refreshMachines: vi.fn(),
     discoverMachines: vi.fn().mockResolvedValue([]),
     startPair: vi.fn(),
@@ -508,26 +516,19 @@ describe("Machines", () => {
     expect(control).not.toHaveAccessibleDescription();
   });
 
-  it("reconciles presence as soon as an older poll settles", async () => {
+  it("keeps presence busy until the shared poller observes the change", async () => {
     const api = fixture();
-    const oldPoll = deferred<Array<MachineView>>();
     const freshPoll = deferred<Array<MachineView>>();
     vi.mocked(api.machines).mockResolvedValue([awake()]);
-    vi.mocked(api.refreshMachines)
-      .mockReturnValueOnce(oldPoll.promise)
-      .mockReturnValueOnce(freshPoll.promise);
+    vi.mocked(api.refreshMachines).mockReturnValue(freshPoll.promise);
     render(App, { props: { api } });
 
     const control = within(await card()).getByRole("switch", { name: "Allow runs while active" });
-    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledOnce());
     await fireEvent.click(control);
     expect(api.presenceAllow).toHaveBeenCalledOnce();
     expect(control).toBeDisabled();
-    expect(api.refreshMachines).toHaveBeenCalledOnce();
+    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledOnce());
 
-    oldPoll.finish([awake()]);
-    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledTimes(2));
-    expect(control).toBeDisabled();
     freshPoll.finish([overrideMachine(now() + 30 * 60_000)]);
     await waitFor(() => expect(control).toBeEnabled());
     expect(control).toBeChecked();
@@ -649,33 +650,23 @@ describe("Machines", () => {
     await waitFor(() => expect(within(region).getByText("Offline for 12 min")).toBeInTheDocument());
   });
 
-  it("reconciles a power send after a poll that started during the send", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it("requests one host refresh when a power send completes", async () => {
     const api = fixture();
     const send = deferred();
-    const oldPoll = deferred<Array<MachineView>>();
     vi.mocked(api.machines).mockResolvedValue([offline()]);
     vi.mocked(api.beginMachineAction).mockResolvedValue([waking()]);
     vi.mocked(api.machineAction).mockReturnValue(send.promise);
-    vi.mocked(api.refreshMachines)
-      .mockResolvedValueOnce([offline()])
-      .mockReturnValueOnce(oldPoll.promise)
-      .mockResolvedValue([awake()]);
+    vi.mocked(api.refreshMachines).mockResolvedValue([awake()]);
     render(App, { props: { api } });
 
     const region = await card();
-    await vi.waitFor(() => expect(api.pendingPairs).toHaveBeenCalledOnce());
     await fireEvent.click(within(region).getByRole("button", { name: "Wake linux-pc" }));
     expect(await within(region).findByText("Waking…")).toBeInTheDocument();
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(api.refreshMachines).toHaveBeenCalledTimes(2);
+    expect(api.refreshMachines).not.toHaveBeenCalled();
 
     send.finish();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(api.refreshMachines).toHaveBeenCalledTimes(2);
-    oldPoll.finish([waking()]);
     expect(await within(region).findByText("Awake")).toBeInTheDocument();
-    expect(api.refreshMachines).toHaveBeenCalledTimes(3);
+    expect(api.refreshMachines).toHaveBeenCalledOnce();
   });
 
   it("says so and puts the card back when the send fails", async () => {
@@ -821,15 +812,12 @@ describe("Machines", () => {
     expect(api.removeMachine).not.toHaveBeenCalled();
   });
 
-  it("removes a machine as soon as the poll overlapping removal settles", async () => {
+  it("removes a machine when the shared poller returns the current roster", async () => {
     const api = fixture();
-    const oldPoll = deferred<Array<MachineView>>();
     const freshPoll = deferred<Array<MachineView>>();
     vi.mocked(api.machines).mockResolvedValue([awake()]);
     vi.mocked(api.removeMachine).mockResolvedValue(undefined);
-    vi.mocked(api.refreshMachines)
-      .mockReturnValueOnce(oldPoll.promise)
-      .mockReturnValueOnce(freshPoll.promise);
+    vi.mocked(api.refreshMachines).mockReturnValue(freshPoll.promise);
     render(App, { props: { api } });
 
     const region = await card();
@@ -839,10 +827,7 @@ describe("Machines", () => {
     const confirmation = await screen.findByRole("alertdialog", { name: "Remove linux-pc?" });
     await fireEvent.click(within(confirmation).getByRole("button", { name: "Remove" }));
     expect(api.removeMachine).toHaveBeenCalledExactlyOnceWith("linux-pc");
-    expect(api.refreshMachines).toHaveBeenCalledOnce();
-
-    oldPoll.finish([awake()]);
-    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.refreshMachines).toHaveBeenCalledOnce());
     expect(within(region).getByRole("button", { name: "Sleep linux-pc" })).toBeDisabled();
     freshPoll.finish([]);
     await waitFor(() => expect(region).not.toBeInTheDocument());
@@ -862,51 +847,58 @@ describe("Machines", () => {
     const dialog = await openDetails(await card());
     const age = () => within(dialog).getByText((_, node) => node?.tagName === "TIME").textContent;
     expect(age()).toBe("now");
-    // The waiting machine polls every 2 s; Poodle's TimeAgo, ticking every 30 s, read "in 10s" here.
-    await vi.advanceTimersByTimeAsync(10_000);
-    await vi.waitFor(() => expect(vi.mocked(api.machines).mock.calls.length).toBeGreaterThan(3));
+    await vi.advanceTimersByTimeAsync(2000);
+    api.publishMachines();
+    await vi.waitFor(() => expect(api.machines).toHaveBeenCalledTimes(2));
     expect(age()).toBe("now");
     expect(dialog.textContent).not.toMatch(/\bin \d/);
   });
 
-  it("polls fast while a machine is waiting, then returns to the refresh interval", async () => {
+  it("subscribes to the host poller without adding a poll loop while the window is open", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([waking()]);
-    vi.mocked(api.refreshMachines).mockResolvedValueOnce([waking()]).mockResolvedValue([awake()]);
-    render(App, { props: { api } });
+    const view = render(App, { props: { api } });
     await vi.waitFor(() => expect(screen.getByText("Waking…")).toBeInTheDocument());
+    expect(api.watchMachines).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(2000);
+    expect(api.machines).toHaveBeenCalledOnce();
+    expect(api.refreshMachines).not.toHaveBeenCalled();
+
+    vi.mocked(api.machines).mockResolvedValue([awake()]);
+    api.publishMachines();
     await vi.waitFor(() => expect(screen.getByText("Awake")).toBeInTheDocument());
-    const polls = vi.mocked(api.refreshMachines).mock.calls.length;
-    await vi.advanceTimersByTimeAsync(9000);
-    expect(api.refreshMachines).toHaveBeenCalledTimes(polls);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(api.refreshMachines).toHaveBeenCalledTimes(polls + 1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(api.machines).toHaveBeenCalledTimes(2);
+    expect(api.refreshMachines).not.toHaveBeenCalled();
+
+    view.unmount();
+    api.publishMachines();
+    expect(api.machines).toHaveBeenCalledTimes(2);
   });
 
   it("shows the registered machines from the snapshot before the refresh lands", async () => {
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([checking()]);
-    const refresh = deferred<Array<MachineView>>();
-    vi.mocked(api.refreshMachines).mockReturnValue(refresh.promise);
     render(App, { props: { api } });
     // The card shows from the local snapshot while the poll is still in flight.
     const region = await card();
     expect(within(region).getByText("Checking…")).toBeInTheDocument();
     expect(within(region).getByRole("button", { name: "Checking… linux-pc" })).toBeDisabled();
     expect(screen.queryByText(/No registered or discovered machines/)).not.toBeInTheDocument();
-    refresh.finish([offline()]);
+    vi.mocked(api.machines).mockResolvedValue([offline()]);
+    api.publishMachines();
     expect(await within(region).findByText("Offline for 12 min")).toBeInTheDocument();
   });
 
   it("keeps a registered card on failed refresh and retries its observation", async () => {
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([awake()]);
-    vi.mocked(api.refreshMachines).mockRejectedValueOnce("registry locked");
     render(App, { props: { api } });
-    expect(await screen.findByRole("alert")).toHaveTextContent("Machine status is stale");
     const power = within(await card()).getByRole("button", { name: "Sleep linux-pc" });
+    vi.mocked(api.machines).mockRejectedValueOnce("registry locked");
+    api.publishMachines();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Machine status is stale");
     expect(power).toBeDisabled();
     await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(power).toBeEnabled());
@@ -959,13 +951,11 @@ describe("Machines", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = fixture();
     vi.mocked(api.machines).mockResolvedValue([pendingSleep()]);
-    vi.mocked(api.refreshMachines)
-      .mockRejectedValueOnce(new Error("registry unreadable"))
-      .mockImplementation(async () => api.machines());
+    vi.mocked(api.machines).mockRejectedValueOnce(new Error("registry unreadable"));
     vi.mocked(api.machineAction).mockRejectedValue(new Error("cancel timeout"));
     render(App, { props: { api } });
     await vi.waitFor(() => expect(screen.getByText(/registry unreadable/)).toBeInTheDocument());
-    await vi.advanceTimersByTimeAsync(10_000);
+    api.publishMachines();
     await vi.waitFor(() =>
       expect(screen.queryByText(/registry unreadable/)).not.toBeInTheDocument(),
     );
