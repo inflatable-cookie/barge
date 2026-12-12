@@ -896,12 +896,15 @@ mod tests {
         let newest_ms = |path| u64::try_from(fs::metadata(path).unwrap().mtime()).unwrap() * 1000;
         assert!(area.newest_mtime >= newest_ms(&ordinary));
 
+        // Allow a whole Linux read-ahead buffer to be replayed as well as
+        // new entries; the 1,600-entry tree still needs multiple segments.
+        const SEGMENT_STEPS: usize = 600;
         let mut sliced = Checkpoint::default();
-        fixture.segment(&folders, &mut sliced, 300);
+        fixture.segment(&folders, &mut sliced, SEGMENT_STEPS);
         let initial = fixture.publish(&sliced);
         assert!(initial.progress.as_ref().unwrap().visited > 0);
         assert!(initial.entries.iter().any(|row| !row.complete));
-        fixture.segment(&folders, &mut sliced, 300);
+        fixture.segment(&folders, &mut sliced, SEGMENT_STEPS);
         let interrupted_at = sliced.scans[0].walk.as_ref().unwrap().visited;
         drop(sliced);
         let mut resumed = fixture.reopen();
@@ -909,7 +912,7 @@ mod tests {
         assert_eq!(saved_at, initial.progress.unwrap().visited);
         assert!(interrupted_at > saved_at);
         for _ in 0..100 {
-            fixture.segment(&folders, &mut resumed, 300);
+            fixture.segment(&folders, &mut resumed, SEGMENT_STEPS);
             let found = fixture.publish(&resumed);
             if found.progress.is_none() {
                 assert_eq!(found.entries, expected.entries);

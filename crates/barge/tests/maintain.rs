@@ -1484,6 +1484,8 @@ fn stalled_usage_keeps_the_completed_sweep_and_watchdog_counts() {
     let recorded = barge.last_maintain().unwrap().unwrap();
     assert!(recorded.budget_exceeded);
     assert_eq!(recorded.reclaimed_entries, 1);
+    assert!(!recorded.usage_skipped);
+    assert!(barge.maintain_state().unwrap().unwrap().cursor.is_none());
     assert!(!barge.maintain_locked().unwrap());
 }
 
