@@ -50,7 +50,7 @@ mechanic is a module and an ordinary test, not a framework.
 
 Rust runs through `oxide` (see the block below).
 
-- Optional offload selectors in Effigy: `machine:check`, `machine:test`, `daemon:check` and `daemon:test`; the full gate stays `rust:*`.
+- Optional Effigy selectors: `machine:check`, `machine:test`, `daemon:check`, `daemon:test` and `containers:relay-check`; the full Rust gate stays `rust:*`.
 - `effigy rust:msrv` — check the storage and no-default-features machine libraries on Rust 1.97.1 through `oxide`.
 - `effigy packaging:check` — lint packaged plists and systemd units where supported.
 - `effigy rust:compile` — `oxide check --workspace --all-targets --all-features --locked`.
@@ -77,9 +77,10 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs on pull requests and pushes
 to `main`, mirroring these gates with the underlying tools directly (since
 `effigy` and `oxide` are local developer tools): Rust format, Clippy lint,
 workspace compile, and tests on `ubuntu-latest` and `macos-latest` using the
-pinned `rust-toolchain.toml` channel; library MSRV on Rust `1.97.1`; `cargo deny
-check advisories` and `cargo machete`; all Bun renderer checks and tests; and
-the changelog and `git diff --check` docs checks (Northstar link checking stays
+`rust-toolchain.toml` channel; the container relay rebuild with checksummed Zig
+0.17.1 on `ubuntu-latest`; library MSRV on Rust `1.97.1`; `cargo deny check
+advisories` and `cargo machete`; all Bun renderer checks and tests; and the
+changelog and `git diff --check` docs checks (Northstar link checking stays
 local in `effigy docs:check`). See the
 [quality contract](docs/knowledge/contracts/quality.md#ci).
 

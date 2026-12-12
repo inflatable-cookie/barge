@@ -1,5 +1,30 @@
 # Container leases
 
+## Environment relay artifacts
+
+The container crate commits `env_relay-x86_64.elf` and
+`env_relay-aarch64.elf`, guest executables built from
+`src/transport/env_relay.c`. Rebuild them with Zig 0.17.1 and these flags:
+
+```sh
+cd crates/barge-containers/src/transport
+for arch in x86_64 aarch64; do
+  zig cc -target "$arch-linux-musl" -std=c11 -Oz -static -s \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -o "env_relay-$arch.elf" env_relay.c
+done
+```
+
+Zig writes compiler and linker IDs into each ELF's non-loaded `.comment`
+section, and that text varies between upstream and Homebrew distributions. The
+checker removes the payload, repairs the ELF offsets and section-table padding,
+then compares bytes. Run `python3 scripts/check-env-relay.py --update` from the
+repository root to rebuild and replace the canonical artifacts. For a
+read-only check, run `effigy containers:relay-check`; it skips with a clear
+message if Zig is absent and otherwise requires exactly version 0.17.1. CI
+downloads the Linux x86_64 Zig archive, verifies its SHA-256, and passes
+`--require-zig` so a missing compiler fails the gate.
+
 Barge reserves one Compose project per runtime profile and records its owner.
 The consumer starts and stops the stack. Effigy uses the lease API through a
 pinned Barge library dependency.

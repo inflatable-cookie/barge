@@ -18,6 +18,12 @@ group = "docs"
 visibility = "public"
 run = "python3 scripts/check-packaging.py"
 
+[tasks."containers:relay-check"]
+description = "Rebuilds and byte-checks the committed environment relays."
+group = "containers"
+visibility = "public"
+run = "python3 scripts/check-env-relay.py"
+
 [tasks."rust:msrv"]
 description = "Checks the consumer libraries on Rust 1.97.1."
 group = "rust"
