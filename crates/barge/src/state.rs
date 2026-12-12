@@ -172,9 +172,14 @@ impl StateDir {
                 ))
             }
         };
-        // Wrap the probe's momentary lock in a LockHold so it unlocks
-        // explicitly: a forked child's copy of this descriptor must not keep
-        // the maintenance lock held after the probe returns.
+        Self::maintain_lock_held(file)
+    }
+
+    /// Whether `file`'s maintenance lock is already held, taking it only to
+    /// read it. The momentary lock unlocks explicitly on return: a forked
+    /// child's copy of this descriptor must not keep the lock held after the
+    /// probe returns and refuse the next maintenance start spuriously.
+    fn maintain_lock_held(file: File) -> Result<bool> {
         let hold = crate::os::LockHold::new(file);
         Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
     }
@@ -719,17 +724,17 @@ mod tests {
         assert!(!state.maintain_locked().unwrap());
         let path = tmp.path().join(MAINTAIN_LOCK_NAME);
         let file = crate::os::open_lock(&path, "cannot open the maintenance lock").unwrap();
-        let hold = crate::os::LockHold::new(file);
-        assert!(crate::os::flock(hold.file(), Mode::Exclusive, false).unwrap());
-        let inherited = hold.file().try_clone().unwrap();
-        assert!(state.maintain_locked().unwrap());
-        // No explicit release beyond the drop: the LockHold must unlock, or
-        // the duplicate (a forked child's pre-exec copy) keeps it held and
-        // the probe's next maintenance start would refuse spuriously.
-        drop(hold);
+        // A duplicate of the probe's own descriptor, as a forked child would
+        // hold it across the probe call until it execs.
+        let inherited = file.try_clone().unwrap();
+        assert!(!StateDir::maintain_lock_held(file).unwrap());
+        // The probe's momentary lock must be gone even though the duplicate
+        // is still open: only its explicit unlock releases it, so this fails
+        // on a probe that releases by closing alone.
+        let probe = File::open(&path).unwrap();
         assert!(
-            !state.maintain_locked().unwrap(),
-            "a duplicate descriptor kept the maintenance lock after drop"
+            crate::os::flock(&probe, Mode::Exclusive, false).unwrap(),
+            "a duplicate of the probe descriptor kept the maintenance lock held"
         );
         drop(inherited);
     }
