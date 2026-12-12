@@ -663,6 +663,10 @@ impl Area {
                 "root {id} is held; refusing to evict it"
             )));
         };
+        // Hold the eviction lock through a LockHold, so dropping it unlocks
+        // explicitly: a forked child's copy of the descriptor must not keep
+        // the (unlinked) lock file locked past the eviction.
+        let hold_lock = crate::os::LockHold::new(hold_lock);
         let area_lock = AreaLock::acquire(&directory)?;
         if pin_state(&directory, &id)? {
             return Err(Error::refused(format!(
@@ -699,7 +703,7 @@ impl Area {
         };
         // The root is renamed: a waiting holder wakes to a missing root and the
         // lock file is no longer useful. Unlinking it does not release our lock;
-        // dropping the descriptor does.
+        // dropping the guard below unlocks it explicitly.
         let _ = fs::remove_file(&lock_path);
         let _ = fs::remove_file(hold::activity_path(&activity, &id));
         let _ = fs::remove_file(crate::pin::pin_path(&directory, &id));
