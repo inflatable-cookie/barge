@@ -321,6 +321,7 @@ pub(crate) struct BoundedSweep<'a> {
     pub(crate) clock: &'a dyn Clock,
     pub(crate) did_work: bool,
     pub(crate) report: SweepReport,
+    pub(crate) entry_error: Option<String>,
     partial_bytes: u64,
     progress: Arc<WatchdogProgress>,
 }
@@ -336,9 +337,18 @@ impl<'a> BoundedSweep<'a> {
             clock,
             did_work: false,
             report: SweepReport::default(),
+            entry_error: None,
             partial_bytes: 0,
             progress,
         }
+    }
+
+    pub(crate) fn keep_error(&mut self, path: PathBuf, error: Error) {
+        let reason = error.to_string();
+        if self.entry_error.is_none() {
+            self.entry_error = Some(reason.clone());
+        }
+        self.report.kept.push(SkippedRoot { path, reason });
     }
 
     pub(crate) fn expired(&self) -> bool {
@@ -490,39 +500,58 @@ pub(crate) fn sweep_trash_bounded(
                     return Ok(true);
                 }
             };
-            match inspect_trash_entry(&path, &key)? {
-                EntryAction::Gone => None,
-                EntryAction::Keep(reason) => {
-                    kept(&mut sweep.report, &mut reported_kept, path, &reason);
+            let result = (|| -> Result<Option<Claimed>> {
+                Ok(match inspect_trash_entry(&path, &key)? {
+                    EntryAction::Gone => None,
+                    EntryAction::Keep(reason) => {
+                        kept(&mut sweep.report, &mut reported_kept, path.clone(), &reason);
+                        *last_entry = Some(name.clone());
+                        sweep.did_work = true;
+                        None
+                    }
+                    EntryAction::Opened(opened) => {
+                        match handle_opened_trash(
+                            opened,
+                            &path,
+                            &trash,
+                            &mut sweep.report,
+                            &mut reported_kept,
+                        )? {
+                            Some(claimed) => {
+                                // Remember the post-claim name too so a partially removed tree
+                                // (.barge-claim-*) is never re-claimed in the same pass.
+                                attempted_names.insert(entry_name(claimed.tree.path()));
+                                Some(claimed)
+                            }
+                            None => {
+                                *last_entry = Some(name.clone());
+                                sweep.did_work = true;
+                                None
+                            }
+                        }
+                    }
+                })
+            })();
+            match result {
+                Ok(claim) => claim,
+                Err(error) => {
+                    sweep.keep_error(path.clone(), error);
                     *last_entry = Some(name.clone());
                     sweep.did_work = true;
                     None
                 }
-                EntryAction::Opened(opened) => {
-                    match handle_opened_trash(
-                        opened,
-                        &path,
-                        &trash,
-                        &mut sweep.report,
-                        &mut reported_kept,
-                    )? {
-                        Some(claimed) => {
-                            // Remember the post-claim name too so a partially removed tree
-                            // (.barge-claim-*) is never re-claimed in the same pass.
-                            attempted_names.insert(entry_name(claimed.tree.path()));
-                            Some(claimed)
-                        }
-                        None => {
-                            *last_entry = Some(name.clone());
-                            sweep.did_work = true;
-                            None
-                        }
-                    }
-                }
             }
         };
         if let Some(claim) = claimed {
-            if delete_claimed_bounded(claim, sweep)? {
+            let claim_path = claim.tree.path().to_path_buf();
+            let paused = match delete_claimed_bounded(claim, sweep) {
+                Ok(paused) => paused,
+                Err(error) => {
+                    sweep.keep_error(claim_path, error);
+                    false
+                }
+            };
+            if paused {
                 *last_entry = Some(name);
                 return Ok(true);
             }

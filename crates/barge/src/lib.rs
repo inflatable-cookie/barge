@@ -15,6 +15,7 @@
 pub mod area;
 pub mod area_spec;
 pub mod bindings;
+mod claim_permissions;
 pub mod clock;
 pub mod container;
 pub mod doctor;

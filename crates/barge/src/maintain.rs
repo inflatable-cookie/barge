@@ -712,7 +712,7 @@ pub(crate) fn maintain(
     // Skill refresh is finalization I/O under the lock, so it runs with the
     // watchdog still armed. A refresh failure records like any pass error.
     let fatal = result.is_err();
-    let (complete, outcome_error, cursor, skill_refreshed) = match result {
+    let (mut complete, outcome_error, cursor, skill_refreshed) = match result {
         Ok((next_cursor, None)) => {
             let skill = if options.dry_run {
                 Ok(false)
@@ -727,6 +727,9 @@ pub(crate) fn maintain(
         Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
         Err(error) => (false, Some(error), resume_cursor, false),
     };
+    if pass.bounded.entry_error.is_some() {
+        complete = false;
+    }
     // The straggler counts only cover inspected entries. A saved cursor means
     // the pass paused before finishing its scan; a fatal error means it never
     // ran to completion; a scan-segment error means part of the scan aborted
@@ -741,7 +744,7 @@ pub(crate) fn maintain(
         if let Err(error) = core.state.write_maintain_state_with(
             &persist(
                 complete,
-                error_string(&outcome_error),
+                error_string(&outcome_error).or_else(|| pass.bounded.entry_error.clone()),
                 false,
                 cursor.clone(),
                 straggler_scan_incomplete,
@@ -1402,15 +1405,18 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
             let revalidate = move |tree: &Tree, path: &Path| {
                 creating_revalidated(tree, path, &revalidate_key, identity)
             };
-            if process_straggler(
+            let result = process_straggler(
                 &entry_path,
                 &directory,
                 Some(area),
                 dry_run,
                 pass,
                 Some(&revalidate),
-            )? {
-                return Ok(true);
+            );
+            match result {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => pass.bounded.keep_error(entry_path.clone(), error),
             }
             pass.bounded.did_work = true;
         }
@@ -1461,7 +1467,10 @@ fn sweep_scratch_bounded(
         if pass.bounded.expired() {
             return Ok(true);
         }
-        area.evict_expired_root(info, dry_run, &mut pass.bounded.report)?;
+        let path = info.path.clone();
+        if let Err(error) = area.evict_expired_root(info, dry_run, &mut pass.bounded.report) {
+            pass.bounded.keep_error(path, error);
+        }
         pass.bounded.did_work = true;
         *last_entry = Some(cursor_key);
     }
@@ -1938,7 +1947,23 @@ fn process_straggler(
         return Ok(false);
     }
 
-    match delete_straggler(entry_path, trash_parent, area, &pass.bounded, revalidate)? {
+    let outcome = match delete_straggler(entry_path, trash_parent, area, &pass.bounded, revalidate)
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            pass.bounded.keep_error(entry_path.to_path_buf(), error);
+            pass.stragglers.push(StragglerCandidate {
+                path: entry_path.to_path_buf(),
+                bytes: walk.bytes,
+                bytes_approximate: inspection == StragglerInspection::Sample,
+                age_s,
+                action: StragglerAction::Kept,
+                inspection,
+            });
+            return Ok(false);
+        }
+    };
+    match outcome {
         DeleteOutcome::Gone => {}
         DeleteOutcome::Kept(reason) => {
             pass.bounded.report.kept.push(SkippedRoot {
@@ -2287,7 +2312,11 @@ fn move_straggler_tree_to_trash(
         return Err(error);
     }
     let payload = trash_path.join("payload");
-    if let Err(error) = crate::os::rename_no_replace(entry_path, &payload) {
+    if let Err(error) = crate::claim_permissions::rename_with_owner_write(
+        source_tree.directory(),
+        entry_path,
+        &payload,
+    ) {
         let _ = fs::remove_file(trash_path.join(MARKER_NAME));
         let _ = fs::remove_dir(&trash_path);
         return Err(Error::io("cannot move straggler to", &payload, &error));
@@ -2521,6 +2550,64 @@ mod tests {
     ) -> Result<(Tree, Tree, PathBuf)> {
         let identity = payload_identity(&tree.directory().metadata().unwrap()).unwrap();
         move_straggler_tree_to_trash(tree, path, trash, created, identity)
+    }
+
+    #[test]
+    fn failed_claim_keeps_entry_and_continues_the_pass() {
+        use crate::{Absent, Class, FakeOs, ManualClock, Placement, VolumeRegistration};
+        let temp = crate::testing::TempDir::new("maintain-claim-failure").unwrap();
+        let mount = temp.folder("mount").unwrap();
+        let state = temp.folder("state").unwrap();
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "11111111-2222-3333-4444-555555555555",
+            50 << 30,
+        ));
+        let clock = Arc::new(ManualClock::new(10_000_000_000));
+        let barge = Barge::open_with(&state, os, clock).unwrap();
+        barge
+            .register_volume(VolumeRegistration::new("test", &mount))
+            .unwrap();
+        barge
+            .set_layout(
+                Class::Scratch,
+                Placement {
+                    volume: "test".into(),
+                    path: "scratch".into(),
+                    absent: Absent::Fail,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap();
+        let parent = mount.join("scratch");
+        fs::create_dir_all(&parent).unwrap();
+        let denied = parent.join("aaa-denied");
+        let neighbour = parent.join("bbb-neighbour");
+        for path in [&denied, &neighbour] {
+            fs::create_dir(path).unwrap();
+            let file = fs::File::open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1)))
+                .unwrap();
+        }
+        barge
+            .set_maintain_config(&MaintainConfig {
+                straggler_mode: StragglerMode::Delete,
+                straggler_grace_s: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        crate::claim_permissions::DENIED_PATH
+            .with(|path| *path.borrow_mut() = Some(denied.clone()));
+        let report = barge.maintain(MaintainOptions::new()).unwrap();
+        crate::claim_permissions::DENIED_PATH.with(|path| *path.borrow_mut() = None);
+        assert!(!report.complete);
+        assert!(denied.exists());
+        assert!(!neighbour.exists());
+        assert!(report
+            .kept
+            .iter()
+            .any(|item| item.path == denied && item.reason.contains("simulated foreign owner")));
+        assert!(barge.last_maintain().unwrap().unwrap().error.is_some());
     }
 
     #[test]

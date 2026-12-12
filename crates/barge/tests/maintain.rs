@@ -677,6 +677,38 @@ fn setup_straggler_fixture(
 }
 
 #[test]
+fn maintain_deletes_read_only_straggler_tree_without_touching_symlink_target() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let now = 10_000_000_000;
+    let (_temp, mount, _state, _clock, barge) = setup_straggler_fixture("maintain-read-only", now);
+    let dir = mount.join("scratch/old");
+    let nested = dir.join("nested");
+    let target = mount.join("outside");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(nested.join("data"), b"data").unwrap();
+    symlink(&target, dir.join("link")).unwrap();
+    for path in [&nested, &dir] {
+        set_mtime(path, 1_000);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    set_mtime(&nested.join("data"), 1_000);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+    barge
+        .set_maintain_config(&MaintainConfig {
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(report.complete, "{report:?}");
+    assert!(!dir.exists());
+    assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o555);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
 fn maintain_straggler_sweep_respects_grace_symlinks_holds_bounds_and_report_vs_delete() {
     let now_ms = 10_000_000_000_u64;
     let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
