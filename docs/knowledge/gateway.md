@@ -159,6 +159,17 @@ HTTPS and TCP alias connections can drain in the original process for up to
 30 seconds. Live replacement requires transactional handoff (protocol 4 or
 later) on both hosts and refuses an older requester.
 
+Handoff failures are typed (`HandoffError` plus `Error::Incompatible`) rather
+than matched by text. `barge gateway start --replace` retries with exponential
+backoff (up to 30 seconds) on failures that leave a live donor serving or
+reflect a transient handoff interruption: an older donor (`host < client`), a
+donor identity that changed since the pre-check (`DonorChanged`), a handshake
+refusal (`Refused`), a stream aborted before the offer completes (`Aborted`),
+or an unacknowledged or uncommitted transfer (`NotAcknowledged`,
+`NotCommitted`). Newer-protocol donors (`host > client`), invalid or duplicate
+offers (`InvalidOffer`), and local preparation, certificate, bind,
+configuration, or I/O errors are not retried and exit nonzero.
+
 An embedding tool can set `Config::idle_grace` to exit after the live route
 table stays empty for that duration. Barge's installed host keeps serving an
 empty table.

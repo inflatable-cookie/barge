@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::error::invalid;
-use crate::Error;
+use crate::{Error, HandoffError};
 
 pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid takes no arguments and has no preconditions.
@@ -82,7 +82,10 @@ pub(crate) fn adopt_lock(file: File, path: &Path) -> Result<File, Error> {
         || expected.nlink() != 1
         || (descriptor.dev(), descriptor.ino()) != (expected.dev(), expected.ino())
     {
-        return Err(invalid("handoff lock does not match the gateway lock file"));
+        return Err(HandoffError::InvalidOffer(
+            "handoff lock does not match the gateway lock file".to_owned(),
+        )
+        .into());
     }
     Ok(file)
 }

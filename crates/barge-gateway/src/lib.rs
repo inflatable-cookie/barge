@@ -26,7 +26,7 @@ mod tls;
 
 pub use config::{Clock, Config, Paths};
 pub use control::{Client, Probe, PROTOCOL_VERSION};
-pub use error::Error;
+pub use error::{Error, HandoffError};
 pub use host::{elect, elect_replacing, Election, Host};
 pub use routes::{Owner, Route, RouteEntry, TcpAlias};
 pub use stats::{Endpoints, Stats, Status};
