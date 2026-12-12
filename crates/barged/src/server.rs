@@ -1062,7 +1062,19 @@ impl Daemon {
             ),
             ("POST", "/v1/presence/hold") => self.presence_hold(body, &caller),
             ("POST", "/v1/presence/release") => self.presence_release(body, &caller),
-            ("POST", "/v1/presence/allow") => self.presence_allow(body),
+            ("POST", "/v1/presence/allow") => {
+                // Only a verified paired signature establishes a response MAC.
+                if response_mac.is_none() {
+                    return Err((
+                        403,
+                        failure(
+                            "paired_client_required",
+                            "allowing runs requires a paired client or the local control socket",
+                        ),
+                    ));
+                }
+                self.presence_allow(body)
+            }
             ("POST", "/v1/presence/auto") => self.presence_auto(body),
             ("POST", "/v1/power") => self.power(body, &caller),
             ("POST", "/v1/power/cancel") => self.cancel(body),

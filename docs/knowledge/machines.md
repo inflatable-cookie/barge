@@ -273,6 +273,9 @@ LAN address first with a connect timeout of 1.5 seconds, then the tailnet name.
   working until revoked. On the client, credentials are stored separately from
   `machines.json`, owner-only. Removing a machine removes its stored
   credentials before the name can be reused.
+- Setting the allow-runs presence override requires a signed paired client or
+  the local control socket; tailnet allowlisting alone is insufficient. Clearing
+  the override remains available to any authenticated caller.
 - A restarted daemon can only tell a captured request from a new one by its
   timestamp. After a clean stop it holds every paired request signed up to 5
   seconds after it started, whether or not the earlier run saw it. After any
@@ -509,7 +512,11 @@ A client presence hold cancels the override when set, and any live hold
 makes `allow-runs` fail with HTTP 409 (`presence_held`). Releasing or expiring a hold
 returns to automatic presence. `auto` leaves client holds in effect.
 
-Both endpoints use the same authentication as presence holds.
+Only a signed paired client or the local control socket may set the override.
+An allowlisted tailnet-only caller receives HTTP 403 (`paired_client_required`).
+Any authenticated caller may clear the override with `auto`, because this restores
+the automatic presence policy. `auto --client-only` releases only the calling
+client’s hold; it does not clear other clients’ holds.
 `POST /v1/presence/allow` accepts `{"ttl_s":1800}` or `{}` for the default.
 `POST /v1/presence/auto` takes `{}` and succeeds even if the override is already
 off. Both return the [presence result](#client-presence-holds) with the expiry
@@ -1169,7 +1176,8 @@ the PC, not a terminal):
 A LAN `barged` serves a Unix socket, by default `control.sock` in its state
 directory, mode `0600`. It speaks the same HTTP and answers only
 `GET /v1/pair/pending`, `POST /v1/pair/<id>/approve` and
-`POST /v1/pair/<id>/deny`, without authentication headers, under the same
+`POST /v1/pair/<id>/deny`, `POST /v1/presence/allow` and
+`POST /v1/presence/auto`, without authentication headers, under the same
 `Origin` and `Host` rules as TCP. The daemon checks the connecting process's uid
 (`SO_PEERCRED` on Linux, `getpeereid` on macOS) and admits its own account.
 
