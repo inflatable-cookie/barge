@@ -1709,13 +1709,23 @@ fn help_uses_the_four_product_areas_and_hides_legacy_spellings() {
     }
     let version = fixture.run(&["--version"]);
     assert!(version.status.success(), "{}", stderr(&version));
-    assert_eq!(
-        stdout(&version).trim(),
-        concat!("barge ", env!("CARGO_PKG_VERSION"))
+    let version_text = stdout(&version);
+    let version_text = version_text.trim();
+    assert!(
+        version_text.starts_with(concat!("barge ", env!("CARGO_PKG_VERSION"), " ("))
+            && version_text.ends_with(')'),
+        "{version_text}"
     );
+    let version_document = parse_document(&fixture.json(&["--version"]));
     assert_eq!(
-        parse_document(&fixture.json(&["--version"]))["data"]["version"],
+        version_document["data"]["version"],
         env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        version_document["data"]["commit"]
+            .as_str()
+            .is_some_and(|commit| !commit.is_empty()),
+        "{version_document}"
     );
 }
 

@@ -31,10 +31,18 @@ network connection are needed; no Rust toolchain is installed on the host.
 
 ```sh
 mkdir -p ~/.local/bin
-podman run --rm -v "$PWD:/src:ro,z" -v "$HOME/.local/bin:/out:Z" \
+commit=$(git rev-parse --short=12 HEAD)
+test -z "$(git status --porcelain --untracked-files=no)" || commit="$commit-dirty"
+podman run --rm -e BARGE_BUILD_COMMIT="$commit" -v "$PWD:/src:ro,z" -v "$HOME/.local/bin:/out:Z" \
   docker.io/library/rust:1.100.0 sh -c \
   'cp -a /src /tmp/barge && cd /tmp/barge && CARGO_TARGET_DIR=/tmp/build cargo build --release --locked -p barged -p barge-cli && install -m 0755 /tmp/build/release/barged /tmp/build/release/barge /out/'
 ```
+
+The host passes its commit as `BARGE_BUILD_COMMIT`, which the build stamps
+into both binaries so `barge --version` and `barged --version` name the commit
+they were built from (with `-dirty` for tracked changes). Without it, a build
+from a checkout reads git itself; a source tree with no git history reports
+`unknown`.
 
 The explicit container build uses `/tmp/build/release/barged` inside the
 container. An `oxide build --release` on the host uses Oxide-managed build

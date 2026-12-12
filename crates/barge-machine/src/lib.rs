@@ -3,6 +3,10 @@
 
 pub mod auth;
 pub mod base64;
+// Included by the `barge-cli` and `barged` build scripts via `#[path]`; the
+// library copy exists so the stamp branches stay unit tested.
+#[allow(dead_code)]
+mod build_commit;
 pub mod daemon;
 pub mod discover;
 mod git_url;

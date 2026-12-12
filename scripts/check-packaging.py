@@ -40,6 +40,20 @@ def main():
     else:
         print("Skipping systemd unit verification (Linux systemd-analyze unavailable)", flush=True)
 
+    rules = sorted(ROOT.glob("*.rules"))
+    if not rules:
+        print("Skipping polkit rule syntax check (no packaged rules)", flush=True)
+    elif shutil.which("node"):
+        # Polkit rules are JavaScript; `node --check` parses without running
+        # them. Node refuses the `.rules` extension, so check a `.js` copy.
+        with tempfile.TemporaryDirectory(prefix="barge-rules-") as directory:
+            for source in rules:
+                target = Path(directory) / (source.stem + ".js")
+                target.write_text(source.read_text())
+                subprocess.run(["node", "--check", str(target)], check=True)
+    else:
+        print("Skipping polkit rule syntax check (node unavailable)", flush=True)
+
 
 if __name__ == "__main__":
     main()

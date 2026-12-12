@@ -8,7 +8,13 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+// Shared with `barge-cli`: the commit stamp for `--version`, with its unit
+// tests in `barge-machine`.
+#[path = "../barge-machine/src/build_commit.rs"]
+mod build_commit;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    build_commit::stamp();
     println!("cargo::rerun-if-changed=src/runs/exec_helper_linux.rs");
     println!("cargo::rustc-check-cfg=cfg(has_static_exec_helper)");
 

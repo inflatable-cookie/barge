@@ -224,6 +224,25 @@ jobs:
       - name: Run Svelte renderer tests
         run: bun run test
 
+  packaging:
+    name: Packaging (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Mirrors `effigy packaging:check`. On ubuntu the script verifies the
+      # systemd units with systemd-analyze; on macos it lints the plists with
+      # plutil. Both run the polkit rule's JS syntax check through the
+      # runner's Node (`node --check` on a `.js` copy of the `.rules` file).
+      - name: Check packaged service definitions
+        run: python3 scripts/check-packaging.py
+
   docs:
     name: Docs
     runs-on: ubuntu-latest

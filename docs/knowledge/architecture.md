@@ -506,7 +506,13 @@ Kept data (VMs, archives) is simply unavailable while its volume is away.
 
 `barge --help` lists the CLI by [product area](contracts/surface.md). Use
 `barge help <area>` for one area or `barge <command> --help` for a command's
-arguments. `barge --version` prints the installed version. Renamed commands
+arguments. `barge --version` and `barged --version` print the crate version
+plus the short commit they were built from (`-dirty` for a dirty tree,
+`unknown` when no commit is known, for example a `git archive` build; the
+build stamps it through `BARGE_BUILD_COMMIT` or git, with no new dependency;
+the build script reruns when the ref moves or a tracked file changes, so the
+stamp stays fresh on incremental builds).
+`barged --version` needs no config and does not start the daemon. Renamed commands
 and options retain their previous spellings as hidden aliases.
 
 Scratch commands resolve omitted `--volume`/`--fallback` and `--ttl` (default

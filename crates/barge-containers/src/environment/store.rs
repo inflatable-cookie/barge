@@ -144,9 +144,6 @@ impl EnvironmentState for RecordStore {
             return Ok(false);
         };
         let paths = Paths::new(scope);
-        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
-            return Ok(true);
-        }
         let Some(gate) =
             record_file::optional(dir.open_file(OsStr::new(&paths.gate), OFlags::RDWR))?
         else {
@@ -171,9 +168,6 @@ impl EnvironmentState for RecordStore {
         if !try_exclusive(&dir, &paths.gate, &gate)? {
             return Ok(None);
         }
-        if record_file::environment_record_has_lease(&self.directory, scope.project())? {
-            return Ok(None);
-        }
         Ok(Some(Box::new(FileAdmission {
             dir,
             paths,
@@ -185,7 +179,6 @@ impl EnvironmentState for RecordStore {
 
 #[derive(Debug)]
 struct Paths {
-    project: String,
     record: String,
     gate: String,
     holds: String,
@@ -195,7 +188,6 @@ impl Paths {
     fn new(scope: &Scope) -> Self {
         let project = scope.project();
         Self {
-            project: project.to_owned(),
             record: format!("{project}.json"),
             gate: format!("{project}.lock"),
             holds: format!("{project}.holds.lock"),
@@ -232,12 +224,6 @@ impl<'store> StateGuard<'store> for FileAdmission<'store> {
             ));
         }
         self.store.decode(&bytes)?;
-        if record_file::environment_record_has_lease(&self.store.directory, &self.paths.project)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "environment record path is occupied by a checkout lease record",
-            ));
-        }
         self.dir
             .publish(OsStr::new(&self.paths.record), &bytes, Publish::Replace)
     }
@@ -283,27 +269,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-
-    #[test]
-    fn existing_checkout_lease_records_block_environment_admission() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = RecordStore::new(temp.path());
-        let scope = Scope::new("app", Path::new("/checkout"), None).unwrap();
-        let record = temp.path().join("app.json");
-        std::fs::write(&record, b"legacy-lease").unwrap();
-        assert!(store.busy(&scope).unwrap());
-        assert!(store.try_lock(&scope).unwrap().is_none());
-        assert_eq!(std::fs::read(&record).unwrap(), b"legacy-lease");
-
-        std::fs::remove_file(&record).unwrap();
-        let sidecar_dir = temp.path().join(".barge-lease-records");
-        std::fs::create_dir(&sidecar_dir).unwrap();
-        let sidecar = sidecar_dir.join("app.json");
-        std::fs::write(&sidecar, b"sidecar-lease").unwrap();
-        assert!(store.busy(&scope).unwrap());
-        assert!(store.try_lock(&scope).unwrap().is_none());
-        assert_eq!(std::fs::read(&sidecar).unwrap(), b"sidecar-lease");
-    }
 
     #[test]
     fn environment_store_keeps_working_through_a_symlinked_ancestor() {
