@@ -1,1 +1,1 @@
-Keep resumed straggler claims when their payload identity is missing or has changed, including after inode reuse.
+Keep stragglers with unprovable identities and prevent inode-reuse and executable-publication flakes.

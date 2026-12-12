@@ -1998,6 +1998,24 @@ fn delete_straggler(
     sweep: &BoundedSweep<'_>,
     revalidate: Option<&Revalidate<'_>>,
 ) -> Result<DeleteOutcome> {
+    delete_straggler_with_identity(
+        entry_path,
+        trash_parent,
+        area,
+        sweep,
+        revalidate,
+        payload_identity,
+    )
+}
+
+fn delete_straggler_with_identity(
+    entry_path: &Path,
+    trash_parent: &Path,
+    area: Option<&Area>,
+    sweep: &BoundedSweep<'_>,
+    revalidate: Option<&Revalidate<'_>>,
+    identity_of: fn(&fs::Metadata) -> Option<PayloadIdentity>,
+) -> Result<DeleteOutcome> {
     if sweep.clock.now_monotonic() >= sweep.deadline {
         return Ok(DeleteOutcome::Paused { bytes: 0 });
     }
@@ -2056,11 +2074,16 @@ fn delete_straggler(
         // creating leftover) revalidates ownership and identity on the
         // folder actually opened, still under its lock, immediately
         // before it is claimed: a replacement at this path is kept.
-        let claimed_identity = tree
+        let Some(claimed_identity) = tree
             .directory()
             .metadata()
-            .map(|metadata| (metadata.dev(), metadata.ino()))
-            .unwrap_or_default();
+            .ok()
+            .and_then(|metadata| identity_of(&metadata))
+        else {
+            return Ok(DeleteOutcome::Kept(
+                "cannot identify straggler payload for a resumable claim".to_string(),
+            ));
+        };
         if let Some(revalidate) = revalidate {
             if !revalidate(&tree, entry_path) {
                 return Ok(DeleteOutcome::Kept(
@@ -2075,8 +2098,13 @@ fn delete_straggler(
                 hook();
             }
         });
-        let (tree, _source_tree, trash_path) =
-            move_straggler_tree_to_trash(tree, entry_path, &trash_dir, sweep.clock.now_unix_ms())?;
+        let (tree, _source_tree, trash_path) = move_straggler_tree_to_trash(
+            tree,
+            entry_path,
+            &trash_dir,
+            sweep.clock.now_unix_ms(),
+            claimed_identity,
+        )?;
         // The claim renames by path, so verify the payload that landed in
         // the wrapper is still the opened folder. A replacement swapped in
         // after revalidation is renamed back to its path and kept; the
@@ -2085,10 +2113,10 @@ fn delete_straggler(
         // pass to refuse, never to delete blindly.
         if revalidate.is_some() {
             let payload = trash_path.join("payload");
-            let payload_identity = fs::symlink_metadata(&payload)
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-                .unwrap_or_default();
-            if payload_identity != claimed_identity {
+            let actual = fs::symlink_metadata(&payload)
+                .ok()
+                .and_then(|metadata| payload_identity(&metadata));
+            if actual != Some(claimed_identity) {
                 let rolled_back = crate::os::rename_no_replace(&payload, entry_path).is_ok();
                 if rolled_back {
                     let _ = fs::remove_file(trash_path.join(MARKER_NAME));
@@ -2188,6 +2216,7 @@ fn move_straggler_tree_to_trash(
     entry_path: &Path,
     trash_dir: &Path,
     created_unix_ms: u64,
+    identity: PayloadIdentity,
 ) -> Result<(Tree, Tree, PathBuf)> {
     match fs::symlink_metadata(trash_dir) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
@@ -2216,15 +2245,6 @@ fn move_straggler_tree_to_trash(
         }
     }
 
-    // Creation time remains stable during a partial deletion, unlike ctime.
-    // Without it a later pass cannot distinguish a reused inode, so do not
-    // start a claim that could become unsafe to resume.
-    let identity = source_tree
-        .directory()
-        .metadata()
-        .ok()
-        .and_then(|metadata| payload_identity(&metadata))
-        .ok_or_else(|| Error::refused("cannot identify straggler payload for a resumable claim"))?;
     let mut extra = Extra::new();
     for (key, value) in [
         ("payload_dev", identity.0),
@@ -2472,6 +2492,39 @@ fn entry_name(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn move_test_straggler_to_trash(
+        tree: Tree,
+        path: &Path,
+        trash: &Path,
+        created: u64,
+    ) -> Result<(Tree, Tree, PathBuf)> {
+        let identity = payload_identity(&tree.directory().metadata().unwrap()).unwrap();
+        move_straggler_tree_to_trash(tree, path, trash, created, identity)
+    }
+
+    #[test]
+    fn straggler_without_creation_time_is_kept() {
+        let temp = crate::testing::TempDir::new("maintain-no-creation-time").unwrap();
+        let parent = temp.path().join("scratch");
+        fs::create_dir(&parent).unwrap();
+        let path = parent.join("loose");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("data"), b"keep").unwrap();
+        let clock = crate::clock::SystemClock;
+        let sweep = BoundedSweep::new(
+            Instant::now() + Duration::from_secs(30),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        let result =
+            delete_straggler_with_identity(&path, &parent, None, &sweep, None, |_| None).unwrap();
+        assert!(
+            matches!(result, DeleteOutcome::Kept(reason) if reason.contains("cannot identify"))
+        );
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"keep");
+        assert!(!parent.join(TRASH_DIR).exists());
+    }
+
     #[test]
     fn resumed_straggler_trash_respects_a_hold_on_its_payload() {
         let temp = crate::testing::TempDir::new("maintain-straggler-payload-hold").unwrap();
@@ -2486,7 +2539,7 @@ mod tests {
         let source_tree = Tree::open(&source).unwrap();
         assert!(crate::os::flock(source_tree.directory(), Mode::Exclusive, false).unwrap());
         let (trash_tree, source_tree, trash_path) =
-            move_straggler_tree_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
+            move_test_straggler_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
                 .unwrap();
         drop(trash_tree);
         // A later process sees only the marker-bearing wrapper in `.trash/`.
@@ -2662,7 +2715,7 @@ mod tests {
         fs::write(source.join("data.bin"), b"payload").unwrap();
         let source_tree = Tree::open(&source).unwrap();
         let (wrapper_tree, _source_tree, trash_path) =
-            move_straggler_tree_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
+            move_test_straggler_to_trash(source_tree, &source, &parent.join(TRASH_DIR), 1_000)
                 .unwrap();
         drop(wrapper_tree);
         drop(_source_tree);
@@ -2696,7 +2749,7 @@ mod tests {
             fs::create_dir(&parent).unwrap();
             let source = parent.join("old");
             fs::create_dir(&source).unwrap();
-            let (wrapper, source_tree, path) = move_straggler_tree_to_trash(
+            let (wrapper, source_tree, path) = move_test_straggler_to_trash(
                 Tree::open(&source).unwrap(),
                 &source,
                 &parent.join(TRASH_DIR),

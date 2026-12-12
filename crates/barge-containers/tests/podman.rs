@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -9,8 +9,13 @@ use barge_containers::{ContainerFilter, ContainerSpec, Engine, Error, Network, P
 
 const BUDGET: Duration = Duration::from_secs(20);
 
+// A concurrent fork can inherit a script writer until exec closes it. Linux
+// refuses to execute that script while the inherited descriptor is open.
+static PODMAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn bare_library_renders_and_runs_podman() {
+    let _guard = PODMAN_TEST_LOCK.lock().unwrap();
     let podman = Podman::from_process();
     let image = std::env::var("BARGE_TEST_PODMAN_IMAGE")
         .unwrap_or_else(|_| "localhost/barge-run:base".to_string());
@@ -62,6 +67,7 @@ fn bare_library_renders_and_runs_podman() {
 
 #[test]
 fn workload_environment_is_private_and_control_failures_hide_stderr() {
+    let _guard = PODMAN_TEST_LOCK.lock().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let engine = fake_podman(
         scratch.path(),
@@ -107,6 +113,7 @@ esac"#,
 
 #[test]
 fn deadline_kills_the_client_group() {
+    let _guard = PODMAN_TEST_LOCK.lock().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let engine = fake_podman(
         scratch.path(),
@@ -145,6 +152,7 @@ wait"#,
 
 #[test]
 fn streaming_client_deadline_closes_output_without_polling() {
+    let _guard = PODMAN_TEST_LOCK.lock().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let engine = fake_podman(scratch.path(), "sleep 120 & wait").unwrap();
     let spec = ContainerSpec {
@@ -172,8 +180,14 @@ fn streaming_client_deadline_closes_output_without_polling() {
 
 fn fake_podman(dir: &Path, body: &str) -> io::Result<Podman> {
     let path = dir.join("podman");
-    fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let mut script = tempfile::NamedTempFile::new_in(dir)?;
+    write!(script, "#!/bin/sh\n{body}\n")?;
+    script
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o700))?;
+    script.as_file().sync_all()?;
+    let staged = script.into_temp_path(); // Close the writer before publishing the executable.
+    staged.persist(&path)?;
     let search_path = std::env::join_paths([dir, Path::new("/bin"), Path::new("/usr/bin")])
         .map_err(io::Error::other)?;
     Ok(Podman::new(dir, &search_path, "test".as_ref()))
