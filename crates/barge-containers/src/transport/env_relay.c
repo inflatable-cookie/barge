@@ -1,16 +1,17 @@
 /*
- * Colima's bundled Linux environment relay. Rebuild both static artifacts
- * from the repository root with Zig 0.17.1:
+ * Colima's bundled Linux environment relay. Rebuild canonical artifacts from
+ * the repository root with Zig 0.17.1:
  *
- *   cd crates/barge-containers/src/transport
- *   for arch in x86_64 aarch64; do
- *     zig cc -target "$arch-linux-musl" -std=c11 -Oz -static -s \
- *       -ffunction-sections -fdata-sections -Wl,--gc-sections \
- *       -o "env_relay-$arch.elf" env_relay.c
- *   done
+ *   python3 scripts/check-env-relay.py --update
  *
- * `effigy containers:relay-check` runs this recipe into a temporary directory
- * and compares both outputs byte-for-byte with the committed artifacts.
+ * The script builds both architectures with:
+ *
+ *   zig cc -target "$arch-linux-musl" -std=c11 -Oz -static -s \
+ *     -ffunction-sections -fdata-sections -Wl,--gc-sections \
+ *     -o "env_relay-$arch.elf" env_relay.c
+ *
+ * It removes host-specific compiler and linker IDs from the non-loaded ELF
+ * .comment payload before comparing or updating the committed artifacts.
  *
  * Stdin starts with a little-endian 64-bit byte count, then NUL-separated
  * KEY=VALUE entries. Leave the rest of stdin untouched for the workload.

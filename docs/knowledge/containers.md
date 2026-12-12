@@ -15,11 +15,15 @@ for arch in x86_64 aarch64; do
 done
 ```
 
-Run `effigy containers:relay-check` to build both outputs in a temporary
-directory and compare their bytes with the committed ELFs. The selector skips
-with a message when Zig is not installed and requires exactly version 0.17.1
-when it is available. CI downloads the Linux x86_64 Zig archive and verifies
-its SHA-256 before running the same check.
+Zig writes compiler and linker IDs into each ELF's non-loaded `.comment`
+section, and that text varies between upstream and Homebrew distributions. The
+checker removes the payload, repairs the ELF offsets and section-table padding,
+then compares bytes. Run `python3 scripts/check-env-relay.py --update` from the
+repository root to rebuild and replace the canonical artifacts. For a
+read-only check, run `effigy containers:relay-check`; it skips with a clear
+message if Zig is absent and otherwise requires exactly version 0.17.1. CI
+downloads the Linux x86_64 Zig archive, verifies its SHA-256, and passes
+`--require-zig` so a missing compiler fails the gate.
 
 Barge reserves one Compose project per runtime profile and records its owner.
 The consumer starts and stops the stack. Effigy uses the lease API through a

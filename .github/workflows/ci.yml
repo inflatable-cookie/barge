@@ -96,7 +96,7 @@ jobs:
   containers-relay:
     name: Container environment relay
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,7 +117,7 @@ jobs:
 
       # Mirrors `effigy containers:relay-check`.
       - name: Rebuild and compare environment relay ELFs
-        run: python3 scripts/check-env-relay.py
+        run: python3 scripts/check-env-relay.py --require-zig
 
   msrv:
     name: MSRV (1.97.1)
