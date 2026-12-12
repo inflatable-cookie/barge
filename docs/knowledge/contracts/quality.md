@@ -67,7 +67,8 @@ flags as the local Effigy selectors:
   -- --check`), Clippy with the workspace lints (`cargo clippy --workspace
   --all-targets --all-features --locked -- -D warnings`), workspace compilation
   (`cargo check --workspace --all-targets --all-features --locked`), and the
-  unit and integration suites (`cargo test --workspace --all-targets --locked`),
+  unit and integration suites (`cargo test --workspace --all-targets --locked
+  --no-fail-fast`),
   using the toolchain pinned in `rust-toolchain.toml`.
 - **MSRV (`ubuntu-latest`):** checks the consumer library crates on Rust
   `1.97.1` (`rust-version` in `Cargo.toml`).
