@@ -27,7 +27,7 @@ use crate::private_state::{
 use crate::proxy;
 use crate::registration::{Pause, Registry, Shared};
 use crate::tcp_alias::{Aliases, Key};
-use crate::{Client, Config, Endpoints, Error, PROTOCOL_VERSION};
+use crate::{Client, Config, Endpoints, Error, HandoffError, PROTOCOL_VERSION};
 
 const ELECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const ELECTION_RETRY: Duration = Duration::from_millis(25);
@@ -161,10 +161,8 @@ impl Offer {
             Host::prepare(config, lock, listeners, Some(aliases)),
         )
         .await?;
-        stream.write_u8(rights::ADOPTED).await?;
-        if stream.read_u8().await? != rights::COMMITTED || stream.read(&mut [0]).await? != 0 {
-            return Err(rights::invalid("listener handoff was not committed").into());
-        }
+        write_adopted(&mut stream).await?;
+        read_committed(&mut stream).await?;
         // EOF after COMMITTED means the donor has stopped its registry and
         // accept loops. The shared flock has remained held the entire time.
         host.socket_cleanup = RemoveOnDrop::new(config.paths.control.clone());
@@ -188,11 +186,11 @@ async fn request_handoff(config: &Config, donor: Option<&str>) -> Result<Offer, 
     .await?;
     if let Some(expected) = donor {
         if host.identity.as_deref() != Some(expected) {
-            return Err(Error::Protocol(format!(
-                "gateway donor changed during replacement: expected {expected}, \
-                 the live donor is {}",
-                host.identity.as_deref().unwrap_or("(unknown)"),
-            )));
+            return Err(HandoffError::DonorChanged {
+                expected: expected.to_owned(),
+                actual: host.identity,
+            }
+            .into());
         }
     }
     if !(TRANSACTIONAL_HANDOFF_VERSION..=PROTOCOL_VERSION).contains(&host.version) {
@@ -202,32 +200,38 @@ async fn request_handoff(config: &Config, donor: Option<&str>) -> Result<Offer, 
         });
     }
     if !host.replace {
-        return Err(Error::Protocol(format!(
-            "gateway host version {} refused listener handoff; check protocol and state directory",
-            host.version
-        )));
+        return Err(HandoffError::Refused {
+            host_version: host.version,
+        }
+        .into());
     }
-    let keys = control::receive::<Vec<Key>>(&mut stream, control::MAX_FRAME)
-        .await?
-        .ok_or_else(|| rights::invalid("listener handoff did not include an alias list"))?;
-    let [lock, control_socket, dns, http, https] = rights::receive_ready(&stream).await?;
+    let keys = receive_handoff_keys(&mut stream).await?;
+    let [lock, control_socket, dns, http, https] = receive_handoff_fds(&stream).await?;
     let lock = adopt_lock(File::from(lock), &config.paths.lock)?;
-    let control = UnixListener::from_std(rights::control(control_socket, &config.paths.control)?)?;
-    let dns = UdpSocket::from_std(rights::udp(dns, config.dns_bind)?)?;
-    let http = TcpListener::from_std(rights::tcp(http, config.http_bind)?)?;
-    let https = TcpListener::from_std(rights::tcp(https, config.https_bind)?)?;
+    let control = UnixListener::from_std(
+        rights::control(control_socket, &config.paths.control).map_err(offer_io_error)?,
+    )?;
+    let dns = UdpSocket::from_std(rights::udp(dns, config.dns_bind).map_err(offer_io_error)?)?;
+    let http = TcpListener::from_std(rights::tcp(http, config.http_bind).map_err(offer_io_error)?)?;
+    let https =
+        TcpListener::from_std(rights::tcp(https, config.https_bind).map_err(offer_io_error)?)?;
     let mut addresses = BTreeSet::from([http.local_addr()?, https.local_addr()?]);
     if addresses.len() != 2 {
-        return Err(Error::Protocol(
+        return Err(HandoffError::InvalidOffer(
             "handoff returned the same TCP endpoint twice".to_owned(),
-        ));
+        )
+        .into());
     }
     let mut aliases = Aliases::default();
     for key in keys {
-        let [fd] = rights::receive_ready(&stream).await?;
-        let socket = TcpListener::from_std(rights::tcp(fd, key.address().into())?)?;
+        let [fd] = receive_handoff_fds(&stream).await?;
+        let socket =
+            TcpListener::from_std(rights::tcp(fd, key.address().into()).map_err(offer_io_error)?)?;
         if !addresses.insert(socket.local_addr()?) {
-            return Err(rights::invalid("handoff returned a duplicate TCP endpoint").into());
+            return Err(HandoffError::InvalidOffer(
+                "handoff returned a duplicate TCP endpoint".to_owned(),
+            )
+            .into());
         }
         aliases.adopt(key, socket)?;
     }
@@ -240,6 +244,84 @@ async fn request_handoff(config: &Config, donor: Option<&str>) -> Result<Offer, 
         aliases,
         stream,
     })
+}
+
+async fn write_adopted(stream: &mut UnixStream) -> Result<(), Error> {
+    stream.write_u8(rights::ADOPTED).await.map_err(|error| {
+        if is_disconnect(&error) {
+            HandoffError::NotCommitted.into()
+        } else {
+            Error::Io(error)
+        }
+    })
+}
+
+async fn read_committed(stream: &mut UnixStream) -> Result<(), Error> {
+    let committed = match stream.read_u8().await {
+        Ok(byte) => byte == rights::COMMITTED,
+        Err(error) if is_disconnect(&error) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let eof = if committed {
+        match stream.read(&mut [0]).await {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) if is_disconnect(&error) => false,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
+    if !committed || !eof {
+        return Err(HandoffError::NotCommitted.into());
+    }
+    Ok(())
+}
+
+async fn read_adopted(stream: &mut UnixStream) -> Result<(), Error> {
+    match stream.read_u8().await {
+        Ok(byte) if byte == rights::ADOPTED => Ok(()),
+        Ok(_) => Err(HandoffError::NotAcknowledged.into()),
+        Err(error) if is_disconnect(&error) => Err(HandoffError::NotAcknowledged.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn receive_handoff_keys(stream: &mut UnixStream) -> Result<Vec<Key>, Error> {
+    match control::receive::<Vec<Key>>(stream, control::MAX_FRAME).await {
+        Ok(Some(keys)) => Ok(keys),
+        Ok(None) => Err(HandoffError::Aborted.into()),
+        Err(Error::Io(error)) if is_disconnect(&error) => Err(HandoffError::Aborted.into()),
+        Err(Error::Protocol(message)) => Err(HandoffError::InvalidOffer(message).into()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn receive_handoff_fds<const N: usize>(
+    stream: &UnixStream,
+) -> Result<[std::os::fd::OwnedFd; N], Error> {
+    rights::receive_ready(stream).await.map_err(|error| {
+        if is_disconnect(&error) {
+            HandoffError::Aborted.into()
+        } else {
+            offer_io_error(error)
+        }
+    })
+}
+
+fn offer_io_error(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::InvalidData {
+        HandoffError::InvalidOffer(error.to_string()).into()
+    } else {
+        Error::Io(error)
+    }
+}
+
+fn is_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Elected gateway host with its lock and listeners reserved.
@@ -461,9 +543,7 @@ impl Listeners {
                 for (_, socket) in aliases {
                     rights::send_ready(&stream, &[socket.as_raw_fd()]).await?;
                 }
-                if stream.read_u8().await? != rights::ADOPTED {
-                    return Err(rights::invalid("listener handoff was not acknowledged").into());
-                }
+                read_adopted(&mut stream).await?;
                 stream.write_u8(rights::COMMITTED).await?;
                 Ok::<_, Error>(())
             };
@@ -633,5 +713,289 @@ mod tests {
         assert_eq!(accepted, "connected");
         assert_eq!(attempts, 3);
         assert_eq!(start.elapsed(), RECEIVE_RETRY * 3);
+    }
+
+    #[tokio::test]
+    async fn handoff_ack_and_commit_failures_return_typed_errors() {
+        let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+        sender.write_u8(b'X').await.unwrap();
+        assert!(matches!(
+            read_adopted(&mut receiver).await,
+            Err(Error::Handoff(HandoffError::NotAcknowledged))
+        ));
+
+        let (sender, mut receiver) = UnixStream::pair().unwrap();
+        drop(sender);
+        assert!(matches!(
+            read_adopted(&mut receiver).await,
+            Err(Error::Handoff(HandoffError::NotAcknowledged))
+        ));
+
+        let (mut donor, mut successor) = UnixStream::pair().unwrap();
+        donor.write_u8(b'X').await.unwrap();
+        assert!(matches!(
+            read_committed(&mut successor).await,
+            Err(Error::Handoff(HandoffError::NotCommitted))
+        ));
+
+        let (mut donor, mut successor) = UnixStream::pair().unwrap();
+        donor.write_all(&[rights::COMMITTED, b'!']).await.unwrap();
+        assert!(matches!(
+            read_committed(&mut successor).await,
+            Err(Error::Handoff(HandoffError::NotCommitted))
+        ));
+
+        let (donor, mut successor) = UnixStream::pair().unwrap();
+        drop(donor);
+        assert!(matches!(
+            read_committed(&mut successor).await,
+            Err(Error::Handoff(HandoffError::NotCommitted))
+        ));
+    }
+
+    #[tokio::test]
+    async fn request_handoff_classifies_aborted_refused_and_invalid_offers() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+        let temp = tempfile::Builder::new()
+            .prefix("gw-handoff-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config = Config::private(temp.path().join("state"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&config.paths.state)
+            .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&config.paths.lock)
+            .unwrap();
+        let control = tokio::net::UnixListener::bind(&config.paths.control).unwrap();
+        std::fs::set_permissions(
+            &config.paths.control,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let dns = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control_std =
+            std::os::unix::net::UnixListener::bind(temp.path().join("other.sock")).unwrap();
+        let bad_lock = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Case 1: Refused
+            let (mut s, _) = control.accept().await.unwrap();
+            let _ = control::receive::<control::Hello>(&mut s, 1024)
+                .await
+                .unwrap();
+            control::send(
+                &mut s,
+                &control::Hello {
+                    version: PROTOCOL_VERSION,
+                    replace: false,
+                    state: None,
+                    identity: Some("donor".to_owned()),
+                },
+                1024,
+            )
+            .await
+            .unwrap();
+            drop(s);
+
+            // Case 2: Aborted before alias list
+            let (mut s, _) = control.accept().await.unwrap();
+            let _ = control::receive::<control::Hello>(&mut s, 1024)
+                .await
+                .unwrap();
+            control::send(
+                &mut s,
+                &control::Hello {
+                    version: PROTOCOL_VERSION,
+                    replace: true,
+                    state: None,
+                    identity: Some("donor".to_owned()),
+                },
+                1024,
+            )
+            .await
+            .unwrap();
+            drop(s);
+
+            // Case 3: Aborted mid-FD transfer
+            let (mut s, _) = control.accept().await.unwrap();
+            let _ = control::receive::<control::Hello>(&mut s, 1024)
+                .await
+                .unwrap();
+            control::send(
+                &mut s,
+                &control::Hello {
+                    version: PROTOCOL_VERSION,
+                    replace: true,
+                    state: None,
+                    identity: Some("donor".to_owned()),
+                },
+                1024,
+            )
+            .await
+            .unwrap();
+            control::send(&mut s, &Vec::<Key>::new(), 1024)
+                .await
+                .unwrap();
+            drop(s);
+
+            // Case 4: InvalidOffer (mismatched lock file)
+            let (mut s, _) = control.accept().await.unwrap();
+            let _ = control::receive::<control::Hello>(&mut s, 1024)
+                .await
+                .unwrap();
+            control::send(
+                &mut s,
+                &control::Hello {
+                    version: PROTOCOL_VERSION,
+                    replace: true,
+                    state: None,
+                    identity: Some("donor".to_owned()),
+                },
+                1024,
+            )
+            .await
+            .unwrap();
+            control::send(&mut s, &Vec::<Key>::new(), 1024)
+                .await
+                .unwrap();
+            rights::send_ready(
+                &s,
+                &[
+                    bad_lock.as_file().as_raw_fd(),
+                    control_std.as_raw_fd(),
+                    dns.as_raw_fd(),
+                    http.as_raw_fd(),
+                    http.as_raw_fd(),
+                ],
+            )
+            .await
+            .unwrap();
+            drop(s);
+
+            // Case 5: InvalidOffer (duplicate HTTP/HTTPS endpoint)
+            let (mut s, _) = control.accept().await.unwrap();
+            let _ = control::receive::<control::Hello>(&mut s, 1024)
+                .await
+                .unwrap();
+            control::send(
+                &mut s,
+                &control::Hello {
+                    version: PROTOCOL_VERSION,
+                    replace: true,
+                    state: None,
+                    identity: Some("donor".to_owned()),
+                },
+                1024,
+            )
+            .await
+            .unwrap();
+            control::send(&mut s, &Vec::<Key>::new(), 1024)
+                .await
+                .unwrap();
+            rights::send_ready(
+                &s,
+                &[
+                    lock.as_raw_fd(),
+                    control.as_raw_fd(),
+                    dns.as_raw_fd(),
+                    http.as_raw_fd(),
+                    http.as_raw_fd(),
+                ],
+            )
+            .await
+            .unwrap();
+        });
+
+        assert!(matches!(
+            request_handoff(&config, None).await,
+            Err(Error::Handoff(HandoffError::Refused {
+                host_version: PROTOCOL_VERSION
+            }))
+        ));
+        assert!(matches!(
+            request_handoff(&config, None).await,
+            Err(Error::Handoff(HandoffError::Aborted))
+        ));
+        assert!(matches!(
+            request_handoff(&config, None).await,
+            Err(Error::Handoff(HandoffError::Aborted))
+        ));
+        assert!(matches!(
+            request_handoff(&config, None).await,
+            Err(Error::Handoff(HandoffError::InvalidOffer(_)))
+        ));
+        assert!(matches!(
+            request_handoff(&config, None).await,
+            Err(Error::Handoff(HandoffError::InvalidOffer(_)))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_donor_survives_unacknowledged_handoff_and_accepts_replacement() {
+        let temp = tempfile::Builder::new()
+            .prefix("gw-unack-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut donor_config = Config::private(temp.path().join("state"));
+        donor_config.identity = "effigy".to_owned();
+        donor_config.control_shutdown = true;
+        let Election::Host(donor) = elect(donor_config.clone()).await.unwrap() else {
+            panic!("donor must elect");
+        };
+        let paths = donor_config.paths.clone();
+        let donor_task = tokio::spawn(donor.serve(std::future::pending()));
+
+        // Send a bad acknowledgement byte on the first handoff attempt so the
+        // donor hits HandoffError::NotAcknowledged and keeps serving.
+        let state = state_identity(&paths.state).unwrap();
+        let (mut stream, hello) = control::handshake(
+            &paths.control,
+            control::Hello {
+                version: PROTOCOL_VERSION,
+                replace: true,
+                state: Some(state),
+                identity: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(hello.replace);
+        let _keys = control::receive::<Vec<Key>>(&mut stream, control::MAX_FRAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let fds = rights::receive_ready::<5>(&stream).await.unwrap();
+        drop(fds);
+        stream.write_u8(b'X').await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        drop(stream);
+
+        // The donor still serves and hands off cleanly to the real successor.
+        let mut successor_config = Config::private(paths.state.clone());
+        successor_config.identity = "barge".to_owned();
+        successor_config.control_shutdown = true;
+        let Election::Host(successor) = elect_replacing(successor_config, Some("effigy"))
+            .await
+            .unwrap()
+        else {
+            panic!("successor must elect via handoff");
+        };
+        let successor_task = tokio::spawn(successor.serve(std::future::pending()));
+        donor_task.await.unwrap();
+        let mut client = Client::connect(&paths.control).await.unwrap();
+        assert_eq!(client.status().await.unwrap().identity, "barge");
+        client.stop("barge").await.unwrap();
+        successor_task.await.unwrap();
     }
 }

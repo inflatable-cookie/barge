@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use crate::host::{receive_with_retry, Scope};
 use crate::registration::Shared;
-use crate::{Config, Error, Route};
+use crate::{Config, Error, HandoffError, Route};
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum Key {
@@ -189,7 +189,9 @@ impl Aliases {
             task: None,
         };
         if self.listeners.insert(key, entry).is_some() {
-            return Err(crate::listener_handoff::invalid("duplicate TCP alias in handoff").into());
+            return Err(
+                HandoffError::InvalidOffer("duplicate TCP alias in handoff".to_owned()).into(),
+            );
         }
         Ok(())
     }

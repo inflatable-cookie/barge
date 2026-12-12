@@ -367,17 +367,22 @@ fn production_config(paths: Paths, high_ports: bool) -> Result<Config> {
 
 /// Errors from a replacing election that are worth retrying inside the agent
 /// instead of exiting 1 into a launchd KeepAlive loop. An older donor without
-/// transactional handoff (protocol < 4), a changed donor, or a state mismatch
-/// all leave the foreign host running; the agent reports clearly and backs off.
+/// transactional handoff (protocol < 4), a changed donor, a handshake refusal,
+/// or an aborted/unacknowledged/uncommitted handoff all leave a live donor
+/// running or can recover on the next attempt; invalid offers, newer hosts, and
+/// local preparation/I/O failures exit immediately.
 fn replace_retryable(error: &barge_gateway::Error) -> bool {
+    use barge_gateway::{Error as Gateway, HandoffError};
     match error {
-        barge_gateway::Error::Incompatible { .. } => true,
-        barge_gateway::Error::Protocol(message) => {
-            message.contains("donor changed")
-                || message.contains("refused listener handoff")
-                || message.contains("not committed")
-                || message.contains("not acknowledged")
-        }
+        Gateway::Incompatible { client, host } => host < client,
+        Gateway::Handoff(
+            HandoffError::DonorChanged { .. }
+            | HandoffError::Refused { .. }
+            | HandoffError::Aborted
+            | HandoffError::NotAcknowledged
+            | HandoffError::NotCommitted,
+        ) => true,
+        // InvalidOffer, newer hosts, and local preparation/I/O failures are non-retryable.
         _ => false,
     }
 }
@@ -502,10 +507,13 @@ fn io_error(error: std::io::Error) -> Error {
 }
 
 fn gateway_error(error: barge_gateway::Error) -> Error {
-    use barge_gateway::Error as Gateway;
+    use barge_gateway::{Error as Gateway, HandoffError};
     let kind = match &error {
         Gateway::Invalid(_) => ErrorKind::Usage,
-        Gateway::Conflict { .. } | Gateway::Incompatible { .. } | Gateway::Bind { .. } => {
+        Gateway::Conflict { .. }
+        | Gateway::Incompatible { .. }
+        | Gateway::Bind { .. }
+        | Gateway::Handoff(HandoffError::DonorChanged { .. } | HandoffError::Refused { .. }) => {
             ErrorKind::Refused
         }
         Gateway::NotFound(_) => ErrorKind::NotFound,
@@ -655,12 +663,63 @@ mod tests {
             message.contains("waiting"),
             "refusal says the agent waits: {message}"
         );
-        assert!(!replace_retryable(&barge_gateway::Error::Invalid(
-            "bad".to_owned()
-        )));
-        assert!(replace_retryable(&barge_gateway::Error::Protocol(
-            "gateway donor changed during replacement".to_owned()
-        )));
+    }
+
+    #[test]
+    fn replace_retryable_classifies_every_handoff_and_gateway_error() {
+        use barge_gateway::{Error as Gateway, HandoffError};
+
+        // Retryable handoff and compatibility failures.
+        for retryable in [
+            Gateway::Incompatible { client: 4, host: 3 },
+            Gateway::Handoff(HandoffError::DonorChanged {
+                expected: "effigy".to_owned(),
+                actual: Some("other".to_owned()),
+            }),
+            Gateway::Handoff(HandoffError::Refused { host_version: 4 }),
+            Gateway::Handoff(HandoffError::Aborted),
+            Gateway::Handoff(HandoffError::NotAcknowledged),
+            Gateway::Handoff(HandoffError::NotCommitted),
+        ] {
+            assert!(
+                replace_retryable(&retryable),
+                "expected retryable: {retryable:?}"
+            );
+        }
+
+        // Non-retryable handoff, newer-host, and local/control failures.
+        for non_retryable in [
+            Gateway::Incompatible { client: 4, host: 5 },
+            Gateway::Handoff(HandoffError::InvalidOffer(
+                "handoff returned a duplicate TCP endpoint".to_owned(),
+            )),
+            Gateway::Invalid("bad".to_owned()),
+            Gateway::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            Gateway::Protocol("unexpected reply type".to_owned()),
+            Gateway::Remote("failed".to_owned()),
+            Gateway::NotFound("app.test".to_owned()),
+            Gateway::Conflict {
+                name: "app.test".to_owned(),
+                reason: "held".to_owned(),
+            },
+            Gateway::Certificate {
+                name: "app.test".to_owned(),
+                reason: "untrusted".to_owned(),
+            },
+            Gateway::Bind {
+                service: "HTTP",
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 80)),
+                source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
+            },
+        ] {
+            assert!(
+                !replace_retryable(&non_retryable),
+                "expected non-retryable: {non_retryable:?}"
+            );
+        }
     }
 
     /// Hold the election lock and answer handshakes as a pre-protocol-4
@@ -888,6 +947,178 @@ mod tests {
             .await
             .expect("donor drained after handoff")
             .unwrap();
+        assert!(!paths.control.exists());
+    }
+
+    async fn send_handoff_fds(stream: &tokio::net::UnixStream, fds: &[std::os::unix::io::RawFd]) {
+        use std::os::unix::io::AsRawFd;
+
+        stream
+            .async_io(tokio::io::Interest::WRITABLE, || {
+                let mut byte = *b"D";
+                let mut iov = libc::iovec {
+                    iov_base: byte.as_mut_ptr().cast(),
+                    iov_len: 1,
+                };
+                let fds_bytes = std::mem::size_of_val(fds);
+                // SAFETY: CMSG_SPACE computes the ancillary buffer size for
+                // `fds_bytes` payload bytes with no side effects.
+                let space = unsafe { libc::CMSG_SPACE(fds_bytes.try_into().unwrap()) } as usize;
+                let mut control = vec![0u8; space];
+                // SAFETY: msghdr is zero-initialized before populating valid
+                // pointers to `iov` and `control` for the duration of sendmsg.
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = control.as_mut_ptr().cast();
+                msg.msg_controllen = space as _;
+                // SAFETY: `msg` points to the properly sized `control` buffer,
+                // and `fds` are open descriptors copied into the cmsg payload.
+                let sent = unsafe {
+                    let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                    assert!(!cmsg.is_null());
+                    (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                    (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes.try_into().unwrap()) as _;
+                    std::ptr::copy_nonoverlapping(
+                        fds.as_ptr().cast::<u8>(),
+                        libc::CMSG_DATA(cmsg),
+                        fds_bytes,
+                    );
+                    libc::sendmsg(stream.as_raw_fd(), &raw const msg, 0)
+                };
+                if sent == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_replace_retries_through_transient_handoff_failure_and_succeeds() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::Builder::new()
+            .prefix("gw-retry-handoff-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::new(temp.path().join("host"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&paths.state)
+            .unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&paths.lock)
+            .unwrap();
+        // SAFETY: flock takes this test's open lock descriptor with LOCK_EX.
+        let held = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+        assert_eq!(held, 0);
+        let control = tokio::net::UnixListener::bind(&paths.control).unwrap();
+        std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let dns = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let https = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let donor = tokio::spawn(async move {
+            async fn read_frame(stream: &mut tokio::net::UnixStream) -> serde_json::Value {
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).await.unwrap();
+                let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+                stream.read_exact(&mut buf).await.unwrap();
+                serde_json::from_slice(&buf).unwrap()
+            }
+            async fn write_frame(stream: &mut tokio::net::UnixStream, value: serde_json::Value) {
+                let bytes = serde_json::to_vec(&value).unwrap();
+                stream
+                    .write_all(&(bytes.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+
+            let mut attempt = 0;
+            while attempt < 2 {
+                let (mut stream, _) = control.accept().await.unwrap();
+                let hello = read_frame(&mut stream).await;
+                if !hello["replace"].as_bool().unwrap_or(false) {
+                    write_frame(
+                        &mut stream,
+                        serde_json::json!({
+                            "version": barge_gateway::PROTOCOL_VERSION,
+                            "identity": "effigy"
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                attempt += 1;
+                write_frame(
+                    &mut stream,
+                    serde_json::json!({
+                        "version": barge_gateway::PROTOCOL_VERSION,
+                        "replace": true,
+                        "identity": "effigy"
+                    }),
+                )
+                .await;
+                write_frame(&mut stream, serde_json::json!([])).await;
+                send_handoff_fds(
+                    &stream,
+                    &[
+                        lock.as_raw_fd(),
+                        control.as_raw_fd(),
+                        dns.as_raw_fd(),
+                        http.as_raw_fd(),
+                        https.as_raw_fd(),
+                    ],
+                )
+                .await;
+                assert_eq!(stream.read_u8().await.unwrap(), b'A');
+                // Refuse to commit on attempt 1 so `--replace` hits
+                // HandoffError::NotCommitted, backs off, and commits on attempt 2.
+                let reply = if attempt == 1 { b'N' } else { b'C' };
+                stream.write_u8(reply).await.unwrap();
+            }
+        });
+
+        let successor = fixture_command(&paths, "start", &["--replace"], false, std::io::sink());
+        let commands = async {
+            let status = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(mut client) = Client::connect(&paths.control).await {
+                        if let Ok(status) = client.status().await {
+                            if status.identity == IDENTITY {
+                                return status;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("barge retried through transient handoff failure and took over");
+            assert_eq!(status.identity, IDENTITY);
+            let mut stopped = Vec::new();
+            fixture_command(&paths, "stop", &[], true, &mut stopped).await?;
+            Ok::<_, crate::Error>(())
+        };
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(successor, commands)
+        })
+        .await
+        .expect("retryable handoff takeover finished")
+        .unwrap();
+        donor.await.unwrap();
         assert!(!paths.control.exists());
     }
 

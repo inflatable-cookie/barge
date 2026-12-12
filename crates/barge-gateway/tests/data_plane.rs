@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use barge_gateway::{Certificate, CertificateIssuer, Error, Owner, Route, Status, TcpAlias};
+use barge_gateway::{
+    Certificate, CertificateIssuer, Error, HandoffError, Owner, Route, Status, TcpAlias,
+};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::{rdata::A, Name, RData, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -942,7 +944,11 @@ async fn replacing_refuses_a_donor_that_changed_after_the_precheck() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, Error::Protocol(ref message) if message.contains("donor changed")),
+        matches!(
+            error,
+            Error::Handoff(HandoffError::DonorChanged { ref expected, ref actual })
+                if expected == "old" && actual.as_deref() == Some("new")
+        ),
         "unexpected error: {error:?}"
     );
     // The new donor keeps serving; nothing was displaced.
