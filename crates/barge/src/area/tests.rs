@@ -903,7 +903,10 @@ fn eviction_retries_a_transient_lock_probe_but_respects_a_holder() {
     let lock_path = hold_lock_path(root.path.parent().unwrap(), &root.id);
     let probe = crate::os::open_lock(&lock_path, "cannot open test lock").unwrap();
     assert!(crate::os::flock(&probe, Mode::Exclusive, false).unwrap());
-    let probe = Rc::new(RefCell::new(Some(probe)));
+    // A LockHold, so the hook's drop below unlocks explicitly: a forked
+    // child's copy of a raw descriptor would otherwise keep the probe lock
+    // held past the drop and refuse the retrying eviction.
+    let probe = Rc::new(RefCell::new(Some(crate::os::LockHold::new(probe))));
     let release = probe.clone();
     EVICT_PROBE_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
