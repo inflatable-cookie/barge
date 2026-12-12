@@ -154,7 +154,7 @@ status overview; the existing machine-list array keeps its established shape.
 | --- | --- | --- |
 | `barge.status/1` | `volumes: [volume-status], usage: overview-usage, housekeeping: housekeeping-status, scratch_defaults: scratch-defaults?, skill_state: string?, machines: overview-machines, work: overview-work, network: overview-network` | status |
 | `barge.usage/1` | `breakdown: [cached-volume-usage]` | usage |
-| `barge.version/1` | `version: string` | --version |
+| `barge.version/1` | `version: string, commit: string` | --version |
 | `barge.volume-registered/1` | `volume: volume-spec`, `state: volume-state`, `root_path?: string` (RAM only) | volume add, volume add-ram |
 | `barge.volume-removed/1` | `volume_name: string`, `ejected: bool`, `forgotten_areas: [string]` | volume remove |
 | `barge.volume-ejected/1` | `volume_name: string` | volume eject |

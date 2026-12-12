@@ -91,13 +91,17 @@ fn run(arguments: &[String], json: bool) -> Result<ExitCode> {
         }
         [flag] if flag == "--version" => {
             let version = env!("CARGO_PKG_VERSION");
+            let commit = env!("BARGE_BUILD_COMMIT");
             if json {
                 output::document(
                     "barge.version/1",
-                    vec![("version", serde_json::json!(version))],
+                    vec![
+                        ("version", serde_json::json!(version)),
+                        ("commit", serde_json::json!(commit)),
+                    ],
                 )?;
             } else {
-                println!("barge {version}");
+                println!("barge {version} ({commit})");
             }
             return Ok(ExitCode::SUCCESS);
         }

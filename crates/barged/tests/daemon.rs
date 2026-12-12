@@ -444,6 +444,24 @@ impl Drop for Harness {
 }
 
 #[test]
+fn version_names_the_build_commit_without_a_config() {
+    // `--version` runs before any config load, so a missing default config
+    // cannot refuse it and the daemon never starts.
+    let output = Command::new(env!("CARGO_BIN_EXE_barged"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim();
+    let prefix = concat!("barged ", env!("CARGO_PKG_VERSION"), " (");
+    assert!(
+        text.starts_with(prefix) && text.ends_with(')') && text.len() > prefix.len() + 1,
+        "{text}"
+    );
+}
+
+#[test]
 fn the_state_endpoint_reports_awake_machine_id_mac_broadcast_and_pending() {
     let harness = Harness::new();
     let state = harness.state();

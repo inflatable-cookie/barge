@@ -1,0 +1,1 @@
+Remove the dead checkout lease-record guard from the `barge-containers` environment store, run the packaging check in CI (systemd units, plists, and the polkit rule's JS syntax), and make `barge --version` and `barged --version` name the commit they were built from (`-dirty` or `unknown` when it is not known).

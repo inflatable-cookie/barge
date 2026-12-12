@@ -141,4 +141,8 @@ terminating signal.
 On 2026-12-12, Tom asked Effigy about the checkout lease-record API,
 `Compose::stop_managed` and `transport::LeasedResource`; Effigy declined all
 three, so Barge removed them. Existing checkout lease record files are left in
-place. The environment store still guards against collisions with those files.
+place. The environment store no longer guards against collisions with those
+files: a `.barge-lease-records` sidecar is ignored, and a legacy lease value at
+an environment record path is handled like any other corrupt record when read
+and replaced when a new record is published. Symlink, ownership and permission
+refusals still apply.

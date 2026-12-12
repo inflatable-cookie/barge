@@ -45,6 +45,7 @@ const DEFAULT_CONFIG: &str = "/etc/barged/config.json";
 const USAGE: &str = "\
 usage:
   barged [--config PATH]
+  barged --version
   barged presence --output PATH
   barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]
   barged clients list [--config PATH]
@@ -76,6 +77,14 @@ fn run(arguments: &[String]) -> Result<()> {
         Some("clients") => return run_clients(&arguments[1..]),
         Some("--help" | "-h") => {
             println!("{USAGE}\n\ndefault config: {DEFAULT_CONFIG}");
+            return Ok(());
+        }
+        Some("--version") => {
+            println!(
+                "barged {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("BARGE_BUILD_COMMIT")
+            );
             return Ok(());
         }
         _ => {}

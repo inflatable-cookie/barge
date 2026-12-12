@@ -16,10 +16,6 @@ use rustix::io::Errno;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-const LEASE_SIDECAR_DIR: &str = ".barge-lease-records";
-const LEASE_CLEAR_DIR: &str = ".cleared";
-const LEASE_CLEAR_MARKER: &[u8] = b"cleared\n";
-
 /// Create a record directory and verify its final component's owner and mode.
 /// Ancestor directories remain under the caller's custody.
 pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -61,47 +57,6 @@ pub fn remove(path: &Path) -> io::Result<()> {
         dir.remove(name)?;
     }
     Ok(())
-}
-
-const MAX_LEASE_RECORD_BYTES: usize = 256 * 1024;
-
-/// Whether a lease sidecar or a legacy lease value occupies an environment
-/// record slot. The caller uses this only for admission; record reads still
-/// decode the record path and preserve corruption errors.
-pub(crate) fn environment_record_has_lease(record_dir: &Path, project: &str) -> io::Result<bool> {
-    let name = format!("{project}.json");
-    let sidecar_dir_path = record_dir.join(LEASE_SIDECAR_DIR);
-    if let Some(directory) = Directory::open_optional(&sidecar_dir_path)? {
-        if let Some(bytes) = directory.read(OsStr::new(&name), MAX_LEASE_RECORD_BYTES)? {
-            if !is_lease_id_record(&bytes) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid lease ID in sidecar record",
-                ));
-            }
-            return Ok(true);
-        }
-        let clear_dir_path = sidecar_dir_path.join(LEASE_CLEAR_DIR);
-        if let Some(clear_dir) = Directory::open_optional(&clear_dir_path)? {
-            if let Some(bytes) = clear_dir.read(OsStr::new(&name), 32)? {
-                if bytes != LEASE_CLEAR_MARKER {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid lease clear marker",
-                    ));
-                }
-                return Ok(false);
-            }
-        }
-    }
-    match read(
-        &record_dir.join(format!("{project}.json")),
-        MAX_LEASE_RECORD_BYTES,
-    )? {
-        Some(bytes) if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() => Ok(false),
-        Some(bytes) => Ok(is_lease_id_record(&bytes)),
-        None => Ok(false),
-    }
 }
 
 pub(super) fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -281,17 +236,6 @@ fn check_owned_directory(stat: &fs::Stat) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Whether bytes encode a lease ID, after the same trimming used by lease APIs.
-pub(crate) fn is_lease_id_record(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| {
-        let id = text.trim();
-        !id.is_empty()
-            && id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    })
 }
 
 fn check_owned_file(stat: &fs::Stat) -> io::Result<()> {

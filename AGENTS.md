@@ -81,7 +81,9 @@ to `main`, mirroring these gates with the underlying tools directly (since
 workspace compile, and tests on `ubuntu-latest` and `macos-latest` using the
 `rust-toolchain.toml` channel; the container relay rebuild with checksummed Zig
 0.17.1 on `ubuntu-latest`; library MSRV on Rust `1.97.1`; `cargo deny check
-advisories` and `cargo machete`; all Bun renderer checks and tests; and the
+advisories` and `cargo machete`; all Bun renderer checks and tests; the
+packaging check on `ubuntu-latest` (systemd units) and `macos-latest`
+(plists), with the polkit rule's JS syntax checked on both; and the
 changelog and `git diff --check` docs checks (Northstar link checking stays
 local in `effigy docs:check`). See the
 [quality contract](docs/knowledge/contracts/quality.md#ci).
