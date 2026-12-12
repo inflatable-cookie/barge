@@ -93,6 +93,32 @@ jobs:
           export TEMP="$scratch"
           cargo test --workspace --all-targets --locked
 
+  containers-relay:
+    name: Container environment relay
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download pinned Zig 0.17.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.17.1
+          archive="zig-x86_64-linux-${version}.tar.xz"
+          expected_sha256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          curl --fail --location --silent --show-error \
+            "https://ziglang.org/download/${version}/${archive}" \
+            --output "${RUNNER_TEMP}/${archive}"
+          echo "${expected_sha256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check
+          tar -xJf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/zig-x86_64-linux-${version}" >> "$GITHUB_PATH"
+
+      # Mirrors `effigy containers:relay-check`.
+      - name: Rebuild and compare environment relay ELFs
+        run: python3 scripts/check-env-relay.py
+
   msrv:
     name: MSRV (1.97.1)
     runs-on: ubuntu-latest

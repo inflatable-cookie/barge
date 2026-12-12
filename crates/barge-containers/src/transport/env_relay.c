@@ -9,6 +9,9 @@
  *       -o "env_relay-$arch.elf" env_relay.c
  *   done
  *
+ * `effigy containers:relay-check` runs this recipe into a temporary directory
+ * and compares both outputs byte-for-byte with the committed artifacts.
+ *
  * Stdin starts with a little-endian 64-bit byte count, then NUL-separated
  * KEY=VALUE entries. Leave the rest of stdin untouched for the workload.
  */
