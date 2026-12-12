@@ -7,7 +7,7 @@ use super::{
 use crate::colima::Colima;
 use crate::compose::{Compose, ComposeSpec, PsScope};
 use crate::Nerdctl;
-use barge::Barge;
+use barge::{Barge, Error};
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ const STOP_GRACE_SECS: u32 = 10;
 
 /// Colima-backed container runtime used by the host to coordinate
 /// stack teardown before returning an ended container lease.
+/// This runtime does not inventory orphan containers and cannot run full sweeps.
 #[derive(Debug, Default)]
 pub struct ColimaLeaseRuntime;
 
@@ -139,78 +140,105 @@ pub fn release_container_with_runtime(
     runtime: &dyn LeaseRuntime,
     lock_dir: &Path,
     id: &str,
-) -> Result<(), String> {
-    let initial = account
-        .container_status()
-        .map_err(|error| error.to_string())?;
+) -> barge::Result<()> {
+    // Match the storage API's lease ID contract before reporting a missing ID.
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(Error::usage(format!("invalid container lease ID {id:?}")));
+    }
+    let initial = account.container_status()?;
     let Some(found) = initial.into_iter().find(|entry| entry.id == id) else {
-        return Err(format!("Container lease {id} was not found"));
+        return Err(Error::not_found(format!(
+            "Container lease {id} was not found"
+        )));
     };
     if found.ended.is_none() {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
-        ));
+        )));
     }
 
     let _lock = acquire_profile_sweep_lock(lock_dir, &found.profile, SweepLockMode::Blocking)
-        .map_err(|error| error.to_string())?;
+        .map_err(lock_error)?;
 
     // Re-read under the profile sweep lock so a concurrent sweeper's cleanup
     // or a returning consumer's lease renewal is observed before tearing down.
-    let current = account
-        .container_status()
-        .map_err(|error| error.to_string())?;
+    let current = account.container_status()?;
     let Some(lease) = current.iter().find(|entry| entry.id == id).cloned() else {
         if current
             .iter()
             .any(|entry| entry.profile == found.profile && entry.project == found.project)
         {
-            return Err(format!(
+            return Err(Error::refused(format!(
                 "Container lease {id} was renewed by its owner and is now active"
-            ));
+            )));
         }
-        return Ok(());
+        return Err(Error::not_found(format!(
+            "Container lease {id} was not found"
+        )));
     };
     let Some(ending) = lease.ended else {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
-        ));
+        )));
     };
 
-    let running = runtime
-        .running_profiles()
-        .map_err(|error| format!("Could not check running container profiles: {error}"))?;
+    let running = runtime.running_profiles().map_err(|error| {
+        Error::refused(format!(
+            "Could not check running container profiles: {error}"
+        ))
+    })?;
     if !running.iter().any(|profile| profile == &lease.profile) {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "Cannot release container lease {id}: profile {} is not running, so its stack cannot be verified or torn down",
             lease.profile
-        ));
+        )));
     }
 
     let outcome = runtime
         .teardown_project(&lease.profile, &lease.project, ending.remove_volumes)
         .map_err(|error| {
-            format!(
+            Error::refused(format!(
                 "Could not tear down stack {} / {} (reservation kept): {error}",
                 lease.profile, lease.project
-            )
+            ))
         })?;
     if !outcome.is_ok() {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "Could not tear down stack {} / {} (reservation kept): {}",
             lease.profile,
             lease.project,
             outcome.failure_summary()
-        ));
+        )));
     }
 
-    account
-        .container_return(id)
-        .map_err(|error| error.to_string())
+    account.container_return(id)
 }
 
 /// Release an ended container lease using the host Colima runtime.
-pub fn release_container(account: &Barge, id: &str) -> Result<(), String> {
+pub fn release_container(account: &Barge, id: &str) -> barge::Result<()> {
     let lock_dir = default_sweep_lock_dir(account.state_dir());
     release_container_with_runtime(account, &ColimaLeaseRuntime, &lock_dir, id)
+}
+
+fn lock_error(error: LeaseError) -> Error {
+    match error {
+        LeaseError::Barge(error) => error,
+        LeaseError::Io {
+            operation,
+            path: Some(path),
+            source,
+        } => Error::io(operation, &path, &source),
+        LeaseError::Io {
+            operation,
+            path: None,
+            source,
+        } => Error::io_message(format!("{operation}: {source}")),
+        other => Error::refused(other.to_string()),
+    }
 }

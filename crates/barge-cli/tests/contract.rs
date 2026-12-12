@@ -852,7 +852,7 @@ fn run_log_rejects_bad_references_as_usage() {
 }
 
 #[test]
-fn documented_success_documents_match_command_output_or_portable_fixture() {
+fn every_documented_success_document_matches_its_commands_output() {
     let fixture = fixture();
     let contract = Contract::load();
 
@@ -1232,8 +1232,8 @@ fn documented_success_documents_match_command_output_or_portable_fixture() {
     check_run_output_document();
     check_service_forward_document();
 
-    // The other direction: a documented schema absent from these checks would
-    // let a stale row pass unnoticed. Container release needs a live runtime.
+    // The other direction: a documented schema no command produced would let a
+    // stale row pass unnoticed.
     let unseen = support::contract().unseen();
     assert!(unseen.is_empty(), "no command produced {unseen:?}");
 }
@@ -1358,9 +1358,21 @@ fn check_container_documents(fixture: &Fixture) {
             1
         );
     }
-    // The unchanged success envelope is checked here; release behavior is
-    // exercised with a fake runtime in the app's shared-library tests.
-    support::contract().check(&json!({"schema": "barge.container-return/1", "data": {"id": id}}));
+    // Simulate an already returned lease; both spellings are idempotent and
+    // produce the same documented success envelope without a runtime.
+    barge.container_return(&id).unwrap();
+    let returned = parse_document(&fixture.json(&["container", "release", &id]));
+    assert_eq!(returned["data"]["id"], id);
+    assert_eq!(
+        parse_document(&fixture.json(&["container", "release", &id])),
+        returned
+    );
+    assert_eq!(
+        parse_document(&fixture.json(&["container", "return", &id])),
+        returned
+    );
+    let invalid = fixture.json(&["container", "release", "../bad"]);
+    assert_eq!(invalid.status.code(), Some(2));
 }
 
 #[test]

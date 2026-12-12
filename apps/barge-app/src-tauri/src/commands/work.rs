@@ -99,7 +99,7 @@ pub async fn work_service_renew(machine: String, id: String) -> Result<(), Strin
 pub async fn work_container_release(id: String) -> Result<(), String> {
     super::blocking(move || {
         let account = barge::Barge::open().map_err(|error| error.to_string())?;
-        release_container(&account, &id)
+        release_container(&account, &id).map_err(|error| error.to_string())
     })
     .await
 }
@@ -452,7 +452,10 @@ mod tests {
         };
         let refusal = release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id)
             .unwrap_err();
-        assert!(refusal.contains("still running"), "unexpected: {refusal}");
+        assert!(
+            refusal.message().contains("still running"),
+            "unexpected: {refusal}"
+        );
         assert!(runtime_ok.calls.lock().unwrap().is_empty());
         assert_eq!(account.container_status().unwrap().len(), 1);
 
@@ -471,7 +474,7 @@ mod tests {
             release_container_with_runtime(&account, &runtime_stopped, &lock_dir, &lease_id)
                 .unwrap_err();
         assert!(
-            stopped_err.contains("not running"),
+            stopped_err.message().contains("not running"),
             "unexpected: {stopped_err}"
         );
         assert!(runtime_stopped.calls.lock().unwrap().is_empty());
@@ -486,7 +489,7 @@ mod tests {
         let partial_err =
             release_container_with_runtime(&account, &runtime_partial, &lock_dir, &lease_id)
                 .unwrap_err();
-        assert!(partial_err.contains("container still running"));
+        assert!(partial_err.message().contains("container still running"));
         assert_eq!(
             *runtime_partial.calls.lock().unwrap(),
             vec![("colima".into(), "effigy".into(), false)]
@@ -501,7 +504,7 @@ mod tests {
         };
         let err = release_container_with_runtime(&account, &runtime_err, &lock_dir, &lease_id)
             .unwrap_err();
-        assert!(err.contains("nerdctl timed out"));
+        assert!(err.message().contains("nerdctl timed out"));
         assert_eq!(account.container_status().unwrap().len(), 1);
 
         // 5. Clean teardown removes the stack with remove_volumes = false and returns the lease.
@@ -759,7 +762,7 @@ mod tests {
         let err =
             release_container_with_runtime(&account, &stale_release_runtime, &lock_dir, &stale_id)
                 .unwrap_err();
-        assert!(err.contains("was not found") || err.contains("renewed"));
+        assert!(err.message().contains("was not found") || err.message().contains("renewed"));
         assert_eq!(
             *stale_release_runtime.teardowns.lock().unwrap(),
             0,
@@ -877,7 +880,7 @@ mod tests {
         // Attempt 1: container is removed, volume removal fails -> reservation retained.
         let err =
             release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
-        assert!(err.contains("volume busy on first attempt"));
+        assert!(err.message().contains("volume busy on first attempt"));
         assert!(runtime.containers.lock().unwrap().is_empty());
         assert_eq!(runtime.volumes.lock().unwrap().len(), 1);
         assert_eq!(account.container_status().unwrap().len(), 1);
@@ -1015,7 +1018,7 @@ esac
         std::fs::write(engine_root.join("inspect-mode"), "fail").unwrap();
         let err =
             release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
-        assert!(!err.is_empty());
+        assert!(!err.message().is_empty());
         assert!(!engine_root.join("volume-removed").exists());
         assert_eq!(account.container_status().unwrap().len(), 1);
 
@@ -1023,7 +1026,7 @@ esac
         std::fs::write(engine_root.join("inspect-mode"), "malformed").unwrap();
         let err =
             release_container_with_runtime(&account, &runtime, &lock_dir, &lease_id).unwrap_err();
-        assert!(!err.is_empty());
+        assert!(!err.message().is_empty());
         assert!(!engine_root.join("volume-removed").exists());
         assert_eq!(account.container_status().unwrap().len(), 1);
 

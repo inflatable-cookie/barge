@@ -215,6 +215,40 @@ fn worker_request(
 }
 
 #[test]
+fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 1)]);
+    let checkout = fixture._temp.path().join("repo");
+    fs::create_dir_all(&checkout).unwrap();
+    let request = worker_request("dev", "project", &checkout, true);
+    let ContainerLeaseOutcome::Leased(lease) = fixture.barge.container_lease(&request).unwrap()
+    else {
+        panic!("expected lease");
+    };
+    let id = lease.id().to_owned();
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let release = || release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id);
+    assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    drop(lease);
+    runtime.set_teardown_result("dev", "project", Err("teardown failed".into()));
+    assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+    runtime.set_teardown_result("dev", "project", Ok(TeardownOutcome::ok(1)));
+    release().unwrap();
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+    assert_eq!(release().unwrap_err().kind(), ErrorKind::NotFound);
+    assert_eq!(runtime.teardown_calls().len(), 2);
+    assert!(!runtime.teardown_calls()[1].remove_volumes);
+    assert_eq!(
+        release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, "../bad")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Usage
+    );
+}
+
+#[test]
 fn not_managed_passes_through_when_profiles_missing_or_profile_undeclared() {
     let fixture = BargeFixture::new();
     let runtime = FakeLeaseRuntime::new(&["dev"]);
