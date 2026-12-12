@@ -1,1 +1,1 @@
-Fix flaky hold tests and lock probes whose raw flocks could outlive their drop through a forked sibling test child, and run every crate's tests in CI and `rust:test` with `--no-fail-fast` so one failure no longer hides the rest.
+Fix flaky hold tests, lock probes, and root-hold release whose flocks could outlive their drop through a forked sibling test child, and run every crate's tests in CI and `rust:test` with `--no-fail-fast` so one failure no longer hides the rest.
