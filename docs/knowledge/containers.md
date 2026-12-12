@@ -113,8 +113,13 @@ barge container status [--json]
 barge container release <id> [--json]
 ```
 
-Stop the stack before releasing its reservation. See the
-[JSON contract](contracts/consumption.md#success-documents).
+Release requires an ended lease and a running Colima profile. Under the profile
+sweep lock, Barge tears down the recorded Compose project, removes its volumes
+when the lease policy requests it, verifies removal, and only then returns the
+reservation. Failures keep the reservation. Repeating the CLI release of a
+missing lease succeeds; the app reports a missing lease as stale. Both use the
+same library path.
+See the [JSON contract](contracts/consumption.md#success-documents).
 
 ## Colima VirtioFS release
 

@@ -1336,14 +1336,43 @@ fn check_container_documents(fixture: &Fixture) {
     );
     assert_eq!(ended["data"]["leases"][0]["ended"]["remove_volumes"], false);
 
+    // A real success needs a running Colima profile, which this portable
+    // fixture cannot create. Both spellings must refuse and retain the lease.
+    for verb in ["release", "return"] {
+        let output = fixture
+            .barge(&["--json", "container", verb, &id])
+            .env("PATH", &fixture.home)
+            .env("COLIMA_HOME", &fixture.home)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+        assert_eq!(error["schema"], "barge.error/1");
+        assert_eq!(error["error"]["kind"], "refused");
+        assert_eq!(
+            parse_document(&fixture.json(&["container", "status"]))["data"]["leases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // Simulate an already returned lease; both spellings are idempotent and
+    // produce the same documented success envelope without a runtime.
+    barge.container_return(&id).unwrap();
     let returned = parse_document(&fixture.json(&["container", "release", &id]));
     assert_eq!(returned["data"]["id"], id);
+    assert_eq!(
+        parse_document(&fixture.json(&["container", "release", &id])),
+        returned
+    );
     assert_eq!(
         parse_document(&fixture.json(&["container", "return", &id])),
         returned
     );
-    let empty = parse_document(&fixture.json(&["container", "status"]));
-    assert_eq!(empty["data"]["leases"], json!([]));
+    let invalid = fixture.json(&["container", "release", "../bad"]);
+    assert_eq!(invalid.status.code(), Some(2));
 }
 
 #[test]

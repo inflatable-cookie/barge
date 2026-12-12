@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     commands::{
@@ -188,17 +188,31 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
 
     let summary_app = app.clone();
     let summary_shared = shared.clone();
-    std::thread::spawn(move || loop {
-        let storage = read_storage();
-        let work = read_work(&summary_app);
-        let (network, install_issue) = read_network();
-        if let Ok(mut state) = summary_shared.lock() {
-            state.storage = storage;
-            state.work = work;
-            state.network = network;
-            state.install_issue = install_issue;
+    std::thread::spawn(move || {
+        let mut work_poll = WorkPoll::default();
+        loop {
+            let storage = read_storage();
+            let visible = summary_app
+                .get_webview_window("main")
+                .is_some_and(|window| window.is_visible().unwrap_or(false));
+            let work = if work_poll.due(visible, Instant::now()) {
+                let work = read_work(&summary_app);
+                work_poll.record(Instant::now());
+                Some(work)
+            } else {
+                None
+            };
+            let (network, install_issue) = read_network();
+            if let Ok(mut state) = summary_shared.lock() {
+                state.storage = storage;
+                if let Some(work) = work {
+                    state.work = work;
+                }
+                state.network = network;
+                state.install_issue = install_issue;
+            }
+            std::thread::sleep(Duration::from_secs(refresh_interval(&summary_app)));
         }
-        std::thread::sleep(Duration::from_secs(refresh_interval(&summary_app)));
     });
 
     let poll_app = app.clone();
@@ -247,6 +261,26 @@ pub fn start(app: &AppHandle, icon: tauri::image::Image<'static>) -> tauri::Resu
         }
     });
     Ok(())
+}
+
+// The menu still shows Work counts while the window is closed. Keep them
+// reasonably fresh without querying every daemon on each summary interval.
+#[derive(Default)]
+struct WorkPoll {
+    last: Option<Instant>,
+}
+
+impl WorkPoll {
+    fn due(&self, visible: bool, now: Instant) -> bool {
+        visible
+            || self
+                .last
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(300))
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
 }
 
 fn read_storage() -> Storage {
@@ -479,15 +513,28 @@ fn confirm(name: &str, operation: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_text, run_idle_stops, MachinePoll};
+    use super::{error_text, run_idle_stops, MachinePoll, WorkPoll};
     use crate::machines::{Observations, Poll};
     use barge_machine::{Machine, PowerState, State};
     use std::cell::Cell;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
 
     const T0: u64 = 1_000_000;
+
+    #[test]
+    fn work_poll_slows_when_window_closed_and_resumes_when_open() {
+        let mut poll = WorkPoll::default();
+        let start = Instant::now();
+        assert!(poll.due(false, start));
+        poll.record(start);
+        assert!(!poll.due(false, start + Duration::from_secs(299)));
+        assert!(poll.due(false, start + Duration::from_secs(300)));
+        assert!(poll.due(true, start + Duration::from_secs(1)));
+        poll.record(start + Duration::from_secs(1));
+        assert!(!poll.due(false, start + Duration::from_secs(300)));
+    }
 
     #[test]
     fn requests_during_a_poll_share_the_next_cycle() {

@@ -1,7 +1,7 @@
 //! CLI inspection and explicit release for container reservations.
 
 use barge::container::{ContainerClass, ContainerEndReason, ContainerOwner};
-use barge::{Barge, Error, Result};
+use barge::{Barge, Error, ErrorKind, Result};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, Options};
@@ -51,7 +51,11 @@ fn status(arguments: &[String], json: bool) -> Result<()> {
 
 fn release(arguments: &[String], json: bool) -> Result<()> {
     let id = Options::parse(arguments, &[], &[])?.single("container release", "id")?;
-    Barge::open()?.container_return(&id)?;
+    if let Err(error) = barge_containers::leases::release_container(&Barge::open()?, &id) {
+        if error.kind() != ErrorKind::NotFound {
+            return Err(error);
+        }
+    }
     if json {
         document("barge.container-return/1", vec![("id", json!(id))])
     } else {

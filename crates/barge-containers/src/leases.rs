@@ -9,6 +9,7 @@
 
 mod acquire;
 mod lock;
+mod release;
 mod runtime;
 mod sweep;
 
@@ -37,6 +38,9 @@ pub use lock::{
 };
 /// Label identifying the Barge lease that owns a container.
 pub const BARGE_LEASE_LABEL: &str = "barge.lease";
+pub use release::{
+    release_container, release_container_with_runtime, teardown_compose_project, ColimaLeaseRuntime,
+};
 pub use runtime::{LeaseRuntime, ObservedContainer, TeardownFailure, TeardownOutcome};
 pub use sweep::{
     end_reason_label, is_checkout_confirmed_gone, sweep_all_running_profiles,

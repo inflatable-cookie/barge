@@ -311,9 +311,10 @@ placeholder:
 - **Container leases:** active reservations by project and profile. Detail
   holds class and owner. Ended records go in History, where ended container
   leases offer **Release** (confirmed). Release coordinates under the
-  profile's sweep lock, tears down the ended stack through `barge-containers`
-  following the lease's recorded `remove_volumes` policy, and returns the
-  reservation only when teardown succeeds; active leases, stopped profiles, and
+  profile's sweep lock and tears down the ended stack through the same
+  `barge-containers` API as `barge container release`. It follows the lease's
+  recorded `remove_volumes` policy and returns the reservation only when
+  teardown succeeds; active leases, stopped profiles, and
   failed teardowns keep the reservation intact.
 
 ### Network
@@ -393,6 +394,8 @@ Tauri Rust host (apps/barge-app/src-tauri)
     updates. A poll with the same stored fields leaves `machines.json` alone;
   - the menu's local storage summary refreshes at the refresh interval; the
     Storage view reads on open and on Refresh;
+  - the menu Work summary refreshes at the refresh interval while the window
+    is visible, and at most once every five minutes while it is closed;
   - survey sizes and doctor's binding checks run on request, never in the
     background. Opening the Storage view runs doctor. The menu shows the issue
     count from the last doctor result and nothing else about doctor; it has no
