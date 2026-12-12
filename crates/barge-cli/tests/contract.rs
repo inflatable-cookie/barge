@@ -852,7 +852,7 @@ fn run_log_rejects_bad_references_as_usage() {
 }
 
 #[test]
-fn every_documented_success_document_matches_its_commands_output() {
+fn documented_success_documents_match_command_output_or_portable_fixture() {
     let fixture = fixture();
     let contract = Contract::load();
 
@@ -1232,8 +1232,8 @@ fn every_documented_success_document_matches_its_commands_output() {
     check_run_output_document();
     check_service_forward_document();
 
-    // The other direction: a documented schema no command produced would let a
-    // stale row pass unnoticed.
+    // The other direction: a documented schema absent from these checks would
+    // let a stale row pass unnoticed. Container release needs a live runtime.
     let unseen = support::contract().unseen();
     assert!(unseen.is_empty(), "no command produced {unseen:?}");
 }
@@ -1336,14 +1336,31 @@ fn check_container_documents(fixture: &Fixture) {
     );
     assert_eq!(ended["data"]["leases"][0]["ended"]["remove_volumes"], false);
 
-    let returned = parse_document(&fixture.json(&["container", "release", &id]));
-    assert_eq!(returned["data"]["id"], id);
-    assert_eq!(
-        parse_document(&fixture.json(&["container", "return", &id])),
-        returned
-    );
-    let empty = parse_document(&fixture.json(&["container", "status"]));
-    assert_eq!(empty["data"]["leases"], json!([]));
+    // A real success needs a running Colima profile, which this portable
+    // fixture cannot create. Both spellings must refuse and retain the lease.
+    for verb in ["release", "return"] {
+        let output = fixture
+            .barge(&["--json", "container", verb, &id])
+            .env("PATH", &fixture.home)
+            .env("COLIMA_HOME", &fixture.home)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+        assert_eq!(error["schema"], "barge.error/1");
+        assert_eq!(error["error"]["kind"], "refused");
+        assert_eq!(
+            parse_document(&fixture.json(&["container", "status"]))["data"]["leases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // The unchanged success envelope is checked here; release behavior is
+    // exercised with a fake runtime in the app's shared-library tests.
+    support::contract().check(&json!({"schema": "barge.container-return/1", "data": {"id": id}}));
 }
 
 #[test]
