@@ -387,6 +387,27 @@ impl Harness {
     }
 }
 
+fn signed_allow(
+    addr: SocketAddr,
+    client_id: &str,
+    key: &[u8],
+    clock: &FakeClock,
+    body: &str,
+) -> (u16, String) {
+    let timestamp = (clock.now() / 1000).to_string();
+    let nonce = auth::hex(&auth::random(16).unwrap());
+    let sig = auth::sign(
+        key,
+        "POST",
+        "/v1/presence/allow",
+        &timestamp,
+        &nonce,
+        body.as_bytes(),
+    )
+    .unwrap();
+    raw_at(addr, &format!("POST /v1/presence/allow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nx-barge-client-id: {client_id}\r\nx-barge-timestamp: {timestamp}\r\nx-barge-nonce: {nonce}\r\nx-barge-signature: {sig}\r\n\r\n{body}", body.len()))
+}
+
 /// One raw request to `address`, answered as (status, body).
 fn raw_at(address: SocketAddr, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(address).unwrap();
@@ -934,6 +955,8 @@ fn check_lan_pairing(harness: &mut Harness) {
         .is_err());
     assert!(harness.client.presence_allow(60).is_err());
     assert!(harness.client.presence_auto().is_err());
+    local.presence_allow(60).unwrap();
+    local.presence_auto().unwrap();
     client1.presence_allow(60).unwrap();
     assert!(
         client2
@@ -1500,6 +1523,60 @@ fn state_reports_load_block_from_probe_and_caches_for_five_seconds() {
 }
 
 #[test]
+fn allow_runs_requires_a_signed_client_on_the_tailnet() {
+    let harness = Harness::new();
+    let key = [9; 32];
+    let paired = harness
+        .daemon
+        .state_store()
+        .add_client("paired", &key, 0)
+        .unwrap();
+    let post = |body: &str| {
+        harness.raw(&format!("POST /v1/presence/allow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()))
+    };
+    let (status, body) = post("{}");
+    assert_eq!(status, 403);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"],
+        "paired_client_required"
+    );
+    assert_eq!(
+        signed_allow(harness.address, &paired.id, &key, &harness.clock, "{}").0,
+        200
+    );
+    assert_eq!(post("{}").0, 403);
+    assert!(
+        harness
+            .client
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_override
+    );
+    harness.client.presence_auto().unwrap();
+    assert!(
+        !harness
+            .client
+            .state_with_load()
+            .unwrap()
+            .load
+            .unwrap()
+            .presence_override
+    );
+    harness
+        .client
+        .presence_hold(Duration::from_secs(30), "active")
+        .unwrap();
+    let (status, body) = signed_allow(harness.address, &paired.id, &key, &harness.clock, "{}");
+    assert_eq!(status, 409);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"],
+        "presence_held"
+    );
+}
+
+#[test]
 fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     use barge::run::{
         Capabilities, Fallback, PlatformConstraint, Resolution, RunOwner, RunPreview, RunRequest,
@@ -1552,6 +1629,8 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
         .unwrap()
         .with_load_probe(probe.clone()),
     );
+    let key = [7; 32];
+    let paired = daemon.state_store().add_client("test", &key, 0).unwrap();
     let listener = daemon.bind().unwrap();
     let addr = listener.local_addr().unwrap();
     let running = Arc::new(AtomicBool::new(true));
@@ -1625,7 +1704,10 @@ fn barge_machine_run_resolve_and_preview_use_live_barged_load() {
     assert!(matches!(resolution, Resolution::LocalNative { .. }));
 
     let client = DaemonClient::at(format!("http://{addr}"));
-    client.presence_allow(60).unwrap();
+    assert_eq!(
+        signed_allow(addr, &paired.id, &key, &clock, r#"{"ttl_s":60}"#).0,
+        200
+    );
     let preview = barge_machine::run_preview(&barge, &request).unwrap();
     assert!(matches!(preview, RunPreview::Remote { ref machine, .. } if machine == "bazzite"));
     client.presence_auto().unwrap();
@@ -1757,6 +1839,8 @@ fn state_with_load_reads_presence_directory_when_configured() {
         )
         .unwrap(),
     );
+    let key = [7; 32];
+    let paired = daemon.state_store().add_client("test", &key, 0).unwrap();
     let listener = daemon.bind().unwrap();
     let addr = listener.local_addr().unwrap();
     let running = Arc::new(AtomicBool::new(true));
@@ -1873,15 +1957,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert_eq!(multi.user_active_via.as_deref(), Some("presence_file"));
     assert_eq!(multi.presence_source.as_deref(), Some("inhibitor"));
 
-    let post_allow = |body: &str| {
-        raw_at(
-            addr,
-            &format!(
-                "POST /v1/presence/allow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        )
-    };
+    let post_allow = |body: &str| signed_allow(addr, &paired.id, &key, &clock, body);
     for invalid in [r#"{"ttl_s":59}"#, r#"{"ttl_s":86401}"#, r#"{"ttl_s":null}"#] {
         assert_eq!(post_allow(invalid).0, 400, "{invalid}");
     }
@@ -1930,7 +2006,9 @@ fn state_with_load_reads_presence_directory_when_configured() {
     assert_automatic();
 
     assert_eq!(
-        client.presence_allow(60).unwrap().until_unix_ms,
+        serde_json::from_str::<barge_machine::PresenceResult>(&post_allow(r#"{"ttl_s":60}"#).1)
+            .unwrap()
+            .until_unix_ms,
         Some(clock.now() + 60_000)
     );
     clock.advance(59_999);
@@ -1945,7 +2023,7 @@ fn state_with_load_reads_presence_directory_when_configured() {
     clock.advance(1);
     assert_automatic();
 
-    client.presence_allow(86_400).unwrap();
+    assert_eq!(post_allow(r#"{"ttl_s":86400}"#).0, 200);
     client
         .presence_hold(Duration::from_secs(30), "streaming")
         .unwrap();

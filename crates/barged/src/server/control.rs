@@ -266,6 +266,13 @@ impl Daemon {
         let deadline = head.deadline;
         let request = read_request_body(stream, head, MAX_BODY, deadline)?;
         let path = request.url.split(['?', '#']).next().unwrap_or("");
+        if path == "/v1/presence/allow" || path == "/v1/presence/auto" {
+            return match (request.method.as_str(), path) {
+                ("POST", "/v1/presence/allow") => self.presence_allow(&request.body),
+                ("POST", "/v1/presence/auto") => self.presence_auto(&request.body),
+                _ => Err(method_not_allowed(path.to_string(), &request.method)),
+            };
+        }
         let Some(route) = PairRoute::parse(path) else {
             return Err((
                 404,
