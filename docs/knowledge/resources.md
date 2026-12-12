@@ -323,12 +323,14 @@ reach them.
 
 ### Storage usage
 
-Every live maintain pass measures usage first, in the first fifth of its budget
-(60 seconds by default), then sweeps until the overall deadline. This keeps a
-slow tree deletion from starving measurement. Usage shares its time across
-present registered volumes and checkpoints every ten
-seconds of walk time and at the end of each segment. The watchdog still bounds
-the whole process. Dry runs leave usage state alone.
+Every live maintain pass sweeps first, using up to four fifths of its budget,
+then measures usage with the remaining time. Sweep decisions do not use the
+usage cache. A stalled usage operation cannot prevent that sweep from running;
+a slow sweep can leave no time for usage. Usage shares its time across present
+registered volumes and checkpoints every ten seconds of walk time and at the
+end of each segment. The watchdog still bounds the whole process. A single
+filesystem call or checkpoint write can overrun a deadline. Dry runs use the
+whole budget for sweeping and leave usage state alone.
 
 Each scan samples filesystem used bytes and free bytes available to the account.
 It reports top-level folders and the direct subfolders of registered class

@@ -174,6 +174,21 @@ pub fn take_maintain_finalize_probe() -> Option<Box<dyn FnOnce()>> {
     MAINTAIN_FINALIZE_PROBE.with(|slot| slot.borrow_mut().take())
 }
 
+thread_local! {
+    static MAINTAIN_USAGE_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a one-shot probe at the start of maintenance's usage phase.
+pub fn set_maintain_usage_probe(probe: Option<Box<dyn FnOnce()>>) {
+    MAINTAIN_USAGE_PROBE.with(|slot| *slot.borrow_mut() = probe);
+}
+
+/// Take the installed usage probe.
+pub fn take_maintain_usage_probe() -> Option<Box<dyn FnOnce()>> {
+    MAINTAIN_USAGE_PROBE.with(|slot| slot.borrow_mut().take())
+}
+
 /// An exclusive advisory lock on a path, taken by [`hold_path_exclusive`].
 ///
 /// Dropping it unlocks explicitly instead of merely closing the descriptor:

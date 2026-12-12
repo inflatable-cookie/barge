@@ -932,16 +932,23 @@ impl UsageDirectory {
         })
     }
 
-    pub(crate) fn start(&mut self, position: DirectoryPosition) -> std::io::Result<()> {
+    pub(crate) fn start(
+        &mut self,
+        position: DirectoryPosition,
+        expired: &impl Fn() -> bool,
+    ) -> std::io::Result<bool> {
         self.read_ahead = directory_seek(&self.file, position.offset, libc::SEEK_SET)?;
         self.position.offset = self.read_ahead;
         self.stream = Some(DirStream::new(&self.file)?);
         for _ in 0..position.read {
+            if expired() {
+                return Ok(false);
+            }
             if self.next_raw()?.is_none() {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn position(&self) -> DirectoryPosition {

@@ -317,7 +317,7 @@ pub struct MaintainRun {
     pub reclaimed_entries: usize,
     pub kept_entries: usize,
     pub complete: bool,
-    /// Time spent measuring usage before the sweeps, when the phase ran.
+    /// Time spent measuring usage after the sweeps, when the phase ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_duration_ms: Option<u64>,
     /// True when the usage phase had no time to run.
@@ -538,6 +538,7 @@ pub(crate) fn maintain(
     let watchdog_deadline = deadline + options.watchdog_grace;
 
     let progress = Arc::new(WatchdogProgress::default());
+    let watchdog_cursor = Arc::new(std::sync::Mutex::new(resume_cursor.clone()));
     let gate = Arc::new(WatchdogGate::default());
     // Start the watchdog while holding the lock, before publishing or starting
     // the pass. If thread creation fails, dropping the lock leaves no live run.
@@ -550,7 +551,7 @@ pub(crate) fn maintain(
             clock: core.clock.clone(),
             deadline: watchdog_deadline,
             started_unix_ms,
-            resume_cursor: resume_cursor.clone(),
+            resume_cursor: watchdog_cursor.clone(),
             state_extra: state_extra.clone(),
             straggler_mode: config.straggler_mode,
             straggler_grace_s: config.straggler_grace_s,
@@ -606,39 +607,15 @@ pub(crate) fn maintain(
         }
     }
 
-    // Usage runs first in the first fifth of the budget, so a slow deletion
-    // cannot starve measurement. Sweeps then use the rest up to the overall
-    // deadline. Dry runs leave usage state alone.
-    let usage_share = options.budget / 5;
-    let usage_deadline = monotonic_start + usage_share;
-    let usage_started = core.clock.now_monotonic();
-    let usage_skipped = !options.dry_run && (gate.is_expired() || usage_started >= usage_deadline);
-    let usage_result = if options.dry_run || usage_skipped {
-        if !options.dry_run {
-            progress.skip_usage();
-        }
-        None
+    // Give sweeps the first four fifths; usage can use the time left. A
+    // blocked usage syscall can no longer prevent the sweep from running.
+    let sweep_deadline = if options.dry_run {
+        deadline
     } else {
-        progress.begin_usage();
-        Some(crate::usage::refresh(core, usage_deadline))
+        deadline - options.budget / 5
     };
-    let usage_finished = core.clock.now_monotonic();
-    let usage_duration_ms = if options.dry_run || usage_skipped {
-        None
-    } else {
-        let elapsed = usage_finished.saturating_duration_since(usage_started);
-        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        progress.finish_usage(duration_ms);
-        Some(duration_ms)
-    };
-    if gate.is_expired() {
-        stop_watchdog(watchdog.take());
-        clear_test_probes();
-        return Err(budget_refused(options.budget, options.watchdog_grace));
-    }
-
     let mut pass = MaintainPass {
-        bounded: BoundedSweep::new(deadline, &*core.clock, progress.clone()),
+        bounded: BoundedSweep::new(sweep_deadline, &*core.clock, progress.clone()),
         config: &config,
         max_entries,
         preview_trash_paths: Vec::new(),
@@ -648,6 +625,24 @@ pub(crate) fn maintain(
         straggler_scan_error: false,
     };
     let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
+    progress.store_report(
+        &pass.bounded.report,
+        pass.bounded
+            .reclaimed_bytes()
+            .saturating_sub(pass.bounded.report.deleted_bytes()),
+    );
+    if let Ok((cursor, _)) = &result {
+        *watchdog_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cursor.clone();
+    }
+    if gate.is_expired() {
+        stop_watchdog(watchdog.take());
+        clear_test_probes();
+        return Err(budget_refused(options.budget, options.watchdog_grace));
+    }
+    let (usage_result, usage_duration_ms, usage_skipped) =
+        crate::usage::maintain_refresh(core, deadline, options.dry_run, &progress);
     if let (Ok((_, error)), Some(Err(usage_error))) = (&mut result, usage_result) {
         // Usage errors do not hide the sweep result.
         record_error(error, usage_error);
@@ -860,6 +855,7 @@ fn clear_test_probes() {
     {
         let _ = crate::testing::take_maintain_probe();
         let _ = crate::testing::take_maintain_finalize_probe();
+        let _ = crate::testing::take_maintain_usage_probe();
     }
 }
 
@@ -899,7 +895,7 @@ struct Watchdog {
     clock: Arc<dyn crate::clock::Clock>,
     deadline: Instant,
     started_unix_ms: u64,
-    resume_cursor: Option<MaintainCursor>,
+    resume_cursor: Arc<std::sync::Mutex<Option<MaintainCursor>>>,
     state_extra: Extra,
     straggler_mode: StragglerMode,
     straggler_grace_s: u64,
@@ -964,7 +960,11 @@ impl Watchdog {
                 stragglers_excluded: None,
                 extra: Extra::new(),
             }),
-            cursor: self.resume_cursor,
+            cursor: self
+                .resume_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             running_since_unix_ms: None,
             extra: self.state_extra,
         };

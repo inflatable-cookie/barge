@@ -271,6 +271,36 @@ impl Folders {
     }
 }
 
+/// Run usage after sweeping, within the remaining maintenance budget.
+pub(crate) fn maintain_refresh(
+    core: &Core,
+    deadline: Instant,
+    dry_run: bool,
+    progress: &crate::trash::WatchdogProgress,
+) -> (Option<Result<()>>, Option<u64>, bool) {
+    let started = core.clock.now_monotonic();
+    let skipped = !dry_run && started >= deadline;
+    if dry_run || skipped {
+        if skipped {
+            progress.skip_usage();
+        }
+        return (None, None, skipped);
+    }
+    progress.begin_usage();
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(probe) = crate::testing::take_maintain_usage_probe() {
+        probe();
+    }
+    let result = refresh(core, deadline);
+    let elapsed = core
+        .clock
+        .now_monotonic()
+        .saturating_duration_since(started);
+    let duration = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    progress.finish_usage(duration);
+    (Some(result), Some(duration), false)
+}
+
 /// Advance readable volumes in turn, publishing after each bounded segment.
 /// Called only under the maintain lock, utility priority and watchdog.
 pub(crate) fn refresh(core: &Core, deadline: Instant) -> Result<()> {
@@ -477,14 +507,21 @@ fn advance(
                 "usage cursor contains an invalid directory name",
             ));
         };
-        let resumed = reader.and_then(|reader| {
-            let stat = reader.stat(None).ok()?;
-            if frame.inode != (stat.device, stat.inode) {
-                return None;
+        let resumed = if let Some(reader) = reader {
+            match reader.stat(None) {
+                Ok(stat) if frame.inode == (stat.device, stat.inode) => {
+                    frame.observe(stat);
+                    match reader.start(frame.position, &expired) {
+                        Ok(true) => Some(()),
+                        Ok(false) => return Ok(()),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
             }
-            frame.observe(stat);
-            reader.start(frame.position).ok()
-        });
+        } else {
+            None
+        };
         if resumed.is_none() {
             // A changed or inaccessible frontier is a partial measurement.
             // Close the remaining frames through their normal accumulation path.
@@ -546,7 +583,9 @@ fn advance(
                 Ok(Some((mut child, stat))) => {
                     path.push(&name);
                     let child_frame = Frame::new(name, folders.kind(&path), stat);
-                    if readers.len() >= MAX_DEPTH || child.start(child_frame.position).is_err() {
+                    if readers.len() >= MAX_DEPTH
+                        || child.start(child_frame.position, &expired).is_err()
+                    {
                         walk.stack.push(child_frame);
                         close_frame(walk, &mut scan.volume, &path, now, true);
                         path.pop();
@@ -857,12 +896,15 @@ mod tests {
         let newest_ms = |path| u64::try_from(fs::metadata(path).unwrap().mtime()).unwrap() * 1000;
         assert!(area.newest_mtime >= newest_ms(&ordinary));
 
+        // Allow a whole Linux read-ahead buffer to be replayed as well as
+        // new entries; the 1,600-entry tree still needs multiple segments.
+        const SEGMENT_STEPS: usize = 600;
         let mut sliced = Checkpoint::default();
-        fixture.segment(&folders, &mut sliced, 29);
+        fixture.segment(&folders, &mut sliced, SEGMENT_STEPS);
         let initial = fixture.publish(&sliced);
         assert!(initial.progress.as_ref().unwrap().visited > 0);
         assert!(initial.entries.iter().any(|row| !row.complete));
-        fixture.segment(&folders, &mut sliced, 29);
+        fixture.segment(&folders, &mut sliced, SEGMENT_STEPS);
         let interrupted_at = sliced.scans[0].walk.as_ref().unwrap().visited;
         drop(sliced);
         let mut resumed = fixture.reopen();
@@ -870,7 +912,7 @@ mod tests {
         assert_eq!(saved_at, initial.progress.unwrap().visited);
         assert!(interrupted_at > saved_at);
         for _ in 0..100 {
-            fixture.segment(&folders, &mut resumed, 29);
+            fixture.segment(&folders, &mut resumed, SEGMENT_STEPS);
             let found = fixture.publish(&resumed);
             if found.progress.is_none() {
                 assert_eq!(found.entries, expected.entries);
@@ -879,6 +921,47 @@ mod tests {
             resumed = fixture.reopen();
         }
         panic!("the saved cursor failed to finish");
+    }
+
+    #[test]
+    fn interrupted_cursor_replay_keeps_its_position_and_resumes() {
+        let fixture = Fixture::new();
+        let folder = fixture.mount.join("loose");
+        fs::create_dir(&folder).unwrap();
+        for n in 0..200 {
+            fs::write(folder.join(n.to_string()), b"data").unwrap();
+        }
+        let folders = fixture.folders();
+        let mut checkpoint = Checkpoint::default();
+        fixture.segment(&folders, &mut checkpoint, 30);
+        let before = fixture.publish(&checkpoint).progress.unwrap().visited;
+        let checks = Cell::new(0);
+        advance(
+            &fixture.barge.core,
+            &fixture.volume,
+            &folders,
+            &mut checkpoint.scans[0],
+            || {
+                let count = checks.get();
+                checks.set(count + 1);
+                count >= 1
+            },
+        )
+        .unwrap();
+        assert_eq!(checkpoint.scans[0].walk.as_ref().unwrap().visited, before);
+        let partial = fixture.publish(&checkpoint);
+        assert!(partial.progress.is_some());
+        let mut resumed = fixture.reopen();
+        fixture.segment(&folders, &mut resumed, usize::MAX);
+        let completed = fixture.publish(&resumed);
+        assert!(completed.progress.is_none());
+        let row = completed
+            .entries
+            .iter()
+            .find(|row| row.path == "loose")
+            .unwrap();
+        assert_eq!(row.files, 200);
+        assert!(row.complete);
     }
 
     #[test]
