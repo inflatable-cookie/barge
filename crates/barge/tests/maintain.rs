@@ -439,7 +439,7 @@ fn maintain_pauses_and_resumes_mid_trash_and_rejects_out_of_range_budgets() {
 }
 
 #[test]
-fn maintain_measures_usage_first_and_resumes_a_tree_delete_at_the_deadline() {
+fn maintain_sweeps_first_and_resumes_a_tree_delete_at_the_deadline() {
     let temp = TempDir::new("maintain-tree-deadline").unwrap();
     let mount = temp.folder("stash").unwrap();
     let state = temp.folder("state").unwrap();
@@ -464,8 +464,7 @@ fn maintain_measures_usage_first_and_resumes_a_tree_delete_at_the_deadline() {
     let entry = trash.join(format!("entry-{}", root.folder));
     fs::rename(&root.path, &entry).unwrap();
 
-    // Keep usage busy long enough to consume its share before the large tree
-    // delete reaches the remaining sweep deadline.
+    // Usage is deliberately slow too, but cannot delay the first sweep.
     for index in 0..80 {
         let folder = mount.join(format!("loose-{index:03}"));
         fs::create_dir(&folder).unwrap();
@@ -506,12 +505,11 @@ fn maintain_measures_usage_first_and_resumes_a_tree_delete_at_the_deadline() {
 
     let run = barge.last_maintain().unwrap().unwrap();
     assert!(!run.usage_skipped);
-    assert!(run.usage_duration_ms.unwrap() >= 4_000);
     assert!(run.usage_duration_ms.unwrap() <= 8_000);
     let usage = barge
         .usage()
         .unwrap()
-        .expect("usage must be saved before sweeping");
+        .expect("usage must be saved after sweeping");
     assert!(usage.volumes[0].progress.is_some());
 
     let claim = fs::read_dir(&trash)
@@ -1411,7 +1409,7 @@ fn maintain_watchdog_covers_finalization() {
         }
     })));
 
-    // Leave room for the reserved usage phase and the trash delete before the
+    // Leave room for the trash delete and usage phase before the
     // short grace fires mid-stall during finalization.
     let err = barge
         .maintain(
@@ -1435,6 +1433,58 @@ fn maintain_watchdog_covers_finalization() {
     let report = barge.maintain(MaintainOptions::new()).unwrap();
     assert!(report.complete);
     assert!(!trashed.exists());
+}
+
+#[test]
+fn stalled_usage_keeps_the_completed_sweep_and_watchdog_counts() {
+    let temp = TempDir::new("maintain-stalled-usage").unwrap();
+    let mount = temp.folder("stash").unwrap();
+    let state = temp.folder("state").unwrap();
+    let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
+    let clock = Arc::new(ControlledMonotonicClock::new(1_000_000));
+    let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
+    barge
+        .register_volume(VolumeRegistration::new("Stash", &mount))
+        .unwrap();
+    let area = barge.area(AreaSpec::new("ns", "pool", "Stash")).unwrap();
+    let root = area.create_root("slot").unwrap();
+    let trash = root.path.parent().unwrap().join(".trash");
+    fs::create_dir_all(&trash).unwrap();
+    let trashed = trash.join(format!("entry-{}", root.folder));
+    fs::rename(&root.path, &trashed).unwrap();
+
+    let state_file = state.join("maintain.json");
+    barge::testing::set_maintain_usage_probe(Some(Box::new(move || {
+        assert!(!trashed.exists(), "sweep must finish before usage begins");
+        clock.advance_monotonic(Duration::from_secs(6));
+        let started = Instant::now();
+        loop {
+            if fs::read_to_string(&state_file)
+                .unwrap_or_default()
+                .contains("\"budget_exceeded\": true")
+            {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "watchdog did not fire"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })));
+    let error = barge
+        .maintain(
+            MaintainOptions::new()
+                .budget(Duration::from_secs(5))
+                .watchdog_grace(Duration::from_millis(200))
+                .watchdog_exit(false),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused);
+    let recorded = barge.last_maintain().unwrap().unwrap();
+    assert!(recorded.budget_exceeded);
+    assert_eq!(recorded.reclaimed_entries, 1);
+    assert!(!barge.maintain_locked().unwrap());
 }
 
 #[test]
@@ -1493,8 +1543,8 @@ fn maintain_usage_stops_at_its_reserved_deadline() {
     let state = temp.folder("state").unwrap();
 
     let os = Arc::new(FakeOs::with_volume(&mount, DISK_UUID_A, 20 * GIB));
-    // Each monotonic read advances 100ms against a 10s budget. Usage gets its
-    // 2s share and stops there, leaving the rest of the budget for sweeps.
+    // Each monotonic read advances 100ms against a 10s budget. Usage runs
+    // after the sweep and stops at the overall deadline.
     let clock = Arc::new(SteppingClock::new(1_000_000, 100));
     let barge = Barge::open_with(&state, os, clock.clone()).unwrap();
     barge
@@ -1514,7 +1564,7 @@ fn maintain_usage_stops_at_its_reserved_deadline() {
     assert!(report.complete);
     let usage = barge.usage().unwrap().expect("usage must be measured");
     assert_eq!(usage.volumes.len(), 1);
-    // The scan stopped at its reserved share instead of measuring everything.
+    // The scan stopped at the deadline instead of measuring everything.
     assert!(
         usage.volumes[0].entries.len() < 100,
         "usage ran past its deadline: {} entries",

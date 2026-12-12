@@ -608,8 +608,8 @@ the registered external volume by hand.
 Test affordances beyond the ordinary public API exist in exactly two places
 and nowhere else. `barge::testing` is behind the `testing` feature, which only
 dev-dependencies enable, so it is not in the library a consumer links; the same
-feature gates the maintain watchdog's grace and exit setters and the one-shot
-maintain probe, which stalls a pass without real I/O stalls.
+feature gates the maintain watchdog's grace and exit setters and one-shot
+maintain probes, which stall a pass or its usage phase without real I/O stalls.
 `BARGE_TEST_VOLUME_UUID` is the one hook in the shipped library: it replaces
 the real volume identity, and only for a path inside the process's own
 temporary directory, so the CLI contract tests can register a fixture folder
