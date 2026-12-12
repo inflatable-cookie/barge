@@ -231,7 +231,11 @@ are checked before an age walk. An entry is eligible once its newest sampled
   `straggler_mode` to `"delete"`. In `"delete"` mode (when not `--dry-run`),
   expired stragglers are renamed into area `.trash/` and deleted there. A tree
   delete pauses between entries at the maintenance deadline; its marked trash
-  wrapper remains for the next pass to resume.
+  wrapper remains for the next pass to resume. A claim failure keeps that entry
+  with its reason, marks the run incomplete and does not stop its neighbours.
+  After a permission-denied claim, Barge may add owner write to the opened,
+  eligible directory it owns and retry once. Trash deletion similarly repairs
+  missing owner permissions per owned directory without following symlinks.
 - **Claiming an excluded subfolder:** a tool that owns its own subfolder under
   the `scratch` class claims it by adding a glob path relative to the scratch
   class folder (for example `"nucleus/r"` or `"nucleus/run-*"`) to
