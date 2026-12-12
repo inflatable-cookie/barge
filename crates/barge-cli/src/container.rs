@@ -51,7 +51,7 @@ fn status(arguments: &[String], json: bool) -> Result<()> {
 
 fn release(arguments: &[String], json: bool) -> Result<()> {
     let id = Options::parse(arguments, &[], &[])?.single("container release", "id")?;
-    Barge::open()?.container_return(&id)?;
+    barge_containers::leases::release_container(&Barge::open()?, &id).map_err(Error::refused)?;
     if json {
         document("barge.container-return/1", vec![("id", json!(id))])
     } else {
