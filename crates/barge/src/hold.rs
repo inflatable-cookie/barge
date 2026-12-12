@@ -158,7 +158,10 @@ pub(crate) fn is_locked(path: &Path) -> Result<bool> {
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => return Err(Error::io("cannot open the hold lock", path, &source)),
     };
-    Ok(!crate::os::flock(&file, Mode::Exclusive, false)?)
+    // Unlock explicitly on return, so a forked child's copy of this
+    // descriptor cannot keep the root reading as held after the probe.
+    let hold = crate::os::LockHold::new(file);
+    Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
 }
 
 /// The hold lock file a root's ID uses inside an area directory.

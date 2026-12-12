@@ -172,7 +172,11 @@ impl StateDir {
                 ))
             }
         };
-        Ok(!crate::os::flock(&file, Mode::Exclusive, false)?)
+        // Wrap the probe's momentary lock in a LockHold so it unlocks
+        // explicitly: a forked child's copy of this descriptor must not keep
+        // the maintenance lock held after the probe returns.
+        let hold = crate::os::LockHold::new(file);
+        Ok(!crate::os::flock(hold.file(), Mode::Exclusive, false)?)
     }
 
     /// Read `maintain.json`. A missing file means maintenance has not run yet.
@@ -706,6 +710,28 @@ mod tests {
         });
         super::publish_advisory(&path, b"new document").unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"new document");
+    }
+
+    #[test]
+    fn dropping_the_hold_releases_it_despite_a_duplicate_descriptor() {
+        let tmp = crate::testing::TempDir::new("maintain-locked-probe").unwrap();
+        let state = StateDir::open(tmp.path().to_path_buf()).unwrap();
+        assert!(!state.maintain_locked().unwrap());
+        let path = tmp.path().join(MAINTAIN_LOCK_NAME);
+        let file = crate::os::open_lock(&path, "cannot open the maintenance lock").unwrap();
+        let hold = crate::os::LockHold::new(file);
+        assert!(crate::os::flock(hold.file(), Mode::Exclusive, false).unwrap());
+        let inherited = hold.file().try_clone().unwrap();
+        assert!(state.maintain_locked().unwrap());
+        // No explicit release beyond the drop: the LockHold must unlock, or
+        // the duplicate (a forked child's pre-exec copy) keeps it held and
+        // the probe's next maintenance start would refuse spuriously.
+        drop(hold);
+        assert!(
+            !state.maintain_locked().unwrap(),
+            "a duplicate descriptor kept the maintenance lock after drop"
+        );
+        drop(inherited);
     }
 
     #[test]
