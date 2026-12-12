@@ -203,6 +203,9 @@ fn maintain_sweeps_expired_scratch_reaps_trash_respects_holds_and_pins_and_is_id
     assert_eq!(preview.reclaimed_entries, 4);
     assert!(preview.reclaimed_bytes > 0);
     assert_eq!(preview.kept_entries, 3); // held, pinned, foreign_trash
+    assert_eq!(preview.preview_trash_paths.len(), 2);
+    assert!(preview.preview_trash_paths.contains(&leftover_owned));
+    assert!(preview.preview_trash_paths.contains(&leftover_empty));
     assert!(expired_idle.path.exists());
     assert!(ram_expired.path.exists());
     assert!(leftover_owned.exists());
@@ -214,6 +217,8 @@ fn maintain_sweeps_expired_scratch_reaps_trash_respects_holds_and_pins_and_is_id
     assert!(!report.dry_run);
     assert!(report.complete);
     assert!(!report.resumed);
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("preview_trash_paths").is_none());
     assert_eq!(report.reclaimed_entries, 4);
     assert_eq!(report.kept_entries, 3);
     assert!(!expired_idle.path.exists());

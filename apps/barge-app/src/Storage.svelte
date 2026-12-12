@@ -11,11 +11,14 @@
   import { countLabel, describeError, formatBytes } from "./format";
   import { observation } from "./observation.svelte";
   import { itemSelection } from "./selection.svelte";
+  import { areaState, areaValue } from "./storageArea";
+  import { hasNothingToReclaim, isPreviewFresh, pruneEstimate } from "./storagePreview";
   import DetailFact from "./DetailFact.svelte";
   import ItemDetail from "./ItemDetail.svelte";
   import ObservedAge from "./ObservedAge.svelte";
   import StorageCleanupPreview from "./StorageCleanupPreview.svelte";
-  import StorageRoots from "./StorageRoots.svelte";
+  import StorageAreaDetail from "./StorageAreaDetail.svelte";
+  import StoragePathFact from "./StoragePathFact.svelte";
   import StorageUsage from "./StorageUsage.svelte";
   import OverviewGroup from "./OverviewGroup.svelte";
   import OverviewHeader from "./OverviewHeader.svelte";
@@ -23,7 +26,6 @@
   import ReadIssue from "./ReadIssue.svelte";
   import type {
     AppApi,
-    AreaStatus,
     DiskVolumeView,
     DoctorStatus,
     RamVolumeView,
@@ -34,7 +36,6 @@
   const storage = observation(() => api.storageOverview());
   const areas = observation(() => api.storageAreas(false));
   const preview = observation(() => api.storageCleanupPreview());
-  const previewLifetime = 60_000;
 
   type Selected =
     | { kind: "volume"; value: DiskVolumeView }
@@ -66,31 +67,10 @@
       left.status.volume.localeCompare(right.status.volume)
     ),
   );
-  let previewFresh = $derived(
-    preview.at !== null && previewRefresh === refresh && !preview.reading &&
-    !preview.error && now - preview.at < previewLifetime,
-  );
-  let pruneSummary = $derived.by(() => {
-    if (!previewFresh || !preview.data || preview.data.prune.some((pass) => pass.state === "failed")) {
-      return 0;
-    }
-    return preview.data.prune.reduce(
-      (bytes, pass) => bytes + (pass.state === "ready" ? pass.report.freed_bytes : 0),
-      0,
-    );
-  });
-  let nothingToReclaim = $derived.by(() => {
-    const result = preview.data;
-    if (!result || !previewFresh || result.housekeeping.state !== "ready") {
-      return false;
-    }
-    const report = result.housekeeping.report;
-    return report.complete && !report.straggler_scan_incomplete &&
-      report.reclaimed_entries === 0 &&
-      !report.stragglers.some((entry) => entry.action === "would_delete" || entry.action === "pending") &&
-      result.prune.every((pass) => pass.state === "skipped" ||
-        (pass.state === "ready" && pass.report.evicted.length === 0));
-  });
+  let previewFresh = $derived(isPreviewFresh(preview, previewRefresh === refresh, now));
+  let freshPreview = $derived(previewFresh ? preview.data : null);
+  let pruneSummary = $derived(freshPreview && pruneEstimate(freshPreview));
+  let nothingToReclaim = $derived(freshPreview && hasNothingToReclaim(freshPreview));
   let housekeeping = $derived(storage.data?.housekeeping ?? null);
   let housekeepingRun = $derived(housekeeping?.last_run ?? null);
   let housekeepingFailure = $derived(
@@ -296,25 +276,6 @@
     };
   });
 
-  function areaState(item: AreaStatus, isScratch: boolean) {
-    if (item.unavailable) {
-      return { label: "Unavailable", tone: "warning" as const };
-    }
-    if (item.fallback) {
-      return { label: "Fallback", tone: "warning" as const };
-    }
-    if (item.soft_cap_bytes !== undefined && item.bytes > item.soft_cap_bytes) {
-      return { label: "Over soft cap", tone: "warning" as const };
-    }
-    if (isScratch && item.unmeasured_roots) {
-      return {
-        label: measuring ? "Measuring" : "Partial size",
-        tone: measuring ? ("pending" as const) : ("warning" as const),
-      };
-    }
-    return undefined;
-  }
-
   function volumeFree(bytes: number | null) {
     if (bytes === null) {
       return "—";
@@ -323,17 +284,6 @@
     return `${gib.toFixed(gib >= 10 || Number.isInteger(gib) ? 0 : 1)} GiB free`;
   }
 
-  function areaValue(item: AreaStatus) {
-    if (
-      item.unavailable ||
-      (item.unmeasured_roots === item.roots &&
-        item.bytes === 0 &&
-        item.roots > 0)
-    ) {
-      return "—";
-    }
-    return `${item.unmeasured_roots ? "≥ " : ""}${formatBytes(item.bytes)}`;
-  }
 </script>
 
 <OverviewHeader
@@ -399,8 +349,8 @@
           />
         </Button>
     {/if}
-    {#if pruneSummary > 0}
-      <span class="tabular">≈ {formatBytes(pruneSummary)} reclaimable by prune</span>
+    {#if pruneSummary}
+      <span class="tabular">{pruneSummary.approximate ? "≥" : "≈"} {formatBytes(pruneSummary.bytes)} reclaimable by prune</span>
     {/if}
     {#if volumes.length || ramVolumes.length}
       <div class="summary-end">
@@ -522,7 +472,7 @@
             ? `Internal fallback for ${item.volume}`
             : row.scratch ? item.volume : `${item.volume} · ${item.folder}`}
           icon={row.scratch ? "inbox" : "folder"}
-          status={areaState(item, row.scratch)}
+          status={areaState(item, row.scratch, measuring)}
           value={areaValue(item)}
           selected={selection.key === areaKey(row)}
           onSelect={(trigger) => selection.open({ kind: "area", value: row }, trigger)}
@@ -530,12 +480,6 @@
       {/each}
     </ul>
   </OverviewGroup>
-{/snippet}
-
-{#snippet copyButton(path: string, label: string)}
-  <Button size="sm" variant="ghost" ariaLabel={`Copy ${label} path`} onClick={() => void copyPath(path)}>
-    Copy path
-  </Button>
 {/snippet}
 
 {#snippet capacity(
@@ -610,12 +554,7 @@
       {now}
     />
     <dl class="detail-facts">
-      <DetailFact label="Mount">
-        <div class="path-fact">
-          <span>{volume.mount}</span>
-          {@render copyButton(volume.mount, "mount")}
-        </div>
-      </DetailFact>
+      <StoragePathFact label="Mount" value={volume.mount} path={volume.mount} onCopy={copyPath} />
       {#if "durability" in volume}
         <DetailFact
           label="Availability"
@@ -648,46 +587,7 @@
         />{/if}
     </dl>
   {:else if selected?.kind === "area"}
-    {@const area = selected.value}
-    {@const item = area.status}
-    {@const state = areaState(item, area.scratch)}
-    {#if state}<StatusIndicator status={state.tone} label={state.label} />{/if}
-    <dl class="detail-facts">
-      <DetailFact label="Volume" value={item.volume} />
-      <DetailFact label="Folder">
-        <div class="path-fact">
-          <span>{item.fallback ? item.location : item.folder}</span>
-          {#if item.location}{@render copyButton(item.location, "folder")}{/if}
-        </div>
-      </DetailFact>
-      {#if area.scratch}
-        <DetailFact
-          label="Placement"
-          value={item.fallback ? "Internal fallback" : item.unavailable ? "Unavailable" : "On volume"}
-        />
-      {:else}
-        <DetailFact label="Absent volume" value={item.absent.kind === "fallback" ? "Internal fallback" : "Require volume"} />
-        <DetailFact label="Soft cap" value={item.soft_cap_bytes === undefined ? "None" : formatBytes(item.soft_cap_bytes)} />
-        <DetailFact label="Counts toward reserve" value={item.counts_toward_reserve ? "Yes" : "No"} />
-        {#if !item.unavailable}
-          <DetailFact label="Stragglers" value={countLabel(item.stragglers, "kept entry", "kept entries")} />
-        {/if}
-      {/if}
-      {#if item.unavailable}
-        <DetailFact label="Diagnosis" value={item.unavailable} />
-      {:else}
-        <DetailFact label="Space used" value={areaValue(item)} />
-        {#if item.unmeasured_roots}
-          <DetailFact label="Unmeasured roots" value={String(item.unmeasured_roots)} />
-        {/if}
-      {/if}
-    </dl>
-    {#if !item.unavailable}
-      <StorageRoots roots={area.roots} {now} {measuring} onCopy={(path) => void copyPath(path)} />
-      {#if area.scratch && area.roots.length}
-        <p class="muted scratch-hint">Finish a root with <code>barge scratch done &lt;path|id&gt;</code>.</p>
-      {/if}
-    {/if}
+    <StorageAreaDetail area={selected.value} {now} {measuring} onCopy={copyPath} />
   {:else if selected?.kind === "preview"}
     <StorageCleanupPreview
       preview={preview.data}
@@ -721,23 +621,10 @@
 </ItemDetail>
 
 <style>
-  .path-fact {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: flex-end;
-    gap: 4px 8px;
-  }
-  .path-fact span {
-    min-width: 0;
-  }
   .copy-toast {
     position: sticky;
     bottom: 0;
     margin-block-start: 8px;
-  }
-  .scratch-hint {
-    font-size: 12px;
   }
   .capacity {
     margin-top: 12px;

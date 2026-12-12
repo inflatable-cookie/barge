@@ -476,6 +476,38 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preview_keeps_prune_results_when_housekeeping_config_cannot_be_read() {
+        let fixture = TempDir::new("app-cleanup-config-error").unwrap();
+        let mount = fixture.folder("mount").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100_000,
+        ));
+        let clock = Arc::new(ManualClock::new(0));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Stash", &mount))
+            .unwrap();
+        let config = state.join("maintain-config.json");
+        std::fs::write(&config, "{").unwrap();
+
+        let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
+        let result = cleanup_preview(&reader).unwrap();
+        let response = serde_json::to_value(&result).unwrap();
+        assert_eq!(response["prune"][0]["state"], "ready");
+        assert_eq!(response["prune"][0]["report"]["dry_run"], true);
+        assert_eq!(response["housekeeping"]["state"], "failed");
+        assert!(response["housekeeping"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("maintain-config.json"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{");
+        assert!(!state.join("maintain.json").exists());
+    }
+
+    #[test]
     fn reports_present_absent_and_mismatched_identity() {
         let fixture = TempDir::new("app-volume").unwrap();
         let mount = fixture.folder("mount").unwrap();

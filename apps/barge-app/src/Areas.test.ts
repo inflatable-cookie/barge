@@ -164,7 +164,7 @@ function root(label: string, bytes: number, fields: Partial<StorageRoot> = {}): 
 }
 
 const pinnedRoot = root("selected", 12 * GIB, { pinned: true });
-const heldRoot = root("in-use", 5 * GIB, { held: true });
+const heldRoot = root("in-use", 5 * GIB, { held: true, pinned: true });
 
 const pool: StorageArea = {
   scratch: false,
@@ -219,8 +219,8 @@ function scratch(): StorageArea {
   };
 }
 
-function cleanupResult(empty = false): CleanupPreview {
-  const candidate = root("idle", 41.2 * GIB);
+function cleanupResult({ empty = false, approximate = false } = {}): CleanupPreview {
+  const candidate = root("idle", 41.2 * GIB, { bytes_approximate: approximate });
   return {
     prune: [
       {
@@ -537,8 +537,8 @@ describe("Storage", () => {
     await fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", { name: "Cleanup preview" });
     expect(dialog).toHaveTextContent("Checking what cleanup would remove");
-    pending.resolve(cleanupResult());
-    expect(await within(dialog).findByText("Would free 41.2 GiB")).toBeVisible();
+    pending.resolve(cleanupResult({ approximate: true }));
+    expect(await within(dialog).findByText("Would free at least 41.2 GiB")).toBeVisible();
     expect(dialog).toHaveTextContent("Prune Stash to its reserve");
     expect(dialog).toHaveTextContent("Housekeeping Would remove 1 entry · ≈ 3.1 GiB");
     expect(dialog).toHaveTextContent("Idle roots, oldest first");
@@ -552,13 +552,13 @@ describe("Storage", () => {
     ).not.toBeInTheDocument();
     await closeDetail(dialog);
     expect(button).toHaveFocus();
-    expect(screen.getByText("≈ 41.2 GiB reclaimable by prune")).toBeVisible();
+    expect(screen.getByText("≥ 41.2 GiB reclaimable by prune")).toBeVisible();
     await vi.advanceTimersByTimeAsync(61_000);
     expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
 
     await fireEvent.click(button);
     await closeDetail(await screen.findByRole("dialog", { name: "Cleanup preview" }));
-    expect(screen.getByText("≈ 41.2 GiB reclaimable by prune")).toBeVisible();
+    expect(screen.getByText("≥ 41.2 GiB reclaimable by prune")).toBeVisible();
     await refresh();
     expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
   });
@@ -566,7 +566,7 @@ describe("Storage", () => {
   it("reports nothing to reclaim with blockers when both passes find no removal", async () => {
     const api = createApi({
       storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
-      storageCleanupPreview: async () => cleanupResult(true),
+      storageCleanupPreview: async () => cleanupResult({ empty: true }),
     });
     render(App, { props: { api, initialView: "storage" } });
     await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
@@ -582,7 +582,7 @@ describe("Storage", () => {
   it.each(["would_delete", "pending"] as const)(
     "keeps the full preview when a loose scratch entry is %s",
     async (action) => {
-      const result = cleanupResult(true);
+      const result = cleanupResult({ empty: true });
       if (result.housekeeping.state !== "ready") {
         throw new Error("Expected a housekeeping report in the fixture");
       }
@@ -606,26 +606,61 @@ describe("Storage", () => {
     },
   );
 
-  it("keeps a successful pass visible when another fails and retries the preview", async () => {
-    const result = cleanupResult();
+  it.each(["prune", "housekeeping"] as const)(
+    "keeps the successful pass visible when %s fails and retries the preview",
+    async (failedPass) => {
+      const result = cleanupResult();
+      const error = failedPass === "prune" ? "mount changed" : "invalid maintenance config";
+      const failed: CleanupPreview =
+        failedPass === "prune"
+          ? { ...result, prune: [{ volume: "Stash", state: "failed", error }] }
+          : { ...result, housekeeping: { state: "failed", error } };
+      const api = createApi({
+        storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
+        storageCleanupPreview: vi.fn().mockResolvedValueOnce(failed).mockResolvedValue(result),
+      });
+      render(App, { props: { api, initialView: "storage" } });
+      await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
+      const dialog = within(await screen.findByRole("dialog", { name: "Cleanup preview" }));
+      expect(await dialog.findByText("Preview unavailable")).toBeVisible();
+      expect(
+        dialog.getByText(
+          failedPass === "prune" ? "Would remove 1 entry · ≈ 3.1 GiB" : "Would free 41.2 GiB",
+        ),
+      ).toBeVisible();
+      if (failedPass === "prune") {
+        expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
+      }
+      await fireEvent.click(dialog.getByText("Diagnostics"));
+      expect(dialog.getByText(error)).toBeVisible();
+      await fireEvent.click(dialog.getByRole("button", { name: "Retry preview" }));
+      await waitFor(() =>
+        expect(dialog.queryByText("Preview unavailable")).not.toBeInTheDocument(),
+      );
+      expect(dialog.getByText("Would free 41.2 GiB")).toBeVisible();
+      expect(dialog.getByText("Would remove 1 entry · ≈ 3.1 GiB")).toBeVisible();
+    },
+  );
+
+  it("shows diagnostics and retries when the preview command rejects", async () => {
     const api = createApi({
       storageOverview: async () => ({ ...emptyStorage, volumes: [stash] }),
       storageCleanupPreview: vi
         .fn()
-        .mockResolvedValueOnce({
-          ...result,
-          prune: [{ volume: "Stash", state: "failed", error: "mount changed" }],
-        })
-        .mockResolvedValue(result),
+        .mockRejectedValueOnce(new Error("storage account unavailable"))
+        .mockResolvedValue(cleanupResult()),
     });
     render(App, { props: { api, initialView: "storage" } });
     await fireEvent.click(await screen.findByRole("button", { name: "Preview cleanup" }));
-    const dialog = await screen.findByRole("dialog", { name: "Cleanup preview" });
-    expect(await within(dialog).findByText("Preview unavailable")).toBeVisible();
-    expect(dialog).toHaveTextContent("Housekeeping Would remove 1 entry");
+    const dialog = within(await screen.findByRole("dialog", { name: "Cleanup preview" }));
+    expect(await dialog.findByText("Preview unavailable")).toBeVisible();
+    expect(dialog.queryByText("Housekeeping")).not.toBeInTheDocument();
     expect(screen.queryByText(/reclaimable by prune/)).not.toBeInTheDocument();
-    await fireEvent.click(within(dialog).getByRole("button", { name: "Retry preview" }));
-    expect(await within(dialog).findByText("Would free 41.2 GiB")).toBeVisible();
+    await fireEvent.click(dialog.getByText("Diagnostics"));
+    expect(dialog.getByText("storage account unavailable")).toBeVisible();
+    await fireEvent.click(dialog.getByRole("button", { name: "Retry preview" }));
+    expect(await dialog.findByText("Would free 41.2 GiB")).toBeVisible();
+    expect(dialog.queryByText("Preview unavailable")).not.toBeInTheDocument();
   });
 
   it("keeps stale rows and housekeeping failure with one retry when storage and doctor fail", async () => {

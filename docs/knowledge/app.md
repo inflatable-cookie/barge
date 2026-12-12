@@ -264,14 +264,17 @@ The Details dialog shows a configured host stop command and idle interval. When 
 ### Storage
 
   - **Volumes (built):** total free space and the worst exception lead. A row
-    shows one volume's headroom and state. Detail adds its mount, durability
+    shows one volume's headroom and state. Detail adds its mount and durability,
     a free-space scale with reserve and floor marked, and Copy path for the mount.
   - **Folder usage (built):** disk and RAM details show the five largest
     folders from the [maintenance cache](resources.md#storage-usage), their
     measurement age, and partial, stale and cleanup candidate labels.
   - **Areas and Scratch (built):** declared areas show their volume, folder,
-    policy, soft cap and straggler count. Scratch stays grouped by project.
-    Details show availability, roots, last use, holds, pins and scratch expiry.
+    policy, soft cap and straggler count. Scratch groups legacy `scratch`
+    areas and areas scoped to the current volume identity by project.
+    Areas scoped to earlier identities appear under Areas.
+    Details show availability, roots and last use. Each root shows one badge,
+    with Held taking precedence over Pinned, then scratch expiry.
     Copy path works from the folder and root details. The first read uses
     recorded sizes and a background read measures missing sizes without
     writing state. An unavailable area shows its diagnosis.
