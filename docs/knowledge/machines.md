@@ -601,14 +601,17 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   and `PrepareForSleep`. Mutter and XSync use the counter-based
   [post-resume sequence](#protocol-and-trust). A new Wayland notification
   starts active and can take five minutes to report an already idle seat.
-  On wake the helper uses a 60-second first idle threshold, then restores
-  five minutes once subsequent input is confirmed.
+  On wake the helper uses the existing 60-second first idle threshold and
+  post-resume sequence; a proven counter-based wake returns to the normal
+  threshold on the first subsequent input.
   After an ordinary idle transition, the helper waits for three seconds of
   input with no two-second idle gap before reporting active; its `since` time
   is the first resume. A shorter burst leaves the desk idle. Wayland retains
   the short idle notification after a rejected burst so it can observe the
   next resume, then restores the normal watch after confirmation. Mutter and
-  XSync use the same rule with their idle counters and watches. This does not
+  XSync use the same rule with their idle counters and watches. If a counter
+  is sampled while idle after a short burst has already ended, confirmation
+  rejects the reading when its idle time reaches two seconds. This does not
   change startup, wake, lock or inhibitor readings. Logind fallback and macOS
   polling cannot observe the short gaps and keep their existing behavior.
   Wayland's `get_idle_notification` respects surface idle inhibitors, which

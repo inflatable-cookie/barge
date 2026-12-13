@@ -1536,3 +1536,35 @@ fn counter_confirmation_rejects_a_gap_and_accepts_a_later_return() {
     assert_eq!(read_doc(&out).state, PresenceState::Active);
     assert_eq!(read_doc(&out).since_unix_ms, since);
 }
+
+#[test]
+fn failed_confirmation_rearm_does_not_reuse_the_old_resume_time() {
+    let temp = barge::testing::TempDir::new("presence-confirm-rearm-failure").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(FakeSource::new(Some(300_000)));
+    let mut monitor =
+        PresenceMonitor::new(&out, Some(source.clone()), source.clone(), clock.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    source.set_idle_ms(Some(0));
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    source.set_idle_ms(Some(500));
+    source.fail_idle_watch.store(true, Ordering::SeqCst);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    assert!(!out.exists());
+
+    // The restored source reads new activity immediately, without a second
+    // confirmation to overwrite the timestamp from the failed attempt.
+    clock.advance(10_000);
+    let new_resume = clock.now_unix_ms();
+    source.fail_idle_watch.store(false, Ordering::SeqCst);
+    source.set_idle_ms(Some(0));
+    monitor
+        .handle_event(PresenceEvent::IdleMonitorAvailable(true))
+        .unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.since_unix_ms, new_resume);
+}

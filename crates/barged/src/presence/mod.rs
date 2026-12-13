@@ -590,18 +590,16 @@ impl PresenceMonitor {
             }
             PresenceEvent::InhibitorChanged(inhibited) => {
                 self.inhibited = inhibited;
-                if inhibited && self.confirmation.take().is_some() {
-                    self.enter_active();
+                if inhibited {
+                    self.cancel_confirmation_as_active();
                 }
             }
             PresenceEvent::SessionChanged(next_session) => {
                 let entered_active_graphical = self.session != SessionState::ActiveGraphical
                     && next_session == SessionState::ActiveGraphical;
                 self.session = next_session;
-                if next_session != SessionState::ActiveGraphical
-                    && self.confirmation.take().is_some()
-                {
-                    self.enter_active();
+                if next_session != SessionState::ActiveGraphical {
+                    self.cancel_confirmation_as_active();
                 }
                 if entered_active_graphical {
                     if !self.threshold_events_only() {
@@ -617,9 +615,7 @@ impl PresenceMonitor {
                 starting,
                 monotonic,
             } => {
-                if self.confirmation.take().is_some() {
-                    self.enter_active();
-                }
+                self.cancel_confirmation_as_active();
                 self.resume.observe_prepare_for_sleep(starting, monotonic);
                 if !starting {
                     if monotonic.is_none() {
@@ -638,8 +634,8 @@ impl PresenceMonitor {
             }
             PresenceEvent::Refresh => {
                 self.inhibited = self.inhibitors.refresh_idle_inhibited();
-                if self.inhibited && self.confirmation.take().is_some() {
-                    self.enter_active();
+                if self.inhibited {
+                    self.cancel_confirmation_as_active();
                 }
                 if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
                     self.refresh_from_idle_query();
@@ -788,6 +784,7 @@ impl PresenceMonitor {
 
     fn invalidate_idle(&mut self) {
         self.confirmation = None;
+        self.confirmed_since = None;
         self.idle_monitor_available = false;
         self.input_active = None;
         self.in_resume_grace = false;
@@ -877,6 +874,12 @@ impl PresenceMonitor {
             self.invalidate_idle();
         }
         true
+    }
+
+    fn cancel_confirmation_as_active(&mut self) {
+        if self.confirmation.take().is_some() {
+            self.enter_active();
+        }
     }
 
     fn reject_confirmation(&mut self) {
