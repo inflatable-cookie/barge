@@ -266,7 +266,7 @@ impl Session {
                                     Wake::Policy
                                 },
                                 or(async { Wake::Idle(self.idle.next().await) }, async {
-                                    Timer::after(monitor.next_heartbeat_wait().min(
+                                    Timer::after(monitor.next_wait().0.min(
                                         next_refresh.saturating_duration_since(Instant::now()),
                                     ))
                                     .await;
@@ -298,6 +298,8 @@ impl Session {
                 Wake::Policy => monitor.handle_event(PresenceEvent::PolicyChanged)?,
                 Wake::Heartbeat => {}
             }
+            monitor.finish_confirmation();
+            monitor.sync_file()?;
             if Instant::now() >= next_refresh {
                 monitor.handle_event(PresenceEvent::Refresh)?;
                 next_refresh = Instant::now() + INHIBITOR_REFRESH_INTERVAL;

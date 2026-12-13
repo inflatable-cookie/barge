@@ -41,6 +41,7 @@ struct FakeSource {
     inhibited: AtomicBool,
     armed_count: AtomicUsize,
     fail_idle_watch: AtomicBool,
+    confirm: AtomicBool,
     idle_thresholds: Mutex<Vec<u64>>,
 }
 
@@ -51,6 +52,7 @@ impl FakeSource {
             inhibited: AtomicBool::new(false),
             armed_count: AtomicUsize::new(0),
             fail_idle_watch: AtomicBool::new(false),
+            confirm: AtomicBool::new(true),
             idle_thresholds: Mutex::new(Vec::new()),
         }
     }
@@ -61,6 +63,10 @@ impl FakeSource {
 }
 
 impl IdleSource for FakeSource {
+    fn supports_activity_confirmation(&self) -> bool {
+        self.confirm.load(Ordering::SeqCst)
+    }
+
     fn arm_idle_watch(&self, threshold_ms: u64) -> Result<()> {
         if self.fail_idle_watch.load(Ordering::SeqCst) {
             Err(Error::new("idle watch unavailable"))
@@ -156,8 +162,11 @@ fn threshold_events_work_without_a_counter_and_observe_the_first_idle_bound() {
         .unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Idle);
     monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Active);
-    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000, 300_000]);
+    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000, 2_000, 300_000]);
 
     monitor
         .handle_event(PresenceEvent::IdleMonitorAvailable(false))
@@ -363,11 +372,13 @@ fn ambiguous_reset_reads_active_then_idle_after_60_seconds_without_input() {
     assert_eq!(idle.state, PresenceState::Idle);
     assert_eq!(idle.source, SOURCE_IDLE_MONITOR);
 
-    // After that first idle transition, the normal five minutes applies to
-    // the next activity.
+    // After that first idle transition, input is confirmed before activity.
     clock.advance(600_000);
     source.set_idle_ms(Some(0));
     monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Active);
     assert_eq!(
         source.idle_thresholds.lock().unwrap().last(),
@@ -931,6 +942,7 @@ fn refresh_event_and_interval_detect_idle_and_inhibitor_without_extra_writes() {
     let clock = Arc::new(FakeClock::new(5_000_000, 300_000));
     let source = Arc::new(FakeSource::new(Some(10_000)));
 
+    source.confirm.store(false, Ordering::SeqCst);
     let mut monitor = PresenceMonitor::new(
         out.clone(),
         Some(source.clone()),
@@ -1409,12 +1421,15 @@ fn the_published_document_carries_the_cached_desktop_idle_policy() {
     // rather than waiting for a settings read.
     assert_eq!(read_doc(&out).idle_suspend_after_s, None);
 
-    // A returning user is published immediately with whatever the cache holds;
+    // A returning user is published after confirmation with whatever the cache holds;
     // the monitor never calls the (potentially slow) settings source itself.
     cache.set(900);
     clock.advance(1_000);
     source.set_idle_ms(Some(1_000));
     monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
     let active = read_doc(&out);
     assert_eq!(active.state, PresenceState::Active);
     assert_eq!(active.idle_suspend_after_s, Some(900));
@@ -1424,4 +1439,132 @@ fn the_published_document_carries_the_cached_desktop_idle_policy() {
     clock.advance(PRESENCE_HEARTBEAT_INTERVAL.as_millis() as u64);
     monitor.tick_heartbeat().unwrap();
     assert_eq!(read_doc(&out).idle_suspend_after_s, Some(0));
+}
+
+#[test]
+fn threshold_confirmation_rejects_strays_and_accepts_sustained_input() {
+    struct Events(Mutex<Vec<u64>>);
+    impl IdleSource for Events {
+        fn arm_idle_watch(&self, ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(ms);
+            Ok(())
+        }
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let temp = barge::testing::TempDir::new("presence-confirm-events").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(Events(Mutex::new(Vec::new())));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    let idle = read_doc(&out);
+    // One event, then a two-second gap: the original idle document remains.
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    assert_eq!(monitor.next_wait().0, Duration::from_secs(3));
+    clock.advance(2_000);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    assert_eq!(read_doc(&out), idle);
+    assert_eq!(*source.0.lock().unwrap(), [300_000, 2_000]);
+    // A burst lasting less than three seconds also ends in a gap.
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(2_900);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    assert_eq!(read_doc(&out), idle);
+    // Real input after the stray begins a fresh confirmation.
+    clock.advance(500);
+    let since = clock.now_unix_ms();
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(2_999);
+    monitor.finish_confirmation();
+    assert_eq!(read_doc(&out), idle);
+    clock.advance(1);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.since_unix_ms, since);
+    assert_eq!(*source.0.lock().unwrap().last().unwrap(), 300_000);
+}
+
+#[test]
+fn counter_confirmation_rejects_a_gap_and_accepts_a_later_return() {
+    let temp = barge::testing::TempDir::new("presence-confirm-counter").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(FakeSource::new(Some(300_000)));
+    let mut monitor =
+        PresenceMonitor::new(&out, Some(source.clone()), source.clone(), clock.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    source.set_idle_ms(Some(0));
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    source.set_idle_ms(Some(3_000));
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    assert_eq!(
+        *source.idle_thresholds.lock().unwrap().last().unwrap(),
+        300_000
+    );
+    source.set_idle_ms(Some(0));
+    let since = clock.now_unix_ms();
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    source.set_idle_ms(Some(500));
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
+    assert_eq!(read_doc(&out).since_unix_ms, since);
+}
+
+#[test]
+fn failed_confirmation_rearm_does_not_reuse_the_old_resume_time() {
+    let temp = barge::testing::TempDir::new("presence-confirm-rearm-failure").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(FakeSource::new(Some(300_000)));
+    let mut monitor =
+        PresenceMonitor::new(&out, Some(source.clone()), source.clone(), clock.clone());
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    source.set_idle_ms(Some(0));
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    source.set_idle_ms(Some(500));
+    source.fail_idle_watch.store(true, Ordering::SeqCst);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    assert!(!out.exists());
+
+    // The restored source reads new activity immediately, without a second
+    // confirmation to overwrite the timestamp from the failed attempt.
+    clock.advance(10_000);
+    let new_resume = clock.now_unix_ms();
+    source.fail_idle_watch.store(false, Ordering::SeqCst);
+    source.set_idle_ms(Some(0));
+    monitor
+        .handle_event(PresenceEvent::IdleMonitorAvailable(true))
+        .unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.since_unix_ms, new_resume);
 }
