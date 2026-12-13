@@ -606,9 +606,14 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   threshold on the first subsequent input. A wake on a threshold-events-only
   source (Wayland ext-idle-notify) does not assume the desk is active:
   it runs the same three-second confirmation, reading idle while the
-  window runs. A short idle gap, or no input at all through the span,
-  reads idle; input through the whole span reads active with `since` at
-  the resume, so a Wake-on-LAN with nobody at the desk no longer reports
+  window runs. The seat's own two-second idle notification is the evidence:
+  if it fires inside the window the wake reads idle, and if the span
+  elapses with no idle crossing, input continued through the span and the
+  wake reads active with `since` at the resume, holding the 60-second first
+  threshold while the resume awaits its first idle transition. A wake that
+  resolves idle keeps the short notification so the next resume is
+  observed; the 60-second bound applies once input confirms active. So a
+  Wake-on-LAN with nobody at the desk no longer reports
   active for the full threshold. Sources that cannot run the confirmation
   keep the immediate active reading on wake.
   After an ordinary idle transition, the helper waits for three seconds of

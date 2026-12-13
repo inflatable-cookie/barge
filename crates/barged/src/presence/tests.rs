@@ -161,8 +161,9 @@ fn threshold_events_work_without_a_counter_and_observe_the_first_idle_bound() {
 
     // Input through the confirm span publishes active with `since` at the
     // resume, holding the shorter first threshold while the resume awaits
-    // its first idle transition.
-    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    // its first idle transition. On this source silence is what sustained
+    // input looks like: the freshly armed notification only reports a
+    // crossing, and no `idled` arrives while input keeps coming.
     clock.advance(3_000);
     monitor.finish_confirmation();
     monitor.sync_file().unwrap();
@@ -1634,8 +1635,16 @@ fn wake_with_no_input_reads_idle_once_the_confirm_window_passes() {
     assert_eq!(*source.0.lock().unwrap().last().unwrap(), CONFIRM_IDLE_MS);
     assert_eq!(monitor.next_wait().0, CONFIRM_SPAN);
 
-    // No input through the whole span: still idle once the window passes.
-    clock.advance(CONFIRM_SPAN.as_millis() as u64);
+    // No input: the compositor reports the already-idle seat through the
+    // freshly armed short notification, and the wake reads idle.
+    clock.advance(CONFIRM_IDLE_MS);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+    // Still idle once the window passes.
+    clock.advance(CONFIRM_SPAN.as_millis() as u64 - CONFIRM_IDLE_MS);
     monitor.finish_confirmation();
     monitor.sync_file().unwrap();
     let idle = read_doc(&out);
@@ -1684,13 +1693,11 @@ fn wake_with_sustained_input_reads_active_with_since_at_the_resume() {
     assert_eq!(read_doc(&out).state, PresenceState::Idle);
 
     // Input through the span, with no two-second gap: active, and `since`
-    // is the resume, not the moment the span elapsed.
-    clock.advance(1_000);
-    monitor.handle_event(PresenceEvent::UserActive).unwrap();
-    assert_eq!(read_doc(&out).state, PresenceState::Idle);
-    clock.advance(1_000);
-    monitor.handle_event(PresenceEvent::UserActive).unwrap();
-    clock.advance(1_000);
+    // is the resume, not the moment the span elapsed. Silence is what
+    // sustained input looks like on this source: the freshly armed
+    // notification never idles, so no `idled` (and therefore no `resumed`)
+    // arrives while input keeps coming.
+    clock.advance(CONFIRM_SPAN.as_millis() as u64);
     monitor.finish_confirmation();
     monitor.sync_file().unwrap();
     let active = read_doc(&out);
@@ -1740,12 +1747,11 @@ fn wake_with_one_stray_event_reads_idle() {
         })
         .unwrap();
 
-    // One stray hardware event after the wake, then the short idle gap: the
-    // desk stays idle, with `since` still at the resume.
-    clock.advance(500);
-    monitor.handle_event(PresenceEvent::UserActive).unwrap();
-    assert_eq!(read_doc(&out).state, PresenceState::Idle);
-    clock.advance(2_000);
+    // One stray hardware event after the wake, then a gap: the desk stays
+    // idle, with `since` still at the resume. The stray itself is silent on
+    // this source — a `resumed` can only follow an `idled` — and only
+    // delays the idle crossing past the short notification's two seconds.
+    clock.advance(2_500);
     monitor
         .handle_event(PresenceEvent::IdleThresholdReached)
         .unwrap();
