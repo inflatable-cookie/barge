@@ -147,14 +147,29 @@ fn threshold_events_work_without_a_counter_and_observe_the_first_idle_bound() {
     assert_eq!(doc.state, PresenceState::Idle);
     assert_eq!(doc.source, SOURCE_IDLE_MONITOR);
 
+    let resumed_at = clock.now_unix_ms();
     monitor
         .handle_event(PresenceEvent::PrepareForSleep {
             starting: false,
             monotonic: clock.monotonic(),
         })
         .unwrap();
-    assert_eq!(read_doc(&out).state, PresenceState::Active);
-    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000]);
+    // The wake runs the activity confirmation instead of assuming the desk
+    // is active: the desk reads idle while the window runs.
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    assert_eq!(*idle.0.lock().unwrap(), [300_000, 2_000]);
+
+    // Input through the confirm span publishes active with `since` at the
+    // resume, holding the shorter first threshold while the resume awaits
+    // its first idle transition.
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(3_000);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    let resumed = read_doc(&out);
+    assert_eq!(resumed.state, PresenceState::Active);
+    assert_eq!(resumed.since_unix_ms, resumed_at);
+    assert_eq!(*idle.0.lock().unwrap(), [300_000, 2_000, 60_000]);
 
     clock.advance(60_000);
     monitor
@@ -166,7 +181,10 @@ fn threshold_events_work_without_a_counter_and_observe_the_first_idle_bound() {
     monitor.finish_confirmation();
     monitor.sync_file().unwrap();
     assert_eq!(read_doc(&out).state, PresenceState::Active);
-    assert_eq!(*idle.0.lock().unwrap(), [300_000, 60_000, 2_000, 300_000]);
+    assert_eq!(
+        *idle.0.lock().unwrap(),
+        [300_000, 2_000, 60_000, 2_000, 300_000]
+    );
 
     monitor
         .handle_event(PresenceEvent::IdleMonitorAvailable(false))
@@ -1567,4 +1585,218 @@ fn failed_confirmation_rearm_does_not_reuse_the_old_resume_time() {
     let active = read_doc(&out);
     assert_eq!(active.state, PresenceState::Active);
     assert_eq!(active.since_unix_ms, new_resume);
+}
+
+#[test]
+fn wake_with_no_input_reads_idle_once_the_confirm_window_passes() {
+    struct Events(Mutex<Vec<u64>>);
+    impl IdleSource for Events {
+        fn arm_idle_watch(&self, ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(ms);
+            Ok(())
+        }
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let temp = barge::testing::TempDir::new("presence-wake-no-input").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(Events(Mutex::new(Vec::new())));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
+
+    // The wake does not assume the desk is active: it arms the short
+    // confirmation watch and reads idle while the window runs.
+    clock.advance(10_000);
+    let resumed_at = clock.now_unix_ms();
+    monitor
+        .handle_event(PresenceEvent::PrepareForSleep {
+            starting: false,
+            monotonic: clock.monotonic(),
+        })
+        .unwrap();
+    let during = read_doc(&out);
+    assert_eq!(during.state, PresenceState::Idle);
+    assert_eq!(during.since_unix_ms, resumed_at);
+    assert_eq!(*source.0.lock().unwrap().last().unwrap(), CONFIRM_IDLE_MS);
+    assert_eq!(monitor.next_wait().0, CONFIRM_SPAN);
+
+    // No input through the whole span: still idle once the window passes.
+    clock.advance(CONFIRM_SPAN.as_millis() as u64);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    let idle = read_doc(&out);
+    assert_eq!(idle.state, PresenceState::Idle);
+    assert_eq!(idle.since_unix_ms, resumed_at);
+}
+
+#[test]
+fn wake_with_sustained_input_reads_active_with_since_at_the_resume() {
+    struct Events(Mutex<Vec<u64>>);
+    impl IdleSource for Events {
+        fn arm_idle_watch(&self, ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(ms);
+            Ok(())
+        }
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let temp = barge::testing::TempDir::new("presence-wake-sustained").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(Events(Mutex::new(Vec::new())));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+
+    clock.advance(10_000);
+    let resumed_at = clock.now_unix_ms();
+    monitor
+        .handle_event(PresenceEvent::PrepareForSleep {
+            starting: false,
+            monotonic: clock.monotonic(),
+        })
+        .unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+
+    // Input through the span, with no two-second gap: active, and `since`
+    // is the resume, not the moment the span elapsed.
+    clock.advance(1_000);
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    clock.advance(1_000);
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    clock.advance(1_000);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    let active = read_doc(&out);
+    assert_eq!(active.state, PresenceState::Active);
+    assert_eq!(active.since_unix_ms, resumed_at);
+    // The confirmed wake settles onto the shorter first idle threshold while
+    // the resume awaits its first idle transition.
+    assert_eq!(*source.0.lock().unwrap().last().unwrap(), 60_000);
+}
+
+#[test]
+fn wake_with_one_stray_event_reads_idle() {
+    struct Events(Mutex<Vec<u64>>);
+    impl IdleSource for Events {
+        fn arm_idle_watch(&self, ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(ms);
+            Ok(())
+        }
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let temp = barge::testing::TempDir::new("presence-wake-stray").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(Events(Mutex::new(Vec::new())));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+
+    clock.advance(10_000);
+    let resumed_at = clock.now_unix_ms();
+    monitor
+        .handle_event(PresenceEvent::PrepareForSleep {
+            starting: false,
+            monotonic: clock.monotonic(),
+        })
+        .unwrap();
+
+    // One stray hardware event after the wake, then the short idle gap: the
+    // desk stays idle, with `since` still at the resume.
+    clock.advance(500);
+    monitor.handle_event(PresenceEvent::UserActive).unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Idle);
+    clock.advance(2_000);
+    monitor
+        .handle_event(PresenceEvent::IdleThresholdReached)
+        .unwrap();
+    clock.advance(500);
+    monitor.finish_confirmation();
+    monitor.sync_file().unwrap();
+    let idle = read_doc(&out);
+    assert_eq!(idle.state, PresenceState::Idle);
+    assert_eq!(idle.since_unix_ms, resumed_at);
+}
+
+#[test]
+fn wake_without_confirmation_support_keeps_the_immediate_active_reading() {
+    struct NoConfirm(Mutex<Vec<u64>>);
+    impl IdleSource for NoConfirm {
+        fn arm_idle_watch(&self, ms: u64) -> Result<()> {
+            self.0.lock().unwrap().push(ms);
+            Ok(())
+        }
+        fn idle_time_ms(&self) -> Option<u64> {
+            None
+        }
+        fn threshold_events_only(&self) -> bool {
+            true
+        }
+        fn supports_activity_confirmation(&self) -> bool {
+            false
+        }
+        fn arm_user_active_watch(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let temp = barge::testing::TempDir::new("presence-wake-no-confirm").unwrap();
+    let out = temp.child("user.json");
+    let clock = Arc::new(FakeClock::new(1_000_000, 1_000_000));
+    let source = Arc::new(NoConfirm(Mutex::new(Vec::new())));
+    let mut monitor = PresenceMonitor::new(
+        &out,
+        Some(source.clone()),
+        Arc::new(FakeSource::new(None)),
+        clock.clone(),
+    );
+    monitor.init(SessionState::ActiveGraphical).unwrap();
+
+    // A source that cannot run the confirmation keeps today's behaviour.
+    clock.advance(10_000);
+    monitor
+        .handle_event(PresenceEvent::PrepareForSleep {
+            starting: false,
+            monotonic: clock.monotonic(),
+        })
+        .unwrap();
+    assert_eq!(read_doc(&out).state, PresenceState::Active);
 }

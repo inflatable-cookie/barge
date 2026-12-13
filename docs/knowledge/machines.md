@@ -603,7 +603,14 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   starts active and can take five minutes to report an already idle seat.
   On wake the helper uses the existing 60-second first idle threshold and
   post-resume sequence; a proven counter-based wake returns to the normal
-  threshold on the first subsequent input.
+  threshold on the first subsequent input. A wake on a threshold-events-only
+  source (Wayland ext-idle-notify) does not assume the desk is active:
+  it runs the same three-second confirmation, reading idle while the
+  window runs. A short idle gap, or no input at all through the span,
+  reads idle; input through the whole span reads active with `since` at
+  the resume, so a Wake-on-LAN with nobody at the desk no longer reports
+  active for the full threshold. Sources that cannot run the confirmation
+  keep the immediate active reading on wake.
   After an ordinary idle transition, the helper waits for three seconds of
   input with no two-second idle gap before reporting active; its `since` time
   is the first resume. A shorter burst leaves the desk idle. Wayland retains
@@ -612,7 +619,9 @@ to read presence files written by `barged presence --output <dir>/<user>.json`
   XSync use the same rule with their idle counters and watches. If a counter
   is sampled while idle after a short burst has already ended, confirmation
   rejects the reading when its idle time reaches two seconds. This does not
-  change startup, wake, lock or inhibitor readings. Logind fallback and macOS
+  change startup, lock or inhibitor readings; counter-based wakes keep
+  their proven path, and only threshold-events-only wakes run the
+  confirmation. Logind fallback and macOS
   polling cannot observe the short gaps and keep their existing behavior.
   Wayland's `get_idle_notification` respects surface idle inhibitors, which
   report active with `source: "idle_monitor"`.

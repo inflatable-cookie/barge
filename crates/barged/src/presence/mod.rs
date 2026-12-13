@@ -486,7 +486,12 @@ pub struct PresenceMonitor {
     session: SessionState,
     idle_monitor_available: bool,
     input_active: Option<bool>,
-    confirmation: Option<(Duration, u64)>,
+    /// Pending activity confirmation: the monotonic instant it started, the
+    /// Unix instant a confirmed active reading reports as `since`, and
+    /// whether any input has been seen since it started. A wake starts
+    /// unconfirmed with no input seen; an ordinary confirmation starts on
+    /// input, so it always has input seen.
+    confirmation: Option<(Duration, u64, bool)>,
     confirmed_since: Option<u64>,
     inhibited: bool,
     in_resume_grace: bool,
@@ -622,10 +627,17 @@ impl PresenceMonitor {
                         self.input_active = None;
                         self.in_resume_grace = false;
                     } else if self.threshold_events_only() {
-                        // A new notification starts non-idle and observes the
-                        // shorter first threshold. Only a counter can prove
-                        // the wake itself had no input.
-                        self.enter_active();
+                        // The wake itself may be a Wake-on-LAN with nobody
+                        // at the desk, so it runs the activity confirmation
+                        // instead of assuming the desk is active. Sources
+                        // that cannot confirm keep the immediate active
+                        // reading below.
+                        if !self.begin_resume_confirmation() {
+                            // A new notification starts non-idle and observes
+                            // the shorter first threshold. Only a counter
+                            // can prove the wake itself had no input.
+                            self.enter_active();
+                        }
                     } else if self.idle_monitor_available {
                         // No input can have followed the notice, so the resume is proven.
                         self.enter_idle(true);
@@ -737,7 +749,7 @@ impl PresenceMonitor {
 
     fn next_wait(&self) -> (Duration, bool) {
         let heartbeat = self.next_heartbeat_wait();
-        if let Some((started, _)) = self.confirmation {
+        if let Some((started, _, _)) = self.confirmation {
             let remaining = self.clock.monotonic().map_or(Duration::ZERO, |now| {
                 CONFIRM_SPAN.saturating_sub(now.saturating_sub(started))
             });
@@ -830,6 +842,8 @@ impl PresenceMonitor {
         if self.confirmation.is_some() {
             if idled {
                 self.reject_confirmation();
+            } else if let Some((_, _, saw_input)) = self.confirmation.as_mut() {
+                *saw_input = true;
             }
             return;
         }
@@ -865,7 +879,43 @@ impl PresenceMonitor {
         let Some(now) = self.clock.monotonic() else {
             return false;
         };
-        self.confirmation = Some((now, self.clock.now_unix_ms()));
+        self.confirmation = Some((now, self.clock.now_unix_ms(), true));
+        if self
+            .idle
+            .as_ref()
+            .is_some_and(|idle| idle.arm_idle_watch(CONFIRM_IDLE_MS).is_err())
+        {
+            self.invalidate_idle();
+        }
+        true
+    }
+
+    /// Start the activity confirmation for a wake on a threshold-events-only
+    /// source instead of assuming the desk is active: the wake itself may be
+    /// a Wake-on-LAN with nobody at the desk, and the seat's own idle
+    /// notification is the only evidence. Returns false when confirmation
+    /// cannot run, keeping today's immediate active reading.
+    ///
+    /// The desk reads idle while the confirmation runs. A short idle gap
+    /// rejects it back to idle, as does a confirm span with no input at all;
+    /// input through the whole span publishes active with `since` at the
+    /// resume.
+    fn begin_resume_confirmation(&mut self) -> bool {
+        if self.session != SessionState::ActiveGraphical
+            || self.inhibited
+            || !self
+                .idle
+                .as_ref()
+                .is_some_and(|idle| idle.supports_activity_confirmation())
+        {
+            return false;
+        }
+        let Some(now) = self.clock.monotonic() else {
+            return false;
+        };
+        self.input_active = Some(false);
+        self.in_resume_grace = false;
+        self.confirmation = Some((now, self.clock.now_unix_ms(), false));
         if self
             .idle
             .as_ref()
@@ -898,7 +948,7 @@ impl PresenceMonitor {
     }
 
     fn finish_confirmation(&mut self) {
-        let Some((started, since)) = self.confirmation else {
+        let Some((started, since, saw_input)) = self.confirmation else {
             return;
         };
         let Some(now) = self.clock.monotonic() else {
@@ -906,6 +956,13 @@ impl PresenceMonitor {
             return;
         };
         if now.saturating_sub(started) < CONFIRM_SPAN {
+            return;
+        }
+        if !saw_input {
+            // No input at all since the resume: the wake had nobody at the
+            // desk. An ordinary confirmation always starts on input, so
+            // this only rejects a wake confirmation.
+            self.reject_confirmation();
             return;
         }
         if !self.threshold_events_only() {
