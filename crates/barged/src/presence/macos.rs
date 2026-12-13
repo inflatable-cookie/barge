@@ -116,6 +116,10 @@ struct CallbackContext {
 struct MacosPresenceSource;
 
 impl IdleSource for MacosPresenceSource {
+    fn supports_activity_confirmation(&self) -> bool {
+        false
+    }
+
     fn arm_idle_watch(&self, _threshold_ms: u64) -> Result<()> {
         self.idle_time_ms()
             .map(|_| ())

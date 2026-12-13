@@ -25,6 +25,9 @@ use crate::{Error, Result};
 
 mod watches;
 
+const CONFIRM_IDLE_MS: u64 = 2_000;
+const CONFIRM_SPAN: Duration = Duration::from_secs(3);
+
 /// Schema identifier for presence files written by `barged presence`.
 pub const PRESENCE_SCHEMA: &str = "barge.presence/1";
 
@@ -153,6 +156,11 @@ pub trait IdleSource: Send + Sync {
     /// Whether the source supplies threshold transitions without a counter.
     fn threshold_events_only(&self) -> bool {
         false
+    }
+
+    /// Whether short idle watches can detect gaps during activity confirmation.
+    fn supports_activity_confirmation(&self) -> bool {
+        true
     }
 
     /// Arm the watch for the next user-activity event.
@@ -478,6 +486,8 @@ pub struct PresenceMonitor {
     session: SessionState,
     idle_monitor_available: bool,
     input_active: Option<bool>,
+    confirmation: Option<(Duration, u64)>,
+    confirmed_since: Option<u64>,
     inhibited: bool,
     in_resume_grace: bool,
     resume: ResumeTracker,
@@ -520,6 +530,8 @@ impl PresenceMonitor {
             session: SessionState::Unknown,
             idle_monitor_available: false,
             input_active: None,
+            confirmation: None,
+            confirmed_since: None,
             inhibited: false,
             in_resume_grace: false,
             resume: ResumeTracker::default(),
@@ -578,12 +590,23 @@ impl PresenceMonitor {
             }
             PresenceEvent::InhibitorChanged(inhibited) => {
                 self.inhibited = inhibited;
+                if inhibited && self.confirmation.take().is_some() {
+                    self.enter_active();
+                }
             }
             PresenceEvent::SessionChanged(next_session) => {
                 let entered_active_graphical = self.session != SessionState::ActiveGraphical
                     && next_session == SessionState::ActiveGraphical;
                 self.session = next_session;
+                if next_session != SessionState::ActiveGraphical
+                    && self.confirmation.take().is_some()
+                {
+                    self.enter_active();
+                }
                 if entered_active_graphical {
+                    if !self.threshold_events_only() {
+                        self.input_active = None;
+                    }
                     self.inhibited = self.inhibitors.is_idle_inhibited();
                     if self.idle_monitor_available {
                         self.refresh_from_idle_query();
@@ -594,6 +617,9 @@ impl PresenceMonitor {
                 starting,
                 monotonic,
             } => {
+                if self.confirmation.take().is_some() {
+                    self.enter_active();
+                }
                 self.resume.observe_prepare_for_sleep(starting, monotonic);
                 if !starting {
                     if monotonic.is_none() {
@@ -612,6 +638,9 @@ impl PresenceMonitor {
             }
             PresenceEvent::Refresh => {
                 self.inhibited = self.inhibitors.refresh_idle_inhibited();
+                if self.inhibited && self.confirmation.take().is_some() {
+                    self.enter_active();
+                }
                 if self.session == SessionState::ActiveGraphical && self.idle_monitor_available {
                     self.refresh_from_idle_query();
                 }
@@ -692,6 +721,8 @@ impl PresenceMonitor {
                 Ok(PresenceEvent::Stop) => break,
                 Ok(event) => self.handle_event(event)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.finish_confirmation();
+                    self.sync_file()?;
                     if refresh_on_timeout {
                         self.handle_event(PresenceEvent::Refresh)?;
                     }
@@ -710,6 +741,14 @@ impl PresenceMonitor {
 
     fn next_wait(&self) -> (Duration, bool) {
         let heartbeat = self.next_heartbeat_wait();
+        if let Some((started, _)) = self.confirmation {
+            let remaining = self.clock.monotonic().map_or(Duration::ZERO, |now| {
+                CONFIRM_SPAN.saturating_sub(now.saturating_sub(started))
+            });
+            if remaining <= heartbeat {
+                return (remaining, false);
+            }
+        }
         let Some(refresh_cap) = self.refresh_interval else {
             return (heartbeat, false);
         };
@@ -748,6 +787,7 @@ impl PresenceMonitor {
     }
 
     fn invalidate_idle(&mut self) {
+        self.confirmation = None;
         self.idle_monitor_available = false;
         self.input_active = None;
         self.in_resume_grace = false;
@@ -787,9 +827,18 @@ impl PresenceMonitor {
     }
 
     fn apply_idle_event(&mut self, idled: bool) {
-        let Some(idle) = self.idle.as_ref() else {
+        let Some(idle) = self.idle.clone() else {
             return;
         };
+        if self.confirmation.is_some() {
+            if idled {
+                self.reject_confirmation();
+            }
+            return;
+        }
+        if !idled && self.begin_confirmation() {
+            return;
+        }
         if idle.threshold_events_only() {
             self.resume.threshold_transition(idled);
             if idled {
@@ -804,6 +853,77 @@ impl PresenceMonitor {
         }
     }
 
+    fn begin_confirmation(&mut self) -> bool {
+        if self.input_active != Some(false)
+            || self.in_resume_grace
+            || self.session != SessionState::ActiveGraphical
+            || self.inhibited
+            || !self
+                .idle
+                .as_ref()
+                .is_some_and(|idle| idle.supports_activity_confirmation())
+        {
+            return false;
+        }
+        let Some(now) = self.clock.monotonic() else {
+            return false;
+        };
+        self.confirmation = Some((now, self.clock.now_unix_ms()));
+        if self
+            .idle
+            .as_ref()
+            .is_some_and(|idle| idle.arm_idle_watch(CONFIRM_IDLE_MS).is_err())
+        {
+            self.invalidate_idle();
+        }
+        true
+    }
+
+    fn reject_confirmation(&mut self) {
+        self.confirmation = None;
+        // Wayland needs the idled short notification to receive the next resumed event.
+        if !self.threshold_events_only()
+            && self
+                .idle
+                .as_ref()
+                .is_some_and(|idle| idle.arm_idle_watch(self.idle_threshold_ms()).is_err())
+        {
+            self.invalidate_idle();
+            return;
+        }
+        self.enter_idle(false);
+    }
+
+    fn finish_confirmation(&mut self) {
+        let Some((started, since)) = self.confirmation else {
+            return;
+        };
+        let Some(now) = self.clock.monotonic() else {
+            self.reject_confirmation();
+            return;
+        };
+        if now.saturating_sub(started) < CONFIRM_SPAN {
+            return;
+        }
+        if !self.threshold_events_only() {
+            match self.idle.as_ref().and_then(|idle| idle.idle_time_ms()) {
+                Some(ms) if ms < CONFIRM_IDLE_MS => {}
+                Some(_) => {
+                    self.reject_confirmation();
+                    return;
+                }
+                None => {
+                    self.invalidate_idle();
+                    return;
+                }
+            }
+        }
+        self.confirmation = None;
+        self.resume.threshold_transition(false);
+        self.confirmed_since = Some(since);
+        self.enter_active();
+    }
+
     /// The idle threshold for the next idle transition: the post-resume bound
     /// while a resume awaits its first idle transition, otherwise five minutes.
     fn idle_threshold_ms(&self) -> u64 {
@@ -815,6 +935,12 @@ impl PresenceMonitor {
     /// awaiting its first idle transition is active until that transition, and
     /// otherwise the five-minute rule applies.
     fn apply_idle_reading(&mut self, idle_ms: u64) {
+        if self.confirmation.is_some() {
+            if idle_ms >= CONFIRM_IDLE_MS {
+                self.reject_confirmation();
+            }
+            return;
+        }
         let reading = match self.clock.monotonic() {
             Some(now) => self.resume.reading(now, idle_ms),
             None => ResumeReading::Unknown,
@@ -828,6 +954,9 @@ impl PresenceMonitor {
             ResumeReading::Idle => self.enter_idle(false),
             ResumeReading::AwaitingIdle => self.enter_active(),
             ResumeReading::Ordinary => {
+                if idle_ms < USER_ACTIVE_IDLE_THRESHOLD_MS && self.begin_confirmation() {
+                    return;
+                }
                 if idle_ms >= USER_ACTIVE_IDLE_THRESHOLD_MS {
                     self.enter_idle(false);
                 } else {
@@ -922,7 +1051,12 @@ impl PresenceMonitor {
         let doc = PresenceDocument {
             schema: PRESENCE_SCHEMA.to_string(),
             state,
-            since_unix_ms: now,
+            since_unix_ms: if state == PresenceState::Active && source == SOURCE_IDLE_MONITOR {
+                self.confirmed_since.take().unwrap_or(now)
+            } else {
+                self.confirmed_since = None;
+                now
+            },
             refreshed_at_unix_ms: now,
             source: source.to_string(),
             idle_suspend_after_s: self.policy_cache.get(),
