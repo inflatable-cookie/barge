@@ -483,7 +483,9 @@ plain runs. Upgrade the daemon first. A tailnet-only deployment can sign with
 an existing client key and still requires the tailnet allowlist. Daemons accept
 legacy clients under the existing request authorization rules.
 Linux native runs default to unit isolation, which hides the pairing state and
-control socket. On macOS, and on Linux with `runs.isolation` explicitly set to
+control socket and Landlock-restricts the run's signals and socket connects
+(the forwarded SSH agent stays reachable). On macOS, and on Linux with
+`runs.isolation` explicitly set to
 `"none"`, native runs are inside the daemon account's trust boundary and can
 pair and approve clients. See [daemon trust and execution limits](machines.md#remote-runs)
 for platform-specific authority and the container mount,

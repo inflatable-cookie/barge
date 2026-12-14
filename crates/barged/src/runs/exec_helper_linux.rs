@@ -3,7 +3,9 @@
 //! `/bin/sh`, Python, glibc, or any runtime libraries in the container image,
 //! and writes the child's exact `wait4` exit code or signal to `<status-path>`.
 //!
-//! Usage: `/.barge-exec __exec-wait <status-path> [--read-env] -- <program> [args...]`
+//! Usage: `/.barge-exec __exec-wait <status-path> [--landlock
+//! [--landlock-abstract] [--landlock-sock=<path>]...] [--read-env] --
+//! <program> [args...]` (Landlock tokens only on the native-unit path)
 
 #![no_std]
 #![no_main]
@@ -142,6 +144,11 @@ mod sys {
     pub const EXIT_GROUP: usize = 231;
     pub const OPENAT: usize = 257;
     pub const PIPE2: usize = 293;
+    pub const PRCTL: usize = 157;
+    pub const FSTAT: usize = 5;
+    pub const LANDLOCK_CREATE_RULESET: usize = 444;
+    pub const LANDLOCK_ADD_RULE: usize = 445;
+    pub const LANDLOCK_RESTRICT_SELF: usize = 446;
 
     #[inline(always)]
     pub unsafe fn syscall6(
@@ -195,6 +202,11 @@ mod sys {
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const WAIT4: usize = 260;
+    pub const PRCTL: usize = 167;
+    pub const FSTAT: usize = 80;
+    pub const LANDLOCK_CREATE_RULESET: usize = 444;
+    pub const LANDLOCK_ADD_RULE: usize = 445;
+    pub const LANDLOCK_RESTRICT_SELF: usize = 446;
 
     #[inline(always)]
     pub unsafe fn syscall6(
@@ -227,6 +239,30 @@ const O_WRONLY: usize = 1;
 const O_CREAT: usize = 0o100;
 const O_TRUNC: usize = 0o1000;
 const O_CLOEXEC: usize = 0o2000000;
+const O_PATH: usize = 0o10000000;
+const O_NOFOLLOW: usize = 0o400000;
+// `struct stat` field offsets differ per architecture; only the fields
+// the pinned-socket check reads are named.
+#[cfg(target_arch = "x86_64")]
+const STAT_MODE_OFFSET: usize = 24;
+#[cfg(target_arch = "x86_64")]
+const STAT_UID_OFFSET: usize = 28;
+#[cfg(target_arch = "aarch64")]
+const STAT_MODE_OFFSET: usize = 16;
+#[cfg(target_arch = "aarch64")]
+const STAT_UID_OFFSET: usize = 20;
+const S_IFMT: u32 = 0o170000;
+const S_IFSOCK: u32 = 0o140000;
+// Landlock values from the kernel's include/uapi/linux/landlock.h. Keep in
+// step with `runs::landlock` in the daemon (the libc fallback helper).
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+const LANDLOCK_ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
+const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u32 = 1;
+const LANDLOCK_SCOPE_SIGNAL: u32 = 1 << 1;
+const LANDLOCK_CREATE_RULESET_VERSION: usize = 1;
+const PR_SET_NO_NEW_PRIVS: usize = 38;
+const EOPNOTSUPP: isize = -95;
 const SIGCHLD: usize = 17;
 const EINTR: isize = -4;
 
@@ -661,6 +697,185 @@ fn env_key(entry: &[u8]) -> &[u8] {
     entry.split(|byte| *byte == b'=').next().unwrap_or_default()
 }
 
+/// Add one path-beneath rule for an already-open parent descriptor.
+/// Returns 0, or a negative errno.
+unsafe fn landlock_add_rule_fd(ruleset_fd: isize, access: u64, parent_fd: isize) -> isize {
+    let mut rule = [0u8; 16];
+    rule[..8].copy_from_slice(&access.to_ne_bytes());
+    rule[8..12].copy_from_slice(&(parent_fd as i32).to_ne_bytes());
+    sys::syscall6(
+        sys::LANDLOCK_ADD_RULE,
+        ruleset_fd as usize,
+        LANDLOCK_RULE_PATH_BENEATH,
+        rule.as_ptr() as usize,
+        0,
+        0,
+        0,
+    )
+}
+
+/// Add one path-beneath rule naming `path` itself (`O_PATH` descriptor).
+/// Returns 0, or a negative errno.
+unsafe fn landlock_add_rule(ruleset_fd: isize, access: u64, path: *const u8) -> isize {
+    let parent_fd = sys::syscall6(
+        sys::OPENAT,
+        AT_FDCWD,
+        path as usize,
+        O_PATH | O_CLOEXEC,
+        0,
+        0,
+        0,
+    );
+    if parent_fd < 0 {
+        return parent_fd;
+    }
+    let added = landlock_add_rule_fd(ruleset_fd, access, parent_fd);
+    sys::syscall6(sys::CLOSE, parent_fd as usize, 0, 0, 0, 0, 0);
+    added
+}
+
+unsafe fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    let mut value = [0u8; 8];
+    value.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_ne_bytes(value)
+}
+
+unsafe fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    let mut value = [0u8; 4];
+    value.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_ne_bytes(value)
+}
+
+/// Open one granted socket `O_NOFOLLOW` and verify the descriptor still
+/// names the pinned socket (socket type plus device/inode/owner).
+/// Returns the descriptor, or -1 for no grant: the path vanished, is a
+/// symlink, is not a socket, or its identity differs from the pin.
+unsafe fn open_pinned_socket(path: *const u8, dev: u64, ino: u64, uid: u64) -> isize {
+    let fd = sys::syscall6(
+        sys::OPENAT,
+        AT_FDCWD,
+        path as usize,
+        O_PATH | O_CLOEXEC | O_NOFOLLOW,
+        0,
+        0,
+        0,
+    );
+    if fd < 0 {
+        return -1;
+    }
+    let mut stat = [0u8; 144];
+    let stated = sys::syscall6(sys::FSTAT, fd as usize, stat.as_mut_ptr() as usize, 0, 0, 0, 0);
+    let pinned = stated == 0
+        && (read_u32(&stat, STAT_MODE_OFFSET) & S_IFMT) == S_IFSOCK
+        && read_u64(&stat, 0) == dev
+        && read_u64(&stat, 8) == ino
+        && u64::from(read_u32(&stat, STAT_UID_OFFSET)) == uid;
+    if pinned {
+        fd
+    } else {
+        sys::syscall6(sys::CLOSE, fd as usize, 0, 0, 0, 0, 0);
+        -1
+    }
+}
+
+/// Parse one decimal field at `bytes[start..]` up to ':'; returns the
+/// value and the offset just past the colon.
+fn parse_decimal_field(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut value: u64 = 0;
+    let mut idx = start;
+    while idx < bytes.len() && bytes[idx] != b':' {
+        let digit = bytes[idx].checked_sub(b'0')?;
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+        idx += 1;
+    }
+    if idx == start || idx >= bytes.len() {
+        return None;
+    }
+    Some((value, idx + 1))
+}
+
+/// Restrict this (child) process: handled rights are `REFER` (allowed on
+/// `/`, so cross-directory rename keeps working) and `RESOLVE_UNIX`
+/// (allowed only on each named socket, pinned by identity and rechecked
+/// on the opened descriptor), with signal scoping always and
+/// abstract-socket scoping when asked. A named socket that does not
+/// exist, is a symlink, or no longer matches its pin gets no rule.
+/// Returns 0, or a negative errno; the caller reports it as a spawn
+/// error and the workload never runs unrestricted.
+unsafe fn apply_landlock(
+    sockets: &[usize],
+    identities: &[(u64, u64, u64)],
+    scope_abstract: bool,
+) -> isize {
+    let abi = sys::syscall6(
+        sys::LANDLOCK_CREATE_RULESET,
+        0,
+        0,
+        LANDLOCK_CREATE_RULESET_VERSION,
+        0,
+        0,
+        0,
+    );
+    if abi < 0 {
+        return abi;
+    }
+    if abi < 9 {
+        return EOPNOTSUPP;
+    }
+    let mut attr = [0u8; 24];
+    attr[..8].copy_from_slice(
+        &(LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_RESOLVE_UNIX).to_ne_bytes(),
+    );
+    let scoped = LANDLOCK_SCOPE_SIGNAL
+        | if scope_abstract {
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET
+        } else {
+            0
+        };
+    attr[16..20].copy_from_slice(&scoped.to_ne_bytes());
+    // Size 20 is the ABI 6..=9 ruleset form (through `scoped`); newer
+    // kernels zero-fill the fields beyond it.
+    let fd = sys::syscall6(
+        sys::LANDLOCK_CREATE_RULESET,
+        attr.as_ptr() as usize,
+        20,
+        0,
+        0,
+        0,
+        0,
+    );
+    if fd < 0 {
+        return fd;
+    }
+    let mut result = landlock_add_rule(fd, LANDLOCK_ACCESS_FS_REFER, c"/".as_ptr() as *const u8);
+    if result == 0 {
+        for (index, &socket) in sockets.iter().enumerate() {
+            let (ino, dev, uid) = identities[index];
+            let parent_fd = open_pinned_socket(socket as *const u8, dev, ino, uid);
+            if parent_fd < 0 {
+                continue;
+            }
+            let added = landlock_add_rule_fd(fd, LANDLOCK_ACCESS_FS_RESOLVE_UNIX, parent_fd);
+            sys::syscall6(sys::CLOSE, parent_fd as usize, 0, 0, 0, 0, 0);
+            if added != 0 {
+                result = added;
+                break;
+            }
+        }
+    }
+    if result == 0 {
+        result = sys::syscall6(sys::PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0);
+    }
+    if result == 0 {
+        result = sys::syscall6(sys::LANDLOCK_RESTRICT_SELF, fd as usize, 0, 0, 0, 0, 0);
+    }
+    sys::syscall6(sys::CLOSE, fd as usize, 0, 0, 0, 0, 0);
+    result
+}
+
 extern "C" fn entry(stack: *const usize) -> ! {
     unsafe {
         let argc = *stack;
@@ -681,8 +896,48 @@ extern "C" fn entry(stack: *const usize) -> ! {
             exit_group(127);
         }
         let status_path = *argv.add(2);
-        let read_env = cstr_bytes(*argv.add(3)) == b"--read-env";
-        let sep = 3 + usize::from(read_env);
+        // Optional Landlock tokens (native-unit path only), then the
+        // optional --read-env, then `--` and the program.
+        let mut idx = 3usize;
+        let mut landlock = false;
+        let mut scope_abstract = false;
+        let mut landlock_sockets = [0usize; 16];
+        // (ino, dev, uid) pins parallel to `landlock_sockets`.
+        let mut landlock_identities = [(0u64, 0u64, 0u64); 16];
+        let mut landlock_socket_count = 0usize;
+        while idx < argc {
+            let token = cstr_bytes(*argv.add(idx));
+            if token == b"--landlock" {
+                landlock = true;
+            } else if token == b"--landlock-abstract" {
+                scope_abstract = true;
+            } else if token.len() > 16 && &token[..16] == b"--landlock-sock=" {
+                // `--landlock-sock=<ino>:<dev>:<uid>:<path>`; malformed
+                // tokens grant nothing. The path continues the token's
+                // own C string after the third colon.
+                if landlock_socket_count < landlock_sockets.len() {
+                    let parse_three = |bytes: &[u8]| -> Option<((u64, u64, u64), usize)> {
+                        let (ino, at) = parse_decimal_field(bytes, 0)?;
+                        let (dev, at) = parse_decimal_field(bytes, at)?;
+                        let (uid, at) = parse_decimal_field(bytes, at)?;
+                        Some(((ino, dev, uid), at))
+                    };
+                    if let Some((identity, path_offset)) =
+                        parse_three(&token[16..])
+                    {
+                        landlock_sockets[landlock_socket_count] =
+                            *argv.add(idx) as usize + 16 + path_offset;
+                        landlock_identities[landlock_socket_count] = identity;
+                        landlock_socket_count += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+            idx += 1;
+        }
+        let read_env = idx < argc && cstr_bytes(*argv.add(idx)) == b"--read-env";
+        let sep = idx + usize::from(read_env);
         if argc <= sep + 1 || cstr_bytes(*argv.add(sep)) != b"--" {
             exit_group(127);
         }
@@ -758,7 +1013,21 @@ extern "C" fn entry(stack: *const usize) -> ! {
             if has_pipe {
                 sys::syscall6(sys::CLOSE, err_pipe[0] as usize, 0, 0, 0, 0, 0);
             }
-            let err = exec_with_path(program, child_argv, envp);
+            let err = if landlock {
+                let restricted =
+                    apply_landlock(
+                        &landlock_sockets[..landlock_socket_count],
+                        &landlock_identities[..landlock_socket_count],
+                        scope_abstract,
+                    );
+                if restricted == 0 {
+                    exec_with_path(program, child_argv, envp)
+                } else {
+                    restricted
+                }
+            } else {
+                exec_with_path(program, child_argv, envp)
+            };
             if has_pipe {
                 let code = (-err) as i32;
                 let bytes = code.to_ne_bytes();

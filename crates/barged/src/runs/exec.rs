@@ -68,12 +68,46 @@ extern "C" fn forward_exec_wait_signal(sig: libc::c_int) {
     }
 }
 
-/// Execute `<status-path> [--read-env] -- <program> [args...]` directly and
-/// write the child's exact exit code or signal into the status file.
+/// Execute `<status-path> [--landlock [--landlock-abstract]
+/// [--landlock-sock=<path>]...] [--read-env] -- <program> [args...]`
+/// directly and write the child's exact exit code or signal into the
+/// status file. The Landlock tokens appear only on the native-unit path;
+/// the child then runs restricted by `runs::landlock`.
 pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     let Some((status_path, rest)) = arguments.split_first() else {
         return ExitCode::from(127);
     };
+    let mut landlock = false;
+    let mut landlock_abstract = false;
+    let mut landlock_sockets: Vec<super::landlock::GrantedSocket> = Vec::new();
+    let mut rest = rest;
+    while let Some((flag, tail)) = rest.split_first() {
+        if flag == "--landlock" {
+            landlock = true;
+        } else if flag == "--landlock-abstract" {
+            landlock_abstract = true;
+        } else if let Some(socket) = flag.strip_prefix("--landlock-sock=") {
+            // `--landlock-sock=<ino>:<dev>:<uid>:<path>`; a malformed
+            // token grants nothing rather than guessing at a path.
+            let mut fields = socket.splitn(4, ':');
+            let parsed = (|| {
+                Some(super::landlock::GrantedSocket {
+                    ino: fields.next()?.parse().ok()?,
+                    dev: fields.next()?.parse().ok()?,
+                    uid: fields.next()?.parse().ok()?,
+                    path: PathBuf::from(fields.next()?),
+                })
+            })();
+            if let Some(pinned) = parsed {
+                if !pinned.path.as_os_str().is_empty() {
+                    landlock_sockets.push(pinned);
+                }
+            }
+        } else {
+            break;
+        }
+        rest = tail;
+    }
     let (read_env, rest) = match rest.split_first() {
         Some((flag, rest)) if flag == "--read-env" => (true, rest),
         _ => (false, rest),
@@ -123,11 +157,16 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     }
     // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
     // the command in its own process group so forwarded SIGTERM/SIGINT reaches
-    // both the command and its descendants.
+    // both the command and its descendants. The Landlock apply is the same
+    // raw-syscall sequence the static helper runs in its child; this helper
+    // process is single-threaded here, and an apply failure fails the spawn.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if landlock {
+                super::landlock::apply(&landlock_sockets, landlock_abstract)?;
             }
             Ok(())
         });
@@ -268,6 +307,9 @@ pub(crate) struct NativeUnit<'a> {
     /// Where the exec helper and the status file are staged.
     pub(crate) build_root: &'a Path,
     pub(crate) exec_helper: &'a Path,
+    /// Landlock grants derived from trusted settings (see
+    /// `runs::landlock`); never from the run request's environment.
+    pub(crate) landlock: super::landlock::LandlockPolicy,
 }
 
 /// Derive an unambiguous podman container name from a validated run ID and
@@ -2879,6 +2921,7 @@ exit 0
             private: &private,
             build_root: &build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -2894,8 +2937,21 @@ exit 0
         let (outcome, stdout) =
             run_native_unit(&unit, &env, &argv, Duration::from_secs(20), &cancelled);
 
-        assert_eq!(outcome, RunOutcome::Exited { code: 23 });
-        assert_eq!(stdout, b"out");
+        if crate::runs::landlock::supported() {
+            assert_eq!(outcome, RunOutcome::Exited { code: 23 });
+            assert_eq!(stdout, b"out");
+        } else {
+            // Below Landlock ABI 9 the helper refuses before exec. An
+            // older ABI yields EOPNOTSUPP (95); a kernel without or
+            // blocking the syscall yields that syscall's own errno.
+            let abi = crate::runs::landlock::abi_version();
+            assert!(
+                matches!(&outcome, RunOutcome::Infrastructure { reason, .. }
+                    if reason.contains("errno") && (abi < 0 || reason.contains("95"))),
+                "expected the ABI refusal, got {outcome:?} (ABI {abi})"
+            );
+            assert!(stdout.is_empty());
+        }
         assert!(
             !container_status_path(&build_root, &name).exists(),
             "the status file is removed once read"
@@ -2905,6 +2961,10 @@ exit 0
     #[cfg(has_static_exec_helper)]
     #[test]
     fn native_unit_cancel_stops_the_unit_before_reporting_cancelled() {
+        if !crate::runs::landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9 for the native layer");
+            return;
+        }
         let temp = TempDir::new("barged-native-unit-cancel").expect("temp dir");
         let (host_env, build_root, state) = native_unit_fixture(&temp);
         let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
@@ -2920,6 +2980,7 @@ exit 0
             private: &private,
             build_root: &build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -3026,6 +3087,7 @@ exit 0
             private: &private,
             build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -3092,6 +3154,10 @@ exit 0
         runtime: &Path,
         name: &str,
     ) {
+        if !crate::runs::landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9 for the native layer");
+            return;
+        }
         if !Path::new("/usr/bin/python3").exists() {
             eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
             return;
@@ -3129,7 +3195,18 @@ exit 0
         assert!(!ready, "a service that exits never reports ready");
         match outcome {
             RunOutcome::Infrastructure { reason, .. } => {
-                assert!(reason.contains("before owning listener"), "{reason}");
+                if crate::runs::landlock::supported() {
+                    assert!(reason.contains("before owning listener"), "{reason}");
+                } else {
+                    // Below Landlock ABI 9 the helper refuses before exec:
+                    // still an infrastructure failure, with the ABI reason
+                    // (EOPNOTSUPP on older ABIs, the probe errno otherwise).
+                    let abi = crate::runs::landlock::abi_version();
+                    assert!(
+                        reason.contains("errno") && (abi < 0 || reason.contains("95")),
+                        "{reason} (ABI {abi})"
+                    );
+                }
             }
             other => panic!("expected an infrastructure failure, got {other:?}"),
         }

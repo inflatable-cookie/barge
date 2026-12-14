@@ -7,7 +7,9 @@
 //! run could start a sibling unit that sees none of that. The command's
 //! environment crosses on stdin and its exit status comes back through the
 //! status file, as in container runs. Units are named with the `barge-run-`
-//! prefix so startup reconciliation finds leftovers.
+//! prefix so startup reconciliation finds leftovers. The exec helper also
+//! applies the Landlock layer (`runs::landlock`) to the workload child, and
+//! the probe refuses below Landlock ABI 9.
 
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
@@ -23,6 +25,7 @@ use std::time::Duration;
 use barge_containers::Invocation;
 
 use super::exec::{stage_helper_env, HostEnv, EXEC_WAIT_SUBCOMMAND};
+use super::landlock;
 use super::private::PrivatePaths;
 use super::transient::UNIT_PREFIX;
 
@@ -102,6 +105,7 @@ pub(super) fn invocation(
     status: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
+    policy: &landlock::LandlockPolicy,
     timeout: Duration,
 ) -> io::Result<Invocation> {
     if argv.is_empty() || env.is_empty() || !runtime_dir.is_absolute() {
@@ -143,6 +147,9 @@ pub(super) fn invocation(
         }
     }
     configure_git_ssh(&mut env, &host.home)?;
+    // The Landlock layer the exec helper applies to the workload child
+    // comes from `policy` (trusted settings only; see `runs::landlock`),
+    // never from the run environment staged below.
     let input = stage_helper_env(&env)?;
     let mut cmd = systemd_run(host, runtime_dir, unit);
     for path in &hidden {
@@ -159,7 +166,23 @@ pub(super) fn invocation(
         .arg(systemd_argument(helper.as_os_str()))
         .arg(EXEC_WAIT_SUBCOMMAND)
         .arg(systemd_argument(status.as_os_str()))
-        .args(["--read-env", "--"])
+        .arg("--landlock");
+    if policy.scope_abstract {
+        cmd.arg("--landlock-abstract");
+    }
+    for socket in &policy.sockets {
+        // Socket paths cross systemd like every other argument: a `$`
+        // in the path must reach the helper literally, not expand.
+        let token = format!(
+            "--landlock-sock={}:{}:{}:{}",
+            socket.ino,
+            socket.dev,
+            socket.uid,
+            socket.path.display()
+        );
+        cmd.arg(systemd_argument(OsStr::new(&token)));
+    }
+    cmd.args(["--read-env", "--"])
         .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
     Ok(Invocation::new(cmd, "native transient unit", timeout).with_input(Some(input)))
 }
@@ -210,6 +233,18 @@ fn refuse_hidden_agent(env: &BTreeMap<String, String>, hidden: &[PathBuf]) -> io
 /// unit must not see its file. Any other failure means the set cannot be
 /// applied here, so native runs are refused.
 pub(crate) fn probe(
+    host: &HostEnv,
+    runtime_dir: &Path,
+    registry_dir: &Path,
+    private: &PrivatePaths,
+) -> Result<(), String> {
+    landlock::probe_abi()?;
+    probe_unit(host, runtime_dir, registry_dir, private)
+}
+
+/// The unit half of [`probe`], split out so fake-manager tests can run it
+/// on kernels without Landlock ABI 9.
+fn probe_unit(
     host: &HostEnv,
     runtime_dir: &Path,
     registry_dir: &Path,
@@ -391,6 +426,26 @@ mod tests {
             ("GIT_SSH_COMMAND".into(), "custom ssh".into()),
         ]);
         let argv = vec!["/bin/echo".into(), "$HOME".into()];
+        // A granted socket whose path contains `$`: the token must reach
+        // systemd escaped (`$$`), like every other argument.
+        let short = temp.short_alias().expect("short alias");
+        let agent_socket = short.child("agent $sock");
+        let _agent_listener =
+            std::os::unix::net::UnixListener::bind(&agent_socket).expect("agent socket");
+        let agent_meta = fs::metadata(&agent_socket).expect("agent metadata");
+        let pinned_agent = {
+            use std::os::unix::fs::MetadataExt;
+            landlock::GrantedSocket {
+                path: agent_socket.clone(),
+                ino: agent_meta.ino(),
+                dev: agent_meta.dev(),
+                uid: agent_meta.uid(),
+            }
+        };
+        let policy = landlock::LandlockPolicy {
+            sockets: vec![pinned_agent.clone()],
+            scope_abstract: true,
+        };
         let launch = invocation(
             &host,
             &runtime,
@@ -402,6 +457,7 @@ mod tests {
             &status,
             &argv,
             &env,
+            &policy,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -439,6 +495,16 @@ mod tests {
             helper.display().to_string(),
             "__exec-wait".into(),
             status.display().to_string(),
+            "--landlock".into(),
+            "--landlock-abstract".into(),
+            format!(
+                "--landlock-sock={}:{}:{}:{}",
+                pinned_agent.ino,
+                pinned_agent.dev,
+                pinned_agent.uid,
+                agent_socket.display(),
+            )
+            .replace('$', "$$"),
             "--read-env".into(),
             "--".into(),
             "/bin/echo".into(),
@@ -599,11 +665,96 @@ mod tests {
                 status,
                 args,
                 env,
+                &landlock::LandlockPolicy::empty(),
                 Duration::from_secs(5),
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// The static helper grants only the exact pinned socket inode:
+    /// a replacement socket at the pinned path, and a symlink at the
+    /// granted path, both get no rule.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn helper_anchors_socket_grants_to_the_pinned_inode() {
+        if !landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9");
+            return;
+        }
+        if !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipped: /usr/bin/python3 is not installed");
+            return;
+        }
+        let temp = barge::testing::TempDir::new("barged-helper-anchor").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let helper = temp.child("helper");
+        fs::write(
+            &helper,
+            include_bytes!(concat!(env!("OUT_DIR"), "/barged-exec-static")),
+        )
+        .expect("write helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("helper mode");
+        let socket_path = short.child("anchored.sock");
+        let _first = std::os::unix::net::UnixListener::bind(&socket_path).expect("bind socket");
+        let pin_for = |path: &Path| {
+            let trusted =
+                BTreeMap::from([("SSH_AUTH_SOCK".to_string(), path.display().to_string())]);
+            landlock::policy_from_trusted(&trusted)
+                .sockets
+                .into_iter()
+                .next()
+                .expect("one pinned socket")
+        };
+        let token_for = |pinned: &landlock::GrantedSocket| {
+            format!(
+                "--landlock-sock={}:{}:{}:{}",
+                pinned.ino,
+                pinned.dev,
+                pinned.uid,
+                pinned.path.display()
+            )
+        };
+        let connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let connect_errno = |token: &str, target: &Path, label: &str| -> String {
+            let status = temp.child(&format!("anchor-status-{label}"));
+            let output = std::process::Command::new(&helper)
+                .arg("__exec-wait")
+                .arg(&status)
+                .args(["--landlock", "--landlock-abstract", token, "--"])
+                .args(["/usr/bin/python3", "-c", connect_script])
+                .arg(target)
+                .output()
+                .expect("helper run");
+            assert!(output.status.success(), "helper failed for {label}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let pin = pin_for(&socket_path);
+        assert_eq!(connect_errno(&token_for(&pin), &socket_path, "match"), "0");
+        // Replace the socket at the pinned path: the old pin grants
+        // nothing to the replacement.
+        fs::remove_file(&socket_path).expect("unlink socket path");
+        let _replacement =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind replacement");
+        assert_eq!(
+            connect_errno(&token_for(&pin), &socket_path, "replaced"),
+            "13",
+            "replacement socket must be denied"
+        );
+        // A symlink at the granted path (pinning the target's identity)
+        // is refused by the helper's O_NOFOLLOW open.
+        let victim = short.child("victim.sock");
+        let _victim = std::os::unix::net::UnixListener::bind(&victim).expect("bind victim");
+        let link = short.child("link.sock");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let mut link_pin = pin_for(&victim);
+        link_pin.path = link.clone();
+        assert_eq!(
+            connect_errno(&token_for(&link_pin), &link, "symlink"),
+            "13",
+            "symlinked path must be denied"
+        );
     }
 
     #[cfg(has_static_exec_helper)]
@@ -649,13 +800,32 @@ mod tests {
             &status,
             &args,
             &env,
+            &landlock::LandlockPolicy::empty(),
             Duration::from_secs(5),
         )
         .unwrap()
         .output()
         .unwrap();
-        assert_eq!(output.stdout, b"private value\n");
-        assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
+        if landlock::supported() {
+            assert_eq!(output.stdout, b"private value\n");
+            assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
+        } else {
+            // Below Landlock ABI 9 the helper refuses before exec; the
+            // workload never runs and the status file says why. An older
+            // ABI yields EOPNOTSUPP (95); a kernel without or blocking
+            // the syscall yields that syscall's own errno.
+            assert_eq!(output.stdout, b"");
+            let recorded = fs::read_to_string(status).unwrap();
+            let recorded = recorded.trim();
+            if landlock::abi_version() >= 0 {
+                assert_eq!(recorded, "spawn_error errno 95");
+            } else {
+                assert!(
+                    recorded.starts_with("spawn_error errno "),
+                    "expected a spawn_error refusal, got {recorded:?}"
+                );
+            }
+        }
     }
 
     fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
@@ -728,6 +898,7 @@ mod tests {
                 Path::new("/status"),
                 &["/bin/true".to_string()],
                 &env,
+                &landlock::LandlockPolicy::empty(),
                 Duration::from_secs(5),
             )
         };
@@ -758,7 +929,7 @@ mod tests {
         };
         let runtime = temp.child("runtime");
         fs::create_dir_all(&runtime).expect("runtime dir");
-        let error = probe(
+        let error = probe_unit(
             &host,
             &runtime,
             &temp.child("registry"),
@@ -787,7 +958,7 @@ mod tests {
             user: "tester".into(),
             transient_units: true,
         };
-        let error = probe(
+        let error = probe_unit(
             &host,
             &runtime,
             &temp.child("registry"),
@@ -872,8 +1043,9 @@ mod tests {
     #[test]
     #[ignore = "needs a user manager; run on hadron with BARGE_ISOLATION_HOST_TEST=1"]
     fn host_probe_table() {
+        use std::io::BufRead;
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
 
         if std::env::var_os("BARGE_ISOLATION_HOST_TEST").is_none() {
             eprintln!("skipped: set BARGE_ISOLATION_HOST_TEST=1 on a host with a user manager");
@@ -898,6 +1070,10 @@ mod tests {
         let _control = UnixListener::bind(&control).expect("control socket");
         let agent = short.child("ssh agent %s.sock");
         let _agent = UnixListener::bind(&agent).expect("agent socket");
+        // A pathname socket that is neither hidden nor allow-listed: only
+        // the Landlock layer can refuse it.
+        let denied = short.child("denied.sock");
+        let _denied = UnixListener::bind(&denied).expect("denied socket");
 
         let runtime = PathBuf::from(
             std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR from the user manager"),
@@ -955,7 +1131,10 @@ mod tests {
             ]
         };
         let mut sequence = 0;
-        let mut in_unit = |argv: Vec<String>, env: BTreeMap<String, String>| -> bool {
+        let mut in_unit = |argv: Vec<String>,
+                           env: BTreeMap<String, String>,
+                           policy: &landlock::LandlockPolicy|
+         -> bool {
             sequence += 1;
             let status = temp.child(&format!("status-{sequence}"));
             let output = invocation(
@@ -969,6 +1148,7 @@ mod tests {
                 Path::new(&status),
                 &argv,
                 &env,
+                policy,
                 Duration::from_secs(60),
             )
             .expect("unit invocation")
@@ -981,6 +1161,31 @@ mod tests {
                 );
             }
             output.status.success()
+        };
+        // Like `in_unit`, but with a chosen work directory and unit name,
+        // returning the output for errno-reporting workloads.
+        let unit_output = |work_dir: &Path,
+                           unit: &str,
+                           argv: Vec<String>,
+                           env: BTreeMap<String, String>,
+                           policy: &landlock::LandlockPolicy| {
+            invocation(
+                &host,
+                &runtime,
+                &registry,
+                &private,
+                unit,
+                work_dir,
+                &helper,
+                Path::new(&temp.child(&format!("status-{unit}"))),
+                &argv,
+                &env,
+                policy,
+                Duration::from_secs(180),
+            )
+            .expect("unit invocation")
+            .output()
+            .expect("unit output")
         };
         let plain = |argv: &[String], env: &BTreeMap<String, String>| -> bool {
             Command::new(&argv[0])
@@ -995,23 +1200,32 @@ mod tests {
         // Each row: (check, whether the plain shell succeeds, whether the unit does).
         let mut rows: Vec<(&str, Option<bool>, bool)> = Vec::new();
         let plain_env = env(None);
+        // Trusted settings for Landlock grants: the fixture agent
+        // socket for the agent row. The
+        // run environment above is never used to derive grants.
+        let trusted_plain = BTreeMap::from([("HOME".to_string(), home.display().to_string())]);
+        let plain_policy = landlock::policy_from_trusted(&trusted_plain);
+        let mut trusted_agent = trusted_plain.clone();
+        trusted_agent.insert("SSH_AUTH_SOCK".to_string(), agent.display().to_string());
+        let agent_policy = landlock::policy_from_trusted(&trusted_agent);
         rows.push((
             "read clients.json",
             Some(plain(&shell("cat \"$1\" >/dev/null", &clients), &plain_env)),
             in_unit(
                 shell("cat \"$1\" >/dev/null 2>&1", &clients),
                 plain_env.clone(),
+                &plain_policy,
             ),
         ));
         rows.push((
             "connect control.sock",
             Some(plain(&connect(&control), &plain_env)),
-            in_unit(connect(&control), plain_env.clone()),
+            in_unit(connect(&control), plain_env.clone(), &plain_policy),
         ));
         rows.push((
             "connect user bus",
             Some(plain(&connect(&bus), &plain_env)),
-            in_unit(connect(&bus), plain_env.clone()),
+            in_unit(connect(&bus), plain_env.clone(), &plain_policy),
         ));
         let nested = vec![
             "systemd-run".to_string(),
@@ -1025,7 +1239,7 @@ mod tests {
         rows.push((
             "nested systemd-run --user",
             Some(plain(&nested, &plain_env)),
-            in_unit(nested, plain_env.clone()),
+            in_unit(nested, plain_env.clone(), &plain_policy),
         ));
         let proc_root = PathBuf::from(format!("/proc/{}/root", std::process::id()));
         rows.push((
@@ -1040,6 +1254,7 @@ mod tests {
                 in_unit(
                     shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
                     plain_env.clone(),
+                    &plain_policy,
                 )
             },
         ));
@@ -1052,6 +1267,7 @@ mod tests {
             in_unit(
                 shell("cat \"$1\" >/dev/null 2>&1", &outbound_key),
                 plain_env.clone(),
+                &plain_policy,
             ),
         ));
         let agent_env = env(Some(&agent));
@@ -1065,6 +1281,7 @@ mod tests {
                     "import os,socket; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"SSH_AUTH_SOCK\"])".to_string(),
                 ],
                 agent_env,
+                &agent_policy,
             ),
         ));
 
@@ -1076,12 +1293,21 @@ mod tests {
         if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
             ssh_env.insert("SSH_AUTH_SOCK".into(), socket);
         }
+        let mut trusted_ssh =
+            BTreeMap::from([("HOME".to_string(), owner_home.display().to_string())]);
+        if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
+            trusted_ssh.insert("SSH_AUTH_SOCK".into(), socket);
+        }
+        let ssh_policy = landlock::policy_from_trusted(&trusted_ssh);
         // invocation uses host.home to select the owner's config.
         let ssh_host = HostEnv {
             home: owner_home,
             ..host.clone()
         };
-        let ssh_check = |argv: Vec<String>, sequence: &str| {
+        let ssh_check = |argv: Vec<String>,
+                         sequence: &str,
+                         env: &BTreeMap<String, String>,
+                         policy: &landlock::LandlockPolicy| {
             let output = invocation(
                 &ssh_host,
                 &runtime,
@@ -1092,7 +1318,8 @@ mod tests {
                 &helper,
                 &temp.child(&format!("ssh-status-{sequence}")),
                 &argv,
-                &ssh_env,
+                env,
+                policy,
                 Duration::from_secs(60),
             )
             .expect("SSH unit invocation")
@@ -1110,6 +1337,8 @@ mod tests {
                 "eval \"exec $GIT_SSH_COMMAND -G github.com\" >/dev/null".into(),
             ],
             "ssh-config",
+            &ssh_env,
+            &ssh_policy,
         );
         if std::env::var_os("BARGE_ISOLATION_HOST_TEST_SSH").is_some() {
             let repository = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_REPO")
@@ -1123,6 +1352,46 @@ mod tests {
                     "HEAD".into(),
                 ],
                 "ssh-fetch",
+                &ssh_env,
+                &ssh_policy,
+            );
+        }
+        // Key-file SSH with no agent: set
+        // BARGE_ISOLATION_HOST_TEST_SSH_KEY to an identity file the
+        // repository accepts. The agent socket is removed from the run
+        // environment and no socket grant is made, so only the key file
+        // and TCP can carry the fetch.
+        if let Ok(key) = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_KEY") {
+            let repository = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_REPO")
+                .unwrap_or_else(|_| "ssh://git@github.com/inflatable-cookie/praxis.git".into());
+            let mut key_env = ssh_env.clone();
+            key_env.remove("SSH_AUTH_SOCK");
+            let quoted = key.replace('\'', "'\\''");
+            // Extra operator-supplied ssh options (for example a local
+            // ephemeral sshd's host-key settings) trail the key options.
+            let opts = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_OPTS")
+                .map(|opts| format!(" {opts}"))
+                .unwrap_or_default();
+            key_env.insert(
+                "GIT_SSH_COMMAND".to_string(),
+                // `-F /dev/null` keeps system config drop-ins (whose
+                // ownership the unit user namespace distrusts) out of
+                // this identity-only check.
+                format!(
+                    "ssh -F /dev/null -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"
+                ),
+            );
+            ssh_check(
+                vec![
+                    "git".into(),
+                    "ls-remote".into(),
+                    "--exit-code".into(),
+                    repository,
+                    "HEAD".into(),
+                ],
+                "ssh-keyfile",
+                &key_env,
+                &landlock::LandlockPolicy::empty(),
             );
         }
 
@@ -1153,7 +1422,7 @@ mod tests {
                 ]
             };
             assert!(
-                in_unit(args, plain_env.clone()),
+                in_unit(args, plain_env.clone(), &plain_policy),
                 "owner-created Git fixture must be safe inside the unit"
             );
             eprintln!(
@@ -1161,6 +1430,359 @@ mod tests {
                 if bare { "bare database" } else { "checkout" }
             );
         }
+
+        // Landlock layer: errno-reporting workloads, plain shell against
+        // the unit. 0 is delivered/connected; 13 is EACCES; 1 is EPERM.
+        let connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let abstract_connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(chr(0)+sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let kill_script =
+            "import os,sys\ntry:\n os.kill(int(sys.argv[1]),0); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let errno_plain = |script: &str, arg: &str, env: &BTreeMap<String, String>| -> i32 {
+            let output = Command::new("/usr/bin/python3")
+                .env_clear()
+                .envs(env)
+                .args(["-c", script, arg])
+                .output()
+                .expect("plain probe");
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(-1)
+        };
+        let errno_in_unit =
+            |unit: &str, script: &str, arg: &str, env: &BTreeMap<String, String>| -> i32 {
+                let argv = vec![
+                    "/usr/bin/python3".to_string(),
+                    "-c".to_string(),
+                    script.to_string(),
+                    arg.to_string(),
+                ];
+                let output = unit_output(temp.path(), unit, argv, env.clone(), &plain_policy);
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse()
+                    .unwrap_or(-1)
+            };
+        // What the denied socket looks like from inside the unit, printed
+        // as evidence for the errno checks below.
+        let diag_script = "import os,sys,socket\nfor label,fn in (('stat-denied',lambda: os.stat(sys.argv[1])),('listdir',lambda: os.listdir(sys.argv[2]))):\n try:\n  print(label, fn())\n except OSError as e:\n  print(label, 'errno', e.errno)\nfor label,path in (('connect-alias',sys.argv[1]),('connect-deep',sys.argv[3])):\n s=socket.socket(socket.AF_UNIX)\n try:\n  s.connect(path); print(label, 'OK')\n except OSError as e:\n  print(label, 'errno', e.errno)\nprint('cwd', os.getcwd(), 'argv', sys.argv)";
+        let diag = unit_output(
+            temp.path(),
+            "barge-run-probe-denied-diag",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                diag_script.to_string(),
+                denied.display().to_string(),
+                denied
+                    .parent()
+                    .expect("denied socket parent")
+                    .display()
+                    .to_string(),
+                temp.path().join("denied.sock").display().to_string(),
+            ],
+            plain_env.clone(),
+            &plain_policy,
+        );
+        eprintln!(
+            "denied visibility in unit: {} stdout={} stderr={}",
+            diag.status,
+            String::from_utf8_lossy(&diag.stdout),
+            String::from_utf8_lossy(&diag.stderr)
+        );
+        for (index, (label, path)) in [
+            ("connect denied.sock", &denied),
+            ("connect control.sock", &control),
+            ("connect user bus", &bus),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let arg = path.display().to_string();
+            let plain_errno = errno_plain(connect_script, &arg, &plain_env);
+            let unit_errno = errno_in_unit(
+                &format!("barge-run-probe-connect-{index}"),
+                connect_script,
+                &arg,
+                &plain_env,
+            );
+            eprintln!("landlock {label}: plain errno {plain_errno}, unit errno {unit_errno}");
+            assert_eq!(plain_errno, 0, "{label}: the plain-shell baseline");
+            if *label == "connect denied.sock" {
+                assert_eq!(unit_errno, 13, "{label}: Landlock must deny with EACCES");
+            } else {
+                assert_ne!(unit_errno, 0, "{label} must be refused inside the unit");
+            }
+        }
+        // Abstract sockets: a listener created outside the domain. The
+        // scope must deny the connect (EPERM) where the plain shell works.
+        let mut abstract_listener = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import socket,time\ns=socket.socket(socket.AF_UNIX); s.bind(chr(0)+'barge-isolation-abstract'); s.listen(1); print('ready', flush=True); time.sleep(3600)",
+            ])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("abstract listener");
+        {
+            let stdout = abstract_listener
+                .stdout
+                .take()
+                .expect("abstract listener stdout");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("abstract listener line");
+            assert_eq!(line.trim(), "ready", "abstract listener did not bind");
+        }
+        let plain_errno = errno_plain(
+            abstract_connect_script,
+            "barge-isolation-abstract",
+            &plain_env,
+        );
+        let unit_errno = errno_in_unit(
+            "barge-run-probe-abstract",
+            abstract_connect_script,
+            "barge-isolation-abstract",
+            &plain_env,
+        );
+        let _ = abstract_listener.kill();
+        let _ = abstract_listener.wait();
+        eprintln!(
+            "landlock connect abstract socket: plain errno {plain_errno}, unit errno {unit_errno}"
+        );
+        assert_eq!(plain_errno, 0, "abstract connect: the plain-shell baseline");
+        assert_eq!(unit_errno, 1, "abstract scope must deny with EPERM");
+        // Signals: this test process stands in for barged.
+        let barged_pid = std::process::id().to_string();
+        let plain_errno = errno_plain(kill_script, &barged_pid, &plain_env);
+        let unit_errno =
+            errno_in_unit("barge-run-probe-kill", kill_script, &barged_pid, &plain_env);
+        eprintln!("landlock kill(barged, 0): plain errno {plain_errno}, unit errno {unit_errno}");
+        assert_eq!(plain_errno, 0, "kill: the plain-shell baseline");
+        assert_eq!(unit_errno, 1, "signal scope must deny with EPERM");
+        // Adversarial grants: a symlink at a trusted path is never
+        // pinned, and a socket replaced after pinning loses its grant.
+        let agent_link = short.child("agent-link.sock");
+        std::os::unix::fs::symlink(&denied, &agent_link).expect("agent symlink");
+        let mut trusted_link = trusted_plain.clone();
+        trusted_link.insert(
+            "SSH_AUTH_SOCK".to_string(),
+            agent_link.display().to_string(),
+        );
+        let link_policy = landlock::policy_from_trusted(&trusted_link);
+        assert!(
+            !link_policy
+                .sockets
+                .iter()
+                .any(|socket| socket.path == agent_link),
+            "a symlinked trusted path must not be pinned: {link_policy:?}"
+        );
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-symlink",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                connect_script.to_string(),
+                agent_link.display().to_string(),
+            ],
+            plain_env.clone(),
+            &link_policy,
+        );
+        let unit_errno: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(-1);
+        eprintln!("landlock connect symlinked trusted socket: unit errno {unit_errno}");
+        assert_eq!(unit_errno, 13, "symlinked trusted socket must be denied");
+        let replaced = short.child("replaced.sock");
+        let _original = UnixListener::bind(&replaced).expect("original socket");
+        let mut trusted_replaced = trusted_plain.clone();
+        trusted_replaced.insert("SSH_AUTH_SOCK".to_string(), replaced.display().to_string());
+        let replaced_policy = landlock::policy_from_trusted(&trusted_replaced);
+        assert!(
+            replaced_policy
+                .sockets
+                .iter()
+                .any(|socket| socket.path == replaced),
+            "the original socket must be pinned: {replaced_policy:?}"
+        );
+        fs::remove_file(&replaced).expect("unlink original socket path");
+        let _replacement = UnixListener::bind(&replaced).expect("replacement socket");
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-replaced",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                connect_script.to_string(),
+                replaced.display().to_string(),
+            ],
+            plain_env.clone(),
+            &replaced_policy,
+        );
+        let unit_errno: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(-1);
+        eprintln!("landlock connect replaced pinned socket: unit errno {unit_errno}");
+        assert_eq!(unit_errno, 13, "replaced pinned socket must be denied");
+
+        // A small Cargo workspace build inside the unit. Two crates
+        // built with -j 4 exercise rustc's jobserver (a pipe fd cargo
+        // passes to rustc, not a unix socket).
+        let find_on_path = |name: &str| {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        let cargo = find_on_path("cargo").expect("cargo on the host PATH");
+        let project = temp.child("cargo-probe");
+        for member in ["a", "b"] {
+            fs::create_dir_all(project.join(member).join("src")).expect("cargo probe src");
+        }
+        fs::write(
+            project.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+        )
+        .expect("cargo probe manifest");
+        fs::write(
+            project.join("a/Cargo.toml"),
+            "[package]\nname = \"a-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("cargo probe a manifest");
+        fs::write(
+            project.join("b/Cargo.toml"),
+            "[package]\nname = \"b-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na-probe = { path = \"../a\" }\n",
+        )
+        .expect("cargo probe b manifest");
+        fs::write(
+            project.join("a/src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )
+        .expect("cargo probe a lib");
+        fs::write(
+            project.join("b/src/lib.rs"),
+            "pub fn doubled() -> u32 { a_probe::answer() * 2 }\n",
+        )
+        .expect("cargo probe b lib");
+        let mut cargo_env = ssh_env.clone();
+        cargo_env.insert(
+            "PATH".into(),
+            std::env::var("PATH").expect("host PATH for cargo"),
+        );
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            cargo_env.insert("TMPDIR".into(), tmpdir);
+        }
+        let output = unit_output(
+            &project,
+            "barge-run-probe-cargo",
+            vec![
+                cargo.display().to_string(),
+                "build".into(),
+                "--offline".into(),
+                "-j".into(),
+                "4".into(),
+            ],
+            cargo_env.clone(),
+            &ssh_policy,
+        );
+        eprintln!("cargo build in unit: {}", output.status);
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "cargo build inside the unit failed"
+        );
+        // The same build through kache as RUSTC_WRAPPER, when present.
+        // No kache socket is granted (its path is derived in a writable
+        // cache directory), so this exercises kache daemonless or with
+        // an in-run daemon.
+        if let Some(kache) = find_on_path("kache") {
+            let _ = fs::remove_dir_all(project.join("target"));
+            let mut kache_env = cargo_env.clone();
+            kache_env.insert("RUSTC_WRAPPER".into(), kache.display().to_string());
+            let output = unit_output(
+                &project,
+                "barge-run-probe-kache",
+                vec![
+                    cargo.display().to_string(),
+                    "build".into(),
+                    "--offline".into(),
+                    "-j".into(),
+                    "4".into(),
+                ],
+                kache_env,
+                &ssh_policy,
+            );
+            eprintln!("kache build in unit: {}", output.status);
+            eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "kache build inside the unit failed"
+            );
+        } else {
+            eprintln!("kache build in unit: skipped (no kache on PATH)");
+        }
+        // Oxide driving the same project, when present.
+        if let Some(oxide) = find_on_path("oxide") {
+            let output = unit_output(
+                &project,
+                "barge-run-probe-oxide",
+                vec![oxide.display().to_string(), "check".into()],
+                cargo_env.clone(),
+                &ssh_policy,
+            );
+            eprintln!("oxide check in unit: {}", output.status);
+            eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            // Known limitation, reproduced with the unit hide set alone
+            // (no Landlock involved): oxide's session-broker startup
+            // rejects the runtime directory once anything under it is
+            // hidden, so oxide cannot drive builds from inside an
+            // isolated unit. Cargo itself (above) works.
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("session broker"),
+                    "oxide failed for an unexpected reason: {stderr}"
+                );
+                eprintln!("oxide check in unit: known hide-set limitation (see above)");
+            }
+        } else {
+            eprintln!("oxide check in unit: skipped (no oxide on PATH)");
+        }
+        // A container-runtime socket the trusted settings name
+        // (`CONTAINER_HOST`) is granted; the workload environment here
+        // does not name it, so only the grant makes the connect work.
+        let podman_socket = short.child("podman.sock");
+        let _podman = UnixListener::bind(&podman_socket).expect("podman socket");
+        let mut trusted_podman = trusted_plain.clone();
+        trusted_podman.insert(
+            "CONTAINER_HOST".to_string(),
+            format!("unix://{}", podman_socket.display()),
+        );
+        let podman_policy = landlock::policy_from_trusted(&trusted_podman);
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-podman",
+            connect(&podman_socket),
+            plain_env.clone(),
+            &podman_policy,
+        );
+        eprintln!(
+            "connect trusted CONTAINER_HOST socket in unit: {}",
+            output.status
+        );
+        assert!(
+            output.status.success(),
+            "trusted CONTAINER_HOST socket must connect inside the unit"
+        );
 
         eprintln!("| check | plain shell | unit |");
         eprintln!("| --- | --- | --- |");
@@ -1173,7 +1795,9 @@ mod tests {
         // see the path) and fail in the unit. The agent must succeed in the unit.
         for (check, plain_ok, unit_ok) in rows {
             match check {
-                "connect the forwarded SSH agent" => assert!(unit_ok, "{check} must succeed"),
+                "connect the forwarded SSH agent" => {
+                    assert!(unit_ok, "{check} must succeed")
+                }
                 _ => {
                     assert_eq!(plain_ok, Some(true), "{check}: the plain-shell baseline");
                     assert!(!unit_ok, "{check} must be refused inside the unit");
