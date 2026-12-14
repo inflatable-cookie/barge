@@ -1,0 +1,1 @@
+Recorded the design for keeping native run commands away from barged's pairing keys and control socket (barge#327). No runtime change: runs keep barged's account and behaviour until the isolation slices land.
