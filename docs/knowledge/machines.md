@@ -774,8 +774,18 @@ platform runs and execute commands it is sent, strictly within these limits:
   restarted daemon stops units an earlier one left behind, from the
   `native-units-used` marker in its state directory. Linux barged sets `PR_SET_DUMPABLE=0` at start whatever the
   setting, so same-uid processes cannot read its memory or `/proc` entries.
-  Real-host check: the ignored `host_probe_table` test
-  (`BARGE_ISOLATION_HOST_TEST=1`, see `crates/barged/src/runs/native_unit.rs`).
+  In isolated native runs, Git defaults to `ssh -F ~/.ssh/config` when that
+  file exists, or `ssh -F /dev/null` otherwise. This avoids system SSH config
+  includes whose root ownership is unmapped in the unit; the owner's config and
+  SSH agent remain available. An existing `GIT_SSH_COMMAND` (including one in
+  `runs.env`) takes precedence. System SSH settings are therefore not applied
+  by this default. Owner-created run checkouts and Cargo Git databases retain
+  their mapped ownership; files owned by another uid can fail Git's ownership
+  checks. Root-owned setuid helpers cannot gain root in the unit's user
+  namespace, where root is unmapped; builds that require them need another run
+  environment. Real-host check: the ignored `host_probe_table` test
+  (`BARGE_ISOLATION_HOST_TEST=1`, optionally `BARGE_ISOLATION_HOST_TEST_SSH=1`
+  for a real private Git fetch; see `crates/barged/src/runs/native_unit.rs`).
 - **Isolation rulings (Tom, 2026-12-14, decided direction):** (1) Accept the
   workstation residuals: native runs still reach the owner's files and the
   network, and session-bus tools do not work inside them. (2) Keep forwarding
