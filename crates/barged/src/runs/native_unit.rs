@@ -1262,7 +1262,7 @@ mod tests {
             };
         // What the denied socket looks like from inside the unit, printed
         // as evidence for the errno checks below.
-        let diag_script = "import os,sys\nfor label,fn in (('stat-denied',lambda: os.stat(sys.argv[1])),('listdir',lambda: os.listdir(sys.argv[2])),('stat-alias',lambda: os.stat(sys.argv[2]))):\n try:\n  print(label, fn())\n except OSError as e:\n  print(label, 'errno', e.errno)";
+        let diag_script = "import os,sys,socket\nfor label,fn in (('stat-denied',lambda: os.stat(sys.argv[1])),('listdir',lambda: os.listdir(sys.argv[2]))):\n try:\n  print(label, fn())\n except OSError as e:\n  print(label, 'errno', e.errno)\nfor label,path in (('connect-alias',sys.argv[1]),('connect-deep',sys.argv[3])):\n s=socket.socket(socket.AF_UNIX)\n try:\n  s.connect(path); print(label, 'OK')\n except OSError as e:\n  print(label, 'errno', e.errno)\nprint('cwd', os.getcwd(), 'argv', sys.argv)";
         let diag = unit_output(
             temp.path(),
             "barge-run-probe-denied-diag",
@@ -1274,6 +1274,10 @@ mod tests {
                 denied
                     .parent()
                     .expect("denied socket parent")
+                    .display()
+                    .to_string(),
+                temp.path()
+                    .join("denied.sock")
                     .display()
                     .to_string(),
             ],
