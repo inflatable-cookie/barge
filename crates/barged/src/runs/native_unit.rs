@@ -1260,6 +1260,31 @@ mod tests {
                     .parse()
                     .unwrap_or(-1)
             };
+        // What the denied socket looks like from inside the unit, printed
+        // as evidence for the errno checks below.
+        let diag_script = "import os,sys\nfor label,fn in (('stat-denied',lambda: os.stat(sys.argv[1])),('listdir',lambda: os.listdir(sys.argv[2])),('stat-alias',lambda: os.stat(sys.argv[2]))):\n try:\n  print(label, fn())\n except OSError as e:\n  print(label, 'errno', e.errno)";
+        let diag = unit_output(
+            temp.path(),
+            "barge-run-probe-denied-diag",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                diag_script.to_string(),
+                denied.display().to_string(),
+                denied
+                    .parent()
+                    .expect("denied socket parent")
+                    .display()
+                    .to_string(),
+            ],
+            plain_env.clone(),
+        );
+        eprintln!(
+            "denied visibility in unit: {} stdout={} stderr={}",
+            diag.status,
+            String::from_utf8_lossy(&diag.stdout),
+            String::from_utf8_lossy(&diag.stderr)
+        );
         for (index, (label, path)) in [
             ("connect denied.sock", &denied),
             ("connect control.sock", &control),
