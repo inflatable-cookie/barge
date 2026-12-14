@@ -173,7 +173,13 @@ pub(super) fn invocation(
     for socket in &policy.sockets {
         // Socket paths cross systemd like every other argument: a `$`
         // in the path must reach the helper literally, not expand.
-        let token = format!("--landlock-sock={}", socket.display());
+        let token = format!(
+            "--landlock-sock={}:{}:{}:{}",
+            socket.ino,
+            socket.dev,
+            socket.uid,
+            socket.path.display()
+        );
         cmd.arg(systemd_argument(OsStr::new(&token)));
     }
     cmd.args(["--read-env", "--"])
@@ -426,8 +432,18 @@ mod tests {
         let agent_socket = short.child("agent $sock");
         let _agent_listener =
             std::os::unix::net::UnixListener::bind(&agent_socket).expect("agent socket");
+        let agent_meta = fs::metadata(&agent_socket).expect("agent metadata");
+        let pinned_agent = {
+            use std::os::unix::fs::MetadataExt;
+            landlock::GrantedSocket {
+                path: agent_socket.clone(),
+                ino: agent_meta.ino(),
+                dev: agent_meta.dev(),
+                uid: agent_meta.uid(),
+            }
+        };
         let policy = landlock::LandlockPolicy {
-            sockets: vec![agent_socket.clone()],
+            sockets: vec![pinned_agent.clone()],
             scope_abstract: true,
         };
         let launch = invocation(
@@ -482,9 +498,13 @@ mod tests {
             "--landlock".into(),
             "--landlock-abstract".into(),
             format!(
-                "--landlock-sock={}",
-                agent_socket.display().to_string().replace('$', "$$")
-            ),
+                "--landlock-sock={}:{}:{}:{}",
+                pinned_agent.ino,
+                pinned_agent.dev,
+                pinned_agent.uid,
+                agent_socket.display(),
+            )
+            .replace('$', "$$"),
             "--read-env".into(),
             "--".into(),
             "/bin/echo".into(),
@@ -653,6 +673,90 @@ mod tests {
         }
     }
 
+    /// The static helper grants only the exact pinned socket inode:
+    /// a replacement socket at the pinned path, and a symlink at the
+    /// granted path, both get no rule.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn helper_anchors_socket_grants_to_the_pinned_inode() {
+        if !landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9");
+            return;
+        }
+        if !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipped: /usr/bin/python3 is not installed");
+            return;
+        }
+        let temp = barge::testing::TempDir::new("barged-helper-anchor").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let helper = temp.child("helper");
+        fs::write(
+            &helper,
+            include_bytes!(concat!(env!("OUT_DIR"), "/barged-exec-static")),
+        )
+        .expect("write helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("helper mode");
+        let socket_path = short.child("anchored.sock");
+        let _first = std::os::unix::net::UnixListener::bind(&socket_path).expect("bind socket");
+        let pin_for = |path: &Path| {
+            let trusted =
+                BTreeMap::from([("SSH_AUTH_SOCK".to_string(), path.display().to_string())]);
+            landlock::policy_from_trusted(&trusted, &short.child("home"))
+                .sockets
+                .into_iter()
+                .next()
+                .expect("one pinned socket")
+        };
+        let token_for = |pinned: &landlock::GrantedSocket| {
+            format!(
+                "--landlock-sock={}:{}:{}:{}",
+                pinned.ino,
+                pinned.dev,
+                pinned.uid,
+                pinned.path.display()
+            )
+        };
+        let connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let connect_errno = |token: &str, target: &Path, label: &str| -> String {
+            let status = temp.child(&format!("anchor-status-{label}"));
+            let output = std::process::Command::new(&helper)
+                .arg("__exec-wait")
+                .arg(&status)
+                .args(["--landlock", "--landlock-abstract", token, "--"])
+                .args(["/usr/bin/python3", "-c", connect_script])
+                .arg(target)
+                .output()
+                .expect("helper run");
+            assert!(output.status.success(), "helper failed for {label}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let pin = pin_for(&socket_path);
+        assert_eq!(connect_errno(&token_for(&pin), &socket_path, "match"), "0");
+        // Replace the socket at the pinned path: the old pin grants
+        // nothing to the replacement.
+        fs::remove_file(&socket_path).expect("unlink socket path");
+        let _replacement =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind replacement");
+        assert_eq!(
+            connect_errno(&token_for(&pin), &socket_path, "replaced"),
+            "13",
+            "replacement socket must be denied"
+        );
+        // A symlink at the granted path (pinning the target's identity)
+        // is refused by the helper's O_NOFOLLOW open.
+        let victim = short.child("victim.sock");
+        let _victim = std::os::unix::net::UnixListener::bind(&victim).expect("bind victim");
+        let link = short.child("link.sock");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let mut link_pin = pin_for(&victim);
+        link_pin.path = link.clone();
+        assert_eq!(
+            connect_errno(&token_for(&link_pin), &link, "symlink"),
+            "13",
+            "symlinked path must be denied"
+        );
+    }
+
     #[cfg(has_static_exec_helper)]
     #[test]
     fn helper_receives_environment_and_records_child_exit() {
@@ -707,12 +811,20 @@ mod tests {
             assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
         } else {
             // Below Landlock ABI 9 the helper refuses before exec; the
-            // workload never runs and the status file says why.
+            // workload never runs and the status file says why. An older
+            // ABI yields EOPNOTSUPP (95); a kernel without or blocking
+            // the syscall yields that syscall's own errno.
             assert_eq!(output.stdout, b"");
-            assert_eq!(
-                fs::read_to_string(status).unwrap().trim(),
-                "spawn_error errno 95"
-            );
+            let recorded = fs::read_to_string(status).unwrap();
+            let recorded = recorded.trim();
+            if landlock::abi_version() >= 0 {
+                assert_eq!(recorded, "spawn_error errno 95");
+            } else {
+                assert!(
+                    recorded.starts_with("spawn_error errno "),
+                    "expected a spawn_error refusal, got {recorded:?}"
+                );
+            }
         }
     }
 
@@ -1460,6 +1572,74 @@ mod tests {
         eprintln!("landlock kill(barged, 0): plain errno {plain_errno}, unit errno {unit_errno}");
         assert_eq!(plain_errno, 0, "kill: the plain-shell baseline");
         assert_eq!(unit_errno, 1, "signal scope must deny with EPERM");
+        // Adversarial grants: a symlink at a trusted path is never
+        // pinned, and a socket replaced after pinning loses its grant.
+        let agent_link = short.child("agent-link.sock");
+        std::os::unix::fs::symlink(&denied, &agent_link).expect("agent symlink");
+        let mut trusted_link = trusted_plain.clone();
+        trusted_link.insert(
+            "SSH_AUTH_SOCK".to_string(),
+            agent_link.display().to_string(),
+        );
+        let link_policy = landlock::policy_from_trusted(&trusted_link, &home);
+        assert!(
+            !link_policy
+                .sockets
+                .iter()
+                .any(|socket| socket.path == agent_link),
+            "a symlinked trusted path must not be pinned: {link_policy:?}"
+        );
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-symlink",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                connect_script.to_string(),
+                agent_link.display().to_string(),
+            ],
+            plain_env.clone(),
+            &link_policy,
+        );
+        let unit_errno: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(-1);
+        eprintln!("landlock connect symlinked trusted socket: unit errno {unit_errno}");
+        assert_eq!(unit_errno, 13, "symlinked trusted socket must be denied");
+        let replaced = short.child("replaced.sock");
+        let _original = UnixListener::bind(&replaced).expect("original socket");
+        let mut trusted_replaced = trusted_plain.clone();
+        trusted_replaced.insert("SSH_AUTH_SOCK".to_string(), replaced.display().to_string());
+        let replaced_policy = landlock::policy_from_trusted(&trusted_replaced, &home);
+        assert!(
+            replaced_policy
+                .sockets
+                .iter()
+                .any(|socket| socket.path == replaced),
+            "the original socket must be pinned: {replaced_policy:?}"
+        );
+        fs::remove_file(&replaced).expect("unlink original socket path");
+        let _replacement = UnixListener::bind(&replaced).expect("replacement socket");
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-replaced",
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                connect_script.to_string(),
+                replaced.display().to_string(),
+            ],
+            plain_env.clone(),
+            &replaced_policy,
+        );
+        let unit_errno: i32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(-1);
+        eprintln!("landlock connect replaced pinned socket: unit errno {unit_errno}");
+        assert_eq!(unit_errno, 13, "replaced pinned socket must be denied");
+
         // A small Cargo workspace build inside the unit. Two crates
         // built with -j 4 exercise rustc's jobserver (a pipe fd cargo
         // passes to rustc, not a unix socket).

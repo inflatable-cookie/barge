@@ -79,7 +79,7 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     };
     let mut landlock = false;
     let mut landlock_abstract = false;
-    let mut landlock_sockets: Vec<PathBuf> = Vec::new();
+    let mut landlock_sockets: Vec<super::landlock::GrantedSocket> = Vec::new();
     let mut rest = rest;
     while let Some((flag, tail)) = rest.split_first() {
         if flag == "--landlock" {
@@ -87,8 +87,21 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
         } else if flag == "--landlock-abstract" {
             landlock_abstract = true;
         } else if let Some(socket) = flag.strip_prefix("--landlock-sock=") {
-            if !socket.is_empty() {
-                landlock_sockets.push(PathBuf::from(socket));
+            // `--landlock-sock=<ino>:<dev>:<uid>:<path>`; a malformed
+            // token grants nothing rather than guessing at a path.
+            let mut fields = socket.splitn(4, ':');
+            let parsed = (|| {
+                Some(super::landlock::GrantedSocket {
+                    ino: fields.next()?.parse().ok()?,
+                    dev: fields.next()?.parse().ok()?,
+                    uid: fields.next()?.parse().ok()?,
+                    path: PathBuf::from(fields.next()?),
+                })
+            })();
+            if let Some(pinned) = parsed {
+                if !pinned.path.as_os_str().is_empty() {
+                    landlock_sockets.push(pinned);
+                }
             }
         } else {
             break;
@@ -2928,10 +2941,14 @@ exit 0
             assert_eq!(outcome, RunOutcome::Exited { code: 23 });
             assert_eq!(stdout, b"out");
         } else {
-            // Below Landlock ABI 9 the helper refuses before exec.
+            // Below Landlock ABI 9 the helper refuses before exec. An
+            // older ABI yields EOPNOTSUPP (95); a kernel without or
+            // blocking the syscall yields that syscall's own errno.
+            let abi = crate::runs::landlock::abi_version();
             assert!(
-                matches!(&outcome, RunOutcome::Infrastructure { reason, .. } if reason.contains("95")),
-                "expected the ABI refusal, got {outcome:?}"
+                matches!(&outcome, RunOutcome::Infrastructure { reason, .. }
+                    if reason.contains("errno") && (abi < 0 || reason.contains("95"))),
+                "expected the ABI refusal, got {outcome:?} (ABI {abi})"
             );
             assert!(stdout.is_empty());
         }
@@ -3182,8 +3199,13 @@ exit 0
                     assert!(reason.contains("before owning listener"), "{reason}");
                 } else {
                     // Below Landlock ABI 9 the helper refuses before exec:
-                    // still an infrastructure failure, with the ABI reason.
-                    assert!(reason.contains("95"), "{reason}");
+                    // still an infrastructure failure, with the ABI reason
+                    // (EOPNOTSUPP on older ABIs, the probe errno otherwise).
+                    let abi = crate::runs::landlock::abi_version();
+                    assert!(
+                        reason.contains("errno") && (abi < 0 || reason.contains("95")),
+                        "{reason} (ABI {abi})"
+                    );
                 }
             }
             other => panic!("expected an infrastructure failure, got {other:?}"),

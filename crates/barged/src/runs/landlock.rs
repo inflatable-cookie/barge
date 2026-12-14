@@ -29,12 +29,24 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// One granted socket, pinned to the identity verified when the
+/// policy was derived. The helpers recheck this identity on the
+/// descriptor they open (`O_NOFOLLOW` + `fstat`), so a path replaced
+/// or redirected after derivation gets no grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantedSocket {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+}
+
 /// The socket allow-list and scoping choices for one native run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LandlockPolicy {
-    /// Pathname unix sockets the workload may connect to. Every entry
-    /// existed as a socket file when the policy was derived.
-    pub sockets: Vec<PathBuf>,
+    /// Pathname unix sockets the workload may connect to, each pinned
+    /// to its verified device/inode/owner identity.
+    pub sockets: Vec<GrantedSocket>,
     /// Whether to scope abstract unix sockets to the run's domain.
     pub scope_abstract: bool,
 }
@@ -67,7 +79,10 @@ impl LandlockPolicy {
 ///   the compiler-cache daemon builds talk to when one is running.
 ///
 /// A candidate is granted only when it currently exists as a socket
-/// file, so directories (`unix:///`) and regular files are rejected. An
+/// file that is not a symlink, so directories (`unix:///`) and regular
+/// files are rejected, and the grant pins the socket's
+/// device/inode/owner identity for the helper to recheck on its opened
+/// descriptor. An
 /// abstract-form trusted value (`@name`) names no pathname to allow and
 /// turns abstract scoping off, because the scoped-out socket is the one
 /// the operator handed the run. Relative and non-unix values name
@@ -76,11 +91,13 @@ pub(super) fn policy_from_trusted(
     trusted: &BTreeMap<String, String>,
     host_home: &Path,
 ) -> LandlockPolicy {
-    let mut sockets: Vec<PathBuf> = Vec::new();
+    let mut sockets: Vec<GrantedSocket> = Vec::new();
     let mut scope_abstract = true;
-    let allow = |path: &Path, sockets: &mut Vec<PathBuf>| {
-        if is_socket_file(path) && !sockets.iter().any(|socket| socket == path) {
-            sockets.push(path.to_path_buf());
+    let allow = |path: &Path, sockets: &mut Vec<GrantedSocket>| {
+        if let Some(pinned) = pin_socket(path) {
+            if !sockets.iter().any(|socket| socket.path == pinned.path) {
+                sockets.push(pinned);
+            }
         }
     };
     if let Some(socket) = trusted.get("SSH_AUTH_SOCK") {
@@ -115,19 +132,29 @@ pub(super) fn policy_from_trusted(
     }
 }
 
-/// Whether `path` currently names a socket file (following links).
-fn is_socket_file(path: &Path) -> bool {
+/// Pin `path` when it currently names a socket file without following
+/// a final symlink: `symlink_metadata` reports a symlink itself (never
+/// a socket), so a redirected trusted path is rejected here, and the
+/// pinned identity lets the helper recheck its opened descriptor.
+fn pin_socket(path: &Path) -> Option<GrantedSocket> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata(path)
-            .map(|meta| meta.file_type().is_socket())
-            .unwrap_or(false)
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_socket() {
+            return None;
+        }
+        Some(GrantedSocket {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid: meta.uid(),
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        false
+        None
     }
 }
 
@@ -190,11 +217,14 @@ pub(super) fn probe_abi() -> Result<(), String> {
 /// Restrict the calling (child) process with the ruleset the static
 /// helper applies. Runs in the `pre_exec` child of the libc fallback
 /// helper, after fork and before exec; a failure aborts the spawn, so the
-/// workload never runs unrestricted. A listed socket that does not exist
-/// gets no rule (a connect to it would fail anyway); every other failure
-/// is an error.
+/// workload never runs unrestricted. Each granted socket is opened
+/// `O_NOFOLLOW` and identity-checked (`fstat`: socket type plus the
+/// pinned device/inode/owner) on that very descriptor before its rule
+/// is added; a socket that vanished, was replaced, or is a symlink
+/// gets no rule (connects to it then fail closed), never a rule for
+/// whatever the path now names.
 #[cfg(target_os = "linux")]
-pub(super) fn apply(sockets: &[PathBuf], scope_abstract: bool) -> io::Result<()> {
+pub(super) fn apply(sockets: &[GrantedSocket], scope_abstract: bool) -> io::Result<()> {
     // Bit values from the kernel's `include/uapi/linux/landlock.h`; the
     // libc crate carries the syscall numbers but not these constants.
     const FS_REFER: u64 = 1 << 13;
@@ -218,14 +248,7 @@ pub(super) fn apply(sockets: &[PathBuf], scope_abstract: bool) -> io::Result<()>
     fn syscall_err() -> io::Error {
         io::Error::last_os_error()
     }
-    fn add_rule(ruleset_fd: i32, access: u64, path: &std::path::Path) -> io::Result<()> {
-        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has a NUL"))?;
-        // SAFETY: `c_path` is NUL-terminated and outlives the calls.
-        let parent_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if parent_fd < 0 {
-            return Err(syscall_err());
-        }
+    fn add_rule_fd(ruleset_fd: i32, access: u64, parent_fd: i32) -> io::Result<()> {
         let rule = PathBeneath {
             allowed_access: access,
             parent_fd,
@@ -241,12 +264,60 @@ pub(super) fn apply(sockets: &[PathBuf], scope_abstract: bool) -> io::Result<()>
                 0usize,
             )
         };
-        // SAFETY: `parent_fd` is our own descriptor, closed once.
-        unsafe { libc::close(parent_fd) };
         if added < 0 {
             return Err(syscall_err());
         }
         Ok(())
+    }
+    fn add_rule(ruleset_fd: i32, access: u64, path: &std::path::Path) -> io::Result<()> {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL"))?;
+        // SAFETY: `c_path` is NUL-terminated and outlives the calls.
+        let parent_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if parent_fd < 0 {
+            return Err(syscall_err());
+        }
+        let added = add_rule_fd(ruleset_fd, access, parent_fd);
+        // SAFETY: `parent_fd` is our own descriptor, closed once.
+        unsafe { libc::close(parent_fd) };
+        added
+    }
+    /// Open one granted socket without following a final symlink and
+    /// verify the descriptor still names the pinned socket. `None`
+    /// (no grant) when the path vanished, is a symlink, is not a
+    /// socket, or its identity differs from the pin.
+    fn open_pinned(socket: &GrantedSocket) -> io::Result<Option<i32>> {
+        let c_path = std::ffi::CString::new(socket.path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has a NUL"))?;
+        // SAFETY: `c_path` is NUL-terminated and outlives the calls.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `fd` is ours; `stat` is fully written by fstat.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            // SAFETY: `fd` is our own descriptor, closed once.
+            unsafe { libc::close(fd) };
+            return Ok(None);
+        }
+        // SAFETY: fstat succeeded, so the struct is initialized.
+        let stat = unsafe { stat.assume_init() };
+        if (stat.st_mode & libc::S_IFMT) != libc::S_IFSOCK
+            || stat.st_dev != socket.dev
+            || stat.st_ino != socket.ino
+            || stat.st_uid != socket.uid
+        {
+            // SAFETY: `fd` is our own descriptor, closed once.
+            unsafe { libc::close(fd) };
+            return Ok(None);
+        }
+        Ok(Some(fd))
     }
 
     let attr = RulesetAttr {
@@ -272,10 +343,11 @@ pub(super) fn apply(sockets: &[PathBuf], scope_abstract: bool) -> io::Result<()>
     let result = (|| {
         add_rule(fd, FS_REFER, std::path::Path::new("/"))?;
         for socket in sockets {
-            match add_rule(fd, FS_RESOLVE_UNIX, socket) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if let Some(parent_fd) = open_pinned(socket)? {
+                let added = add_rule_fd(fd, FS_RESOLVE_UNIX, parent_fd);
+                // SAFETY: `parent_fd` is our own descriptor, closed once.
+                unsafe { libc::close(parent_fd) };
+                added?;
             }
         }
         // SAFETY: prctl with a fixed option and argument.
@@ -295,13 +367,21 @@ pub(super) fn apply(sockets: &[PathBuf], scope_abstract: bool) -> io::Result<()>
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn apply(_sockets: &[PathBuf], _scope_abstract: bool) -> io::Result<()> {
+pub(super) fn apply(_sockets: &[GrantedSocket], _scope_abstract: bool) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paths(policy: &LandlockPolicy) -> Vec<PathBuf> {
+        policy
+            .sockets
+            .iter()
+            .map(|socket| socket.path.clone())
+            .collect()
+    }
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -336,7 +416,7 @@ mod tests {
             ]),
             &short.child("home"),
         );
-        assert_eq!(computed.sockets, vec![agent, podman, kache]);
+        assert_eq!(paths(&computed), vec![agent, podman, kache]);
         assert!(computed.scope_abstract);
     }
 
@@ -393,7 +473,7 @@ mod tests {
             &env(&[("XDG_CACHE_HOME", cache_home.to_str().expect("cache path"))]),
             &short.child("home"),
         );
-        assert_eq!(computed.sockets, vec![socket]);
+        assert_eq!(paths(&computed), vec![socket]);
     }
 
     #[test]
@@ -408,7 +488,127 @@ mod tests {
             ]),
             &short.child("home"),
         );
-        assert_eq!(computed.sockets, vec![agent]);
+        assert_eq!(paths(&computed), vec![agent]);
+    }
+
+    #[test]
+    fn symlinked_trusted_paths_are_never_granted() {
+        let temp = barge::testing::TempDir::new("landlock-symlink").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let victim = bound_socket(&short, "victim.sock");
+        let link = short.child("agent-link.sock");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink to socket");
+        let dir = short.child("socket-dir");
+        std::fs::create_dir(&dir).expect("dir");
+        let dir_link = short.child("docker-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).expect("symlink to dir");
+        // A symlink at a trusted path (even to a real socket) is not
+        // granted: following it would pin whatever it points at today,
+        // and a later swap could redirect the grant.
+        let computed = policy_from_trusted(
+            &env(&[
+                ("SSH_AUTH_SOCK", link.to_str().expect("link path")),
+                ("DOCKER_HOST", &format!("unix://{}", dir_link.display())),
+            ]),
+            &short.child("home"),
+        );
+        assert!(computed.sockets.is_empty(), "{computed:?}");
+        assert!(computed.scope_abstract);
+    }
+
+    /// Adversarial apply: a grant pinned to one socket inode must not
+    /// transfer to a replacement socket at the same path, nor through
+    /// a symlink at the granted path. Runs the apply+connect in a
+    /// freshly exec'd copy of this test binary (env-selected), so the
+    /// restriction never touches the harness process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_socket_apply_rejects_replacement_and_symlink() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let probe = |name: &str| std::env::var(name).ok();
+        if let (Some(path), Some(ino), Some(dev), Some(uid), Some(connect)) = (
+            probe("BARGE_LANDLOCK_PIN_PATH"),
+            probe("BARGE_LANDLOCK_PIN_INO"),
+            probe("BARGE_LANDLOCK_PIN_DEV"),
+            probe("BARGE_LANDLOCK_PIN_UID"),
+            probe("BARGE_LANDLOCK_PIN_CONNECT"),
+        ) {
+            let granted = GrantedSocket {
+                path: PathBuf::from(&path),
+                ino: ino.parse().expect("ino"),
+                dev: dev.parse().expect("dev"),
+                uid: uid.parse().expect("uid"),
+            };
+            apply(&[granted], true).expect("apply pinned socket");
+            let code = match UnixStream::connect(&connect) {
+                Ok(_) => 0,
+                Err(error) if error.raw_os_error() == Some(libc::EACCES) => 1,
+                Err(_) => 2,
+            };
+            std::process::exit(code);
+        }
+        if !supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9");
+            return;
+        }
+        let temp = barge::testing::TempDir::new("landlock-pin").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let socket_a = bound_socket(&short, "a.sock");
+        let pin_a = policy_from_trusted(
+            &env(&[("SSH_AUTH_SOCK", socket_a.to_str().expect("a path"))]),
+            &short.child("home"),
+        )
+        .sockets
+        .into_iter()
+        .next()
+        .expect("pinned a");
+        let run_child = |path: &Path, pin: &GrantedSocket, connect: &Path| -> i32 {
+            let output = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "runs::landlock::tests::pinned_socket_apply_rejects_replacement_and_symlink",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("BARGE_LANDLOCK_PIN_PATH", path)
+                .env("BARGE_LANDLOCK_PIN_INO", pin.ino.to_string())
+                .env("BARGE_LANDLOCK_PIN_DEV", pin.dev.to_string())
+                .env("BARGE_LANDLOCK_PIN_UID", pin.uid.to_string())
+                .env("BARGE_LANDLOCK_PIN_CONNECT", connect)
+                .output()
+                .expect("probe child");
+            output.status.code().expect("probe exit code")
+        };
+        // Positive control: the pinned socket itself connects.
+        assert_eq!(run_child(&socket_a, &pin_a, &socket_a), 0, "pinned socket");
+        // Replacement: a different socket bound at the same path after
+        // pinning gets no grant from the old pin.
+        std::fs::remove_file(&socket_a).expect("unlink a path");
+        let _socket_b = UnixListener::bind(&socket_a).expect("replacement socket");
+        assert_eq!(
+            run_child(&socket_a, &pin_a, &socket_a),
+            1,
+            "replacement socket at the pinned path must be denied"
+        );
+        // Symlink: a pin naming the victim's identity but reached
+        // through a symlink grants nothing (O_NOFOLLOW).
+        let victim = bound_socket(&short, "victim.sock");
+        let victim_meta = std::fs::metadata(&victim).expect("victim metadata");
+        let link = short.child("link.sock");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+        let link_pin = {
+            use std::os::unix::fs::MetadataExt;
+            GrantedSocket {
+                path: link.clone(),
+                ino: victim_meta.ino(),
+                dev: victim_meta.dev(),
+                uid: victim_meta.uid(),
+            }
+        };
+        assert_eq!(
+            run_child(&link, &link_pin, &link),
+            1,
+            "symlinked path must be denied"
+        );
     }
 
     #[test]
