@@ -1275,10 +1275,7 @@ mod tests {
                     .expect("denied socket parent")
                     .display()
                     .to_string(),
-                temp.path()
-                    .join("denied.sock")
-                    .display()
-                    .to_string(),
+                temp.path().join("denied.sock").display().to_string(),
             ],
             plain_env.clone(),
         );
