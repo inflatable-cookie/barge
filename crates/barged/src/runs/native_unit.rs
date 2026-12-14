@@ -1272,7 +1272,10 @@ mod tests {
                 .unwrap_or_default();
             key_env.insert(
                 "GIT_SSH_COMMAND".to_string(),
-                format!("ssh -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"),
+                // `-F /dev/null` keeps system config drop-ins (whose
+                // ownership the unit user namespace distrusts) out of
+                // this identity-only check.
+                format!("ssh -F /dev/null -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"),
             );
             ssh_check(
                 vec![
