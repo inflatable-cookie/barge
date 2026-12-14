@@ -819,10 +819,12 @@ mod tests {
             return;
         }
         let temp = barge::testing::TempDir::new("native-unit-host").expect("temp dir");
-        let state = temp.child("barged state %d");
+        // Socket paths are capped near 108 bytes, however deep $TMPDIR is.
+        let short = temp.short_alias().expect("short alias");
+        let state = short.child("barged state %d");
         let registry = state.join("barge registry");
-        let config = temp.child("barged config");
-        let home = temp.child("home");
+        let config = short.child("barged config");
+        let home = short.child("home");
         for dir in [&state, &registry, &config, &home] {
             fs::create_dir_all(dir).expect("fixture dir");
         }
@@ -833,7 +835,7 @@ mod tests {
         fs::write(&outbound_key, b"outbound-key").expect("registry key");
         let control = state.join("control.sock");
         let _control = UnixListener::bind(&control).expect("control socket");
-        let agent = temp.child("ssh agent %s.sock");
+        let agent = short.child("ssh agent %s.sock");
         let _agent = UnixListener::bind(&agent).expect("agent socket");
 
         let runtime = PathBuf::from(
