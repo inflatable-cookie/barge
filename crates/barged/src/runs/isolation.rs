@@ -25,6 +25,10 @@ pub(super) enum NativeIsolation {
     Refused(String),
 }
 
+fn refusal_with_opt_out(reason: String) -> String {
+    format!("{reason}; set runs.isolation to \"none\" to opt out of native isolation")
+}
+
 pub(super) fn native_isolation(isolation: RunIsolation) -> NativeIsolation {
     match isolation {
         RunIsolation::None => NativeIsolation::Direct,
@@ -60,14 +64,15 @@ impl RunManager {
     pub(super) fn native_ready(&self) -> std::result::Result<(), String> {
         match &self.native_isolation {
             NativeIsolation::Direct => Ok(()),
-            NativeIsolation::Refused(reason) => Err(reason.clone()),
+            NativeIsolation::Refused(reason) => Err(refusal_with_opt_out(reason.clone())),
             NativeIsolation::Unit {
                 runtime_dir,
                 registry_dir,
                 proven,
             } => proven_once(proven, || {
                 native_unit::probe(&self.host_env, runtime_dir, registry_dir, &self.private)
-            }),
+            })
+            .map_err(refusal_with_opt_out),
         }
     }
 
@@ -129,5 +134,11 @@ mod tests {
         assert!(attempt(Ok(())).is_ok());
         assert!(attempt(Err("must not be probed".into())).is_ok());
         assert_eq!(runs.get(), 3, "a passed probe is not repeated");
+    }
+
+    #[test]
+    fn isolation_refusal_names_the_explicit_opt_out() {
+        let message = refusal_with_opt_out("the user manager cannot apply the hide set".into());
+        assert!(message.contains("runs.isolation to \"none\""));
     }
 }

@@ -33,7 +33,7 @@ use barge_machine::{
     RunUploadRequest, RunUploadResponse, SealContext, SecretPresentation, RUN_OUTPUT_SHA256_HEADER,
     SEAL_PURPOSE_RUN_SECRETS,
 };
-use barged::config::DEFAULT_RUN_MAX_SEED_BYTES;
+use barged::config::{RunIsolation, DEFAULT_RUN_MAX_SEED_BYTES};
 use barged::runs::git_credentials::AuditLogger;
 use barged::runs::RunWait;
 use barged::{
@@ -271,6 +271,10 @@ impl TestServer {
         audit_log: Option<AuditLogger>,
         lan_key: Option<&[u8]>,
     ) -> Self {
+        // These integration tests exercise run behavior without a real user
+        // manager. Opt out explicitly so the default Linux unit isolation is
+        // covered by the config tests rather than this shared fixture.
+        runs_cfg.isolation = RunIsolation::None;
         let temp = TempDir::new("barged-runs").unwrap();
         let state_dir = temp.child("barged-state");
         let barge_state = temp.child("barge-state");
@@ -2708,6 +2712,7 @@ fn unpaired_lan_uploads_are_rejected_pre_body_and_concurrent_uploads_are_capped(
             "mode": "managed",
             "volume": "Builds",
             "barge_state_dir": barge_state,
+            "isolation": "none",
         }
     });
     let config = Config::parse(&serde_json::to_vec(&config_json).unwrap()).unwrap();
