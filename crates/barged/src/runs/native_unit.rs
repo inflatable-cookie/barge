@@ -1265,9 +1265,14 @@ mod tests {
             let mut key_env = ssh_env.clone();
             key_env.remove("SSH_AUTH_SOCK");
             let quoted = key.replace('\'', "'\\''");
+            // Extra operator-supplied ssh options (for example a local
+            // ephemeral sshd's host-key settings) trail the key options.
+            let opts = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_OPTS")
+                .map(|opts| format!(" {opts}"))
+                .unwrap_or_default();
             key_env.insert(
                 "GIT_SSH_COMMAND".to_string(),
-                format!("ssh -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes"),
+                format!("ssh -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"),
             );
             ssh_check(
                 vec![
