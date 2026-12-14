@@ -16,11 +16,15 @@ use super::private::PrivatePaths;
 
 /// Prepare a user unit; the caller owns the helper and status file and must
 /// stop and verify the unit on cancellation before integrating this launcher.
+/// `registry_dir` must be the effective Barge registry directory: resolve
+/// BARGE_STATE_DIR, then XDG_STATE_HOME/barge, then HOME/.local/state/barge,
+/// as Registry::discover does for the daemon account.
 #[allow(dead_code)] // Slice 1 is deliberately unwired.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn invocation(
     host: &HostEnv,
     runtime_dir: &Path,
+    registry_dir: &Path,
     private: &PrivatePaths,
     unit: &str,
     work_dir: &Path,
@@ -55,14 +59,14 @@ pub(super) fn invocation(
     if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| !v.is_empty()) {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
     }
-    let registry = host.home.join(".local/state/barge");
     let bus = runtime_dir.join("bus");
     let manager = runtime_dir.join("systemd");
-    for path in private.paths().map(|p| p.as_path()).chain([
-        registry.as_path(),
-        bus.as_path(),
-        manager.as_path(),
-    ]) {
+    for path in
+        private
+            .paths()
+            .map(|p| p.as_path())
+            .chain([registry_dir, bus.as_path(), manager.as_path()])
+    {
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -157,6 +161,8 @@ mod tests {
         );
         let runtime = temp.child("runtime");
         let work = temp.child("work %dir");
+        // An operator-selected BARGE_STATE_DIR can be outside the default.
+        let registry = temp.child("custom registry");
         let helper = temp.child("helper");
         let status = temp.child("status");
         let env = BTreeMap::from([("SECRET".into(), "secret value\nsecond line".into())]);
@@ -164,6 +170,7 @@ mod tests {
         let launch = invocation(
             &host,
             &runtime,
+            &registry,
             &private,
             "barge-run-cmd-1",
             &work,
@@ -196,22 +203,14 @@ mod tests {
             property("InaccessiblePaths", &temp.child("control.sock"), true)
                 .into_string()
                 .unwrap(),
-            property(
-                "InaccessiblePaths",
-                &host.home.join(".local/state/barge"),
-                true,
-            )
-            .into_string()
-            .unwrap(),
+            format!("--property=InaccessiblePaths=\"-{}\"", registry.display()),
             property("InaccessiblePaths", &runtime.join("bus"), true)
                 .into_string()
                 .unwrap(),
             property("InaccessiblePaths", &runtime.join("systemd"), true)
                 .into_string()
                 .unwrap(),
-            raw_property("WorkingDirectory", &work)
-                .into_string()
-                .unwrap(),
+            format!("--property=WorkingDirectory={}", work.display()),
             "--".into(),
             helper.display().to_string(),
             "__exec-wait".into(),
@@ -237,6 +236,124 @@ mod tests {
             "--property=InaccessiblePaths=\"-/a b%\\\"\\\\c\""
         );
     }
+    #[test]
+    fn refuses_empty_inputs_and_relative_paths() {
+        let temp = barge::testing::TempDir::new("native-unit-invalid").unwrap();
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: "/usr/bin:/bin".into(),
+            user: "tester".into(),
+            transient_units: true,
+        };
+        let absolute = temp.path();
+        let relative = Path::new("relative");
+        let valid_private = PrivatePaths::default();
+        let invalid_private = PrivatePaths::new(vec![relative.into()], vec![]);
+        let valid_args = vec!["/bin/true".into()];
+        let valid_env = BTreeMap::from([("KEY".into(), "value".into())]);
+        let empty_args = Vec::new();
+        let empty_env = BTreeMap::new();
+        let cases = [
+            (
+                absolute,
+                absolute,
+                &valid_private,
+                absolute,
+                absolute,
+                absolute,
+                &empty_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                absolute,
+                &valid_private,
+                absolute,
+                absolute,
+                absolute,
+                &valid_args,
+                &empty_env,
+            ),
+            (
+                relative,
+                absolute,
+                &valid_private,
+                absolute,
+                absolute,
+                absolute,
+                &valid_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                relative,
+                &valid_private,
+                absolute,
+                absolute,
+                absolute,
+                &valid_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                absolute,
+                &invalid_private,
+                absolute,
+                absolute,
+                absolute,
+                &valid_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                absolute,
+                &valid_private,
+                relative,
+                absolute,
+                absolute,
+                &valid_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                absolute,
+                &valid_private,
+                absolute,
+                relative,
+                absolute,
+                &valid_args,
+                &valid_env,
+            ),
+            (
+                absolute,
+                absolute,
+                &valid_private,
+                absolute,
+                absolute,
+                relative,
+                &valid_args,
+                &valid_env,
+            ),
+        ];
+        for (runtime, registry, private, work, helper, status, args, env) in cases {
+            let error = invocation(
+                &host,
+                runtime,
+                registry,
+                private,
+                "test",
+                work,
+                helper,
+                status,
+                args,
+                env,
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
     #[cfg(has_static_exec_helper)]
     #[test]
     fn helper_receives_environment_and_records_child_exit() {
@@ -272,6 +389,7 @@ mod tests {
         let output = invocation(
             &host,
             &temp.child("runtime"),
+            &temp.child("registry"),
             &PrivatePaths::default(),
             "barge-run-cmd-status",
             temp.path(),
