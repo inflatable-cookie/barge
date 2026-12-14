@@ -134,9 +134,14 @@ pub(crate) fn remove_container(host: &HostEnv, name: &str) -> std::result::Resul
 /// units or containers behind that startup must be able to verify.
 pub(crate) const PODMAN_USED_MARKER: &str = "podman-runs-used";
 
-/// Record that podman runs may start, so a later start that cannot verify
-/// cleanup refuses to proceed. Creates the state directory if needed.
-pub(crate) fn record_podman_use(marker: &Path) -> std::result::Result<(), String> {
+/// Marker written once a native run starts in a transient unit, so a later
+/// daemon stops a unit an earlier one left, whatever `runs.isolation` says.
+pub(crate) const NATIVE_UNIT_MARKER: &str = "native-units-used";
+
+/// Record that runs may have started a transient unit or container, so a later
+/// start that cannot verify cleanup refuses to proceed. Creates the state
+/// directory if needed.
+pub(crate) fn record_use(marker: &Path) -> std::result::Result<(), String> {
     if let Some(dir) = marker.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -201,10 +206,7 @@ pub(crate) fn reconcile_leftovers(
         ));
     }
 
-    for unit in run_units(host)? {
-        stop_unit(host, &unit);
-    }
-    ensure_no_run_units_active(host)?;
+    stop_run_units(host)?;
 
     let listed = engine(host)
         .list(ContainerFilter::Label {
@@ -217,6 +219,37 @@ pub(crate) fn reconcile_leftovers(
     }
 
     // A unit registered while the scan ran would show up here.
+    ensure_no_run_units_active(host)
+}
+
+/// Stop a leftover native-run unit an earlier daemon started. Runs only when
+/// `native_used_before` (the [`NATIVE_UNIT_MARKER`] exists). Podman is not
+/// needed for these, so only the unit tools must be on `PATH`.
+pub(crate) fn reconcile_native_units(
+    host: &HostEnv,
+    native_used_before: bool,
+) -> std::result::Result<(), String> {
+    if !host.transient_units || !native_used_before {
+        return Ok(());
+    }
+    let missing: Vec<&str> = ["systemctl", "systemd-run"]
+        .into_iter()
+        .filter(|tool| !on_path(&host.path, tool))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "leftover native runs from an earlier barged cannot be verified: not found on PATH: {}",
+            missing.join(", ")
+        ));
+    }
+    stop_run_units(host)
+}
+
+/// Stop every barge run unit, then fail while any stays active.
+fn stop_run_units(host: &HostEnv) -> std::result::Result<(), String> {
+    for unit in run_units(host)? {
+        stop_unit(host, &unit);
+    }
     ensure_no_run_units_active(host)
 }
 
@@ -637,8 +670,8 @@ mod tests {
     fn the_podman_use_marker_is_created_once_and_keeps_its_directory() {
         let temp = barge::testing::TempDir::new("barged-marker").expect("temp dir");
         let marker = temp.child("state").join(PODMAN_USED_MARKER);
-        record_podman_use(&marker).expect("first record");
-        record_podman_use(&marker).expect("repeated record");
+        record_use(&marker).expect("first record");
+        record_use(&marker).expect("repeated record");
         assert!(marker.is_file(), "the marker must exist once recorded");
     }
 
@@ -683,5 +716,33 @@ mod tests {
 
         let error = reconcile_leftovers(&host, true).expect_err("cleanup must be verifiable");
         assert!(error.contains("podman ps failed"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_native_unit_is_stopped_without_podman() {
+        // A native-only install never installed podman, so its leftovers must be
+        // reaped with the unit tools alone.
+        let temp = barge::testing::TempDir::new("barged-native-leftover").expect("temp dir");
+        let (host, state) = fake_host(&temp);
+        std::fs::remove_file(temp.child("bin").join("podman")).expect("remove podman");
+        std::fs::write(
+            state.join("leftover-units"),
+            "barge-run-cmd-native.service loaded active running stale\n",
+        )
+        .expect("units");
+
+        reconcile_native_units(&host, false).expect("no marker means no startup work");
+        assert!(
+            !state.join("calls.log").exists(),
+            "without the marker startup must not touch the user manager"
+        );
+
+        reconcile_native_units(&host, true).expect("native leftovers need no podman");
+        let calls = std::fs::read_to_string(state.join("calls.log")).expect("calls");
+        assert!(
+            calls.contains("systemctl --user stop barge-run-cmd-native.service"),
+            "{calls}"
+        );
     }
 }

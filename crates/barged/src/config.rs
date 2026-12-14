@@ -213,6 +213,20 @@ const fn default_max_service_tunnels() -> u16 {
     DEFAULT_MAX_SERVICE_TUNNELS
 }
 
+/// How native runs (those without a container image) are isolated from
+/// barged's own authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RunIsolation {
+    /// Native runs are barged's direct children, with its account and authority.
+    #[default]
+    None,
+    /// Each native run is a systemd user transient unit that hides barged's
+    /// state, control socket and config, the barge registry directory and the
+    /// user-manager sockets. Linux only.
+    Unit,
+}
+
 /// Configuration for remote platform runs (`runs` block in `config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -275,6 +289,9 @@ pub struct RunsConfig {
     /// Host paths exposed to version 2 containers.
     #[serde(default)]
     pub mounts: Vec<barge_machine::RunMount>,
+    /// Isolation for native runs: `"none"` (default) or `"unit"` (Linux only).
+    #[serde(default)]
+    pub isolation: RunIsolation,
 }
 
 impl Default for RunsConfig {
@@ -297,6 +314,7 @@ impl Default for RunsConfig {
             images: BTreeMap::new(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
+            isolation: RunIsolation::None,
         }
     }
 }
@@ -784,6 +802,11 @@ impl RunsConfig {
     }
 
     pub(crate) fn validate_mode(&self) -> Result<()> {
+        if self.isolation == RunIsolation::Unit && !cfg!(target_os = "linux") {
+            return Err(Error::new(
+                "runs.isolation \"unit\" requires Linux: native runs use systemd user units there; set it to \"none\" on this host",
+            ));
+        }
         if self.mode == Some(RunMode::Unknown) {
             return Err(Error::new(
                 "runs.mode must be \"managed\" or \"workstation\"",
@@ -1121,6 +1144,28 @@ mod tests {
                 "expected invalid runs.image {bad_image:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn runs_isolation_defaults_to_none_and_accepts_unit_only_on_linux() {
+        let base = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds"}}"#;
+        assert_eq!(
+            Config::parse(base).unwrap().runs.isolation,
+            RunIsolation::None
+        );
+
+        let unit = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds","isolation":"unit"}}"#;
+        let parsed = Config::parse(unit);
+        if cfg!(target_os = "linux") {
+            assert_eq!(parsed.unwrap().runs.isolation, RunIsolation::Unit);
+        } else {
+            let error = parsed.expect_err("unit isolation is Linux only");
+            assert!(error.message().contains("requires Linux"), "{error:?}");
+        }
+
+        let unknown =
+            br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"isolation":"sandbox"}}"#;
+        assert!(Config::parse(unknown).is_err());
     }
 
     #[test]

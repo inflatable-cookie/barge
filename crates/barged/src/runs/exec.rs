@@ -250,6 +250,20 @@ pub(crate) struct ContainerRun<'a> {
     pub(super) private: &'a PrivatePaths,
 }
 
+/// Where one native command runs under `runs.isolation: "unit"`.
+#[derive(Debug, Clone)]
+pub(crate) struct NativeUnit<'a> {
+    pub(crate) host_env: &'a HostEnv,
+    /// Transient unit name, `barge-run-` prefixed so startup finds leftovers.
+    pub(crate) name: String,
+    pub(crate) runtime_dir: &'a Path,
+    pub(crate) registry_dir: &'a Path,
+    pub(crate) private: &'a PrivatePaths,
+    /// Where the exec helper and the status file are staged.
+    pub(crate) build_root: &'a Path,
+    pub(crate) exec_helper: &'a Path,
+}
+
 /// Derive an unambiguous podman container name from a validated run ID and
 /// phase. The phase prefix precedes the run ID so IDs ending in `-toolchain`
 /// can never collide with another run's toolchain probe.
@@ -342,11 +356,19 @@ fn push_volume_mount(mounts: &mut Vec<BindMount>, path: &Path, read_only: bool) 
 /// so containers never depend on host glibc or `/bin/sh`. On non-Linux hosts
 /// (unit/integration tests), returns `container.exec_helper` directly.
 pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBuf> {
+    materialize_exec_helper(container.build_root, container.exec_helper)
+}
+
+/// Stage the exec helper in `build_root`'s status directory, or return `fallback`
+/// where no static helper is embedded.
+pub(crate) fn materialize_exec_helper(build_root: &Path, fallback: &Path) -> Result<PathBuf> {
     #[cfg(has_static_exec_helper)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = container_status_dir(container.build_root);
+        let _ = fallback;
+
+        let dir = container_status_dir(build_root);
         fs::create_dir_all(&dir).map_err(|error| {
             Error::new(format!(
                 "cannot create container status dir {}: {error}",
@@ -382,7 +404,8 @@ pub(crate) fn prepare_exec_helper(container: &ContainerRun<'_>) -> Result<PathBu
     }
     #[cfg(not(has_static_exec_helper))]
     {
-        Ok(container.exec_helper.to_path_buf())
+        let _ = build_root;
+        Ok(fallback.to_path_buf())
     }
 }
 
@@ -764,7 +787,45 @@ fn reap_container(
         let _ = engine.kill(name);
         let _ = engine.remove(name);
     }
+    wait_for_unit_client(host, name, child, |round| {
+        // Direct runs have no unit to stop, so the kill and removal are retried
+        // about once a second until the client exits or the deadline passes.
+        if !host.transient_units && round.is_multiple_of(10) {
+            let _ = engine.kill(name);
+            let _ = engine.remove(name);
+        }
+    })?;
+    verify_unit_inactive(host, name, stop_expectation)?;
+    transient::remove_container(host, name)
+}
 
+/// End a native command under its unit (cancel, budget). The unit is stopped
+/// until its `systemd-run` client exits, then checked, as a container is.
+fn end_native_unit(unit: &NativeUnit<'_>, child: &mut Running, outcome: RunOutcome) -> RunOutcome {
+    let stop_expectation = match &outcome {
+        RunOutcome::Cancelled | RunOutcome::BudgetExpired => StopExpectation::Expected,
+        _ => StopExpectation::Unexpected,
+    };
+    let verified = wait_for_unit_client(unit.host_env, &unit.name, child, |_| {})
+        .and_then(|()| verify_unit_inactive(unit.host_env, &unit.name, stop_expectation));
+    match verified {
+        Ok(()) => outcome,
+        Err(reason) => RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason,
+        },
+    }
+}
+
+/// Stop `name`'s unit until the `systemd-run` client that owns it exits. That
+/// client waits for the unit, so its exit proves the unit has ended, even when
+/// the unit registered late. `between` runs before each retry.
+fn wait_for_unit_client(
+    host: &HostEnv,
+    name: &str,
+    child: &mut Running,
+    mut between: impl FnMut(u32),
+) -> std::result::Result<(), String> {
     let deadline = Instant::now() + REAP_TIMEOUT;
     let mut round: u32 = 0;
     while !matches!(child.try_wait(), Ok(Some(_))) {
@@ -777,22 +838,29 @@ fn reap_container(
         }
         transient::stop_unit(host, name);
         round += 1;
-        // Direct runs have no unit to stop, so the kill and removal are retried
-        // about once a second until the client exits or the deadline passes.
-        if !host.transient_units && round.is_multiple_of(10) {
-            let _ = engine.kill(name);
-            let _ = engine.remove(name);
-        }
+        between(round);
         thread::sleep(REAP_POLL);
     }
+    Ok(())
+}
+
+/// Fail unless `name`'s unit is inactive or collected. Collection counts as
+/// ended only when a stop was expected.
+fn verify_unit_inactive(
+    host: &HostEnv,
+    name: &str,
+    stop_expectation: StopExpectation,
+) -> std::result::Result<(), String> {
     match transient::unit_active(host, name) {
-        Ok(false) => {}
-        Ok(true) => return Err(format!("run unit {name} is still active after it ended")),
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!("run unit {name} is still active after it ended")),
         Err(transient::UnitActiveError::Missing { .. })
-            if stop_expectation == StopExpectation::Expected => {}
-        Err(error) => return Err(error.to_string()),
+            if stop_expectation == StopExpectation::Expected =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
     }
-    transient::remove_container(host, name)
 }
 
 /// Environment variables owned by the executor; callers cannot override them.
@@ -1008,6 +1076,7 @@ pub(crate) fn append_git_config(
 /// Verify the Rust toolchain when the repository declares `rust-toolchain.toml`
 /// (or `rust-toolchain`) or the command invokes a Rust tool, bounded by
 /// `budget` and `cancelled`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_toolchain(
     checkout_dir: &Path,
     work_dir: &Path,
@@ -1016,6 +1085,7 @@ pub(super) fn check_toolchain(
     budget: RunBudget<'_>,
     cancelled: &Arc<AtomicBool>,
     container: Option<&ContainerRun<'_>>,
+    native: Option<&NativeUnit<'_>>,
 ) -> std::result::Result<Option<String>, ToolchainFailure> {
     let has_toolchain_file = work_dir.ancestors().any(|dir| {
         dir.starts_with(checkout_dir)
@@ -1049,6 +1119,7 @@ pub(super) fn check_toolchain(
         budget,
         cancelled,
         container,
+        native,
         None,
         None,
         move |stream, bytes| match stream {
@@ -2738,5 +2809,137 @@ exit 0
             }),
             "expected checkout root to be mounted, got {args:?}"
         );
+    }
+
+    /// Run `argv` as a native command under `unit` and return its outcome and stdout.
+    #[cfg(has_static_exec_helper)]
+    fn run_native_unit(
+        unit: &NativeUnit<'_>,
+        env: &BTreeMap<String, String>,
+        argv: &[String],
+        budget: Duration,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (RunOutcome, Vec<u8>) {
+        let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&stdout);
+        let outcome = run_command_with_redaction(
+            unit.build_root,
+            unit.build_root,
+            argv,
+            env,
+            crate::runs::RunBudget::start(&crate::SystemClock, budget),
+            cancelled,
+            None,
+            Some(unit),
+            None,
+            None,
+            move |stream, bytes| {
+                if matches!(stream, barge_machine::RunOutputStream::Stdout) {
+                    sink.lock().unwrap().extend(bytes);
+                }
+            },
+        );
+        let captured = stdout.lock().unwrap().clone();
+        (outcome, captured)
+    }
+
+    /// The host, build root and fake state for a native unit over the fake
+    /// `systemd-run` and `systemctl`.
+    #[cfg(has_static_exec_helper)]
+    fn native_unit_fixture(temp: &TempDir) -> (HostEnv, PathBuf, PathBuf) {
+        let bin_dir = temp.folder("bin").expect("bin dir");
+        let state = temp.child("state");
+        transient::fakes::install(&bin_dir, &state);
+        let build_root = temp.child("build");
+        fs::create_dir_all(&build_root).expect("build root");
+        (run_host(temp, &bin_dir), build_root, state)
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn native_unit_run_returns_the_command_status_and_output() {
+        let temp = TempDir::new("barged-native-unit-status").expect("temp dir");
+        let (host_env, build_root, _state) = native_unit_fixture(&temp);
+        let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
+        let private = PrivatePaths::default();
+        let runtime = temp.child("runtime");
+        let registry = temp.child("registry");
+        let name = "barge-run-cmd-native-status".to_string();
+        let unit = NativeUnit {
+            host_env: &host_env,
+            name: name.clone(),
+            runtime_dir: &runtime,
+            registry_dir: &registry,
+            private: &private,
+            build_root: &build_root,
+            exec_helper: &helper,
+        };
+        let env = BTreeMap::from([(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", host_env.path.split(':').next().unwrap()),
+        )]);
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf out; exit 23".to_string(),
+        ];
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let (outcome, stdout) =
+            run_native_unit(&unit, &env, &argv, Duration::from_secs(20), &cancelled);
+
+        assert_eq!(outcome, RunOutcome::Exited { code: 23 });
+        assert_eq!(stdout, b"out");
+        assert!(
+            !container_status_path(&build_root, &name).exists(),
+            "the status file is removed once read"
+        );
+    }
+
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn native_unit_cancel_stops_the_unit_before_reporting_cancelled() {
+        let temp = TempDir::new("barged-native-unit-cancel").expect("temp dir");
+        let (host_env, build_root, state) = native_unit_fixture(&temp);
+        let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
+        let private = PrivatePaths::default();
+        let runtime = temp.child("runtime");
+        let registry = temp.child("registry");
+        let name = "barge-run-cmd-native-cancel".to_string();
+        let unit = NativeUnit {
+            host_env: &host_env,
+            name: name.clone(),
+            runtime_dir: &runtime,
+            registry_dir: &registry,
+            private: &private,
+            build_root: &build_root,
+            exec_helper: &helper,
+        };
+        let env = BTreeMap::from([(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", host_env.path.split(':').next().unwrap()),
+        )]);
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ];
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancelled);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let (outcome, _) = run_native_unit(&unit, &env, &argv, Duration::from_secs(30), &cancelled);
+        canceller.join().expect("canceller");
+
+        assert_eq!(outcome, RunOutcome::Cancelled);
+        let calls = fs::read_to_string(state.join("calls.log")).expect("fake calls");
+        assert!(
+            calls.contains(&format!("systemctl --user stop {name}")),
+            "the unit must be stopped: {calls}"
+        );
+        assert_eq!(transient::unit_active(&host_env, &name), Ok(false));
     }
 }

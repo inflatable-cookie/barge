@@ -1,11 +1,20 @@
-//! Unwired Linux native-run transient unit launcher. Lifecycle management and
-//! enabling this boundary belong to the later integration slice.
+//! Native-run isolation on Linux (`runs.isolation: "unit"`): each native command
+//! runs as a systemd user transient unit that hides barged's authority.
+//!
+//! The unit's `InaccessiblePaths=` hide barged's state, config, control socket
+//! and key, the barge registry directory, and the user-manager sockets
+//! (`$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`). Without the sockets a
+//! run could start a sibling unit that sees none of that. The command's
+//! environment crosses on stdin and its exit status comes back through the
+//! status file, as in container runs. Units are named with the `barge-run-`
+//! prefix so startup reconciliation finds leftovers.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -13,13 +22,70 @@ use barge_containers::Invocation;
 
 use super::exec::{stage_helper_env, HostEnv, EXEC_WAIT_SUBCOMMAND};
 use super::private::PrivatePaths;
+use super::transient::UNIT_PREFIX;
 
-/// Prepare a user unit; the caller owns the helper and status file and must
-/// stop and verify the unit on cancellation before integrating this launcher.
-/// `registry_dir` must be the effective Barge registry directory: resolve
-/// BARGE_STATE_DIR, then XDG_STATE_HOME/barge, then HOME/.local/state/barge,
-/// as Registry::discover does for the daemon account.
-#[allow(dead_code)] // Slice 1 is deliberately unwired.
+/// Exit status of the probe's command when its hidden sentinel is still visible.
+const PROBE_VISIBLE: i32 = 42;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The barge registry directory a native run must not see. Resolved as the
+/// `barge` CLI does: `BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
+/// `~/.local/state/barge`.
+pub(super) fn registry_dir() -> Result<PathBuf, String> {
+    registry_dir_from(|name| std::env::var_os(name))
+}
+
+fn registry_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    let dir = if let Some(dir) = set("BARGE_STATE_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(state) = set("XDG_STATE_HOME") {
+        PathBuf::from(state).join("barge")
+    } else if let Some(home) = set("HOME") {
+        PathBuf::from(home).join(".local/state/barge")
+    } else {
+        return Err("cannot locate the barge registry: set BARGE_STATE_DIR or HOME".to_string());
+    };
+    if dir.is_absolute() {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "barge registry directory {} must be absolute",
+            dir.display()
+        ))
+    }
+}
+
+/// The user manager's runtime directory, which the transient units need to
+/// reach the manager.
+pub(super) fn runtime_dir() -> Result<PathBuf, String> {
+    runtime_dir_from(|name| std::env::var_os(name))
+}
+
+fn runtime_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    match var("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        Some(dir) if Path::new(&dir).is_absolute() => Ok(PathBuf::from(dir)),
+        _ => Err("runs.isolation \"unit\" needs XDG_RUNTIME_DIR, an absolute path set by the user manager".to_string()),
+    }
+}
+
+/// Paths a native unit must not see: barged's private paths, the registry
+/// directory, and the user-manager sockets.
+fn hidden_paths(private: &PrivatePaths, registry_dir: &Path, runtime_dir: &Path) -> Vec<PathBuf> {
+    private
+        .paths()
+        .cloned()
+        .chain([
+            registry_dir.to_path_buf(),
+            runtime_dir.join("bus"),
+            runtime_dir.join("systemd"),
+        ])
+        .collect()
+}
+
+/// Prepare a user unit that runs `argv` through the static exec helper, with
+/// `registry_dir` and the private paths hidden. `registry_dir` must come from
+/// [`registry_dir`], and `runtime_dir` from [`runtime_dir`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn invocation(
     host: &HostEnv,
@@ -40,7 +106,130 @@ pub(super) fn invocation(
             "native unit needs a command, environment and absolute runtime directory",
         ));
     }
+    if !work_dir.is_absolute() || !helper.is_absolute() || !status.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "native unit paths must be absolute",
+        ));
+    }
+    let hidden = hidden_paths(private, registry_dir, runtime_dir);
+    refuse_hidden_agent(env, &hidden)?;
+    // The unit must reach its directory, helper and status file, so none of them
+    // can sit under a hidden path.
+    for (what, path) in [
+        ("run directory", work_dir),
+        ("exec helper", helper),
+        ("status file", status),
+    ] {
+        if let Some(hide) = hidden.iter().find(|hide| path.starts_with(hide)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "native run {what} {} is under {}, which native runs cannot see",
+                    path.display(),
+                    hide.display()
+                ),
+            ));
+        }
+    }
     let input = stage_helper_env(env)?;
+    let mut cmd = systemd_run(host, runtime_dir, unit);
+    for path in &hidden {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private path must be absolute",
+            ));
+        }
+        cmd.arg(property("InaccessiblePaths", path, true));
+    }
+    cmd.arg(raw_property("WorkingDirectory", work_dir))
+        .arg("--")
+        .arg(systemd_argument(helper.as_os_str()))
+        .arg(EXEC_WAIT_SUBCOMMAND)
+        .arg(systemd_argument(status.as_os_str()))
+        .args(["--read-env", "--"])
+        .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
+    Ok(Invocation::new(cmd, "native transient unit", timeout).with_input(Some(input)))
+}
+
+/// The forwarded SSH agent must stay reachable (private git dependencies need
+/// it), so an agent socket under a hidden path is refused, not silently lost.
+fn refuse_hidden_agent(env: &BTreeMap<String, String>, hidden: &[PathBuf]) -> io::Result<()> {
+    let Some(socket) = env.get("SSH_AUTH_SOCK") else {
+        return Ok(());
+    };
+    match hidden.iter().find(|path| Path::new(socket).starts_with(path)) {
+        Some(path) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SSH_AUTH_SOCK {socket} is under {}, which native runs cannot see; move the agent socket out of it",
+                path.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Check that the user manager applies the hide set. A sentinel directory in
+/// the runtime directory is hidden with the same set, and a command in the
+/// unit must not see its file. Any other failure means the set cannot be
+/// applied here, so native runs are refused.
+pub(crate) fn probe(
+    host: &HostEnv,
+    runtime_dir: &Path,
+    registry_dir: &Path,
+    private: &PrivatePaths,
+) -> Result<(), String> {
+    let sentinel = runtime_dir.join(format!("barge-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sentinel);
+    fs::create_dir_all(&sentinel)
+        .and_then(|()| fs::write(sentinel.join("secret"), b"probe"))
+        .map_err(|error| format!("cannot create the isolation probe: {error}"))?;
+    let result = run_probe(host, runtime_dir, registry_dir, private, &sentinel);
+    let _ = fs::remove_dir_all(&sentinel);
+    result
+}
+
+fn run_probe(
+    host: &HostEnv,
+    runtime_dir: &Path,
+    registry_dir: &Path,
+    private: &PrivatePaths,
+    sentinel: &Path,
+) -> Result<(), String> {
+    const SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; exit 0"#;
+    let mut hidden = hidden_paths(private, registry_dir, runtime_dir);
+    hidden.push(sentinel.to_path_buf());
+    let unit = format!("{UNIT_PREFIX}probe-{}", std::process::id());
+    let mut cmd = systemd_run(host, runtime_dir, &unit);
+    for path in &hidden {
+        cmd.arg(property("InaccessiblePaths", path, true));
+    }
+    cmd.arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(systemd_argument(OsStr::new(SCRIPT)))
+        .arg("barge-probe")
+        .arg(systemd_argument(sentinel.as_os_str()));
+    let output = Invocation::new(cmd, "isolation probe", PROBE_TIMEOUT)
+        .output()
+        .map_err(|error| format!("cannot start the isolation probe: {error}"))?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        Some(PROBE_VISIBLE) => Err(
+            "the user manager did not hide barged's paths from a native run; native runs are refused".to_string(),
+        ),
+        _ => Err(format!(
+            "the user manager cannot apply the hide set ({}): {}; native runs are refused",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// `systemd-run` with the environment the manager needs, and no command yet.
+fn systemd_run(host: &HostEnv, runtime_dir: &Path, unit: &str) -> Command {
     let mut cmd = Command::new("systemd-run");
     cmd.env_clear()
         .env("HOME", &host.home)
@@ -59,36 +248,7 @@ pub(super) fn invocation(
     if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| !v.is_empty()) {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
     }
-    let bus = runtime_dir.join("bus");
-    let manager = runtime_dir.join("systemd");
-    for path in
-        private
-            .paths()
-            .map(|p| p.as_path())
-            .chain([registry_dir, bus.as_path(), manager.as_path()])
-    {
-        if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "private path must be absolute",
-            ));
-        }
-        cmd.arg(property("InaccessiblePaths", path, true));
-    }
-    if !work_dir.is_absolute() || !helper.is_absolute() || !status.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "native unit paths must be absolute",
-        ));
-    }
-    cmd.arg(raw_property("WorkingDirectory", work_dir))
-        .arg("--")
-        .arg(systemd_argument(helper.as_os_str()))
-        .arg(EXEC_WAIT_SUBCOMMAND)
-        .arg(systemd_argument(status.as_os_str()))
-        .args(["--read-env", "--"])
-        .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
-    Ok(Invocation::new(cmd, "native transient unit", timeout).with_input(Some(input)))
+    cmd
 }
 
 // List properties use systemd-run's quoted word parser; string properties
@@ -404,5 +564,372 @@ mod tests {
         .unwrap();
         assert_eq!(output.stdout, b"private value\n");
         assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
+    }
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn registry_dir_follows_the_barge_cli_order() {
+        assert_eq!(
+            registry_dir_from(lookup(&[
+                ("BARGE_STATE_DIR", "/a"),
+                ("XDG_STATE_HOME", "/x"),
+                ("HOME", "/h"),
+            ])),
+            Ok(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            registry_dir_from(lookup(&[("XDG_STATE_HOME", "/x"), ("HOME", "/h")])),
+            Ok(PathBuf::from("/x/barge"))
+        );
+        assert_eq!(
+            registry_dir_from(lookup(&[("BARGE_STATE_DIR", ""), ("HOME", "/h")])),
+            Ok(PathBuf::from("/h/.local/state/barge"))
+        );
+        assert!(registry_dir_from(lookup(&[("BARGE_STATE_DIR", "relative")])).is_err());
+        assert!(registry_dir_from(lookup(&[])).is_err());
+    }
+
+    #[test]
+    fn runtime_dir_must_be_an_absolute_user_manager_path() {
+        assert_eq!(
+            runtime_dir_from(lookup(&[("XDG_RUNTIME_DIR", "/run/user/1000")])),
+            Ok(PathBuf::from("/run/user/1000"))
+        );
+        assert!(runtime_dir_from(lookup(&[])).is_err());
+        assert!(runtime_dir_from(lookup(&[("XDG_RUNTIME_DIR", "run")])).is_err());
+    }
+
+    #[test]
+    fn an_agent_socket_under_a_hidden_path_is_refused_and_one_beside_it_is_kept() {
+        let temp = barge::testing::TempDir::new("native-unit-agent").expect("temp dir");
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: "/usr/bin:/bin".into(),
+            user: "tester".into(),
+            transient_units: true,
+        };
+        let private = PrivatePaths::new(
+            vec![PathBuf::from("/state")],
+            vec![PathBuf::from("/state/control.sock")],
+        );
+        let call = |socket: &str| {
+            let env = BTreeMap::from([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("SSH_AUTH_SOCK".to_string(), socket.to_string()),
+            ]);
+            invocation(
+                &host,
+                Path::new("/run/user/1000"),
+                Path::new("/registry"),
+                &private,
+                "barge-run-cmd-agent",
+                Path::new("/work"),
+                Path::new("/helper"),
+                Path::new("/status"),
+                &["/bin/true".to_string()],
+                &env,
+                Duration::from_secs(5),
+            )
+        };
+
+        assert!(call("/run/user/1000/keyring/ssh").is_ok());
+        for hidden in [
+            "/run/user/1000/bus",
+            "/run/user/1000/systemd/agent.sock",
+            "/state/agent.sock",
+            "/registry/agent.sock",
+        ] {
+            let error = call(hidden).expect_err("a hidden agent socket must be refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("SSH_AUTH_SOCK"), "{error}");
+        }
+    }
+
+    /// A probe whose unit cannot start, because the unit tools are not on PATH,
+    /// refuses native runs rather than running them unisolated.
+    #[test]
+    fn probe_refuses_when_the_unit_tools_are_missing() {
+        let temp = barge::testing::TempDir::new("native-unit-probe-missing").expect("temp dir");
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: temp.child("empty-bin").display().to_string(),
+            user: "tester".into(),
+            transient_units: true,
+        };
+        let error = probe(
+            &host,
+            &temp.child("runtime"),
+            &temp.child("registry"),
+            &PrivatePaths::default(),
+        )
+        .expect_err("no systemd-run means the hide set cannot be applied");
+        assert!(
+            error.contains("cannot start the isolation probe"),
+            "{error}"
+        );
+    }
+
+    /// A user manager that runs the probe's command without hiding its sentinel
+    /// (the fake `systemd-run` does exactly that) must be refused.
+    #[test]
+    fn probe_refuses_a_user_manager_that_leaves_the_sentinel_visible() {
+        let temp = barge::testing::TempDir::new("native-unit-probe-visible").expect("temp dir");
+        let bin_dir = temp.folder("bin").expect("bin dir");
+        let state = temp.child("state");
+        super::super::transient::fakes::install(&bin_dir, &state);
+        let runtime = temp.child("runtime");
+        fs::create_dir_all(&runtime).expect("runtime dir");
+        let host = HostEnv {
+            home: temp.path().to_path_buf(),
+            path: format!("{}:/usr/bin:/bin", bin_dir.display()),
+            user: "tester".into(),
+            transient_units: true,
+        };
+        let error = probe(
+            &host,
+            &runtime,
+            &temp.child("registry"),
+            &PrivatePaths::default(),
+        )
+        .expect_err("a visible sentinel must refuse native runs");
+        assert!(error.contains("did not hide"), "{error}");
+        assert!(
+            fs::read_dir(&runtime).expect("runtime").count() == 0,
+            "the probe removes its sentinel"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disable_dumping_makes_the_process_non_dumpable() {
+        crate::disable_dumping().expect("prctl");
+        // SAFETY: PR_GET_DUMPABLE takes no pointers and only reads this process's attribute.
+        let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        assert_eq!(dumpable, 0, "barged must not be dumpable");
+    }
+
+    /// The real-host probe table, from the design's hadron probes. Run on a host
+    /// with a user manager, never on the live daemon's state:
+    /// `BARGE_ISOLATION_HOST_TEST=1 oxide test -p barged native_unit -- --ignored --nocapture`.
+    /// Fixture paths only: names with a space and a percent sign, and the barge
+    /// registry nested in the state directory so the hide entries overlap.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    #[ignore = "needs a user manager; run on hadron with BARGE_ISOLATION_HOST_TEST=1"]
+    fn host_probe_table() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        if std::env::var_os("BARGE_ISOLATION_HOST_TEST").is_none() {
+            eprintln!("skipped: set BARGE_ISOLATION_HOST_TEST=1 on a host with a user manager");
+            return;
+        }
+        let temp = barge::testing::TempDir::new("native-unit-host").expect("temp dir");
+        let state = PathBuf::from(temp.child("barged state %d"));
+        let registry = state.join("barge registry");
+        let config = PathBuf::from(temp.child("barged config"));
+        let home = PathBuf::from(temp.child("home"));
+        for dir in [&state, &registry, &config, &home] {
+            fs::create_dir_all(dir).expect("fixture dir");
+        }
+        let clients = state.join("clients.json");
+        fs::write(&clients, b"paired-client-key").expect("clients");
+        fs::write(config.join("config.json"), b"{}").expect("config");
+        let outbound_key = registry.join("machines.key");
+        fs::write(&outbound_key, b"outbound-key").expect("registry key");
+        let control = state.join("control.sock");
+        let _control = UnixListener::bind(&control).expect("control socket");
+        let agent = PathBuf::from(temp.child("ssh agent %s.sock"));
+        let _agent = UnixListener::bind(&agent).expect("agent socket");
+
+        let runtime = PathBuf::from(
+            std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR from the user manager"),
+        );
+        let bus = runtime.join("bus");
+        let private = PrivatePaths::new(vec![state.clone(), config.clone()], vec![control.clone()]);
+        let host = HostEnv {
+            home: home.clone(),
+            path: "/usr/bin:/bin".into(),
+            user: std::env::var("USER").unwrap_or_else(|_| "tester".into()),
+            transient_units: true,
+        };
+        let helper = temp.child("barged-exec-helper");
+        fs::write(
+            &helper,
+            include_bytes!(concat!(env!("OUT_DIR"), "/barged-exec-static")),
+        )
+        .expect("helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).expect("helper mode");
+
+        probe(&host, &runtime, &registry, &private).expect("the user manager applies the hide set");
+        eprintln!("probe: the user manager applies the hide set");
+
+        let env = |agent: Option<&Path>| {
+            let mut env = BTreeMap::from([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("HOME".to_string(), home.display().to_string()),
+                ("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                    format!("unix:path={}", bus.display()),
+                ),
+            ]);
+            if let Some(agent) = agent {
+                env.insert("SSH_AUTH_SOCK".to_string(), agent.display().to_string());
+            }
+            env
+        };
+        let connect = |path: &Path| {
+            vec![
+                "/usr/bin/python3".to_string(),
+                "-c".to_string(),
+                "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])"
+                    .to_string(),
+                path.display().to_string(),
+            ]
+        };
+        let shell = |script: &str, arg: &Path| {
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+                "sh".to_string(),
+                arg.display().to_string(),
+            ]
+        };
+        let mut sequence = 0;
+        let mut in_unit = |argv: Vec<String>, env: BTreeMap<String, String>| -> bool {
+            sequence += 1;
+            let status = temp.child(&format!("status-{sequence}"));
+            let output = invocation(
+                &host,
+                &runtime,
+                &registry,
+                &private,
+                &format!("barge-run-probe-table-{sequence}"),
+                temp.path(),
+                &helper,
+                Path::new(&status),
+                &argv,
+                &env,
+                Duration::from_secs(60),
+            )
+            .expect("unit invocation")
+            .output()
+            .expect("unit output");
+            output.status.success()
+        };
+        let plain = |argv: &[String], env: &BTreeMap<String, String>| -> bool {
+            Command::new(&argv[0])
+                .env_clear()
+                .envs(env)
+                .args(&argv[1..])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        };
+
+        // Each row: (check, whether the plain shell succeeds, whether the unit does).
+        let mut rows: Vec<(&str, Option<bool>, bool)> = Vec::new();
+        let plain_env = env(None);
+        rows.push((
+            "read clients.json",
+            Some(plain(&shell("cat \"$1\" >/dev/null", &clients), &plain_env)),
+            in_unit(
+                shell("cat \"$1\" >/dev/null 2>&1", &clients),
+                plain_env.clone(),
+            ),
+        ));
+        rows.push((
+            "connect control.sock",
+            Some(plain(&connect(&control), &plain_env)),
+            in_unit(connect(&control), plain_env.clone()),
+        ));
+        rows.push((
+            "connect user bus",
+            Some(plain(&connect(&bus), &plain_env)),
+            in_unit(connect(&bus), plain_env.clone()),
+        ));
+        let nested = vec![
+            "systemd-run".to_string(),
+            "--user".to_string(),
+            "--quiet".to_string(),
+            "--collect".to_string(),
+            "--wait".to_string(),
+            "--pipe".to_string(),
+            "/bin/true".to_string(),
+        ];
+        rows.push((
+            "nested systemd-run --user",
+            Some(plain(&nested, &plain_env)),
+            in_unit(nested, plain_env.clone()),
+        ));
+        let proc_root = PathBuf::from(format!("/proc/{}/root", std::process::id()));
+        rows.push((
+            "read /proc/<barged>/root",
+            Some(plain(
+                &shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
+                &plain_env,
+            )),
+            {
+                // The test process stands in for barged: non-dumpable as the daemon is.
+                crate::disable_dumping().expect("PR_SET_DUMPABLE=0");
+                in_unit(
+                    shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
+                    plain_env.clone(),
+                )
+            },
+        ));
+        rows.push((
+            "read the barge registry key",
+            Some(plain(
+                &shell("cat \"$1\" >/dev/null", &outbound_key),
+                &plain_env,
+            )),
+            in_unit(
+                shell("cat \"$1\" >/dev/null 2>&1", &outbound_key),
+                plain_env.clone(),
+            ),
+        ));
+        let agent_env = env(Some(&agent));
+        rows.push((
+            "connect the forwarded SSH agent",
+            None,
+            in_unit(
+                vec![
+                    "/usr/bin/python3".to_string(),
+                    "-c".to_string(),
+                    "import os,socket; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"SSH_AUTH_SOCK\"])".to_string(),
+                ],
+                agent_env,
+            ),
+        ));
+
+        eprintln!("| check | plain shell | unit |");
+        eprintln!("| --- | --- | --- |");
+        for (check, plain_ok, unit_ok) in &rows {
+            let plain_cell = plain_ok.map_or("n/a".to_string(), |ok| ok.to_string());
+            eprintln!("| {check} | {plain_cell} | {unit_ok} |");
+        }
+
+        // Each hidden check must succeed in a plain shell (proving the check can
+        // see the path) and fail in the unit. The agent must succeed in the unit.
+        for (check, plain_ok, unit_ok) in rows {
+            match check {
+                "connect the forwarded SSH agent" => assert!(unit_ok, "{check} must succeed"),
+                _ => {
+                    assert_eq!(plain_ok, Some(true), "{check}: the plain-shell baseline");
+                    assert!(!unit_ok, "{check} must be refused inside the unit");
+                }
+            }
+        }
     }
 }
