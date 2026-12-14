@@ -1,7 +1,6 @@
 #![cfg(feature = "testing")]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use barge_containers::colima::{
@@ -11,12 +10,15 @@ use barge_containers::colima::{
     SshAgentSocketOutcome, SshAgentSymlinkRepair,
 };
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 #[test]
 fn fake_runner_lifecycle_and_diagnostics_are_portable() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("new-home");
     let program = root.path().join("colima");
-    fs::write(&program, r##"#!/bin/sh
+    testing::publish_script(&program, r##"#!/bin/sh
 set -eu
 case "$1" in
   status)
@@ -29,8 +31,7 @@ case "$1" in
   nerdctl) : ;;
   ssh) case "$*" in *health-check*) printf 'before 4\nafter 1\n' ;; *readlink*) echo healthy ;; *) : ;; esac ;;
 esac
-"##).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+"##, 0o755).unwrap();
     let spec = ManagedProfile::new(
         "workspace",
         GibRange::new(4, 4),
@@ -191,8 +192,7 @@ fn status_survives_removed_caller_directory() {
     fs::create_dir(root.path().join("cwd")).unwrap();
     fs::create_dir(root.path().join("home")).unwrap();
     let program = root.path().join("colima");
-    fs::write(&program, "#!/bin/sh\necho 'colima is running'\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    testing::publish_script(&program, "#!/bin/sh\necho 'colima is running'\n", 0o755).unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -209,8 +209,7 @@ fn status_survives_removed_caller_directory() {
 fn colima_failure_reports_the_signal() {
     let root = tempfile::tempdir().unwrap();
     let program = root.path().join("colima");
-    fs::write(&program, "#!/bin/sh\nkill -KILL $$\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    testing::publish_script(&program, "#!/bin/sh\nkill -KILL $$\n", 0o755).unwrap();
     let colima = Colima::new(root.path(), "containerd")
         .with_host_os("macos")
         .with_program(program)

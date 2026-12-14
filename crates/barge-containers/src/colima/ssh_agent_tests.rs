@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -110,9 +110,7 @@ fn fake_colima(root: &Path) -> PathBuf {
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = ssh ] || exit 1\nshift 4\nexec \"$@\"\n",
         root.join("calls").display()
     );
-    std::fs::write(&path, script).expect("fake colima writes");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("fake colima is executable");
+    crate::testing::publish_script(&path, &script, 0o755).expect("publish fake colima");
     path
 }
 
@@ -424,9 +422,8 @@ fn repair_is_bounded_by_its_timeout() {
     let forwarded = root.path().join("run/host-services/ssh-auth.sock");
     // A `colima` that never returns: the repair must give up at its deadline.
     let colima = root.path().join("colima-slow");
-    std::fs::write(&colima, "#!/bin/sh\nexec sleep 5\n").expect("slow colima");
-    std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
-        .expect("slow colima is executable");
+    crate::testing::publish_script(&colima, "#!/bin/sh\nexec sleep 5\n", 0o755)
+        .expect("publish slow colima");
     let forwarded_text = forwarded.to_string_lossy().into_owned();
     let candidates = root
         .path()
@@ -631,13 +628,12 @@ fn repair_failure_never_exposes_secret_bearing_stderr() {
     let root = socket_fixture_tempdir();
     let forwarded = root.path().join("run/host-services/ssh-auth.sock");
     let colima = root.path().join("colima-secret-fail");
-    std::fs::write(
+    crate::testing::publish_script(
         &colima,
         "#!/bin/sh\nprintf 'SSH_PRIVATE_KEY=secret-repair-leak-777\\n' >&2\nexit 23\n",
+        0o755,
     )
-    .expect("secret-failing colima");
-    std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod secret-failing colima");
+    .expect("publish secret-failing colima");
     let forwarded_text = forwarded.to_string_lossy().into_owned();
     let candidates = root
         .path()

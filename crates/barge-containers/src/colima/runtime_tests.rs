@@ -4,6 +4,7 @@ use std::fs;
 use std::fs::OpenOptions;
 #[cfg(target_os = "macos")]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
@@ -214,14 +215,12 @@ impl ManagedProfileFixture {
         fs::create_dir_all(&bin).expect("mkdir bin");
         fs::create_dir_all(&colima_home).expect("mkdir Colima home");
         let fake_colima = bin.join("colima");
-        fs::write(
+        crate::testing::publish_script(
             &fake_colima,
-            MANAGED_PROFILE_FAKE_COLIMA.replace("__FIXTURE__", &root.to_string_lossy()),
+            &MANAGED_PROFILE_FAKE_COLIMA.replace("__FIXTURE__", &root.to_string_lossy()),
+            0o755,
         )
-        .expect("write fake colima");
-        let mut permissions = fs::metadata(&fake_colima).expect("metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_colima, permissions).expect("chmod fake colima");
+        .expect("publish fake colima");
         Self {
             _dir: dir,
             root,

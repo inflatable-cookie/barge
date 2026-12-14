@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
@@ -13,6 +15,9 @@ use barge_containers::transport::{
     ColimaTransport, LocalTransport, ProcessTransport, Signal, TransportProcess, TransportSpec,
 };
 use barge_containers::{Environment, Error, Invocation};
+
+#[path = "../src/testing.rs"]
+mod testing;
 
 const BUDGET: Duration = Duration::from_secs(5);
 const SECRET: &str = "workload-only marker: spaced 'quotes' = \\n \\c λ\n\n";
@@ -151,8 +156,7 @@ esac
     reason = "the test requires an executable fixture"
 )]
 fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    testing::publish_script(path, script, 0o700).unwrap();
 }
 
 #[expect(
