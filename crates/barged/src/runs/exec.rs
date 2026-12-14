@@ -3093,7 +3093,11 @@ exit 0
             "the service must become ready once its workload listens"
         );
         assert_eq!(outcome, RunOutcome::Cancelled);
-        assert_eq!(transient::unit_active(host_env, name), Ok(false));
+        // A stopped unit is collected, so the user manager may report it missing.
+        assert!(matches!(
+            transient::unit_active(host_env, name),
+            Ok(false) | Err(transient::UnitActiveError::Missing { .. })
+        ));
     }
 
     /// The helper names the workload's process group while the command runs, and
