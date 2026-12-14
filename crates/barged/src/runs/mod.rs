@@ -14,6 +14,8 @@ pub(crate) mod private;
 pub(crate) mod registry;
 mod service;
 pub(crate) use service::{ServiceInspector, ServiceTunnel};
+#[cfg(any(target_os = "linux", test))]
+mod native_unit;
 mod start;
 mod submodules;
 pub(crate) mod transient;

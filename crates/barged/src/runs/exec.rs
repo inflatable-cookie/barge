@@ -516,7 +516,7 @@ fn build_container_spec(
 // Transport the environment through a private FD when it doesn't fit
 // Podman's line format. The byte count lets the helper read the frame without
 // waiting for the container runtime to close the attached stdin stream.
-fn stage_helper_env(env: &BTreeMap<String, String>) -> std::io::Result<File> {
+pub(super) fn stage_helper_env(env: &BTreeMap<String, String>) -> std::io::Result<File> {
     if env
         .iter()
         .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
