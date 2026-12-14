@@ -1,7 +1,6 @@
 use super::*;
 use crate::colima::{GibRange, ManagedProfile};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -31,8 +30,7 @@ fn fake_colima(dir: &std::path::Path, counts: &str) -> (PathBuf, PathBuf) {
         log.display(),
         log.display(),
     );
-    fs::write(&program, body).expect("write fake colima");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("fake colima mode");
+    crate::testing::publish_script(&program, &body, 0o755).expect("publish fake colima");
     (program, log)
 }
 

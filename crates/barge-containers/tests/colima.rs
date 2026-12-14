@@ -2,13 +2,15 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use barge_containers::colima::{
     Colima, ColimaAdviceMode, ColimaError, ColimaObservation, ColimaProfileMount, GibRange,
     ManagedProfile,
 };
+
+#[path = "../src/testing.rs"]
+mod testing;
 
 const FAKE_COLIMA: &str = r#"#!/bin/sh
 set -eu
@@ -40,8 +42,7 @@ fn standalone_colima_lifecycle_adopts_then_merges_when_idle() {
     let binary = home.join("fake-colima");
     fs::create_dir(&workspace).unwrap();
     fs::create_dir(&personal).unwrap();
-    fs::write(&binary, FAKE_COLIMA).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    testing::publish_script(&binary, FAKE_COLIMA, 0o755).unwrap();
     let original = "# existing config\nmemory: 8\ndisk: 120\nforwardAgent: true\nmountInotify: false\nmounts: [/work:w]\ncustom: keep\n";
     let workspace_config = workspace.join("colima.yaml");
     let personal_config = personal.join("colima.yaml");

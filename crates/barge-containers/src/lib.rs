@@ -15,6 +15,14 @@ mod podman;
 mod process;
 pub mod transport;
 
+// Fixtures publish fake programs through one helper. Cargo compiles it for the
+// unit tests here, and the integration tests include the same file by path, so
+// it uses `std` alone and no crate state.
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod testing_tests;
+
 pub use backend::{BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind};
 pub use docker::Docker;
 pub use mount_spec::{BindScope, MountOption, MountSource, MountSpec, MountSpecError};

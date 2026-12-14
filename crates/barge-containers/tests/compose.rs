@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -17,6 +16,9 @@ use barge_containers::parse::{ContainerHealth, ContainerLifecycle};
 use barge_containers::{colima::Colima, Docker, Error, Nerdctl};
 use serde_json::json;
 use tempfile::TempDir;
+
+#[path = "../src/testing.rs"]
+mod testing;
 
 const ID: &str = "c0ffee1234567890c0ffee1234567890c0ffee1234567890c0ffee1234567890";
 const OTHER_ID: &str = "ba5eba1112345678ba5eba1112345678ba5eba1112345678ba5eba1112345678";
@@ -41,9 +43,8 @@ impl Fixture {
         let script = format!(
             "#!/bin/sh\nroot=${{0%/*}}\nprintf '%s\\n' \"$*\" >> \"$root/calls\"\n{body}\n"
         );
-        self.write(name, script)?;
         let path = self.path(name);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        testing::publish_script(&path, &script, 0o700)?;
         Ok(path)
     }
 

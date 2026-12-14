@@ -2,7 +2,6 @@ use super::*;
 use crate::colima::{GibRange, ManagedProfile};
 use std::cell::Cell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 const PROFILE: &str = "dev";
@@ -35,9 +34,12 @@ fn fixture(body: &str) -> Fixture {
     let root = dir.path().canonicalize().expect("canonical fixture");
     let log = root.join("colima-args.log");
     let program = root.join("colima");
-    fs::write(&program, body.replace("{log}", &log.display().to_string()))
-        .expect("write fake colima");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("fake colima mode");
+    crate::testing::publish_script(
+        &program,
+        &body.replace("{log}", &log.display().to_string()),
+        0o755,
+    )
+    .expect("publish fake colima");
     let colima = Colima::new(root.join("colima-home"), "containerd")
         .with_host_os("macos")
         .with_program(&program)

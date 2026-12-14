@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,13 +15,15 @@ use barge_containers::{
     MountSpec, MountSpecError, Nerdctl, Network, ResourceLimits,
 };
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 const BUDGET: Duration = Duration::from_secs(10);
 const FULL_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn write_fake_script(dir: &Path, name: &str, body: &str) -> io::Result<PathBuf> {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    testing::publish_script(&path, &format!("#!/bin/sh\n{body}\n"), 0o700)?;
     Ok(path)
 }
 

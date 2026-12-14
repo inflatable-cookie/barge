@@ -14,6 +14,9 @@ use barge_containers::transport::{
 };
 use barge_containers::{Environment, Error, Invocation};
 
+#[path = "../src/testing.rs"]
+mod testing;
+
 const BUDGET: Duration = Duration::from_secs(5);
 const SECRET: &str = "workload-only marker: spaced 'quotes' = \\n \\c λ\n\n";
 
@@ -151,8 +154,7 @@ esac
     reason = "the test requires an executable fixture"
 )]
 fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    testing::publish_script(path, script, 0o700).unwrap();
 }
 
 #[expect(
