@@ -781,19 +781,20 @@ platform runs and execute commands it is sent, strictly within these limits:
   workload child before exec (the static container helper and the libc
   fallback helper carry the same raw syscalls). Connecting to a pathname
   socket created outside the run fails with `EACCES` unless the socket is
-  allow-listed: the forwarded SSH agent, a `DOCKER_HOST` or
+  allow-listed: the forwarded SSH agent and a `DOCKER_HOST` or
   `CONTAINER_HOST` unix socket named in barged's own settings (the
   operator's `runs.env`, or the forwarded login environment in
-  workstation mode), and the kache daemon socket (trusted
-  `$XDG_CACHE_HOME/kache/ipc/d.sock`, else the daemon home's
-  `.cache/kache/ipc/d.sock`). Grants never derive from the run request's
-  environment, and only socket files are granted, pinned to the
-  verified device, inode and owner at derivation time and rechecked on
-  the opened descriptor in the helper (`O_NOFOLLOW` plus `fstat`), so a
-  caller naming `/`, the bus, or the control socket gains nothing, and
-  neither does a run that replaces a trusted socket path with a
-  symlink or a different socket between runs. Signalling a process
-  outside the run
+  workstation mode). The kache daemon socket is not granted: its path
+  is derived inside a cache directory a workload routinely writes, so
+  whatever socket sits there cannot be established as the daemon's;
+  builds use kache daemonless or with an in-run daemon. Grants never
+  derive from the run request's environment, and only single-link
+  socket files are granted, pinned to the verified device, inode and
+  owner at derivation time and rechecked on the opened descriptor in
+  the helper (`O_NOFOLLOW` plus `fstat`), so a caller naming `/`, the
+  bus, or the control socket gains nothing, and neither does a run
+  that hard-links or symlinks another socket into a trusted path, or
+  replaces it between runs. Signalling a process outside the run
   (including `barged`) fails with `EPERM`, and connecting to an abstract
   socket created outside the run is denied the same way, unless the
   forwarded agent is itself abstract. Sockets the run creates itself stay

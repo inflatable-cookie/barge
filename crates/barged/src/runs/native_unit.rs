@@ -701,7 +701,7 @@ mod tests {
         let pin_for = |path: &Path| {
             let trusted =
                 BTreeMap::from([("SSH_AUTH_SOCK".to_string(), path.display().to_string())]);
-            landlock::policy_from_trusted(&trusted, &short.child("home"))
+            landlock::policy_from_trusted(&trusted)
                 .sockets
                 .into_iter()
                 .next()
@@ -1074,11 +1074,6 @@ mod tests {
         // the Landlock layer can refuse it.
         let denied = short.child("denied.sock");
         let _denied = UnixListener::bind(&denied).expect("denied socket");
-        // The kache daemon socket under the fixture HOME is allow-listed.
-        let kache_socket = home.join(".cache/kache/ipc/d.sock");
-        fs::create_dir_all(kache_socket.parent().expect("kache parent dir"))
-            .expect("kache socket dir");
-        let _kache = UnixListener::bind(&kache_socket).expect("kache socket");
 
         let runtime = PathBuf::from(
             std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR from the user manager"),
@@ -1205,14 +1200,14 @@ mod tests {
         // Each row: (check, whether the plain shell succeeds, whether the unit does).
         let mut rows: Vec<(&str, Option<bool>, bool)> = Vec::new();
         let plain_env = env(None);
-        // Trusted settings for Landlock grants: the fixture HOME (kache
-        // socket) and, for the agent row, the fixture agent socket. The
+        // Trusted settings for Landlock grants: the fixture agent
+        // socket for the agent row. The
         // run environment above is never used to derive grants.
         let trusted_plain = BTreeMap::from([("HOME".to_string(), home.display().to_string())]);
-        let plain_policy = landlock::policy_from_trusted(&trusted_plain, &home);
+        let plain_policy = landlock::policy_from_trusted(&trusted_plain);
         let mut trusted_agent = trusted_plain.clone();
         trusted_agent.insert("SSH_AUTH_SOCK".to_string(), agent.display().to_string());
-        let agent_policy = landlock::policy_from_trusted(&trusted_agent, &home);
+        let agent_policy = landlock::policy_from_trusted(&trusted_agent);
         rows.push((
             "read clients.json",
             Some(plain(&shell("cat \"$1\" >/dev/null", &clients), &plain_env)),
@@ -1289,11 +1284,6 @@ mod tests {
                 &agent_policy,
             ),
         ));
-        rows.push((
-            "connect the kache daemon socket",
-            None,
-            in_unit(connect(&kache_socket), plain_env.clone(), &plain_policy),
-        ));
 
         // Use the actual owner's home and agent for the SSH checks; the hide
         // checks above remain confined to their own fixture paths.
@@ -1308,7 +1298,7 @@ mod tests {
         if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
             trusted_ssh.insert("SSH_AUTH_SOCK".into(), socket);
         }
-        let ssh_policy = landlock::policy_from_trusted(&trusted_ssh, &owner_home);
+        let ssh_policy = landlock::policy_from_trusted(&trusted_ssh);
         // invocation uses host.home to select the owner's config.
         let ssh_host = HostEnv {
             home: owner_home,
@@ -1581,7 +1571,7 @@ mod tests {
             "SSH_AUTH_SOCK".to_string(),
             agent_link.display().to_string(),
         );
-        let link_policy = landlock::policy_from_trusted(&trusted_link, &home);
+        let link_policy = landlock::policy_from_trusted(&trusted_link);
         assert!(
             !link_policy
                 .sockets
@@ -1611,7 +1601,7 @@ mod tests {
         let _original = UnixListener::bind(&replaced).expect("original socket");
         let mut trusted_replaced = trusted_plain.clone();
         trusted_replaced.insert("SSH_AUTH_SOCK".to_string(), replaced.display().to_string());
-        let replaced_policy = landlock::policy_from_trusted(&trusted_replaced, &home);
+        let replaced_policy = landlock::policy_from_trusted(&trusted_replaced);
         assert!(
             replaced_policy
                 .sockets
@@ -1708,9 +1698,10 @@ mod tests {
             output.status.success(),
             "cargo build inside the unit failed"
         );
-        // The same build through kache as RUSTC_WRAPPER, when present:
-        // kache talks to its daemon over a pathname socket (granted
-        // above when one is listening) or works without one.
+        // The same build through kache as RUSTC_WRAPPER, when present.
+        // No kache socket is granted (its path is derived in a writable
+        // cache directory), so this exercises kache daemonless or with
+        // an in-run daemon.
         if let Some(kache) = find_on_path("kache") {
             let _ = fs::remove_dir_all(project.join("target"));
             let mut kache_env = cargo_env.clone();
@@ -1776,7 +1767,7 @@ mod tests {
             "CONTAINER_HOST".to_string(),
             format!("unix://{}", podman_socket.display()),
         );
-        let podman_policy = landlock::policy_from_trusted(&trusted_podman, &home);
+        let podman_policy = landlock::policy_from_trusted(&trusted_podman);
         let output = unit_output(
             temp.path(),
             "barge-run-probe-podman",
@@ -1804,7 +1795,7 @@ mod tests {
         // see the path) and fail in the unit. The agent must succeed in the unit.
         for (check, plain_ok, unit_ok) in rows {
             match check {
-                "connect the forwarded SSH agent" | "connect the kache daemon socket" => {
+                "connect the forwarded SSH agent" => {
                     assert!(unit_ok, "{check} must succeed")
                 }
                 _ => {

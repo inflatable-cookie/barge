@@ -106,7 +106,7 @@ impl RunManager {
                     .and_then(|mode| self.login_env.snapshot(mode, &self.host_env).ok())
                     .unwrap_or_default();
                 trusted.extend(self.env.clone());
-                let landlock_policy = landlock::policy_from_trusted(&trusted, &self.host_env.home);
+                let landlock_policy = landlock::policy_from_trusted(&trusted);
                 Some(NativeUnit {
                     host_env: &self.host_env,
                     name,

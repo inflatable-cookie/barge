@@ -74,23 +74,16 @@ impl LandlockPolicy {
 ///   socket the operator handed the run. A daemon socket reached only
 ///   at its default path is never allowed, because a container runtime
 ///   would put workload processes outside the Landlock domain.
-/// - The kache daemon socket (`$XDG_CACHE_HOME/kache/ipc/d.sock` from
-///   the trusted settings, else `<host_home>/.cache/kache/ipc/d.sock`):
-///   the compiler-cache daemon builds talk to when one is running.
 ///
 /// A candidate is granted only when it currently exists as a socket
 /// file that is not a symlink, so directories (`unix:///`) and regular
 /// files are rejected, and the grant pins the socket's
 /// device/inode/owner identity for the helper to recheck on its opened
-/// descriptor. An
-/// abstract-form trusted value (`@name`) names no pathname to allow and
-/// turns abstract scoping off, because the scoped-out socket is the one
-/// the operator handed the run. Relative and non-unix values name
-/// nothing to allow.
-pub(super) fn policy_from_trusted(
-    trusted: &BTreeMap<String, String>,
-    host_home: &Path,
-) -> LandlockPolicy {
+/// descriptor. An abstract-form trusted value (`@name`) names no
+/// pathname to allow and turns abstract scoping off, because the
+/// scoped-out socket is the one the operator handed the run. Relative
+/// and non-unix values name nothing to allow.
+pub(super) fn policy_from_trusted(trusted: &BTreeMap<String, String>) -> LandlockPolicy {
     let mut sockets: Vec<GrantedSocket> = Vec::new();
     let mut scope_abstract = true;
     let allow = |path: &Path, sockets: &mut Vec<GrantedSocket>| {
@@ -120,12 +113,12 @@ pub(super) fn policy_from_trusted(
             scope_abstract = false;
         }
     }
-    let kache = trusted
-        .get("XDG_CACHE_HOME")
-        .filter(|value| value.starts_with('/'))
-        .map(|value| Path::new(value).join("kache/ipc/d.sock"))
-        .unwrap_or_else(|| host_home.join(".cache/kache/ipc/d.sock"));
-    allow(&kache, &mut sockets);
+    // No automatic kache grant: the daemon socket lives at a derived
+    // path in a cache directory a workload routinely writes, so
+    // whatever socket exists there at derivation time cannot be
+    // established as the kache daemon's (a prior run could hard-link
+    // an unrelated socket into place). Builds use kache daemonless or
+    // with an in-run daemon instead.
     LandlockPolicy {
         sockets,
         scope_abstract,
@@ -133,15 +126,22 @@ pub(super) fn policy_from_trusted(
 }
 
 /// Pin `path` when it currently names a socket file without following
-/// a final symlink: `symlink_metadata` reports a symlink itself (never
-/// a socket), so a redirected trusted path is rejected here, and the
-/// pinned identity lets the helper recheck its opened descriptor.
+/// a final symlink, and only when that socket has exactly one link:
+/// `symlink_metadata` reports a symlink itself (never a socket), so a
+/// redirected trusted path is rejected here, and a hard-linked alias
+/// of an unrelated socket (same device/inode/owner, extra link) is
+/// rejected by the link count. Intermediate components are followed
+/// to the examined inode, which is then pinned: the helper rechecks
+/// that identity on its descriptor, so a later redirection or
+/// replacement changes the inode and loses the grant, while a
+/// pre-planted alias would need a second link (rejected) or write
+/// access to the victim socket's own directory.
 fn pin_socket(path: &Path) -> Option<GrantedSocket> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_socket() {
+        if !meta.file_type().is_socket() || meta.nlink() != 1 {
             return None;
         }
         Some(GrantedSocket {
@@ -299,8 +299,9 @@ pub(super) fn apply(sockets: &[GrantedSocket], scope_abstract: bool) -> io::Resu
         if fd < 0 {
             return Ok(None);
         }
-        // SAFETY: `fd` is ours; `stat` is fully written by fstat.
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is ours and `stat` points to valid, writable
+        // storage for the duration of the call.
         if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
             // SAFETY: `fd` is our own descriptor, closed once.
             unsafe { libc::close(fd) };
@@ -407,16 +408,15 @@ mod tests {
         let short = temp.short_alias().expect("short alias");
         let agent = bound_socket(&short, "agent.sock");
         let podman = bound_socket(&short, "podman.sock");
-        let kache = bound_socket(&short, "home/.cache/kache/ipc/d.sock");
-        let computed = policy_from_trusted(
-            &env(&[
-                ("SSH_AUTH_SOCK", agent.to_str().expect("agent path")),
-                ("DOCKER_HOST", &format!("unix://{}", podman.display())),
-                ("CONTAINER_HOST", "tcp://localhost:2375"),
-            ]),
-            &short.child("home"),
-        );
-        assert_eq!(paths(&computed), vec![agent, podman, kache]);
+        // Even a genuine socket at the derived kache path is not
+        // granted: there is no automatic kache grant.
+        let _kache = bound_socket(&short, "home/.cache/kache/ipc/d.sock");
+        let computed = policy_from_trusted(&env(&[
+            ("SSH_AUTH_SOCK", agent.to_str().expect("agent path")),
+            ("DOCKER_HOST", &format!("unix://{}", podman.display())),
+            ("CONTAINER_HOST", "tcp://localhost:2375"),
+        ]));
+        assert_eq!(paths(&computed), vec![agent, podman]);
         assert!(computed.scope_abstract);
     }
 
@@ -429,38 +429,32 @@ mod tests {
         std::fs::create_dir(&dir).expect("dir");
         // A directory grant (`unix:///`) would allow every socket beneath
         // it; non-sockets and missing paths are never granted.
-        let computed = policy_from_trusted(
-            &env(&[
-                ("DOCKER_HOST", "unix:///"),
-                ("CONTAINER_HOST", &format!("unix://{}", regular.display())),
-                ("SSH_AUTH_SOCK", dir.to_str().expect("dir path")),
-                ("XDG_CACHE_HOME", "/nonexistent-landlock-fixture"),
-            ]),
-            &temp.child("home"),
-        );
+        let computed = policy_from_trusted(&env(&[
+            ("DOCKER_HOST", "unix:///"),
+            ("CONTAINER_HOST", &format!("unix://{}", regular.display())),
+            ("SSH_AUTH_SOCK", dir.to_str().expect("dir path")),
+            ("XDG_CACHE_HOME", "/nonexistent-landlock-fixture"),
+        ]));
         assert!(computed.sockets.is_empty(), "{computed:?}");
         assert!(computed.scope_abstract);
     }
 
     #[test]
     fn abstract_agent_skips_scoping_and_relative_paths_name_nothing() {
-        let temp = barge::testing::TempDir::new("landlock-abstract").expect("temp dir");
-        let computed = policy_from_trusted(
-            &env(&[
-                ("SSH_AUTH_SOCK", "@gcr/ssh"),
-                ("DOCKER_HOST", "unix://relative.sock"),
-            ]),
-            &temp.child("home"),
-        );
+        let computed = policy_from_trusted(&env(&[
+            ("SSH_AUTH_SOCK", "@gcr/ssh"),
+            ("DOCKER_HOST", "unix://relative.sock"),
+        ]));
         assert!(computed.sockets.is_empty());
         assert!(!computed.scope_abstract);
     }
 
     #[test]
-    fn kache_socket_follows_trusted_xdg_cache_home() {
+    fn kache_path_is_never_automatically_granted() {
         let temp = barge::testing::TempDir::new("landlock-kache").expect("temp dir");
         let short = temp.short_alias().expect("short alias");
         let socket = bound_socket(&short, "cache/kache/ipc/d.sock");
+        let home_socket = bound_socket(&short, "home/.cache/kache/ipc/d.sock");
         let cache_home = socket
             .parent()
             .expect("ipc")
@@ -469,11 +463,43 @@ mod tests {
             .parent()
             .expect("cache")
             .to_path_buf();
-        let computed = policy_from_trusted(
-            &env(&[("XDG_CACHE_HOME", cache_home.to_str().expect("cache path"))]),
-            &short.child("home"),
+        // Neither a trusted XDG_CACHE_HOME nor the home fallback grants
+        // the derived kache path, whatever socket sits there.
+        let computed = policy_from_trusted(&env(&[(
+            "XDG_CACHE_HOME",
+            cache_home.to_str().expect("cache path"),
+        )]));
+        assert!(
+            computed.sockets.is_empty(),
+            "no automatic kache grant: {computed:?}"
         );
-        assert_eq!(paths(&computed), vec![socket]);
+        drop(home_socket);
+    }
+
+    #[test]
+    fn hardlinked_alias_is_never_granted() {
+        let temp = barge::testing::TempDir::new("landlock-hardlink").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let victim = bound_socket(&short, "victim.sock");
+        let alias = short.child("agent.sock");
+        // A prior run could hard-link an unrelated same-owner socket
+        // into a trusted path: same device/inode/owner, but two links.
+        std::fs::hard_link(&victim, &alias).expect("hard link");
+        let computed = policy_from_trusted(&env(&[(
+            "SSH_AUTH_SOCK",
+            alias.to_str().expect("alias path"),
+        )]));
+        assert!(
+            computed.sockets.is_empty(),
+            "hard-linked alias must not be granted: {computed:?}"
+        );
+        // With the alias gone the socket itself (one link) pins again.
+        std::fs::remove_file(&alias).expect("remove alias");
+        let computed = policy_from_trusted(&env(&[(
+            "SSH_AUTH_SOCK",
+            victim.to_str().expect("victim path"),
+        )]));
+        assert_eq!(paths(&computed), vec![victim]);
     }
 
     #[test]
@@ -481,13 +507,10 @@ mod tests {
         let temp = barge::testing::TempDir::new("landlock-dup").expect("temp dir");
         let short = temp.short_alias().expect("short alias");
         let agent = bound_socket(&short, "agent.sock");
-        let computed = policy_from_trusted(
-            &env(&[
-                ("SSH_AUTH_SOCK", agent.to_str().expect("agent path")),
-                ("DOCKER_HOST", &format!("unix://{}", agent.display())),
-            ]),
-            &short.child("home"),
-        );
+        let computed = policy_from_trusted(&env(&[
+            ("SSH_AUTH_SOCK", agent.to_str().expect("agent path")),
+            ("DOCKER_HOST", &format!("unix://{}", agent.display())),
+        ]));
         assert_eq!(paths(&computed), vec![agent]);
     }
 
@@ -505,13 +528,10 @@ mod tests {
         // A symlink at a trusted path (even to a real socket) is not
         // granted: following it would pin whatever it points at today,
         // and a later swap could redirect the grant.
-        let computed = policy_from_trusted(
-            &env(&[
-                ("SSH_AUTH_SOCK", link.to_str().expect("link path")),
-                ("DOCKER_HOST", &format!("unix://{}", dir_link.display())),
-            ]),
-            &short.child("home"),
-        );
+        let computed = policy_from_trusted(&env(&[
+            ("SSH_AUTH_SOCK", link.to_str().expect("link path")),
+            ("DOCKER_HOST", &format!("unix://{}", dir_link.display())),
+        ]));
         assert!(computed.sockets.is_empty(), "{computed:?}");
         assert!(computed.scope_abstract);
     }
@@ -554,10 +574,10 @@ mod tests {
         let temp = barge::testing::TempDir::new("landlock-pin").expect("temp dir");
         let short = temp.short_alias().expect("short alias");
         let socket_a = bound_socket(&short, "a.sock");
-        let pin_a = policy_from_trusted(
-            &env(&[("SSH_AUTH_SOCK", socket_a.to_str().expect("a path"))]),
-            &short.child("home"),
-        )
+        let pin_a = policy_from_trusted(&env(&[(
+            "SSH_AUTH_SOCK",
+            socket_a.to_str().expect("a path"),
+        )]))
         .sockets
         .into_iter()
         .next()
