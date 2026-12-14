@@ -1251,7 +1251,6 @@ mod tests {
                     "/usr/bin/python3".to_string(),
                     "-c".to_string(),
                     script.to_string(),
-                    "probe".to_string(),
                     arg.to_string(),
                 ];
                 let output = unit_output(temp.path(), unit, argv, env.clone());
