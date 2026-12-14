@@ -136,7 +136,14 @@ pub(super) fn invocation(
             ));
         }
     }
-    let input = stage_helper_env(env)?;
+    let mut env = env.clone();
+    if !env.contains_key("GIT_SSH_COMMAND") {
+        if let Ok(command) = std::env::var("GIT_SSH_COMMAND") {
+            env.insert("GIT_SSH_COMMAND".into(), command);
+        }
+    }
+    configure_git_ssh(&mut env, &host.home)?;
+    let input = stage_helper_env(&env)?;
     let mut cmd = systemd_run(host, runtime_dir, unit);
     for path in &hidden {
         if !path.is_absolute() {
@@ -155,6 +162,29 @@ pub(super) fn invocation(
         .args(["--read-env", "--"])
         .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
     Ok(Invocation::new(cmd, "native transient unit", timeout).with_input(Some(input)))
+}
+
+/// Bypass system SSH configuration, whose root-owned includes appear owned by
+/// nobody in the unit's user namespace. `-F` also suppresses system config;
+/// the owner's config remains in effect when present.
+fn configure_git_ssh(env: &mut BTreeMap<String, String>, home: &Path) -> io::Result<()> {
+    if env.contains_key("GIT_SSH_COMMAND") {
+        return Ok(());
+    }
+    let config = home.join(".ssh/config");
+    let config = match fs::metadata(&config) {
+        Ok(_) => config.as_path(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Path::new("/dev/null"),
+        Err(error) => return Err(error),
+    };
+    let config = config.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "SSH config path is not UTF-8")
+    })?;
+    // Git executes this value through a shell. Quote the whole path, including
+    // single quotes, so spaces and shell metacharacters remain literal.
+    let quoted = config.replace('\'', "'\\''");
+    env.insert("GIT_SSH_COMMAND".into(), format!("ssh -F '{quoted}'"));
+    Ok(())
 }
 
 /// The forwarded SSH agent must stay reachable (private git dependencies need
@@ -356,7 +386,10 @@ mod tests {
         let registry = temp.child("custom registry");
         let helper = temp.child("helper");
         let status = temp.child("status");
-        let env = BTreeMap::from([("SECRET".into(), "secret value\nsecond line".into())]);
+        let env = BTreeMap::from([
+            ("SECRET".into(), "secret value\nsecond line".into()),
+            ("GIT_SSH_COMMAND".into(), "custom ssh".into()),
+        ]);
         let argv = vec!["/bin/echo".into(), "$HOME".into()];
         let launch = invocation(
             &host,
@@ -421,12 +454,40 @@ mod tests {
             u64::from_le_bytes(frame[..8].try_into().unwrap()) as usize,
             frame.len() - 8
         );
-        assert_eq!(&frame[8..], b"SECRET=secret value\nsecond line\0");
+        assert_eq!(
+            &frame[8..],
+            b"GIT_SSH_COMMAND=custom ssh\0SECRET=secret value\nsecond line\0"
+        );
         assert_eq!(
             property("InaccessiblePaths", Path::new("/a b%\"\\c"), true),
             "--property=InaccessiblePaths=\"-/a b%\\\"\\\\c\""
         );
     }
+    #[test]
+    fn git_ssh_uses_owner_config_and_respects_an_override() {
+        let temp = barge::testing::TempDir::new("native-unit-ssh").unwrap();
+        let home = temp.child("home 'quoted' space");
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/config"), "Host example\n  User owner\n").unwrap();
+        let mut env = BTreeMap::new();
+        configure_git_ssh(&mut env, &home).unwrap();
+        let output = Command::new("/bin/sh")
+            .args(["-c", &format!("{} -G example", env["GIT_SSH_COMMAND"])])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "user owner"));
+        env.insert("GIT_SSH_COMMAND".into(), "operator command".into());
+        configure_git_ssh(&mut env, &home).unwrap();
+        assert_eq!(env["GIT_SSH_COMMAND"], "operator command");
+    }
+
     #[test]
     fn refuses_empty_inputs_and_relative_paths() {
         let temp = barge::testing::TempDir::new("native-unit-invalid").unwrap();
@@ -913,6 +974,12 @@ mod tests {
             .expect("unit invocation")
             .output()
             .expect("unit output");
+            if !output.status.success() {
+                eprintln!(
+                    "unit command failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             output.status.success()
         };
         let plain = |argv: &[String], env: &BTreeMap<String, String>| -> bool {
@@ -1000,6 +1067,100 @@ mod tests {
                 agent_env,
             ),
         ));
+
+        // Use the actual owner's home and agent for the SSH checks; the hide
+        // checks above remain confined to their own fixture paths.
+        let owner_home = PathBuf::from(std::env::var_os("HOME").expect("owner HOME"));
+        let mut ssh_env = env(None);
+        ssh_env.insert("HOME".into(), owner_home.display().to_string());
+        if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
+            ssh_env.insert("SSH_AUTH_SOCK".into(), socket);
+        }
+        // invocation uses host.home to select the owner's config.
+        let ssh_host = HostEnv {
+            home: owner_home,
+            ..host.clone()
+        };
+        let ssh_check = |argv: Vec<String>, sequence: &str| {
+            let output = invocation(
+                &ssh_host,
+                &runtime,
+                &registry,
+                &private,
+                &format!("barge-run-probe-ssh-{sequence}"),
+                temp.path(),
+                &helper,
+                &temp.child(&format!("ssh-status-{sequence}")),
+                &argv,
+                &ssh_env,
+                Duration::from_secs(60),
+            )
+            .expect("SSH unit invocation")
+            .output()
+            .expect("SSH unit output");
+            eprintln!("{sequence}: {}", output.status);
+            eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "{sequence} failed");
+        };
+        ssh_check(
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "eval \"exec $GIT_SSH_COMMAND -G github.com\" >/dev/null".into(),
+            ],
+            "ssh-config",
+        );
+        if std::env::var_os("BARGE_ISOLATION_HOST_TEST_SSH").is_some() {
+            let repository = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_REPO")
+                .unwrap_or_else(|_| "ssh://git@github.com/inflatable-cookie/praxis.git".into());
+            ssh_check(
+                vec![
+                    "git".into(),
+                    "ls-remote".into(),
+                    "--exit-code".into(),
+                    repository,
+                    "HEAD".into(),
+                ],
+                "ssh-fetch",
+            );
+        }
+
+        // Git checks ownership for both a checkout and a bare Cargo git database.
+        let checkout = temp.child("git-checkout");
+        let database = temp.child("cargo-git-db");
+        for (path, bare) in [(&checkout, false), (&database, true)] {
+            let mut init = Command::new("git");
+            init.arg("init").arg("--quiet");
+            if bare {
+                init.arg("--bare");
+            }
+            assert!(init.arg(path).status().expect("git init").success());
+            let args = if bare {
+                vec![
+                    "git".into(),
+                    format!("--git-dir={}", path.display()),
+                    "rev-parse".into(),
+                    "--git-dir".into(),
+                ]
+            } else {
+                vec![
+                    "git".into(),
+                    "-C".into(),
+                    path.display().to_string(),
+                    "rev-parse".into(),
+                    "--git-dir".into(),
+                ]
+            };
+            assert!(
+                in_unit(args, plain_env.clone()),
+                "owner-created Git fixture must be safe inside the unit"
+            );
+            eprintln!(
+                "git ownership {}: passed",
+                if bare { "bare database" } else { "checkout" }
+            );
+        }
 
         eprintln!("| check | plain shell | unit |");
         eprintln!("| --- | --- | --- |");
