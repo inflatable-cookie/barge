@@ -782,9 +782,14 @@ platform runs and execute commands it is sent, strictly within these limits:
   fallback helper carry the same raw syscalls). Connecting to a pathname
   socket created outside the run fails with `EACCES` unless the socket is
   allow-listed: the forwarded SSH agent, a `DOCKER_HOST` or
-  `CONTAINER_HOST` unix socket the run environment explicitly names, and
-  the kache daemon socket (`$XDG_CACHE_HOME/kache/ipc/d.sock`, else
-  `~/.cache/kache/ipc/d.sock`). Signalling a process outside the run
+  `CONTAINER_HOST` unix socket named in barged's own settings (the
+  operator's `runs.env`, or the forwarded login environment in
+  workstation mode), and the kache daemon socket (trusted
+  `$XDG_CACHE_HOME/kache/ipc/d.sock`, else the daemon home's
+  `.cache/kache/ipc/d.sock`). Grants never derive from the run request's
+  environment, and only paths that currently exist as socket files are
+  granted, so a caller naming `/`, the bus, or the control socket gains
+  nothing. Signalling a process outside the run
   (including `barged`) fails with `EPERM`, and connecting to an abstract
   socket created outside the run is denied the same way, unless the
   forwarded agent is itself abstract. Sockets the run creates itself stay

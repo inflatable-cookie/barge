@@ -105,6 +105,7 @@ pub(super) fn invocation(
     status: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
+    policy: &landlock::LandlockPolicy,
     timeout: Duration,
 ) -> io::Result<Invocation> {
     if argv.is_empty() || env.is_empty() || !runtime_dir.is_absolute() {
@@ -146,11 +147,9 @@ pub(super) fn invocation(
         }
     }
     configure_git_ssh(&mut env, &host.home)?;
-    // The Landlock layer the exec helper applies to the workload child:
-    // deny connects to pathname sockets outside the domain except the
-    // ones this environment names, and scope signals and abstract
-    // sockets to the domain. See `runs::landlock`.
-    let landlock_policy = landlock::policy(&env);
+    // The Landlock layer the exec helper applies to the workload child
+    // comes from `policy` (trusted settings only; see `runs::landlock`),
+    // never from the run environment staged below.
     let input = stage_helper_env(&env)?;
     let mut cmd = systemd_run(host, runtime_dir, unit);
     for path in &hidden {
@@ -168,11 +167,14 @@ pub(super) fn invocation(
         .arg(EXEC_WAIT_SUBCOMMAND)
         .arg(systemd_argument(status.as_os_str()))
         .arg("--landlock");
-    if landlock_policy.scope_abstract {
+    if policy.scope_abstract {
         cmd.arg("--landlock-abstract");
     }
-    for socket in &landlock_policy.sockets {
-        cmd.arg(format!("--landlock-sock={}", socket.display()));
+    for socket in &policy.sockets {
+        // Socket paths cross systemd like every other argument: a `$`
+        // in the path must reach the helper literally, not expand.
+        let token = format!("--landlock-sock={}", socket.display());
+        cmd.arg(systemd_argument(OsStr::new(&token)));
     }
     cmd.args(["--read-env", "--"])
         .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
@@ -418,6 +420,16 @@ mod tests {
             ("GIT_SSH_COMMAND".into(), "custom ssh".into()),
         ]);
         let argv = vec!["/bin/echo".into(), "$HOME".into()];
+        // A granted socket whose path contains `$`: the token must reach
+        // systemd escaped (`$$`), like every other argument.
+        let short = temp.short_alias().expect("short alias");
+        let agent_socket = short.child("agent $sock");
+        let _agent_listener =
+            std::os::unix::net::UnixListener::bind(&agent_socket).expect("agent socket");
+        let policy = landlock::LandlockPolicy {
+            sockets: vec![agent_socket.clone()],
+            scope_abstract: true,
+        };
         let launch = invocation(
             &host,
             &runtime,
@@ -429,6 +441,7 @@ mod tests {
             &status,
             &argv,
             &env,
+            &policy,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -468,6 +481,10 @@ mod tests {
             status.display().to_string(),
             "--landlock".into(),
             "--landlock-abstract".into(),
+            format!(
+                "--landlock-sock={}",
+                agent_socket.display().to_string().replace('$', "$$")
+            ),
             "--read-env".into(),
             "--".into(),
             "/bin/echo".into(),
@@ -628,6 +645,7 @@ mod tests {
                 status,
                 args,
                 env,
+                &landlock::LandlockPolicy::empty(),
                 Duration::from_secs(5),
             )
             .unwrap_err();
@@ -678,13 +696,24 @@ mod tests {
             &status,
             &args,
             &env,
+            &landlock::LandlockPolicy::empty(),
             Duration::from_secs(5),
         )
         .unwrap()
         .output()
         .unwrap();
-        assert_eq!(output.stdout, b"private value\n");
-        assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
+        if landlock::supported() {
+            assert_eq!(output.stdout, b"private value\n");
+            assert_eq!(fs::read_to_string(status).unwrap().trim(), "exit 23");
+        } else {
+            // Below Landlock ABI 9 the helper refuses before exec; the
+            // workload never runs and the status file says why.
+            assert_eq!(output.stdout, b"");
+            assert_eq!(
+                fs::read_to_string(status).unwrap().trim(),
+                "spawn_error errno 95"
+            );
+        }
     }
 
     fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
@@ -757,6 +786,7 @@ mod tests {
                 Path::new("/status"),
                 &["/bin/true".to_string()],
                 &env,
+                &landlock::LandlockPolicy::empty(),
                 Duration::from_secs(5),
             )
         };
@@ -994,7 +1024,10 @@ mod tests {
             ]
         };
         let mut sequence = 0;
-        let mut in_unit = |argv: Vec<String>, env: BTreeMap<String, String>| -> bool {
+        let mut in_unit = |argv: Vec<String>,
+                           env: BTreeMap<String, String>,
+                           policy: &landlock::LandlockPolicy|
+         -> bool {
             sequence += 1;
             let status = temp.child(&format!("status-{sequence}"));
             let output = invocation(
@@ -1008,6 +1041,7 @@ mod tests {
                 Path::new(&status),
                 &argv,
                 &env,
+                policy,
                 Duration::from_secs(60),
             )
             .expect("unit invocation")
@@ -1023,25 +1057,29 @@ mod tests {
         };
         // Like `in_unit`, but with a chosen work directory and unit name,
         // returning the output for errno-reporting workloads.
-        let unit_output =
-            |work_dir: &Path, unit: &str, argv: Vec<String>, env: BTreeMap<String, String>| {
-                invocation(
-                    &host,
-                    &runtime,
-                    &registry,
-                    &private,
-                    unit,
-                    work_dir,
-                    &helper,
-                    Path::new(&temp.child(&format!("status-{unit}"))),
-                    &argv,
-                    &env,
-                    Duration::from_secs(180),
-                )
-                .expect("unit invocation")
-                .output()
-                .expect("unit output")
-            };
+        let unit_output = |work_dir: &Path,
+                           unit: &str,
+                           argv: Vec<String>,
+                           env: BTreeMap<String, String>,
+                           policy: &landlock::LandlockPolicy| {
+            invocation(
+                &host,
+                &runtime,
+                &registry,
+                &private,
+                unit,
+                work_dir,
+                &helper,
+                Path::new(&temp.child(&format!("status-{unit}"))),
+                &argv,
+                &env,
+                policy,
+                Duration::from_secs(180),
+            )
+            .expect("unit invocation")
+            .output()
+            .expect("unit output")
+        };
         let plain = |argv: &[String], env: &BTreeMap<String, String>| -> bool {
             Command::new(&argv[0])
                 .env_clear()
@@ -1055,23 +1093,32 @@ mod tests {
         // Each row: (check, whether the plain shell succeeds, whether the unit does).
         let mut rows: Vec<(&str, Option<bool>, bool)> = Vec::new();
         let plain_env = env(None);
+        // Trusted settings for Landlock grants: the fixture HOME (kache
+        // socket) and, for the agent row, the fixture agent socket. The
+        // run environment above is never used to derive grants.
+        let trusted_plain = BTreeMap::from([("HOME".to_string(), home.display().to_string())]);
+        let plain_policy = landlock::policy_from_trusted(&trusted_plain, &home);
+        let mut trusted_agent = trusted_plain.clone();
+        trusted_agent.insert("SSH_AUTH_SOCK".to_string(), agent.display().to_string());
+        let agent_policy = landlock::policy_from_trusted(&trusted_agent, &home);
         rows.push((
             "read clients.json",
             Some(plain(&shell("cat \"$1\" >/dev/null", &clients), &plain_env)),
             in_unit(
                 shell("cat \"$1\" >/dev/null 2>&1", &clients),
                 plain_env.clone(),
+                &plain_policy,
             ),
         ));
         rows.push((
             "connect control.sock",
             Some(plain(&connect(&control), &plain_env)),
-            in_unit(connect(&control), plain_env.clone()),
+            in_unit(connect(&control), plain_env.clone(), &plain_policy),
         ));
         rows.push((
             "connect user bus",
             Some(plain(&connect(&bus), &plain_env)),
-            in_unit(connect(&bus), plain_env.clone()),
+            in_unit(connect(&bus), plain_env.clone(), &plain_policy),
         ));
         let nested = vec![
             "systemd-run".to_string(),
@@ -1085,7 +1132,7 @@ mod tests {
         rows.push((
             "nested systemd-run --user",
             Some(plain(&nested, &plain_env)),
-            in_unit(nested, plain_env.clone()),
+            in_unit(nested, plain_env.clone(), &plain_policy),
         ));
         let proc_root = PathBuf::from(format!("/proc/{}/root", std::process::id()));
         rows.push((
@@ -1100,6 +1147,7 @@ mod tests {
                 in_unit(
                     shell("ls \"$1\" >/dev/null 2>&1", &proc_root),
                     plain_env.clone(),
+                    &plain_policy,
                 )
             },
         ));
@@ -1112,6 +1160,7 @@ mod tests {
             in_unit(
                 shell("cat \"$1\" >/dev/null 2>&1", &outbound_key),
                 plain_env.clone(),
+                &plain_policy,
             ),
         ));
         let agent_env = env(Some(&agent));
@@ -1125,12 +1174,13 @@ mod tests {
                     "import os,socket; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"SSH_AUTH_SOCK\"])".to_string(),
                 ],
                 agent_env,
+                &agent_policy,
             ),
         ));
         rows.push((
             "connect the kache daemon socket",
             None,
-            in_unit(connect(&kache_socket), plain_env.clone()),
+            in_unit(connect(&kache_socket), plain_env.clone(), &plain_policy),
         ));
 
         // Use the actual owner's home and agent for the SSH checks; the hide
@@ -1141,12 +1191,21 @@ mod tests {
         if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
             ssh_env.insert("SSH_AUTH_SOCK".into(), socket);
         }
+        let mut trusted_ssh =
+            BTreeMap::from([("HOME".to_string(), owner_home.display().to_string())]);
+        if let Ok(socket) = std::env::var("SSH_AUTH_SOCK") {
+            trusted_ssh.insert("SSH_AUTH_SOCK".into(), socket);
+        }
+        let ssh_policy = landlock::policy_from_trusted(&trusted_ssh, &owner_home);
         // invocation uses host.home to select the owner's config.
         let ssh_host = HostEnv {
             home: owner_home,
             ..host.clone()
         };
-        let ssh_check = |argv: Vec<String>, sequence: &str| {
+        let ssh_check = |argv: Vec<String>,
+                         sequence: &str,
+                         env: &BTreeMap<String, String>,
+                         policy: &landlock::LandlockPolicy| {
             let output = invocation(
                 &ssh_host,
                 &runtime,
@@ -1157,7 +1216,8 @@ mod tests {
                 &helper,
                 &temp.child(&format!("ssh-status-{sequence}")),
                 &argv,
-                &ssh_env,
+                env,
+                policy,
                 Duration::from_secs(60),
             )
             .expect("SSH unit invocation")
@@ -1175,6 +1235,8 @@ mod tests {
                 "eval \"exec $GIT_SSH_COMMAND -G github.com\" >/dev/null".into(),
             ],
             "ssh-config",
+            &ssh_env,
+            &ssh_policy,
         );
         if std::env::var_os("BARGE_ISOLATION_HOST_TEST_SSH").is_some() {
             let repository = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_REPO")
@@ -1188,6 +1250,36 @@ mod tests {
                     "HEAD".into(),
                 ],
                 "ssh-fetch",
+                &ssh_env,
+                &ssh_policy,
+            );
+        }
+        // Key-file SSH with no agent: set
+        // BARGE_ISOLATION_HOST_TEST_SSH_KEY to an identity file the
+        // repository accepts. The agent socket is removed from the run
+        // environment and no socket grant is made, so only the key file
+        // and TCP can carry the fetch.
+        if let Ok(key) = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_KEY") {
+            let repository = std::env::var("BARGE_ISOLATION_HOST_TEST_SSH_REPO")
+                .unwrap_or_else(|_| "ssh://git@github.com/inflatable-cookie/praxis.git".into());
+            let mut key_env = ssh_env.clone();
+            key_env.remove("SSH_AUTH_SOCK");
+            let quoted = key.replace('\'', "'\\''");
+            key_env.insert(
+                "GIT_SSH_COMMAND".to_string(),
+                format!("ssh -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes"),
+            );
+            ssh_check(
+                vec![
+                    "git".into(),
+                    "ls-remote".into(),
+                    "--exit-code".into(),
+                    repository,
+                    "HEAD".into(),
+                ],
+                "ssh-keyfile",
+                &key_env,
+                &landlock::LandlockPolicy::empty(),
             );
         }
 
@@ -1218,7 +1310,7 @@ mod tests {
                 ]
             };
             assert!(
-                in_unit(args, plain_env.clone()),
+                in_unit(args, plain_env.clone(), &plain_policy),
                 "owner-created Git fixture must be safe inside the unit"
             );
             eprintln!(
@@ -1253,7 +1345,7 @@ mod tests {
                     script.to_string(),
                     arg.to_string(),
                 ];
-                let output = unit_output(temp.path(), unit, argv, env.clone());
+                let output = unit_output(temp.path(), unit, argv, env.clone(), &plain_policy);
                 String::from_utf8_lossy(&output.stdout)
                     .trim()
                     .parse()
@@ -1278,6 +1370,7 @@ mod tests {
                 temp.path().join("denied.sock").display().to_string(),
             ],
             plain_env.clone(),
+            &plain_policy,
         );
         eprintln!(
             "denied visibility in unit: {} stdout={} stderr={}",
@@ -1357,26 +1450,46 @@ mod tests {
         eprintln!("landlock kill(barged, 0): plain errno {plain_errno}, unit errno {unit_errno}");
         assert_eq!(plain_errno, 0, "kill: the plain-shell baseline");
         assert_eq!(unit_errno, 1, "signal scope must deny with EPERM");
-        // A small Cargo build inside the unit.
-        let cargo = std::env::var_os("PATH")
-            .and_then(|path| {
+        // A small Cargo workspace build inside the unit. Two crates
+        // built with -j 4 exercise rustc's jobserver (a pipe fd cargo
+        // passes to rustc, not a unix socket).
+        let find_on_path = |name: &str| {
+            std::env::var_os("PATH").and_then(|path| {
                 std::env::split_paths(&path)
-                    .map(|dir| dir.join("cargo"))
+                    .map(|dir| dir.join(name))
                     .find(|candidate| candidate.is_file())
             })
-            .expect("cargo on the host PATH");
+        };
+        let cargo = find_on_path("cargo").expect("cargo on the host PATH");
         let project = temp.child("cargo-probe");
-        fs::create_dir_all(project.join("src")).expect("cargo probe src");
+        for member in ["a", "b"] {
+            fs::create_dir_all(project.join(member).join("src")).expect("cargo probe src");
+        }
         fs::write(
             project.join("Cargo.toml"),
-            "[package]\nname = \"cargo-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
         )
         .expect("cargo probe manifest");
         fs::write(
-            project.join("src/lib.rs"),
+            project.join("a/Cargo.toml"),
+            "[package]\nname = \"a-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("cargo probe a manifest");
+        fs::write(
+            project.join("b/Cargo.toml"),
+            "[package]\nname = \"b-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na-probe = { path = \"../a\" }\n",
+        )
+        .expect("cargo probe b manifest");
+        fs::write(
+            project.join("a/src/lib.rs"),
             "pub fn answer() -> u32 { 42 }\n",
         )
-        .expect("cargo probe lib");
+        .expect("cargo probe a lib");
+        fs::write(
+            project.join("b/src/lib.rs"),
+            "pub fn doubled() -> u32 { a_probe::answer() * 2 }\n",
+        )
+        .expect("cargo probe b lib");
         let mut cargo_env = ssh_env.clone();
         cargo_env.insert(
             "PATH".into(),
@@ -1392,8 +1505,11 @@ mod tests {
                 cargo.display().to_string(),
                 "build".into(),
                 "--offline".into(),
+                "-j".into(),
+                "4".into(),
             ],
-            cargo_env,
+            cargo_env.clone(),
+            &ssh_policy,
         );
         eprintln!("cargo build in unit: {}", output.status);
         eprintln!("{}", String::from_utf8_lossy(&output.stdout));
@@ -1401,6 +1517,81 @@ mod tests {
         assert!(
             output.status.success(),
             "cargo build inside the unit failed"
+        );
+        // The same build through kache as RUSTC_WRAPPER, when present:
+        // kache talks to its daemon over a pathname socket (granted
+        // above when one is listening) or works without one.
+        if let Some(kache) = find_on_path("kache") {
+            let _ = fs::remove_dir_all(project.join("target"));
+            let mut kache_env = cargo_env.clone();
+            kache_env.insert("RUSTC_WRAPPER".into(), kache.display().to_string());
+            let output = unit_output(
+                &project,
+                "barge-run-probe-kache",
+                vec![
+                    cargo.display().to_string(),
+                    "build".into(),
+                    "--offline".into(),
+                    "-j".into(),
+                    "4".into(),
+                ],
+                kache_env,
+                &ssh_policy,
+            );
+            eprintln!("kache build in unit: {}", output.status);
+            eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "kache build inside the unit failed"
+            );
+        } else {
+            eprintln!("kache build in unit: skipped (no kache on PATH)");
+        }
+        // Oxide driving the same project, when present.
+        if let Some(oxide) = find_on_path("oxide") {
+            let output = unit_output(
+                &project,
+                "barge-run-probe-oxide",
+                vec![oxide.display().to_string(), "check".into()],
+                cargo_env.clone(),
+                &ssh_policy,
+            );
+            eprintln!("oxide check in unit: {}", output.status);
+            eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "oxide check inside the unit failed"
+            );
+        } else {
+            eprintln!("oxide check in unit: skipped (no oxide on PATH)");
+        }
+        // A container-runtime socket the trusted settings name
+        // (`CONTAINER_HOST`) is granted; the workload environment here
+        // does not name it, so only the grant makes the connect work.
+        let podman_socket = temp.child("podman.sock");
+        let _podman = UnixListener::bind(&podman_socket).expect("podman socket");
+        let mut trusted_podman = trusted_plain.clone();
+        trusted_podman.insert(
+            "CONTAINER_HOST".to_string(),
+            format!("unix://{}", podman_socket.display()),
+        );
+        let podman_policy = landlock::policy_from_trusted(&trusted_podman, &home);
+        let output = unit_output(
+            temp.path(),
+            "barge-run-probe-podman",
+            connect(&podman_socket),
+            plain_env.clone(),
+            &podman_policy,
+        );
+        eprintln!(
+            "connect trusted CONTAINER_HOST socket in unit: {}",
+            output.status
+        );
+        assert!(
+            output.status.success(),
+            "trusted CONTAINER_HOST socket must connect inside the unit"
         );
 
         eprintln!("| check | plain shell | unit |");

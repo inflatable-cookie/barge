@@ -294,6 +294,9 @@ pub(crate) struct NativeUnit<'a> {
     /// Where the exec helper and the status file are staged.
     pub(crate) build_root: &'a Path,
     pub(crate) exec_helper: &'a Path,
+    /// Landlock grants derived from trusted settings (see
+    /// `runs::landlock`); never from the run request's environment.
+    pub(crate) landlock: super::landlock::LandlockPolicy,
 }
 
 /// Derive an unambiguous podman container name from a validated run ID and
@@ -2905,6 +2908,7 @@ exit 0
             private: &private,
             build_root: &build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -2920,8 +2924,17 @@ exit 0
         let (outcome, stdout) =
             run_native_unit(&unit, &env, &argv, Duration::from_secs(20), &cancelled);
 
-        assert_eq!(outcome, RunOutcome::Exited { code: 23 });
-        assert_eq!(stdout, b"out");
+        if crate::runs::landlock::supported() {
+            assert_eq!(outcome, RunOutcome::Exited { code: 23 });
+            assert_eq!(stdout, b"out");
+        } else {
+            // Below Landlock ABI 9 the helper refuses before exec.
+            assert!(
+                matches!(&outcome, RunOutcome::Infrastructure { reason, .. } if reason.contains("95")),
+                "expected the ABI refusal, got {outcome:?}"
+            );
+            assert!(stdout.is_empty());
+        }
         assert!(
             !container_status_path(&build_root, &name).exists(),
             "the status file is removed once read"
@@ -2931,6 +2944,10 @@ exit 0
     #[cfg(has_static_exec_helper)]
     #[test]
     fn native_unit_cancel_stops_the_unit_before_reporting_cancelled() {
+        if !crate::runs::landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9 for the native layer");
+            return;
+        }
         let temp = TempDir::new("barged-native-unit-cancel").expect("temp dir");
         let (host_env, build_root, state) = native_unit_fixture(&temp);
         let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
@@ -2946,6 +2963,7 @@ exit 0
             private: &private,
             build_root: &build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -3052,6 +3070,7 @@ exit 0
             private: &private,
             build_root,
             exec_helper: &helper,
+            landlock: crate::runs::landlock::LandlockPolicy::empty(),
         };
         let env = BTreeMap::from([(
             "PATH".to_string(),
@@ -3118,6 +3137,10 @@ exit 0
         runtime: &Path,
         name: &str,
     ) {
+        if !crate::runs::landlock::supported() {
+            eprintln!("skipped: this kernel has no Landlock ABI 9 for the native layer");
+            return;
+        }
         if !Path::new("/usr/bin/python3").exists() {
             eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
             return;
@@ -3155,7 +3178,13 @@ exit 0
         assert!(!ready, "a service that exits never reports ready");
         match outcome {
             RunOutcome::Infrastructure { reason, .. } => {
-                assert!(reason.contains("before owning listener"), "{reason}");
+                if crate::runs::landlock::supported() {
+                    assert!(reason.contains("before owning listener"), "{reason}");
+                } else {
+                    // Below Landlock ABI 9 the helper refuses before exec:
+                    // still an infrastructure failure, with the ABI reason.
+                    assert!(reason.contains("95"), "{reason}");
+                }
             }
             other => panic!("expected an infrastructure failure, got {other:?}"),
         }

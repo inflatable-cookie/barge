@@ -458,6 +458,7 @@ fn native_launch(
         &status_path,
         argv,
         env,
+        &unit.landlock,
         timeout,
     )
     .map_err(|error| {

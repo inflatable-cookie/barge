@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::config::RunIsolation;
 use crate::runs::exec::NativeUnit;
-use crate::runs::{native_unit, transient, RunManager};
+use crate::runs::{landlock, native_unit, transient, RunManager};
 
 /// How native runs are isolated, resolved when the manager is built.
 #[derive(Debug)]
@@ -95,6 +95,18 @@ impl RunManager {
                 if let Some(dir) = &self.state_dir {
                     transient::record_use(&dir.join(transient::NATIVE_UNIT_MARKER))?;
                 }
+                // Socket grants come only from trusted settings: the
+                // forwarded login snapshot under the operator's
+                // `runs.env`. The run request's environment is never
+                // consulted, so a caller cannot widen its own grants.
+                // The snapshot is cached and was already taken to build
+                // the run environment; a failure here leaves no grants.
+                let mut trusted = self
+                    .mode
+                    .and_then(|mode| self.login_env.snapshot(mode, &self.host_env).ok())
+                    .unwrap_or_default();
+                trusted.extend(self.env.clone());
+                let landlock_policy = landlock::policy_from_trusted(&trusted, &self.host_env.home);
                 Some(NativeUnit {
                     host_env: &self.host_env,
                     name,
@@ -103,6 +115,7 @@ impl RunManager {
                     private: &self.private,
                     build_root,
                     exec_helper: &self.exec_helper,
+                    landlock: landlock_policy,
                 })
             }
             _ => None,
