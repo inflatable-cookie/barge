@@ -745,10 +745,12 @@ platform runs and execute commands it is sent, strictly within these limits:
   account it starts with for all runs.
 - **Trust boundary:** Linux native runs use unit isolation by default, which
   hides Barge's state, config, control credentials, registry and user-manager
-  sockets. A hostile native run can still access files available to the daemon
-  account, use the network and signal `barged`. In workstation mode this
-  includes the owner's files and forwarded SSH agent when present. These
-  residuals remain until the optional Landlock layer is added. On macOS, or on
+  sockets, and a Landlock layer in the exec helper (below) stops the run
+  signalling `barged` or connecting to sockets outside its allow-list.
+  Residuals remain: a hostile native run can still access files available
+  to the daemon account (the owner's files in workstation mode) and use
+  the network over TCP. In workstation mode the forwarded SSH agent stays
+  reachable, as ruled below. On macOS, or on
   Linux when `runs.isolation` is explicitly set to `"none"`, a native run can
   do anything the daemon account can, including
   pairing and approving clients through the [control socket](#control-socket)
@@ -775,6 +777,26 @@ platform runs and execute commands it is sent, strictly within these limits:
   with `409 native_isolation_unavailable` and a message naming the `"none"`
   opt-out; they never fall back to running unisolated. Cancel, budget and
   shutdown stop the unit and verify it is gone.
+  Inside the unit, the exec helper applies a Landlock ruleset to the
+  workload child before exec (the static container helper and the libc
+  fallback helper carry the same raw syscalls). Connecting to a pathname
+  socket created outside the run fails with `EACCES` unless the socket is
+  allow-listed: the forwarded SSH agent, a `DOCKER_HOST` or
+  `CONTAINER_HOST` unix socket the run environment explicitly names, and
+  the kache daemon socket (`$XDG_CACHE_HOME/kache/ipc/d.sock`, else
+  `~/.cache/kache/ipc/d.sock`). Signalling a process outside the run
+  (including `barged`) fails with `EPERM`, and connecting to an abstract
+  socket created outside the run is denied the same way, unless the
+  forwarded agent is itself abstract. Sockets the run creates itself stay
+  reachable, and cross-directory rename keeps working. The probe also
+  requires Landlock ABI 9 or newer; below it, native runs are refused
+  `409 native_isolation_unavailable` like any other probe failure. Other
+  pathname sockets — Wayland, the journal, a container runtime reached
+  only at its default socket — are denied inside isolated native runs, so
+  set `DOCKER_HOST` or `CONTAINER_HOST` to hand a run a container runtime
+  (whose containers then run outside the Landlock domain). The child also
+  gets `PR_SET_NO_NEW_PRIVS`, so setuid and file-capability binaries gain
+  nothing, matching the unit's unmapped root.
   Output, exit codes and artifacts match `"none"`. A run whose SSH agent
   socket, run directory, exec helper or status file sits under a hidden path
   fails as an infrastructure error at launch. Services without a container
@@ -801,7 +823,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   session-bus tools do not work inside them. (2) Keep forwarding the SSH agent
   and `~/.ssh` to native workstation runs, so private git dependencies keep
   working. (3) Hide the barge registry directory from runs by default. (4)
-  macOS stays as it is: no isolation. The Linux canary passed with a plain
+  macOS stays as it is: no isolation. (5) Landlock in the native child
+  (slice 4): fail closed below ABI 9, allow-list the SSH agent and the
+  sockets above, and scope signals and abstract sockets after the
+  listener test on hadron showed abstract connects denied with `EPERM`.
+  The Linux canary passed with a plain
   remote `oxide check` and a build fetching a new revision of a private SSH Git
   dependency; Linux now defaults to `"unit"` in both run modes, with `"none"`
   as the explicit opt-out.

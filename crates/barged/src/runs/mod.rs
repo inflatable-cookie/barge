@@ -15,6 +15,7 @@ pub(crate) mod registry;
 mod service;
 pub(crate) use service::{ServiceInspector, ServiceTunnel};
 mod isolation;
+mod landlock;
 mod native_unit;
 mod start;
 mod submodules;

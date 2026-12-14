@@ -68,12 +68,33 @@ extern "C" fn forward_exec_wait_signal(sig: libc::c_int) {
     }
 }
 
-/// Execute `<status-path> [--read-env] -- <program> [args...]` directly and
-/// write the child's exact exit code or signal into the status file.
+/// Execute `<status-path> [--landlock [--landlock-abstract]
+/// [--landlock-sock=<path>]...] [--read-env] -- <program> [args...]`
+/// directly and write the child's exact exit code or signal into the
+/// status file. The Landlock tokens appear only on the native-unit path;
+/// the child then runs restricted by `runs::landlock`.
 pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     let Some((status_path, rest)) = arguments.split_first() else {
         return ExitCode::from(127);
     };
+    let mut landlock = false;
+    let mut landlock_abstract = false;
+    let mut landlock_sockets: Vec<PathBuf> = Vec::new();
+    let mut rest = rest;
+    while let Some((flag, tail)) = rest.split_first() {
+        if flag == "--landlock" {
+            landlock = true;
+        } else if flag == "--landlock-abstract" {
+            landlock_abstract = true;
+        } else if let Some(socket) = flag.strip_prefix("--landlock-sock=") {
+            if !socket.is_empty() {
+                landlock_sockets.push(PathBuf::from(socket));
+            }
+        } else {
+            break;
+        }
+        rest = tail;
+    }
     let (read_env, rest) = match rest.split_first() {
         Some((flag, rest)) if flag == "--read-env" => (true, rest),
         _ => (false, rest),
@@ -123,11 +144,16 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
     }
     // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008 and places
     // the command in its own process group so forwarded SIGTERM/SIGINT reaches
-    // both the command and its descendants.
+    // both the command and its descendants. The Landlock apply is the same
+    // raw-syscall sequence the static helper runs in its child; this helper
+    // process is single-threaded here, and an apply failure fails the spawn.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if landlock {
+                super::landlock::apply(&landlock_sockets, landlock_abstract)?;
             }
             Ok(())
         });

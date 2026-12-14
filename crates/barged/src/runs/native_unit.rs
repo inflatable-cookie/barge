@@ -7,7 +7,9 @@
 //! run could start a sibling unit that sees none of that. The command's
 //! environment crosses on stdin and its exit status comes back through the
 //! status file, as in container runs. Units are named with the `barge-run-`
-//! prefix so startup reconciliation finds leftovers.
+//! prefix so startup reconciliation finds leftovers. The exec helper also
+//! applies the Landlock layer (`runs::landlock`) to the workload child, and
+//! the probe refuses below Landlock ABI 9.
 
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
@@ -23,6 +25,7 @@ use std::time::Duration;
 use barge_containers::Invocation;
 
 use super::exec::{stage_helper_env, HostEnv, EXEC_WAIT_SUBCOMMAND};
+use super::landlock;
 use super::private::PrivatePaths;
 use super::transient::UNIT_PREFIX;
 
@@ -143,6 +146,11 @@ pub(super) fn invocation(
         }
     }
     configure_git_ssh(&mut env, &host.home)?;
+    // The Landlock layer the exec helper applies to the workload child:
+    // deny connects to pathname sockets outside the domain except the
+    // ones this environment names, and scope signals and abstract
+    // sockets to the domain. See `runs::landlock`.
+    let landlock_policy = landlock::policy(&env);
     let input = stage_helper_env(&env)?;
     let mut cmd = systemd_run(host, runtime_dir, unit);
     for path in &hidden {
@@ -159,7 +167,14 @@ pub(super) fn invocation(
         .arg(systemd_argument(helper.as_os_str()))
         .arg(EXEC_WAIT_SUBCOMMAND)
         .arg(systemd_argument(status.as_os_str()))
-        .args(["--read-env", "--"])
+        .arg("--landlock");
+    if landlock_policy.scope_abstract {
+        cmd.arg("--landlock-abstract");
+    }
+    for socket in &landlock_policy.sockets {
+        cmd.arg(format!("--landlock-sock={}", socket.display()));
+    }
+    cmd.args(["--read-env", "--"])
         .args(argv.iter().map(|arg| systemd_argument(OsStr::new(arg))));
     Ok(Invocation::new(cmd, "native transient unit", timeout).with_input(Some(input)))
 }
@@ -210,6 +225,18 @@ fn refuse_hidden_agent(env: &BTreeMap<String, String>, hidden: &[PathBuf]) -> io
 /// unit must not see its file. Any other failure means the set cannot be
 /// applied here, so native runs are refused.
 pub(crate) fn probe(
+    host: &HostEnv,
+    runtime_dir: &Path,
+    registry_dir: &Path,
+    private: &PrivatePaths,
+) -> Result<(), String> {
+    landlock::probe_abi()?;
+    probe_unit(host, runtime_dir, registry_dir, private)
+}
+
+/// The unit half of [`probe`], split out so fake-manager tests can run it
+/// on kernels without Landlock ABI 9.
+fn probe_unit(
     host: &HostEnv,
     runtime_dir: &Path,
     registry_dir: &Path,
@@ -439,6 +466,8 @@ mod tests {
             helper.display().to_string(),
             "__exec-wait".into(),
             status.display().to_string(),
+            "--landlock".into(),
+            "--landlock-abstract".into(),
             "--read-env".into(),
             "--".into(),
             "/bin/echo".into(),
@@ -758,7 +787,7 @@ mod tests {
         };
         let runtime = temp.child("runtime");
         fs::create_dir_all(&runtime).expect("runtime dir");
-        let error = probe(
+        let error = probe_unit(
             &host,
             &runtime,
             &temp.child("registry"),
@@ -787,7 +816,7 @@ mod tests {
             user: "tester".into(),
             transient_units: true,
         };
-        let error = probe(
+        let error = probe_unit(
             &host,
             &runtime,
             &temp.child("registry"),
@@ -872,8 +901,9 @@ mod tests {
     #[test]
     #[ignore = "needs a user manager; run on hadron with BARGE_ISOLATION_HOST_TEST=1"]
     fn host_probe_table() {
+        use std::io::BufRead;
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
 
         if std::env::var_os("BARGE_ISOLATION_HOST_TEST").is_none() {
             eprintln!("skipped: set BARGE_ISOLATION_HOST_TEST=1 on a host with a user manager");
@@ -898,6 +928,15 @@ mod tests {
         let _control = UnixListener::bind(&control).expect("control socket");
         let agent = short.child("ssh agent %s.sock");
         let _agent = UnixListener::bind(&agent).expect("agent socket");
+        // A pathname socket that is neither hidden nor allow-listed: only
+        // the Landlock layer can refuse it.
+        let denied = short.child("denied.sock");
+        let _denied = UnixListener::bind(&denied).expect("denied socket");
+        // The kache daemon socket under the fixture HOME is allow-listed.
+        let kache_socket = home.join(".cache/kache/ipc/d.sock");
+        fs::create_dir_all(kache_socket.parent().expect("kache parent dir"))
+            .expect("kache socket dir");
+        let _kache = UnixListener::bind(&kache_socket).expect("kache socket");
 
         let runtime = PathBuf::from(
             std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR from the user manager"),
@@ -982,6 +1021,27 @@ mod tests {
             }
             output.status.success()
         };
+        // Like `in_unit`, but with a chosen work directory and unit name,
+        // returning the output for errno-reporting workloads.
+        let unit_output =
+            |work_dir: &Path, unit: &str, argv: Vec<String>, env: BTreeMap<String, String>| {
+                invocation(
+                    &host,
+                    &runtime,
+                    &registry,
+                    &private,
+                    unit,
+                    work_dir,
+                    &helper,
+                    Path::new(&temp.child(&format!("status-{unit}"))),
+                    &argv,
+                    &env,
+                    Duration::from_secs(180),
+                )
+                .expect("unit invocation")
+                .output()
+                .expect("unit output")
+            };
         let plain = |argv: &[String], env: &BTreeMap<String, String>| -> bool {
             Command::new(&argv[0])
                 .env_clear()
@@ -1066,6 +1126,11 @@ mod tests {
                 ],
                 agent_env,
             ),
+        ));
+        rows.push((
+            "connect the kache daemon socket",
+            None,
+            in_unit(connect(&kache_socket), plain_env.clone()),
         ));
 
         // Use the actual owner's home and agent for the SSH checks; the hide
@@ -1162,6 +1227,157 @@ mod tests {
             );
         }
 
+        // Landlock layer: errno-reporting workloads, plain shell against
+        // the unit. 0 is delivered/connected; 13 is EACCES; 1 is EPERM.
+        let connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let abstract_connect_script = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(chr(0)+sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let kill_script =
+            "import os,sys\ntry:\n os.kill(int(sys.argv[1]),0); print(0)\nexcept OSError as e:\n print(e.errno)";
+        let errno_plain = |script: &str, arg: &str, env: &BTreeMap<String, String>| -> i32 {
+            let output = Command::new("/usr/bin/python3")
+                .env_clear()
+                .envs(env)
+                .args(["-c", script, "probe", arg])
+                .output()
+                .expect("plain probe");
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(-1)
+        };
+        let errno_in_unit =
+            |unit: &str, script: &str, arg: &str, env: &BTreeMap<String, String>| -> i32 {
+                let argv = vec![
+                    "/usr/bin/python3".to_string(),
+                    "-c".to_string(),
+                    script.to_string(),
+                    "probe".to_string(),
+                    arg.to_string(),
+                ];
+                let output = unit_output(temp.path(), unit, argv, env.clone());
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse()
+                    .unwrap_or(-1)
+            };
+        for (index, (label, path)) in [
+            ("connect denied.sock", &denied),
+            ("connect control.sock", &control),
+            ("connect user bus", &bus),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let arg = path.display().to_string();
+            let plain_errno = errno_plain(connect_script, &arg, &plain_env);
+            let unit_errno = errno_in_unit(
+                &format!("barge-run-probe-connect-{index}"),
+                connect_script,
+                &arg,
+                &plain_env,
+            );
+            eprintln!("landlock {label}: plain errno {plain_errno}, unit errno {unit_errno}");
+            assert_eq!(plain_errno, 0, "{label}: the plain-shell baseline");
+            if *label == "connect denied.sock" {
+                assert_eq!(unit_errno, 13, "{label}: Landlock must deny with EACCES");
+            } else {
+                assert_ne!(unit_errno, 0, "{label} must be refused inside the unit");
+            }
+        }
+        // Abstract sockets: a listener created outside the domain. The
+        // scope must deny the connect (EPERM) where the plain shell works.
+        let mut abstract_listener = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import socket,time\ns=socket.socket(socket.AF_UNIX); s.bind(chr(0)+'barge-isolation-abstract'); s.listen(1); print('ready', flush=True); time.sleep(3600)",
+            ])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("abstract listener");
+        {
+            let stdout = abstract_listener
+                .stdout
+                .take()
+                .expect("abstract listener stdout");
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("abstract listener line");
+            assert_eq!(line.trim(), "ready", "abstract listener did not bind");
+        }
+        let plain_errno = errno_plain(
+            abstract_connect_script,
+            "barge-isolation-abstract",
+            &plain_env,
+        );
+        let unit_errno = errno_in_unit(
+            "barge-run-probe-abstract",
+            abstract_connect_script,
+            "barge-isolation-abstract",
+            &plain_env,
+        );
+        let _ = abstract_listener.kill();
+        let _ = abstract_listener.wait();
+        eprintln!(
+            "landlock connect abstract socket: plain errno {plain_errno}, unit errno {unit_errno}"
+        );
+        assert_eq!(plain_errno, 0, "abstract connect: the plain-shell baseline");
+        assert_eq!(unit_errno, 1, "abstract scope must deny with EPERM");
+        // Signals: this test process stands in for barged.
+        let barged_pid = std::process::id().to_string();
+        let plain_errno = errno_plain(kill_script, &barged_pid, &plain_env);
+        let unit_errno =
+            errno_in_unit("barge-run-probe-kill", kill_script, &barged_pid, &plain_env);
+        eprintln!("landlock kill(barged, 0): plain errno {plain_errno}, unit errno {unit_errno}");
+        assert_eq!(plain_errno, 0, "kill: the plain-shell baseline");
+        assert_eq!(unit_errno, 1, "signal scope must deny with EPERM");
+        // A small Cargo build inside the unit.
+        let cargo = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("cargo"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .expect("cargo on the host PATH");
+        let project = temp.child("cargo-probe");
+        fs::create_dir_all(project.join("src")).expect("cargo probe src");
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"cargo-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("cargo probe manifest");
+        fs::write(
+            project.join("src/lib.rs"),
+            "pub fn answer() -> u32 { 42 }\n",
+        )
+        .expect("cargo probe lib");
+        let mut cargo_env = ssh_env.clone();
+        cargo_env.insert(
+            "PATH".into(),
+            std::env::var("PATH").expect("host PATH for cargo"),
+        );
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            cargo_env.insert("TMPDIR".into(), tmpdir);
+        }
+        let output = unit_output(
+            &project,
+            "barge-run-probe-cargo",
+            vec![
+                cargo.display().to_string(),
+                "build".into(),
+                "--offline".into(),
+            ],
+            cargo_env,
+        );
+        eprintln!("cargo build in unit: {}", output.status);
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "cargo build inside the unit failed"
+        );
+
         eprintln!("| check | plain shell | unit |");
         eprintln!("| --- | --- | --- |");
         for (check, plain_ok, unit_ok) in &rows {
@@ -1173,7 +1389,9 @@ mod tests {
         // see the path) and fail in the unit. The agent must succeed in the unit.
         for (check, plain_ok, unit_ok) in rows {
             match check {
-                "connect the forwarded SSH agent" => assert!(unit_ok, "{check} must succeed"),
+                "connect the forwarded SSH agent" | "connect the kache daemon socket" => {
+                    assert!(unit_ok, "{check} must succeed")
+                }
                 _ => {
                     assert_eq!(plain_ok, Some(true), "{check}: the plain-shell baseline");
                     assert!(!unit_ok, "{check} must be refused inside the unit");
