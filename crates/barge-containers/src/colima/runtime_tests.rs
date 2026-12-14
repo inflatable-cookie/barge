@@ -4,6 +4,7 @@ use std::fs;
 use std::fs::OpenOptions;
 #[cfg(target_os = "macos")]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
