@@ -98,3 +98,19 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Make this process non-dumpable on Linux (`PR_SET_DUMPABLE=0`), so same-uid
+/// processes cannot read its memory or its `/proc/<pid>` entries whatever
+/// `ptrace_scope` says. Native runs under `runs.isolation: "unit"` depend on it
+/// for the `/proc/<barged>/root` denial.
+#[cfg(target_os = "linux")]
+pub fn disable_dumping() -> std::io::Result<()> {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` only changes this process's own
+    // dumpable attribute and takes no pointers.
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}

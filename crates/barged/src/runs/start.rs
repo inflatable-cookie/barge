@@ -48,6 +48,12 @@ impl RunManager {
             }
             None => self.image.as_ref(),
         };
+        if image.is_none() {
+            self.native_ready().map_err(|reason| RunError::Conflict {
+                code: "native_isolation_unavailable",
+                message: reason,
+            })?;
+        }
         if !request
             .required_labels
             .iter()

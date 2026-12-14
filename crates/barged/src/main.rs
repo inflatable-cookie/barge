@@ -91,6 +91,9 @@ fn run(arguments: &[String]) -> Result<()> {
     }
 
     let config_path = parse_config_only(arguments)?;
+    #[cfg(target_os = "linux")]
+    barged::disable_dumping()
+        .map_err(|error| Error::new(format!("cannot make barged non-dumpable: {error}")))?;
     let config = Config::load(&config_path)?;
     // Record this daemon's identity before any inhibitor lock exists, so the
     // presence helper never reads the first lock as user activity. Failing to

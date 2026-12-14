@@ -14,7 +14,7 @@ pub(crate) mod private;
 pub(crate) mod registry;
 mod service;
 pub(crate) use service::{ServiceInspector, ServiceTunnel};
-#[cfg(any(target_os = "linux", test))]
+mod isolation;
 mod native_unit;
 mod start;
 mod submodules;
@@ -235,6 +235,7 @@ pub struct RunManager {
     registry: Arc<RunRegistry>,
     power: Option<PowerController>,
     awake: Option<RunAwake>,
+    native_isolation: isolation::NativeIsolation,
 }
 
 impl fmt::Debug for RunManager {
@@ -294,6 +295,7 @@ impl RunManager {
             )),
             power: None,
             awake: None,
+            native_isolation: isolation::native_isolation(config.isolation),
         }
     }
 
@@ -314,8 +316,22 @@ impl RunManager {
                 "cannot clear runs left by an earlier barged: {reason}"
             ))
         })?;
+        let native_used_before = self
+            .state_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join(transient::NATIVE_UNIT_MARKER).is_file());
+        transient::reconcile_native_units(&self.host_env, native_used_before).map_err(
+            |reason| {
+                crate::Error::new(format!(
+                    "cannot clear native runs left by an earlier barged: {reason}"
+                ))
+            },
+        )?;
         if !self.enabled {
             return Ok(());
+        }
+        if let Err(reason) = self.native_ready() {
+            eprintln!("barged: warning: native runs are refused: {reason}");
         }
         let mode = self.mode.ok_or_else(|| {
             crate::Error::new(
@@ -329,7 +345,7 @@ impl RunManager {
             let marker = marker.ok_or_else(|| {
                 crate::Error::new("run images need a daemon state directory to record Podman use")
             })?;
-            transient::record_podman_use(&marker).map_err(crate::Error::new)?;
+            transient::record_use(&marker).map_err(crate::Error::new)?;
         }
         if let Some(image) = self.image.as_deref() {
             let info = exec::validate_image(&self.host_env, "runs.image", image)?;
@@ -1295,15 +1311,28 @@ impl RunManager {
         );
         let total_budget = Duration::from_millis(request.budget_ms);
         let budget = RunBudget::start(self.clock.as_ref(), total_budget);
-        let toolchain = match exec::check_toolchain(
-            &checkout_dir,
-            &work_dir,
-            &request.command,
-            &run_env,
-            budget,
-            handle.cancel_flag(),
-            toolchain_container.as_ref(),
-        ) {
+        let toolchain_native = if toolchain_container.is_none() {
+            self.native_run_unit(
+                exec::container_name(&request.request_id, ContainerPhase::Toolchain),
+                &build_root_path,
+            )
+        } else {
+            Ok(None)
+        };
+        let toolchain = match toolchain_native
+            .map_err(ToolchainFailure::Infrastructure)
+            .and_then(|native| {
+                exec::check_toolchain(
+                    &checkout_dir,
+                    &work_dir,
+                    &request.command,
+                    &run_env,
+                    budget,
+                    handle.cancel_flag(),
+                    toolchain_container.as_ref(),
+                    native.as_ref(),
+                )
+            }) {
             Ok(toolchain) => toolchain,
             Err(ToolchainFailure::Cancelled) => {
                 drop(build_hold);
@@ -1333,18 +1362,33 @@ impl RunManager {
                 stage: RunStage::Running,
             },
         );
-        let outcome = exec::run_command_with_redaction(
-            &checkout_dir,
-            &work_dir,
-            &request.command,
-            &run_env,
-            budget.with_limit(remaining_budget),
-            handle.cancel_flag(),
-            command_container.as_ref(),
-            None,
-            None,
-            self.stream_output(handle),
-        );
+        let command_native = if command_container.is_none() {
+            self.native_run_unit(
+                exec::container_name(&request.request_id, ContainerPhase::Command),
+                &build_root_path,
+            )
+        } else {
+            Ok(None)
+        };
+        let outcome = match command_native {
+            Ok(native) => exec::run_command_with_redaction(
+                &checkout_dir,
+                &work_dir,
+                &request.command,
+                &run_env,
+                budget.with_limit(remaining_budget),
+                handle.cancel_flag(),
+                command_container.as_ref(),
+                native.as_ref(),
+                None,
+                None,
+                self.stream_output(handle),
+            ),
+            Err(reason) => RunOutcome::Infrastructure {
+                stage: RunStage::Running,
+                reason,
+            },
+        };
 
         // Collected before the build hold is released, so no other run can
         // reuse the checkout meanwhile.
@@ -1600,6 +1644,22 @@ impl RunManager {
                 secrets_dir: phase_secrets.secrets_dir(),
                 private: &self.private,
             });
+            let native = if container.is_none() {
+                match self.native_run_unit(
+                    exec::container_name(&request.request_id, container_phase),
+                    &prepared.build_root_path,
+                ) {
+                    Ok(native) => native,
+                    Err(reason) => {
+                        return RunOutcome::Infrastructure {
+                            stage,
+                            reason: redactor.redact_str(&reason),
+                        };
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(cred_socket) = phase_secrets.cred_socket() {
                 let helper_path = match container.as_ref() {
                     Some(spec) => match exec::prepare_exec_helper(spec) {
@@ -1630,6 +1690,7 @@ impl RunManager {
                 budget.with_limit(remaining),
                 handle.cancel_flag(),
                 container.as_ref(),
+                native.as_ref(),
                 Some(redactor.clone()),
                 service,
                 self.stream_output(handle),

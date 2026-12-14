@@ -1,0 +1,1 @@
+Added `runs.isolation: "unit"` on Linux: native runs, services included, run in a systemd user unit that hides barged's state, control socket, the barge registry and the user-manager sockets. Refused, never silently unisolated, while the user manager cannot apply that, and probed again on the next native run. The default stays `"none"`.

@@ -26,7 +26,6 @@ impl PrivatePaths {
     }
 
     /// Paths to hide from an isolated native run.
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.trees.iter().chain(&self.files)
     }

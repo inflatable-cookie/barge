@@ -751,6 +751,39 @@ platform runs and execute commands it is sent, strictly within these limits:
   unset and the request names no image, and always on macOS. A LAN-serving
   machine that runs untrusted code should set `runs.image`, so every run is a
   container run.
+- **Native isolation (`runs.isolation`):** `"none"` (the default) runs native
+  commands as `barged`'s direct children, with the authority described above.
+  `"unit"` runs each native command in its own systemd user transient unit. It
+  is Linux only; elsewhere the setting is a config error. The unit hides
+  barged's state directory, config directory, `control.sock` and key, the barge
+  registry directory (`BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
+  `~/.local/state/barge`), and the user-manager sockets
+  `$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`. Those sockets must be
+  hidden, or a run could start a sibling unit that sees none of this. The
+  daemon probes that the user manager applies the hide set at startup and
+  before a native run. Once a probe passes it is not repeated. A refused probe
+  is run again on the next native run, so a user manager that was not ready at
+  boot is picked up without a restart. While it is refused, native runs fail
+  with `409 native_isolation_unavailable`; they never fall back to running
+  unisolated. Cancel, budget and shutdown stop the unit and verify it is gone.
+  Output, exit codes and artifacts match `"none"`. A run whose SSH agent
+  socket, run directory, exec helper or status file sits under a hidden path
+  fails as an infrastructure error at launch. Services without a container
+  image run in the unit too: the exec helper reports the workload's process
+  group in the status file, and readiness checks that group's listeners. A
+  restarted daemon stops units an earlier one left behind, from the
+  `native-units-used` marker in its state directory. Linux barged sets `PR_SET_DUMPABLE=0` at start whatever the
+  setting, so same-uid processes cannot read its memory or `/proc` entries.
+  Real-host check: the ignored `host_probe_table` test
+  (`BARGE_ISOLATION_HOST_TEST=1`, see `crates/barged/src/runs/native_unit.rs`).
+- **Isolation rulings (Tom, 2026-12-14, decided direction):** (1) Accept the
+  workstation residuals: native runs still reach the owner's files and the
+  network, and session-bus tools do not work inside them. (2) Keep forwarding
+  the SSH agent and `~/.ssh` to native workstation runs, so private git
+  dependencies keep working. (3) Hide the barge registry directory from runs by
+  default. (4) macOS stays as it is: no isolation in this slice. The default
+  for `runs.isolation` stays `"none"` until the canary slice flips it, and the
+  Trust boundary text above changes then.
 - **Command:** explicit `argv` only, with no shell.
 - **Environment:** managed runs start with the service account's `HOME`,
   `USER` and system `PATH`. Workstation runs start with the owner's login

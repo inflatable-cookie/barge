@@ -1,9 +1,9 @@
 //! Host port reservation and container readiness hooks for service commands.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -53,6 +53,9 @@ pub(in crate::runs) struct ServiceCommand<'a> {
     addresses: Option<Vec<SocketAddrV4>>,
     host_started: Option<Instant>,
     inspector: Option<ownership::Inspector>,
+    /// The status file of a native unit run. Its child is the unit's client, not
+    /// the workload, so the workload's group comes from this file instead.
+    native_status: Option<PathBuf>,
 }
 
 impl<'a> ServiceCommand<'a> {
@@ -70,7 +73,13 @@ impl<'a> ServiceCommand<'a> {
             addresses: None,
             host_started: None,
             inspector: None,
+            native_status: None,
         }
+    }
+
+    /// Record the status file a native unit run reports its workload group in.
+    pub(in crate::runs) fn native_status(&mut self, path: PathBuf) {
+        self.native_status = Some(path);
     }
 
     pub(in crate::runs) fn container_invocation(
@@ -90,19 +99,19 @@ impl<'a> ServiceCommand<'a> {
         }
     }
 
-    pub(in crate::runs) fn prepare_host(
+    /// Reserve a service's loopback ports and add their variables to `env`.
+    /// Ports are released just before the workload spawns.
+    pub(in crate::runs) fn prepare_env(
         &mut self,
-        command: &mut Command,
+        env: &mut BTreeMap<String, String>,
     ) -> Result<(), RunOutcome> {
         if let Some((service, _)) = self.service {
-            let mut env = BTreeMap::new();
-            self.host_ports = Some(service.reserve_host_ports(&mut env).map_err(|error| {
+            self.host_ports = Some(service.reserve_host_ports(env).map_err(|error| {
                 RunOutcome::Infrastructure {
                     stage: RunStage::Running,
                     reason: format!("cannot allocate loopback service ports: {error}"),
                 }
             })?);
-            command.envs(env);
         }
         Ok(())
     }
@@ -117,15 +126,26 @@ impl<'a> ServiceCommand<'a> {
             return Err(RunOutcome::Cancelled);
         }
         self.addresses = self.host_ports.take().map(HostPorts::release);
-        invocation
+        let child = invocation
             .spawn()
             .map_err(|error| RunOutcome::Infrastructure {
                 stage: RunStage::Running,
                 reason: format!("cannot spawn {label:?}: {error}"),
-            })
+            })?;
+        // A native unit's readiness window starts at spawn. The workload's group
+        // may never be reported, and the window is what bounds that wait.
+        if self.native_status.is_some() && self.addresses.is_some() {
+            self.host_started = Some(Instant::now());
+        }
+        Ok(child)
     }
 
     pub(in crate::runs) fn started(&mut self, child: &Running) {
+        // A native unit's child is the unit's client. Its group is not the
+        // workload's, so poll takes the group from the status file instead.
+        if self.native_status.is_some() {
+            return;
+        }
         if let Some((service, _)) = self.service {
             if self.addresses.is_some() {
                 let group = child.id();
@@ -145,12 +165,31 @@ impl<'a> ServiceCommand<'a> {
             if let Some(reason) = service.broken_reason() {
                 return Err(reason);
             }
+            if self.inspector.is_none() && self.addresses.is_some() && self.native_status.is_some()
+            {
+                match self.native_status.as_deref().and_then(read_started_group) {
+                    Some(group) => {
+                        service.set_process_group(group);
+                        self.inspector = Some(ownership::Inspector::new(group));
+                    }
+                    None if self
+                        .host_started
+                        .is_some_and(|started| started.elapsed() >= READY_WINDOW) =>
+                    {
+                        return Err(format!(
+                            "the service's process group was not reported within {}s; its listeners cannot be inspected",
+                            READY_WINDOW.as_secs()
+                        ));
+                    }
+                    None => {}
+                }
+            }
             if let (Some(inspector), Some(addresses)) =
                 (&mut self.inspector, self.addresses.as_ref())
             {
                 let expired = self
                     .host_started
-                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(30));
+                    .is_some_and(|started| started.elapsed() >= READY_WINDOW);
                 let sockets: Vec<_> = addresses
                     .iter()
                     .copied()
@@ -218,6 +257,19 @@ impl<'a> ServiceCommand<'a> {
             child.terminate_group(grace);
         }
     }
+}
+
+/// How long a service has to report its group and own its listeners.
+const READY_WINDOW: Duration = Duration::from_secs(30);
+
+/// The workload's process group, as the exec helper reported it (`started <pid>`).
+/// The workload leads its group, so the pid is the group. Any other content,
+/// including an exit report, names no group; so do barged's own group and
+/// init's, which a run must never target.
+fn read_started_group(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let pid: u32 = text.trim().strip_prefix("started ")?.parse().ok()?;
+    (pid > 1 && pid != std::process::id()).then_some(pid)
 }
 
 fn host_ready(
@@ -445,5 +497,88 @@ mod tests {
             first_ports.iter().all(|port| !second_ports.contains(port)),
             "second reservation reused a released port: {first_ports:?} vs {second_ports:?}"
         );
+    }
+
+    #[test]
+    fn the_workload_group_is_read_only_from_a_started_report() {
+        let temp = barge::testing::TempDir::new("service-started-group").expect("temp dir");
+        let status = temp.child("status");
+        let read = |text: &str| {
+            fs::write(&status, text).expect("status");
+            read_started_group(&status)
+        };
+        assert_eq!(read("started 4242\n"), Some(4242));
+        assert_eq!(read("exit 0\n"), None, "an exit report names no group");
+        assert_eq!(read("signal 9\n"), None);
+        assert_eq!(read("started 1\n"), None, "init's group is never targeted");
+        assert_eq!(read("started 0\n"), None);
+        assert_eq!(read("started nope\n"), None);
+        assert_eq!(read(&format!("started {}\n", std::process::id())), None);
+        assert_eq!(
+            read_started_group(&temp.child("absent")),
+            None,
+            "a missing status file names no group"
+        );
+    }
+
+    /// A native unit's readiness window starts at spawn. When the workload's group
+    /// is never reported, the window expires and the run fails, so the unit is reaped
+    /// instead of staying Starting for as long as its lease is renewed.
+    #[test]
+    fn a_native_service_whose_group_is_never_reported_fails_when_the_window_expires() {
+        let handle = RunHandle::new("digest".to_owned(), Some((0, service("unreported"))));
+        let service = handle.service().expect("service");
+        let temp = barge::testing::TempDir::new("service-unreported-group").expect("temp dir");
+        let mut command = ServiceCommand::new(Some((service, &handle)), false);
+        command.native_status(temp.child("never-written"));
+        command
+            .prepare_env(&mut BTreeMap::new())
+            .expect("reserve ports");
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("30");
+        let invocation = Invocation::new(sleep, "sleep", Duration::from_secs(60));
+        let mut child = command
+            .spawn(invocation, &AtomicBool::new(false), "sleep")
+            .expect("spawn");
+
+        assert!(
+            command.host_started.is_some(),
+            "the readiness window starts at spawn"
+        );
+        assert_eq!(command.poll(None, &crate::SystemClock), Ok(()));
+        command.host_started = Some(Instant::now() - READY_WINDOW);
+        let error = command
+            .poll(None, &crate::SystemClock)
+            .expect_err("an unreported group must fail once the window expires");
+        assert!(error.contains("was not reported"), "{error}");
+        child.kill_group();
+    }
+
+    /// A group reported within the window is taken, and the service is not failed.
+    #[test]
+    fn a_reported_group_within_the_window_is_accepted() {
+        let handle = RunHandle::new("digest".to_owned(), Some((0, service("reported"))));
+        let service = handle.service().expect("service");
+        let temp = barge::testing::TempDir::new("service-reported-group").expect("temp dir");
+        let status = temp.child("status");
+        let mut command = ServiceCommand::new(Some((service, &handle)), false);
+        command.native_status(status.clone());
+        command
+            .prepare_env(&mut BTreeMap::new())
+            .expect("reserve ports");
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("30");
+        let invocation = Invocation::new(sleep, "sleep", Duration::from_secs(60));
+        let mut child = command
+            .spawn(invocation, &AtomicBool::new(false), "sleep")
+            .expect("spawn");
+        fs::write(&status, format!("started {}\n", std::process::id() + 1)).expect("report");
+        assert_eq!(
+            command.poll(None, &crate::SystemClock),
+            Ok(()),
+            "a valid report within the window is taken"
+        );
+        assert!(command.inspector.is_some());
+        child.kill_group();
     }
 }

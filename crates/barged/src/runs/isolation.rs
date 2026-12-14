@@ -1,0 +1,133 @@
+//! Native-run isolation as `RunManager` sees it: the mode resolved from
+//! `runs.isolation` when the manager is built, the startup probe's result, and
+//! the unit a native command runs in. The launcher itself is in `native_unit`.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use crate::config::RunIsolation;
+use crate::runs::exec::NativeUnit;
+use crate::runs::{native_unit, transient, RunManager};
+
+/// How native runs are isolated, resolved when the manager is built.
+#[derive(Debug)]
+pub(super) enum NativeIsolation {
+    /// Native commands are barged's direct children.
+    Direct,
+    /// Native commands run in a transient unit. `proven` records that the
+    /// isolation probe has passed; a refused probe is run again on the next use.
+    Unit {
+        runtime_dir: PathBuf,
+        registry_dir: PathBuf,
+        proven: Mutex<bool>,
+    },
+    /// Native runs are refused, for this reason.
+    Refused(String),
+}
+
+pub(super) fn native_isolation(isolation: RunIsolation) -> NativeIsolation {
+    match isolation {
+        RunIsolation::None => NativeIsolation::Direct,
+        RunIsolation::Unit => match (native_unit::runtime_dir(), native_unit::registry_dir()) {
+            (Ok(runtime_dir), Ok(registry_dir)) => NativeIsolation::Unit {
+                runtime_dir,
+                registry_dir,
+                proven: Mutex::new(false),
+            },
+            (Err(reason), _) | (_, Err(reason)) => NativeIsolation::Refused(reason),
+        },
+    }
+}
+
+/// Run `probe` until it passes, then never again. Holding the lock while the
+/// probe runs keeps concurrent native starts from probing at the same time.
+fn proven_once(
+    proven: &Mutex<bool>,
+    probe: impl FnOnce() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let mut proven = proven.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*proven {
+        probe()?;
+        *proven = true;
+    }
+    Ok(())
+}
+
+impl RunManager {
+    /// Whether native runs can start under the configured isolation. Under
+    /// `unit` the probe runs at startup and before the first native run; once
+    /// it has passed it is not repeated, and a refusal is probed again next time.
+    pub(super) fn native_ready(&self) -> std::result::Result<(), String> {
+        match &self.native_isolation {
+            NativeIsolation::Direct => Ok(()),
+            NativeIsolation::Refused(reason) => Err(reason.clone()),
+            NativeIsolation::Unit {
+                runtime_dir,
+                registry_dir,
+                proven,
+            } => proven_once(proven, || {
+                native_unit::probe(&self.host_env, runtime_dir, registry_dir, &self.private)
+            }),
+        }
+    }
+
+    /// The transient unit a native command runs in, or `None` when native
+    /// commands run directly. Fails when native runs are refused.
+    pub(super) fn native_run_unit<'a>(
+        &'a self,
+        name: String,
+        build_root: &'a Path,
+    ) -> std::result::Result<Option<NativeUnit<'a>>, String> {
+        self.native_ready()?;
+        Ok(match &self.native_isolation {
+            NativeIsolation::Unit {
+                runtime_dir,
+                registry_dir,
+                ..
+            } => {
+                // Recorded before the unit can start, so a daemon that restarts
+                // after a crash stops it.
+                if let Some(dir) = &self.state_dir {
+                    transient::record_use(&dir.join(transient::NATIVE_UNIT_MARKER))?;
+                }
+                Some(NativeUnit {
+                    host_env: &self.host_env,
+                    name,
+                    runtime_dir,
+                    registry_dir,
+                    private: &self.private,
+                    build_root,
+                    exec_helper: &self.exec_helper,
+                })
+            }
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_probe_runs_again_and_a_passed_probe_is_not_repeated() {
+        let proven = Mutex::new(false);
+        let runs = Cell::new(0);
+        let attempt = |outcome: std::result::Result<(), String>| {
+            proven_once(&proven, || {
+                runs.set(runs.get() + 1);
+                outcome
+            })
+        };
+
+        assert!(attempt(Err("user manager not ready".into())).is_err());
+        assert!(attempt(Err("still not ready".into())).is_err());
+        assert_eq!(runs.get(), 2, "each refusal is probed again");
+
+        assert!(attempt(Ok(())).is_ok());
+        assert!(attempt(Err("must not be probed".into())).is_ok());
+        assert_eq!(runs.get(), 3, "a passed probe is not repeated");
+    }
+}
