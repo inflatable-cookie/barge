@@ -1275,7 +1275,9 @@ mod tests {
                 // `-F /dev/null` keeps system config drop-ins (whose
                 // ownership the unit user namespace distrusts) out of
                 // this identity-only check.
-                format!("ssh -F /dev/null -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"),
+                format!(
+                    "ssh -F /dev/null -i '{quoted}' -o IdentitiesOnly=yes -o BatchMode=yes{opts}"
+                ),
             );
             ssh_check(
                 vec![
