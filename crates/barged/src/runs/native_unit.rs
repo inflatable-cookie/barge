@@ -1237,7 +1237,7 @@ mod tests {
             let output = Command::new("/usr/bin/python3")
                 .env_clear()
                 .envs(env)
-                .args(["-c", script, "probe", arg])
+                .args(["-c", script, arg])
                 .output()
                 .expect("plain probe");
             String::from_utf8_lossy(&output.stdout)
