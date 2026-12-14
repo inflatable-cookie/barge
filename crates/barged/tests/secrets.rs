@@ -28,6 +28,7 @@ use barge_machine::{
     RunGitCredentialRequest, RunStartRequest, RunStartResponse, RunStreamEvent, RunStreamEventKind,
     RunUploadRequest, SealContext, SecretPresentation, SEAL_PURPOSE_RUN_SECRETS,
 };
+use barged::config::RunIsolation;
 use barged::runs::git_credentials::AuditLogger;
 use barged::{
     Clock, Config, Daemon, HostEnv, IdleInhibitor, PeerError, PeerLookup, PeerNode, PowerBackend,
@@ -128,6 +129,7 @@ impl SecretTestServer {
             volume: Some("Builds".to_string()),
             barge_state_dir: Some(barge_state),
             git_https_rewrite,
+            isolation: RunIsolation::None,
             ..RunsConfig::default()
         };
         let key_file = temp.child("lan.key");
@@ -983,6 +985,7 @@ exit 0
         volume: Some("Builds".to_string()),
         barge_state_dir: Some(barge_state),
         image: Some("localhost/barge-run:test".to_string()),
+        isolation: RunIsolation::None,
         ..RunsConfig::default()
     };
     let config_json = serde_json::json!({

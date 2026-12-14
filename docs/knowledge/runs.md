@@ -482,10 +482,12 @@ paired identity and verifies signed state before source sync, including for
 plain runs. Upgrade the daemon first. A tailnet-only deployment can sign with
 an existing client key and still requires the tailnet allowlist. Daemons accept
 legacy clients under the existing request authorization rules.
-A native run is inside the daemon account's
-[trust boundary](machines.md#remote-runs): it can pair and approve clients.
-See [daemon trust and execution limits](machines.md#remote-runs) for the
-container mount, credential-exclusion and cleanup contract.
+Linux native runs default to unit isolation, which hides the pairing state and
+control socket. On macOS, and on Linux with `runs.isolation` explicitly set to
+`"none"`, native runs are inside the daemon account's trust boundary and can
+pair and approve clients. See [daemon trust and execution limits](machines.md#remote-runs)
+for platform-specific authority and the container mount,
+credential-exclusion and cleanup contract.
 
 ### Request versions
 
@@ -539,11 +541,12 @@ for older daemons. Non-empty defaults are refused on v1 remote runs. Local
 native runs ignore them.
 
 An optional `prepare` argv runs at `Preparing` before `Running`, in the same
-work tree and with the same places as `command`. Both phases run directly or
-in separate containers using the configured image. Output from prepare
-appears before command output in the stream and log. Both phases share the
-execution budget, which starts after sync. Cancellation stops the active
-phase. If prepare ends the run, the result carries its outcome and
+work tree and with the same places as `command`. Both phases run as native
+commands under the configured `runs.isolation` policy, or in separate
+containers using the configured image. Output from prepare appears before
+command output in the stream and log. Both phases share the execution budget,
+which starts after sync. Cancellation stops the active phase. If prepare ends
+the run, the result carries its outcome and
 `failed_stage: "preparing"`. The command never starts in that case.
 
 Prepare has network access. Set `command_offline: true` to launch the command

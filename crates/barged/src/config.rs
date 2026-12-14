@@ -215,16 +215,33 @@ const fn default_max_service_tunnels() -> u16 {
 
 /// How native runs (those without a container image) are isolated from
 /// barged's own authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunIsolation {
     /// Native runs are barged's direct children, with its account and authority.
-    #[default]
     None,
     /// Each native run is a systemd user transient unit that hides barged's
     /// state, control socket and config, the barge registry directory and the
     /// user-manager sockets. Linux only.
     Unit,
+}
+
+fn default_run_isolation_for_platform(is_linux: bool) -> RunIsolation {
+    if is_linux {
+        RunIsolation::Unit
+    } else {
+        RunIsolation::None
+    }
+}
+
+fn default_run_isolation() -> RunIsolation {
+    default_run_isolation_for_platform(cfg!(target_os = "linux"))
+}
+
+impl Default for RunIsolation {
+    fn default() -> Self {
+        default_run_isolation()
+    }
 }
 
 /// Configuration for remote platform runs (`runs` block in `config.json`).
@@ -289,8 +306,9 @@ pub struct RunsConfig {
     /// Host paths exposed to version 2 containers.
     #[serde(default)]
     pub mounts: Vec<barge_machine::RunMount>,
-    /// Isolation for native runs: `"none"` (default) or `"unit"` (Linux only).
-    #[serde(default)]
+    /// Isolation for native runs: `"unit"` by default on Linux, `"none"`
+    /// elsewhere; `"unit"` is Linux only.
+    #[serde(default = "default_run_isolation")]
     pub isolation: RunIsolation,
 }
 
@@ -314,7 +332,7 @@ impl Default for RunsConfig {
             images: BTreeMap::new(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
-            isolation: RunIsolation::None,
+            isolation: default_run_isolation(),
         }
     }
 }
@@ -1147,12 +1165,45 @@ mod tests {
     }
 
     #[test]
-    fn runs_isolation_defaults_to_none_and_accepts_unit_only_on_linux() {
-        let base = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds"}}"#;
+    fn runs_isolation_defaults_by_platform_and_mode_and_accepts_explicit_opt_out() {
         assert_eq!(
-            Config::parse(base).unwrap().runs.isolation,
+            RunsConfig::default().isolation,
+            default_run_isolation_for_platform(cfg!(target_os = "linux"))
+        );
+        assert_eq!(
+            RunIsolation::default(),
+            default_run_isolation_for_platform(cfg!(target_os = "linux"))
+        );
+        assert_eq!(default_run_isolation_for_platform(true), RunIsolation::Unit);
+        assert_eq!(
+            default_run_isolation_for_platform(false),
             RunIsolation::None
         );
+
+        for mode in ["managed", "workstation"] {
+            let base = serde_json::json!({
+                "listen": "192.0.2.20:9777",
+                "mode": "lan",
+                "runs": {"enabled": true, "mode": mode, "volume": "Builds"}
+            });
+            let config = Config::parse(&serde_json::to_vec(&base).unwrap()).unwrap();
+            assert_eq!(
+                config.runs.isolation,
+                default_run_isolation_for_platform(cfg!(target_os = "linux")),
+                "unset isolation for {mode} mode"
+            );
+
+            let mut opt_out = base;
+            opt_out["runs"]["isolation"] = serde_json::json!("none");
+            assert_eq!(
+                Config::parse(&serde_json::to_vec(&opt_out).unwrap())
+                    .unwrap()
+                    .runs
+                    .isolation,
+                RunIsolation::None,
+                "explicit none opt-out for {mode} mode"
+            );
+        }
 
         let unit = br#"{"listen":"192.0.2.20:9777","mode":"lan","runs":{"enabled":true,"mode":"managed","volume":"Builds","isolation":"unit"}}"#;
         let parsed = Config::parse(unit);

@@ -743,37 +743,47 @@ platform runs and execute commands it is sent, strictly within these limits:
   must set `runs.mode` to `managed` (dedicated service account) or `workstation`
   (the owner's account) when enabling runs on any OS. The daemon keeps the
   account it starts with for all runs.
-- **Trust boundary:** a native run can do anything the daemon account can,
-  including pairing and approving clients, through the
-  [control socket](#control-socket) or `clients.json`. A socket, token or opt-in
-  setting held by that account would not change this. The boundaries are
-  container runs and a different account. A run is native when `runs.image` is
-  unset and the request names no image, and always on macOS. A LAN-serving
-  machine that runs untrusted code should set `runs.image`, so every run is a
-  container run.
-- **Native isolation (`runs.isolation`):** `"none"` (the default) runs native
-  commands as `barged`'s direct children, with the authority described above.
-  `"unit"` runs each native command in its own systemd user transient unit. It
-  is Linux only; elsewhere the setting is a config error. The unit hides
-  barged's state directory, config directory, `control.sock` and key, the barge
-  registry directory (`BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
-  `~/.local/state/barge`), and the user-manager sockets
+- **Trust boundary:** Linux native runs use unit isolation by default, which
+  hides Barge's state, config, control credentials, registry and user-manager
+  sockets. A hostile native run can still access files available to the daemon
+  account, use the network and signal `barged`. In workstation mode this
+  includes the owner's files and forwarded SSH agent when present. These
+  residuals remain until the optional Landlock layer is added. On macOS, or on
+  Linux when `runs.isolation` is explicitly set to `"none"`, a native run can
+  do anything the daemon account can, including
+  pairing and approving clients through the [control socket](#control-socket)
+  or `clients.json`. A socket, token or opt-in setting held by that account
+  would not change this. The boundaries are container runs and a different
+  account. A run is native when `runs.image` is unset and the request names no
+  image, and always on macOS. A LAN-serving machine that runs untrusted code
+  should set `runs.image`, so every run is a container run.
+- **Native isolation (`runs.isolation`):** Linux defaults to `"unit"` in both
+  `managed` and `workstation` modes; set `"none"` to opt out. `"none"` runs
+  native commands as `barged`'s direct children. On macOS the default remains
+  `"none"`, with no isolation, and `"unit"` is a config error. On Linux,
+  `"unit"` runs each native command in its own systemd user transient unit.
+  The unit hides barged's state directory, config directory, `control.sock`
+  and key, the barge registry directory (`BARGE_STATE_DIR`, then
+  `XDG_STATE_HOME/barge`, then `~/.local/state/barge`), and the user-manager
+  sockets
   `$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`. Those sockets must be
   hidden, or a run could start a sibling unit that sees none of this. The
   daemon probes that the user manager applies the hide set at startup and
   before a native run. Once a probe passes it is not repeated. A refused probe
   is run again on the next native run, so a user manager that was not ready at
   boot is picked up without a restart. While it is refused, native runs fail
-  with `409 native_isolation_unavailable`; they never fall back to running
-  unisolated. Cancel, budget and shutdown stop the unit and verify it is gone.
+  with `409 native_isolation_unavailable` and a message naming the `"none"`
+  opt-out; they never fall back to running unisolated. Cancel, budget and
+  shutdown stop the unit and verify it is gone.
   Output, exit codes and artifacts match `"none"`. A run whose SSH agent
   socket, run directory, exec helper or status file sits under a hidden path
   fails as an infrastructure error at launch. Services without a container
   image run in the unit too: the exec helper reports the workload's process
   group in the status file, and readiness checks that group's listeners. A
   restarted daemon stops units an earlier one left behind, from the
-  `native-units-used` marker in its state directory. Linux barged sets `PR_SET_DUMPABLE=0` at start whatever the
-  setting, so same-uid processes cannot read its memory or `/proc` entries.
+  `native-units-used` marker in its state directory. Linux barged sets
+  `PR_SET_DUMPABLE=0` at start whatever the setting, so same-uid processes
+  cannot read its memory or `/proc` entries.
   In isolated native runs, Git defaults to `ssh -F ~/.ssh/config` when that
   file exists, or `ssh -F /dev/null` otherwise. This avoids system SSH config
   includes whose root ownership is unmapped in the unit; the owner's config and
@@ -786,14 +796,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   environment. Real-host check: the ignored `host_probe_table` test
   (`BARGE_ISOLATION_HOST_TEST=1`, optionally `BARGE_ISOLATION_HOST_TEST_SSH=1`
   for a real private Git fetch; see `crates/barged/src/runs/native_unit.rs`).
-- **Isolation rulings (Tom, 2026-12-14, decided direction):** (1) Accept the
-  workstation residuals: native runs still reach the owner's files and the
-  network, and session-bus tools do not work inside them. (2) Keep forwarding
-  the SSH agent and `~/.ssh` to native workstation runs, so private git
-  dependencies keep working. (3) Hide the barge registry directory from runs by
-  default. (4) macOS stays as it is: no isolation in this slice. The default
-  for `runs.isolation` stays `"none"` until the canary slice flips it, and the
-  Trust boundary text above changes then.
+- **Isolation rulings (Tom, 2026-12-14):** (1) Accept the workstation
+  residuals: native runs still reach the owner's files and the network, and
+  session-bus tools do not work inside them. (2) Keep forwarding the SSH agent
+  and `~/.ssh` to native workstation runs, so private git dependencies keep
+  working. (3) Hide the barge registry directory from runs by default. (4)
+  macOS stays as it is: no isolation. The Linux canary passed with a plain
+  remote `oxide check` and a build fetching a new revision of a private SSH Git
+  dependency; Linux now defaults to `"unit"` in both run modes, with `"none"`
+  as the explicit opt-out.
 - **Command:** explicit `argv` only, with no shell.
 - **Environment:** managed runs start with the service account's `HOME`,
   `USER` and system `PATH`. Workstation runs start with the owner's login
@@ -917,14 +928,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   daemon state directory when any run image is configured. Without the marker, startup does not call the user manager or podman at
   all, so a fresh install starts even with the tools installed and the manager
   down. With the marker, a tool missing from `PATH` or a failed check refuses
-  startup. Off Linux, podman runs directly
-  and startup does not clear its runs. Native-run commands instead inherit
-  `barged`'s own sandbox: while `ProtectKernelTunables`,
-  `ProtectKernelModules`, `ProtectControlGroups`, `LockPersonality` or a
-  non-empty `ReadWritePaths` remains in force, rootless Podman started from a
-  native run cannot create its pause user namespace (`newuidmap` cannot write
-  `uid_map`), even though container runs through transient units still work.
-  The workstation `runs.conf` drop-in resets all five; see
+  startup. Off Linux, podman runs directly and startup does not clear its runs.
+  On Linux, native runs default to transient units outside `barged`'s sandbox.
+  Only native runs with `runs.isolation: "none"` inherit the daemon's own
+  sandbox: while `ProtectKernelTunables`, `ProtectKernelModules`,
+  `ProtectControlGroups`, `LockPersonality` or a non-empty `ReadWritePaths`
+  remains in force, rootless Podman started from that non-isolated native run
+  cannot create its pause user namespace (`newuidmap` cannot write `uid_map`),
+  even though container runs through transient units still work. The
+  workstation `runs.conf` drop-in resets all five for the explicit opt-out; see
   [installing `barged`](../install-barged.md#workstation).
 - **Sealed secrets and Git credential relay:** `barged` persists a static X25519
   sealing key (`sealing.key`, mode `0600`) in its state directory and reports
@@ -1277,8 +1289,10 @@ Run containers don't see the socket. A container runs as the daemon's uid, so
 `barged` refuses to build one whose mounts, automatic toolchain mounts and
 `runs.mounts` alike, would include the socket or key file, or would hold or come
 from inside the state or config directory. Keep the config in a directory of its
-own: one in the home directory refuses every mount from home. Native runs are
-not kept out; see the [trust boundary](#remote-runs).
+own: one in the home directory refuses every mount from home. Non-isolated
+native runs (the macOS default or Linux with `runs.isolation: "none"`) can
+reach these files. Linux native runs default to unit isolation, which hides
+them; see the [trust boundary](#remote-runs) for its remaining host access.
 
 ### Rulings
 

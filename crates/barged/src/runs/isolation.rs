@@ -25,6 +25,10 @@ pub(super) enum NativeIsolation {
     Refused(String),
 }
 
+fn refusal_with_opt_out(reason: String) -> String {
+    format!("{reason}; set runs.isolation to \"none\" to opt out of native isolation")
+}
+
 pub(super) fn native_isolation(isolation: RunIsolation) -> NativeIsolation {
     match isolation {
         RunIsolation::None => NativeIsolation::Direct,
@@ -60,14 +64,15 @@ impl RunManager {
     pub(super) fn native_ready(&self) -> std::result::Result<(), String> {
         match &self.native_isolation {
             NativeIsolation::Direct => Ok(()),
-            NativeIsolation::Refused(reason) => Err(reason.clone()),
+            NativeIsolation::Refused(reason) => Err(refusal_with_opt_out(reason.clone())),
             NativeIsolation::Unit {
                 runtime_dir,
                 registry_dir,
                 proven,
             } => proven_once(proven, || {
                 native_unit::probe(&self.host_env, runtime_dir, registry_dir, &self.private)
-            }),
+            })
+            .map_err(refusal_with_opt_out),
         }
     }
 
@@ -129,5 +134,28 @@ mod tests {
         assert!(attempt(Ok(())).is_ok());
         assert!(attempt(Err("must not be probed".into())).is_ok());
         assert_eq!(runs.get(), 3, "a passed probe is not repeated");
+    }
+
+    #[test]
+    fn native_ready_refusal_names_the_explicit_opt_out() {
+        let config = crate::config::RunsConfig {
+            isolation: RunIsolation::Unit,
+            ..crate::config::RunsConfig::default()
+        };
+        let mut runs = RunManager::new(
+            &config,
+            "test machine".into(),
+            std::sync::Arc::new(crate::SystemClock),
+        );
+        runs.native_isolation =
+            NativeIsolation::Refused("the user manager cannot apply the hide set".into());
+
+        let refusal = runs
+            .native_ready()
+            .expect_err("a refused isolation cannot run");
+        assert_eq!(
+            refusal,
+            "the user manager cannot apply the hide set; set runs.isolation to \"none\" to opt out of native isolation"
+        );
     }
 }

@@ -527,10 +527,13 @@ on state changes and 5-minute heartbeats.
 #### Workstation
 
 Install the daemon as the owner using the Linux user unit or the macOS
-LaunchAgent below. The owner sets up tools and credentials. Runs can use
-everything that account can access, including pairing and approving clients
-([trust boundary](knowledge/machines.md#remote-runs)). Export tool paths in the
-shell's non-interactive login startup files.
+LaunchAgent below. The owner sets up tools and credentials. Linux native runs
+default to unit isolation, which hides Barge's pairing state and control
+socket. macOS remains unsandboxed; Linux can opt out with
+`runs.isolation: "none"`. The macOS default and Linux opt-out give native
+runs the daemon account's full authority, including pairing and approving
+clients ([trust boundary](knowledge/machines.md#remote-runs)). Export tool
+paths in the shell's non-interactive login startup files.
 
 In `workstation` mode, `runs.git_https_rewrite` defaults to `false`, so SSH Git
 URLs and the owner's `~/.ssh` config and keys are used directly instead of being
@@ -573,17 +576,19 @@ ReadWritePaths=
 
 Reload the user units and restart `barged`.
 
-The last five lines matter for native runs: a native run's commands are
-children of `barged`, so they inherit its mount namespace and seccomp
-filters, and a child cannot drop either. Any of `ProtectKernelTunables`,
-`ProtectKernelModules`, `ProtectControlGroups`, `LockPersonality` or a
-non-empty `ReadWritePaths` left in force puts `barged` in a private mount
-namespace (with seccomp filters), where rootless Podman cannot create its
-pause user namespace because `newuidmap` cannot write `uid_map`. Podman
-started inside a native run then fails while `barged`'s own container runs
-still work, because those start in transient units outside the sandbox.
-Reset all five, as above, or accept that rootless containers cannot start
-from a native run.
+The last five lines matter for native runs only when `runs.isolation` is
+explicitly set to `"none"`. Under the Linux default, `"unit"`, native commands
+run in their own transient units and do not inherit `barged`'s mount namespace
+or seccomp filters. With the opt-out, native commands are children of
+`barged`, so they inherit those restrictions and a child cannot drop them. Any
+of `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`,
+`LockPersonality` or a non-empty `ReadWritePaths` left in force puts `barged`
+in a private mount namespace (with seccomp filters), where rootless Podman
+cannot create its pause user namespace because `newuidmap` cannot write
+`uid_map`. Podman started inside a non-isolated native run then fails while
+`barged`'s own container runs still work, because those start in transient
+units outside the sandbox. Reset all five, as above, or accept that rootless
+containers cannot start from a native run with isolation disabled.
 
 ### Run environment (`runs.env`)
 
