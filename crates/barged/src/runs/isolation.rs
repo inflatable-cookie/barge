@@ -137,8 +137,25 @@ mod tests {
     }
 
     #[test]
-    fn isolation_refusal_names_the_explicit_opt_out() {
-        let message = refusal_with_opt_out("the user manager cannot apply the hide set".into());
-        assert!(message.contains("runs.isolation to \"none\""));
+    fn native_ready_refusal_names_the_explicit_opt_out() {
+        let config = crate::config::RunsConfig {
+            isolation: RunIsolation::Unit,
+            ..crate::config::RunsConfig::default()
+        };
+        let mut runs = RunManager::new(
+            &config,
+            "test machine".into(),
+            std::sync::Arc::new(crate::SystemClock),
+        );
+        runs.native_isolation =
+            NativeIsolation::Refused("the user manager cannot apply the hide set".into());
+
+        let refusal = runs
+            .native_ready()
+            .expect_err("a refused isolation cannot run");
+        assert_eq!(
+            refusal,
+            "the user manager cannot apply the hide set; set runs.isolation to \"none\" to opt out of native isolation"
+        );
     }
 }

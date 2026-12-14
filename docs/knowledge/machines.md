@@ -928,14 +928,15 @@ platform runs and execute commands it is sent, strictly within these limits:
   daemon state directory when any run image is configured. Without the marker, startup does not call the user manager or podman at
   all, so a fresh install starts even with the tools installed and the manager
   down. With the marker, a tool missing from `PATH` or a failed check refuses
-  startup. Off Linux, podman runs directly
-  and startup does not clear its runs. Native-run commands instead inherit
-  `barged`'s own sandbox: while `ProtectKernelTunables`,
-  `ProtectKernelModules`, `ProtectControlGroups`, `LockPersonality` or a
-  non-empty `ReadWritePaths` remains in force, rootless Podman started from a
-  native run cannot create its pause user namespace (`newuidmap` cannot write
-  `uid_map`), even though container runs through transient units still work.
-  The workstation `runs.conf` drop-in resets all five; see
+  startup. Off Linux, podman runs directly and startup does not clear its runs.
+  On Linux, native runs default to transient units outside `barged`'s sandbox.
+  Only native runs with `runs.isolation: "none"` inherit the daemon's own
+  sandbox: while `ProtectKernelTunables`, `ProtectKernelModules`,
+  `ProtectControlGroups`, `LockPersonality` or a non-empty `ReadWritePaths`
+  remains in force, rootless Podman started from that non-isolated native run
+  cannot create its pause user namespace (`newuidmap` cannot write `uid_map`),
+  even though container runs through transient units still work. The
+  workstation `runs.conf` drop-in resets all five for the explicit opt-out; see
   [installing `barged`](../install-barged.md#workstation).
 - **Sealed secrets and Git credential relay:** `barged` persists a static X25519
   sealing key (`sealing.key`, mode `0600`) in its state directory and reports
@@ -1288,8 +1289,10 @@ Run containers don't see the socket. A container runs as the daemon's uid, so
 `barged` refuses to build one whose mounts, automatic toolchain mounts and
 `runs.mounts` alike, would include the socket or key file, or would hold or come
 from inside the state or config directory. Keep the config in a directory of its
-own: one in the home directory refuses every mount from home. Native runs are
-not kept out; see the [trust boundary](#remote-runs).
+own: one in the home directory refuses every mount from home. Non-isolated
+native runs (the macOS default or Linux with `runs.isolation: "none"`) can
+reach these files. Linux native runs default to unit isolation, which hides
+them; see the [trust boundary](#remote-runs) for its remaining host access.
 
 ### Rulings
 
