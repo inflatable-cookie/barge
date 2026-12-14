@@ -217,8 +217,19 @@ where
             (Some((status_file, status_path)), invocation, "podman")
         }
         (None, Some(unit)) => {
-            match native_launch(unit, work_dir, argv, env, transport_timeout(REAP_TIMEOUT)) {
+            let mut run_env = env.clone();
+            if let Err(outcome) = service.prepare_env(&mut run_env) {
+                return outcome;
+            }
+            match native_launch(
+                unit,
+                work_dir,
+                argv,
+                &run_env,
+                transport_timeout(REAP_TIMEOUT),
+            ) {
                 Ok((status_file, status_path, invocation)) => {
+                    service.native_status(status_path.clone());
                     (Some((status_file, status_path)), invocation, "systemd-run")
                 }
                 Err(reason) => {
@@ -230,11 +241,15 @@ where
             }
         }
         (None, None) => {
-            let mut cmd = Command::new(program);
-            cmd.args(args).current_dir(work_dir).env_clear().envs(env);
-            if let Err(outcome) = service.prepare_host(&mut cmd) {
+            let mut run_env = env.clone();
+            if let Err(outcome) = service.prepare_env(&mut run_env) {
                 return outcome;
             }
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .current_dir(work_dir)
+                .env_clear()
+                .envs(&run_env);
             (
                 None,
                 Invocation::new(cmd, "run command", transport_timeout(TERM_GRACE)),

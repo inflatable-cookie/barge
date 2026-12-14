@@ -772,6 +772,9 @@ extern "C" fn entry(stack: *const usize) -> ! {
         // any pending SIGTERM/SIGINT is immediately forwarded to `-pid`.
         sys::syscall6(sys::SETPGID, pid as usize, pid as usize, 0, 0, 0, 0);
         CHILD_PGID.store(pid as i32, Ordering::SeqCst);
+        // The command leads its own group, so this pid is the group barged
+        // inspects for a service's listeners. The exit report replaces it.
+        write_status(status_fd, b"started ", pid as i32);
         if has_sync {
             sys::syscall6(sys::CLOSE, sync_pipe[1] as usize, 0, 0, 0, 0, 0);
             let mut byte = [0u8; 1];

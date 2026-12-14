@@ -9,9 +9,11 @@
 //! status file, as in container runs. Units are named with the `barge-run-`
 //! prefix so startup reconciliation finds leftovers.
 
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,8 @@ use super::transient::UNIT_PREFIX;
 /// Exit status of the probe's command when its hidden sentinel is still visible.
 const PROBE_VISIBLE: i32 = 42;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Distinct names tried for the probe directory before the probe gives up.
+const PROBE_NAME_ATTEMPTS: u32 = 8;
 
 /// The barge registry directory a native run must not see. Resolved as the
 /// `barge` CLI does: `BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
@@ -181,14 +185,41 @@ pub(crate) fn probe(
     registry_dir: &Path,
     private: &PrivatePaths,
 ) -> Result<(), String> {
-    let sentinel = runtime_dir.join(format!("barge-probe-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&sentinel);
-    fs::create_dir_all(&sentinel)
-        .and_then(|()| fs::write(sentinel.join("secret"), b"probe"))
+    let sentinel = create_probe_dir(runtime_dir, probe_names())
         .map_err(|error| format!("cannot create the isolation probe: {error}"))?;
-    let result = run_probe(host, runtime_dir, registry_dir, private, &sentinel);
+    // Only the directory created above is removed. Nothing else at its path is touched.
+    let result = fs::write(sentinel.join("secret"), b"probe")
+        .map_err(|error| format!("cannot create the isolation probe: {error}"))
+        .and_then(|()| run_probe(host, runtime_dir, registry_dir, private, &sentinel));
     let _ = fs::remove_dir_all(&sentinel);
     result
+}
+
+/// Candidate names for the probe directory: random, so no path can be predicted.
+fn probe_names() -> impl Iterator<Item = String> {
+    let nonce = RandomState::new().build_hasher().finish();
+    (0..PROBE_NAME_ATTEMPTS).map(move |attempt| format!("barge-probe-{nonce:016x}-{attempt}"))
+}
+
+/// Create the first candidate directory that does not already exist. Creation is
+/// exclusive, so a file, directory or link at a candidate's path is skipped and
+/// never adopted or removed.
+fn create_probe_dir(
+    runtime_dir: &Path,
+    names: impl IntoIterator<Item = String>,
+) -> io::Result<PathBuf> {
+    for name in names {
+        let path = runtime_dir.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free probe directory name",
+    ))
 }
 
 fn run_probe(
@@ -664,9 +695,11 @@ mod tests {
             user: "tester".into(),
             transient_units: true,
         };
+        let runtime = temp.child("runtime");
+        fs::create_dir_all(&runtime).expect("runtime dir");
         let error = probe(
             &host,
-            &temp.child("runtime"),
+            &runtime,
             &temp.child("registry"),
             &PrivatePaths::default(),
         )
@@ -707,6 +740,59 @@ mod tests {
         );
     }
 
+    /// A directory, file or link already at a candidate name is never adopted,
+    /// emptied or removed: the probe moves on to a name nothing holds.
+    #[test]
+    fn probe_directory_is_never_taken_from_an_existing_path() {
+        let temp = barge::testing::TempDir::new("native-unit-probe-dir").expect("temp dir");
+        let runtime = temp.child("runtime");
+        fs::create_dir_all(runtime.join("taken")).expect("taken dir");
+        fs::write(runtime.join("taken/keep"), b"not ours").expect("keep file");
+        let target = temp.child("link target");
+        fs::create_dir_all(&target).expect("link target");
+        fs::write(target.join("keep"), b"not ours either").expect("target file");
+        std::os::unix::fs::symlink(&target, runtime.join("linked")).expect("symlink");
+
+        let created = create_probe_dir(&runtime, ["taken", "linked", "fresh"].map(String::from))
+            .expect("a free name");
+        assert_eq!(created, runtime.join("fresh"));
+        assert!(created.is_dir());
+        assert_eq!(fs::read(runtime.join("taken/keep")).unwrap(), b"not ours");
+        assert_eq!(
+            fs::read(target.join("keep")).unwrap(),
+            b"not ours either",
+            "a link at a candidate name must not be followed"
+        );
+    }
+
+    #[test]
+    fn probe_directory_fails_without_touching_taken_names_when_none_is_free() {
+        let temp = barge::testing::TempDir::new("native-unit-probe-full").expect("temp dir");
+        let runtime = temp.child("runtime");
+        fs::create_dir_all(runtime.join("taken")).expect("taken dir");
+        fs::write(runtime.join("taken/keep"), b"not ours").expect("keep file");
+
+        let error =
+            create_probe_dir(&runtime, ["taken"].map(String::from)).expect_err("no free name");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(runtime.join("taken/keep")).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn probe_names_are_random_and_distinct() {
+        let names: Vec<String> = probe_names().collect();
+        assert_eq!(names.len(), PROBE_NAME_ATTEMPTS as usize);
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len());
+        assert!(names.iter().all(|name| name.starts_with("barge-probe-")));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == &format!("barge-probe-{}", std::process::id())),
+            "the probe name must not be the predictable PID form"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn disable_dumping_makes_the_process_non_dumpable() {
@@ -733,10 +819,10 @@ mod tests {
             return;
         }
         let temp = barge::testing::TempDir::new("native-unit-host").expect("temp dir");
-        let state = PathBuf::from(temp.child("barged state %d"));
+        let state = temp.child("barged state %d");
         let registry = state.join("barge registry");
-        let config = PathBuf::from(temp.child("barged config"));
-        let home = PathBuf::from(temp.child("home"));
+        let config = temp.child("barged config");
+        let home = temp.child("home");
         for dir in [&state, &registry, &config, &home] {
             fs::create_dir_all(dir).expect("fixture dir");
         }
@@ -747,7 +833,7 @@ mod tests {
         fs::write(&outbound_key, b"outbound-key").expect("registry key");
         let control = state.join("control.sock");
         let _control = UnixListener::bind(&control).expect("control socket");
-        let agent = PathBuf::from(temp.child("ssh agent %s.sock"));
+        let agent = temp.child("ssh agent %s.sock");
         let _agent = UnixListener::bind(&agent).expect("agent socket");
 
         let runtime = PathBuf::from(

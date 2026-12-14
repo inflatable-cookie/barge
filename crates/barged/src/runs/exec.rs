@@ -143,6 +143,12 @@ pub fn run_exec_wait_cli(arguments: &[String]) -> ExitCode {
         }
     };
 
+    // The workload leads its own process group, so this id is the group barged
+    // inspects for a service's listeners. The exit report replaces this line.
+    if let Some(file) = status_file.as_mut() {
+        let _ = writeln!(file, "started {}", child.id());
+        let _ = file.flush();
+    }
     if let Ok(pid) = i32::try_from(child.id()) {
         EXEC_WAIT_CHILD_PID.store(pid, Ordering::SeqCst);
         // SAFETY: `forward_exec_wait_signal` only performs an atomic load and
@@ -2941,5 +2947,144 @@ exit 0
             "the unit must be stopped: {calls}"
         );
         assert_eq!(transient::unit_active(&host_env, &name), Ok(false));
+    }
+
+    /// A native service under the unit becomes ready once its workload listens.
+    /// Its readiness check finds the listener through the group the helper
+    /// reports, not through the unit's client, which owns no sockets.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn native_unit_service_is_ready_once_its_workload_listens() {
+        use barge_machine::{ServicePhase, ServicePort};
+
+        use crate::runs::registry::RunHandle;
+        use crate::runs::service::Service;
+
+        if !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
+            return;
+        }
+        let temp = TempDir::new("barged-native-unit-service").expect("temp dir");
+        let (host_env, build_root, _state) = native_unit_fixture(&temp);
+        let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
+        let private = PrivatePaths::default();
+        let runtime = temp.child("runtime");
+        let registry = temp.child("registry");
+        let name = "barge-run-cmd-native-service".to_string();
+        let unit = NativeUnit {
+            host_env: &host_env,
+            name: name.clone(),
+            runtime_dir: &runtime,
+            registry_dir: &registry,
+            private: &private,
+            build_root: &build_root,
+            exec_helper: &helper,
+        };
+        let env = BTreeMap::from([(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", host_env.path.split(':').next().unwrap()),
+        )]);
+        let argv = vec![
+            "/usr/bin/python3".to_string(),
+            "-c".to_string(),
+            "import os,socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',int(os.environ['PORT'])))\ns.listen()\ntime.sleep(60)".to_string(),
+        ];
+        let service = Service::new(
+            "native-service".to_owned(),
+            None,
+            vec![ServicePort {
+                name: "http".to_owned(),
+                port: 8080,
+            }],
+            &crate::SystemClock,
+            Duration::from_secs(60),
+            1,
+        )
+        .expect("service");
+        let handle = std::sync::Arc::new(RunHandle::new(String::new(), Some((0, service))));
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let (outcome, ready) = thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                run_command_with_redaction(
+                    unit.build_root,
+                    unit.build_root,
+                    &argv,
+                    &env,
+                    crate::runs::RunBudget::start(&crate::SystemClock, Duration::from_secs(60)),
+                    &cancelled,
+                    None,
+                    Some(&unit),
+                    None,
+                    Some((handle.service().expect("service"), &*handle)),
+                    |_, _| {},
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut ready = false;
+            while Instant::now() < deadline && !runner.is_finished() {
+                if handle
+                    .service()
+                    .expect("service")
+                    .status(None, Instant::now())
+                    .phase
+                    == ServicePhase::Running
+                {
+                    ready = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            (runner.join().expect("runner"), ready)
+        });
+
+        assert!(
+            ready,
+            "the service must become ready once its workload listens"
+        );
+        assert_eq!(outcome, RunOutcome::Cancelled);
+        assert_eq!(transient::unit_active(&host_env, &name), Ok(false));
+    }
+
+    /// The helper names the workload's process group while the command runs, and
+    /// the group is the workload's own, so barged can inspect its listeners.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn helper_reports_the_workload_group_while_it_runs() {
+        let temp = TempDir::new("barged-exec-helper-started").expect("temp dir");
+        let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
+        let status = temp.child("status");
+        // Another test's fork can briefly hold the staged helper open for writing.
+        let mut child = (0..50)
+            .find_map(|_| {
+                let spawned = std::process::Command::new(&helper)
+                    .arg(EXEC_WAIT_SUBCOMMAND)
+                    .arg(&status)
+                    .args(["--", "/bin/sh", "-c", "sleep 1"])
+                    .spawn();
+                match spawned {
+                    Err(error) if error.raw_os_error() == Some(26) => {
+                        thread::sleep(Duration::from_millis(20));
+                        None
+                    }
+                    other => Some(other.expect("spawn helper")),
+                }
+            })
+            .expect("the helper spawns once the staging write closes");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reported = loop {
+            let text = fs::read_to_string(&status).unwrap_or_default();
+            if let Some(pid) = text.trim().strip_prefix("started ") {
+                break pid.parse::<i32>().expect("a pid");
+            }
+            assert!(Instant::now() < deadline, "no started report: {text:?}");
+            thread::sleep(Duration::from_millis(20));
+        };
+        // SAFETY: `getpgid` takes a pid and only reads that process's group id.
+        assert_eq!(unsafe { libc::getpgid(reported) }, reported);
+        assert!(child.wait().expect("helper exit").success());
+        assert_eq!(fs::read_to_string(&status).unwrap().trim(), "exit 0");
     }
 }

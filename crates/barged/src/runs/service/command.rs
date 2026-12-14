@@ -1,9 +1,9 @@
 //! Host port reservation and container readiness hooks for service commands.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use std::fs::{self, File};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -53,6 +53,9 @@ pub(in crate::runs) struct ServiceCommand<'a> {
     addresses: Option<Vec<SocketAddrV4>>,
     host_started: Option<Instant>,
     inspector: Option<ownership::Inspector>,
+    /// The status file of a native unit run. Its child is the unit's client, not
+    /// the workload, so the workload's group comes from this file instead.
+    native_status: Option<PathBuf>,
 }
 
 impl<'a> ServiceCommand<'a> {
@@ -70,7 +73,13 @@ impl<'a> ServiceCommand<'a> {
             addresses: None,
             host_started: None,
             inspector: None,
+            native_status: None,
         }
+    }
+
+    /// Record the status file a native unit run reports its workload group in.
+    pub(in crate::runs) fn native_status(&mut self, path: PathBuf) {
+        self.native_status = Some(path);
     }
 
     pub(in crate::runs) fn container_invocation(
@@ -90,19 +99,19 @@ impl<'a> ServiceCommand<'a> {
         }
     }
 
-    pub(in crate::runs) fn prepare_host(
+    /// Reserve a service's loopback ports and add their variables to `env`.
+    /// Ports are released just before the workload spawns.
+    pub(in crate::runs) fn prepare_env(
         &mut self,
-        command: &mut Command,
+        env: &mut BTreeMap<String, String>,
     ) -> Result<(), RunOutcome> {
         if let Some((service, _)) = self.service {
-            let mut env = BTreeMap::new();
-            self.host_ports = Some(service.reserve_host_ports(&mut env).map_err(|error| {
+            self.host_ports = Some(service.reserve_host_ports(env).map_err(|error| {
                 RunOutcome::Infrastructure {
                     stage: RunStage::Running,
                     reason: format!("cannot allocate loopback service ports: {error}"),
                 }
             })?);
-            command.envs(env);
         }
         Ok(())
     }
@@ -126,6 +135,11 @@ impl<'a> ServiceCommand<'a> {
     }
 
     pub(in crate::runs) fn started(&mut self, child: &Running) {
+        // A native unit's child is the unit's client. Its group is not the
+        // workload's, so poll takes the group from the status file instead.
+        if self.native_status.is_some() {
+            return;
+        }
         if let Some((service, _)) = self.service {
             if self.addresses.is_some() {
                 let group = child.id();
@@ -144,6 +158,13 @@ impl<'a> ServiceCommand<'a> {
         if let Some((service, handle)) = self.service {
             if let Some(reason) = service.broken_reason() {
                 return Err(reason);
+            }
+            if self.inspector.is_none() && self.addresses.is_some() {
+                if let Some(group) = self.native_status.as_deref().and_then(read_started_group) {
+                    service.set_process_group(group);
+                    self.inspector = Some(ownership::Inspector::new(group));
+                    self.host_started = Some(Instant::now());
+                }
             }
             if let (Some(inspector), Some(addresses)) =
                 (&mut self.inspector, self.addresses.as_ref())
@@ -218,6 +239,16 @@ impl<'a> ServiceCommand<'a> {
             child.terminate_group(grace);
         }
     }
+}
+
+/// The workload's process group, as the exec helper reported it (`started <pid>`).
+/// The workload leads its group, so the pid is the group. Any other content,
+/// including an exit report, names no group; so do barged's own group and
+/// init's, which a run must never target.
+fn read_started_group(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let pid: u32 = text.trim().strip_prefix("started ")?.parse().ok()?;
+    (pid > 1 && pid != std::process::id()).then_some(pid)
 }
 
 fn host_ready(
@@ -444,6 +475,28 @@ mod tests {
         assert!(
             first_ports.iter().all(|port| !second_ports.contains(port)),
             "second reservation reused a released port: {first_ports:?} vs {second_ports:?}"
+        );
+    }
+
+    #[test]
+    fn the_workload_group_is_read_only_from_a_started_report() {
+        let temp = barge::testing::TempDir::new("service-started-group").expect("temp dir");
+        let status = temp.child("status");
+        let read = |text: &str| {
+            fs::write(&status, text).expect("status");
+            read_started_group(&status)
+        };
+        assert_eq!(read("started 4242\n"), Some(4242));
+        assert_eq!(read("exit 0\n"), None, "an exit report names no group");
+        assert_eq!(read("signal 9\n"), None);
+        assert_eq!(read("started 1\n"), None, "init's group is never targeted");
+        assert_eq!(read("started 0\n"), None);
+        assert_eq!(read("started nope\n"), None);
+        assert_eq!(read(&format!("started {}\n", std::process::id())), None);
+        assert_eq!(
+            read_started_group(&temp.child("absent")),
+            None,
+            "a missing status file names no group"
         );
     }
 }

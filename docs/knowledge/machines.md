@@ -760,16 +760,19 @@ platform runs and execute commands it is sent, strictly within these limits:
   `~/.local/state/barge`), and the user-manager sockets
   `$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`. Those sockets must be
   hidden, or a run could start a sibling unit that sees none of this. The
-  daemon probes that the user manager applies the hide set, at startup and
-  again before the first native run. If it cannot, native runs are refused
+  daemon probes that the user manager applies the hide set at startup and
+  before a native run. Once a probe passes it is not repeated. A refused probe
+  is run again on the next native run, so a user manager that was not ready at
+  boot is picked up without a restart. While it is refused, native runs fail
   with `409 native_isolation_unavailable`; they never fall back to running
   unisolated. Cancel, budget and shutdown stop the unit and verify it is gone.
   Output, exit codes and artifacts match `"none"`. A run whose SSH agent
   socket, run directory, exec helper or status file sits under a hidden path
   fails as an infrastructure error at launch. Services without a container
-  image are refused with `native_service_isolation_unsupported`. A restarted daemon stops units an
-  earlier one left behind, from the `native-units-used` marker in its state
-  directory. Linux barged sets `PR_SET_DUMPABLE=0` at start whatever the
+  image run in the unit too: the exec helper reports the workload's process
+  group in the status file, and readiness checks that group's listeners. A
+  restarted daemon stops units an earlier one left behind, from the
+  `native-units-used` marker in its state directory. Linux barged sets `PR_SET_DUMPABLE=0` at start whatever the
   setting, so same-uid processes cannot read its memory or `/proc` entries.
   Real-host check: the ignored `host_probe_table` test
   (`BARGE_ISOLATION_HOST_TEST=1`, see `crates/barged/src/runs/native_unit.rs`).

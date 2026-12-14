@@ -53,13 +53,6 @@ impl RunManager {
                 code: "native_isolation_unavailable",
                 message: reason,
             })?;
-            if service.is_some() && self.native_is_unit() {
-                return Err(RunError::Conflict {
-                    code: "native_service_isolation_unsupported",
-                    message: "a service without a container image cannot run with runs.isolation \"unit\" yet"
-                        .to_string(),
-                });
-            }
         }
         if !request
             .required_labels

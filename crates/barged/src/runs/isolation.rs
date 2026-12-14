@@ -3,7 +3,7 @@
 //! the unit a native command runs in. The launcher itself is in `native_unit`.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 
 use crate::config::RunIsolation;
 use crate::runs::exec::NativeUnit;
@@ -14,12 +14,12 @@ use crate::runs::{native_unit, transient, RunManager};
 pub(super) enum NativeIsolation {
     /// Native commands are barged's direct children.
     Direct,
-    /// Native commands run in a transient unit. `probed` keeps the startup
-    /// probe's result, taken once.
+    /// Native commands run in a transient unit. `proven` records that the
+    /// isolation probe has passed; a refused probe is run again on the next use.
     Unit {
         runtime_dir: PathBuf,
         registry_dir: PathBuf,
-        probed: OnceLock<std::result::Result<(), String>>,
+        proven: Mutex<bool>,
     },
     /// Native runs are refused, for this reason.
     Refused(String),
@@ -32,16 +32,31 @@ pub(super) fn native_isolation(isolation: RunIsolation) -> NativeIsolation {
             (Ok(runtime_dir), Ok(registry_dir)) => NativeIsolation::Unit {
                 runtime_dir,
                 registry_dir,
-                probed: OnceLock::new(),
+                proven: Mutex::new(false),
             },
             (Err(reason), _) | (_, Err(reason)) => NativeIsolation::Refused(reason),
         },
     }
 }
 
+/// Run `probe` until it passes, then never again. Holding the lock while the
+/// probe runs keeps concurrent native starts from probing at the same time.
+fn proven_once(
+    proven: &Mutex<bool>,
+    probe: impl FnOnce() -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    let mut proven = proven.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*proven {
+        probe()?;
+        *proven = true;
+    }
+    Ok(())
+}
+
 impl RunManager {
     /// Whether native runs can start under the configured isolation. Under
-    /// `unit` the isolation probe runs once, at first use, and its result is kept.
+    /// `unit` the probe runs at startup and before the first native run; once
+    /// it has passed it is not repeated, and a refusal is probed again next time.
     pub(super) fn native_ready(&self) -> std::result::Result<(), String> {
         match &self.native_isolation {
             NativeIsolation::Direct => Ok(()),
@@ -49,17 +64,11 @@ impl RunManager {
             NativeIsolation::Unit {
                 runtime_dir,
                 registry_dir,
-                probed,
-            } => probed
-                .get_or_init(|| {
-                    native_unit::probe(&self.host_env, runtime_dir, registry_dir, &self.private)
-                })
-                .clone(),
+                proven,
+            } => proven_once(proven, || {
+                native_unit::probe(&self.host_env, runtime_dir, registry_dir, &self.private)
+            }),
         }
-    }
-
-    pub(super) fn native_is_unit(&self) -> bool {
-        matches!(self.native_isolation, NativeIsolation::Unit { .. })
     }
 
     /// The transient unit a native command runs in, or `None` when native
@@ -93,5 +102,32 @@ impl RunManager {
             }
             _ => None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_probe_runs_again_and_a_passed_probe_is_not_repeated() {
+        let proven = Mutex::new(false);
+        let runs = Cell::new(0);
+        let attempt = |outcome: std::result::Result<(), String>| {
+            proven_once(&proven, || {
+                runs.set(runs.get() + 1);
+                outcome
+            })
+        };
+
+        assert!(attempt(Err("user manager not ready".into())).is_err());
+        assert!(attempt(Err("still not ready".into())).is_err());
+        assert_eq!(runs.get(), 2, "each refusal is probed again");
+
+        assert!(attempt(Ok(())).is_ok());
+        assert!(attempt(Err("must not be probed".into())).is_ok());
+        assert_eq!(runs.get(), 3, "a passed probe is not repeated");
     }
 }
