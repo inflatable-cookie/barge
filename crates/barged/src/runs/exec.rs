@@ -2949,12 +2949,65 @@ exit 0
         assert_eq!(transient::unit_active(&host_env, &name), Ok(false));
     }
 
-    /// A native service under the unit becomes ready once its workload listens.
-    /// Its readiness check finds the listener through the group the helper
-    /// reports, not through the unit's client, which owns no sockets.
+    /// A native service under the unit becomes ready once its workload listens,
+    /// and cancelling it stops the unit. Its readiness check finds the listener
+    /// through the group the helper reports, not through the unit's client.
     #[cfg(has_static_exec_helper)]
     #[test]
     fn native_unit_service_is_ready_once_its_workload_listens() {
+        let temp = TempDir::new("barged-native-unit-service").expect("temp dir");
+        let (host_env, build_root, _state) = native_unit_fixture(&temp);
+        let runtime = temp.child("runtime");
+        assert_native_service_ready(
+            &temp,
+            &host_env,
+            &build_root,
+            &runtime,
+            "barge-run-cmd-native-service",
+        );
+    }
+
+    /// Readiness of a native service on a real user manager. Run on a host with
+    /// a user manager, as the probe table is:
+    /// `BARGE_ISOLATION_HOST_TEST=1 oxide test -p barged native_unit_service_on_a_real_user_manager -- --ignored --nocapture`.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    #[ignore = "needs a user manager; run on hadron with BARGE_ISOLATION_HOST_TEST=1"]
+    fn native_unit_service_on_a_real_user_manager() {
+        if std::env::var_os("BARGE_ISOLATION_HOST_TEST").is_none() {
+            eprintln!("skipped: set BARGE_ISOLATION_HOST_TEST=1 on a host with a user manager");
+            return;
+        }
+        let temp = TempDir::new("barged-native-unit-real").expect("temp dir");
+        let build_root = temp.folder("build").expect("build root");
+        let host_env = HostEnv {
+            home: temp.child("home"),
+            path: "/usr/bin:/bin".into(),
+            user: std::env::var("USER").unwrap_or_else(|_| "tester".into()),
+            transient_units: true,
+        };
+        let runtime = PathBuf::from(
+            std::env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR from the user manager"),
+        );
+        assert_native_service_ready(
+            &temp,
+            &host_env,
+            &build_root,
+            &runtime,
+            "barge-run-cmd-real-service",
+        );
+    }
+
+    /// Run a native service through the unit `runtime` names and check that it
+    /// reports ready, then cancel it and check that its unit is gone.
+    #[cfg(has_static_exec_helper)]
+    fn assert_native_service_ready(
+        temp: &TempDir,
+        host_env: &HostEnv,
+        build_root: &Path,
+        runtime: &Path,
+        name: &str,
+    ) {
         use barge_machine::{ServicePhase, ServicePort};
 
         use crate::runs::registry::RunHandle;
@@ -2964,20 +3017,16 @@ exit 0
             eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
             return;
         }
-        let temp = TempDir::new("barged-native-unit-service").expect("temp dir");
-        let (host_env, build_root, _state) = native_unit_fixture(&temp);
         let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
         let private = PrivatePaths::default();
-        let runtime = temp.child("runtime");
         let registry = temp.child("registry");
-        let name = "barge-run-cmd-native-service".to_string();
         let unit = NativeUnit {
-            host_env: &host_env,
-            name: name.clone(),
-            runtime_dir: &runtime,
+            host_env,
+            name: name.to_string(),
+            runtime_dir: runtime,
             registry_dir: &registry,
             private: &private,
-            build_root: &build_root,
+            build_root,
             exec_helper: &helper,
         };
         let env = BTreeMap::from([(
@@ -3007,8 +3056,8 @@ exit 0
         let (outcome, ready) = thread::scope(|scope| {
             let runner = scope.spawn(|| {
                 run_command_with_redaction(
-                    unit.build_root,
-                    unit.build_root,
+                    build_root,
+                    build_root,
                     &argv,
                     &env,
                     crate::runs::RunBudget::start(&crate::SystemClock, Duration::from_secs(60)),
@@ -3044,7 +3093,7 @@ exit 0
             "the service must become ready once its workload listens"
         );
         assert_eq!(outcome, RunOutcome::Cancelled);
-        assert_eq!(transient::unit_active(&host_env, &name), Ok(false));
+        assert_eq!(transient::unit_active(host_env, name), Ok(false));
     }
 
     /// The helper names the workload's process group while the command runs, and
