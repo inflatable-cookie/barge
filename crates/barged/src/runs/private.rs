@@ -25,6 +25,12 @@ impl PrivatePaths {
         Self { trees, files }
     }
 
+    /// Paths to hide from an isolated native run.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.trees.iter().chain(&self.files)
+    }
+
     /// Refuse a container whose mounts would expose a private path.
     pub(crate) fn check(&self, mounts: &[BindMount]) -> Result<(), Error> {
         let resolve = |paths: &[PathBuf]| -> Vec<PathBuf> {
