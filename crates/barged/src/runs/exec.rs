@@ -2998,25 +2998,23 @@ exit 0
         );
     }
 
-    /// Run a native service through the unit `runtime` names and check that it
-    /// reports ready, then cancel it and check that its unit is gone.
+    /// Run a native service through the unit `runtime` names. Returns the outcome
+    /// and whether the service reported ready. A service that is still running
+    /// once it reports ready is cancelled, and one that ends first ends the run.
     #[cfg(has_static_exec_helper)]
-    fn assert_native_service_ready(
+    fn run_native_service(
         temp: &TempDir,
         host_env: &HostEnv,
         build_root: &Path,
         runtime: &Path,
         name: &str,
-    ) {
+        argv: &[String],
+    ) -> (RunOutcome, bool) {
         use barge_machine::{ServicePhase, ServicePort};
 
         use crate::runs::registry::RunHandle;
         use crate::runs::service::Service;
 
-        if !Path::new("/usr/bin/python3").exists() {
-            eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
-            return;
-        }
         let helper = stage_static_helper(&temp.folder("helpers").expect("helpers"));
         let private = PrivatePaths::default();
         let registry = temp.child("registry");
@@ -3033,11 +3031,6 @@ exit 0
             "PATH".to_string(),
             format!("{}:/usr/bin:/bin", host_env.path.split(':').next().unwrap()),
         )]);
-        let argv = vec![
-            "/usr/bin/python3".to_string(),
-            "-c".to_string(),
-            "import os,socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',int(os.environ['PORT'])))\ns.listen()\ntime.sleep(60)".to_string(),
-        ];
         let service = Service::new(
             "native-service".to_owned(),
             None,
@@ -3053,12 +3046,12 @@ exit 0
         let handle = std::sync::Arc::new(RunHandle::new(String::new(), Some((0, service))));
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let (outcome, ready) = thread::scope(|scope| {
+        thread::scope(|scope| {
             let runner = scope.spawn(|| {
                 run_command_with_redaction(
                     build_root,
                     build_root,
-                    &argv,
+                    argv,
                     &env,
                     crate::runs::RunBudget::start(&crate::SystemClock, Duration::from_secs(60)),
                     &cancelled,
@@ -3086,8 +3079,29 @@ exit 0
             }
             cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             (runner.join().expect("runner"), ready)
-        });
+        })
+    }
 
+    /// A service that listens on its port reports ready through the unit, and
+    /// cancelling it stops the unit.
+    #[cfg(has_static_exec_helper)]
+    fn assert_native_service_ready(
+        temp: &TempDir,
+        host_env: &HostEnv,
+        build_root: &Path,
+        runtime: &Path,
+        name: &str,
+    ) {
+        if !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipping native unit service test: /usr/bin/python3 is not installed");
+            return;
+        }
+        let argv = vec![
+            "/usr/bin/python3".to_string(),
+            "-c".to_string(),
+            "import os,socket,time\ns=socket.socket()\ns.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\ns.bind(('127.0.0.1',int(os.environ['PORT'])))\ns.listen()\ntime.sleep(60)".to_string(),
+        ];
+        let (outcome, ready) = run_native_service(temp, host_env, build_root, runtime, name, &argv);
         assert!(
             ready,
             "the service must become ready once its workload listens"
@@ -3096,6 +3110,31 @@ exit 0
         // A stopped unit is collected, so the user manager may report it missing.
         assert!(matches!(
             transient::unit_active(host_env, name),
+            Ok(false) | Err(transient::UnitActiveError::Missing { .. })
+        ));
+    }
+
+    /// A service that ends before it listens is an infrastructure failure through
+    /// the unit, as it is for a direct service, not a successful exit.
+    #[cfg(has_static_exec_helper)]
+    #[test]
+    fn native_unit_service_that_exits_before_listening_is_an_infrastructure_failure() {
+        let temp = TempDir::new("barged-native-unit-early-exit").expect("temp dir");
+        let (host_env, build_root, _state) = native_unit_fixture(&temp);
+        let runtime = temp.child("runtime");
+        let name = "barge-run-cmd-native-early-exit";
+        let argv = vec!["/bin/true".to_string()];
+        let (outcome, ready) =
+            run_native_service(&temp, &host_env, &build_root, &runtime, name, &argv);
+        assert!(!ready, "a service that exits never reports ready");
+        match outcome {
+            RunOutcome::Infrastructure { reason, .. } => {
+                assert!(reason.contains("before owning listener"), "{reason}");
+            }
+            other => panic!("expected an infrastructure failure, got {other:?}"),
+        }
+        assert!(matches!(
+            transient::unit_active(&host_env, name),
             Ok(false) | Err(transient::UnitActiveError::Missing { .. })
         ));
     }

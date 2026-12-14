@@ -126,12 +126,18 @@ impl<'a> ServiceCommand<'a> {
             return Err(RunOutcome::Cancelled);
         }
         self.addresses = self.host_ports.take().map(HostPorts::release);
-        invocation
+        let child = invocation
             .spawn()
             .map_err(|error| RunOutcome::Infrastructure {
                 stage: RunStage::Running,
                 reason: format!("cannot spawn {label:?}: {error}"),
-            })
+            })?;
+        // A native unit's readiness window starts at spawn. The workload's group
+        // may never be reported, and the window is what bounds that wait.
+        if self.native_status.is_some() && self.addresses.is_some() {
+            self.host_started = Some(Instant::now());
+        }
+        Ok(child)
     }
 
     pub(in crate::runs) fn started(&mut self, child: &Running) {
@@ -159,11 +165,23 @@ impl<'a> ServiceCommand<'a> {
             if let Some(reason) = service.broken_reason() {
                 return Err(reason);
             }
-            if self.inspector.is_none() && self.addresses.is_some() {
-                if let Some(group) = self.native_status.as_deref().and_then(read_started_group) {
-                    service.set_process_group(group);
-                    self.inspector = Some(ownership::Inspector::new(group));
-                    self.host_started = Some(Instant::now());
+            if self.inspector.is_none() && self.addresses.is_some() && self.native_status.is_some()
+            {
+                match self.native_status.as_deref().and_then(read_started_group) {
+                    Some(group) => {
+                        service.set_process_group(group);
+                        self.inspector = Some(ownership::Inspector::new(group));
+                    }
+                    None if self
+                        .host_started
+                        .is_some_and(|started| started.elapsed() >= READY_WINDOW) =>
+                    {
+                        return Err(format!(
+                            "the service's process group was not reported within {}s; its listeners cannot be inspected",
+                            READY_WINDOW.as_secs()
+                        ));
+                    }
+                    None => {}
                 }
             }
             if let (Some(inspector), Some(addresses)) =
@@ -171,7 +189,7 @@ impl<'a> ServiceCommand<'a> {
             {
                 let expired = self
                     .host_started
-                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(30));
+                    .is_some_and(|started| started.elapsed() >= READY_WINDOW);
                 let sockets: Vec<_> = addresses
                     .iter()
                     .copied()
@@ -240,6 +258,9 @@ impl<'a> ServiceCommand<'a> {
         }
     }
 }
+
+/// How long a service has to report its group and own its listeners.
+const READY_WINDOW: Duration = Duration::from_secs(30);
 
 /// The workload's process group, as the exec helper reported it (`started <pid>`).
 /// The workload leads its group, so the pid is the group. Any other content,
@@ -498,5 +519,66 @@ mod tests {
             None,
             "a missing status file names no group"
         );
+    }
+
+    /// A native unit's readiness window starts at spawn. When the workload's group
+    /// is never reported, the window expires and the run fails, so the unit is reaped
+    /// instead of staying Starting for as long as its lease is renewed.
+    #[test]
+    fn a_native_service_whose_group_is_never_reported_fails_when_the_window_expires() {
+        let handle = RunHandle::new("digest".to_owned(), Some((0, service("unreported"))));
+        let service = handle.service().expect("service");
+        let temp = barge::testing::TempDir::new("service-unreported-group").expect("temp dir");
+        let mut command = ServiceCommand::new(Some((service, &handle)), false);
+        command.native_status(temp.child("never-written"));
+        command
+            .prepare_env(&mut BTreeMap::new())
+            .expect("reserve ports");
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("30");
+        let invocation = Invocation::new(sleep, "sleep", Duration::from_secs(60));
+        let mut child = command
+            .spawn(invocation, &AtomicBool::new(false), "sleep")
+            .expect("spawn");
+
+        assert!(
+            command.host_started.is_some(),
+            "the readiness window starts at spawn"
+        );
+        assert_eq!(command.poll(None, &crate::SystemClock), Ok(()));
+        command.host_started = Some(Instant::now() - READY_WINDOW);
+        let error = command
+            .poll(None, &crate::SystemClock)
+            .expect_err("an unreported group must fail once the window expires");
+        assert!(error.contains("was not reported"), "{error}");
+        child.kill_group();
+    }
+
+    /// A group reported within the window is taken, and the service is not failed.
+    #[test]
+    fn a_reported_group_within_the_window_is_accepted() {
+        let handle = RunHandle::new("digest".to_owned(), Some((0, service("reported"))));
+        let service = handle.service().expect("service");
+        let temp = barge::testing::TempDir::new("service-reported-group").expect("temp dir");
+        let status = temp.child("status");
+        let mut command = ServiceCommand::new(Some((service, &handle)), false);
+        command.native_status(status.clone());
+        command
+            .prepare_env(&mut BTreeMap::new())
+            .expect("reserve ports");
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("30");
+        let invocation = Invocation::new(sleep, "sleep", Duration::from_secs(60));
+        let mut child = command
+            .spawn(invocation, &AtomicBool::new(false), "sleep")
+            .expect("spawn");
+        fs::write(&status, format!("started {}\n", std::process::id() + 1)).expect("report");
+        assert_eq!(
+            command.poll(None, &crate::SystemClock),
+            Ok(()),
+            "a valid report within the window is taken"
+        );
+        assert!(command.inspector.is_some());
+        child.kill_group();
     }
 }

@@ -304,7 +304,7 @@ where
         match child.try_wait() {
             Ok(Some(status)) => {
                 if let Some((file, path)) = status_channel.as_mut() {
-                    break interpret_container_exit(
+                    let exit = interpret_container_exit(
                         file,
                         path,
                         status,
@@ -316,6 +316,25 @@ where
                             ContainerLauncher::DirectPodman
                         },
                     );
+                    // A service that ends before it owns its listeners failed to
+                    // start, whatever its exit status says. The same check runs
+                    // below for runs without a status channel.
+                    let early = matches!(
+                        exit,
+                        RunOutcome::Exited { .. } | RunOutcome::Signalled { .. }
+                    );
+                    match service.startup_failure(status).filter(|_| early) {
+                        Some(reason) => {
+                            break end(
+                                &mut child,
+                                RunOutcome::Infrastructure {
+                                    stage: RunStage::Running,
+                                    reason,
+                                },
+                            );
+                        }
+                        None => break exit,
+                    }
                 }
                 if let Some(reason) = service.startup_failure(status) {
                     break end(
