@@ -458,12 +458,26 @@ struct MaintainPass<'a> {
     /// True once a straggler scan segment has aborted with an error. The scan
     /// keeps going past the unreadable entry, but its totals are partial.
     straggler_scan_error: bool,
+    /// First failed straggler inspection that was not a time-budget pause, so
+    /// it is recorded in `maintain.json` and surfaced by `status` instead of a
+    /// clean run.
+    straggler_inspection_error: Option<Error>,
 }
 
 impl MaintainPass<'_> {
     fn record_straggler_error(&mut self, slot: &mut Option<Error>, error: Error) {
         self.straggler_scan_error = true;
         record_error(slot, error);
+    }
+
+    fn record_inspection_failure(&mut self, path: &Path, reason: &str) {
+        self.straggler_scan_error = true;
+        if self.straggler_inspection_error.is_none() {
+            self.straggler_inspection_error = Some(Error::io_message(format!(
+                "cannot inspect straggler {}: {reason}",
+                path.display()
+            )));
+        }
     }
 
     fn remaining_straggler_summary(&self) -> (usize, u64, bool, usize) {
@@ -623,8 +637,16 @@ pub(crate) fn maintain(
         straggler_decisions: Vec::new(),
         excluded: Vec::new(),
         straggler_scan_error: false,
+        straggler_inspection_error: None,
     };
     let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
+    if let Some(error) = pass.straggler_inspection_error.take() {
+        result = match result {
+            Ok((cursor, None)) => Ok((cursor, Some(error))),
+            Ok((cursor, Some(existing))) => Ok((cursor, Some(existing))),
+            Err(existing) => Err(existing),
+        };
+    }
     progress.store_report(
         &pass.bounded.report,
         pass.bounded
@@ -1866,6 +1888,9 @@ fn process_straggler(
         StragglerWalkOutcome::Incomplete(reason) => {
             let paused_for_time = reason == "straggler walk exceeded time budget"
                 || pass.bounded.clock.now_monotonic() >= pass.bounded.deadline;
+            if !paused_for_time {
+                pass.record_inspection_failure(entry_path, &reason);
+            }
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
                 reason: reason.clone(),

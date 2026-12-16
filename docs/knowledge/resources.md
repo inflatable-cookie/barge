@@ -198,11 +198,25 @@ are checked before an age walk. An entry is eligible once its newest sampled
   mtimes. A recent mtime in the sample keeps the entry; an all-old sample
   expires it in that pass. Symlinks are never followed. The maintain report
   records whether each decision used a full walk or a sample.
+- **Bound open handles, not just entries:** the straggler breadth-first walk
+  queues each pending folder's name path and observed device and inode, never
+  an open descriptor. When its turn comes it reopens the folder from the
+  already-opened root with `openat(O_NOFOLLOW)`, verifies the same device and
+  identity, and holds only the path being crossed, so handles depend on depth
+  and not on tree width (launchd's 256-file soft limit cannot be exhausted by a
+  wide tree). Removal and size measurement are depth-first and hold only the
+  current path; the usage walk's checkpoint stack is likewise capped by depth.
+  A folder replaced while queued is never walked as the original.
 - The report's inspection string is `full`, `sample`, `incomplete`, or `skipped`;
   dispositions are `fresh`, `expired`, `pending`, or `protected`. Candidate
   actions are `reported`, `would_delete`, `deleted`, `pending`, or `kept`.
   `pending` means either the age walk or a deadline-bounded delete will resume
-  on a later pass.
+  on a later pass. When an inspection cannot finish for a reason other than the
+  time budget (for example an unreadable folder, a replaced folder or the depth
+  cap), the leftover stays pending and the reason is recorded in `maintain.json`
+  as `complete: false`, `error`, and `straggler_scan_incomplete: true`;
+  `barge status` shows the failed run with that reason instead of a clean run.
+  The reason uses the existing fields, so pinned readers stay compatible.
 - **Accepted sampling limit (Tom, 2026-12-07):** a recent file deeper than the
   sample can be missed when all sampled entries are old. Such a tree can then
   expire; tools that need stronger protection must hold it or exclude its path.
@@ -246,7 +260,10 @@ are checked before an age walk. An entry is eligible once its newest sampled
   pass pauses before finishing its straggler scan, `maintain.json` records
   `straggler_scan_incomplete: true` and `barge status` shows
   "Stragglers: scan incomplete (paused); N found so far" instead of
-  presenting the partial count as final.
+  presenting the partial count as final. A non-budget inspection failure also
+  records the reason in `error` with `complete: false`, so the Housekeeping
+  line reports the failed run and its reason and the Stragglers line marks the
+  scan interrupted.
 
 To avoid stalling interactive builds or walking unbounded trees, `maintain`
 runs at utility disk I/O priority (`setiopolicy_np` `IOPOL_UTILITY` on macOS,

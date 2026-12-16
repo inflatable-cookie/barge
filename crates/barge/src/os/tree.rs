@@ -605,7 +605,12 @@ enum WalkStop {
 }
 
 struct PendingDirectory {
-    directory: File,
+    /// Entry names from the opened root to this folder, reopened only when the
+    /// breadth-first walk reaches it so queued folders hold no descriptors.
+    names: Vec<OsString>,
+    /// Device and inode observed when it was queued, so a replacement at the
+    /// same path is never walked as the folder it replaced.
+    identity: (u64, u64),
     depth: usize,
 }
 
@@ -616,10 +621,12 @@ fn walk_straggler_breadth_first(
     fresh_after_ms: u64,
     state: &mut StragglerWalkState<'_>,
 ) -> std::result::Result<(), WalkStop> {
+    let root_meta = root.metadata().map_err(|source| {
+        WalkStop::Incomplete(format!("cannot inspect the root folder: {source}"))
+    })?;
     let mut directories = VecDeque::from([PendingDirectory {
-        directory: root
-            .try_clone()
-            .map_err(|source| WalkStop::Incomplete(format!("cannot reopen root: {source}")))?,
+        names: Vec::new(),
+        identity: (root_meta.dev(), root_meta.ino()),
         depth: 0,
     }]);
 
@@ -629,8 +636,40 @@ fn walk_straggler_breadth_first(
                 "straggler tree exceeds max depth".to_string(),
             ));
         }
+        // Reopen the queued folder descriptor-relative from the opened root,
+        // following no symlink and holding only the path crossed. Queued
+        // folders keep names, never descriptors, so open handles stay bounded
+        // by depth instead of growing with the tree's width.
+        let reopened = match pending.names.split_first() {
+            None => None,
+            Some((first, rest)) => {
+                let mut reopened = open_at(Some(root), first).map_err(|source| {
+                    WalkStop::Incomplete(format!("cannot reopen nested folder: {source}"))
+                })?;
+                for name in rest {
+                    reopened = open_at(Some(&reopened), name).map_err(|source| {
+                        WalkStop::Incomplete(format!("cannot reopen nested folder: {source}"))
+                    })?;
+                }
+                let metadata = reopened.metadata().map_err(|source| {
+                    WalkStop::Incomplete(format!("cannot inspect nested folder: {source}"))
+                })?;
+                if metadata.dev() != root_device {
+                    return Err(WalkStop::Incomplete(
+                        "contains another filesystem".to_string(),
+                    ));
+                }
+                if (metadata.dev(), metadata.ino()) != pending.identity {
+                    return Err(WalkStop::Incomplete(
+                        "nested folder was replaced while walking".to_string(),
+                    ));
+                }
+                Some(reopened)
+            }
+        };
+        let directory = reopened.as_ref().unwrap_or(root);
         let remaining = max_entries.saturating_sub(state.visited);
-        let (mut entries, _) = read_names_limited(&pending.directory, remaining.saturating_add(1))
+        let (mut entries, _) = read_names_limited(directory, remaining.saturating_add(1))
             .map_err(|source| WalkStop::Incomplete(format!("cannot list: {source}")))?;
         entries.sort();
         for name in entries {
@@ -644,7 +683,7 @@ fn walk_straggler_breadth_first(
                     "straggler walk exceeded time budget".to_string(),
                 ));
             }
-            let metadata = match stat_at(&pending.directory, &name) {
+            let metadata = match stat_at(directory, &name) {
                 Ok(metadata) => metadata,
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(source) => {
@@ -671,7 +710,7 @@ fn walk_straggler_breadth_first(
                     "contains another filesystem".to_string(),
                 ));
             }
-            let nested = match open_at(Some(&pending.directory), &name) {
+            let nested = match open_at(Some(directory), &name) {
                 Ok(nested) => nested,
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(source) => {
@@ -693,8 +732,11 @@ fn walk_straggler_breadth_first(
             if nested_mtime > fresh_after_ms {
                 return Err(WalkStop::Fresh);
             }
+            let mut names = pending.names.clone();
+            names.push(name);
             directories.push_back(PendingDirectory {
-                directory: nested,
+                names,
+                identity: (nested_meta.dev(), nested_meta.ino()),
                 depth: pending.depth + 1,
             });
         }

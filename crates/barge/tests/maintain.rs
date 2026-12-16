@@ -1539,6 +1539,134 @@ fn maintain_skips_held_area_lock_and_resumes_next_pass() {
 }
 
 #[test]
+fn maintain_deletes_wide_straggler_under_a_low_open_file_limit() {
+    const CHILD_ENV: &str = "BARGE_WIDE_STRAGGLER_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("maintain_deletes_wide_straggler_under_a_low_open_file_limit")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        return;
+    }
+
+    // Lower the soft descriptor limit in this child process only, so other
+    // tests never inherit it.
+    // SAFETY: zeroed rlimit is a valid output buffer for getrlimit.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: getrlimit writes one rlimit into the valid buffer.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(read, 0);
+    let wanted = 96 as libc::rlim_t;
+    let soft = wanted.min(limit.rlim_max);
+    assert!(soft >= 32, "unexpectedly low open-file limit {soft}");
+    limit.rlim_cur = soft;
+    // SAFETY: setrlimit applies this child-only soft limit with its unchanged hard limit.
+    let applied = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    assert_eq!(applied, 0);
+
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-wide-straggler", now_ms);
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            budget_s: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+
+    let wide = mount.join("scratch/wide-leftover");
+    fs::create_dir(&wide).unwrap();
+    // More subfolders than the open-file limit, while staying inside the
+    // 1,000-entry complete-walk bound (directories plus their files).
+    let width = usize::try_from(soft).unwrap() * 3;
+    for index in 0..width {
+        let dir = wide.join(format!("dir-{index:04}"));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("old.bin");
+        fs::write(&file, b"old").unwrap();
+        set_mtime(&file, now_ms - eight_days_ms);
+        set_mtime(&dir, now_ms - eight_days_ms);
+    }
+    set_mtime(&wide, now_ms - eight_days_ms);
+
+    let report = barge.maintain(MaintainOptions::new()).unwrap();
+    assert!(
+        report.complete,
+        "wide straggler pass was not complete: {report:?}"
+    );
+    assert!(!wide.exists(), "wide straggler tree must be deleted");
+    assert!(report.stragglers.iter().any(|candidate| {
+        candidate.path == wide && candidate.action == StragglerAction::Deleted
+    }));
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert!(last.complete);
+    assert!(last.error.is_none(), "unexpected error: {:?}", last.error);
+}
+
+#[test]
+fn maintain_reports_a_straggler_inspection_failure_not_a_clean_run() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-inspection-failure", now_ms);
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            budget_s: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+
+    // A tree deeper than the walk's depth cap cannot be inspected to a decision.
+    let deep = mount.join("scratch/too-deep");
+    let mut paths = vec![deep.clone()];
+    fs::create_dir(&deep).unwrap();
+    let mut leaf = deep.clone();
+    for _ in 0..132 {
+        leaf = leaf.join("d");
+        fs::create_dir(&leaf).unwrap();
+        paths.push(leaf.clone());
+    }
+    for path in paths.iter().rev() {
+        set_mtime(path, now_ms - eight_days_ms);
+    }
+
+    let error = barge.maintain(MaintainOptions::new()).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("too-deep") && message.contains("exceeds max depth"),
+        "inspection failure should name the entry and reason: {message}"
+    );
+    assert!(deep.exists(), "an uninspected leftover is retained");
+
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert!(
+        !last.complete,
+        "failure must not be recorded as a clean run"
+    );
+    let recorded = last.error.as_deref().expect("reason must be recorded");
+    assert!(recorded.contains("too-deep"), "{recorded}");
+    assert!(recorded.contains("exceeds max depth"), "{recorded}");
+    assert!(last.straggler_scan_incomplete);
+    assert_eq!(last.straggler_pending_count, 1);
+}
+
+#[test]
 fn maintain_usage_stops_at_its_reserved_deadline() {
     let temp = TempDir::new("maintain-usage-cap").unwrap();
     let mount = temp.folder("stash").unwrap();
