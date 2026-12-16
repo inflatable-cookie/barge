@@ -746,9 +746,18 @@ pub(crate) fn maintain(
         Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
         Err(error) => (false, Some(error), resume_cursor, false),
     };
-    if pass.bounded.entry_error.is_some() {
+    let entry_error = pass.bounded.entry_error.take();
+    if entry_error.is_some() {
         complete = false;
     }
+    // Record every reason the pass produced, including a per-entry failure that
+    // would otherwise be lost once another error is present.
+    let state_error = match (&outcome_error, &entry_error) {
+        (Some(existing), Some(entry)) => Some(combine_errors(existing.clone(), entry.clone())),
+        (Some(existing), None) => Some(existing.clone()),
+        (None, Some(entry)) => Some(entry.clone()),
+        (None, None) => None,
+    };
     // The straggler counts only cover inspected entries. A saved cursor means
     // the pass paused before finishing its scan; a fatal error means it never
     // ran to completion; a scan-segment error means part of the scan aborted
@@ -763,7 +772,7 @@ pub(crate) fn maintain(
         if let Err(error) = core.state.write_maintain_state_with(
             &persist(
                 complete,
-                error_string(&outcome_error).or_else(|| pass.bounded.entry_error.clone()),
+                error_string(&state_error),
                 false,
                 cursor.clone(),
                 straggler_scan_incomplete,
@@ -774,7 +783,7 @@ pub(crate) fn maintain(
             if gate.is_expired() {
                 let _ = core.state.write_maintain_state(&persist(
                     false,
-                    error_string(&outcome_error),
+                    error_string(&state_error),
                     true,
                     cursor,
                     straggler_scan_incomplete,
@@ -792,7 +801,7 @@ pub(crate) fn maintain(
         if !options.dry_run {
             let _ = core.state.write_maintain_state(&persist(
                 false,
-                error_string(&outcome_error),
+                error_string(&state_error),
                 true,
                 cursor,
                 straggler_scan_incomplete,
@@ -800,9 +809,9 @@ pub(crate) fn maintain(
         }
         return Err(budget_refused(options.budget, options.watchdog_grace));
     }
-    match outcome_error {
-        Some(error) => Err(error),
-        None => Ok(MaintainReport {
+    match (outcome_error, state_error) {
+        (Some(_), Some(error)) | (Some(error), None) => Err(error),
+        (None, _) => Ok(MaintainReport {
             dry_run: options.dry_run,
             started_unix_ms,
             finished_unix_ms,

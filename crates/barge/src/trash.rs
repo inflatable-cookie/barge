@@ -321,7 +321,7 @@ pub(crate) struct BoundedSweep<'a> {
     pub(crate) clock: &'a dyn Clock,
     pub(crate) did_work: bool,
     pub(crate) report: SweepReport,
-    pub(crate) entry_error: Option<String>,
+    pub(crate) entry_error: Option<Error>,
     partial_bytes: u64,
     progress: Arc<WatchdogProgress>,
 }
@@ -346,7 +346,7 @@ impl<'a> BoundedSweep<'a> {
     pub(crate) fn keep_error(&mut self, path: PathBuf, error: Error) {
         let reason = error.to_string();
         if self.entry_error.is_none() {
-            self.entry_error = Some(reason.clone());
+            self.entry_error = Some(error);
         }
         self.report.kept.push(SkippedRoot { path, reason });
     }

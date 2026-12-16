@@ -217,8 +217,9 @@ are checked before an age walk. An entry is eligible once its newest sampled
   as `complete: false`, `error`, and `straggler_scan_incomplete: true`;
   `barge status` shows the failed run with that reason instead of a clean run.
   The reason is classified by the failure itself, even when the deadline has
-  also expired, and is kept together with any other pass error in `error`. A
-  failed entry met at the deadline stays before the saved cursor so the next
+  also expired, and is kept together with any other pass error or per-entry
+  sweep failure (including a failed scratch-root or trash deletion) in `error`.
+  A failed entry met at the deadline stays before the saved cursor so the next
   pass retries it. The reasons use the existing fields, so pinned readers stay
   compatible.
 - **Accepted sampling limit (Tom, 2026-12-07):** a recent file deeper than the
