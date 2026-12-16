@@ -1667,6 +1667,62 @@ fn maintain_reports_a_straggler_inspection_failure_not_a_clean_run() {
 }
 
 #[test]
+fn maintain_preserves_both_a_sweep_error_and_an_inspection_failure() {
+    let now_ms = 10_000_000_000_u64;
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000_u64;
+    let (_temp, mount, _state, _clock, barge) =
+        setup_straggler_fixture("maintain-combined-errors", now_ms);
+    barge
+        .set_maintain_config(&MaintainConfig {
+            schema: None,
+            budget_s: None,
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 7 * 24 * 60 * 60,
+            straggler_exclude: vec![],
+        })
+        .unwrap();
+
+    // A sweep error in an area's trash.
+    let area = barge.area(AreaSpec::new("ns", "alpha", "Stash")).unwrap();
+    let seed = area.create_root("seed").unwrap();
+    let trash = seed.path.parent().unwrap().join(".trash");
+    let _ = fs::remove_dir_all(&trash);
+    fs::write(&trash, b"not-a-dir").unwrap();
+
+    // And an inspection failure in the scratch straggler sweep.
+    let deep = mount.join("scratch/too-deep");
+    let mut paths = vec![deep.clone()];
+    fs::create_dir(&deep).unwrap();
+    let mut leaf = deep.clone();
+    for _ in 0..132 {
+        leaf = leaf.join("d");
+        fs::create_dir(&leaf).unwrap();
+        paths.push(leaf.clone());
+    }
+    for path in paths.iter().rev() {
+        set_mtime(path, now_ms - eight_days_ms);
+    }
+
+    let error = barge.maintain(MaintainOptions::new()).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("cannot list the trash at"), "{message}");
+    assert!(message.contains("too-deep"), "{message}");
+    assert!(message.contains("exceeds max depth"), "{message}");
+
+    let last = barge.last_maintain().unwrap().unwrap();
+    assert!(!last.complete);
+    let recorded = last
+        .error
+        .as_deref()
+        .expect("both reasons must be recorded");
+    assert!(recorded.contains("cannot list the trash at"), "{recorded}");
+    assert!(recorded.contains("too-deep"), "{recorded}");
+    assert!(recorded.contains("exceeds max depth"), "{recorded}");
+    assert!(last.straggler_scan_incomplete);
+    assert_eq!(last.straggler_pending_count, 1);
+}
+
+#[test]
 fn maintain_usage_stops_at_its_reserved_deadline() {
     let temp = TempDir::new("maintain-usage-cap").unwrap();
     let mount = temp.folder("stash").unwrap();
