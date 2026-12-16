@@ -609,8 +609,17 @@ mod tests {
                 .ends_with("(usage 2s)")
         );
 
-        let failed = Ok(Some(maintain_run(false, false, Some("boom"))));
-        assert!(housekeeping_line(1_002_000, &failed, None, false, None).contains("failed"));
+        let failed = Ok(Some(maintain_run(
+            false,
+            false,
+            Some("cannot inspect straggler /tmp/leftover: exceeds max depth"),
+        )));
+        let failed_line = housekeeping_line(1_002_000, &failed, None, false, None);
+        assert!(failed_line.contains("failed"));
+        assert!(
+            failed_line.contains("cannot inspect straggler /tmp/leftover: exceeds max depth"),
+            "status must show the recorded inspection reason: {failed_line}"
+        );
 
         assert_eq!(
             housekeeping_line(2_000_000, &paused, Some(1_000_000), true, None),

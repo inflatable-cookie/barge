@@ -458,12 +458,26 @@ struct MaintainPass<'a> {
     /// True once a straggler scan segment has aborted with an error. The scan
     /// keeps going past the unreadable entry, but its totals are partial.
     straggler_scan_error: bool,
+    /// First failed straggler inspection that was not a time-budget pause, so
+    /// it is recorded in `maintain.json` and surfaced by `status` instead of a
+    /// clean run.
+    straggler_inspection_error: Option<Error>,
 }
 
 impl MaintainPass<'_> {
     fn record_straggler_error(&mut self, slot: &mut Option<Error>, error: Error) {
         self.straggler_scan_error = true;
         record_error(slot, error);
+    }
+
+    fn record_inspection_failure(&mut self, path: &Path, reason: &str) {
+        self.straggler_scan_error = true;
+        if self.straggler_inspection_error.is_none() {
+            self.straggler_inspection_error = Some(Error::io_message(format!(
+                "cannot inspect straggler {}: {reason}",
+                path.display()
+            )));
+        }
     }
 
     fn remaining_straggler_summary(&self) -> (usize, u64, bool, usize) {
@@ -623,8 +637,18 @@ pub(crate) fn maintain(
         straggler_decisions: Vec::new(),
         excluded: Vec::new(),
         straggler_scan_error: false,
+        straggler_inspection_error: None,
     };
     let mut result = run_pass(core, options.dry_run, resume_cursor.as_ref(), &mut pass);
+    if let Some(inspection_error) = pass.straggler_inspection_error.take() {
+        result = match result {
+            Ok((cursor, None)) => Ok((cursor, Some(inspection_error))),
+            Ok((cursor, Some(existing))) => {
+                Ok((cursor, Some(combine_errors(existing, inspection_error))))
+            }
+            Err(existing) => Err(combine_errors(existing, inspection_error)),
+        };
+    }
     progress.store_report(
         &pass.bounded.report,
         pass.bounded
@@ -722,9 +746,18 @@ pub(crate) fn maintain(
         Ok((next_cursor, Some(error))) => (false, Some(error), next_cursor, false),
         Err(error) => (false, Some(error), resume_cursor, false),
     };
-    if pass.bounded.entry_error.is_some() {
+    let entry_error = pass.bounded.entry_error.take();
+    if entry_error.is_some() {
         complete = false;
     }
+    // Record every reason the pass produced, including a per-entry failure that
+    // would otherwise be lost once another error is present.
+    let state_error = match (&outcome_error, &entry_error) {
+        (Some(existing), Some(entry)) => Some(combine_errors(existing.clone(), entry.clone())),
+        (Some(existing), None) => Some(existing.clone()),
+        (None, Some(entry)) => Some(entry.clone()),
+        (None, None) => None,
+    };
     // The straggler counts only cover inspected entries. A saved cursor means
     // the pass paused before finishing its scan; a fatal error means it never
     // ran to completion; a scan-segment error means part of the scan aborted
@@ -739,7 +772,7 @@ pub(crate) fn maintain(
         if let Err(error) = core.state.write_maintain_state_with(
             &persist(
                 complete,
-                error_string(&outcome_error).or_else(|| pass.bounded.entry_error.clone()),
+                error_string(&state_error),
                 false,
                 cursor.clone(),
                 straggler_scan_incomplete,
@@ -750,7 +783,7 @@ pub(crate) fn maintain(
             if gate.is_expired() {
                 let _ = core.state.write_maintain_state(&persist(
                     false,
-                    error_string(&outcome_error),
+                    error_string(&state_error),
                     true,
                     cursor,
                     straggler_scan_incomplete,
@@ -768,7 +801,7 @@ pub(crate) fn maintain(
         if !options.dry_run {
             let _ = core.state.write_maintain_state(&persist(
                 false,
-                error_string(&outcome_error),
+                error_string(&state_error),
                 true,
                 cursor,
                 straggler_scan_incomplete,
@@ -776,9 +809,9 @@ pub(crate) fn maintain(
         }
         return Err(budget_refused(options.budget, options.watchdog_grace));
     }
-    match outcome_error {
-        Some(error) => Err(error),
-        None => Ok(MaintainReport {
+    match (outcome_error, state_error) {
+        (Some(_), Some(error)) | (Some(error), None) => Err(error),
+        (None, _) => Ok(MaintainReport {
             dry_run: options.dry_run,
             started_unix_ms,
             finished_unix_ms,
@@ -802,6 +835,16 @@ pub(crate) fn maintain(
 
 fn error_string(error: &Option<Error>) -> Option<String> {
     error.as_ref().map(ToString::to_string)
+}
+
+/// Combine two independent pass failures without dropping either reason. The
+/// first error's kind is kept so the CLI's exit code still follows the primary
+/// failure while `maintain.json` and status show both reasons.
+fn combine_errors(first: Error, additional: Error) -> Error {
+    Error::new(
+        first.kind(),
+        format!("{}; {}", first.message(), additional.message()),
+    )
 }
 
 /// Coordinates `maintain.json` publication between the main pass and its
@@ -1414,8 +1457,8 @@ fn sweep_creating_folders(area: &Area, dry_run: bool, pass: &mut MaintainPass<'_
                 Some(&revalidate),
             );
             match result {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
+                Ok(StragglerStep::Continue) => {}
+                Ok(StragglerStep::Pause | StragglerStep::PauseRetry) => return Ok(true),
                 Err(error) => pass.bounded.keep_error(entry_path.clone(), error),
             }
             pass.bounded.did_work = true;
@@ -1796,14 +1839,30 @@ fn scan_straggler_dir(
                 continue;
             }
         }
-        if process_straggler(&entry_path, trash_parent, area, dry_run, pass, None)? {
-            *last_entry = Some(rel_path);
-            return Ok(true);
+        match process_straggler(&entry_path, trash_parent, area, dry_run, pass, None)? {
+            StragglerStep::Continue => {}
+            StragglerStep::Pause => {
+                *last_entry = Some(rel_path);
+                return Ok(true);
+            }
+            StragglerStep::PauseRetry => return Ok(true),
         }
         pass.bounded.did_work = true;
         *last_entry = Some(rel_path);
     }
     Ok(false)
+}
+
+/// What processing one straggler asks the directory scan to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StragglerStep {
+    /// The entry was decided or kept; move on to its neighbour.
+    Continue,
+    /// Pause at the time budget; the saved cursor may move past this entry.
+    Pause,
+    /// Pause at the time budget after a non-budget inspection failure: leave the
+    /// cursor before this entry so the next pass retries it.
+    PauseRetry,
 }
 
 fn process_straggler(
@@ -1813,7 +1872,7 @@ fn process_straggler(
     dry_run: bool,
     pass: &mut MaintainPass<'_>,
     revalidate: Option<&Revalidate<'_>>,
-) -> Result<bool> {
+) -> Result<StragglerStep> {
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
         pass.bounded.report.kept.push(SkippedRoot {
             path: entry_path.to_path_buf(),
@@ -1824,7 +1883,7 @@ fn process_straggler(
             inspection: StragglerInspection::Skipped,
             disposition: StragglerDisposition::Protected,
         });
-        return Ok(false);
+        return Ok(StragglerStep::Continue);
     }
 
     let now_unix_ms = pass.bounded.clock.now_unix_ms();
@@ -1838,7 +1897,7 @@ fn process_straggler(
         pass.bounded.clock,
     );
     match walk.outcome {
-        StragglerWalkOutcome::Gone => return Ok(false),
+        StragglerWalkOutcome::Gone => return Ok(StragglerStep::Continue),
         StragglerWalkOutcome::Symlink => {
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
@@ -1849,7 +1908,7 @@ fn process_straggler(
                 inspection: StragglerInspection::Skipped,
                 disposition: StragglerDisposition::Protected,
             });
-            return Ok(false);
+            return Ok(StragglerStep::Continue);
         }
         StragglerWalkOutcome::NotFileOrDir => {
             pass.bounded.report.kept.push(SkippedRoot {
@@ -1861,11 +1920,16 @@ fn process_straggler(
                 inspection: StragglerInspection::Skipped,
                 disposition: StragglerDisposition::Protected,
             });
-            return Ok(false);
+            return Ok(StragglerStep::Continue);
         }
         StragglerWalkOutcome::Incomplete(reason) => {
-            let paused_for_time = reason == "straggler walk exceeded time budget"
-                || pass.bounded.clock.now_monotonic() >= pass.bounded.deadline;
+            let budget_reason = reason == "straggler walk exceeded time budget";
+            // Classify by cause, not by whether the clock has since crossed the
+            // deadline: an I/O, replacement or depth failure is still a reportable
+            // inspection failure even when the pass must pause here.
+            if !budget_reason {
+                pass.record_inspection_failure(entry_path, &reason);
+            }
             pass.bounded.report.kept.push(SkippedRoot {
                 path: entry_path.to_path_buf(),
                 reason: reason.clone(),
@@ -1884,7 +1948,13 @@ fn process_straggler(
                 inspection: StragglerInspection::Incomplete,
                 disposition: StragglerDisposition::Pending,
             });
-            return Ok(paused_for_time);
+            if budget_reason {
+                return Ok(StragglerStep::Pause);
+            }
+            if pass.bounded.clock.now_monotonic() >= pass.bounded.deadline {
+                return Ok(StragglerStep::PauseRetry);
+            }
+            return Ok(StragglerStep::Continue);
         }
         StragglerWalkOutcome::FreshSample => {
             pass.straggler_decisions.push(StragglerDecision {
@@ -1892,7 +1962,7 @@ fn process_straggler(
                 inspection: StragglerInspection::Sample,
                 disposition: StragglerDisposition::Fresh,
             });
-            return Ok(false);
+            return Ok(StragglerStep::Continue);
         }
         StragglerWalkOutcome::Complete | StragglerWalkOutcome::IdleSample => {}
     }
@@ -1909,7 +1979,7 @@ fn process_straggler(
             inspection,
             disposition: StragglerDisposition::Fresh,
         });
-        return Ok(false);
+        return Ok(StragglerStep::Continue);
     }
 
     if let Some(reason) = straggler_protection_reason(entry_path, area)? {
@@ -1922,7 +1992,7 @@ fn process_straggler(
             inspection,
             disposition: StragglerDisposition::Protected,
         });
-        return Ok(false);
+        return Ok(StragglerStep::Continue);
     }
     pass.straggler_decisions.push(StragglerDecision {
         path: entry_path.to_path_buf(),
@@ -1944,7 +2014,7 @@ fn process_straggler(
             action,
             inspection,
         });
-        return Ok(false);
+        return Ok(StragglerStep::Continue);
     }
 
     let outcome = match delete_straggler(entry_path, trash_parent, area, &pass.bounded, revalidate)
@@ -1960,7 +2030,7 @@ fn process_straggler(
                 action: StragglerAction::Kept,
                 inspection,
             });
-            return Ok(false);
+            return Ok(StragglerStep::Continue);
         }
     };
     match outcome {
@@ -1989,7 +2059,7 @@ fn process_straggler(
                 action: StragglerAction::Pending,
                 inspection,
             });
-            return Ok(true);
+            return Ok(StragglerStep::Pause);
         }
         DeleteOutcome::Deleted { trash_path, bytes } => {
             pass.bounded.report.deleted.push(SweptRoot {
@@ -2006,7 +2076,7 @@ fn process_straggler(
             });
         }
     }
-    Ok(false)
+    Ok(StragglerStep::Continue)
 }
 
 /// Revalidation run on the opened tree, under its lock, immediately before
@@ -2631,6 +2701,69 @@ mod tests {
         );
         assert_eq!(fs::read(path.join("data")).unwrap(), b"keep");
         assert!(!parent.join(TRASH_DIR).exists());
+    }
+
+    #[test]
+    fn inspection_failure_at_deadline_is_recorded_and_retried() {
+        let temp = crate::testing::TempDir::new("maintain-deadline-inspection").unwrap();
+        let parent = temp.path().join("scratch");
+        fs::create_dir(&parent).unwrap();
+        let deep = parent.join("too-deep");
+        fs::create_dir(&deep).unwrap();
+        let mut paths = vec![deep.clone()];
+        let mut leaf = deep.clone();
+        for _ in 0..132 {
+            leaf = leaf.join("d");
+            fs::create_dir(&leaf).unwrap();
+            paths.push(leaf.clone());
+        }
+        let old = UNIX_EPOCH + Duration::from_secs(1);
+        for path in paths.iter().rev() {
+            fs::File::open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        let config = MaintainConfig {
+            straggler_mode: StragglerMode::Delete,
+            straggler_grace_s: 1,
+            ..Default::default()
+        };
+        let clock = crate::clock::ManualClock::new(10_000_000_000);
+        let sweep = BoundedSweep::new(
+            Instant::now() - Duration::from_secs(1),
+            &clock,
+            Arc::new(WatchdogProgress::default()),
+        );
+        let mut pass = MaintainPass {
+            bounded: sweep,
+            config: &config,
+            max_entries: DEFAULT_STRAGGLER_MAX_ENTRIES,
+            preview_trash_paths: Vec::new(),
+            stragglers: Vec::new(),
+            straggler_decisions: Vec::new(),
+            excluded: Vec::new(),
+            straggler_scan_error: false,
+            straggler_inspection_error: None,
+        };
+
+        let step = process_straggler(&deep, &parent, None, false, &mut pass, None).unwrap();
+
+        assert_eq!(
+            step,
+            StragglerStep::PauseRetry,
+            "failed entry must be retried"
+        );
+        assert!(pass.straggler_scan_error);
+        let error = pass
+            .straggler_inspection_error
+            .as_ref()
+            .expect("non-budget failure must be recorded even at the deadline");
+        assert!(error.message().contains("too-deep"), "{error}");
+        assert!(error.message().contains("exceeds max depth"), "{error}");
+        assert_eq!(pass.stragglers.len(), 1);
+        assert_eq!(pass.stragglers[0].action, StragglerAction::Pending);
+        assert!(deep.exists());
     }
 
     #[test]
