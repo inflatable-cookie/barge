@@ -84,7 +84,9 @@ reservation and succeeds if the ID has already gone.
 the checks that failed: a registered volume holding the checkout is absent,
 the filesystem holding it changed device, or its parent folder is missing.
 `held` says whether a run holds the reservation now. A held lease, or one whose
-hold check cannot be read, counts as held. `revision` rises on every successful
+hold check cannot be read, counts as held. A missing hold file on a persistent
+lease means unheld; external unlinking of a held lock file is outside Barge's
+protection. `revision` rises on every successful
 renewal, so a caller that read the lease earlier can see that its owner renewed
 it since, even when liveness and hold did not change. Undetermined leases count against
 the limit like any other until returned.
@@ -135,25 +137,26 @@ reservation.
 
 Release refuses in these cases and keeps the reservation:
 
-- the owner is live and its stack still runs, whatever the lease's ending,
-  including a released hold (the flag does not change this);
+- the owner is live without a released-hold ending;
+- a live owner has a released-hold ending but its stack contains any containers,
+  or its containers cannot be listed;
 - the owner renewed the lease after the release read it, including during
   teardown, whatever its liveness;
 - a run holds the lease, whatever its owner state;
-- `--release-undetermined` is passed for an owner that is live (it applies only
-  to an undetermined owner);
 - the profile exists in Colima but is stopped, since its stack cannot be
   verified or torn down; and
 - teardown fails.
 
-A profile that no longer exists in Colima in any state has no stack left, so
-its reservation returns without a teardown.
+A live owner with a released-hold ending can return its reservation when its
+running profile has no containers, or its profile no longer exists. No teardown
+or volume removal occurs. A profile that no longer exists in Colima in any
+state has no stack left, so its reservation returns without a teardown.
 
 An undetermined lease is refused unless `--release-undetermined` is given. The
 refusal names the project, the profile, the recorded owner path and the reason
 Barge cannot decide liveness. With the flag, Barge tears down the project's
 containers and keeps its volumes, because it cannot prove the owner is gone. The
-flag never overrides a live owner or a held lease. Before any teardown, the
+flag never overrides a held lease or the checks for a live owner. Before any teardown, the
 release announces the project, profile, recorded owner path and reason, so the
 operator sees them even when the flag is passed directly. The CLI writes that
 line to stderr, which keeps `--json` output on stdout whole. The app offers the

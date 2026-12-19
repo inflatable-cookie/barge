@@ -342,7 +342,7 @@ impl Barge {
         let state = self.state_dir();
         let (liveness, undetermined_reason) = owner_liveness(self, &record);
         let ended = ending(self, &record, liveness);
-        let held = record.hold && record.is_held(state).unwrap_or(true);
+        let held = record.is_held(state).unwrap_or(true);
         ContainerLeaseStatus {
             id: record.id,
             profile: record.profile,

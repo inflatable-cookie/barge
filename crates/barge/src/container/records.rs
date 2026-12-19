@@ -1,7 +1,8 @@
 //! Durable leases and their cooperative hold files in the account directory.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -78,8 +79,24 @@ impl LeaseRecord {
         let path = hold_path(state, &self.id);
         // A record that expects a hold was published with a lock file. Its
         // absence is unknown, as an open descriptor may still hold the lock.
-        let file = File::open(&path)
-            .map_err(|error| Error::io("cannot open the container hold", &path, &error))?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !self.hold => {
+                return Ok(false)
+            }
+            Err(error) => return Err(Error::io("cannot open the container hold", &path, &error)),
+        };
+        if !file
+            .metadata()
+            .map_err(|error| Error::io("cannot inspect the container hold", &path, &error))?
+            .is_file()
+        {
+            return Err(Error::refused("container hold is not a regular file"));
+        }
         // Unlock explicitly on return, so a forked child's copy of this
         // descriptor cannot keep the hold reading as held after the probe.
         let hold = os::LockHold::new(file);

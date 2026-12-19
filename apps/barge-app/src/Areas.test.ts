@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { tick } from "svelte";
 import App from "./App.svelte";
 import type {
   AppApi,
@@ -1119,6 +1120,97 @@ describe("Work", () => {
     expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);
   });
 
+  it("does not open a release confirmation after its detail closes", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-stranded",
+      profile: "colima",
+      project: "stranded-app",
+      owner: "/home/kit/dev/stranded",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "unknown",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    let listed!: (value: ContainerReleasePreview) => void;
+    vi.mocked(api.containerReleasePreview).mockReturnValueOnce(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    render(App, { props: { api, initialView: "work" } });
+    const { dialog } = await openDetail(/^Details for stranded-app/);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    await closeDetail(dialog);
+    const reopened = await openDetail(/^Details for stranded-app/);
+    listed({
+      id: "ctr-stranded",
+      project: "stranded-app",
+      profile: "colima",
+      owner: "/home/kit/dev/stranded",
+      reason: "unknown",
+      containers: [],
+      containers_unavailable: null,
+    });
+    await within(reopened.dialog).findByRole("button", { name: "Release…" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(api.releaseContainer).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newer stack listing busy when an older listing finishes", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-race",
+      profile: "colima",
+      project: "race-app",
+      owner: "/tmp/race",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "unknown",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    let first!: (value: ContainerReleasePreview) => void;
+    let second!: (value: ContainerReleasePreview) => void;
+    vi.mocked(api.containerReleasePreview)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          first = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          second = resolve;
+        }),
+      );
+    render(App, { props: { api, initialView: "work" } });
+    const original = await openDetail(/^Details for race-app/);
+    await fireEvent.click(within(original.dialog).getByRole("button", { name: "Release…" }));
+    await closeDetail(original.dialog);
+    const reopened = await openDetail(/^Details for race-app/);
+    await fireEvent.click(within(reopened.dialog).getByRole("button", { name: "Release…" }));
+    const preview = {
+      id: "ctr-race",
+      project: "race-app",
+      profile: "colima",
+      owner: "/tmp/race",
+      reason: "unknown",
+      containers: [],
+      containers_unavailable: null,
+    };
+    first(preview);
+    await tick();
+    expect(within(reopened.dialog).getByRole("button", { name: "Checking stack…" })).toBeDisabled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    second(preview);
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+  });
+
   it("shows a failed stack listing before the operator confirms the undetermined release", async () => {
     const work = sampleWork();
     work.containers.push({
@@ -1143,7 +1235,7 @@ describe("Work", () => {
     expect(within(confirmation).getByRole("button", { name: "Release" })).toBeEnabled();
   });
 
-  it("offers no release for an owner that is still running, even after its hold is released", async () => {
+  it("returns a live released-hold lease or shows the runtime refusal", async () => {
     const work = sampleWork();
     work.containers.push({
       id: "ctr-running",
@@ -1165,8 +1257,32 @@ describe("Work", () => {
       disclosure.open = true;
     }
     const { dialog } = await openDetail(/^Details for running-app/);
-    expect(within(dialog).queryByRole("button", { name: "Release…" })).not.toBeInTheDocument();
-    expect(within(dialog).getByText(/Its owner is still running/)).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    let confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("no containers");
+    expect(confirmation).not.toHaveTextContent("tears down");
+    vi.mocked(api.releaseContainer).mockRejectedValueOnce(
+      "stack has containers: app-1; stop the stack",
+    );
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "stack has containers: app-1",
+    );
+    for (const refusal of [
+      "profile is not running",
+      "could not list its containers: engine busy",
+    ]) {
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+      confirmation = await screen.findByRole("alertdialog");
+      vi.mocked(api.releaseContainer).mockRejectedValueOnce(refusal);
+      await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(refusal);
+    }
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    confirmation = await screen.findByRole("alertdialog");
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
+    expect(api.releaseContainer).toHaveBeenCalledWith("ctr-running");
   });
 
   it("keeps release in ended history and names the effect on volumes before and after the action", async () => {

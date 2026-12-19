@@ -469,15 +469,13 @@ mod tests {
         let refusal = release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id)
             .unwrap_err();
         assert!(
-            refusal.message().contains("still running"),
+            refusal.message().contains("holds it"),
             "unexpected: {refusal}"
         );
         assert!(runtime_ok.calls.lock().unwrap().is_empty());
         assert_eq!(account.container_status().unwrap().len(), 1);
 
-        // Drop the hold. Its owner is still live, so the lease cannot be released
-        // yet: a released hold alone never releases a live owner. Once the owner's
-        // checkout is gone the lease ends, and its recorded policy governs teardown.
+        // Once the owner's checkout is gone, its recorded ending governs teardown.
         drop(lease);
         assert!(account.container_status().unwrap()[0].ended.is_some());
         std::fs::remove_dir_all(&checkout).unwrap();
