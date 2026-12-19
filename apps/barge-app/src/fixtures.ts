@@ -697,6 +697,15 @@ const api: AppApi = {
   stopService: async () => {},
   renewService: async () => {},
   releaseContainer: async () => {},
+  containerReleasePreview: async (id) => ({
+    id,
+    project: "stranded-app",
+    profile: "colima",
+    owner: "/home/kit/dev/stranded",
+    reason: "the checkout's parent folder is missing",
+    containers: ["stranded-app-web-1", "stranded-app-db-1"],
+    containers_unavailable: null,
+  }),
   networkStatus: async () => {
     if (scenario === "failed") {
       throw new Error("could not inspect gateway socket");

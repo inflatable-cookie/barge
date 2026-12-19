@@ -19,6 +19,7 @@
   import type {
     AppApi,
     ContainerLeaseView,
+    ContainerReleasePreview,
     ServiceRunView,
     WorkSnapshot,
   } from "./types";
@@ -44,6 +45,12 @@
     | { kind: "working"; action: Action }
     | { kind: "success" | "error"; message: string };
   let confirm = $state.raw<Confirmation | null>(null);
+  // The stack an undetermined release would tear down, fetched as its dialog opens.
+  let releasePreview = $state.raw<{
+    id: string;
+    preview: ContainerReleasePreview | null;
+    error: string | null;
+  } | null>(null);
   const feedback = new SvelteMap<string, Feedback>();
   const selection = itemSelection<RecordItem>();
 
@@ -281,6 +288,40 @@
         message: `${action} failed: ${describeError(error)}`,
       });
     }
+  }
+
+  async function openUndeterminedRelease(lease: ContainerLeaseView) {
+    confirm = { kind: "release_undetermined", lease };
+    releasePreview = { id: lease.id, preview: null, error: null };
+    try {
+      const preview = await api.containerReleasePreview(lease.id);
+      if (releasePreview?.id === lease.id) {
+        releasePreview = { id: lease.id, preview, error: null };
+      }
+    } catch (error) {
+      if (releasePreview?.id === lease.id) {
+        releasePreview = { id: lease.id, preview: null, error: describeError(error) };
+      }
+    }
+  }
+
+  function undeterminedStackNote(lease: ContainerLeaseView): string {
+    const current = releasePreview?.id === lease.id ? releasePreview : null;
+    if (current?.error) {
+      return `Barge could not check the stack: ${current.error}.`;
+    }
+    const preview = current?.preview;
+    if (!preview) {
+      return "Checking its stack…";
+    }
+    if (preview.containers_unavailable !== null) {
+      return `Barge could not list its containers: ${preview.containers_unavailable}.`;
+    }
+    if (preview.containers.length === 0) {
+      return "Its stack has no containers.";
+    }
+    const noun = preview.containers.length === 1 ? "container" : "containers";
+    return `Its stack has ${preview.containers.length} ${noun}: ${preview.containers.join(", ")}.`;
   }
 
   async function runConfirmed() {
@@ -626,7 +667,8 @@
         <p class="muted">
           Barge cannot tell whether this owner is still running:
           {lease.undetermined_reason ?? "unknown"}. Releasing tears down the
-          stack and keeps its volumes.
+          stack and keeps its volumes. A consumer on an older Barge can renew
+          unseen, so make sure nothing uses this project first.
         </p>
         {#if lease.held}
           <p class="muted">A run holds this reservation. Release the hold first.</p>
@@ -637,7 +679,7 @@
               variant="ghost"
               tone="danger"
               disabled={busy}
-              onClick={() => (confirm = { kind: "release_undetermined", lease })}
+              onClick={() => openUndeterminedRelease(lease)}
             >
               Release…
             </Button>
@@ -696,7 +738,7 @@
             : "while keeping its volumes"
         }, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
       : confirm?.kind === "release_undetermined"
-        ? `Barge cannot tell whether the owner at ${confirm.lease.owner} is still running (${confirm.lease.undetermined_reason ?? "unknown"}). This tears down the stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, then releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
+        ? `Barge cannot tell whether the owner at ${confirm.lease.owner} is still running (${confirm.lease.undetermined_reason ?? "unknown"}). ${undeterminedStackNote(confirm.lease)} This tears down the stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, then releases reservation ${confirm.lease.id}. A consumer on a Barge older than this release can renew without Barge seeing it, and the reservation would still be removed. Make sure nothing uses ${confirm.lease.project} before you confirm. If teardown fails or the profile is stopped, the reservation is kept.`
         : ""}
   confirmLabel={confirm?.kind === "stop" ? "Stop" : "Release"}
   tone="danger"

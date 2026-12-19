@@ -84,6 +84,15 @@ function createApi(overrides: Partial<AppApi> = {}): AppApi {
     stopService: vi.fn().mockResolvedValue(undefined),
     renewService: vi.fn().mockResolvedValue(undefined),
     releaseContainer: vi.fn().mockResolvedValue(undefined),
+    containerReleasePreview: vi.fn().mockResolvedValue({
+      id: "",
+      project: "",
+      profile: "",
+      owner: "",
+      reason: "",
+      containers: [],
+      containers_unavailable: null,
+    }),
     networkStatus: vi.fn().mockResolvedValue(emptyNetwork),
     openUrl: vi.fn().mockResolvedValue(undefined),
     preferences: vi.fn().mockResolvedValue({ ...preferences }),
@@ -943,6 +952,15 @@ describe("Work", () => {
       held: false,
     });
     const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    vi.mocked(api.containerReleasePreview).mockResolvedValueOnce({
+      id: "ctr-stranded",
+      project: "stranded-app",
+      profile: "colima",
+      owner: "/home/kit/dev/stranded",
+      reason: "the checkout's parent folder is missing",
+      containers: ["stranded-app-web-1", "stranded-app-db-1"],
+      containers_unavailable: null,
+    });
     render(App, { props: { api, initialView: "work" } });
     const { dialog } = await openDetail(/^Details for stranded-app/);
     expect(within(dialog).getByText(/Owner undetermined/)).toBeInTheDocument();
@@ -951,7 +969,14 @@ describe("Work", () => {
     const confirmation = await screen.findByRole("alertdialog");
     expect(confirmation).toHaveTextContent("Release undetermined colima / stranded-app?");
     expect(confirmation).toHaveTextContent("/home/kit/dev/stranded");
+    expect(confirmation).toHaveTextContent(
+      "Its stack has 2 containers: stranded-app-web-1, stranded-app-db-1.",
+    );
+    expect(confirmation).toHaveTextContent(
+      "A consumer on a Barge older than this release can renew without Barge seeing it",
+    );
     expect(confirmation).toHaveTextContent("while keeping its volumes");
+    expect(api.containerReleasePreview).toHaveBeenCalledWith("ctr-stranded");
     await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
     expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
     expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);

@@ -212,6 +212,17 @@ export interface ContainerLeaseView {
   held: boolean;
 }
 
+/** What an undetermined lease's release would tear down, shown before confirming. */
+export interface ContainerReleasePreview {
+  id: string;
+  project: string;
+  profile: string;
+  owner: string;
+  reason: string;
+  containers: Array<string>;
+  containers_unavailable: string | null;
+}
+
 export interface WorkSnapshot {
   runs: Array<RemoteRunView>;
   holds: Array<MachineHoldView>;
@@ -291,6 +302,7 @@ export interface AppApi {
   stopService(machine: string, id: string): Promise<void>;
   renewService(machine: string, id: string): Promise<void>;
   releaseContainer(id: string, undetermined?: boolean): Promise<void>;
+  containerReleasePreview(id: string): Promise<ContainerReleasePreview>;
   networkStatus(): Promise<NetworkSnapshot>;
   openUrl(url: string): Promise<void>;
   preferences(): Promise<Preferences>;

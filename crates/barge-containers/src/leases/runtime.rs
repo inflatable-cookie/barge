@@ -146,6 +146,25 @@ pub trait LeaseRuntime {
     /// Returns [`LeaseError`] if the profile's container inventory cannot be read.
     fn list_containers(&self, profile: &str) -> Result<Vec<ObservedContainer>, LeaseError>;
 
+    /// Names of every container in the `(profile, project)` stack, running or
+    /// stopped. Releases show these before an operator confirms.
+    ///
+    /// The default reports that the runtime cannot list a stack, so a release
+    /// says so rather than guessing a count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeaseError`] if the stack cannot be listed.
+    fn project_containers(
+        &self,
+        _profile: &str,
+        _project: &str,
+    ) -> Result<Vec<String>, LeaseError> {
+        Err(LeaseError::runtime(
+            "this runtime cannot list the containers of a stack",
+        ))
+    }
+
     /// Tear down the `(profile, project)` stack, optionally removing volumes.
     ///
     /// # Errors

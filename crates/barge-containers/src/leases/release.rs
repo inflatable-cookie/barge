@@ -54,18 +54,36 @@ impl LeaseRuntime for ColimaLeaseRuntime {
         ))
     }
 
+    fn project_containers(&self, profile: &str, project: &str) -> Result<Vec<String>, LeaseError> {
+        let compose = project_compose(profile, project)?;
+        compose
+            .ps(PsScope::All, TEARDOWN_TIMEOUT)
+            .map(|containers| {
+                containers
+                    .into_iter()
+                    .map(|container| container.name)
+                    .collect()
+            })
+            .map_err(|error| LeaseError::runtime(error.to_string()))
+    }
+
     fn teardown_project(
         &self,
         profile: &str,
         project: &str,
         remove_volumes: bool,
     ) -> Result<TeardownOutcome, LeaseError> {
-        let nerdctl = Nerdctl::colima(host_colima()?, profile)
-            .map_err(|error| LeaseError::runtime(error.to_string()))?;
-        let compose = Compose::new(ComposeSpec::new(nerdctl, project, Vec::new()))
-            .map_err(|error| LeaseError::runtime(error.to_string()))?;
+        let compose = project_compose(profile, project)?;
         teardown_compose_project(&compose, remove_volumes)
     }
+}
+
+/// The Compose view of one `(profile, project)` stack on the host Colima.
+fn project_compose(profile: &str, project: &str) -> Result<Compose, LeaseError> {
+    let nerdctl = Nerdctl::colima(host_colima()?, profile)
+        .map_err(|error| LeaseError::runtime(error.to_string()))?;
+    Compose::new(ComposeSpec::new(nerdctl, project, Vec::new()))
+        .map_err(|error| LeaseError::runtime(error.to_string()))
 }
 
 /// Tear down a Compose project's containers and (when requested) its
@@ -204,6 +222,15 @@ pub fn release_container_announced(
             "Container lease {id} was not found"
         )));
     };
+    // The refusal names the stack, so the operator sees what it holds before
+    // they confirm. Listing is read-only and runs outside the account lock.
+    if found.liveness == ContainerLiveness::Undetermined
+        && !found.held
+        && !options.release_undetermined
+    {
+        let stack = stack_containers(runtime, &found.profile, &found.project);
+        return Err(unconfirmed_refusal(account, id, &found, Some(&stack)));
+    }
     release_policy(account, id, &found, options)?;
 
     let _lock = acquire_profile_sweep_lock(lock_dir, &found.profile, SweepLockMode::Blocking)
@@ -226,9 +253,9 @@ pub fn release_container_announced(
             lease.profile
         )));
     }
-    // A profile that no longer exists has no stack left to tear down.
     if lease.liveness == ContainerLiveness::Undetermined {
-        announce(&undetermined_notice(account, id, &lease));
+        let stack = stack_containers(runtime, &lease.profile, &lease.project);
+        announce(&undetermined_notice(account, id, &lease, &stack));
     }
     if profile_running {
         teardown_for_release(runtime, &lease, remove_volumes)?;
@@ -360,16 +387,7 @@ fn release_policy(
     match lease.liveness {
         ContainerLiveness::Undetermined => {
             if !options.release_undetermined {
-                let reason = lease
-                    .undetermined_reason
-                    .as_deref()
-                    .unwrap_or("liveness could not be determined");
-                return Err(Error::refused(format!(
-                    "Cannot release container lease {id} without confirmation: Barge cannot tell whether its owner {} is still running ({reason}). Release would tear down project {} in profile {} and keep its volumes.",
-                    describe_container_owner(account, &lease.owner),
-                    lease.project,
-                    lease.profile
-                )));
+                return Err(unconfirmed_refusal(account, id, lease, None));
             }
             Ok(false)
         }
@@ -386,18 +404,164 @@ fn release_policy(
     }
 }
 
-/// The line announced before an undetermined lease is released.
-fn undetermined_notice(account: &Barge, id: &str, lease: &ContainerLeaseStatus) -> String {
-    let reason = lease
-        .undetermined_reason
-        .as_deref()
-        .unwrap_or("liveness could not be determined");
+/// The containers a stack holds, as far as the runtime can list them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackContainers {
+    /// Names of every container in the stack, running or stopped. Empty when
+    /// the profile no longer exists.
+    Listed(Vec<String>),
+    /// The runtime could not list the stack. The reason is kept for the operator.
+    Unavailable(String),
+}
+
+/// What releasing an undetermined lease would tear down, shown to an operator
+/// before they confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeterminedReleasePreview {
+    /// Lease ID.
+    pub id: String,
+    /// Project whose stack would be torn down.
+    pub project: String,
+    /// Runtime profile that holds the stack.
+    pub profile: String,
+    /// The recorded owner, as the release messages name it.
+    pub owner: String,
+    /// Why Barge cannot tell whether the owner is still running.
+    pub reason: String,
+    /// The stack's containers.
+    pub stack: StackContainers,
+}
+
+/// Preview an undetermined lease's release on the host Colima runtime.
+///
+/// # Errors
+///
+/// Returns an error if the lease is missing or its owner is not undetermined.
+pub fn undetermined_release_preview(
+    account: &Barge,
+    id: &str,
+) -> barge::Result<UndeterminedReleasePreview> {
+    undetermined_release_preview_with_runtime(account, &ColimaLeaseRuntime, id)
+}
+
+/// Preview an undetermined lease's release with an explicit runtime.
+///
+/// # Errors
+///
+/// Returns an error if the lease is missing or its owner is not undetermined.
+pub fn undetermined_release_preview_with_runtime(
+    account: &Barge,
+    runtime: &dyn LeaseRuntime,
+    id: &str,
+) -> barge::Result<UndeterminedReleasePreview> {
+    let lease = account
+        .container_status()?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| Error::not_found(format!("Container lease {id} was not found")))?;
+    if lease.liveness != ContainerLiveness::Undetermined {
+        return Err(Error::refused(format!(
+            "Container lease {id} is not undetermined, so it has no undetermined release to preview."
+        )));
+    }
+    Ok(UndeterminedReleasePreview {
+        id: id.to_owned(),
+        project: lease.project.clone(),
+        profile: lease.profile.clone(),
+        owner: describe_container_owner(account, &lease.owner),
+        reason: reason_of(&lease).to_owned(),
+        stack: stack_containers(runtime, &lease.profile, &lease.project),
+    })
+}
+
+/// The stack's containers as the runtime can list them. A profile that no
+/// longer exists has no stack.
+fn stack_containers(runtime: &dyn LeaseRuntime, profile: &str, project: &str) -> StackContainers {
+    match runtime.profile_exists(profile) {
+        Ok(false) => StackContainers::Listed(Vec::new()),
+        Err(error) => StackContainers::Unavailable(error.to_string()),
+        Ok(true) => match runtime.project_containers(profile, project) {
+            Ok(names) => StackContainers::Listed(names),
+            Err(error) => StackContainers::Unavailable(error.to_string()),
+        },
+    }
+}
+
+/// One sentence describing a stack for an operator.
+fn describe_stack(stack: &StackContainers) -> String {
+    match stack {
+        StackContainers::Listed(names) if names.is_empty() => {
+            "Its stack has no containers.".to_owned()
+        }
+        StackContainers::Listed(names) => {
+            let noun = if names.len() == 1 {
+                "container"
+            } else {
+                "containers"
+            };
+            format!(
+                "Its stack has {} {noun}: {}.",
+                names.len(),
+                names.join(", ")
+            )
+        }
+        StackContainers::Unavailable(reason) => {
+            format!("Barge could not list its containers: {reason}.")
+        }
+    }
+}
+
+/// The warning every undetermined release carries. Barge cannot see renewals by
+/// a consumer built on a Barge that predates renewal tracking, so the operator
+/// has to rule that out.
+fn older_consumer_warning(project: &str) -> String {
     format!(
-        "Releasing undetermined container lease {id}: project {} in profile {}, recorded owner {}. Barge cannot tell whether the owner is still running ({reason}). Volumes are kept.",
+        "A consumer on a Barge older than this release can renew this lease without Barge seeing it; the release would then still remove its reservation and tear down its stack. Make sure nothing uses project {project} before you confirm."
+    )
+}
+
+/// The refusal for an undetermined lease released without confirmation.
+fn unconfirmed_refusal(
+    account: &Barge,
+    id: &str,
+    lease: &ContainerLeaseStatus,
+    stack: Option<&StackContainers>,
+) -> Error {
+    let stack_line = stack.map(|stack| format!(" {}", describe_stack(stack)));
+    Error::refused(format!(
+        "Cannot release container lease {id} without confirmation: Barge cannot tell whether its owner {} is still running ({}).{} Release would tear down project {} in profile {} and keep its volumes. {}",
+        describe_container_owner(account, &lease.owner),
+        reason_of(lease),
+        stack_line.unwrap_or_default(),
         lease.project,
         lease.profile,
-        describe_container_owner(account, &lease.owner)
+        older_consumer_warning(&lease.project),
+    ))
+}
+
+/// The line announced before an undetermined lease is released.
+fn undetermined_notice(
+    account: &Barge,
+    id: &str,
+    lease: &ContainerLeaseStatus,
+    stack: &StackContainers,
+) -> String {
+    format!(
+        "Releasing undetermined container lease {id}: project {} in profile {}, recorded owner {}. Barge cannot tell whether the owner is still running ({}). {} Volumes are kept. {}",
+        lease.project,
+        lease.profile,
+        describe_container_owner(account, &lease.owner),
+        reason_of(lease),
+        describe_stack(stack),
+        older_consumer_warning(&lease.project),
     )
+}
+
+fn reason_of(lease: &ContainerLeaseStatus) -> &str {
+    lease
+        .undetermined_reason
+        .as_deref()
+        .unwrap_or("liveness could not be determined")
 }
 
 /// Whether the runtime knows `profile` in any state. A runtime error keeps the

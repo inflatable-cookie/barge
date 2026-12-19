@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::work::{
     read_local, read_services, release_container_with_options, renew_service, stop_service,
-    ReleaseOptions, WorkSnapshot,
+    ContainerReleasePreview, ReleaseOptions, WorkSnapshot,
 };
 
 fn build_work_snapshot(
@@ -92,6 +92,17 @@ pub async fn work_service_renew(machine: String, id: String) -> Result<(), Strin
     super::blocking(move || {
         let registry = barge_machine::Registry::discover().map_err(|error| error.to_string())?;
         renew_service(&registry, &machine, &id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn work_container_release_preview(id: String) -> Result<ContainerReleasePreview, String> {
+    super::blocking(move || {
+        let account = barge::Barge::open().map_err(|error| error.to_string())?;
+        crate::work::undetermined_release_preview(&account, &id)
+            .map(ContainerReleasePreview::from)
+            .map_err(|error| error.to_string())
     })
     .await
 }

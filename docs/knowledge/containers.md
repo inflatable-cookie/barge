@@ -158,6 +158,18 @@ operator sees them even when the flag is passed directly. The CLI writes that
 line to stderr, which keeps `--json` output on stdout whole. The app offers the
 same release behind a confirmation that names the project and says volumes are
 kept.
+
+The refusal, the announcement and the app confirmation list the stack's
+containers, running or stopped, or say why Barge could not list them. An
+unlistable stack does not block the release.
+
+Limit: a consumer built on a Barge that predates renewal tracking renews a
+persistent lease by returning the same ID and writing nothing, so Barge cannot
+see that renewal. If such a consumer renews during an undetermined release, the
+release still removes its reservation and tears down its stack, with volumes
+kept. A renewal by a Barge built with this change is seen and wins. Because of
+this limit, the operator must make sure nothing uses the project before
+confirming. The refusal, the announcement and the app confirmation say so.
 Repeating the CLI release of a missing lease succeeds; the app reports a
 missing lease as stale. Both use the same library path,
 `release_container_with_runtime_options` with `ReleaseOptions`.

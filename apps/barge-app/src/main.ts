@@ -5,6 +5,7 @@ import App from "./App.svelte";
 import type {
   AppApi,
   CleanupPreview,
+  ContainerReleasePreview,
   DiscoveredMachineView,
   DoctorStatus,
   MachineView,
@@ -32,6 +33,8 @@ const api: AppApi = {
   renewService: (machine, id) => invoke("work_service_renew", { machine, id }),
   releaseContainer: (id, undetermined = false) =>
     invoke("work_container_release", { id, undetermined }),
+  containerReleasePreview: (id) =>
+    invoke<ContainerReleasePreview>("work_container_release_preview", { id }),
   networkStatus: () => invoke<NetworkSnapshot>("network_status"),
   openUrl: (url) => invoke("open_url", { url }),
   preferences: () => invoke<Preferences>("preferences_get"),

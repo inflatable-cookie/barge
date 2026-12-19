@@ -330,8 +330,11 @@ placeholder:
   teardown succeeds; active leases, stopped profiles, and
   failed teardowns keep the reservation intact. A lease whose owner Barge
   cannot determine stays in Active as **Owner undetermined**, with the reason.
-  Its **Release…** is a separate confirmation that names the project and says
-  volumes are kept. A run hold, or a live owner, offers no release.
+  Its **Release…** is a separate confirmation that names the project, lists the
+  stack's containers (or says why they cannot be listed), says volumes are
+  kept, and warns that a consumer on an older Barge can renew without Barge
+  seeing it, so nothing should use the project first. A run hold, or a live
+  owner, offers no release.
 
 ### Network
 

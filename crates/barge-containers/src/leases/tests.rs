@@ -47,6 +47,9 @@ impl BargeFixture {
     }
 }
 
+/// What the fake runtime reports for a stack: its containers, or why not.
+type StackListing = Result<Vec<String>, String>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TeardownCall {
     profile: String,
@@ -64,6 +67,7 @@ struct FakeLeaseRuntime {
     teardown_calls: Mutex<Vec<TeardownCall>>,
     teardown_results: Mutex<BTreeMap<(String, String), Result<TeardownOutcome, String>>>,
     absent_profiles: Mutex<Vec<String>>,
+    stacks: Mutex<BTreeMap<(String, String), StackListing>>,
     on_teardown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -79,8 +83,25 @@ impl FakeLeaseRuntime {
             teardown_calls: Mutex::new(Vec::new()),
             teardown_results: Mutex::new(BTreeMap::new()),
             absent_profiles: Mutex::new(Vec::new()),
+            stacks: Mutex::new(BTreeMap::new()),
             on_teardown: Mutex::new(None),
         }
+    }
+
+    /// Configure the containers `(profile, project)` lists as present.
+    fn set_stack(&self, profile: &str, project: &str, names: &[&str]) {
+        self.stacks.lock().expect("stacks lock").insert(
+            (profile.to_owned(), project.to_owned()),
+            Ok(names.iter().map(|name| (*name).to_owned()).collect()),
+        );
+    }
+
+    /// Make the runtime unable to list `(profile, project)`.
+    fn set_stack_unavailable(&self, profile: &str, project: &str, reason: &str) {
+        self.stacks.lock().expect("stacks lock").insert(
+            (profile.to_owned(), project.to_owned()),
+            Err(reason.to_owned()),
+        );
     }
 
     /// Report `profile` as gone from the runtime, running or stopped.
@@ -193,6 +214,19 @@ impl LeaseRuntime for FakeLeaseRuntime {
             .get(profile)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn project_containers(&self, profile: &str, project: &str) -> Result<Vec<String>, LeaseError> {
+        match self
+            .stacks
+            .lock()
+            .expect("stacks lock")
+            .get(&(profile.to_owned(), project.to_owned()))
+        {
+            Some(Ok(names)) => Ok(names.clone()),
+            Some(Err(reason)) => Err(LeaseError::runtime(reason.clone())),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn teardown_project(
@@ -1548,6 +1582,8 @@ fn undetermined_release_announces_its_stack_before_teardown() {
         owner.display().to_string().as_str(),
         "parent folder is missing",
         "Volumes are kept",
+        "Its stack has no containers.",
+        "older than this release can renew this lease without Barge seeing it",
     ] {
         assert!(
             lines[0].contains(needle),
@@ -1922,4 +1958,157 @@ fn container_status_reports_liveness_reason_and_hold_for_each_owner_state() {
         "the checkout's parent folder is missing"
     );
     drop(live.handle);
+}
+
+#[test]
+fn unconfirmed_refusal_names_the_stack_and_the_older_consumer_risk() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "named", "dev", "named", false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack("dev", "named", &["named-web-1", "named-db-1"]);
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    let message = refusal.to_string();
+    for needle in [
+        "Its stack has 2 containers: named-web-1, named-db-1.",
+        "keep its volumes",
+        "older than this release can renew this lease without Barge seeing it",
+        "Make sure nothing uses project named before you confirm.",
+    ] {
+        assert!(
+            message.contains(needle),
+            "missing {needle:?} in {message:?}"
+        );
+    }
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+}
+
+#[test]
+fn stack_that_cannot_be_listed_does_not_block_a_confirmed_release() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "unlisted", "dev", "unlisted", false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack_unavailable("dev", "unlisted", "engine busy");
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("Barge could not list its containers: engine busy."),
+        "{refusal}"
+    );
+
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "unlisted", false)]
+    );
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn undetermined_preview_names_owner_reason_and_stack_and_refuses_other_owners() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "preview", "dev", "preview", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
+    let live = reserve(&fixture, "preview-live", "dev", "preview-live", false);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack("dev", "preview", &["preview-web-1"]);
+    let preview =
+        undetermined_release_preview_with_runtime(&fixture.barge, &runtime, &reserved.id).unwrap();
+    assert_eq!(preview.id, reserved.id);
+    assert_eq!(preview.project, "preview");
+    assert_eq!(preview.profile, "dev");
+    assert!(preview.owner.contains(&owner.display().to_string()));
+    assert!(preview.reason.contains("parent folder is missing"));
+    assert_eq!(
+        preview.stack,
+        StackContainers::Listed(vec!["preview-web-1".to_owned()])
+    );
+
+    let refusal =
+        undetermined_release_preview_with_runtime(&fixture.barge, &runtime, &live.id).unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(
+        refusal.to_string().contains("is not undetermined"),
+        "{refusal}"
+    );
+}
+
+/// The base library renews a persistent lease by returning the same ID and
+/// writing nothing, so a consumer on it leaves no trace this release can read.
+/// The hook below is that renewal. The release still tears down the stack and
+/// returns the reservation, volumes kept. This test pins that documented limit.
+#[test]
+fn older_consumer_renewal_during_undetermined_release_is_unseen_and_its_reservation_is_lost() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "legacy", "dev", "legacy", false);
+    strand(&reserved);
+    let revision_before = fixture.barge.container_status().unwrap()[0].revision;
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let state_dir = fixture.state_dir.clone();
+    runtime.set_on_teardown(move || {
+        // The older consumer renews: it writes nothing, so the record is untouched.
+        let observer = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        let seen = observer.container_status().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].revision, revision_before,
+            "a legacy renewal leaves no record change"
+        );
+    });
+
+    let announced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&announced);
+    let mut announce = move |line: &str| sink.lock().unwrap().push(line.to_owned());
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_announced(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+        &mut announce,
+    )
+    .unwrap();
+
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "legacy", false)],
+        "the older consumer's stack is torn down with its volumes kept"
+    );
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+    let lines = announced.lock().unwrap();
+    assert!(
+        lines[0].contains("older than this release can renew this lease without Barge seeing it"),
+        "{}",
+        lines[0]
+    );
 }
