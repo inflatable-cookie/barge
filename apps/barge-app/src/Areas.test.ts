@@ -1119,6 +1119,46 @@ describe("Work", () => {
     expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);
   });
 
+  it("does not open a release confirmation after its detail closes", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-stranded",
+      profile: "colima",
+      project: "stranded-app",
+      owner: "/home/kit/dev/stranded",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "unknown",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    let listed!: (value: ContainerReleasePreview) => void;
+    vi.mocked(api.containerReleasePreview).mockReturnValueOnce(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    render(App, { props: { api, initialView: "work" } });
+    const { dialog } = await openDetail(/^Details for stranded-app/);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    await closeDetail(dialog);
+    const reopened = await openDetail(/^Details for stranded-app/);
+    listed({
+      id: "ctr-stranded",
+      project: "stranded-app",
+      profile: "colima",
+      owner: "/home/kit/dev/stranded",
+      reason: "unknown",
+      containers: [],
+      containers_unavailable: null,
+    });
+    await within(reopened.dialog).findByRole("button", { name: "Release…" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(api.releaseContainer).not.toHaveBeenCalled();
+  });
+
   it("shows a failed stack listing before the operator confirms the undetermined release", async () => {
     const work = sampleWork();
     work.containers.push({

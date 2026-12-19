@@ -430,6 +430,9 @@ fn has_ended_lease_on_profile(statuses: &[ContainerLeaseStatus], profile: &str) 
 }
 
 fn is_actionable_ended_lease(lease: &ContainerLeaseStatus) -> bool {
+    if lease.held {
+        return false;
+    }
     let Some(ending) = lease.ended else {
         return false;
     };
@@ -616,7 +619,20 @@ fn reclaim_ended_lease(
 ) {
     match runtime.teardown_project(&lease.profile, &lease.project, ending.remove_volumes) {
         Ok(outcome) if outcome.is_ok() => {
-            if let Err(error) = barge.container_return(&lease.id) {
+            if let Err(error) = barge.container_return_if(&lease.id, |current| match current {
+                None => Ok(()),
+                Some(current)
+                    if current.revision == lease.revision
+                        && !current.held
+                        && current.ended == lease.ended
+                        && current.liveness == lease.liveness =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(barge::Error::refused(
+                    "lease was renewed or held during sweep",
+                )),
+            }) {
                 report.retained_failures.push(SweepFailure {
                     lease_id: lease.id.clone(),
                     profile: lease.profile.clone(),

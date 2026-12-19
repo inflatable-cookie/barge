@@ -56,6 +56,7 @@
   let listingStack = $state.raw<string | null>(null);
   const feedback = new SvelteMap<string, Feedback>();
   const selection = itemSelection<RecordItem>();
+  let detailGeneration = 0;
 
   const work = observation<Observation>(async (previous) => {
     const next = await api.workStatus();
@@ -299,6 +300,7 @@
       return;
     }
     listingStack = lease.id;
+    const generation = detailGeneration;
     releasePreview = null;
     let next: ReleaseStack;
     try {
@@ -310,8 +312,11 @@
     } catch (error) {
       next = { id: lease.id, preview: null, error: describeError(error) };
     }
-    releasePreview = next;
     listingStack = null;
+    if (generation !== detailGeneration || selection.item?.kind !== "container" || selection.item.value.id !== lease.id) {
+      return;
+    }
+    releasePreview = next;
     confirm = { kind: "release_undetermined", lease };
   }
 
@@ -556,7 +561,10 @@
     ? selected.value.profile
     : selected?.value.machine}
   open={selected !== null}
-  onClose={() => void selection.close()}
+  onClose={() => {
+    detailGeneration += 1;
+    void selection.close();
+  }}
 >
   {#if selected}
     {@const key = itemKey(selected)}

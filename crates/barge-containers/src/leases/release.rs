@@ -7,7 +7,7 @@ use super::{
 use crate::colima::Colima;
 use crate::compose::{Compose, ComposeSpec, PsScope};
 use crate::Nerdctl;
-use barge::container::{ContainerLeaseStatus, ContainerLiveness};
+use barge::container::{ContainerEndReason, ContainerLeaseStatus, ContainerLiveness};
 use barge::{Barge, Error};
 use std::path::Path;
 use std::time::Duration;
@@ -167,8 +167,8 @@ pub struct ReleaseOptions {
 /// following its recorded `remove_volumes` policy, and return the reservation
 /// only when teardown completes cleanly.
 ///
-/// Active leases, stopped profiles, and failed teardowns all keep the
-/// reservation intact so capacity is never reassigned while containers remain.
+/// A live owner with a released hold can return an empty stack without teardown.
+/// Held leases, stopped profiles, and failed teardowns keep their reservation.
 pub fn release_container_with_runtime(
     account: &Barge,
     runtime: &dyn LeaseRuntime,
@@ -253,11 +253,22 @@ pub fn release_container_announced(
             lease.profile
         )));
     }
+    if lease.liveness == ContainerLiveness::Live && profile_running {
+        match stack_containers(runtime, &lease.profile, &lease.project) {
+            StackContainers::Listed(names) if names.is_empty() => {},
+            StackContainers::Listed(names) => return Err(Error::refused(format!(
+                "Cannot release container lease {id}: its stack has containers: {}. Stop the stack using the consumer that started it, then retry.", names.join(", ")
+            ))),
+            StackContainers::Unavailable(reason) => return Err(Error::refused(format!(
+                "Cannot release container lease {id}: could not list its containers: {reason}"
+            ))),
+        }
+    }
     if lease.liveness == ContainerLiveness::Undetermined {
         let stack = stack_containers(runtime, &lease.profile, &lease.project);
         announce(&undetermined_notice(account, id, &lease, &stack));
     }
-    if profile_running {
+    if profile_running && lease.liveness != ContainerLiveness::Live {
         teardown_for_release(runtime, &lease, remove_volumes)?;
     }
 
@@ -266,8 +277,13 @@ pub fn release_container_announced(
     let observed = found.revision;
     account.container_return_if(id, |current| match current {
         None => Ok(()),
-        Some(lease) if lease.revision != observed => Err(renewed_during_release(id)),
-        Some(lease) => release_policy(account, id, lease, options).map(|_| ()),
+        Some(current) if current.revision != observed => Err(renewed_during_release(id)),
+        Some(current) if current.liveness != lease.liveness || current.ended != lease.ended => {
+            Err(Error::refused(format!(
+                "Container lease {id} changed during release, so its reservation was kept"
+            )))
+        }
+        Some(current) => release_policy(account, id, current, options).map(|_| ()),
     })
 }
 
@@ -365,9 +381,9 @@ fn current_lease(
 }
 
 /// Whether an explicit release of `lease` may proceed, and whether its volumes
-/// go with the teardown. A live owner is refused whatever its ending and
-/// whatever the flag says. A held lease is never released. An undetermined
-/// owner needs the flag and keeps its volumes. An ended owner follows its
+/// go with the teardown. A live owner requires a released-hold ending and a
+/// separate empty-stack check under the profile lock. A held lease is never
+/// released. An undetermined owner needs the flag and keeps its volumes. An ended owner follows its
 /// recorded `remove_volumes` policy.
 fn release_policy(
     account: &Barge,
@@ -375,9 +391,6 @@ fn release_policy(
     lease: &ContainerLeaseStatus,
     options: ReleaseOptions,
 ) -> barge::Result<bool> {
-    if lease.liveness == ContainerLiveness::Live {
-        return Err(live_refusal(account, id, lease));
-    }
     if lease.held {
         return Err(Error::refused(format!(
             "Cannot release container lease {id}: a run holds it. Release the hold first."
@@ -396,7 +409,13 @@ fn release_policy(
                 "Cannot release container lease {id}: its owner has no recorded ending."
             ))),
         },
-        // Refused above; listed so the match covers every liveness.
+        ContainerLiveness::Live
+            if lease
+                .ended
+                .is_some_and(|ending| ending.reason == ContainerEndReason::HoldReleased) =>
+        {
+            Ok(false)
+        }
         ContainerLiveness::Live => Err(live_refusal(account, id, lease)),
     }
 }
@@ -404,7 +423,7 @@ fn release_policy(
 /// The refusal for a lease whose owner Barge knows is live.
 fn live_refusal(account: &Barge, id: &str, lease: &ContainerLeaseStatus) -> Error {
     Error::refused(format!(
-        "Cannot release container lease {id}: its owner {} is live and its stack is still running. Stop the consumer first.",
+        "Cannot release container lease {id}: its owner {} is live. Stop the consumer first.",
         describe_container_owner(account, &lease.owner)
     ))
 }

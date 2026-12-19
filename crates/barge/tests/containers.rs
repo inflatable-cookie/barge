@@ -227,10 +227,31 @@ fn repeats_promote_held_leases_but_never_demote_persistent_ones() {
     let temporary = lease(barge, &held_request);
     assert_eq!(temporary.id(), id);
     assert!(temporary.is_held());
+    assert!(barge.container_status().unwrap()[0].held);
     drop(temporary);
+    assert!(!barge.container_status().unwrap()[0].held);
     assert!(barge.container_status().unwrap()[0].ended.is_none());
     assert_eq!(lease(barge, &request("repeat", &fixture.home)).id(), id);
     assert!(barge.container_status().unwrap()[0].ended.is_none());
+}
+
+#[test]
+fn persistent_hold_status_is_read_only_and_conservative() {
+    let fixture = Fixture::new();
+    let barge = &fixture.barge;
+    declare(barge, &[("effigy", 1)]);
+    let persistent = lease(barge, &request("persistent", &fixture.home));
+    let lock = barge
+        .state_dir()
+        .join("container-leases")
+        .join(format!("{}.lock", persistent.id()));
+    assert!(!lock.exists());
+    assert!(!barge.container_status().unwrap()[0].held);
+    assert!(!lock.exists());
+    fs::create_dir(&lock).unwrap();
+    assert!(barge.container_status().unwrap()[0].held);
+    fs::remove_dir(&lock).unwrap();
+    barge.container_return(persistent.id()).unwrap();
 }
 
 #[test]
@@ -251,6 +272,7 @@ fn a_missing_hold_file_leaves_the_lease_reserved() {
     )
     .unwrap();
     assert!(barge.container_status().unwrap()[0].ended.is_none());
+    assert!(barge.container_status().unwrap()[0].held);
     let repeated = lease(barge, &requested);
     assert_eq!(repeated.id(), held.id());
     assert!(repeated.is_held());

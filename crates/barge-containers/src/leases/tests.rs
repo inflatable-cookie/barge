@@ -294,7 +294,8 @@ fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let release = || release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id);
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
-    // Releasing the hold alone leaves a live owner, which is never released.
+    // A live owner's remaining stack prevents release.
+    runtime.set_stack("dev", "project", &["project-app"]);
     drop(lease);
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
     // The owner's checkout is gone, so its ending is established.
@@ -1633,7 +1634,7 @@ fn live_owner_is_refused_even_when_undetermined_release_is_confirmed() {
 }
 
 #[test]
-fn live_owner_with_a_released_hold_is_refused_on_every_release_path() {
+fn live_owner_with_a_released_hold_refuses_existing_containers_then_returns_empty_stack() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
     let mut reserved = reserve(&fixture, "released", "dev", "returning", true);
@@ -1649,22 +1650,146 @@ fn live_owner_with_a_released_hold_is_refused_on_every_release_path() {
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack("dev", "returning", &["stopped-container"]);
     let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
         .unwrap_err();
-    assert_eq!(refusal.kind(), ErrorKind::Refused);
-    assert!(refusal.to_string().contains("is live"), "{refusal}");
-    let refusal = release_container_with_runtime_options(
+    assert!(refusal.to_string().contains("stopped-container"));
+    runtime.set_stack_unavailable("dev", "returning", "listing failed");
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert!(refusal.to_string().contains("listing failed"));
+    runtime.set_stack("dev", "returning", &[]);
+    release_container_with_runtime_options(
         &fixture.barge,
         &runtime,
         &lock_dir,
         &reserved.id,
         confirmed(),
     )
-    .unwrap_err();
-    assert_eq!(refusal.kind(), ErrorKind::Refused);
-    assert!(refusal.to_string().contains("is live"), "{refusal}");
+    .unwrap();
     assert!(runtime.teardown_calls().is_empty());
-    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn renewed_lease_during_sweep_is_not_returned() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 1)]);
+    let reserved = reserve(&fixture, "owner", "dev", "stack", false);
+    let request = worker_request("dev", "stack", &reserved.checkout, true);
+    fs::remove_dir(&reserved.checkout).unwrap();
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let account = fixture.barge.clone();
+    let checkout = reserved.checkout.clone();
+    let held = Arc::new(Mutex::new(None));
+    let held_copy = Arc::clone(&held);
+    runtime.set_on_teardown(move || {
+        fs::create_dir(&checkout).unwrap();
+        let ContainerLeaseOutcome::Leased(lease) = account.container_lease(&request).unwrap()
+        else {
+            panic!("expected lease")
+        };
+        *held_copy.lock().unwrap() = Some(lease);
+    });
+    let report =
+        sweep_profile_leases(Some(&fixture.barge), &runtime, "dev", &SweepOptions::new()).unwrap();
+    assert!(report.returned_leases.is_empty());
+    assert!(fixture.barge.container_status().unwrap()[0].held);
+}
+
+#[test]
+fn hold_taken_during_teardown_keeps_reservation() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 1)]);
+    let reserved = reserve(&fixture, "owner", "dev", "stack", false);
+    let request = worker_request("dev", "stack", &reserved.checkout, true);
+    strand(&reserved);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let account = fixture.barge.clone();
+    let held = Arc::new(Mutex::new(None));
+    let held_copy = Arc::clone(&held);
+    runtime.set_on_teardown(move || {
+        let ContainerLeaseOutcome::Leased(lease) = account.container_lease(&request).unwrap()
+        else {
+            panic!("expected lease")
+        };
+        *held_copy.lock().unwrap() = Some(lease);
+    });
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    assert!(release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed()
+    )
+    .is_err());
+    assert!(fixture.barge.container_status().unwrap()[0].held);
+}
+
+#[test]
+fn live_released_hold_requires_running_profile_or_absence() {
+    for missing in [false, true] {
+        let fixture = BargeFixture::new();
+        fixture.declare_profiles(&[("dev", 1)]);
+        let mut reserved = reserve(&fixture, "owner", "dev", "stack", true);
+        drop(reserved.handle.take());
+        let runtime = FakeLeaseRuntime::new(&[]);
+        if missing {
+            runtime.set_absent_profile("dev");
+        }
+        let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+        let result =
+            release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id);
+        if missing {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.unwrap_err().to_string().contains("not running"));
+        }
+        assert!(runtime.teardown_calls().is_empty());
+    }
+}
+
+#[test]
+fn never_held_persistent_lease_can_be_released() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 1)]);
+    let reserved = reserve(&fixture, "owner", "dev", "stack", false);
+    fs::remove_dir(&reserved.checkout).unwrap();
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn persistent_temporary_hold_blocks_release_and_sweep() {
+    for undetermined in [false, true] {
+        let fixture = BargeFixture::new();
+        fixture.declare_profiles(&[("dev", 1)]);
+        let reserved = reserve(&fixture, "owner", "dev", "held-stack", false);
+        let request = worker_request("dev", "held-stack", &reserved.checkout, true);
+        let held = leased(&fixture, &request);
+        if undetermined {
+            strand(&reserved);
+        } else {
+            fs::remove_dir(&reserved.checkout).unwrap();
+        }
+        let runtime = FakeLeaseRuntime::new(&["dev"]);
+        let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+        let result = release_container_with_runtime_options(
+            &fixture.barge,
+            &runtime,
+            &lock_dir,
+            &reserved.id,
+            confirmed(),
+        );
+        assert!(result.is_err());
+        sweep_profile_leases(Some(&fixture.barge), &runtime, "dev", &SweepOptions::new()).unwrap();
+        assert!(runtime.teardown_calls().is_empty());
+        assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+        drop(held);
+    }
 }
 
 #[test]
