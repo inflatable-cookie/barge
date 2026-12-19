@@ -45,12 +45,15 @@
     | { kind: "working"; action: Action }
     | { kind: "success" | "error"; message: string };
   let confirm = $state.raw<Confirmation | null>(null);
-  // The stack an undetermined release would tear down, fetched as its dialog opens.
-  let releasePreview = $state.raw<{
+  // The stack an undetermined release would tear down. The confirmation opens
+  // only once this has settled, so the operator sees the listing before they confirm.
+  type ReleaseStack = {
     id: string;
     preview: ContainerReleasePreview | null;
     error: string | null;
-  } | null>(null);
+  };
+  let releasePreview = $state.raw<ReleaseStack | null>(null);
+  let listingStack = $state.raw<string | null>(null);
   const feedback = new SvelteMap<string, Feedback>();
   const selection = itemSelection<RecordItem>();
 
@@ -260,6 +263,7 @@
             ? item.liveness === "undetermined" && !item.held
             : item.ended !== null &&
               !item.held &&
+              item.liveness !== "live" &&
               item.remove_volumes === lease.remove_volumes),
       )
     );
@@ -291,18 +295,24 @@
   }
 
   async function openUndeterminedRelease(lease: ContainerLeaseView) {
-    confirm = { kind: "release_undetermined", lease };
-    releasePreview = { id: lease.id, preview: null, error: null };
-    try {
-      const preview = await api.containerReleasePreview(lease.id);
-      if (releasePreview?.id === lease.id) {
-        releasePreview = { id: lease.id, preview, error: null };
-      }
-    } catch (error) {
-      if (releasePreview?.id === lease.id) {
-        releasePreview = { id: lease.id, preview: null, error: describeError(error) };
-      }
+    if (listingStack !== null) {
+      return;
     }
+    listingStack = lease.id;
+    releasePreview = null;
+    let next: ReleaseStack;
+    try {
+      next = {
+        id: lease.id,
+        preview: await api.containerReleasePreview(lease.id),
+        error: null,
+      };
+    } catch (error) {
+      next = { id: lease.id, preview: null, error: describeError(error) };
+    }
+    releasePreview = next;
+    listingStack = null;
+    confirm = { kind: "release_undetermined", lease };
   }
 
   function undeterminedStackNote(lease: ContainerLeaseView): string {
@@ -312,7 +322,7 @@
     }
     const preview = current?.preview;
     if (!preview) {
-      return "Checking its stack…";
+      return "Barge did not return the stack's containers.";
     }
     if (preview.containers_unavailable !== null) {
       return `Barge could not list its containers: ${preview.containers_unavailable}.`;
@@ -678,16 +688,21 @@
               className="destructive"
               variant="ghost"
               tone="danger"
-              disabled={busy}
+              disabled={busy || listingStack !== null}
               onClick={() => openUndeterminedRelease(lease)}
             >
-              Release…
+              {listingStack === lease.id ? "Checking stack…" : "Release…"}
             </Button>
           </div>
         {/if}
       {:else if !lease.ended}
         <p class="muted">
           Stop the owning stack before releasing this reservation.
+        </p>
+      {:else if lease.liveness === "live"}
+        <p class="muted">
+          Its owner is still running. Stop the owning stack before releasing
+          this reservation.
         </p>
       {:else if lease.held}
         <p class="muted">A run holds this reservation. Release the hold first.</p>

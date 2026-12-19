@@ -365,19 +365,18 @@ fn current_lease(
 }
 
 /// Whether an explicit release of `lease` may proceed, and whether its volumes
-/// go with the teardown. A held lease is never released. A live owner is
-/// released only by its own ending, never as an undetermined owner, and an
-/// undetermined owner keeps its volumes.
+/// go with the teardown. A live owner is refused whatever its ending and
+/// whatever the flag says. A held lease is never released. An undetermined
+/// owner needs the flag and keeps its volumes. An ended owner follows its
+/// recorded `remove_volumes` policy.
 fn release_policy(
     account: &Barge,
     id: &str,
     lease: &ContainerLeaseStatus,
     options: ReleaseOptions,
 ) -> barge::Result<bool> {
-    if lease.liveness == ContainerLiveness::Live && lease.ended.is_none() {
-        return Err(Error::refused(format!(
-            "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
-        )));
+    if lease.liveness == ContainerLiveness::Live {
+        return Err(live_refusal(account, id, lease));
     }
     if lease.held {
         return Err(Error::refused(format!(
@@ -391,17 +390,23 @@ fn release_policy(
             }
             Ok(false)
         }
-        ContainerLiveness::Live if options.release_undetermined => Err(Error::refused(format!(
-            "Cannot release container lease {id} as undetermined: its owner {} is live. Only an undetermined owner is released this way.",
-            describe_container_owner(account, &lease.owner)
-        ))),
-        ContainerLiveness::Live | ContainerLiveness::Ended => match lease.ended {
+        ContainerLiveness::Ended => match lease.ended {
             Some(ending) => Ok(ending.remove_volumes),
             None => Err(Error::refused(format!(
                 "Cannot release container lease {id}: its owner has no recorded ending."
             ))),
         },
+        // Refused above; listed so the match covers every liveness.
+        ContainerLiveness::Live => Err(live_refusal(account, id, lease)),
     }
+}
+
+/// The refusal for a lease whose owner Barge knows is live.
+fn live_refusal(account: &Barge, id: &str, lease: &ContainerLeaseStatus) -> Error {
+    Error::refused(format!(
+        "Cannot release container lease {id}: its owner {} is live and its stack is still running. Stop the consumer first.",
+        describe_container_owner(account, &lease.owner)
+    ))
 }
 
 /// The containers a stack holds, as far as the runtime can list them.

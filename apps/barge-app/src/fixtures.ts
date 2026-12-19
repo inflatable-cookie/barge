@@ -425,7 +425,7 @@ const workPopulated: WorkSnapshot = {
       class: "worker",
       ended: "hold_released",
       remove_volumes: false,
-      liveness: "live",
+      liveness: "ended",
       undetermined_reason: null,
       held: false,
     },

@@ -126,7 +126,8 @@ mod tests {
     use std::sync::Arc;
 
     use barge::container::{
-        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerLiveness,
+        ContainerOwner,
     };
     use barge::{testing::TempDir, Barge, FakeOs, ManualClock};
     use barge_machine::{Machine, Registry, SERVICE_LIST_SCHEMA, SERVICE_STATUS_SCHEMA};
@@ -474,10 +475,18 @@ mod tests {
         assert!(runtime_ok.calls.lock().unwrap().is_empty());
         assert_eq!(account.container_status().unwrap().len(), 1);
 
-        // Drop the hold: lease is now ended (HoldReleased, remove_volumes = false),
-        // representing a worker that lost its hold while its stack may still be running.
+        // Drop the hold. Its owner is still live, so the lease cannot be released
+        // yet: a released hold alone never releases a live owner. Once the owner's
+        // checkout is gone the lease ends, and its recorded policy governs teardown.
         drop(lease);
         assert!(account.container_status().unwrap()[0].ended.is_some());
+        std::fs::remove_dir_all(&checkout).unwrap();
+        let ended = account.container_status().unwrap().remove(0);
+        assert_eq!(ended.liveness, ContainerLiveness::Ended);
+        let remove_volumes = ended
+            .ended
+            .expect("ended lease records its ending")
+            .remove_volumes;
 
         // 2. Stopped profile refuses release and retains the reservation.
         let runtime_stopped = FakeRuntime {
@@ -507,7 +516,7 @@ mod tests {
         assert!(partial_err.message().contains("container still running"));
         assert_eq!(
             *runtime_partial.calls.lock().unwrap(),
-            vec![("colima".into(), "effigy".into(), false)]
+            vec![("colima".into(), "effigy".into(), remove_volumes)]
         );
         assert_eq!(account.container_status().unwrap().len(), 1);
 
@@ -522,11 +531,11 @@ mod tests {
         assert!(err.message().contains("nerdctl timed out"));
         assert_eq!(account.container_status().unwrap().len(), 1);
 
-        // 5. Clean teardown removes the stack with remove_volumes = false and returns the lease.
+        // 5. Clean teardown removes the stack under the recorded policy and returns the lease.
         release_container_with_runtime(&account, &runtime_ok, &lock_dir, &lease_id).unwrap();
         assert_eq!(
             *runtime_ok.calls.lock().unwrap(),
-            vec![("colima".into(), "effigy".into(), false)]
+            vec![("colima".into(), "effigy".into(), remove_volumes)]
         );
         assert!(account.container_status().unwrap().is_empty());
 
@@ -629,7 +638,7 @@ mod tests {
         let request = ContainerLeaseRequest {
             profile: "colima".into(),
             project: "effigy".into(),
-            owner: ContainerOwner::Checkout(checkout),
+            owner: ContainerOwner::Checkout(checkout.clone()),
             class: ContainerClass::Worker,
             hold: true,
             wait: None,
@@ -638,12 +647,15 @@ mod tests {
         // Case A: Release holds the per-profile sweep lock during teardown while
         // the returning consumer tries to renew concurrently. Renewal must wait
         // until teardown finishes and never run while teardown is in progress.
+        // A released hold over a live checkout is never released, so the owner's
+        // checkout is gone first and its lease has ended.
         let ContainerLeaseOutcome::Leased(initial) = account.container_lease(&request).unwrap()
         else {
             panic!("expected initial lease");
         };
         let old_id = initial.id().to_owned();
         drop(initial);
+        std::fs::remove_dir_all(&checkout).unwrap();
 
         let in_teardown = Arc::new(Barrier::new(2));
         let allow_finish = Arc::new(Barrier::new(2));
@@ -670,6 +682,8 @@ mod tests {
         // Wait until release is inside teardown_project holding the sweep lock.
         in_teardown.wait();
 
+        // A renewal during teardown meets the ended lease. It is refused at once,
+        // and it does not run beside the teardown.
         let renew_state = state.clone();
         let renew_lock_dir = lock_dir.clone();
         let renew_req = request.clone();
@@ -700,23 +714,45 @@ mod tests {
             }
             let opts = LeaseAcquireOptions::new(Duration::ZERO, Duration::ZERO)
                 .with_lock_dir(renew_lock_dir);
-            let outcome =
-                acquire_container_lease(Some(&acc), &IdleRuntime, &renew_req, &opts).unwrap();
-            renew_events.lock().unwrap().push("renew_acquired");
+            let outcome = acquire_container_lease(Some(&acc), &IdleRuntime, &renew_req, &opts);
+            renew_events.lock().unwrap().push(if outcome.is_err() {
+                "renew_refused"
+            } else {
+                "renew_acquired"
+            });
             outcome
         });
+        let refusal = match renew_thread.join().unwrap() {
+            Ok(_) => panic!("a renewal during teardown is refused"),
+            Err(error) => error,
+        };
+        assert!(refusal.to_string().contains("ended"), "{refusal}");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["teardown_start", "renew_refused"]
+        );
 
         // Let release finish teardown and drop the sweep lock.
         allow_finish.wait();
         release_thread.join().unwrap().unwrap();
-        let LeaseAcquireOutcome::Leased(renewed_lease) = renew_thread.join().unwrap() else {
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["teardown_start", "renew_refused", "teardown_end"]
+        );
+
+        // The owner's checkout returns and renews after the release: a fresh lease.
+        std::fs::create_dir_all(&checkout).unwrap();
+        let after_runtime = CountingRuntime {
+            teardowns: Mutex::new(0),
+        };
+        let opts = LeaseAcquireOptions::new(Duration::ZERO, Duration::ZERO)
+            .with_lock_dir(lock_dir.clone());
+        let LeaseAcquireOutcome::Leased(renewed_lease) =
+            acquire_container_lease(Some(&account), &after_runtime, &request, &opts).unwrap()
+        else {
             panic!("expected fresh lease after release");
         };
         assert_ne!(renewed_lease.id(), old_id);
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec!["teardown_start", "teardown_end", "renew_acquired"]
-        );
         drop(renewed_lease);
 
         // Case B: Consumer reacquires the HoldReleased lease first; a later

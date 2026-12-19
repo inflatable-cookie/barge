@@ -294,7 +294,14 @@ fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let release = || release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id);
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    // Releasing the hold alone leaves a live owner, which is never released.
     drop(lease);
+    assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    // The owner's checkout is gone, so its ending is established.
+    fs::remove_dir_all(&checkout).unwrap();
+    let ended = fixture.barge.container_status().unwrap().remove(0);
+    assert_eq!(ended.liveness, ContainerLiveness::Ended);
+    let ending = ended.ended.expect("an ended owner records its ending");
     runtime.set_teardown_result("dev", "project", Err("teardown failed".into()));
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
     assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
@@ -303,7 +310,11 @@ fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
     assert!(fixture.barge.container_status().unwrap().is_empty());
     assert_eq!(release().unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(runtime.teardown_calls().len(), 2);
-    assert!(!runtime.teardown_calls()[1].remove_volumes);
+    assert_eq!(
+        runtime.teardown_calls()[1].remove_volumes,
+        ending.remove_volumes,
+        "teardown follows the recorded ending's volume policy"
+    );
     assert_eq!(
         release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, "../bad")
             .unwrap_err()
@@ -1622,7 +1633,7 @@ fn live_owner_is_refused_even_when_undetermined_release_is_confirmed() {
 }
 
 #[test]
-fn live_owner_with_a_released_hold_keeps_normal_release_but_not_the_undetermined_one() {
+fn live_owner_with_a_released_hold_is_refused_on_every_release_path() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
     let mut reserved = reserve(&fixture, "released", "dev", "returning", true);
@@ -1638,6 +1649,10 @@ fn live_owner_with_a_released_hold_keeps_normal_release_but_not_the_undetermined
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("is live"), "{refusal}");
     let refusal = release_container_with_runtime_options(
         &fixture.barge,
         &runtime,
@@ -1649,13 +1664,7 @@ fn live_owner_with_a_released_hold_keeps_normal_release_but_not_the_undetermined
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     assert!(refusal.to_string().contains("is live"), "{refusal}");
     assert!(runtime.teardown_calls().is_empty());
-
-    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
-    assert_eq!(
-        runtime.teardown_calls(),
-        vec![teardown("dev", "returning", false)]
-    );
-    assert!(fixture.barge.container_status().unwrap().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
 }
 
 #[test]
@@ -2055,34 +2064,65 @@ fn undetermined_preview_names_owner_reason_and_stack_and_refuses_other_owners() 
     );
 }
 
-/// The base library renews a persistent lease by returning the same ID and
-/// writing nothing, so a consumer on it leaves no trace this release can read.
-/// The hook below is that renewal. The release still tears down the stack and
-/// returns the reservation, volumes kept. This test pins that documented limit.
+/// The base library's repeat for a persistent request, run the way an older
+/// consumer runs it: the owner and ending checks, then the same lease ID
+/// returned with nothing written. The revision-aware library does not run this.
+fn legacy_renew(account: &Barge, request: &ContainerLeaseRequest) -> Result<String, String> {
+    let lease = account
+        .container_status()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|entry| entry.profile == request.profile && entry.project == request.project)
+        .ok_or_else(|| "no reservation".to_owned())?;
+    if lease.owner != request.owner {
+        return Err(format!("reserved by lease {}", lease.id));
+    }
+    if lease.ended.is_some() {
+        return Err(format!(
+            "lease {} has ended and needs to be returned",
+            lease.id
+        ));
+    }
+    Ok(lease.id)
+}
+
+/// A consumer on a Barge that predates renewal tracking renews during an
+/// undetermined release. The renewal succeeds and writes nothing, so the release
+/// still removes the reservation and tears down the stack with volumes kept.
+/// This test pins that documented limit.
 #[test]
 fn older_consumer_renewal_during_undetermined_release_is_unseen_and_its_reservation_is_lost() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
     let reserved = reserve(&fixture, "legacy", "dev", "legacy", false);
+    let old_request = worker_request("dev", "legacy", &reserved.checkout, false);
     strand(&reserved);
-    let revision_before = fixture.barge.container_status().unwrap()[0].revision;
 
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let state_dir = fixture.state_dir.clone();
+    let lease_id = reserved.id.clone();
+    let renewal = Arc::new(Mutex::new(None::<Result<String, String>>));
+    let recorded = Arc::clone(&renewal);
     runtime.set_on_teardown(move || {
-        // The older consumer renews: it writes nothing, so the record is untouched.
-        let observer = Barge::open_with(
+        let older = Barge::open_with(
             &state_dir,
             Arc::new(FakeOs::new()),
             Arc::new(ManualClock::new(1_700_000_000_000)),
         )
         .expect("reopen account");
-        let seen = observer.container_status().unwrap();
-        assert_eq!(seen.len(), 1);
+        let revision_before = older.container_status().unwrap()[0].revision;
+        let result = legacy_renew(&older, &old_request);
         assert_eq!(
-            seen[0].revision, revision_before,
-            "a legacy renewal leaves no record change"
+            result,
+            Ok(lease_id),
+            "the older consumer's renewal succeeds"
         );
+        assert_eq!(
+            older.container_status().unwrap()[0].revision,
+            revision_before,
+            "and the older library writes nothing"
+        );
+        *recorded.lock().unwrap() = Some(result);
     });
 
     let announced = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2100,11 +2140,19 @@ fn older_consumer_renewal_during_undetermined_release_is_unseen_and_its_reservat
     .unwrap();
 
     assert_eq!(
+        *renewal.lock().unwrap(),
+        Some(Ok(reserved.id.clone())),
+        "the older renewal ran during teardown"
+    );
+    assert_eq!(
         runtime.teardown_calls(),
         vec![teardown("dev", "legacy", false)],
         "the older consumer's stack is torn down with its volumes kept"
     );
-    assert!(fixture.barge.container_status().unwrap().is_empty());
+    assert!(
+        fixture.barge.container_status().unwrap().is_empty(),
+        "the older consumer's reservation is lost"
+    );
     let lines = announced.lock().unwrap();
     assert!(
         lines[0].contains("older than this release can renew this lease without Barge seeing it"),

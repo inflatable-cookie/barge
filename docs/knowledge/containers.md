@@ -135,7 +135,8 @@ reservation.
 
 Release refuses in these cases and keeps the reservation:
 
-- the owner is live and the stack still runs;
+- the owner is live and its stack still runs, whatever the lease's ending,
+  including a released hold (the flag does not change this);
 - the owner renewed the lease after the release read it, including during
   teardown, whatever its liveness;
 - a run holds the lease, whatever its owner state;

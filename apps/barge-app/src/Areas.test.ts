@@ -4,6 +4,7 @@ import App from "./App.svelte";
 import type {
   AppApi,
   CleanupPreview,
+  ContainerReleasePreview,
   DoctorStatus,
   MachineView,
   NetworkSnapshot,
@@ -840,7 +841,7 @@ function sampleWork(remaining = 30 * 60_000): WorkSnapshot {
         class: "worker",
         ended: "hold_released",
         remove_volumes: true,
-        liveness: "live",
+        liveness: "ended",
         undetermined_reason: null,
         held: false,
       },
@@ -980,6 +981,104 @@ describe("Work", () => {
     await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
     expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
     expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);
+  });
+
+  it("does not offer the undetermined release until its stack is listed, then names the containers", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-stranded",
+      profile: "colima",
+      project: "stranded-app",
+      owner: "/home/kit/dev/stranded",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "the checkout's parent folder is missing",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    let listed!: (value: ContainerReleasePreview) => void;
+    vi.mocked(api.containerReleasePreview).mockReturnValueOnce(
+      new Promise((resolve) => {
+        listed = resolve;
+      }),
+    );
+    render(App, { props: { api, initialView: "work" } });
+    const { dialog } = await openDetail(/^Details for stranded-app/);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+
+    expect(within(dialog).getByRole("button", { name: "Checking stack…" })).toBeDisabled();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(api.releaseContainer).not.toHaveBeenCalled();
+
+    listed({
+      id: "ctr-stranded",
+      project: "stranded-app",
+      profile: "colima",
+      owner: "/home/kit/dev/stranded",
+      reason: "the checkout's parent folder is missing",
+      containers: ["stranded-app-web-1", "stranded-app-db-1"],
+      containers_unavailable: null,
+    });
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent(
+      "Its stack has 2 containers: stranded-app-web-1, stranded-app-db-1.",
+    );
+    expect(api.releaseContainer).not.toHaveBeenCalled();
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
+    expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);
+  });
+
+  it("shows a failed stack listing before the operator confirms the undetermined release", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-stranded",
+      profile: "colima",
+      project: "stranded-app",
+      owner: "/home/kit/dev/stranded",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "the checkout's parent folder is missing",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    vi.mocked(api.containerReleasePreview).mockRejectedValueOnce("engine busy");
+    render(App, { props: { api, initialView: "work" } });
+    const { dialog } = await openDetail(/^Details for stranded-app/);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("Barge could not check the stack: engine busy.");
+    expect(within(confirmation).getByRole("button", { name: "Release" })).toBeEnabled();
+  });
+
+  it("offers no release for an owner that is still running, even after its hold is released", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-running",
+      profile: "colima",
+      project: "running-app",
+      owner: "/home/kit/dev/running",
+      class: "worker",
+      ended: "hold_released",
+      remove_volumes: false,
+      liveness: "live",
+      undetermined_reason: null,
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    render(App, { props: { api, initialView: "work" } });
+    const history = await screen.findByText(/^History · \d+$/);
+    const disclosure = history.closest("details");
+    if (disclosure) {
+      disclosure.open = true;
+    }
+    const { dialog } = await openDetail(/^Details for running-app/);
+    expect(within(dialog).queryByRole("button", { name: "Release…" })).not.toBeInTheDocument();
+    expect(within(dialog).getByText(/Its owner is still running/)).toBeInTheDocument();
   });
 
   it("keeps release in ended history and names the effect on volumes before and after the action", async () => {
