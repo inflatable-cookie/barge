@@ -251,7 +251,9 @@
           item.id === lease.id &&
           (lease.liveness === "undetermined"
             ? item.liveness === "undetermined" && !item.held
-            : item.ended !== null && item.remove_volumes === lease.remove_volumes),
+            : item.ended !== null &&
+              !item.held &&
+              item.remove_volumes === lease.remove_volumes),
       )
     );
   }
@@ -645,6 +647,8 @@
         <p class="muted">
           Stop the owning stack before releasing this reservation.
         </p>
+      {:else if lease.held}
+        <p class="muted">A run holds this reservation. Release the hold first.</p>
       {:else if releaseAvailable(lease)}
         <div class="detail-controls">
           <Button

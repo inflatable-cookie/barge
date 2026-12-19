@@ -295,26 +295,59 @@ impl Barge {
             return Ok(Vec::new());
         }
         let _lock = self.core.state.read_lock()?;
-        let status = records::all(state)?
+        Ok(records::all(state)?
             .into_iter()
-            .map(|record| {
-                let (liveness, undetermined_reason) = owner_liveness(self, &record);
-                let ended = ending(self, &record, liveness);
-                let held = record.hold && record.is_held(state).unwrap_or(true);
-                ContainerLeaseStatus {
-                    id: record.id,
-                    profile: record.profile,
-                    project: record.project,
-                    owner: record.owner,
-                    class: record.class,
-                    ended,
-                    liveness,
-                    undetermined_reason,
-                    held,
-                }
-            })
-            .collect();
-        Ok(status)
+            .map(|record| self.lease_status(record))
+            .collect())
+    }
+
+    /// Return reservation `id` only if `check` accepts its current status.
+    ///
+    /// The check and the removal run under the account lock, which every
+    /// renewal and hold acquisition also takes. A renewal or hold that lands
+    /// first is seen by the check. One that waits finds no reservation and
+    /// starts a new one. `check` receives `None` when the reservation is
+    /// already gone. It must not call back into this account, or it deadlocks.
+    pub fn container_return_if(
+        &self,
+        id: &str,
+        check: impl FnOnce(Option<&ContainerLeaseStatus>) -> Result<()>,
+    ) -> Result<()> {
+        self.core.ensure_writable()?;
+        if !root::valid_id(id) {
+            return Err(Error::usage(format!("invalid container lease ID {id:?}")));
+        }
+        let _lock = self.core.state.lock()?;
+        let state = self.state_dir();
+        let status = if records::directory_exists(state)? {
+            records::all(state)?
+                .into_iter()
+                .find(|record| record.id == id)
+                .map(|record| self.lease_status(record))
+        } else {
+            None
+        };
+        check(status.as_ref())?;
+        records::remove(state, id)
+    }
+
+    /// Status for one recorded lease. The caller holds an account lock.
+    fn lease_status(&self, record: LeaseRecord) -> ContainerLeaseStatus {
+        let state = self.state_dir();
+        let (liveness, undetermined_reason) = owner_liveness(self, &record);
+        let ended = ending(self, &record, liveness);
+        let held = record.hold && record.is_held(state).unwrap_or(true);
+        ContainerLeaseStatus {
+            id: record.id,
+            profile: record.profile,
+            project: record.project,
+            owner: record.owner,
+            class: record.class,
+            ended,
+            liveness,
+            undetermined_reason,
+            held,
+        }
     }
 }
 

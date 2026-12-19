@@ -174,6 +174,20 @@ pub fn release_container_with_runtime_options(
     id: &str,
     options: ReleaseOptions,
 ) -> barge::Result<()> {
+    release_container_announced(account, runtime, lock_dir, id, options, &mut |_| {})
+}
+
+/// Like [`release_container_with_runtime_options`], and before any teardown
+/// hands `announce` one line naming the project, profile, recorded owner and
+/// reason for releasing an undetermined lease.
+pub fn release_container_announced(
+    account: &Barge,
+    runtime: &dyn LeaseRuntime,
+    lock_dir: &Path,
+    id: &str,
+    options: ReleaseOptions,
+    announce: &mut dyn FnMut(&str),
+) -> barge::Result<()> {
     // Match the storage API's lease ID contract before reporting a missing ID.
     if id.is_empty()
         || id.len() > 64
@@ -205,7 +219,18 @@ pub fn release_container_with_runtime_options(
             "Could not check running container profiles: {error}"
         ))
     })?;
-    if running.iter().any(|profile| profile == &lease.profile) {
+    let profile_running = running.iter().any(|profile| profile == &lease.profile);
+    if !profile_running && profile_is_known(runtime, &lease.profile)? {
+        return Err(Error::refused(format!(
+            "Cannot release container lease {id}: profile {} is not running, so its stack cannot be verified or torn down",
+            lease.profile
+        )));
+    }
+    // A profile that no longer exists has no stack left to tear down.
+    if lease.liveness == ContainerLiveness::Undetermined {
+        announce(&undetermined_notice(account, id, &lease));
+    }
+    if profile_running {
         let outcome = runtime
             .teardown_project(&lease.profile, &lease.project, remove_volumes)
             .map_err(|error| {
@@ -222,21 +247,14 @@ pub fn release_container_with_runtime_options(
                 outcome.failure_summary()
             )));
         }
-    } else if profile_is_known(runtime, &lease.profile)? {
-        return Err(Error::refused(format!(
-            "Cannot release container lease {id}: profile {} is not running, so its stack cannot be verified or torn down",
-            lease.profile
-        )));
     }
-    // A profile that no longer exists has no stack left to tear down.
 
-    // Check again before returning. An owner that renewed, or a run that took
-    // the hold, during teardown keeps its reservation.
-    let fresh = account.container_status()?;
-    if let Some(current) = fresh.iter().find(|entry| entry.id == id) {
-        release_policy(account, id, current, options)?;
-    }
-    account.container_return(id)
+    // Eligibility is decided again and the reservation removed under the
+    // account lock. A renewal or hold taken during teardown keeps it.
+    account.container_return_if(id, |current| match current {
+        None => Ok(()),
+        Some(lease) => release_policy(account, id, lease, options).map(|_| ()),
+    })
 }
 
 /// Release an ended container lease using the host Colima runtime.
@@ -250,8 +268,26 @@ pub fn release_container_with_options(
     id: &str,
     options: ReleaseOptions,
 ) -> barge::Result<()> {
+    release_container_with_options_announced(account, id, options, &mut |_| {})
+}
+
+/// Like [`release_container_with_options`], announcing an undetermined release
+/// before teardown through `announce`.
+pub fn release_container_with_options_announced(
+    account: &Barge,
+    id: &str,
+    options: ReleaseOptions,
+    announce: &mut dyn FnMut(&str),
+) -> barge::Result<()> {
     let lock_dir = default_sweep_lock_dir(account.state_dir());
-    release_container_with_runtime_options(account, &ColimaLeaseRuntime, &lock_dir, id, options)
+    release_container_announced(
+        account,
+        &ColimaLeaseRuntime,
+        &lock_dir,
+        id,
+        options,
+        announce,
+    )
 }
 
 /// The lease as it is now. A vanished lease whose project is recorded again
@@ -279,39 +315,66 @@ fn current_lease(
 }
 
 /// Whether an explicit release of `lease` may proceed, and whether its volumes
-/// go with the teardown. An undetermined owner never loses its volumes.
+/// go with the teardown. A held lease is never released. A live owner is
+/// released only by its own ending, never as an undetermined owner, and an
+/// undetermined owner keeps its volumes.
 fn release_policy(
     account: &Barge,
     id: &str,
     lease: &ContainerLeaseStatus,
     options: ReleaseOptions,
 ) -> barge::Result<bool> {
-    if lease.liveness == ContainerLiveness::Undetermined {
-        if lease.held {
-            return Err(Error::refused(format!(
-                "Cannot release container lease {id}: a run holds it. Release the hold first."
-            )));
-        }
-        if !options.release_undetermined {
-            let reason = lease
-                .undetermined_reason
-                .as_deref()
-                .unwrap_or("liveness could not be determined");
-            return Err(Error::refused(format!(
-                "Cannot release container lease {id} without confirmation: Barge cannot tell whether its owner {} is still running ({reason}). Release would tear down project {} in profile {} and keep its volumes.",
-                describe_container_owner(account, &lease.owner),
-                lease.project,
-                lease.profile
-            )));
-        }
-        return Ok(false);
-    }
-    match lease.ended {
-        Some(ending) => Ok(ending.remove_volumes),
-        None => Err(Error::refused(format!(
+    if lease.liveness == ContainerLiveness::Live && lease.ended.is_none() {
+        return Err(Error::refused(format!(
             "Cannot release active container lease {id}: the owning stack is still running. Stop the consumer first."
-        ))),
+        )));
     }
+    if lease.held {
+        return Err(Error::refused(format!(
+            "Cannot release container lease {id}: a run holds it. Release the hold first."
+        )));
+    }
+    match lease.liveness {
+        ContainerLiveness::Undetermined => {
+            if !options.release_undetermined {
+                let reason = lease
+                    .undetermined_reason
+                    .as_deref()
+                    .unwrap_or("liveness could not be determined");
+                return Err(Error::refused(format!(
+                    "Cannot release container lease {id} without confirmation: Barge cannot tell whether its owner {} is still running ({reason}). Release would tear down project {} in profile {} and keep its volumes.",
+                    describe_container_owner(account, &lease.owner),
+                    lease.project,
+                    lease.profile
+                )));
+            }
+            Ok(false)
+        }
+        ContainerLiveness::Live if options.release_undetermined => Err(Error::refused(format!(
+            "Cannot release container lease {id} as undetermined: its owner {} is live. Only an undetermined owner is released this way.",
+            describe_container_owner(account, &lease.owner)
+        ))),
+        ContainerLiveness::Live | ContainerLiveness::Ended => match lease.ended {
+            Some(ending) => Ok(ending.remove_volumes),
+            None => Err(Error::refused(format!(
+                "Cannot release container lease {id}: its owner has no recorded ending."
+            ))),
+        },
+    }
+}
+
+/// The line announced before an undetermined lease is released.
+fn undetermined_notice(account: &Barge, id: &str, lease: &ContainerLeaseStatus) -> String {
+    let reason = lease
+        .undetermined_reason
+        .as_deref()
+        .unwrap_or("liveness could not be determined");
+    format!(
+        "Releasing undetermined container lease {id}: project {} in profile {}, recorded owner {}. Barge cannot tell whether the owner is still running ({reason}). Volumes are kept.",
+        lease.project,
+        lease.profile,
+        describe_container_owner(account, &lease.owner)
+    )
 }
 
 /// Whether the runtime knows `profile` in any state. A runtime error keeps the

@@ -1418,26 +1418,51 @@ fn leased(fixture: &BargeFixture, request: &ContainerLeaseRequest) -> ContainerL
     }
 }
 
-/// Lease a checkout under `name`'s parent folder, then return the lease ID
-/// and the parent folder for the test to remove or keep.
-fn checkout_under(
+/// A reservation made for a checkout under its own parent folder.
+struct Reserved {
+    id: String,
+    /// The lease handle. It is kept only when the reservation is held.
+    handle: Option<ContainerLease>,
+    parent: PathBuf,
+    checkout: PathBuf,
+}
+
+fn reserve(
     fixture: &BargeFixture,
     name: &str,
     profile: &str,
     project: &str,
-    hold: bool,
-) -> (String, Option<ContainerLease>, PathBuf, PathBuf) {
+    held: bool,
+) -> Reserved {
     let parent = fixture._temp.path().join(name);
     let checkout = parent.join("checkout");
     fs::create_dir_all(&checkout).unwrap();
-    let request = worker_request(profile, project, &checkout, hold);
-    let lease = leased(fixture, &request);
-    let id = lease.id().to_owned();
-    if hold {
-        (id, Some(lease), parent, checkout)
-    } else {
-        drop(lease);
-        (id, None, parent, checkout)
+    let handle = leased(fixture, &worker_request(profile, project, &checkout, held));
+    let id = handle.id().to_owned();
+    Reserved {
+        id,
+        handle: held.then_some(handle),
+        parent,
+        checkout,
+    }
+}
+
+/// Make a checkout's owner undetermined: its parent folder is gone.
+fn strand(reserved: &Reserved) {
+    fs::remove_dir_all(&reserved.parent).unwrap();
+}
+
+fn confirmed() -> ReleaseOptions {
+    ReleaseOptions {
+        release_undetermined: true,
+    }
+}
+
+fn teardown(profile: &str, project: &str, remove_volumes: bool) -> TeardownCall {
+    TeardownCall {
+        profile: profile.to_owned(),
+        project: project.to_owned(),
+        remove_volumes,
     }
 }
 
@@ -1445,9 +1470,9 @@ fn checkout_under(
 fn undetermined_owner_is_refused_by_default_and_released_only_on_confirmation() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
-    let (id, _, parent, checkout) = checkout_under(&fixture, "gone", "dev", "stranded", false);
-    let owner = fs::canonicalize(&checkout).unwrap();
-    fs::remove_dir_all(&parent).unwrap();
+    let reserved = reserve(&fixture, "gone", "dev", "stranded", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
 
     let status = fixture.barge.container_status().unwrap();
     assert_eq!(status[0].liveness, ContainerLiveness::Undetermined);
@@ -1456,70 +1481,187 @@ fn undetermined_owner_is_refused_by_default_and_released_only_on_confirmation() 
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let runtime = FakeLeaseRuntime::new(&["dev"]);
-    let refusal =
-        release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id).unwrap_err();
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     let message = refusal.to_string();
     assert!(
         message.contains("project stranded in profile dev"),
-        "names the stack: {message}"
+        "{message}"
     );
-    assert!(
-        message.contains(&owner.display().to_string()),
-        "names the owner path: {message}"
-    );
-    assert!(
-        message.contains("parent folder is missing"),
-        "gives the reason: {message}"
-    );
+    assert!(message.contains(&owner.display().to_string()), "{message}");
+    assert!(message.contains("parent folder is missing"), "{message}");
     assert!(runtime.teardown_calls().is_empty());
     assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
 
-    let confirmed = ReleaseOptions {
-        release_undetermined: true,
-    };
-    release_container_with_runtime_options(&fixture.barge, &runtime, &lock_dir, &id, confirmed)
-        .unwrap();
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
     assert_eq!(
         runtime.teardown_calls(),
-        vec![TeardownCall {
-            profile: "dev".to_owned(),
-            project: "stranded".to_owned(),
-            remove_volumes: false,
-        }]
+        vec![teardown("dev", "stranded", false)]
     );
     assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn undetermined_release_announces_its_stack_before_teardown() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "announced", "dev", "announced", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
+
+    let announced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let seen_by_teardown = Arc::clone(&announced);
+    runtime.set_on_teardown(move || {
+        assert_eq!(
+            seen_by_teardown.lock().unwrap().len(),
+            1,
+            "the release is announced before teardown"
+        );
+    });
+    let sink = Arc::clone(&announced);
+    let mut announce = move |line: &str| sink.lock().unwrap().push(line.to_owned());
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_announced(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+        &mut announce,
+    )
+    .unwrap();
+
+    let lines = announced.lock().unwrap();
+    assert_eq!(lines.len(), 1);
+    for needle in [
+        "undetermined container lease",
+        "project announced in profile dev",
+        owner.display().to_string().as_str(),
+        "parent folder is missing",
+        "Volumes are kept",
+    ] {
+        assert!(
+            lines[0].contains(needle),
+            "missing {needle:?} in {:?}",
+            lines[0]
+        );
+    }
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "announced", false)]
+    );
 }
 
 #[test]
 fn live_owner_is_refused_even_when_undetermined_release_is_confirmed() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
-    let (id, _, _, checkout) = checkout_under(&fixture, "live", "dev", "working", false);
-    assert!(checkout.exists());
+    let reserved = reserve(&fixture, "live", "dev", "working", false);
+    assert!(reserved.checkout.exists());
     let status = fixture.barge.container_status().unwrap();
     assert_eq!(status[0].liveness, ContainerLiveness::Live);
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let runtime = FakeLeaseRuntime::new(&["dev"]);
-    let confirmed = ReleaseOptions {
-        release_undetermined: true,
-    };
-    let refusal =
-        release_container_with_runtime_options(&fixture.barge, &runtime, &lock_dir, &id, confirmed)
-            .unwrap_err();
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     assert!(runtime.teardown_calls().is_empty());
     assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
 }
 
 #[test]
+fn live_owner_with_a_released_hold_keeps_normal_release_but_not_the_undetermined_one() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let mut reserved = reserve(&fixture, "released", "dev", "returning", true);
+    drop(reserved.handle.take());
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status[0].liveness, ContainerLiveness::Live);
+    assert_eq!(
+        status[0].ended.map(|ending| ending.reason),
+        Some(ContainerEndReason::HoldReleased)
+    );
+    assert!(!status[0].held);
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("is live"), "{refusal}");
+    assert!(runtime.teardown_calls().is_empty());
+
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "returning", false)]
+    );
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn ended_owner_with_a_held_lease_is_refused_until_the_hold_is_released() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let mut reserved = reserve(&fixture, "ended-held", "dev", "gone", true);
+    fs::remove_dir(&reserved.checkout).unwrap();
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(
+        status[0].ended.map(|ending| ending.reason),
+        Some(ContainerEndReason::OwnerEnded)
+    );
+    assert!(status[0].held, "a run holds the reservation");
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("holds it"), "{refusal}");
+    assert!(
+        runtime.teardown_calls().is_empty(),
+        "a held stack is not torn down"
+    );
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+
+    drop(reserved.handle.take());
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "gone", true)]
+    );
+}
+
+#[test]
 fn held_undetermined_lease_is_refused_until_its_hold_is_released() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
-    let (id, held, parent, _) = checkout_under(&fixture, "held", "dev", "running", true);
-    fs::remove_dir_all(&parent).unwrap();
-    let held = held.expect("hold handle");
+    let mut reserved = reserve(&fixture, "held", "dev", "running", true);
+    strand(&reserved);
 
     let status = fixture.barge.container_status().unwrap();
     assert_eq!(status[0].liveness, ContainerLiveness::Undetermined);
@@ -1527,20 +1669,28 @@ fn held_undetermined_lease_is_refused_until_its_hold_is_released() {
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let runtime = FakeLeaseRuntime::new(&["dev"]);
-    let confirmed = ReleaseOptions {
-        release_undetermined: true,
-    };
-    let refusal =
-        release_container_with_runtime_options(&fixture.barge, &runtime, &lock_dir, &id, confirmed)
-            .unwrap_err();
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     assert!(refusal.to_string().contains("holds it"), "{refusal}");
     assert!(runtime.teardown_calls().is_empty());
 
-    drop(held);
+    drop(reserved.handle.take());
     assert!(!fixture.barge.container_status().unwrap()[0].held);
-    release_container_with_runtime_options(&fixture.barge, &runtime, &lock_dir, &id, confirmed)
-        .unwrap();
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
     assert_eq!(runtime.teardown_calls().len(), 1);
 }
 
@@ -1548,16 +1698,17 @@ fn held_undetermined_lease_is_refused_until_its_hold_is_released() {
 fn owner_renewing_during_undetermined_release_keeps_its_reservation() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
-    let (id, _, parent, checkout) = checkout_under(&fixture, "renewing", "dev", "returning", false);
-    let renew_request = worker_request("dev", "returning", &checkout, false);
-    fs::remove_dir_all(&parent).unwrap();
+    let reserved = reserve(&fixture, "renewing", "dev", "returning", false);
+    let renew_request = worker_request("dev", "returning", &reserved.checkout, false);
+    strand(&reserved);
 
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let state_dir = fixture.state_dir.clone();
-    let renewed_id = id.clone();
+    let folder = reserved.checkout.clone();
+    let renewed_id = reserved.id.clone();
     runtime.set_on_teardown(move || {
         // The owner's folder returns and the owner renews the same project.
-        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&folder).unwrap();
         let owner = Barge::open_with(
             &state_dir,
             Arc::new(FakeOs::new()),
@@ -1573,38 +1724,87 @@ fn owner_renewing_during_undetermined_release_keeps_its_reservation() {
     });
 
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
-    let confirmed = ReleaseOptions {
-        release_undetermined: true,
-    };
-    let refusal =
-        release_container_with_runtime_options(&fixture.barge, &runtime, &lock_dir, &id, confirmed)
-            .unwrap_err();
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     assert!(refusal.to_string().contains("still running"), "{refusal}");
     assert_eq!(runtime.teardown_calls().len(), 1);
     let kept = fixture.barge.container_status().unwrap();
     assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].id, id);
+    assert_eq!(kept[0].id, reserved.id);
     assert_eq!(kept[0].liveness, ContainerLiveness::Live);
+}
+
+#[test]
+fn return_and_renewal_are_serialised_by_the_account_lock() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "boundary", "dev", "racing", false);
+    let request = worker_request("dev", "racing", &reserved.checkout, false);
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let state_dir = fixture.state_dir.clone();
+    let renewal = std::thread::spawn(move || {
+        // Renew only once the return holds the account lock, so the renewal
+        // can do no more than wait for it.
+        entered_rx.recv().expect("return started");
+        let owner = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        match owner.container_lease(&request).expect("renew") {
+            ContainerLeaseOutcome::Leased(lease) => lease.id().to_owned(),
+            other => panic!("expected a lease, got {other:?}"),
+        }
+    });
+
+    let expected = reserved.id.clone();
+    fixture
+        .barge
+        .container_return_if(&reserved.id, |current| {
+            assert_eq!(
+                current.map(|lease| lease.id.as_str()),
+                Some(expected.as_str())
+            );
+            entered_tx.send(()).expect("signal renewal");
+            Ok(())
+        })
+        .unwrap();
+
+    let renewed = renewal.join().expect("renewal thread");
+    assert_ne!(
+        renewed, reserved.id,
+        "a renewal after the return starts a new reservation"
+    );
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].id, renewed);
 }
 
 #[test]
 fn missing_profile_returns_its_ended_reservation_without_teardown() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 2)]);
-    let (id, _, _, checkout) = checkout_under(&fixture, "removed-profile", "dev", "old", false);
-    fs::remove_dir(&checkout).unwrap();
+    let reserved = reserve(&fixture, "removed-profile", "dev", "old", false);
+    fs::remove_dir(&reserved.checkout).unwrap();
     assert_eq!(
         fixture.barge.container_status().unwrap()[0]
             .ended
-            .map(|e| e.reason),
+            .map(|ending| ending.reason),
         Some(ContainerEndReason::OwnerEnded)
     );
 
     let runtime = FakeLeaseRuntime::new(&[]);
     runtime.set_absent_profile("dev");
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
-    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id).unwrap();
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
     assert!(runtime.teardown_calls().is_empty());
     assert!(fixture.barge.container_status().unwrap().is_empty());
 }
@@ -1613,30 +1813,25 @@ fn missing_profile_returns_its_ended_reservation_without_teardown() {
 fn stopped_profile_refuses_ended_and_confirmed_undetermined_leases() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 4)]);
-    let (ended_id, _, _, ended_checkout) =
-        checkout_under(&fixture, "stopped-ended", "dev", "ended", false);
-    fs::remove_dir(&ended_checkout).unwrap();
-    let (undetermined_id, _, undetermined_parent, _) =
-        checkout_under(&fixture, "stopped-undetermined", "dev", "stranded", false);
-    fs::remove_dir_all(&undetermined_parent).unwrap();
+    let ended = reserve(&fixture, "stopped-ended", "dev", "ended", false);
+    fs::remove_dir(&ended.checkout).unwrap();
+    let stranded = reserve(&fixture, "stopped-undetermined", "dev", "stranded", false);
+    strand(&stranded);
 
     // `dev` exists but is stopped: it is not in the running list.
     let runtime = FakeLeaseRuntime::new(&[]);
     let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
     let refusal =
-        release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &ended_id).unwrap_err();
+        release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &ended.id).unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
     assert!(refusal.to_string().contains("not running"), "{refusal}");
 
-    let confirmed = ReleaseOptions {
-        release_undetermined: true,
-    };
     let refusal = release_container_with_runtime_options(
         &fixture.barge,
         &runtime,
         &lock_dir,
-        &undetermined_id,
-        confirmed,
+        &stranded.id,
+        confirmed(),
     )
     .unwrap_err();
     assert_eq!(refusal.kind(), ErrorKind::Refused);
@@ -1649,33 +1844,33 @@ fn stopped_profile_refuses_ended_and_confirmed_undetermined_leases() {
 fn container_status_reports_liveness_reason_and_hold_for_each_owner_state() {
     let fixture = BargeFixture::new();
     fixture.declare_profiles(&[("dev", 4)]);
-    let (_, held, _, _) = checkout_under(&fixture, "live-held", "dev", "live", true);
-    let (_, _, stranded_parent, _) = checkout_under(&fixture, "stranded", "dev", "stranded", false);
-    fs::remove_dir_all(&stranded_parent).unwrap();
+    let live = reserve(&fixture, "live-held", "dev", "live", true);
+    let stranded = reserve(&fixture, "stranded", "dev", "stranded", false);
+    strand(&stranded);
 
     let mut statuses = fixture.barge.container_status().unwrap();
     statuses.sort_by(|a, b| a.project.cmp(&b.project));
-    let live = &statuses[0];
-    assert_eq!(live.liveness, ContainerLiveness::Live);
-    assert!(live.held);
-    assert!(live.undetermined_reason.is_none());
-    let live_json = serde_json::to_value(live).unwrap();
+    let live_status = &statuses[0];
+    assert_eq!(live_status.liveness, ContainerLiveness::Live);
+    assert!(live_status.held);
+    assert!(live_status.undetermined_reason.is_none());
+    let live_json = serde_json::to_value(live_status).unwrap();
     assert_eq!(live_json["liveness"], "live");
     assert!(live_json.get("undetermined_reason").is_none());
 
-    let stranded = &statuses[1];
-    assert_eq!(stranded.liveness, ContainerLiveness::Undetermined);
-    assert!(stranded.ended.is_none());
-    assert!(!stranded.held);
+    let stranded_status = &statuses[1];
+    assert_eq!(stranded_status.liveness, ContainerLiveness::Undetermined);
+    assert!(stranded_status.ended.is_none());
+    assert!(!stranded_status.held);
     assert_eq!(
-        stranded.undetermined_reason.as_deref(),
+        stranded_status.undetermined_reason.as_deref(),
         Some("the checkout's parent folder is missing")
     );
-    let stranded_json = serde_json::to_value(stranded).unwrap();
+    let stranded_json = serde_json::to_value(stranded_status).unwrap();
     assert_eq!(stranded_json["liveness"], "undetermined");
     assert_eq!(
         stranded_json["undetermined_reason"],
         "the checkout's parent folder is missing"
     );
-    drop(held);
+    drop(live.handle);
 }

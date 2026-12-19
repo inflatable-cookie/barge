@@ -2,7 +2,7 @@
 
 use barge::container::{ContainerClass, ContainerEndReason, ContainerLiveness, ContainerOwner};
 use barge::{Barge, Error, ErrorKind, Result};
-use barge_containers::leases::{release_container_with_options, ReleaseOptions};
+use barge_containers::leases::{release_container_with_options_announced, ReleaseOptions};
 use serde_json::json;
 
 use crate::args::{expect_no_positionals, Options};
@@ -60,7 +60,11 @@ fn release(arguments: &[String], json: bool) -> Result<()> {
     let release = ReleaseOptions {
         release_undetermined: options.flag("release-undetermined"),
     };
-    if let Err(error) = release_container_with_options(&Barge::open()?, &id, release) {
+    // The announcement goes to stderr so a JSON document on stdout stays whole.
+    let mut announce = |line: &str| eprintln!("{line}");
+    if let Err(error) =
+        release_container_with_options_announced(&Barge::open()?, &id, release, &mut announce)
+    {
         if error.kind() != ErrorKind::NotFound {
             return Err(error);
         }

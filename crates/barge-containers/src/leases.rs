@@ -39,7 +39,8 @@ pub use lock::{
 /// Label identifying the Barge lease that owns a container.
 pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 pub use release::{
-    release_container, release_container_with_options, release_container_with_runtime,
+    release_container, release_container_announced, release_container_with_options,
+    release_container_with_options_announced, release_container_with_runtime,
     release_container_with_runtime_options, teardown_compose_project, ColimaLeaseRuntime,
     ReleaseOptions,
 };
