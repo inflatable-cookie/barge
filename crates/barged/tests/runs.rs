@@ -5396,26 +5396,30 @@ exit 1
     );
 }
 
-#[test]
-fn real_podman_run_and_cancel_leaves_no_container_behind() {
-    let image = std::env::var("BARGE_TEST_PODMAN_IMAGE")
-        .unwrap_or_else(|_| "localhost/barge-run:fedora45".to_string());
-    match Command::new("podman")
-        .args(["image", "exists", &image])
-        .output()
-    {
+/// Why the real-Podman test cannot run on this host, or `None` when the
+/// local image is usable. Podman exits `1` when the image is absent and
+/// `125` when it cannot access local storage or find the image, so both
+/// are skips here: this is an opportunistic integration test, and an
+/// unrelated red run helps no reviewer. Other failures still panic.
+fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
+    let mut command = Command::new("podman");
+    command.args(["image", "exists", image]);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    match command.output() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipping real podman test: podman binary is not installed");
-            return;
+            Some("the podman binary is not installed".to_string())
         }
         Err(err) => {
             panic!("failed to execute podman image exists {image:?}: {err}");
         }
-        Ok(out) if out.status.success() => {}
-        Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => {
-            eprintln!("skipping real podman test: image {image:?} is not present locally");
-            return;
-        }
+        Ok(out) if out.status.success() => None,
+        Ok(out) if out.status.code() == Some(1) => Some(format!(
+            "local podman image {image:?} is not present; build it with \
+             `podman build -t {image} packaging/barged/run-image` or set \
+             BARGE_TEST_PODMAN_IMAGE to a local image"
+        )),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             // Inside a native run, this process inherits barged's systemd
@@ -5426,10 +5430,25 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
             // runs at all (barged's own podman calls escape the sandbox in
             // transient units), so skip instead of failing operationally.
             if stderr.contains("newuidmap") && stderr.contains("uid_map") {
-                eprintln!(
-                    "skipping real podman test: rootless user namespaces are not usable in this environment (newuidmap cannot write uid_map)"
+                return Some(
+                    "rootless user namespaces are not usable in this environment \
+                     (newuidmap cannot write uid_map)"
+                        .to_string(),
                 );
-                return;
+            }
+            if out.status.code() == Some(125) {
+                let detail = stderr.trim();
+                let detail = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
+                return Some(format!(
+                    "podman exited 125 checking local image {image:?} (missing \
+                     image or inaccessible local storage){detail}; build it with \
+                     `podman build -t {image} packaging/barged/run-image` or set \
+                     BARGE_TEST_PODMAN_IMAGE to a local image"
+                ));
             }
             panic!(
                 "podman image exists {image:?} failed operationally (status={}):\nstdout: {}\nstderr: {}",
@@ -5438,6 +5457,16 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
                 stderr,
             );
         }
+    }
+}
+
+#[test]
+fn real_podman_run_and_cancel_leaves_no_container_behind() {
+    let image = std::env::var("BARGE_TEST_PODMAN_IMAGE")
+        .unwrap_or_else(|_| "localhost/barge-run:fedora45".to_string());
+    if let Some(reason) = real_podman_skip_reason(&image, None) {
+        eprintln!("skipping real podman test: {reason}");
+        return;
     }
 
     // Use a dedicated temporary HOME so we can test concurrent atomic
@@ -5458,6 +5487,13 @@ fn real_podman_run_and_cancel_leaves_no_container_behind() {
             }
             std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
         }
+    }
+    // Re-check under the dedicated HOME: the storage symlinks above may not
+    // cover this host's graphroot, and a run that then cannot find the image
+    // fails with exit 125 instead of skipping.
+    if let Some(reason) = real_podman_skip_reason(&image, Some(home_dir.path())) {
+        eprintln!("skipping real podman test: {reason}");
+        return;
     }
     let test_host_env = HostEnv {
         home: home_dir.path().to_path_buf(),

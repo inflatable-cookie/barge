@@ -1,0 +1,1 @@
+Skip the `barged` real-Podman integration test with a clear build hint when the local run image is absent or Podman exits 125 checking for it, instead of failing unrelated runs on hosts without the image.
