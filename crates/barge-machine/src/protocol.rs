@@ -183,9 +183,23 @@ pub struct State {
     /// Operator-allowlisted image profile names, requested with `?runs=1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_images: Vec<String>,
+    /// Native-run isolation readiness on this daemon, requested with `?runs=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_isolation: Option<NativeIsolationState>,
     /// Local evidence that the HTTP client verified the response MAC.
     #[serde(skip)]
     pub(crate) authenticated_key: Option<[u8; 32]>,
+}
+
+/// Whether a daemon can execute native (non-container) runs under its
+/// configured isolation policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeIsolationState {
+    /// True when native runs are ready to start; false when refused.
+    pub ready: bool,
+    /// Why native runs are refused, when `ready` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl State {
@@ -215,6 +229,7 @@ impl State {
             max_services: None,
             services: Vec::new(),
             run_images: Vec::new(),
+            native_isolation: None,
             authenticated_key: None,
         }
     }

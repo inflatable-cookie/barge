@@ -304,11 +304,18 @@ pub(crate) struct NativeUnit<'a> {
     pub(crate) runtime_dir: &'a Path,
     pub(crate) registry_dir: &'a Path,
     pub(crate) private: &'a PrivatePaths,
+    /// Additional barged-owned directories hidden from the native unit (such as
+    /// `barged/logs`).
+    pub(crate) extra_hidden: Vec<PathBuf>,
+    /// Barged-owned directories mounted read-only inside the native unit (such
+    /// as `barged/mirrors`).
+    pub(crate) read_only_paths: Vec<PathBuf>,
     /// Where the exec helper and the status file are staged.
     pub(crate) build_root: &'a Path,
     pub(crate) exec_helper: &'a Path,
-    /// Landlock grants derived from trusted settings (see
-    /// `runs::landlock`); never from the run request's environment.
+    /// Landlock grants derived from trusted settings and the phase's own
+    /// credential socket (see `runs::landlock`); never from the run request's
+    /// environment.
     pub(crate) landlock: super::landlock::LandlockPolicy,
 }
 
@@ -2919,6 +2926,8 @@ exit 0
             runtime_dir: &runtime,
             registry_dir: &registry,
             private: &private,
+            extra_hidden: Vec::new(),
+            read_only_paths: Vec::new(),
             build_root: &build_root,
             exec_helper: &helper,
             landlock: crate::runs::landlock::LandlockPolicy::empty(),
@@ -2978,6 +2987,8 @@ exit 0
             runtime_dir: &runtime,
             registry_dir: &registry,
             private: &private,
+            extra_hidden: Vec::new(),
+            read_only_paths: Vec::new(),
             build_root: &build_root,
             exec_helper: &helper,
             landlock: crate::runs::landlock::LandlockPolicy::empty(),
@@ -3085,6 +3096,8 @@ exit 0
             runtime_dir: runtime,
             registry_dir: &registry,
             private: &private,
+            extra_hidden: Vec::new(),
+            read_only_paths: Vec::new(),
             build_root,
             exec_helper: &helper,
             landlock: crate::runs::landlock::LandlockPolicy::empty(),

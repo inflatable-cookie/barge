@@ -7,7 +7,9 @@ use std::path::Path;
 
 use barge_machine::auth;
 
-use super::{git_command, git_stdout, mirror_dir, run_git, HostEnv};
+use super::{
+    git_stdout, isolated_git_command, mirror_dir, run_git, sanitize_mirror_config, HostEnv,
+};
 use crate::{Error, Result};
 
 pub(crate) fn validate_boundaries(base: &str, boundaries: &[String]) -> Result<()> {
@@ -42,7 +44,7 @@ pub(crate) fn apply(
     let quarantine = scratch.path();
     let format = if base.len() == 64 { "sha256" } else { "sha1" };
     run_git(
-        git_command(host)
+        isolated_git_command(host)
             .args(["init", "--bare", "--quiet", "--template="])
             .arg(format!("--object-format={format}"))
             .arg(quarantine),
@@ -54,7 +56,7 @@ pub(crate) fn apply(
     )
     .map_err(seed_io)?;
     let git = || {
-        let mut git = git_command(host);
+        let mut git = isolated_git_command(host);
         git.arg("--git-dir").arg(quarantine);
         git
     };
@@ -102,10 +104,13 @@ pub(crate) fn apply(
         return Ok(());
     }
 
-    // Fetch from the validated local repo. Git keeps existing shallow entries
-    // and adds only boundaries needed by the newly fetched ref.
+    // Sanitize any existing mirror config and fetch from the validated local
+    // repo. Git keeps existing shallow entries and adds only boundaries needed
+    // by the newly fetched ref.
+    sanitize_mirror_config(&mirror)?;
     run_git(
-        git_command(host)
+        isolated_git_command(host)
+            .args(["-c", "protocol.file.allow=always"])
             .arg("--git-dir")
             .arg(&mirror)
             .args([

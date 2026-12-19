@@ -90,6 +90,7 @@ mod tests {
             labels: Vec::new(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         };
 
         assert_eq!(
@@ -120,6 +121,7 @@ mod tests {
             labels: Vec::new(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
         };
 
         assert_eq!(
@@ -146,6 +148,10 @@ pub enum RemoteLiveState {
         labels: Vec<String>,
         run_capabilities: Vec<String>,
         run_images: Vec<String>,
+        /// Reason the daemon refuses native (non-container) runs, when known.
+        /// Omitted (`None`) when native runs are ready, when the daemon has a
+        /// default container image, or on older daemons.
+        native_refusal: Option<String>,
     },
     /// The machine is asleep or unreachable (no live state; passes filters and
     /// will be woken on execution).
@@ -210,6 +216,13 @@ impl RemoteLiveState {
             ))
         } else {
             None
+        }
+    }
+
+    fn native_refusal(&self) -> Option<&str> {
+        match self {
+            Self::Awake { native_refusal, .. } => native_refusal.as_deref(),
+            Self::Asleep | Self::Unknown => None,
         }
     }
 }
@@ -397,6 +410,17 @@ pub(super) fn evaluate_remotes<'a>(
                 note: reason,
             });
             continue;
+        }
+        if request.image.is_none() {
+            if let Some(reason) = observed.native_refusal() {
+                filtered_details.push(format!("{machine}: native runs refused ({reason})"));
+                candidates.push(CandidateNote {
+                    target: machine.to_owned(),
+                    status: CandidateStatus::Skipped,
+                    note: format!("native runs refused: {reason}"),
+                });
+                continue;
+            }
         }
         let missing: Vec<_> = request
             .needs

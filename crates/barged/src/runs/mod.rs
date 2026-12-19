@@ -1238,8 +1238,8 @@ impl RunManager {
         }
         let PreparedRun {
             image,
-            barge: _,
-            volume: _,
+            barge,
+            volume,
             builds_area,
             build_root_id,
             build_root_path,
@@ -1316,6 +1316,9 @@ impl RunManager {
             self.native_run_unit(
                 exec::container_name(&request.request_id, ContainerPhase::Toolchain),
                 &build_root_path,
+                &barge,
+                &volume,
+                None,
             )
         } else {
             Ok(None)
@@ -1367,6 +1370,9 @@ impl RunManager {
             self.native_run_unit(
                 exec::container_name(&request.request_id, ContainerPhase::Command),
                 &build_root_path,
+                &barge,
+                &volume,
+                None,
             )
         } else {
             Ok(None)
@@ -1649,6 +1655,9 @@ impl RunManager {
                 match self.native_run_unit(
                     exec::container_name(&request.request_id, container_phase),
                     &prepared.build_root_path,
+                    &prepared.barge,
+                    &prepared.volume,
+                    phase_secrets.cred_socket(),
                 ) {
                     Ok(native) => native,
                     Err(reason) => {

@@ -61,6 +61,22 @@ impl LandlockPolicy {
             scope_abstract: true,
         }
     }
+
+    /// Pin and allow one daemon-owned Unix socket (such as a phase's own
+    /// credential socket). Fails closed if the path is not an unlinked-safe
+    /// single-link socket file.
+    pub(super) fn allow_socket(&mut self, path: &Path) -> Result<(), String> {
+        let Some(pinned) = pin_socket(path) else {
+            return Err(format!(
+                "cannot pin credential socket {} for native unit isolation",
+                path.display()
+            ));
+        };
+        if !self.sockets.iter().any(|socket| socket.path == pinned.path) {
+            self.sockets.push(pinned);
+        }
+        Ok(())
+    }
 }
 
 /// Derive the allow-list from *trusted* settings only: the daemon's
@@ -628,6 +644,37 @@ mod tests {
             run_child(&link, &link_pin, &link),
             1,
             "symlinked path must be denied"
+        );
+    }
+
+    #[test]
+    fn allow_socket_pins_single_link_socket_and_rejects_symlinks_hardlinks_and_files() {
+        let temp = barge::testing::TempDir::new("landlock-allow-socket").expect("temp dir");
+        let short = temp.short_alias().expect("short alias");
+        let sock = bound_socket(&short, "cred.sock");
+        let mut policy = LandlockPolicy::empty();
+        policy.allow_socket(&sock).expect("pin real socket");
+        policy
+            .allow_socket(&sock)
+            .expect("duplicate pin is idempotent");
+        assert_eq!(paths(&policy), vec![sock.clone()]);
+
+        let link = short.child("cred-link.sock");
+        std::os::unix::fs::symlink(&sock, &link).expect("symlink");
+        assert!(policy.allow_socket(&link).is_err(), "symlink must fail");
+
+        let regular = short.child("regular.txt");
+        std::fs::write(&regular, b"x").expect("regular file");
+        assert!(
+            policy.allow_socket(&regular).is_err(),
+            "regular file must fail"
+        );
+
+        let hardlink = short.child("cred-hardlink.sock");
+        std::fs::hard_link(&sock, &hardlink).expect("hard link");
+        assert!(
+            policy.allow_socket(&hardlink).is_err(),
+            "hard-linked socket must fail"
         );
     }
 

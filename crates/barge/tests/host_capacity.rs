@@ -76,6 +76,7 @@ impl RemoteStateProbe for Starved {
             labels: Vec::new(),
             run_capabilities: Vec::new(),
             run_images: Vec::new(),
+            native_refusal: None,
             load: Some(RemoteLoad {
                 mem_available_bytes: Some(GIB),
                 mem_total_bytes: Some(16 * GIB),

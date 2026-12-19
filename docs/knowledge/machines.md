@@ -765,12 +765,16 @@ platform runs and execute commands it is sent, strictly within these limits:
   `"none"`, with no isolation, and `"unit"` is a config error. On Linux,
   `"unit"` runs each native command in its own systemd user transient unit.
   The unit hides barged's state directory, config directory, `control.sock`
-  and key, the barge registry directory (`BARGE_STATE_DIR`, then
+  and key, `barged/logs`, the barge registry directory (`BARGE_STATE_DIR`, then
   `XDG_STATE_HOME/barge`, then `~/.local/state/barge`), and the user-manager
   sockets
-  `$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`. Those sockets must be
+  `$XDG_RUNTIME_DIR/bus` and `$XDG_RUNTIME_DIR/systemd`, and mounts
+  `barged/mirrors` read-only (`ReadOnlyPaths=`) so runs keep read access for
+  Git alternates without being able to alter mirror config or hooks. Those
+  sockets must be
   hidden, or a run could start a sibling unit that sees none of this. The
-  daemon probes that the user manager applies the hide set at startup and
+  daemon probes that the user manager applies the hide and read-only sets at
+  startup and
   before a native run. Once a probe passes it is not repeated. A refused probe
   is run again on the next native run, so a user manager that was not ready at
   boot is picked up without a restart. While it is refused, native runs fail
@@ -781,10 +785,12 @@ platform runs and execute commands it is sent, strictly within these limits:
   workload child before exec (the static container helper and the libc
   fallback helper carry the same raw syscalls). Connecting to a pathname
   socket created outside the run fails with `EACCES` unless the socket is
-  allow-listed: the forwarded SSH agent and a `DOCKER_HOST` or
+  allow-listed: the forwarded SSH agent, a `DOCKER_HOST` or
   `CONTAINER_HOST` unix socket named in barged's own settings (the
   operator's `runs.env`, or the forwarded login environment in
-  workstation mode). The kache daemon socket is not granted: its path
+  workstation mode), and that phase's own daemon-created Git credential socket
+  (pinned to its device, inode and owner for that phase only, never for
+  another phase or run). The kache daemon socket is not granted: its path
   is derived inside a cache directory a workload routinely writes, so
   whatever socket sits there cannot be established as the daemon's;
   builds use kache daemonless or with an in-run daemon. Grants never
@@ -854,10 +860,12 @@ platform runs and execute commands it is sent, strictly within these limits:
   in [remote execution](runs.md#remote-execution).
 - **State:** `GET /v1/state?runs=1` opts in to the configured run `mode`
   when enabled, operator `labels` when present, `power_supported`,
-  `sealing_public_key`, `run_mounts`, and `run_capabilities` (advertising
-  `"cwd"`, `"submodules"`, `"env_places"` and `"images"` when runs are enabled).
+  `sealing_public_key`, `run_mounts`, `run_capabilities` (advertising
+  `"cwd"`, `"submodules"`, `"env_places"` and `"images"` when runs are enabled),
+  and `native_isolation` (`{ready, reason?}`, reporting cached native-run
+  readiness and the refusal reason when native isolation is unavailable).
   These additive fields are omitted from ordinary state. The [placement rules](runs.md#resolution-order)
-  define how requests use labels and `run_capabilities`.
+  define how requests use labels, `run_capabilities` and `native_isolation`.
 - **Post-run awake linger:** `power.keep_awake_after_s` defaults to 600 seconds,
   accepts 0–3600, and 0 disables it. On Linux, after the last active run ends,
   `barged` keeps one `sleep:idle` block lock with why `keep awake after runs`

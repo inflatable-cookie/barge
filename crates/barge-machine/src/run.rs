@@ -90,6 +90,10 @@ impl RemoteStateProbe for DaemonStateProbe {
                 labels: state.mode.map_or_else(Vec::new, |_| state.labels),
                 run_capabilities: state.mode.map_or_else(Vec::new, |_| state.run_capabilities),
                 run_images: state.run_images,
+                native_refusal: native_refusal_from_state(
+                    state.run_image.is_some(),
+                    state.native_isolation.as_ref(),
+                ),
                 load: state.load.map(|load| RemoteLoad {
                     mem_available_bytes: load.mem_available_bytes,
                     mem_total_bytes: load.mem_total_bytes,
@@ -105,6 +109,20 @@ impl RemoteStateProbe for DaemonStateProbe {
             PowerState::Unknown => RemoteLiveState::Unknown,
         }
     }
+}
+
+fn native_refusal_from_state(
+    has_default_image: bool,
+    isolation: Option<&crate::NativeIsolationState>,
+) -> Option<String> {
+    if has_default_image {
+        return None;
+    }
+    isolation.filter(|iso| !iso.ready).map(|iso| {
+        iso.reason
+            .clone()
+            .unwrap_or_else(|| "native isolation unavailable".to_string())
+    })
 }
 
 /// Resolve a platform run with live remote machine state probed from `barged`.
@@ -360,6 +378,7 @@ struct RemoteIdentity {
     env_places_supported: bool,
     images_supported: bool,
     run_images: Vec<String>,
+    native_refusal: Option<String>,
 }
 
 impl RemoteIdentity {
@@ -373,6 +392,8 @@ impl RemoteIdentity {
         let submodules_supported = state.run_capabilities.iter().any(|cap| cap == "submodules");
         let env_places_supported = state.run_capabilities.iter().any(|cap| cap == "env_places");
         let images_supported = state.run_capabilities.iter().any(|cap| cap == "images");
+        let native_refusal =
+            native_refusal_from_state(state.run_image.is_some(), state.native_isolation.as_ref());
         Ok(Self {
             machine_id: state.machine_id,
             mode: state.mode,
@@ -382,6 +403,7 @@ impl RemoteIdentity {
             env_places_supported,
             images_supported,
             run_images: state.run_images,
+            native_refusal,
         })
     }
 }
@@ -581,6 +603,8 @@ fn prepare_start(
         if let Some(reason) = refusal {
             return Err(Error::refused(reason).into());
         }
+    } else if let Some(reason) = &identity.native_refusal {
+        return Err(Error::refused(format!("remote daemon refuses native runs: {reason}")).into());
     }
     if !resolved_secrets.is_empty() && identity.sealing_public_key.is_none() {
         return Err(
