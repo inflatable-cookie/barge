@@ -2033,6 +2033,71 @@ fn maintain_and_schedule_dry_run_follow_contract_and_surface_in_status() {
 }
 
 #[test]
+fn maintain_reports_a_per_entry_failure_and_exits_nonzero() {
+    let fixture = Fixture::new();
+    assert!(fixture
+        .run(&[
+            "volume",
+            "add",
+            "--name",
+            "Builds",
+            "--mount",
+            fixture.mount(),
+        ])
+        .status
+        .success());
+    assert!(fixture
+        .run(&["layout", "set", "scratch", "--volume", "Builds", "--path", "scratch",])
+        .status
+        .success());
+    let scratch = fixture.mount.join("scratch");
+    let loose = scratch.join("old-straggler");
+    fs::create_dir_all(&loose).unwrap();
+    let file = loose.join("dump.bin");
+    fs::write(&file, b"old").unwrap();
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    for path in [&file, &loose] {
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+    }
+    // A regular file where the straggler trash belongs makes this entry's
+    // deletion fail without failing the whole pass.
+    fs::write(scratch.join(".trash"), b"not-a-dir").unwrap();
+    fs::write(
+        fixture.state.join("maintain-config.json"),
+        r#"{"straggler_mode":"delete","straggler_grace_s":1}"#,
+    )
+    .unwrap();
+
+    let human = fixture.run(&["maintain", "--budget", "1m"]);
+    assert_eq!(human.status.code(), Some(1), "{}", stderr(&human));
+    let output = stdout(&human);
+    assert!(output.contains("failed:"), "{output}");
+    assert!(
+        output.contains("straggler trash is not a directory"),
+        "{output}"
+    );
+    assert!(!output.contains("paused at time limit"), "{output}");
+    assert!(loose.is_dir());
+
+    let json = fixture.json(&["maintain", "--budget", "1m"]);
+    assert_eq!(json.status.code(), Some(1), "{}", stderr(&json));
+    let document = parse_document(&json);
+    assert_eq!(document["data"]["maintain"]["complete"], false);
+    assert_eq!(document["data"]["maintain"]["dry_run"], false);
+    assert!(
+        document["data"]["maintain"]["entry_error"]
+            .as_str()
+            .unwrap()
+            .contains("straggler trash is not a directory"),
+        "{}",
+        document["data"]["maintain"]
+    );
+}
+
+#[test]
 fn usage_and_status_show_cached_sizes_and_diagnose_an_unknown_cache() {
     let fixture = Fixture::new();
     let volume = fixture.run(&[

@@ -2,7 +2,10 @@
   import { Button, StatusIndicator } from "@inflatable-cookie/poodle-svelte";
   import { countLabel, formatBytes } from "./format";
   import ObservedAge from "./ObservedAge.svelte";
-  import type { CleanupPreview } from "./types";
+  import type {
+    CleanupPreview,
+    HousekeepingPreview,
+  } from "./types";
 
   let {
     preview,
@@ -11,7 +14,15 @@
     at,
     now,
     fresh,
+    housekeeping,
+    housekeepingError,
+    housekeepingReading,
+    housekeepingAt,
+    housekeepingFresh,
+    housekeepingCancelled,
     onRetry,
+    onRetryHousekeeping,
+    onCancelHousekeeping,
   }: {
     preview: CleanupPreview | null;
     error: string | null;
@@ -19,7 +30,15 @@
     at: number | null;
     now: number;
     fresh: boolean;
+    housekeeping: HousekeepingPreview | null;
+    housekeepingError: string | null;
+    housekeepingReading: boolean;
+    housekeepingAt: number | null;
+    housekeepingFresh: boolean;
+    housekeepingCancelled: boolean;
     onRetry: () => void;
+    onRetryHousekeeping: () => void;
+    onCancelHousekeeping: () => void;
   } = $props();
 
   const pruneCauses = [
@@ -40,8 +59,8 @@
   };
 </script>
 
-{#snippet failure(message: string)}
-  <StatusIndicator status="danger" label="Preview unavailable" />
+{#snippet failure(label: string, message: string)}
+  <StatusIndicator status="danger" label={label} />
   <details>
     <summary>Diagnostics</summary>
     <p>{message}</p>
@@ -62,10 +81,10 @@
 {#if reading}
   <p role="status">Checking what cleanup would remove…</p>
 {:else if error}
-  {@render failure(error)}
+  {@render failure("Preview unavailable", error)}
   <Button size="sm" variant="secondary" onClick={onRetry}>Retry preview</Button>
 {:else if preview && at !== null}
-  <p class="muted">Dry run · <ObservedAge {at} {now} />{fresh ? "" : " · Stale"}</p>
+  <p class="muted">Prune dry run · <ObservedAge {at} {now} />{fresh ? "" : " · Stale"}</p>
   {#if !fresh}
     <Button size="sm" variant="secondary" onClick={onRetry}>Refresh preview</Button>
   {/if}
@@ -120,20 +139,45 @@
           {/if}
         {/each}
       {:else if pass.state === "failed"}
-        {@render failure(pass.error)}
+        {@render failure("Preview unavailable", pass.error)}
       {:else}
         <p class="muted">Skipped · {pass.reason}</p>
       {/if}
     </section>
   {/each}
-  <section>
-    <h3>Housekeeping</h3>
-    {#if preview.housekeeping.state === "ready"}
-      {@const report = preview.housekeeping.report}
-      {@const trash = new Set(report.preview_trash_paths)}
+  {#if fresh && preview.prune.some((pass) => pass.state === "failed")}
+    <Button size="sm" variant="secondary" onClick={onRetry}>Retry preview</Button>
+  {/if}
+{/if}
+<section>
+  <h3>Housekeeping</h3>
+  {#if housekeepingReading}
+    <div class="housekeeping-controls">
+      <p role="status">Checking housekeeping…</p>
+      <Button size="sm" variant="secondary" onClick={onCancelHousekeeping}>Cancel housekeeping</Button>
+    </div>
+  {:else if housekeepingCancelled}
+    <div class="housekeeping-controls">
+      <p class="muted">Housekeeping cancelled.</p>
+      <Button size="sm" variant="secondary" onClick={onRetryHousekeeping}>Check housekeeping</Button>
+    </div>
+  {:else if housekeepingError}
+    {@render failure("Preview unavailable", housekeepingError)}
+    <Button size="sm" variant="secondary" onClick={onRetryHousekeeping}>Retry housekeeping</Button>
+  {:else if housekeeping && housekeepingAt !== null}
+    <p class="muted">Housekeeping dry run · <ObservedAge at={housekeepingAt} {now} />{housekeepingFresh ? "" : " · Stale"}</p>
+    {#if !housekeepingFresh}
+      <Button size="sm" variant="secondary" onClick={onRetryHousekeeping}>Refresh housekeeping</Button>
+    {/if}
+    {#if housekeeping.state === "ready"}
+      {@const report = housekeeping.report}
+      {@const trash = new Set(report.preview_trash_paths ?? [])}
       <p class="pass-result">Would remove {countLabel(report.reclaimed_entries, "entry", "entries")} · ≈ {formatBytes(report.reclaimed_bytes)}</p>
-      {#if !report.complete || report.straggler_scan_incomplete}
+      {#if !report.complete || report.straggler_scan_incomplete || report.entry_error}
         <p><StatusIndicator status="warning" label="Preview incomplete" /></p>
+      {/if}
+      {#if report.entry_error}
+        <p class="muted">{report.entry_error}</p>
       {/if}
       {@render removals("Expired scratch", report.deleted.filter((entry) => !trash.has(entry.path)))}
       {@render removals("Area trash", report.deleted.filter((entry) => trash.has(entry.path)))}
@@ -168,14 +212,14 @@
           </ul>
         </details>
       {/if}
-    {:else if preview.housekeeping.state === "failed"}
-      {@render failure(preview.housekeeping.error)}
+    {:else if housekeeping.state === "failed"}
+      {@render failure("Preview unavailable", housekeeping.error)}
+      <Button size="sm" variant="secondary" onClick={onRetryHousekeeping}>Retry housekeeping</Button>
+    {:else}
+      <p class="muted">Skipped · {housekeeping.reason}</p>
     {/if}
-  </section>
-  {#if fresh && (preview.housekeeping.state === "failed" || preview.prune.some((pass) => pass.state === "failed"))}
-    <Button size="sm" variant="secondary" onClick={onRetry}>Retry preview</Button>
   {/if}
-{/if}
+</section>
 
 <style>
   section {
@@ -223,6 +267,13 @@
 
   .size {
     white-space: nowrap;
+  }
+
+  .housekeeping-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   details {

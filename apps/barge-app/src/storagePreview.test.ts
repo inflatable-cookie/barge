@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { hasNothingToReclaim, isPreviewFresh, pruneEstimate } from "./storagePreview";
-import type { CleanupPreview } from "./types";
+import type { CleanupPreview, HousekeepingPreview } from "./types";
 
 const pruneReport = {
   free_before_bytes: 100,
@@ -22,14 +22,18 @@ const housekeepingReport = {
   straggler_scan_incomplete: false,
   stragglers: [],
   excluded: [],
-} as const satisfies Extract<CleanupPreview["housekeeping"], { state: "ready" }>["report"];
+} as const satisfies Extract<HousekeepingPreview, { state: "ready" }>["report"];
+
+const emptyHousekeeping: HousekeepingPreview = {
+  state: "ready",
+  report: housekeepingReport,
+};
 
 const emptyPreview: CleanupPreview = {
   prune: [
     { volume: "disk", state: "ready", report: pruneReport },
     { volume: "archive", state: "skipped", reason: "Volume absent" },
   ],
-  housekeeping: { state: "ready", report: housekeepingReport },
 };
 
 describe("cleanup preview freshness", () => {
@@ -77,10 +81,6 @@ describe("prune estimate", () => {
           },
         },
       ],
-      housekeeping: {
-        state: "ready",
-        report: { ...housekeepingReport, reclaimed_bytes: 40, reclaimed_entries: 1 },
-      },
     };
     expect(pruneEstimate(preview)).toEqual({ bytes: 100, approximate: true });
     expect(
@@ -95,33 +95,30 @@ describe("prune estimate", () => {
 
 describe("nothing to reclaim", () => {
   it("accepts a complete empty preview with an absent volume", () => {
-    expect(hasNothingToReclaim(emptyPreview)).toBe(true);
+    expect(hasNothingToReclaim(emptyPreview, emptyHousekeeping)).toBe(true);
   });
 
   it("requires a result for each available policy", () => {
+    expect(hasNothingToReclaim(emptyPreview, { state: "failed", error: "bad config" })).toBe(false);
     expect(
-      hasNothingToReclaim({
-        ...emptyPreview,
-        housekeeping: { state: "failed", error: "bad config" },
-      }),
-    ).toBe(false);
-    expect(
-      hasNothingToReclaim({
-        ...emptyPreview,
-        prune: [{ volume: "disk", state: "failed", error: "mount changed" }],
-      }),
+      hasNothingToReclaim(
+        { prune: [{ volume: "disk", state: "failed", error: "mount changed" }] },
+        emptyHousekeeping,
+      ),
     ).toBe(false);
   });
 
-  it.each([{ complete: false }, { straggler_scan_incomplete: true }, { reclaimed_entries: 1 }])(
-    "requires a completed, empty housekeeping report (%j)",
-    (fields) => {
-      expect(
-        hasNothingToReclaim({
-          ...emptyPreview,
-          housekeeping: { state: "ready", report: { ...housekeepingReport, ...fields } },
-        }),
-      ).toBe(false);
-    },
-  );
+  it.each([
+    { complete: false },
+    { straggler_scan_incomplete: true },
+    { reclaimed_entries: 1 },
+    { entry_error: "cannot create the trash" },
+  ])("requires a completed, empty housekeeping report (%j)", (fields) => {
+    expect(
+      hasNothingToReclaim(emptyPreview, {
+        state: "ready",
+        report: { ...housekeepingReport, ...fields },
+      }),
+    ).toBe(false);
+  });
 });

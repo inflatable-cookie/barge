@@ -10,7 +10,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::os::tree::{DirectoryPosition, UsageDirectory, UsageStat, MAX_DEPTH};
 use crate::{
-    AreaRecord, Barge, Class, Core, Error, Layout, Mode, Result, Volume, VolumeSpec, VolumeState,
+    AreaRecord, Barge, Class, Core, Error, Layout, MaintainCancel, Mode, Result, Volume,
+    VolumeSpec, VolumeState,
 };
 
 const CACHE_FILE: &str = "usage.json";
@@ -277,9 +278,11 @@ pub(crate) fn maintain_refresh(
     deadline: Instant,
     dry_run: bool,
     progress: &crate::trash::WatchdogProgress,
+    cancel: Option<&MaintainCancel>,
 ) -> (Option<Result<()>>, Option<u64>, bool) {
     let started = core.clock.now_monotonic();
-    let skipped = !dry_run && started >= deadline;
+    let cancelled = cancel.is_some_and(MaintainCancel::is_cancelled);
+    let skipped = !dry_run && (cancelled || started >= deadline);
     if dry_run || skipped {
         if skipped {
             progress.skip_usage();
@@ -291,7 +294,7 @@ pub(crate) fn maintain_refresh(
     if let Some(probe) = crate::testing::take_maintain_usage_probe() {
         probe();
     }
-    let result = refresh(core, deadline);
+    let result = refresh(core, deadline, cancel);
     let elapsed = core
         .clock
         .now_monotonic()
@@ -303,8 +306,15 @@ pub(crate) fn maintain_refresh(
 
 /// Advance readable volumes in turn, publishing after each bounded segment.
 /// Called only under the maintain lock, utility priority and watchdog.
-pub(crate) fn refresh(core: &Core, deadline: Instant) -> Result<()> {
-    if core.clock.now_monotonic() >= deadline {
+pub(crate) fn refresh(
+    core: &Core,
+    deadline: Instant,
+    cancel: Option<&MaintainCancel>,
+) -> Result<()> {
+    let expired = || {
+        cancel.is_some_and(MaintainCancel::is_cancelled) || core.clock.now_monotonic() >= deadline
+    };
+    if expired() {
         return Ok(());
     }
     let root = core.state.root();
@@ -329,7 +339,7 @@ pub(crate) fn refresh(core: &Core, deadline: Instant) -> Result<()> {
     let mut present = Vec::new();
     let mut first_error = None;
     for spec in specs {
-        if core.clock.now_monotonic() >= deadline {
+        if expired() {
             return Ok(());
         }
         let volume = Volume::new(core.clone(), spec);
@@ -351,7 +361,7 @@ pub(crate) fn refresh(core: &Core, deadline: Instant) -> Result<()> {
     let count = present.len();
     for (index, volume) in present.into_iter().enumerate() {
         let now = core.clock.now_monotonic();
-        if now >= deadline {
+        if expired() {
             break;
         }
         let share = u32::try_from(count - index).unwrap_or(u32::MAX);
@@ -372,13 +382,13 @@ pub(crate) fn refresh(core: &Core, deadline: Instant) -> Result<()> {
         };
         loop {
             let now = core.clock.now_monotonic();
-            if now >= volume_deadline {
+            if expired() || now >= volume_deadline {
                 break;
             }
             let segment = volume_deadline.min(now + CHECKPOINT_INTERVAL);
             let scan = &mut checkpoint.scans[slot];
             match advance(core, &volume, &folders, scan, || {
-                core.clock.now_monotonic() >= segment
+                expired() || core.clock.now_monotonic() >= segment
             }) {
                 Ok(()) => {
                     let complete = scan.walk.is_none();

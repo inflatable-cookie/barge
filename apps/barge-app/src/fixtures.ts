@@ -19,6 +19,7 @@ import type {
   CleanupPreview,
   DiscoveredMachineView,
   DoctorStatus,
+  HousekeepingPreview,
   MachineStatus,
   MachineView,
   NetworkSnapshot,
@@ -51,7 +52,10 @@ const storageErrors = scenario === "storage-errors";
 const archiveMissing = scenario === "volume-missing";
 const showArchive =
   archiveMissing || storageErrors || ["populated", "findings", "stale"].includes(scenario);
-const previewFrame = scenario === "cleanup-preview" || scenario === "nothing-reclaimable";
+const previewFrame =
+  scenario === "cleanup-preview" ||
+  scenario === "nothing-reclaimable" ||
+  scenario === "housekeeping-loading";
 const lowSpace = scenario === "low-space" || previewFrame;
 const freeGiB = scenario === "nothing-reclaimable" ? 118 : lowSpace ? 96 : 214;
 
@@ -310,34 +314,35 @@ const cleanupPreview: CleanupPreview = {
       ? [{ state: "skipped" as const, volume: "Archive", reason: "Volume absent" }]
       : []),
   ],
-  housekeeping: {
-    state: "ready",
-    report: {
-      reclaimed_entries: emptyPreview ? 0 : 2,
-      reclaimed_bytes: emptyPreview ? 0 : expired.bytes + Math.round(2.88 * GIB),
-      complete: true,
-      straggler_scan_incomplete: false,
-      deleted: emptyPreview
-        ? []
-        : [
-            { path: expired.path, bytes: expired.bytes },
-            { path: `${pool}/.trash/slot-03-f1d82f`, bytes: Math.round(2.88 * GIB) },
-          ],
-      preview_trash_paths: emptyPreview ? [] : [`${pool}/.trash/slot-03-f1d82f`],
-      kept: [{ path: held.path, reason: "held or pinned" }],
-      straggler_mode: "report",
-      stragglers: emptyPreview
-        ? []
-        : [
-            {
-              path: "/Volumes/Stash/scratch/old-download",
-              bytes: 96 * MIB,
-              bytes_approximate: true,
-              action: "reported",
-            },
-          ],
-      excluded: [],
-    },
+};
+
+const housekeepingPreview: HousekeepingPreview = {
+  state: "ready",
+  report: {
+    reclaimed_entries: emptyPreview ? 0 : 2,
+    reclaimed_bytes: emptyPreview ? 0 : expired.bytes + Math.round(2.88 * GIB),
+    complete: true,
+    straggler_scan_incomplete: false,
+    deleted: emptyPreview
+      ? []
+      : [
+          { path: expired.path, bytes: expired.bytes },
+          { path: `${pool}/.trash/slot-03-f1d82f`, bytes: Math.round(2.88 * GIB) },
+        ],
+    preview_trash_paths: emptyPreview ? [] : [`${pool}/.trash/slot-03-f1d82f`],
+    kept: [{ path: held.path, reason: "held or pinned" }],
+    straggler_mode: "report",
+    stragglers: emptyPreview
+      ? []
+      : [
+          {
+            path: "/Volumes/Stash/scratch/old-download",
+            bytes: 96 * MIB,
+            bytes_approximate: true,
+            action: "reported",
+          },
+        ],
+    excluded: [],
   },
 };
 
@@ -653,6 +658,11 @@ const api: AppApi = {
     return scenario === "empty" ? [] : storageAreas;
   },
   storageCleanupPreview: async () => cleanupPreview,
+  storageHousekeepingPreview: () =>
+    scenario === "housekeeping-loading"
+      ? new Promise(() => {})
+      : Promise.resolve(housekeepingPreview),
+  storageCancelHousekeepingPreview: async () => {},
   doctorStatus: async () => {
     doctorReads += 1;
     return storageErrors && doctorReads > 1
@@ -707,6 +717,7 @@ const api: AppApi = {
     return networkPopulated;
   },
   openUrl: async () => {},
+  appVersion: async () => ({ version: "0.1.0", commit: "c3fc37275c6b" }),
   preferences: async () => preferences,
   savePreferences: async (next: Preferences) => {
     if (scenario === "save-failed") {

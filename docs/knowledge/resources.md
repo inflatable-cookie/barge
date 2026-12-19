@@ -221,7 +221,11 @@ are checked before an age walk. An entry is eligible once its newest sampled
   sweep failure (including a failed scratch-root or trash deletion) in `error`.
   A failed entry met at the deadline stays before the saved cursor so the next
   pass retries it. The reasons use the existing fields, so pinned readers stay
-  compatible.
+  compatible. The `maintain-report` document also carries the first per-entry
+  failure in `entry_error`; the human summary prints that failure instead of a
+  deadline pause, and the command exits 1 when it is present. Only a genuine
+  time-limit pause says `paused` and still exits 0, so the hourly schedule keeps
+  running on its next interval when a pass fails.
 - **Accepted sampling limit (Tom, 2026-12-07):** a recent file deeper than the
   sample can be missed when all sampled entries are old. Such a tree can then
   expire; tools that need stronger protection must hold it or exclude its path.
@@ -295,7 +299,9 @@ outside the shared files.
 `barge status` shows Housekeeping and Stragglers lines in Storage, and the app's
 Storage view shows a quiet line that turns prominent only on failure. `--dry-run`
 previews what would be reclaimed and lists straggler candidates without deleting
-anything, mounting RAM, or recording a run.
+anything, mounting RAM, or recording a run. In a dry run, `preview_trash_paths`
+names the area-trash entries among the deleted paths so the app separates them
+from expired scratch.
 
 Operators opt into hourly background runs once with `barge maintain install`
 and remove them with `barge maintain uninstall`; the scheduled job runs plain

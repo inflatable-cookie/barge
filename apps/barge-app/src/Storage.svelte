@@ -28,6 +28,7 @@
     AppApi,
     DiskVolumeView,
     DoctorStatus,
+    HousekeepingPreview,
     RamVolumeView,
     StorageArea,
   } from "./types";
@@ -52,6 +53,14 @@
   let now = $state(Date.now());
   let refresh = $state(0);
   let previewRefresh = $state(-1);
+  let housekeepingPreview = $state.raw<HousekeepingPreview | null>(null);
+  let housekeepingReading = $state(false);
+  let housekeepingError = $state<string | null>(null);
+  let housekeepingAt = $state<number | null>(null);
+  let housekeepingCancelled = $state(false);
+  let housekeepingRefresh = $state(-1);
+  let housekeepingGeneration = 0;
+  let housekeepingCancel: Promise<void> = Promise.resolve();
   let copyResult = $state.raw<ToastItem | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let copyRequest = 0;
@@ -70,7 +79,23 @@
   let previewFresh = $derived(isPreviewFresh(preview, previewRefresh === refresh, now));
   let freshPreview = $derived(previewFresh ? preview.data : null);
   let pruneSummary = $derived(freshPreview && pruneEstimate(freshPreview));
-  let nothingToReclaim = $derived(freshPreview && hasNothingToReclaim(freshPreview));
+  let housekeepingFresh = $derived(
+    isPreviewFresh(
+      {
+        at: housekeepingAt,
+        reading: housekeepingReading,
+        error: housekeepingError,
+      },
+      housekeepingRefresh === refresh,
+      now,
+    ),
+  );
+  let freshHousekeeping = $derived(housekeepingFresh ? housekeepingPreview : null);
+  let nothingToReclaim = $derived(
+    freshPreview &&
+      freshHousekeeping &&
+      hasNothingToReclaim(freshPreview, freshHousekeeping),
+  );
   let housekeeping = $derived(storage.data?.housekeeping ?? null);
   let housekeepingRun = $derived(housekeeping?.last_run ?? null);
   let housekeepingFailure = $derived(
@@ -198,6 +223,7 @@
   function readStorage() {
     const request = ++refresh;
     measuring = false;
+    void cancelHousekeeping();
     void readDoctor(request);
     void storage.read();
     void readAreas(request);
@@ -231,13 +257,73 @@
     }
   }
 
-  async function readPreview() {
+  async function readPrunePreview() {
     if (preview.reading && previewRefresh === refresh) {
       return;
     }
     previewRefresh = refresh;
     await preview.read();
     now = Date.now();
+  }
+
+  function readPreview() {
+    void readPrunePreview();
+    void readHousekeeping();
+  }
+
+  async function readHousekeeping() {
+    const request = ++housekeepingGeneration;
+    housekeepingReading = true;
+    housekeepingError = null;
+    housekeepingPreview = null;
+    housekeepingAt = null;
+    housekeepingCancelled = false;
+    housekeepingRefresh = refresh;
+    // Let any earlier cancel reach the host before this request begins, so a
+    // late cancel can never stop the new preview.
+    await housekeepingCancel;
+    if (request !== housekeepingGeneration) {
+      return;
+    }
+    try {
+      const result = await api.storageHousekeepingPreview();
+      if (request !== housekeepingGeneration) {
+        return;
+      }
+      housekeepingPreview = result;
+      housekeepingAt = Date.now();
+    } catch (error) {
+      if (request !== housekeepingGeneration) {
+        return;
+      }
+      housekeepingError = describeError(error);
+    } finally {
+      if (request === housekeepingGeneration) {
+        housekeepingReading = false;
+      }
+    }
+  }
+
+  function cancelHousekeeping() {
+    if (!housekeepingReading) {
+      return;
+    }
+    housekeepingGeneration += 1;
+    const request = housekeepingGeneration;
+    housekeepingReading = false;
+    housekeepingPreview = null;
+    housekeepingAt = null;
+    housekeepingError = null;
+    housekeepingCancelled = true;
+    housekeepingCancel = api.storageCancelHousekeepingPreview().then(
+      () => undefined,
+      (error) => {
+        if (request === housekeepingGeneration) {
+          housekeepingCancelled = false;
+          housekeepingError = describeError(error);
+        }
+      },
+    );
   }
 
   function clearCopy() {
@@ -273,6 +359,7 @@
       clearInterval(clock);
       refresh += 1;
       clearCopy();
+      void cancelHousekeeping();
     };
   });
 
@@ -533,6 +620,7 @@
   scrollBody={selected?.kind === "area" || selected?.kind === "preview"}
   onClose={() => {
     clearCopy();
+    void cancelHousekeeping();
     void selection.close();
   }}
 >
@@ -596,7 +684,15 @@
       at={preview.at}
       {now}
       fresh={previewFresh}
-      onRetry={() => void readPreview()}
+      housekeeping={housekeepingPreview}
+      housekeepingError={housekeepingError}
+      housekeepingReading={housekeepingReading}
+      housekeepingAt={housekeepingAt}
+      housekeepingFresh={housekeepingFresh}
+      housekeepingCancelled={housekeepingCancelled}
+      onRetry={() => void readPrunePreview()}
+      onRetryHousekeeping={() => void readHousekeeping()}
+      onCancelHousekeeping={() => void cancelHousekeeping()}
     />
   {:else if selected?.kind === "doctor" && doctor?.observation}
     <p class="muted">

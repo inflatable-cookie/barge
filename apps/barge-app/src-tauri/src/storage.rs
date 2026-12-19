@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use barge::{
-    AreaStatus, Availability, Barge, Clock, Durability, MaintainOptions, MaintainReport,
-    PruneReport, RamSource, RootInfo, StragglerMode, SystemClock, UsageKind, VolumeState,
+    AreaStatus, Availability, Barge, Clock, Durability, MaintainCancel, MaintainOptions,
+    MaintainReport, PruneReport, RamSource, RootInfo, StragglerMode, SystemClock, UsageKind,
+    VolumeState,
 };
 use serde::Serialize;
 
@@ -82,9 +83,10 @@ pub fn areas(barge: &Barge, measure_missing: bool) -> barge::Result<Vec<AreaView
         .collect()
 }
 
+/// One read-only preview pass: its report, a skipped policy, or its failure.
 #[derive(Debug, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum PreviewPass<T> {
+pub enum PreviewPass<T> {
     Ready { report: T },
     Skipped { reason: &'static str },
     Failed { error: String },
@@ -108,10 +110,11 @@ struct VolumePreview {
     pass: PreviewPass<PruneReport>,
 }
 
+/// The prune half of the cleanup preview. It never walks housekeeping trees, so
+/// the renderer can show these results while housekeeping runs separately.
 #[derive(Debug, Serialize)]
 pub struct CleanupPreview {
     prune: Vec<VolumePreview>,
-    housekeeping: PreviewPass<MaintainReport>,
 }
 
 pub fn cleanup_preview(barge: &Barge) -> barge::Result<CleanupPreview> {
@@ -136,20 +139,23 @@ pub fn cleanup_preview(barge: &Barge) -> barge::Result<CleanupPreview> {
             }
         })
         .collect();
-    let housekeeping = barge
+    Ok(CleanupPreview { prune })
+}
+
+/// A cancellable housekeeping dry run, separate from the prune preview.
+pub type HousekeepingPreview = PreviewPass<MaintainReport>;
+
+pub fn housekeeping_preview(barge: &Barge, cancel: &MaintainCancel) -> HousekeepingPreview {
+    barge
         .maintain_config()
         .and_then(|config| {
             let mut options = MaintainOptions::new().dry_run(true);
             if let Some(budget) = config.budget_s {
                 options = options.budget(Duration::from_secs(budget));
             }
-            barge.maintain(options)
+            barge.maintain_with_cancel(options, cancel)
         })
-        .into();
-    Ok(CleanupPreview {
-        prune,
-        housekeeping,
-    })
+        .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -356,7 +362,10 @@ mod tests {
         assert!(areas(&account, true).unwrap().is_empty());
         let preview = cleanup_preview(&account).unwrap();
         assert!(preview.prune.is_empty());
-        assert!(matches!(preview.housekeeping, PreviewPass::Ready { .. }));
+        assert!(matches!(
+            housekeeping_preview(&account, &MaintainCancel::new()),
+            PreviewPass::Ready { .. }
+        ));
         assert!(!state.exists());
     }
 
@@ -464,10 +473,13 @@ mod tests {
             matches!(&pass.pass, PreviewPass::Ready { report }
                 if report.dry_run && report.evicted.iter().any(|entry| entry.path == build.path))
         }));
-        assert!(matches!(&result.housekeeping, PreviewPass::Ready { report }
-            if report.dry_run
-                && report.deleted.iter().any(|entry| entry.path == scratch.path)
-                && report.preview_trash_paths.as_slice() == std::slice::from_ref(&leftover)));
+        assert!(matches!(
+            housekeeping_preview(&reader, &MaintainCancel::new()),
+            PreviewPass::Ready { report }
+                if report.dry_run
+                    && report.deleted.iter().any(|entry| entry.path == scratch.path)
+                    && report.preview_trash_paths.as_slice() == std::slice::from_ref(&leftover)
+        ));
         assert!(build.path.join("output").is_file());
         assert!(scratch.path.is_dir());
         assert!(leftover.is_dir());
@@ -494,16 +506,53 @@ mod tests {
         std::fs::write(&config, "{").unwrap();
 
         let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
-        let result = cleanup_preview(&reader).unwrap();
-        let response = serde_json::to_value(&result).unwrap();
+        let prune = cleanup_preview(&reader).unwrap();
+        let response = serde_json::to_value(&prune).unwrap();
         assert_eq!(response["prune"][0]["state"], "ready");
         assert_eq!(response["prune"][0]["report"]["dry_run"], true);
-        assert_eq!(response["housekeeping"]["state"], "failed");
-        assert!(response["housekeeping"]["error"]
+        let housekeeping =
+            serde_json::to_value(housekeeping_preview(&reader, &MaintainCancel::new())).unwrap();
+        assert_eq!(housekeeping["state"], "failed");
+        assert!(housekeeping["error"]
             .as_str()
             .unwrap()
             .contains("maintain-config.json"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "{");
+        assert!(!state.join("maintain.json").exists());
+    }
+
+    #[test]
+    fn cancelled_housekeeping_preview_stops_and_reports_cancelled() {
+        let fixture = TempDir::new("app-housekeeping-cancel").unwrap();
+        let mount = fixture.folder("mount").unwrap();
+        let state = fixture.child("state");
+        let os = Arc::new(FakeOs::with_volume(
+            &mount,
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+            100_000,
+        ));
+        let clock = Arc::new(ManualClock::new(1000));
+        let writer = Barge::open_with(&state, os.clone(), clock.clone()).unwrap();
+        writer
+            .register_volume(VolumeRegistration::new("Stash", &mount))
+            .unwrap();
+        let scratch = writer
+            .scratch("Stash", "project")
+            .unwrap()
+            .create("expired", Duration::from_secs(1))
+            .unwrap();
+        clock.advance(2000);
+        let cancel = MaintainCancel::new();
+        cancel.cancel();
+        let reader = Barge::open_read_only_with(&state, os, clock).unwrap();
+        let pass = housekeeping_preview(&reader, &cancel);
+        let response = serde_json::to_value(&pass).unwrap();
+        assert_eq!(response["state"], "failed");
+        assert!(response["error"]
+            .as_str()
+            .unwrap()
+            .contains("maintenance was cancelled"));
+        assert!(scratch.path.is_dir());
         assert!(!state.join("maintain.json").exists());
     }
 

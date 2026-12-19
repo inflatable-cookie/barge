@@ -86,6 +86,7 @@ fn run() -> tauri::Result<()> {
             app.manage(pending_state);
             app.manage(commands::machines::PairSessionState::default());
             app.manage(commands::local::DoctorState::default());
+            app.manage(commands::storage::HousekeepingPreviewState::default());
             app.manage(longhorn_tauri_settings::TauriSettingsState::new(
                 std::sync::Arc::new(settings),
             ));
@@ -100,6 +101,13 @@ fn run() -> tauri::Result<()> {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(state) =
+                    window.try_state::<commands::storage::HousekeepingPreviewState>()
+                {
+                    state.cancel_active();
+                }
+            }
             #[cfg(target_os = "macos")]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let _ = window
@@ -110,6 +118,7 @@ fn run() -> tauri::Result<()> {
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            commands::local::app_version,
             commands::local::doctor_status,
             commands::local::open_moonlight,
             commands::local::open_url,
@@ -133,6 +142,8 @@ fn run() -> tauri::Result<()> {
             commands::storage::storage_overview,
             commands::storage::storage_areas,
             commands::storage::storage_cleanup_preview,
+            commands::storage::storage_housekeeping_preview,
+            commands::storage::storage_cancel_housekeeping_preview,
             commands::window::open_main_window,
             commands::window::quit_app,
             commands::work::work_status,
