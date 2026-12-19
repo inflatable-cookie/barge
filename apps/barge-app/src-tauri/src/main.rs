@@ -150,6 +150,7 @@ fn run() -> tauri::Result<()> {
             commands::work::work_service_stop,
             commands::work::work_service_renew,
             commands::work::work_container_release,
+            commands::work::work_container_release_preview,
             commands::preferences::preferences_get,
             commands::preferences::preferences_set,
             longhorn_tauri_settings::longhorn_settings_registry,

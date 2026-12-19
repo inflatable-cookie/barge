@@ -438,7 +438,7 @@ impl Barge {
         match request.owner.state(self, None)? {
             OwnerState::Live => {}
             OwnerState::Ended => return Err(Error::refused("machine lease owner has ended")),
-            OwnerState::Unknown => return Err(Error::refused("machine lease owner is unknown")),
+            OwnerState::Unknown(_) => return Err(Error::refused("machine lease owner is unknown")),
         }
         let lease = LeaseRecord {
             id: root::mint_id()?,
@@ -505,7 +505,7 @@ fn ending(barge: &Barge, lease: &LeaseRecord) -> Option<MachineEndReason> {
         .ok()?
     {
         OwnerState::Ended => Some(MachineEndReason::OwnerEnded),
-        OwnerState::Unknown => None,
+        OwnerState::Unknown(_) => None,
         OwnerState::Live if !lease.is_held(barge.state_dir()).ok()? => {
             Some(MachineEndReason::HoldReleased)
         }

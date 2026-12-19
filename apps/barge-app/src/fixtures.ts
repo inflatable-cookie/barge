@@ -418,6 +418,9 @@ const workPopulated: WorkSnapshot = {
       class: "interactive",
       ended: null,
       remove_volumes: false,
+      liveness: "live",
+      undetermined_reason: null,
+      held: false,
     },
     {
       id: "ctr-4d8e91",
@@ -427,6 +430,21 @@ const workPopulated: WorkSnapshot = {
       class: "worker",
       ended: "hold_released",
       remove_volumes: false,
+      liveness: "ended",
+      undetermined_reason: null,
+      held: false,
+    },
+    {
+      id: "ctr-7f3c20",
+      profile: "colima-default",
+      project: "scratch",
+      owner: "/Volumes/Old/dev/scratch",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "the checkout's parent folder is missing",
+      held: false,
     },
   ],
 };
@@ -689,6 +707,15 @@ const api: AppApi = {
   stopService: async () => {},
   renewService: async () => {},
   releaseContainer: async () => {},
+  containerReleasePreview: async (id) => ({
+    id,
+    project: "stranded-app",
+    profile: "colima",
+    owner: "/home/kit/dev/stranded",
+    reason: "the checkout's parent folder is missing",
+    containers: ["stranded-app-web-1", "stranded-app-db-1"],
+    containers_unavailable: null,
+  }),
   networkStatus: async () => {
     if (scenario === "failed") {
       throw new Error("could not inspect gateway socket");

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use barge::container::{
     ContainerClass, ContainerEndReason, ContainerLease, ContainerLeaseOutcome,
-    ContainerLeaseRequest, ContainerOwner,
+    ContainerLeaseRequest, ContainerLiveness, ContainerOwner,
 };
 use barge::{Barge, FakeOs, ManualClock};
 use serde_json::json;
@@ -47,6 +47,9 @@ impl BargeFixture {
     }
 }
 
+/// What the fake runtime reports for a stack: its containers, or why not.
+type StackListing = Result<Vec<String>, String>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TeardownCall {
     profile: String,
@@ -63,6 +66,9 @@ struct FakeLeaseRuntime {
     drop_on_running_profiles_call: Mutex<Option<(usize, ContainerLease)>>,
     teardown_calls: Mutex<Vec<TeardownCall>>,
     teardown_results: Mutex<BTreeMap<(String, String), Result<TeardownOutcome, String>>>,
+    absent_profiles: Mutex<Vec<String>>,
+    stacks: Mutex<BTreeMap<(String, String), StackListing>>,
+    on_teardown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeLeaseRuntime {
@@ -76,7 +82,39 @@ impl FakeLeaseRuntime {
             drop_on_running_profiles_call: Mutex::new(None),
             teardown_calls: Mutex::new(Vec::new()),
             teardown_results: Mutex::new(BTreeMap::new()),
+            absent_profiles: Mutex::new(Vec::new()),
+            stacks: Mutex::new(BTreeMap::new()),
+            on_teardown: Mutex::new(None),
         }
+    }
+
+    /// Configure the containers `(profile, project)` lists as present.
+    fn set_stack(&self, profile: &str, project: &str, names: &[&str]) {
+        self.stacks.lock().expect("stacks lock").insert(
+            (profile.to_owned(), project.to_owned()),
+            Ok(names.iter().map(|name| (*name).to_owned()).collect()),
+        );
+    }
+
+    /// Make the runtime unable to list `(profile, project)`.
+    fn set_stack_unavailable(&self, profile: &str, project: &str, reason: &str) {
+        self.stacks.lock().expect("stacks lock").insert(
+            (profile.to_owned(), project.to_owned()),
+            Err(reason.to_owned()),
+        );
+    }
+
+    /// Report `profile` as gone from the runtime, running or stopped.
+    fn set_absent_profile(&self, profile: &str) {
+        self.absent_profiles
+            .lock()
+            .expect("absent profiles lock")
+            .push(profile.to_owned());
+    }
+
+    /// Run `hook` once, during the next teardown, before it reports.
+    fn set_on_teardown(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_teardown.lock().expect("on_teardown lock") = Some(Box::new(hook));
     }
 
     fn drop_lease_on_list_containers(&self, lease: ContainerLease) {
@@ -132,6 +170,15 @@ impl FakeLeaseRuntime {
 }
 
 impl LeaseRuntime for FakeLeaseRuntime {
+    fn profile_exists(&self, profile: &str) -> Result<bool, LeaseError> {
+        Ok(!self
+            .absent_profiles
+            .lock()
+            .expect("absent profiles lock")
+            .iter()
+            .any(|absent| absent == profile))
+    }
+
     fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
         let call = self.running_profiles_calls.fetch_add(1, Ordering::SeqCst) + 1;
         let dropped = {
@@ -169,12 +216,29 @@ impl LeaseRuntime for FakeLeaseRuntime {
             .unwrap_or_default())
     }
 
+    fn project_containers(&self, profile: &str, project: &str) -> Result<Vec<String>, LeaseError> {
+        match self
+            .stacks
+            .lock()
+            .expect("stacks lock")
+            .get(&(profile.to_owned(), project.to_owned()))
+        {
+            Some(Ok(names)) => Ok(names.clone()),
+            Some(Err(reason)) => Err(LeaseError::runtime(reason.clone())),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn teardown_project(
         &self,
         profile: &str,
         project: &str,
         remove_volumes: bool,
     ) -> Result<TeardownOutcome, LeaseError> {
+        let hook = self.on_teardown.lock().expect("on_teardown lock").take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.teardown_calls
             .lock()
             .expect("teardown calls lock")
@@ -230,7 +294,14 @@ fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
     let runtime = FakeLeaseRuntime::new(&["dev"]);
     let release = || release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &id);
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    // Releasing the hold alone leaves a live owner, which is never released.
     drop(lease);
+    assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
+    // The owner's checkout is gone, so its ending is established.
+    fs::remove_dir_all(&checkout).unwrap();
+    let ended = fixture.barge.container_status().unwrap().remove(0);
+    assert_eq!(ended.liveness, ContainerLiveness::Ended);
+    let ending = ended.ended.expect("an ended owner records its ending");
     runtime.set_teardown_result("dev", "project", Err("teardown failed".into()));
     assert_eq!(release().unwrap_err().kind(), ErrorKind::Refused);
     assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
@@ -239,7 +310,11 @@ fn explicit_release_preserves_error_kinds_and_returns_only_after_teardown() {
     assert!(fixture.barge.container_status().unwrap().is_empty());
     assert_eq!(release().unwrap_err().kind(), ErrorKind::NotFound);
     assert_eq!(runtime.teardown_calls().len(), 2);
-    assert!(!runtime.teardown_calls()[1].remove_volumes);
+    assert_eq!(
+        runtime.teardown_calls()[1].remove_volumes,
+        ending.remove_volumes,
+        "teardown follows the recorded ending's volume policy"
+    );
     assert_eq!(
         release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, "../bad")
             .unwrap_err()
@@ -1378,5 +1453,710 @@ fn profile_sweep_lock_path_sanitizes_unsafe_names_with_hash_fallback() {
         profile_sweep_lock_path(dir, "a/b"),
         profile_sweep_lock_path(dir, "a:b"),
         "distinct unsafe names must not collide"
+    );
+}
+
+fn leased(fixture: &BargeFixture, request: &ContainerLeaseRequest) -> ContainerLease {
+    match fixture.barge.container_lease(request).expect("lease") {
+        ContainerLeaseOutcome::Leased(lease) => lease,
+        other => panic!("expected lease, got {other:?}"),
+    }
+}
+
+/// A reservation made for a checkout under its own parent folder.
+struct Reserved {
+    id: String,
+    /// The lease handle. It is kept only when the reservation is held.
+    handle: Option<ContainerLease>,
+    parent: PathBuf,
+    checkout: PathBuf,
+}
+
+fn reserve(
+    fixture: &BargeFixture,
+    name: &str,
+    profile: &str,
+    project: &str,
+    held: bool,
+) -> Reserved {
+    let parent = fixture._temp.path().join(name);
+    let checkout = parent.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let handle = leased(fixture, &worker_request(profile, project, &checkout, held));
+    let id = handle.id().to_owned();
+    Reserved {
+        id,
+        handle: held.then_some(handle),
+        parent,
+        checkout,
+    }
+}
+
+/// Make a checkout's owner undetermined: its parent folder is gone.
+fn strand(reserved: &Reserved) {
+    fs::remove_dir_all(&reserved.parent).unwrap();
+}
+
+fn confirmed() -> ReleaseOptions {
+    ReleaseOptions {
+        release_undetermined: true,
+    }
+}
+
+fn teardown(profile: &str, project: &str, remove_volumes: bool) -> TeardownCall {
+    TeardownCall {
+        profile: profile.to_owned(),
+        project: project.to_owned(),
+        remove_volumes,
+    }
+}
+
+#[test]
+fn undetermined_owner_is_refused_by_default_and_released_only_on_confirmation() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "gone", "dev", "stranded", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status[0].liveness, ContainerLiveness::Undetermined);
+    assert!(status[0].ended.is_none());
+    assert!(!status[0].held);
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    let message = refusal.to_string();
+    assert!(
+        message.contains("project stranded in profile dev"),
+        "{message}"
+    );
+    assert!(message.contains(&owner.display().to_string()), "{message}");
+    assert!(message.contains("parent folder is missing"), "{message}");
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "stranded", false)]
+    );
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn undetermined_release_announces_its_stack_before_teardown() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "announced", "dev", "announced", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
+
+    let announced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let seen_by_teardown = Arc::clone(&announced);
+    runtime.set_on_teardown(move || {
+        assert_eq!(
+            seen_by_teardown.lock().unwrap().len(),
+            1,
+            "the release is announced before teardown"
+        );
+    });
+    let sink = Arc::clone(&announced);
+    let mut announce = move |line: &str| sink.lock().unwrap().push(line.to_owned());
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_announced(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+        &mut announce,
+    )
+    .unwrap();
+
+    let lines = announced.lock().unwrap();
+    assert_eq!(lines.len(), 1);
+    for needle in [
+        "undetermined container lease",
+        "project announced in profile dev",
+        owner.display().to_string().as_str(),
+        "parent folder is missing",
+        "Volumes are kept",
+        "Its stack has no containers.",
+        "older than this release can renew this lease without Barge seeing it",
+    ] {
+        assert!(
+            lines[0].contains(needle),
+            "missing {needle:?} in {:?}",
+            lines[0]
+        );
+    }
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "announced", false)]
+    );
+}
+
+#[test]
+fn live_owner_is_refused_even_when_undetermined_release_is_confirmed() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "live", "dev", "working", false);
+    assert!(reserved.checkout.exists());
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status[0].liveness, ContainerLiveness::Live);
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+}
+
+#[test]
+fn live_owner_with_a_released_hold_is_refused_on_every_release_path() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let mut reserved = reserve(&fixture, "released", "dev", "returning", true);
+    drop(reserved.handle.take());
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status[0].liveness, ContainerLiveness::Live);
+    assert_eq!(
+        status[0].ended.map(|ending| ending.reason),
+        Some(ContainerEndReason::HoldReleased)
+    );
+    assert!(!status[0].held);
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("is live"), "{refusal}");
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("is live"), "{refusal}");
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+}
+
+#[test]
+fn ended_owner_with_a_held_lease_is_refused_until_the_hold_is_released() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let mut reserved = reserve(&fixture, "ended-held", "dev", "gone", true);
+    fs::remove_dir(&reserved.checkout).unwrap();
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(
+        status[0].ended.map(|ending| ending.reason),
+        Some(ContainerEndReason::OwnerEnded)
+    );
+    assert!(status[0].held, "a run holds the reservation");
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("holds it"), "{refusal}");
+    assert!(
+        runtime.teardown_calls().is_empty(),
+        "a held stack is not torn down"
+    );
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+
+    drop(reserved.handle.take());
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "gone", true)]
+    );
+}
+
+#[test]
+fn held_undetermined_lease_is_refused_until_its_hold_is_released() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let mut reserved = reserve(&fixture, "held", "dev", "running", true);
+    strand(&reserved);
+
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status[0].liveness, ContainerLiveness::Undetermined);
+    assert!(status[0].held, "a run holds the reservation");
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("holds it"), "{refusal}");
+    assert!(runtime.teardown_calls().is_empty());
+
+    drop(reserved.handle.take());
+    assert!(!fixture.barge.container_status().unwrap()[0].held);
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
+    assert_eq!(runtime.teardown_calls().len(), 1);
+}
+
+#[test]
+fn owner_renewing_during_undetermined_release_keeps_its_reservation() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "renewing", "dev", "returning", false);
+    let renew_request = worker_request("dev", "returning", &reserved.checkout, false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let state_dir = fixture.state_dir.clone();
+    let folder = reserved.checkout.clone();
+    let renewed_id = reserved.id.clone();
+    runtime.set_on_teardown(move || {
+        // The owner's folder returns and the owner renews the same project.
+        fs::create_dir_all(&folder).unwrap();
+        let owner = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        let ContainerLeaseOutcome::Leased(renewed) =
+            owner.container_lease(&renew_request).expect("renew")
+        else {
+            panic!("expected renewal");
+        };
+        assert_eq!(renewed.id(), renewed_id, "renewal keeps the lease ID");
+    });
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("renewed"), "{refusal}");
+    assert_eq!(runtime.teardown_calls().len(), 1);
+    let kept = fixture.barge.container_status().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, reserved.id);
+    assert_eq!(kept[0].liveness, ContainerLiveness::Live);
+}
+
+#[test]
+fn undetermined_renewal_during_release_wins_while_liveness_stays_undetermined() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "still-stranded", "dev", "stranded", false);
+    let renew_request = worker_request("dev", "stranded", &reserved.checkout, false);
+    strand(&reserved);
+    let before = fixture.barge.container_status().unwrap()[0].revision;
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let state_dir = fixture.state_dir.clone();
+    let renewed_id = reserved.id.clone();
+    runtime.set_on_teardown(move || {
+        // The owner renews while its folder is still missing, so the lease
+        // stays undetermined and unheld. The renewal must still win.
+        let owner = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        let ContainerLeaseOutcome::Leased(renewed) =
+            owner.container_lease(&renew_request).expect("renew")
+        else {
+            panic!("expected renewal");
+        };
+        assert_eq!(renewed.id(), renewed_id, "renewal keeps the lease ID");
+    });
+
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("renewed"), "{refusal}");
+    assert_eq!(runtime.teardown_calls().len(), 1);
+
+    let kept = fixture.barge.container_status().unwrap();
+    assert_eq!(kept.len(), 1, "the renewed reservation is kept");
+    assert_eq!(kept[0].id, reserved.id);
+    assert_eq!(kept[0].liveness, ContainerLiveness::Undetermined);
+    assert!(kept[0].revision > before, "the renewal is recorded");
+}
+
+#[test]
+fn return_and_renewal_are_serialised_by_the_account_lock() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "boundary", "dev", "racing", false);
+    let request = worker_request("dev", "racing", &reserved.checkout, false);
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let state_dir = fixture.state_dir.clone();
+    let renewal = std::thread::spawn(move || {
+        // Renew only once the return holds the account lock, so the renewal
+        // can do no more than wait for it.
+        entered_rx.recv().expect("return started");
+        let owner = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        match owner.container_lease(&request).expect("renew") {
+            ContainerLeaseOutcome::Leased(lease) => lease.id().to_owned(),
+            other => panic!("expected a lease, got {other:?}"),
+        }
+    });
+
+    let expected = reserved.id.clone();
+    fixture
+        .barge
+        .container_return_if(&reserved.id, |current| {
+            assert_eq!(
+                current.map(|lease| lease.id.as_str()),
+                Some(expected.as_str())
+            );
+            entered_tx.send(()).expect("signal renewal");
+            Ok(())
+        })
+        .unwrap();
+
+    let renewed = renewal.join().expect("renewal thread");
+    assert_ne!(
+        renewed, reserved.id,
+        "a renewal after the return starts a new reservation"
+    );
+    let status = fixture.barge.container_status().unwrap();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].id, renewed);
+}
+
+#[test]
+fn missing_profile_returns_its_ended_reservation_without_teardown() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "removed-profile", "dev", "old", false);
+    fs::remove_dir(&reserved.checkout).unwrap();
+    assert_eq!(
+        fixture.barge.container_status().unwrap()[0]
+            .ended
+            .map(|ending| ending.reason),
+        Some(ContainerEndReason::OwnerEnded)
+    );
+
+    let runtime = FakeLeaseRuntime::new(&[]);
+    runtime.set_absent_profile("dev");
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id).unwrap();
+    assert!(runtime.teardown_calls().is_empty());
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn stopped_profile_refuses_ended_and_confirmed_undetermined_leases() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 4)]);
+    let ended = reserve(&fixture, "stopped-ended", "dev", "ended", false);
+    fs::remove_dir(&ended.checkout).unwrap();
+    let stranded = reserve(&fixture, "stopped-undetermined", "dev", "stranded", false);
+    strand(&stranded);
+
+    // `dev` exists but is stopped: it is not in the running list.
+    let runtime = FakeLeaseRuntime::new(&[]);
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal =
+        release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &ended.id).unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("not running"), "{refusal}");
+
+    let refusal = release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &stranded.id,
+        confirmed(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(refusal.to_string().contains("not running"), "{refusal}");
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 2);
+}
+
+#[test]
+fn container_status_reports_liveness_reason_and_hold_for_each_owner_state() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 4)]);
+    let live = reserve(&fixture, "live-held", "dev", "live", true);
+    let stranded = reserve(&fixture, "stranded", "dev", "stranded", false);
+    strand(&stranded);
+
+    let mut statuses = fixture.barge.container_status().unwrap();
+    statuses.sort_by(|a, b| a.project.cmp(&b.project));
+    let live_status = &statuses[0];
+    assert_eq!(live_status.liveness, ContainerLiveness::Live);
+    assert!(live_status.held);
+    assert!(live_status.undetermined_reason.is_none());
+    let live_json = serde_json::to_value(live_status).unwrap();
+    assert_eq!(live_json["liveness"], "live");
+    assert!(live_json.get("undetermined_reason").is_none());
+
+    let stranded_status = &statuses[1];
+    assert_eq!(stranded_status.liveness, ContainerLiveness::Undetermined);
+    assert!(stranded_status.ended.is_none());
+    assert!(!stranded_status.held);
+    assert_eq!(
+        stranded_status.undetermined_reason.as_deref(),
+        Some("the checkout's parent folder is missing")
+    );
+    let stranded_json = serde_json::to_value(stranded_status).unwrap();
+    assert_eq!(stranded_json["liveness"], "undetermined");
+    assert_eq!(
+        stranded_json["undetermined_reason"],
+        "the checkout's parent folder is missing"
+    );
+    drop(live.handle);
+}
+
+#[test]
+fn unconfirmed_refusal_names_the_stack_and_the_older_consumer_risk() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "named", "dev", "named", false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack("dev", "named", &["named-web-1", "named-db-1"]);
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    let message = refusal.to_string();
+    for needle in [
+        "Its stack has 2 containers: named-web-1, named-db-1.",
+        "keep its volumes",
+        "older than this release can renew this lease without Barge seeing it",
+        "Make sure nothing uses project named before you confirm.",
+    ] {
+        assert!(
+            message.contains(needle),
+            "missing {needle:?} in {message:?}"
+        );
+    }
+    assert!(runtime.teardown_calls().is_empty());
+    assert_eq!(fixture.barge.container_status().unwrap().len(), 1);
+}
+
+#[test]
+fn stack_that_cannot_be_listed_does_not_block_a_confirmed_release() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "unlisted", "dev", "unlisted", false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack_unavailable("dev", "unlisted", "engine busy");
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    let refusal = release_container_with_runtime(&fixture.barge, &runtime, &lock_dir, &reserved.id)
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("Barge could not list its containers: engine busy."),
+        "{refusal}"
+    );
+
+    release_container_with_runtime_options(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "unlisted", false)]
+    );
+    assert!(fixture.barge.container_status().unwrap().is_empty());
+}
+
+#[test]
+fn undetermined_preview_names_owner_reason_and_stack_and_refuses_other_owners() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "preview", "dev", "preview", false);
+    let owner = fs::canonicalize(&reserved.checkout).unwrap();
+    strand(&reserved);
+    let live = reserve(&fixture, "preview-live", "dev", "preview-live", false);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    runtime.set_stack("dev", "preview", &["preview-web-1"]);
+    let preview =
+        undetermined_release_preview_with_runtime(&fixture.barge, &runtime, &reserved.id).unwrap();
+    assert_eq!(preview.id, reserved.id);
+    assert_eq!(preview.project, "preview");
+    assert_eq!(preview.profile, "dev");
+    assert!(preview.owner.contains(&owner.display().to_string()));
+    assert!(preview.reason.contains("parent folder is missing"));
+    assert_eq!(
+        preview.stack,
+        StackContainers::Listed(vec!["preview-web-1".to_owned()])
+    );
+
+    let refusal =
+        undetermined_release_preview_with_runtime(&fixture.barge, &runtime, &live.id).unwrap_err();
+    assert_eq!(refusal.kind(), ErrorKind::Refused);
+    assert!(
+        refusal.to_string().contains("is not undetermined"),
+        "{refusal}"
+    );
+}
+
+/// The base library's repeat for a persistent request, run the way an older
+/// consumer runs it: the owner and ending checks, then the same lease ID
+/// returned with nothing written. The revision-aware library does not run this.
+fn legacy_renew(account: &Barge, request: &ContainerLeaseRequest) -> Result<String, String> {
+    let lease = account
+        .container_status()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|entry| entry.profile == request.profile && entry.project == request.project)
+        .ok_or_else(|| "no reservation".to_owned())?;
+    if lease.owner != request.owner {
+        return Err(format!("reserved by lease {}", lease.id));
+    }
+    if lease.ended.is_some() {
+        return Err(format!(
+            "lease {} has ended and needs to be returned",
+            lease.id
+        ));
+    }
+    Ok(lease.id)
+}
+
+/// A consumer on a Barge that predates renewal tracking renews during an
+/// undetermined release. The renewal succeeds and writes nothing, so the release
+/// still removes the reservation and tears down the stack with volumes kept.
+/// This test pins that documented limit.
+#[test]
+fn older_consumer_renewal_during_undetermined_release_is_unseen_and_its_reservation_is_lost() {
+    let fixture = BargeFixture::new();
+    fixture.declare_profiles(&[("dev", 2)]);
+    let reserved = reserve(&fixture, "legacy", "dev", "legacy", false);
+    let old_request = worker_request("dev", "legacy", &reserved.checkout, false);
+    strand(&reserved);
+
+    let runtime = FakeLeaseRuntime::new(&["dev"]);
+    let state_dir = fixture.state_dir.clone();
+    let lease_id = reserved.id.clone();
+    let renewal = Arc::new(Mutex::new(None::<Result<String, String>>));
+    let recorded = Arc::clone(&renewal);
+    runtime.set_on_teardown(move || {
+        let older = Barge::open_with(
+            &state_dir,
+            Arc::new(FakeOs::new()),
+            Arc::new(ManualClock::new(1_700_000_000_000)),
+        )
+        .expect("reopen account");
+        let revision_before = older.container_status().unwrap()[0].revision;
+        let result = legacy_renew(&older, &old_request);
+        assert_eq!(
+            result,
+            Ok(lease_id),
+            "the older consumer's renewal succeeds"
+        );
+        assert_eq!(
+            older.container_status().unwrap()[0].revision,
+            revision_before,
+            "and the older library writes nothing"
+        );
+        *recorded.lock().unwrap() = Some(result);
+    });
+
+    let announced = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&announced);
+    let mut announce = move |line: &str| sink.lock().unwrap().push(line.to_owned());
+    let lock_dir = default_sweep_lock_dir(&fixture.state_dir);
+    release_container_announced(
+        &fixture.barge,
+        &runtime,
+        &lock_dir,
+        &reserved.id,
+        confirmed(),
+        &mut announce,
+    )
+    .unwrap();
+
+    assert_eq!(
+        *renewal.lock().unwrap(),
+        Some(Ok(reserved.id.clone())),
+        "the older renewal ran during teardown"
+    );
+    assert_eq!(
+        runtime.teardown_calls(),
+        vec![teardown("dev", "legacy", false)],
+        "the older consumer's stack is torn down with its volumes kept"
+    );
+    assert!(
+        fixture.barge.container_status().unwrap().is_empty(),
+        "the older consumer's reservation is lost"
+    );
+    let lines = announced.lock().unwrap();
+    assert!(
+        lines[0].contains("older than this release can renew this lease without Barge seeing it"),
+        "{}",
+        lines[0]
     );
 }

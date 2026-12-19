@@ -24,6 +24,10 @@ pub(super) struct LeaseRecord {
     pub(super) hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) checkout_location: Option<CheckoutLocation>,
+    /// Bumped by every successful renewal, so an operation that read the lease
+    /// earlier can tell that its owner renewed it since.
+    #[serde(default)]
+    pub(super) revision: u64,
     /// Fields this build does not know, kept so a write puts them back.
     #[serde(default, flatten, skip_serializing_if = "crate::extra::is_empty")]
     pub(super) extra: crate::Extra,
@@ -43,6 +47,7 @@ impl LeaseRecord {
             class: request.class,
             hold: request.hold,
             checkout_location,
+            revision: 0,
             extra: crate::Extra::new(),
         })
     }

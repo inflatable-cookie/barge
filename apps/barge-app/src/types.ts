@@ -209,6 +209,20 @@ export interface ContainerLeaseView {
   class: "worker" | "interactive";
   ended: "owner_ended" | "hold_released" | null;
   remove_volumes: boolean;
+  liveness: "live" | "ended" | "undetermined";
+  undetermined_reason: string | null;
+  held: boolean;
+}
+
+/** What an undetermined lease's release would tear down, shown before confirming. */
+export interface ContainerReleasePreview {
+  id: string;
+  project: string;
+  profile: string;
+  owner: string;
+  reason: string;
+  containers: Array<string>;
+  containers_unavailable: string | null;
 }
 
 export interface WorkSnapshot {
@@ -297,7 +311,8 @@ export interface AppApi {
   workStatus(): Promise<WorkSnapshot>;
   stopService(machine: string, id: string): Promise<void>;
   renewService(machine: string, id: string): Promise<void>;
-  releaseContainer(id: string): Promise<void>;
+  releaseContainer(id: string, undetermined?: boolean): Promise<void>;
+  containerReleasePreview(id: string): Promise<ContainerReleasePreview>;
   networkStatus(): Promise<NetworkSnapshot>;
   openUrl(url: string): Promise<void>;
   preferences(): Promise<Preferences>;

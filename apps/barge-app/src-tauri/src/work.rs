@@ -4,10 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use barge::container::{ContainerClass, ContainerEndReason, ContainerOwner};
+use barge::container::{ContainerClass, ContainerEndReason, ContainerLiveness, ContainerOwner};
 use barge::run::{MachineEndReason, RunOwner};
 use barge::Barge;
-pub use barge_containers::leases::release_container;
+pub use barge_containers::leases::{
+    release_container_with_options, undetermined_release_preview, ReleaseOptions, StackContainers,
+    UndeterminedReleasePreview,
+};
 #[cfg(test)]
 pub(crate) use barge_containers::leases::{
     release_container_with_runtime, teardown_compose_project,
@@ -61,6 +64,37 @@ pub struct ServiceSourceError {
     pub error: String,
 }
 
+/// What an undetermined lease's release would tear down, shown before the
+/// operator confirms it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContainerReleasePreview {
+    pub id: String,
+    pub project: String,
+    pub profile: String,
+    pub owner: String,
+    pub reason: String,
+    pub containers: Vec<String>,
+    pub containers_unavailable: Option<String>,
+}
+
+impl From<UndeterminedReleasePreview> for ContainerReleasePreview {
+    fn from(preview: UndeterminedReleasePreview) -> Self {
+        let (containers, containers_unavailable) = match preview.stack {
+            StackContainers::Listed(names) => (names, None),
+            StackContainers::Unavailable(reason) => (Vec::new(), Some(reason)),
+        };
+        Self {
+            id: preview.id,
+            project: preview.project,
+            profile: preview.profile,
+            owner: preview.owner,
+            reason: preview.reason,
+            containers,
+            containers_unavailable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContainerLeaseView {
     pub id: String,
@@ -70,6 +104,9 @@ pub struct ContainerLeaseView {
     pub class: &'static str,
     pub ended: Option<&'static str>,
     pub remove_volumes: bool,
+    pub liveness: &'static str,
+    pub undetermined_reason: Option<String>,
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -211,6 +248,13 @@ pub fn read_local(
                 ContainerEndReason::HoldReleased => "hold_released",
             }),
             remove_volumes: lease.ended.is_some_and(|ending| ending.remove_volumes),
+            liveness: match lease.liveness {
+                ContainerLiveness::Live => "live",
+                ContainerLiveness::Ended => "ended",
+                ContainerLiveness::Undetermined => "undetermined",
+            },
+            undetermined_reason: lease.undetermined_reason,
+            held: lease.held,
         })
         .collect();
 
@@ -495,6 +539,32 @@ mod tests {
                 partial_error: Some("registry unreadable".into()),
                 lease_deadlines_ms: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn container_release_preview_carries_either_the_stack_or_why_it_is_unlisted() {
+        let preview = |stack| UndeterminedReleasePreview {
+            id: "ctr-1".to_owned(),
+            project: "app".to_owned(),
+            profile: "colima".to_owned(),
+            owner: "/home/kit/app".to_owned(),
+            reason: "the checkout's parent folder is missing".to_owned(),
+            stack,
+        };
+        let listed = ContainerReleasePreview::from(preview(StackContainers::Listed(vec![
+            "app-web-1".to_owned(),
+        ])));
+        assert_eq!(listed.containers, vec!["app-web-1".to_owned()]);
+        assert_eq!(listed.containers_unavailable, None);
+
+        let unlisted = ContainerReleasePreview::from(preview(StackContainers::Unavailable(
+            "engine busy".to_owned(),
+        )));
+        assert!(unlisted.containers.is_empty());
+        assert_eq!(
+            unlisted.containers_unavailable.as_deref(),
+            Some("engine busy")
         );
     }
 }

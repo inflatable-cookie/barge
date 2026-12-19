@@ -79,6 +79,16 @@ Ended worker leases still count against the limit until returned. The leased
 project stays reserved for cleanup. `container_return(id)` drops the
 reservation and succeeds if the ID has already gone.
 
+`container_status` reports each lease's `liveness`: `live`, `ended`, or
+`undetermined`. An undetermined lease carries `undetermined_reason`, one of
+the checks that failed: a registered volume holding the checkout is absent,
+the filesystem holding it changed device, or its parent folder is missing.
+`held` says whether a run holds the reservation now. A held lease, or one whose
+hold check cannot be read, counts as held. `revision` rises on every successful
+renewal, so a caller that read the lease earlier can see that its owner renewed
+it since, even when liveness and hold did not change. Undetermined leases count against
+the limit like any other until returned.
+
 ## Consumer duties
 
 - Before leasing or during cleanup, read `container_status`. Tear down each
@@ -110,15 +120,60 @@ inconclusive status also fails and is never treated as running.
 
 ```
 barge container status [--json]
-barge container release <id> [--json]
+barge container release <id> [--release-undetermined] [--json]
 ```
 
-Release requires an ended lease and a running Colima profile. Under the profile
-sweep lock, Barge tears down the recorded Compose project, removes its volumes
-when the lease policy requests it, verifies removal, and only then returns the
-reservation. Failures keep the reservation. Repeating the CLI release of a
-missing lease succeeds; the app reports a missing lease as stale. Both use the
-same library path.
+Release tears down an ended lease's stack and returns its reservation. Under
+the profile sweep lock, Barge re-reads the lease, tears down the recorded
+Compose project, removes its volumes when the lease policy requests it,
+verifies removal, and only then returns the reservation. Failures keep the
+reservation. Barge then checks the lease's eligibility again and removes it in
+the same step, under the account lock that renewals and hold acquisitions also
+take. A renewal or hold taken during teardown keeps the reservation, though its
+stack may already be down. One taken after the removal starts a new
+reservation.
+
+Release refuses in these cases and keeps the reservation:
+
+- the owner is live and its stack still runs, whatever the lease's ending,
+  including a released hold (the flag does not change this);
+- the owner renewed the lease after the release read it, including during
+  teardown, whatever its liveness;
+- a run holds the lease, whatever its owner state;
+- `--release-undetermined` is passed for an owner that is live (it applies only
+  to an undetermined owner);
+- the profile exists in Colima but is stopped, since its stack cannot be
+  verified or torn down; and
+- teardown fails.
+
+A profile that no longer exists in Colima in any state has no stack left, so
+its reservation returns without a teardown.
+
+An undetermined lease is refused unless `--release-undetermined` is given. The
+refusal names the project, the profile, the recorded owner path and the reason
+Barge cannot decide liveness. With the flag, Barge tears down the project's
+containers and keeps its volumes, because it cannot prove the owner is gone. The
+flag never overrides a live owner or a held lease. Before any teardown, the
+release announces the project, profile, recorded owner path and reason, so the
+operator sees them even when the flag is passed directly. The CLI writes that
+line to stderr, which keeps `--json` output on stdout whole. The app offers the
+same release behind a confirmation that names the project and says volumes are
+kept.
+
+The refusal, the announcement and the app confirmation list the stack's
+containers, running or stopped, or say why Barge could not list them. An
+unlistable stack does not block the release.
+
+Limit: a consumer built on a Barge that predates renewal tracking renews a
+persistent lease by returning the same ID and writing nothing, so Barge cannot
+see that renewal. If such a consumer renews during an undetermined release, the
+release still removes its reservation and tears down its stack, with volumes
+kept. A renewal by a Barge built with this change is seen and wins. Because of
+this limit, the operator must make sure nothing uses the project before
+confirming. The refusal, the announcement and the app confirmation say so.
+Repeating the CLI release of a missing lease succeeds; the app reports a
+missing lease as stale. Both use the same library path,
+`release_container_with_runtime_options` with `ReleaseOptions`.
 See the [JSON contract](contracts/consumption.md#success-documents).
 
 ## Colima VirtioFS release

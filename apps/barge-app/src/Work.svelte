@@ -19,6 +19,7 @@
   import type {
     AppApi,
     ContainerLeaseView,
+    ContainerReleasePreview,
     ServiceRunView,
     WorkSnapshot,
   } from "./types";
@@ -37,12 +38,22 @@
     | { kind: "container"; value: ContainerLeaseView };
   type Confirmation =
     | { kind: "stop"; service: Service }
-    | { kind: "release"; lease: ContainerLeaseView };
+    | { kind: "release"; lease: ContainerLeaseView }
+    | { kind: "release_undetermined"; lease: ContainerLeaseView };
   type Action = "Renew" | "Stop" | "Release" | "Copy URL" | "Open in browser";
   type Feedback =
     | { kind: "working"; action: Action }
     | { kind: "success" | "error"; message: string };
   let confirm = $state.raw<Confirmation | null>(null);
+  // The stack an undetermined release would tear down. The confirmation opens
+  // only once this has settled, so the operator sees the listing before they confirm.
+  type ReleaseStack = {
+    id: string;
+    preview: ContainerReleasePreview | null;
+    error: string | null;
+  };
+  let releasePreview = $state.raw<ReleaseStack | null>(null);
+  let listingStack = $state.raw<string | null>(null);
   const feedback = new SvelteMap<string, Feedback>();
   const selection = itemSelection<RecordItem>();
 
@@ -223,6 +234,13 @@
     return { label: "Active", tone: "success" as const };
   }
 
+  function containerState(lease: ContainerLeaseView) {
+    if (lease.liveness === "undetermined") {
+      return { label: "Owner undetermined", tone: "warning" as const };
+    }
+    return endedState(lease.ended);
+  }
+
   function serviceActionAvailable(service: Service) {
     return (
       !serviceIsStale(service) &&
@@ -241,8 +259,12 @@
       !!snapshot?.containers.some(
         (item) =>
           item.id === lease.id &&
-          item.ended !== null &&
-          item.remove_volumes === lease.remove_volumes,
+          (lease.liveness === "undetermined"
+            ? item.liveness === "undetermined" && !item.held
+            : item.ended !== null &&
+              !item.held &&
+              item.liveness !== "live" &&
+              item.remove_volumes === lease.remove_volumes),
       )
     );
   }
@@ -272,6 +294,46 @@
     }
   }
 
+  async function openUndeterminedRelease(lease: ContainerLeaseView) {
+    if (listingStack !== null) {
+      return;
+    }
+    listingStack = lease.id;
+    releasePreview = null;
+    let next: ReleaseStack;
+    try {
+      next = {
+        id: lease.id,
+        preview: await api.containerReleasePreview(lease.id),
+        error: null,
+      };
+    } catch (error) {
+      next = { id: lease.id, preview: null, error: describeError(error) };
+    }
+    releasePreview = next;
+    listingStack = null;
+    confirm = { kind: "release_undetermined", lease };
+  }
+
+  function undeterminedStackNote(lease: ContainerLeaseView): string {
+    const current = releasePreview?.id === lease.id ? releasePreview : null;
+    if (current?.error) {
+      return `Barge could not check the stack: ${current.error}.`;
+    }
+    const preview = current?.preview;
+    if (!preview) {
+      return "Barge did not return the stack's containers.";
+    }
+    if (preview.containers_unavailable !== null) {
+      return `Barge could not list its containers: ${preview.containers_unavailable}.`;
+    }
+    if (preview.containers.length === 0) {
+      return "Its stack has no containers.";
+    }
+    const noun = preview.containers.length === 1 ? "container" : "containers";
+    return `Its stack has ${preview.containers.length} ${noun}: ${preview.containers.join(", ")}.`;
+  }
+
   async function runConfirmed() {
     const pending = confirm;
     confirm = null;
@@ -290,6 +352,18 @@
         `container:${lease.id}`,
         "Release",
         () => api.releaseContainer(lease.id),
+        "Lease released",
+        true,
+      );
+    } else if (
+      pending?.kind === "release_undetermined" &&
+      releaseAvailable(pending.lease)
+    ) {
+      const { lease } = pending;
+      await perform(
+        `container:${lease.id}`,
+        "Release",
+        () => api.releaseContainer(lease.id, true),
         "Lease released",
         true,
       );
@@ -323,7 +397,9 @@
         ? { label: "Action failed", tone: "danger" as const }
         : record.kind === "service"
           ? serviceState(record.value)
-          : endedState(record.value.ended)}
+          : record.kind === "container"
+            ? containerState(record.value)
+            : endedState(record.value.ended)}
   <OverviewRow
     itemKey={key}
     name={record.kind === "service"
@@ -590,17 +666,46 @@
       </dl>
     {:else}
       {@const lease = selected.value}
-      {@const state = endedState(lease.ended)}
+      {@const state = containerState(lease)}
       <StatusIndicator status={state.tone} label={state.label} />
       <dl class="detail-facts">
         <DetailFact label="Class" value={lease.class} />
         <DetailFact label="Owner" value={lease.owner} />
         <DetailFact label="Lease ID" value={lease.id} />
       </dl>
-      {#if !lease.ended}
+      {#if lease.liveness === "undetermined"}
+        <p class="muted">
+          Barge cannot tell whether this owner is still running:
+          {lease.undetermined_reason ?? "unknown"}. Releasing tears down the
+          stack and keeps its volumes. A consumer on an older Barge can renew
+          unseen, so make sure nothing uses this project first.
+        </p>
+        {#if lease.held}
+          <p class="muted">A run holds this reservation. Release the hold first.</p>
+        {:else if releaseAvailable(lease)}
+          <div class="detail-controls">
+            <Button
+              className="destructive"
+              variant="ghost"
+              tone="danger"
+              disabled={busy || listingStack !== null}
+              onClick={() => openUndeterminedRelease(lease)}
+            >
+              {listingStack === lease.id ? "Checking stack…" : "Release…"}
+            </Button>
+          </div>
+        {/if}
+      {:else if !lease.ended}
         <p class="muted">
           Stop the owning stack before releasing this reservation.
         </p>
+      {:else if lease.liveness === "live"}
+        <p class="muted">
+          Its owner is still running. Stop the owning stack before releasing
+          this reservation.
+        </p>
+      {:else if lease.held}
+        <p class="muted">A run holds this reservation. Release the hold first.</p>
       {:else if releaseAvailable(lease)}
         <div class="detail-controls">
           <Button
@@ -636,7 +741,9 @@
     ? `Stop ${confirm.service.name} on ${confirm.service.machine}?`
     : confirm?.kind === "release"
       ? `Release ${confirm.lease.profile} / ${confirm.lease.project}?`
-      : ""}
+      : confirm?.kind === "release_undetermined"
+        ? `Release undetermined ${confirm.lease.profile} / ${confirm.lease.project}?`
+        : ""}
   description={confirm?.kind === "stop"
     ? "This stops the running service and closes any active tunnels."
     : confirm?.kind === "release"
@@ -645,7 +752,9 @@
             ? "including its volumes"
             : "while keeping its volumes"
         }, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
-      : ""}
+      : confirm?.kind === "release_undetermined"
+        ? `Barge cannot tell whether the owner at ${confirm.lease.owner} is still running (${confirm.lease.undetermined_reason ?? "unknown"}). ${undeterminedStackNote(confirm.lease)} This tears down the stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, then releases reservation ${confirm.lease.id}. A consumer on a Barge older than this release can renew without Barge seeing it, and the reservation would still be removed. Make sure nothing uses ${confirm.lease.project} before you confirm. If teardown fails or the profile is stopped, the reservation is kept.`
+        : ""}
   confirmLabel={confirm?.kind === "stop" ? "Stop" : "Release"}
   tone="danger"
   onConfirm={runConfirmed}
