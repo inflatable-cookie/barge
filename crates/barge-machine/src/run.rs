@@ -722,6 +722,7 @@ struct Connection<T> {
     wake_window: Option<WakeWindow<'static>>,
 }
 
+#[derive(Debug)]
 struct SyncError {
     stage: RunStage,
     error: Error,

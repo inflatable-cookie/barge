@@ -3851,4 +3851,37 @@ fn placement_skips_machine_known_to_refuse_native_runs_for_native_requests_only(
         panic!("expected broken-native to be selected for containerized image run");
     };
     assert_eq!(machine, "broken-native");
+
+    // Once broken-native recovers and reports native_refusal: None, placement
+    // selects it again for native runs.
+    let recovered_probe = MapProbe::from_entries([
+        (
+            "broken-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: vec!["playwright".to_owned()],
+                native_refusal: None,
+            },
+        ),
+        (
+            "healthy-native",
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: vec!["images".to_owned()],
+                run_images: Vec::new(),
+                native_refusal: None,
+            },
+        ),
+    ]);
+    let RunPreview::Remote { machine, .. } = fixture
+        .barge
+        .run_preview_with_probe(&native_req, &recovered_probe)
+        .unwrap()
+    else {
+        panic!("expected recovered machine to be selected for native run");
+    };
+    assert_eq!(machine, "broken-native");
 }

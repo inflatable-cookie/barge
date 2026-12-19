@@ -776,8 +776,11 @@ platform runs and execute commands it is sent, strictly within these limits:
   daemon probes that the user manager applies the hide and read-only sets at
   startup and
   before a native run. Once a probe passes it is not repeated. A refused probe
-  is run again on the next native run, so a user manager that was not ready at
-  boot is picked up without a restart. While it is refused, native runs fail
+  is run again on the next native run, and a refused `GET /v1/state?runs=1`
+  readiness state triggers a bounded background re-probe at most every 30
+  seconds (without blocking state reads), so a user manager that was not ready
+  at boot returns to normal placement without a restart. While it is refused,
+  native runs fail
   with `409 native_isolation_unavailable` and a message naming the `"none"`
   opt-out; they never fall back to running unisolated. Cancel, budget and
   shutdown stop the unit and verify it is gone.

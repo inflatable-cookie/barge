@@ -1928,28 +1928,56 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
+    /// Check only the host prerequisites needed to run a Linux `runs.isolation: "unit"`
+    /// test (Landlock ABI 9, `XDG_RUNTIME_DIR`, and a reachable systemd user manager).
+    /// Returns `None` with a visible skip notice when a prerequisite is absent.
+    /// Once these pass, any failure in `probe(...)` is an enforcement regression and
+    /// must fail the test rather than skip.
+    #[cfg(target_os = "linux")]
+    fn require_linux_unit_prerequisites(host: &HostEnv) -> Option<PathBuf> {
+        if !landlock::supported() {
+            eprintln!("skipped: Landlock ABI 9 is unavailable on this kernel");
+            return None;
+        }
+        let Ok(runtime) = runtime_dir() else {
+            eprintln!("skipped: XDG_RUNTIME_DIR is unset (no systemd user manager)");
+            return None;
+        };
+        let unit = format!("{UNIT_PREFIX}prereq-{}", std::process::id());
+        let mut cmd = systemd_run(host, &runtime, &unit);
+        cmd.args(["--", "/bin/true"]);
+        match Invocation::new(cmd, "systemd user manager check", PROBE_TIMEOUT).output() {
+            Ok(output) if output.status.success() => Some(runtime),
+            Ok(output) => {
+                eprintln!(
+                    "skipped: systemd user manager is unavailable ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                None
+            }
+            Err(error) => {
+                eprintln!("skipped: systemd-run is unavailable: {error}");
+                None
+            }
+        }
+    }
+
     /// Under Linux `runs.isolation: "unit"`, a native run can read from
     /// `barged/mirrors` (needed for Git alternates) but cannot write to it,
     /// and cannot see `barged/logs`.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_unit_denies_mirror_writes_while_allowing_reads() {
-        if !landlock::supported() {
-            eprintln!("skipped: Landlock ABI 9 is unavailable on this kernel");
-            return;
-        }
-        let Ok(runtime) = runtime_dir() else {
-            eprintln!("skipped: XDG_RUNTIME_DIR is unset (no systemd user manager)");
+        let host = HostEnv::from_process();
+        let Some(runtime) = require_linux_unit_prerequisites(&host) else {
             return;
         };
-        let host = HostEnv::from_process();
         let temp = barge::testing::TempDir::new("native-unit-mirror-ro").expect("temp dir");
         let registry = temp.folder("registry").expect("registry dir");
         let private = PrivatePaths::default();
-        if let Err(reason) = probe(&host, &runtime, &registry, &private) {
-            eprintln!("skipped: systemd user manager isolation probe unavailable: {reason}");
-            return;
-        }
+        probe(&host, &runtime, &registry, &private)
+            .expect("systemd user manager must enforce hide and read-only isolation");
         let mirrors = temp.folder("mirrors").expect("mirrors dir");
         fs::write(mirrors.join("HEAD"), b"ref: refs/heads/main\n").expect("mirror file");
         let logs = temp.folder("logs").expect("logs dir");
@@ -2005,6 +2033,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
         use std::sync::Arc;
 
         use barge::run::RunPhase;
@@ -2013,29 +2043,22 @@ mod tests {
 
         use crate::runs::git_credentials::{self, PhaseSecrets};
 
-        if !landlock::supported() {
-            eprintln!("skipped: Landlock ABI 9 is unavailable on this kernel");
-            return;
-        }
-        let Ok(runtime) = runtime_dir() else {
-            eprintln!("skipped: XDG_RUNTIME_DIR is unset (no systemd user manager)");
+        let host = HostEnv::from_process();
+        let Some(runtime) = require_linux_unit_prerequisites(&host) else {
             return;
         };
-        let host = HostEnv::from_process();
         let temp = barge::testing::TempDir::new("native-unit-cred-relay").expect("temp dir");
         let short = temp.short_alias().expect("short alias");
         let registry = temp.folder("registry").expect("registry dir");
         let private = PrivatePaths::default();
-        if let Err(reason) = probe(&host, &runtime, &registry, &private) {
-            eprintln!("skipped: systemd user manager isolation probe unavailable: {reason}");
-            return;
-        }
+        probe(&host, &runtime, &registry, &private)
+            .expect("systemd user manager must enforce hide and read-only isolation");
 
         let build_a = short.child("a");
         let build_b = short.child("b");
         fs::create_dir_all(&build_a).expect("build_a");
         fs::create_dir_all(&build_b).expect("build_b");
-        let audit = Arc::new(|_line: &str| {});
+        let audit: git_credentials::AuditLogger = Arc::new(|_line: &str| {});
         let secret_a = ResolvedSecret {
             name: "git_a".to_string(),
             phases: vec![RunPhase::Prepare],
@@ -2077,6 +2100,25 @@ mod tests {
         let sock_a = phase_a.cred_socket().expect("phase a socket");
         let sock_b = phase_b.cred_socket().expect("phase b socket");
 
+        // Baseline: outside the unit, phase B's socket is live and serves its credential.
+        {
+            let mut stream = UnixStream::connect(sock_b).expect("baseline connect phase b");
+            stream
+                .write_all(b"protocol=https\nhost=github.com\npath=org/repo-b\n\n")
+                .expect("write baseline request");
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .expect("read baseline reply");
+            assert!(
+                reply.contains("password=tok-phase-b"),
+                "baseline phase b reply: {reply}"
+            );
+        }
+
         let mut policy = landlock::LandlockPolicy::empty();
         policy.allow_socket(sock_a).expect("pin phase a socket");
 
@@ -2088,6 +2130,15 @@ mod tests {
         .expect("exec helper");
         let status = temp.child("status");
         let env = BTreeMap::from([("PATH".to_string(), host.path.clone())]);
+        let check_eacces = if Path::new("/usr/bin/python3").exists() {
+            format!(
+                "errno=$(/usr/bin/python3 -c 'import socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1]); print(0)\nexcept OSError as e:\n print(e.errno)' '{sb}')\n\
+                 if [ \"$errno\" != \"13\" ]; then echo \"expected EACCES (13) on phase b socket, got $errno\" >&2; exit 23; fi\n",
+                sb = sock_b.display()
+            )
+        } else {
+            String::new()
+        };
         let script = format!(
             "set -e\n\
              out=$(printf 'protocol=https\\nhost=github.com\\npath=org/repo-a\\n\\n' | '{helper}' '{sub}' '{sa}' get)\n\
@@ -2095,10 +2146,17 @@ mod tests {
                *password=tok-phase-a*) ;;\n\
                *) echo \"unexpected phase a output: $out\" >&2; exit 20 ;;\n\
              esac\n\
-             other=$(printf 'protocol=https\\nhost=github.com\\npath=org/repo-b\\n\\n' | '{helper}' '{sub}' '{sb}' get 2>/dev/null || true)\n\
+             set +e\n\
+             other=$(printf 'protocol=https\\nhost=github.com\\npath=org/repo-b\\n\\n' | '{helper}' '{sub}' '{sb}' get)\n\
+             rc=$?\n\
+             set -e\n\
+             if [ \"$rc\" -ne 1 ]; then echo \"expected phase b helper exit 1, got $rc (out=$other)\" >&2; exit 21; fi\n\
              case \"$other\" in\n\
-               *tok-phase-b*) echo \"other phase socket was reachable\" >&2; exit 21 ;;\n\
+               *tok-phase-b*) echo \"other phase socket leaked credential\" >&2; exit 22 ;;\n\
+               *quit=1*) ;;\n\
+               *) echo \"expected quit=1 from refused phase b helper, got: $other\" >&2; exit 22 ;;\n\
              esac\n\
+             {check_eacces}\
              exit 0\n",
             helper = helper.display(),
             sub = git_credentials::GIT_CREDENTIAL_SUBCOMMAND,

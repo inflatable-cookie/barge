@@ -3151,4 +3151,32 @@ fn prepare_start_refuses_native_run_before_sync_when_daemon_refuses_native() {
     assert_eq!(client.have_calls.load(Ordering::Relaxed), 0);
     assert_eq!(client.upload_calls.load(Ordering::Relaxed), 0);
     assert!(client.started.lock().unwrap().is_none());
+
+    // Once the daemon recovers and reports native_isolation.ready = true,
+    // prepare_start admits the native run and proceeds to sync.
+    let mut recovered_state = crate::State::new(PowerState::Awake, 2);
+    recovered_state.native_isolation = Some(crate::NativeIsolationState {
+        ready: true,
+        reason: None,
+    });
+    let recovered = RemoteIdentity::from_state(recovered_state).unwrap();
+    assert!(recovered.native_refusal.is_none());
+    let prepared = prepare_start(
+        &client,
+        SyncTarget {
+            machine: lease.machine(),
+            slot: Some(lease.slot()),
+        },
+        &request,
+        &mut progress,
+        None,
+        &recovered,
+        Vec::new(),
+        None,
+        &mut events,
+        None,
+    )
+    .expect("recovered daemon must admit native run");
+    assert!(prepared.is_some());
+    assert_eq!(client.have_calls.load(Ordering::Relaxed), 1);
 }
