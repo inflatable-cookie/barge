@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::work::{
-    read_local, read_services, release_container, renew_service, stop_service, WorkSnapshot,
+    read_local, read_services, release_container_with_options, renew_service, stop_service,
+    ReleaseOptions, WorkSnapshot,
 };
 
 fn build_work_snapshot(
@@ -96,10 +97,13 @@ pub async fn work_service_renew(machine: String, id: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-pub async fn work_container_release(id: String) -> Result<(), String> {
+pub async fn work_container_release(id: String, undetermined: bool) -> Result<(), String> {
     super::blocking(move || {
         let account = barge::Barge::open().map_err(|error| error.to_string())?;
-        release_container(&account, &id).map_err(|error| error.to_string())
+        let options = ReleaseOptions {
+            release_undetermined: undetermined,
+        };
+        release_container_with_options(&account, &id, options).map_err(|error| error.to_string())
     })
     .await
 }

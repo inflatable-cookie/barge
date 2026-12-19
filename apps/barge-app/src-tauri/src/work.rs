@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use barge::container::{ContainerClass, ContainerEndReason, ContainerOwner};
+use barge::container::{ContainerClass, ContainerEndReason, ContainerLiveness, ContainerOwner};
 use barge::run::{MachineEndReason, RunOwner};
 use barge::Barge;
-pub use barge_containers::leases::release_container;
+pub use barge_containers::leases::{release_container_with_options, ReleaseOptions};
 #[cfg(test)]
 pub(crate) use barge_containers::leases::{
     release_container_with_runtime, teardown_compose_project,
@@ -70,6 +70,9 @@ pub struct ContainerLeaseView {
     pub class: &'static str,
     pub ended: Option<&'static str>,
     pub remove_volumes: bool,
+    pub liveness: &'static str,
+    pub undetermined_reason: Option<String>,
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -211,6 +214,13 @@ pub fn read_local(
                 ContainerEndReason::HoldReleased => "hold_released",
             }),
             remove_volumes: lease.ended.is_some_and(|ending| ending.remove_volumes),
+            liveness: match lease.liveness {
+                ContainerLiveness::Live => "live",
+                ContainerLiveness::Ended => "ended",
+                ContainerLiveness::Undetermined => "undetermined",
+            },
+            undetermined_reason: lease.undetermined_reason,
+            held: lease.held,
         })
         .collect();
 

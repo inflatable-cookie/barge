@@ -109,6 +109,26 @@ pub struct ContainerLeaseStatus {
     pub owner: ContainerOwner,
     pub class: ContainerClass,
     pub ended: Option<ContainerEnding>,
+    /// Whether Barge can see the owner. An undetermined owner leaves `ended` empty.
+    pub liveness: ContainerLiveness,
+    /// Why liveness is undetermined. Present only for [`ContainerLiveness::Undetermined`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undetermined_reason: Option<String>,
+    /// Whether a run holds the reservation now. An unreadable hold counts as held.
+    pub held: bool,
+}
+
+/// What Barge can establish about a lease's owner from the checkout and its volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerLiveness {
+    /// The owner is present.
+    Live,
+    /// The owner is confirmed gone.
+    Ended,
+    /// Barge cannot tell whether the owner is gone. Its reason is recorded
+    /// in `undetermined_reason`.
+    Undetermined,
 }
 
 /// A stack the consumer can tear down, with the volume policy for that teardown.
@@ -190,7 +210,11 @@ impl Barge {
         match request.owner.state(self, None)? {
             OwnerState::Live => {}
             OwnerState::Ended => return Err(Error::refused("container lease owner has ended")),
-            OwnerState::Unknown => return Err(Error::refused("container lease owner is unknown")),
+            OwnerState::Unknown(reason) => {
+                return Err(Error::refused(format!(
+                    "container lease owner is unknown: {reason}"
+                )))
+            }
         }
         let checkout_location = CheckoutLocation::capture(&request.owner)?;
         if request.class == ContainerClass::Worker {
@@ -232,7 +256,8 @@ impl Barge {
         }
         // Once eligible for teardown, a lease must be returned before it can
         // serve a new run. Status uses the same account lock as this check.
-        if ending(self, &record).is_some() {
+        let (liveness, _) = owner_liveness(self, &record);
+        if ending(self, &record, liveness).is_some() {
             return Err(Error::refused(format!(
                 "container lease {} has ended and needs to be returned",
                 record.id
@@ -273,7 +298,9 @@ impl Barge {
         let status = records::all(state)?
             .into_iter()
             .map(|record| {
-                let ended = ending(self, &record);
+                let (liveness, undetermined_reason) = owner_liveness(self, &record);
+                let ended = ending(self, &record, liveness);
+                let held = record.hold && record.is_held(state).unwrap_or(true);
                 ContainerLeaseStatus {
                     id: record.id,
                     profile: record.profile,
@@ -281,6 +308,9 @@ impl Barge {
                     owner: record.owner,
                     class: record.class,
                     ended,
+                    liveness,
+                    undetermined_reason,
+                    held,
                 }
             })
             .collect();
@@ -296,22 +326,36 @@ fn return_reservation(state: &StateDir, id: &str) -> Result<()> {
     records::remove(state.root(), id)
 }
 
-fn ending(barge: &Barge, record: &LeaseRecord) -> Option<ContainerEnding> {
-    // An inconclusive owner or lock check keeps the reservation.
-    match record
-        .owner
-        .state(barge, record.checkout_location.as_ref())
-        .ok()?
-    {
-        OwnerState::Ended => {
+/// Owner liveness and, when it is undetermined, the reason. An inspection
+/// error is undetermined too, so it keeps the reservation.
+fn owner_liveness(barge: &Barge, record: &LeaseRecord) -> (ContainerLiveness, Option<String>) {
+    match record.owner.state(barge, record.checkout_location.as_ref()) {
+        Ok(OwnerState::Live) => (ContainerLiveness::Live, None),
+        Ok(OwnerState::Ended) => (ContainerLiveness::Ended, None),
+        Ok(OwnerState::Unknown(reason)) => {
+            (ContainerLiveness::Undetermined, Some(reason.to_owned()))
+        }
+        Err(error) => (ContainerLiveness::Undetermined, Some(error.to_string())),
+    }
+}
+
+fn ending(
+    barge: &Barge,
+    record: &LeaseRecord,
+    liveness: ContainerLiveness,
+) -> Option<ContainerEnding> {
+    match liveness {
+        ContainerLiveness::Ended => {
             return Some(ContainerEnding {
                 reason: ContainerEndReason::OwnerEnded,
                 remove_volumes: true,
             })
         }
-        OwnerState::Unknown => return None,
-        OwnerState::Live => {}
+        // Barge cannot prove the owner is gone, so the lease stays reserved.
+        ContainerLiveness::Undetermined => return None,
+        ContainerLiveness::Live => {}
     }
+    // An unreadable hold check keeps the reservation.
     if record.class == ContainerClass::Worker
         && record.hold
         && !record.is_held(barge.state_dir()).ok()?

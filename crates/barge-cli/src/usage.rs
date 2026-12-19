@@ -138,7 +138,7 @@ const AREAS: &[Area] = &[
             Command::new("run status", "", "show run leases and operator holds"),
             Command::new("run return", "<id>", "return a machine lease without checking its hold"),
             Command::new("container status", "", "show container leases and their endings"),
-            Command::new("container release", "<id>", "tear down an ended container stack and release its lease"),
+            Command::new("container release", "[--release-undetermined] <id>", "tear down an ended stack and return its lease; --release-undetermined also returns one whose owner is undetermined (volumes kept)"),
             Command::new("service start", "<name> [options] -- ARGV...", "start a leased service on a machine").forms(&[
                 "<name> [--name NAME] [--port NAME=PORT]... [--ttl DUR] [--request FILE] [--image PROFILE] [--cwd PATH] [--forward [--renew] [--no-names]] -- ARGV...",
             ]),

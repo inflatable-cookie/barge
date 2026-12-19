@@ -126,6 +126,18 @@ pub trait LeaseRuntime {
     /// Returns [`LeaseError`] if the runtime cannot be queried.
     fn running_profiles(&self) -> Result<Vec<String>, LeaseError>;
 
+    /// Whether `profile` exists on the runtime, running or stopped.
+    ///
+    /// The default reports every profile as present, so a runtime that cannot
+    /// tell keeps the stopped-profile refusal instead of returning a lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeaseError`] if the profile list cannot be read.
+    fn profile_exists(&self, _profile: &str) -> Result<bool, LeaseError> {
+        Ok(true)
+    }
+
     /// List containers on `profile` with their project, `barge.lease`, and
     /// owner checkout metadata.
     ///

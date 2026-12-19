@@ -44,12 +44,21 @@ impl ContainerOwner {
     }
 }
 
+/// Why liveness cannot be decided from the evidence Barge can see.
+pub(crate) type UnknownReason = &'static str;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerState {
     Live,
     Ended,
-    Unknown,
+    Unknown(UnknownReason),
 }
+
+const VOLUME_ABSENT: UnknownReason = "a registered volume that holds the checkout is not present";
+const DEVICE_CHANGED: UnknownReason =
+    "the filesystem holding the checkout changed device since the lease was recorded";
+const PARENT_MISSING: UnknownReason = "the checkout's parent folder is missing";
+const NO_PARENT: UnknownReason = "the checkout has no parent folder";
 
 // Resolve symlinks while the checkout exists, so a later dangling link cannot
 // hide the filesystem where the checkout lived.
@@ -93,7 +102,7 @@ fn checkout_state(
         if (path.starts_with(&volume.spec().mount) || resolved.starts_with(&volume.spec().mount))
             && volume.state()? != VolumeState::Present
         {
-            return Ok(OwnerState::Unknown);
+            return Ok(OwnerState::Unknown(VOLUME_ABSENT));
         }
     }
     if let Some(location) = location {
@@ -103,7 +112,9 @@ fn checkout_state(
         // checkout itself still exists on that filesystem.
         for ancestor in resolved.ancestors() {
             match os::path_device(ancestor) {
-                Ok(device) if device != location.device => return Ok(OwnerState::Unknown),
+                Ok(device) if device != location.device => {
+                    return Ok(OwnerState::Unknown(DEVICE_CHANGED))
+                }
                 Ok(_) => break,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -114,6 +125,7 @@ fn checkout_state(
     }
     match resolved.parent() {
         Some(parent) if exists(parent)? => Ok(OwnerState::Ended),
-        _ => Ok(OwnerState::Unknown),
+        Some(_) => Ok(OwnerState::Unknown(PARENT_MISSING)),
+        None => Ok(OwnerState::Unknown(NO_PARENT)),
     }
 }

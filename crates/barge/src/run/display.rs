@@ -301,7 +301,7 @@ impl Barge {
         match request.owner.state(self, None)? {
             OwnerState::Live => {}
             OwnerState::Ended => return Err(Error::refused("display lease owner has ended")),
-            OwnerState::Unknown => return Err(Error::refused("display lease owner is unknown")),
+            OwnerState::Unknown(_) => return Err(Error::refused("display lease owner is unknown")),
         }
         let cwd = super::validate_cwd(request.cwd.as_deref())?;
         let record = LeaseRecord {

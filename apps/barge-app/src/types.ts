@@ -207,6 +207,9 @@ export interface ContainerLeaseView {
   class: "worker" | "interactive";
   ended: "owner_ended" | "hold_released" | null;
   remove_volumes: boolean;
+  liveness: "live" | "ended" | "undetermined";
+  undetermined_reason: string | null;
+  held: boolean;
 }
 
 export interface WorkSnapshot {
@@ -287,7 +290,7 @@ export interface AppApi {
   workStatus(): Promise<WorkSnapshot>;
   stopService(machine: string, id: string): Promise<void>;
   renewService(machine: string, id: string): Promise<void>;
-  releaseContainer(id: string): Promise<void>;
+  releaseContainer(id: string, undetermined?: boolean): Promise<void>;
   networkStatus(): Promise<NetworkSnapshot>;
   openUrl(url: string): Promise<void>;
   preferences(): Promise<Preferences>;

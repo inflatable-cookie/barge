@@ -819,6 +819,9 @@ function sampleWork(remaining = 30 * 60_000): WorkSnapshot {
         class: "interactive",
         ended: null,
         remove_volumes: false,
+        liveness: "live",
+        undetermined_reason: null,
+        held: false,
       },
       {
         id: "ctr-1",
@@ -828,6 +831,9 @@ function sampleWork(remaining = 30 * 60_000): WorkSnapshot {
         class: "worker",
         ended: "hold_released",
         remove_volumes: true,
+        liveness: "live",
+        undetermined_reason: null,
+        held: false,
       },
     ],
   };
@@ -920,6 +926,35 @@ describe("Work", () => {
     stop.resolve(undefined);
     expect(await within(dialog).findByText("Service stopped")).toBeInTheDocument();
     await closeDetail(dialog);
+  });
+
+  it("offers an undetermined lease's release only behind a confirmation that keeps its volumes", async () => {
+    const work = sampleWork();
+    work.containers.push({
+      id: "ctr-stranded",
+      profile: "colima",
+      project: "stranded-app",
+      owner: "/home/kit/dev/stranded",
+      class: "worker",
+      ended: null,
+      remove_volumes: false,
+      liveness: "undetermined",
+      undetermined_reason: "the checkout's parent folder is missing",
+      held: false,
+    });
+    const api = createApi({ workStatus: vi.fn().mockResolvedValue(work) });
+    render(App, { props: { api, initialView: "work" } });
+    const { dialog } = await openDetail(/^Details for stranded-app/);
+    expect(within(dialog).getByText(/Owner undetermined/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/the checkout's parent folder is missing/)).toBeInTheDocument();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Release…" }));
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent("Release undetermined colima / stranded-app?");
+    expect(confirmation).toHaveTextContent("/home/kit/dev/stranded");
+    expect(confirmation).toHaveTextContent("while keeping its volumes");
+    await fireEvent.click(within(confirmation).getByRole("button", { name: "Release" }));
+    expect(await within(dialog).findByText("Lease released")).toBeInTheDocument();
+    expect(api.releaseContainer).toHaveBeenCalledWith("ctr-stranded", true);
   });
 
   it("keeps release in ended history and names the effect on volumes before and after the action", async () => {

@@ -37,7 +37,8 @@
     | { kind: "container"; value: ContainerLeaseView };
   type Confirmation =
     | { kind: "stop"; service: Service }
-    | { kind: "release"; lease: ContainerLeaseView };
+    | { kind: "release"; lease: ContainerLeaseView }
+    | { kind: "release_undetermined"; lease: ContainerLeaseView };
   type Action = "Renew" | "Stop" | "Release" | "Copy URL" | "Open in browser";
   type Feedback =
     | { kind: "working"; action: Action }
@@ -223,6 +224,13 @@
     return { label: "Active", tone: "success" as const };
   }
 
+  function containerState(lease: ContainerLeaseView) {
+    if (lease.liveness === "undetermined") {
+      return { label: "Owner undetermined", tone: "warning" as const };
+    }
+    return endedState(lease.ended);
+  }
+
   function serviceActionAvailable(service: Service) {
     return (
       !serviceIsStale(service) &&
@@ -241,8 +249,9 @@
       !!snapshot?.containers.some(
         (item) =>
           item.id === lease.id &&
-          item.ended !== null &&
-          item.remove_volumes === lease.remove_volumes,
+          (lease.liveness === "undetermined"
+            ? item.liveness === "undetermined" && !item.held
+            : item.ended !== null && item.remove_volumes === lease.remove_volumes),
       )
     );
   }
@@ -293,6 +302,18 @@
         "Lease released",
         true,
       );
+    } else if (
+      pending?.kind === "release_undetermined" &&
+      releaseAvailable(pending.lease)
+    ) {
+      const { lease } = pending;
+      await perform(
+        `container:${lease.id}`,
+        "Release",
+        () => api.releaseContainer(lease.id, true),
+        "Lease released",
+        true,
+      );
     }
   }
 
@@ -323,7 +344,9 @@
         ? { label: "Action failed", tone: "danger" as const }
         : record.kind === "service"
           ? serviceState(record.value)
-          : endedState(record.value.ended)}
+          : record.kind === "container"
+            ? containerState(record.value)
+            : endedState(record.value.ended)}
   <OverviewRow
     itemKey={key}
     name={record.kind === "service"
@@ -590,14 +613,35 @@
       </dl>
     {:else}
       {@const lease = selected.value}
-      {@const state = endedState(lease.ended)}
+      {@const state = containerState(lease)}
       <StatusIndicator status={state.tone} label={state.label} />
       <dl class="detail-facts">
         <DetailFact label="Class" value={lease.class} />
         <DetailFact label="Owner" value={lease.owner} />
         <DetailFact label="Lease ID" value={lease.id} />
       </dl>
-      {#if !lease.ended}
+      {#if lease.liveness === "undetermined"}
+        <p class="muted">
+          Barge cannot tell whether this owner is still running:
+          {lease.undetermined_reason ?? "unknown"}. Releasing tears down the
+          stack and keeps its volumes.
+        </p>
+        {#if lease.held}
+          <p class="muted">A run holds this reservation. Release the hold first.</p>
+        {:else if releaseAvailable(lease)}
+          <div class="detail-controls">
+            <Button
+              className="destructive"
+              variant="ghost"
+              tone="danger"
+              disabled={busy}
+              onClick={() => (confirm = { kind: "release_undetermined", lease })}
+            >
+              Release…
+            </Button>
+          </div>
+        {/if}
+      {:else if !lease.ended}
         <p class="muted">
           Stop the owning stack before releasing this reservation.
         </p>
@@ -636,7 +680,9 @@
     ? `Stop ${confirm.service.name} on ${confirm.service.machine}?`
     : confirm?.kind === "release"
       ? `Release ${confirm.lease.profile} / ${confirm.lease.project}?`
-      : ""}
+      : confirm?.kind === "release_undetermined"
+        ? `Release undetermined ${confirm.lease.profile} / ${confirm.lease.project}?`
+        : ""}
   description={confirm?.kind === "stop"
     ? "This stops the running service and closes any active tunnels."
     : confirm?.kind === "release"
@@ -645,7 +691,9 @@
             ? "including its volumes"
             : "while keeping its volumes"
         }, and releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
-      : ""}
+      : confirm?.kind === "release_undetermined"
+        ? `Barge cannot tell whether the owner at ${confirm.lease.owner} is still running (${confirm.lease.undetermined_reason ?? "unknown"}). This tears down the stack for ${confirm.lease.profile} / ${confirm.lease.project} while keeping its volumes, then releases reservation ${confirm.lease.id}. If teardown fails or the profile is stopped, the reservation is kept.`
+        : ""}
   confirmLabel={confirm?.kind === "stop" ? "Stop" : "Release"}
   tone="danger"
   onConfirm={runConfirmed}

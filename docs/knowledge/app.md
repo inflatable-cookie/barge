@@ -328,7 +328,10 @@ placeholder:
   `barge-containers` API as `barge container release`. It follows the lease's
   recorded `remove_volumes` policy and returns the reservation only when
   teardown succeeds; active leases, stopped profiles, and
-  failed teardowns keep the reservation intact.
+  failed teardowns keep the reservation intact. A lease whose owner Barge
+  cannot determine stays in Active as **Owner undetermined**, with the reason.
+  Its **Release…** is a separate confirmation that names the project and says
+  volumes are kept. A run hold, or a live owner, offers no release.
 
 ### Network
 

@@ -30,7 +30,8 @@ const api: AppApi = {
   workStatus: () => invoke<WorkSnapshot>("work_status"),
   stopService: (machine, id) => invoke("work_service_stop", { machine, id }),
   renewService: (machine, id) => invoke("work_service_renew", { machine, id }),
-  releaseContainer: (id) => invoke("work_container_release", { id }),
+  releaseContainer: (id, undetermined = false) =>
+    invoke("work_container_release", { id, undetermined }),
   networkStatus: () => invoke<NetworkSnapshot>("network_status"),
   openUrl: (url) => invoke("open_url", { url }),
   preferences: () => invoke<Preferences>("preferences_get"),
