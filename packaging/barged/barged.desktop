@@ -1,0 +1,8 @@
+# Names barged's pairing notifications for desktops that look the sender up
+# by desktop entry (quickshell's history view does). Hidden from launchers;
+# nothing is launched from here.
+[Desktop Entry]
+Type=Application
+Name=barged
+NoDisplay=true
+Exec=barged

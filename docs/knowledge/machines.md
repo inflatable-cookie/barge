@@ -1243,7 +1243,13 @@ others. Any existing `key_file` shared key becomes the first entry of the list
 The daemon holds at most 16 requests awaiting a decision, four from one source
 address. Desktop notifications from one address replace each other, and only
 the action on the newest counts; earlier requests can still be approved from the
-other places below.
+other places below. A pairing notification asks to stay until it is closed
+(critical urgency, no auto-expiry), and `barged` closes it when the request is
+approved, denied or expires, whichever place decides it. It carries the
+`desktop-entry` hint `barged`, so a service that names notifications from the
+sender's desktop entry (quickshell's history view does) shows `barged` instead
+of a blank name; the install guide puts the matching
+`packaging/barged/barged.desktop` beside the user unit.
 
 Existing registrations learn a `pinned_tofu: true` pin on the first
 MAC-verified state read after both sides upgrade. This trusts whoever already
@@ -1287,8 +1293,21 @@ the PC, not a terminal):
   Omit the request ID to see pending requests and their verification codes.
   Check the code against the requesting client before entering its ID.
 - **On the daemon host**, `barged pair --approve` uses the control socket and
-  can approve the first client. So does `barge machine approve|deny` for an
-  unpaired record that names this machine by any of its names or addresses,
+  can approve the first client. Without `--config` or `--socket` it reads the
+  per-user config (`~/.config/barged/config.json`, or
+  `$XDG_CONFIG_HOME/barged/config.json` when that variable is absolute) first
+  and `/etc/barged/config.json` second, naming every path tried when neither
+  exists; `barged clients` resolves its config the
+  same way, while the daemon itself still defaults to
+  `/etc/barged/config.json` only. An explicit `--config` is used as given.
+  At the prompt, one pending request is a yes/no question naming the client
+  and its code and telling the operator to approve only when the code matches
+  the other device; several requests take a list number, a request ID or a
+  typed code. A mistyped or mismatched answer asks again, empty input and
+  end-of-input cancel, and nothing approves by default (`--yes`, `--request`
+  and `--deny` keep their scripted meanings). So does
+  `barge machine approve|deny` for an unpaired record that names this machine
+  by any of its names or addresses,
   wherever the config puts the socket. The app asks only machines it is paired
   with for pending requests, and signs its decisions.
 - `barge machine clients <name>` (`GET /v1/clients`) and the app's details

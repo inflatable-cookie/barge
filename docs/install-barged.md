@@ -132,8 +132,16 @@ the PC, the Decky plugin on the PC, another already-paired client, or in a
 terminal with:
 
 ```sh
-~/.local/bin/barged pair --approve --config ~/.config/barged/config.json
+~/.local/bin/barged pair --approve
 ```
+
+Without `--config` (and without `--socket`), `barged pair` and
+`barged clients` read `~/.config/barged/config.json` first and
+`/etc/barged/config.json` second, and name every path tried when neither
+exists. Pass `--config` to choose explicitly. At the prompt, answer `y` only
+when the code on this machine matches the code on the requesting device;
+typing the code itself also selects the request, an unrecognised answer asks
+again, and empty input cancels.
 
 Approving on the PC goes through the
 [control socket](knowledge/machines.md#control-socket), which only the daemon's
@@ -145,9 +153,12 @@ add `"hosts": ["pc.example.internal"]` to the config.
 To inspect or revoke paired clients locally on the PC:
 
 ```sh
-~/.local/bin/barged clients list --config ~/.config/barged/config.json
-~/.local/bin/barged clients remove <client-id> --config ~/.config/barged/config.json
+~/.local/bin/barged clients list
+~/.local/bin/barged clients remove <client-id>
 ```
+
+Both find the per-user config first, as `barged pair` does; add `--config`
+to choose explicitly.
 
 For both networks, add a `tailscale` block to the LAN config. This is the
 recommended shape:
@@ -194,11 +205,16 @@ enables runs, add `runs.mode` before restarting with the new binary.
 ## 4. Install the systemd user unit
 
 ```sh
-mkdir -p ~/.config/systemd/user
+mkdir -p ~/.config/systemd/user ~/.local/share/applications
 cp packaging/barged/barged.service ~/.config/systemd/user/
+cp packaging/barged/barged.desktop ~/.local/share/applications/
 systemctl --user daemon-reload
 systemctl --user enable --now barged
 ```
+
+The desktop entry exists only so the desktop names `barged`'s pairing
+notifications after `barged` (some notification histories otherwise show a
+blank sender name); it launches nothing.
 
 The unit keeps the home folder read-only except `~/.config/barged`, where
 `barged` keeps its paired clients and machine ID. After upgrading from a

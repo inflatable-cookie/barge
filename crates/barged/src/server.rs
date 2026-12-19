@@ -1583,6 +1583,7 @@ impl Daemon {
             .pairing
             .approve(request_id, &self.state, now_ms)
             .map_err(decision_refusal)?;
+        self.notifier.close(request_id);
         Ok((200, encode(&PairApproved::new(request_id, client))?))
     }
 
@@ -1592,6 +1593,7 @@ impl Daemon {
         self.pairing
             .deny(request_id, now_ms)
             .map_err(decision_refusal)?;
+        self.notifier.close(request_id);
         Ok((200, encode(&PairDenied::new(request_id))?))
     }
 
@@ -2063,7 +2065,7 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 
 #[cfg(target_os = "linux")]
 fn default_notifier() -> Arc<dyn PairingNotifier> {
-    Arc::new(crate::notify::DesktopNotifier)
+    Arc::new(crate::notify::DesktopNotifier::default())
 }
 
 #[cfg(not(target_os = "linux"))]
