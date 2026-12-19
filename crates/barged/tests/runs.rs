@@ -5396,45 +5396,81 @@ exit 1
     );
 }
 
-/// Why the real-Podman test cannot run on this host, or `None` when the
-/// local image is usable. Podman exits `1` when the image is absent and
-/// `125` when it cannot access local storage or find the image, so both
-/// are skips here: this is an opportunistic integration test, and an
-/// unrelated red run helps no reviewer. Other failures still panic.
-fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
+fn podman_output(home: Option<&Path>, args: &[&str]) -> std::io::Result<std::process::Output> {
     let mut command = Command::new("podman");
-    command.args(["image", "exists", image]);
+    command.args(args);
     if let Some(home) = home {
         command.env("HOME", home);
     }
-    match command.output() {
+    command.output()
+}
+
+/// Whether `stderr` shows rootless Podman cannot create containers here:
+/// the `newuidmap`/`newgidmap` helpers or unprivileged user namespaces are
+/// unavailable. Inside a native run this process inherits barged's systemd
+/// sandbox (a private mount namespace and seccomp filters from properties
+/// the runs drop-in does not reset), so rootless Podman cannot create its
+/// pause user namespace even though barged's own calls escape the sandbox
+/// in transient units. Podman reports this as `newuidmap: write to uid_map
+/// failed`, `newuidmap: Could not set caps`, or a failed user-namespace
+/// creation. That environment cannot exercise real container runs at all,
+/// so skip instead of failing operationally.
+fn rootless_unavailable(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    stderr.contains("newuidmap")
+        || stderr.contains("uid_map")
+        || stderr.contains("user namespace")
+        || stderr.contains("could not set caps")
+}
+
+/// Skip reason when `stderr` shows rootless container creation is
+/// unavailable, naming the missing capability and how to provide it.
+fn rootless_skip_reason(stderr: &str) -> Option<String> {
+    if !rootless_unavailable(stderr) {
+        return None;
+    }
+    let detail = stderr.trim();
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    Some(format!(
+        "rootless podman cannot run containers in this environment{detail}; \
+         install the uidmap helpers (`newuidmap`/`newgidmap`) and allow \
+         unprivileged user namespaces"
+    ))
+}
+
+/// Why the real-Podman test cannot run on this host, or `None` when the
+/// local image is present and rootless container execution works. Podman
+/// exits `1` when the image is absent and `125` when it cannot access
+/// local storage or find the image, so both are skips here: this is an
+/// opportunistic integration test, and an unrelated red run helps no
+/// reviewer. `podman image exists` alone is not enough — it can succeed
+/// where rootless container creation cannot — so a trivial container run
+/// probes execution before the integration flow. Failures the probe does
+/// not attribute to a missing capability still panic.
+fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
+    match podman_output(home, &["image", "exists", image]) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Some("the podman binary is not installed".to_string())
+            return Some("the podman binary is not installed".to_string());
         }
         Err(err) => {
             panic!("failed to execute podman image exists {image:?}: {err}");
         }
-        Ok(out) if out.status.success() => None,
-        Ok(out) if out.status.code() == Some(1) => Some(format!(
-            "local podman image {image:?} is not present; build it with \
-             `podman build -t {image} packaging/barged/run-image` or set \
-             BARGE_TEST_PODMAN_IMAGE to a local image"
-        )),
+        Ok(out) if out.status.success() => {}
+        Ok(out) if out.status.code() == Some(1) => {
+            return Some(format!(
+                "local podman image {image:?} is not present; build it with \
+                 `podman build -t {image} packaging/barged/run-image` or set \
+                 BARGE_TEST_PODMAN_IMAGE to a local image"
+            ));
+        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            // Inside a native run, this process inherits barged's systemd
-            // sandbox (a private mount namespace and seccomp filters from
-            // properties the runs drop-in does not reset). Rootless podman
-            // then cannot create its pause user namespace: newuidmap cannot
-            // write uid_map. That environment cannot exercise real container
-            // runs at all (barged's own podman calls escape the sandbox in
-            // transient units), so skip instead of failing operationally.
-            if stderr.contains("newuidmap") && stderr.contains("uid_map") {
-                return Some(
-                    "rootless user namespaces are not usable in this environment \
-                     (newuidmap cannot write uid_map)"
-                        .to_string(),
-                );
+            if let Some(reason) = rootless_skip_reason(&stderr) {
+                return Some(reason);
             }
             if out.status.code() == Some(125) {
                 let detail = stderr.trim();
@@ -5452,6 +5488,41 @@ fn real_podman_skip_reason(image: &str, home: Option<&Path>) -> Option<String> {
             }
             panic!(
                 "podman image exists {image:?} failed operationally (status={}):\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                stderr,
+            );
+        }
+    }
+
+    match podman_output(
+        home,
+        &[
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-c",
+            "true",
+        ],
+    ) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Some("the podman binary is not installed".to_string())
+        }
+        Err(err) => {
+            panic!("failed to execute podman run probe for image {image:?}: {err}");
+        }
+        Ok(out) if out.status.success() => None,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(reason) = rootless_skip_reason(&stderr) {
+                return Some(reason);
+            }
+            panic!(
+                "podman rootless probe failed operationally (status={}):\nstdout: {}\nstderr: {}",
                 out.status,
                 String::from_utf8_lossy(&out.stdout),
                 stderr,

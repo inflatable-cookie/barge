@@ -47,18 +47,46 @@ fn bare_library_renders_and_runs_podman() {
         }
         result => result.expect("read Podman version"),
     }
-    if !podman.image_exists(&image).unwrap() {
-        eprintln!(
-            "skipping live run: local Podman image {image} is not present (set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh)"
-        );
-        return;
+    match podman.image_exists(&image) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!(
+                "skipping live run: local Podman image {image} is not present; build it with `podman build -t {image} packaging/barged/run-image` or set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh"
+            );
+            return;
+        }
+        // `image_exists` errors on any exit other than 0/1; 125 is Podman's
+        // missing-image or inaccessible-local-storage outcome, so this
+        // opportunistic live test skips instead of failing unrelated runs.
+        Err(Error::Failed { status, .. }) if status.code() == Some(125) => {
+            eprintln!(
+                "skipping live run: podman exited 125 checking local image {image:?} (missing image or inaccessible local storage); build it with `podman build -t {image} packaging/barged/run-image` or set BARGE_TEST_PODMAN_IMAGE to a local image with /bin/sh"
+            );
+            return;
+        }
+        Err(error) => panic!("checking local Podman image {image:?}: {error}"),
     }
     let output = invocation.output().expect("run local Podman image");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lowered = stderr.to_lowercase();
+        // Rootless container creation can be unavailable (missing
+        // newuidmap/newgidmap helpers or unprivileged user namespaces)
+        // where `image exists` succeeds. That capability gap is a skip;
+        // anything else after the image check is a real failure.
+        if lowered.contains("newuidmap")
+            || lowered.contains("uid_map")
+            || lowered.contains("user namespace")
+            || lowered.contains("could not set caps")
+        {
+            eprintln!(
+                "skipping live run: rootless podman cannot run containers in this environment: {}; install the uidmap helpers (`newuidmap`/`newgidmap`) and allow unprivileged user namespaces",
+                stderr.trim()
+            );
+            return;
+        }
+        assert!(output.status.success(), "{stderr}");
+    }
     assert_eq!(output.stdout, b"  literal=#value  ");
 }
 
