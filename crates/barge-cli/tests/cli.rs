@@ -1363,6 +1363,58 @@ fn machine_pair_writes_owner_only_credentials_and_unpair_removes_them() {
 }
 
 #[test]
+fn machine_pair_says_where_to_approve_and_how_to_try_again() {
+    use std::process::Command;
+    let temp = barge::testing::TempDir::new("cli-pair-guide").unwrap();
+    for (status, timeout, ending) in [
+        ("expired", "60s", "to try again with a new code"),
+        ("pending", "0s", "and do not approve the old code"),
+    ] {
+        let reply = format!(
+            r#"{{"schema":"barge.pair-status/1","request_id":"req-1","status":"{status}"}}"#
+        );
+        let (port, _requests) =
+            stub_paired_daemon_routes(vec![("/v1/pair/req-1", 200, reply.leak())]);
+        let state = temp.folder(status).unwrap();
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_barge"))
+                .env("BARGE_STATE_DIR", &state)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let added = run(&[
+            "machine",
+            "add",
+            "--name",
+            "pc",
+            "--hostname",
+            "127.0.0.1",
+            "--mac",
+            "00:11:22:33:44:ff",
+            "--daemon-port",
+            &port.to_string(),
+        ]);
+        assert!(added.status.success(), "{}", stderr(&added));
+
+        let paired = run(&["machine", "pair", "pc", "--timeout", timeout]);
+
+        assert!(!paired.status.success());
+        let shown = stdout(&paired);
+        assert!(shown.contains("pairing code for pc: "), "{shown}");
+        assert!(
+            shown.contains("Check that pc shows the same code"),
+            "{shown}"
+        );
+        assert!(shown.contains("\n  barged pair\n"), "{shown}");
+        assert!(shown.contains(" left."), "{shown}");
+        let error = stderr(&paired);
+        assert!(error.contains("run `barge machine pair pc`"), "{error}");
+        assert!(error.contains(ending), "{error}");
+    }
+}
+
+#[test]
 fn help_ignores_options_and_never_runs_the_command() {
     let fixture = Fixture::new();
     // Options before --help select by command words only: the resolve lines,

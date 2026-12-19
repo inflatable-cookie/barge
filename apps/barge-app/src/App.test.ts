@@ -1016,7 +1016,10 @@ describe("Machines", () => {
       existing_name: null,
     });
     expect(await screen.findByLabelText("Pairing code")).toHaveTextContent("340092");
-    expect(screen.getByText("Approve on the PC or another paired device")).toBeInTheDocument();
+    expect(screen.getByText("Check that Linux PC shows the same code")).toBeInTheDocument();
+    expect(screen.getByText("barged pair").parentElement).toHaveTextContent(
+      "Approve it from the notification on Linux PC, or run barged pair there.",
+    );
 
     await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(api.cancelPair).toHaveBeenCalledWith("req-1");
@@ -1058,6 +1061,35 @@ describe("Machines", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(await screen.findByText(heading)).toBeInTheDocument();
     expect(screen.getByText(detail)).toBeInTheDocument();
+  });
+
+  it("counts down the pairing request and says how to retry when it expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = fixture();
+    vi.mocked(api.startPair).mockResolvedValue({
+      request_id: "req-slow",
+      code: "654321",
+      expires_at_unix_ms: Date.now() + 600_000,
+      machine_name: "gaming-pc",
+    });
+    vi.mocked(api.pollPair).mockResolvedValue({ status: "pending", machine_name: "gaming-pc" });
+
+    render(App, { props: { api } });
+    await fireEvent.click(await screen.findByRole("button", { name: "Add by address" }));
+    const addressInput = await screen.findByLabelText(/Address/);
+    await fireEvent.input(addressInput, { target: { value: "10.0.0.15" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Pair" }));
+
+    expect(await screen.findByText(/^(10m|9m 5\ds) left$/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(screen.getByText(/^(9m|8m 5\ds) left$/)).toBeInTheDocument();
+
+    vi.mocked(api.pollPair).mockResolvedValue({ status: "expired", machine_name: "gaming-pc" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await screen.findByText("Pairing expired")).toBeInTheDocument();
+    expect(screen.getByText(/Choose Try again for a new code/)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(api.startPair).toHaveBeenCalledTimes(2);
   });
 
   it("does not offer a registered machine under Found on network when discovery reconciles it", async () => {

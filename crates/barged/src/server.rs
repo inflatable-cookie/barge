@@ -1535,6 +1535,9 @@ impl Daemon {
                 .source
                 .map_or_else(String::new, |source| source.to_string()),
             order: ready.order,
+            expires_in: Duration::from_millis(
+                ready.expires_at_ms.saturating_sub(self.clock.now_unix_ms()),
+            ),
         };
         let pairing = Arc::clone(&self.pairing);
         let state = Arc::clone(&self.state);
@@ -1583,6 +1586,7 @@ impl Daemon {
             .pairing
             .approve(request_id, &self.state, now_ms)
             .map_err(decision_refusal)?;
+        self.notifier.close(request_id);
         Ok((200, encode(&PairApproved::new(request_id, client))?))
     }
 
@@ -1592,6 +1596,7 @@ impl Daemon {
         self.pairing
             .deny(request_id, now_ms)
             .map_err(decision_refusal)?;
+        self.notifier.close(request_id);
         Ok((200, encode(&PairDenied::new(request_id))?))
     }
 
@@ -2063,7 +2068,7 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
 
 #[cfg(target_os = "linux")]
 fn default_notifier() -> Arc<dyn PairingNotifier> {
-    Arc::new(crate::notify::DesktopNotifier)
+    Arc::new(crate::notify::DesktopNotifier::default())
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -327,6 +327,9 @@ aside .poodle-sidebar-nav__group + .poodle-sidebar-nav__group {
   font-weight: 500;
   color: var(--poodle-color-text-primary);
 }
+.pair-time-left {
+  font-variant-numeric: tabular-nums;
+}
 .pair-waiting {
   display: inline-flex;
   align-items: center;

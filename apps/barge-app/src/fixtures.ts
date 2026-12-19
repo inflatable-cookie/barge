@@ -575,7 +575,7 @@ const approvalPrompt: PendingPairPrompt = {
   client_name: "Steam Deck",
   code: "340092",
   created_at_unix_ms: now - 12_000,
-  expires_at_unix_ms: now + 108_000,
+  expires_at_unix_ms: now + 588_000,
 };
 
 const clientsFixture: Array<PairedClientView> = [
@@ -761,7 +761,7 @@ const api: AppApi = {
   startPair: async (input) => ({
     request_id: "req-fixture-1",
     code: "340092",
-    expires_at_unix_ms: Date.now() + 120_000,
+    expires_at_unix_ms: Date.now() + 600_000,
     machine_name: input.name ?? input.address,
   }),
   pollPair: async () => ({ status: "pending", machine_name: "Linux PC" }),

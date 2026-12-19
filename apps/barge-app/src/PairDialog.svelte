@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Button, Callout, Dialog, Spinner } from "@inflatable-cookie/poodle-svelte";
+  import { formatRemainingMs } from "./format";
   import type { PairOutcome } from "./types";
 
   export interface PairingState {
@@ -16,13 +17,23 @@
     pairing: PairingState | null;
     onClose: () => void;
   } = $props();
+
+  let now = $state(Date.now());
+  $effect(() => {
+    if (pairing?.status !== "pending") {return;}
+    now = Date.now();
+    const timer = setInterval(() => { now = Date.now(); }, 1000);
+    return () => clearInterval(timer);
+  });
 </script>
 
 <Dialog
   open={pairing !== null}
   onOpenChange={(open) => { if (!open) onClose(); }}
   title={pairing ? `Pair ${pairing.machineName}` : "Pair machine"}
-  description={pairing?.status === "pending" ? "Confirm this six-digit code matches" : undefined}
+  description={pairing?.status === "pending"
+    ? `Check that ${pairing.machineName} shows the same code`
+    : undefined}
   width="sm"
 >
   {#if pairing}
@@ -31,10 +42,13 @@
         <div class="pair-code-box">
           <span class="pair-code" aria-label="Pairing code">{pairing.code}</span>
         </div>
-        <p class="pair-instruction">Approve on the PC or another paired device</p>
+        <p class="pair-instruction">
+          Approve it from the notification on {pairing.machineName}, or run
+          <code>barged pair</code> there.
+        </p>
         <p class="pair-waiting">
           <Spinner size="sm" variant="ring" />
-          <span>Waiting for approval…</span>
+          <span>Waiting for approval… <span class="pair-time-left">{formatRemainingMs(pairing.expiresAtUnixMs - now)} left</span></span>
         </p>
       </div>
     {:else if pairing.status === "approved"}
@@ -56,7 +70,7 @@
         tone="warning"
         announceMode="polite"
         title="Pairing expired"
-        message={`The pairing request for ${pairing.machineName} expired before it was approved.`}
+        message={`The request for ${pairing.machineName} expired before it was approved. Choose Try again for a new code.`}
       />
     {:else}
       <Callout

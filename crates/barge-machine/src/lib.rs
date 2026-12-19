@@ -37,8 +37,8 @@ pub use git_url::{
 };
 pub use link::{remember_path, MachineLink, Reached, LAN_CONNECT_TIMEOUT};
 pub use pair::{
-    local_hostname, pairing_commitment, parse_public_key, verification_code, DerivedPairing,
-    KeyPair, PairRole,
+    local_hostname, pair_time_left, pairing_commitment, parse_public_key, verification_code,
+    DerivedPairing, KeyPair, PairRole, PAIR_TTL_MS,
 };
 pub use protocol::{
     Cancel, CancelResult, ClientList, ClientRevoked, ControlSocketLocation, DaemonError,

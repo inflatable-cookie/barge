@@ -1,6 +1,7 @@
 # barged packaging
 
-Units, the polkit rule, the example configuration and the run image recipe for
+Units, the polkit rule, the desktop entry that names `barged`'s pairing
+notifications, the example configuration and the run image recipe for
 `barged`. [The install guide](../../docs/install-barged.md) installs these
 files; [the machine reference](../../docs/knowledge/machines.md) documents the
 behaviour behind each setting.

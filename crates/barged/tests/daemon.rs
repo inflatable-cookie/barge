@@ -28,7 +28,7 @@ use barged::{
     ActionCallback, Allowlist, Clock, Config, ControlConfig, Daemon, InterfaceInfo, MdnsAdvertiser,
     MdnsRegistration, NetworkLookup, PairAction, PairNotification, PairingNotifier, PeerError,
     PeerLookup, PeerNode, PowerBackend, PowerController, Result, ServiceAdvertisement, TailnetSelf,
-    TailnetStatus, Timing,
+    TailnetStatus, Timing, PAIR_TTL_MS,
 };
 
 #[derive(Debug, Default)]
@@ -140,11 +140,16 @@ impl MdnsAdvertiser for FakeMdns {
 #[derive(Default)]
 struct FakeNotifier {
     notices: Mutex<Vec<(PairNotification, ActionCallback)>>,
+    closed: Mutex<Vec<String>>,
 }
 
 impl PairingNotifier for FakeNotifier {
     fn notify(&self, notice: PairNotification, on_action: ActionCallback) {
         self.notices.lock().unwrap().push((notice, on_action));
+    }
+
+    fn close(&self, request_id: &str) {
+        self.closed.lock().unwrap().push(request_id.to_string());
     }
 }
 
@@ -934,6 +939,11 @@ fn check_lan_pairing(harness: &mut Harness) {
     assert_eq!(pending.requests[0].code, derived1.code());
     let approved1 = local.approve_pair(&started1.request_id).unwrap();
     assert_eq!(approved1.client.name, "MacBook");
+    // Approving elsewhere closes the desktop notification for this request.
+    assert_eq!(
+        harness.notifier.closed.lock().unwrap().as_slice(),
+        [started1.request_id.as_str()]
+    );
 
     let status1 = harness.client.pair_status(&started1.request_id).unwrap();
     assert_eq!(status1.status, PairStatus::Approved);
@@ -963,6 +973,12 @@ fn check_lan_pairing(harness: &mut Harness) {
         .unwrap();
     assert_eq!(client1.pending_pairs().unwrap().requests.len(), 1);
     let approved2 = client1.approve_pair(&started2.request_id).unwrap();
+    assert!(harness
+        .notifier
+        .closed
+        .lock()
+        .unwrap()
+        .contains(&started2.request_id));
     let cid2 = approved2.client.id;
     let client2 = DaemonClient::at(format!("http://{}", harness.address))
         .with_client_key(&cid2, derived2.key().to_vec());
@@ -1046,14 +1062,60 @@ fn check_lan_pairing(harness: &mut Harness) {
     );
     assert!(local.approve_pair(&started3.request_id).is_err());
 
-    // 4. Pair fourth client and let it expire after 2 minutes (120,000 ms).
+    // Denying over the control socket closes its notification too.
+    let keys_denied = KeyPair::generate().unwrap();
+    let started_denied = harness
+        .client
+        .start_pair("Rejected", &keys_denied.public_key_hex())
+        .unwrap();
+    local.deny_pair(&started_denied.request_id).unwrap();
+    assert!(harness
+        .notifier
+        .closed
+        .lock()
+        .unwrap()
+        .contains(&started_denied.request_id));
+    assert_eq!(
+        harness
+            .client
+            .pair_status(&started_denied.request_id)
+            .unwrap()
+            .status,
+        PairStatus::Denied
+    );
+
+    // 4. Pair fourth client and let it expire at the end of the ten-minute
+    // lifetime.
     harness.clock.at(harness.clock.now());
     let keys4 = KeyPair::generate().unwrap();
     let started4 = harness
         .client
         .start_pair("Slow Device", &keys4.public_key_hex())
         .unwrap();
-    harness.clock.advance(120_000);
+    assert_eq!(PAIR_TTL_MS, 600_000);
+    assert_eq!(
+        harness
+            .notifier
+            .notices
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .expires_in,
+        Duration::from_millis(PAIR_TTL_MS),
+        "the notification is kept for the request's lifetime"
+    );
+    harness.clock.advance(PAIR_TTL_MS - 1);
+    assert_eq!(
+        harness
+            .client
+            .pair_status(&started4.request_id)
+            .unwrap()
+            .status,
+        PairStatus::Pending
+    );
+    harness.clock.advance(1);
     assert_eq!(
         harness
             .client

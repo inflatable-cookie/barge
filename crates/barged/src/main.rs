@@ -5,18 +5,19 @@
 //! tests can replace each seam (docs/knowledge/machines.md, "Protocol and
 //! trust").
 
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 
-use barge_machine::DaemonClient;
 use barged::{
     run_presence_helper, Clock, Config, Daemon, DaemonState, Error, NetworkLookup, PowerController,
     Result, Serving, SystemClock, SystemNetworkLookup,
 };
+
+mod pair_cli;
 
 /// Cleared by the SIGTERM handler; `serve` returns once it reads false.
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -39,7 +40,9 @@ extern "C" fn stop_presence_on_signal(_: libc::c_int) {
     }
 }
 
-/// Where a system install puts the config; `--config` overrides it.
+/// Where a system install puts the config; `--config` overrides it. The
+/// daemon itself reads only this path; the local subcommands (`pair`,
+/// `clients`) try the per-user config first (see [`local_config_candidates`]).
 const DEFAULT_CONFIG: &str = "/etc/barged/config.json";
 
 const USAGE: &str = "\
@@ -47,6 +50,7 @@ usage:
   barged [--config PATH]
   barged --version
   barged presence --output PATH
+  barged pair [--config PATH | --socket PATH]
   barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]
   barged clients list [--config PATH]
   barged clients remove <client-id> [--config PATH]";
@@ -73,10 +77,16 @@ fn main() -> ExitCode {
 fn run(arguments: &[String]) -> Result<()> {
     match arguments.first().map(String::as_str) {
         Some("presence") => return run_presence(&arguments[1..]),
-        Some("pair") => return run_pair(&arguments[1..]),
+        Some("pair") => return pair_cli::run(&arguments[1..]),
         Some("clients") => return run_clients(&arguments[1..]),
         Some("--help" | "-h") => {
-            println!("{USAGE}\n\ndefault config: {DEFAULT_CONFIG}");
+            println!(
+                "{USAGE}\n\n\
+                 pair asks about waiting pairing requests, and waits for one if there is none\n\
+                 default config: {DEFAULT_CONFIG}\n\
+                 local subcommands (pair, clients) without --config try the per-user \
+                 config (~/.config/barged/config.json) first, then {DEFAULT_CONFIG}"
+            );
             return Ok(());
         }
         Some("--version") => {
@@ -343,7 +353,11 @@ fn install_presence_signal_pipe(stop_tx: mpsc::Sender<()>) -> Result<PresenceSig
 }
 
 fn parse_config_only(arguments: &[String]) -> Result<PathBuf> {
-    let mut config_path = PathBuf::from(DEFAULT_CONFIG);
+    Ok(parse_optional_config(arguments)?.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG)))
+}
+
+fn parse_optional_config(arguments: &[String]) -> Result<Option<PathBuf>> {
+    let mut config_path = None;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
@@ -352,7 +366,7 @@ fn parse_config_only(arguments: &[String]) -> Result<PathBuf> {
                 let path = arguments
                     .get(index)
                     .ok_or_else(|| Error::new("--config needs a path"))?;
-                config_path = PathBuf::from(path);
+                config_path = Some(PathBuf::from(path));
             }
             other => {
                 return Err(Error::new(format!("unknown argument {other:?}\n\n{USAGE}")));
@@ -363,176 +377,57 @@ fn parse_config_only(arguments: &[String]) -> Result<PathBuf> {
     Ok(config_path)
 }
 
-fn run_pair(arguments: &[String]) -> Result<()> {
-    let mut config_path = PathBuf::from(DEFAULT_CONFIG);
-    let mut approve = false;
-    let mut deny = false;
-    let mut yes = false;
-    let mut request_id: Option<String> = None;
-    let mut socket: Option<PathBuf> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "--approve" => approve = true,
-            "--deny" => deny = true,
-            "--yes" => yes = true,
-            "--config" => {
-                index += 1;
-                let path = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--config needs a path"))?;
-                config_path = PathBuf::from(path);
-            }
-            "--request" => {
-                index += 1;
-                let id = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--request needs a request ID"))?;
-                request_id = Some(id.clone());
-            }
-            "--socket" => {
-                index += 1;
-                let path = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--socket needs a path"))?;
-                socket = Some(PathBuf::from(path));
-            }
-            other => {
-                return Err(Error::new(format!(
-                    "unknown pair option {other:?}; usage: barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]"
-                )));
-            }
-        }
-        index += 1;
+/// The per-user config a local subcommand tries first: `barged/config.json`
+/// under `$XDG_CONFIG_HOME` when it is set and absolute, else under
+/// `$HOME/.config`. A relative `XDG_CONFIG_HOME` is ignored, as the XDG
+/// basedir spec requires.
+fn per_user_config_path(
+    home: Option<&std::path::Path>,
+    xdg_config_home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_config_home.filter(|dir| dir.is_absolute()) {
+        return Some(dir.join("barged").join("config.json"));
     }
-    if !approve {
-        return Err(Error::new(
-            "pairing no longer prints a key; start pairing from a client and run `barged pair --approve` to approve it",
-        ));
-    }
-    let socket = match socket {
-        Some(socket) => socket,
-        None => {
-            let config = Config::load(&config_path)?;
-            if config.serving() == Serving::Tailnet {
-                return Err(Error::new(
-                    "pair requires a LAN address: set mode to lan, or add a tailscale block beside a LAN listen",
-                ));
-            }
-            config.control_socket()
-        }
-    };
-    let client = DaemonClient::control(socket);
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    run_pair_approve(
-        &client,
-        request_id.as_deref(),
-        deny,
-        yes,
-        &mut stdin,
-        &mut stdout,
-    )
+    let home = home.filter(|home| !home.as_os_str().is_empty())?;
+    Some(home.join(".config").join("barged").join("config.json"))
 }
 
-fn run_pair_approve(
-    client: &DaemonClient,
-    request_id: Option<&str>,
-    deny: bool,
-    yes: bool,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<()> {
-    let pending = client
-        .pending_pairs()
-        .map_err(|e| Error::new(e.message()))?;
-    if pending.requests.is_empty() {
-        if let Some(id) = request_id {
-            return Err(Error::new(format!("no pending pairing request {id:?}")));
-        }
-        writeln!(output, "no pending pairing requests")
-            .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-        return Ok(());
+/// Where a local subcommand (`pair`, `clients`) looks for a config without
+/// `--config`: the per-user config first, then the system one.
+fn local_config_candidates() -> Vec<PathBuf> {
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut candidates = Vec::new();
+    if let Some(path) = per_user_config_path(home.as_deref(), xdg_config_home.as_deref()) {
+        candidates.push(path);
     }
+    candidates.push(PathBuf::from(DEFAULT_CONFIG));
+    candidates
+}
 
-    for (idx, item) in pending.requests.iter().enumerate() {
-        writeln!(
-            output,
-            "[{}] {}  code: {}  id: {}",
-            idx + 1,
-            item.client_name,
-            item.code,
-            item.request_id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
+/// The config a local subcommand reads: the explicit `--config` when given,
+/// else the first candidate that exists.
+fn resolve_local_config(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    resolve_local_config_from(explicit, &local_config_candidates())
+}
+
+fn resolve_local_config_from(explicit: Option<PathBuf>, candidates: &[PathBuf]) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
     }
-
-    let chosen = if let Some(id) = request_id {
-        pending
-            .requests
-            .iter()
-            .find(|item| item.request_id == id)
-            .ok_or_else(|| Error::new(format!("no pending pairing request {id:?}")))?
-            .clone()
-    } else if yes && pending.requests.len() == 1 {
-        pending.requests[0].clone()
-    } else {
-        let prompt = if deny {
-            "Deny request [1-N or ID, empty to cancel]: "
-        } else {
-            "Approve request [1-N or ID, empty to cancel]: "
-        };
-        write!(output, "{prompt}").map_err(|e| Error::new(format!("cannot write prompt: {e}")))?;
-        output
-            .flush()
-            .map_err(|e| Error::new(format!("cannot flush prompt: {e}")))?;
-        let mut line = String::new();
-        input
-            .read_line(&mut line)
-            .map_err(|e| Error::new(format!("cannot read answer: {e}")))?;
-        let answer = line.trim();
-        if answer.is_empty() {
-            return Err(Error::new("pairing approval cancelled"));
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path.clone());
         }
-        if let Ok(num) = answer.parse::<usize>() {
-            pending
-                .requests
-                .get(num.saturating_sub(1))
-                .filter(|_| num >= 1)
-                .cloned()
-                .ok_or_else(|| Error::new(format!("no request #{num}")))?
-        } else {
-            pending
-                .requests
-                .iter()
-                .find(|item| item.request_id == answer)
-                .cloned()
-                .ok_or_else(|| Error::new(format!("no pending pairing request {answer:?}")))?
-        }
-    };
-
-    if deny {
-        client
-            .deny_pair(&chosen.request_id)
-            .map_err(|e| Error::new(e.message()))?;
-        writeln!(
-            output,
-            "denied {} ({})",
-            chosen.client_name, chosen.request_id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    } else {
-        let approved = client
-            .approve_pair(&chosen.request_id)
-            .map_err(|e| Error::new(e.message()))?;
-        writeln!(
-            output,
-            "approved {} (client id {})",
-            approved.client.name, approved.client.id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
     }
-    Ok(())
+    let tried = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::new(format!(
+        "no config found; tried {tried} (pass --config PATH to choose one)"
+    )))
 }
 
 fn run_clients(arguments: &[String]) -> Result<()> {
@@ -544,7 +439,7 @@ fn run_clients(arguments: &[String]) -> Result<()> {
     let rest = &arguments[1..];
     match subcommand {
         "list" => {
-            let config_path = parse_config_only(rest)?;
+            let config_path = resolve_local_config(parse_optional_config(rest)?)?;
             let config = Config::load(&config_path)?;
             let state = open_state(&config)?;
             let clients = state.list_clients()?;
@@ -561,7 +456,7 @@ fn run_clients(arguments: &[String]) -> Result<()> {
             Ok(())
         }
         "remove" => {
-            let mut config_path = PathBuf::from(DEFAULT_CONFIG);
+            let mut config_path: Option<PathBuf> = None;
             let mut target: Option<String> = None;
             let mut index = 0;
             while index < rest.len() {
@@ -571,7 +466,7 @@ fn run_clients(arguments: &[String]) -> Result<()> {
                         let path = rest
                             .get(index)
                             .ok_or_else(|| Error::new("--config needs a path"))?;
-                        config_path = PathBuf::from(path);
+                        config_path = Some(PathBuf::from(path));
                     }
                     other if other.starts_with("--") => {
                         return Err(Error::new(format!("unknown option {other:?}")));
@@ -587,6 +482,7 @@ fn run_clients(arguments: &[String]) -> Result<()> {
             }
             let id = target
                 .ok_or_else(|| Error::new("usage: barged clients remove <id> [--config PATH]"))?;
+            let config_path = resolve_local_config(config_path)?;
             let config = Config::load(&config_path)?;
             let state = open_state(&config)?;
             if !state.remove_client(&id)? {
@@ -628,9 +524,7 @@ fn platform_lookup(config: &Config) -> barged::TailscaleLookup {
 mod tests {
     use super::*;
     use barged::InterfaceInfo;
-    use std::io::Cursor;
     use std::net::Ipv4Addr;
-    use std::thread;
 
     struct FixedNetworkLookup(InterfaceInfo);
 
@@ -742,67 +636,59 @@ mod tests {
     }
 
     #[test]
-    fn pair_approve_lists_codes_and_approves_selected_request() {
-        let temp = barge::testing::TempDir::new("barged-cli-approve").unwrap();
-        let alias = temp.short_alias().unwrap();
-        let config = Config::parse(
-            format!(
-                r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
-                serde_json::to_string(temp.path()).unwrap(),
-                serde_json::to_string(&alias.child("c.sock")).unwrap()
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        let clock = Arc::new(SystemClock);
-        let controller = PowerController::new(Arc::new(platform_power()), clock.clone());
-        let daemon = Arc::new(
-            Daemon::new(
-                &config,
-                controller,
-                Arc::new(barged::TailscaleLookup::new("/nonexistent")),
-                clock,
-            )
-            .unwrap(),
+    fn per_user_config_path_uses_xdg_home_then_home_dot_config() {
+        let home = std::path::Path::new("/home/alice");
+        let xdg = std::path::Path::new("/xdg");
+        assert_eq!(
+            per_user_config_path(Some(home), Some(xdg)),
+            Some(std::path::PathBuf::from("/xdg/barged/config.json"))
         );
-        let listener = daemon.bind().unwrap();
-        let addr = listener.local_addr().unwrap();
-        let running = Arc::new(AtomicBool::new(true));
-        let flag = running.clone();
-        let server = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
+        assert_eq!(
+            per_user_config_path(Some(home), Some(std::path::Path::new("relative"))),
+            Some(std::path::PathBuf::from(
+                "/home/alice/.config/barged/config.json"
+            )),
+            "a relative XDG_CONFIG_HOME is ignored"
+        );
+        assert_eq!(
+            per_user_config_path(Some(home), None),
+            Some(std::path::PathBuf::from(
+                "/home/alice/.config/barged/config.json"
+            ))
+        );
+        assert_eq!(per_user_config_path(None, None), None);
+    }
 
-        let client = DaemonClient::at(format!("http://{addr}"));
-        let local = DaemonClient::control(config.control_socket());
-        let keys = barge_machine::KeyPair::generate().unwrap();
-        let started = client
-            .start_pair("MacBook", &keys.public_key_hex())
-            .unwrap();
-        let peer_pub = barge_machine::parse_public_key(&started.public_key).unwrap();
-        let expected_code = keys
-            .derive(&peer_pub, barge_machine::PairRole::Client)
-            .unwrap()
-            .code()
-            .to_string();
+    #[test]
+    fn local_config_resolution_prefers_the_per_user_file_and_names_every_path_tried() {
+        let temp = barge::testing::TempDir::new("barged-cli-config").unwrap();
+        let per_user = temp.folder("user").unwrap().join("config.json");
+        let system = temp.folder("system").unwrap().join("config.json");
+        let candidates = vec![per_user.clone(), system.clone()];
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !config.control_socket().exists() {
-            assert!(std::time::Instant::now() < deadline, "no control socket");
-            thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let error = resolve_local_config_from(None, &candidates).unwrap_err();
+        let tried = error.to_string();
+        assert!(tried.contains(&per_user.display().to_string()), "{tried}");
+        assert!(tried.contains(&system.display().to_string()), "{tried}");
 
-        let mut output = Vec::new();
-        let mut input = Cursor::new(b"1\n");
-        run_pair_approve(&local, None, false, false, &mut input, &mut output).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("MacBook"), "{text}");
-        assert!(text.contains(&expected_code), "{text}");
-        assert!(text.contains("approved MacBook"), "{text}");
+        std::fs::write(&system, "{}").unwrap();
+        assert_eq!(
+            resolve_local_config_from(None, &candidates).unwrap(),
+            system
+        );
 
-        let status = client.pair_status(&started.request_id).unwrap();
-        assert_eq!(status.status, barge_machine::PairStatus::Approved);
-        assert!(status.client_id.is_some());
+        std::fs::write(&per_user, "{}").unwrap();
+        assert_eq!(
+            resolve_local_config_from(None, &candidates).unwrap(),
+            per_user,
+            "the per-user config wins when both exist"
+        );
 
-        running.store(false, Ordering::SeqCst);
-        server.join().unwrap();
+        let explicit = temp.child("explicit.json");
+        assert_eq!(
+            resolve_local_config_from(Some(explicit.clone()), &candidates).unwrap(),
+            explicit,
+            "an explicit --config is used as given, even when it does not exist yet"
+        );
     }
 }

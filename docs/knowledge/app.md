@@ -252,8 +252,9 @@ The Details dialog shows a configured host stop command and idle interval. When 
     fallback covers networks without mDNS.
   - **Pairing:** Add runs the pairing flow through `barge-machine`, taking
     host, port, machine ID, MAC and broadcast from discovery and `GET /v1/state`,
-    and shows the six-digit code with "Approve on the PC or another paired
-    device" until approved, denied or expired.
+    and shows the six-digit code, asking the operator to compare it, approve from
+    the machine's notification or run `barged pair` there, with the time left.
+    An expired request offers Try again.
   - **Approving others:** for each paired machine, Barge polls
     `GET /v1/pair/pending` and shows a prompt (in the window and as a native
     notification) with the requesting client's name, the six-digit code,
