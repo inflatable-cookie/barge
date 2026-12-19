@@ -46,7 +46,7 @@ pub use net::{InterfaceInfo, NetworkLookup, SystemNetworkLookup};
 pub use notify::DesktopNotifier;
 #[cfg(not(target_os = "linux"))]
 pub use notify::NoopNotifier;
-pub use notify::{ActionCallback, PairAction, PairNotification, PairingNotifier};
+pub use notify::{ActionCallback, PairAction, PairNotification, PairOutcome, PairingNotifier};
 pub use pairing::{PairDecisionError, PairStartError, PairingStore, PAIR_TTL_MS};
 #[cfg(unix)]
 pub use peer::TailscaleLookup;
