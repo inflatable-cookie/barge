@@ -59,6 +59,7 @@ staging directory, keep the current binary as `.previous`, and rename the new
 file from the same directory so the service never sees a partial executable:
 
 ```sh
+set -e
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 commit=$(git rev-parse --short=12 HEAD)
@@ -74,13 +75,21 @@ mv -f "$HOME/.local/bin/.barged.new" "$HOME/.local/bin/barged"
 Restart the service and verify the installed build:
 
 ```sh
-# Workstation account
+set -e
+# Workstation install: run in the workstation account
 systemctl --user restart barged
-
-# Managed service account, run by an administrator
-sudo systemctl --user --machine=barge@.host restart barged
-
 "$HOME/.local/bin/barged" --version
+```
+
+For a managed install, an administrator restarts the service, then checks the
+binary in the daemon account's home:
+
+```sh
+set -e
+sudo systemctl --user --machine=barge@.host restart barged
+service_home=$(getent passwd barge | cut -d: -f6)
+test -n "$service_home"
+sudo -u barge "$service_home/.local/bin/barged" --version
 ```
 
 The desktop presence helper is a separate process. Restart it only when the

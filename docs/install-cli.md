@@ -27,6 +27,7 @@ identities in the local keychain. Replace the placeholder below with the
 certificate name from that list.
 
 ```sh
+set -e
 mkdir -p "$HOME/.local/bin"
 staged=$(mktemp "$HOME/.local/bin/.barge.XXXXXX")
 trap 'rm -f "$staged"' EXIT
