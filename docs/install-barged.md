@@ -126,14 +126,6 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.barge.barged.
 "$HOME/.local/bin/barged" --version
 ```
 
-If the desktop presence LaunchAgent is also installed and the presence code
-changed, reload it the same way:
-
-```sh
-launchctl bootout "gui/$(id -u)/com.barge.barged-presence"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.barge.barged-presence.plist"
-```
-
 For the managed macOS LaunchDaemon, run this as an administrator from the
 checkout. It replaces `barged` under `/usr/local/bin` with the same staging,
 backup and rename, then reloads the LaunchDaemon:
@@ -150,6 +142,15 @@ sudo mv -f "/usr/local/bin/.barged.new" "/usr/local/bin/barged"
 sudo launchctl bootout system/com.barge.barged.managed
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.barge.barged.managed.plist
 sudo /usr/local/bin/barged --version
+```
+
+If the managed desktop presence LaunchAgent is installed, reload it after the
+managed binary is replaced. It runs `/usr/local/bin/barged presence` in the
+desktop user's GUI session:
+
+```sh
+launchctl bootout "gui/$(id -u)/com.barge.barged-presence"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.barge.barged-presence.plist"
 ```
 
 ## 3. Configure authentication
