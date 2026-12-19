@@ -1,5 +1,5 @@
-//! Pending pairing requests: two-minute lifetime, X25519 + HKDF key derivation
-//! and six-digit code verification.
+//! Pending pairing requests: a [`PAIR_TTL_MS`] lifetime, X25519 + HKDF key
+//! derivation and six-digit code verification.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -14,7 +14,7 @@ use barge_machine::{
 use crate::state::DaemonState;
 
 /// How long a pairing request stays pending before expiring.
-pub const PAIR_TTL_MS: u64 = 120_000;
+pub use barge_machine::PAIR_TTL_MS;
 const RETAIN_DECIDED_MS: u64 = 300_000;
 const MAX_PENDING: usize = 16;
 /// How many of those one source address may hold.
@@ -99,6 +99,8 @@ pub struct Ready {
     pub source: Option<IpAddr>,
     /// Higher for a request that became ready later.
     pub order: u64,
+    /// When the request stops waiting for a decision.
+    pub expires_at_ms: u64,
 }
 
 impl PairingStore {
@@ -131,6 +133,7 @@ impl PairingStore {
             code,
             source,
             order,
+            expires_at_ms: response.expires_at_unix_ms,
         };
         Ok((response, ready))
     }
@@ -260,6 +263,7 @@ impl PairingStore {
             code: entry.code.clone(),
             source: entry.source,
             order: entry.ready,
+            expires_at_ms: entry.expires_at_ms,
         })
     }
 

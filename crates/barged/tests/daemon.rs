@@ -28,7 +28,7 @@ use barged::{
     ActionCallback, Allowlist, Clock, Config, ControlConfig, Daemon, InterfaceInfo, MdnsAdvertiser,
     MdnsRegistration, NetworkLookup, PairAction, PairNotification, PairingNotifier, PeerError,
     PeerLookup, PeerNode, PowerBackend, PowerController, Result, ServiceAdvertisement, TailnetSelf,
-    TailnetStatus, Timing,
+    TailnetStatus, Timing, PAIR_TTL_MS,
 };
 
 #[derive(Debug, Default)]
@@ -1084,14 +1084,38 @@ fn check_lan_pairing(harness: &mut Harness) {
         PairStatus::Denied
     );
 
-    // 4. Pair fourth client and let it expire after 2 minutes (120,000 ms).
+    // 4. Pair fourth client and let it expire at the end of the ten-minute
+    // lifetime.
     harness.clock.at(harness.clock.now());
     let keys4 = KeyPair::generate().unwrap();
     let started4 = harness
         .client
         .start_pair("Slow Device", &keys4.public_key_hex())
         .unwrap();
-    harness.clock.advance(120_000);
+    assert_eq!(PAIR_TTL_MS, 600_000);
+    assert_eq!(
+        harness
+            .notifier
+            .notices
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .expires_in,
+        Duration::from_millis(PAIR_TTL_MS),
+        "the notification is kept for the request's lifetime"
+    );
+    harness.clock.advance(PAIR_TTL_MS - 1);
+    assert_eq!(
+        harness
+            .client
+            .pair_status(&started4.request_id)
+            .unwrap()
+            .status,
+        PairStatus::Pending
+    );
+    harness.clock.advance(1);
     assert_eq!(
         harness
             .client

@@ -1535,6 +1535,9 @@ impl Daemon {
                 .source
                 .map_or_else(String::new, |source| source.to_string()),
             order: ready.order,
+            expires_in: Duration::from_millis(
+                ready.expires_at_ms.saturating_sub(self.clock.now_unix_ms()),
+            ),
         };
         let pairing = Arc::clone(&self.pairing);
         let state = Arc::clone(&self.state);

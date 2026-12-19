@@ -18,6 +18,9 @@ pub struct PairNotification {
     pub group: String,
     /// Within a group, a later request has a higher order.
     pub order: u64,
+    /// How long the request still waits for a decision. The notification is
+    /// closed after this.
+    pub expires_in: std::time::Duration,
 }
 
 /// Action clicked by the operator on a pairing notification.
@@ -86,85 +89,137 @@ fn notify_args(notice: &PairNotification) -> NotifyArgs<'_> {
 
 /// Session-bus `org.freedesktop.Notifications` notifier (Linux only).
 ///
-/// Remembers which notification ID shows each request, so [`Self::close`]
-/// can dismiss it when the request is decided somewhere else.
+/// Its [`Board`] knows which request each notification shows, so a decision
+/// made somewhere else dismisses that request's notification and no other.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct DesktopNotifier {
-    shown: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    board: Arc<Board>,
 }
 
 #[cfg(target_os = "linux")]
 impl PairingNotifier for DesktopNotifier {
     fn notify(&self, notice: PairNotification, on_action: ActionCallback) {
-        let shown = Arc::clone(&self.shown);
-        std::thread::Builder::new()
+        let board = Arc::clone(&self.board);
+        // Before the thread starts, so a decision that beats the send is kept.
+        board.expect(&notice.request_id);
+        let spawned = std::thread::Builder::new()
             .name("barged-notify".to_string())
             .spawn(move || {
-                send_freedesktop_notification(&notice, on_action, &shown);
-            })
-            .ok();
+                send_freedesktop_notification(&notice, on_action, &board);
+                board.forget(&notice.request_id);
+            });
+        if let Err(error) = spawned {
+            eprintln!("barged: cannot start the notification thread: {error}");
+        }
     }
 
     fn close(&self, request_id: &str) {
-        let id = self
-            .shown
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request_id);
-        let Some(id) = id else {
-            return;
-        };
-        std::thread::Builder::new()
+        let board = Arc::clone(&self.board);
+        let request_id = request_id.to_owned();
+        // Off this thread: withdrawing waits for a send in progress.
+        let spawned = std::thread::Builder::new()
             .name("barged-notify-close".to_string())
             .spawn(move || {
+                let Some(id) = board.withdraw(&request_id) else {
+                    return;
+                };
                 futures_lite::future::block_on(async {
                     if let Ok(connection) = zbus::Connection::session().await {
                         close_notification(&connection, id).await;
                     }
                 });
-            })
-            .ok();
+            });
+        if let Err(error) = spawned {
+            eprintln!("barged: cannot start the notification close thread: {error}");
+        }
     }
 }
 
-/// The notification each group has on screen.
+/// What is on screen: one notification per group, showing one request.
+///
+/// Requests in a group replace one another under one notification ID, so only
+/// [`Self::withdraw`] for the request it shows may close it. An older request
+/// that is decided or expires leaves the newer one's notification alone.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default)]
-struct Replacements(
-    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<Shown>>>>,
-);
+struct Board {
+    groups: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<Shown>>>>,
+    /// Requests with a notification in flight or on screen; `true` once
+    /// withdrawn.
+    live: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+}
 
 #[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct Shown {
     order: u64,
     /// The service's notification ID; 0 before the first.
     id: u32,
+    /// The request on screen; `None` once its notification was withdrawn.
+    request_id: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl Replacements {
+impl Board {
+    fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A notification for `request_id` is about to be sent.
+    fn expect(&self, request_id: &str) {
+        Self::lock(&self.live).insert(request_id.to_owned(), false);
+    }
+
     /// Call `send` with the ID to replace and remember the ID it returns. One
-    /// send runs per group at a time, and one that arrives after a later
-    /// request is on screen is dropped.
-    fn show(&self, group: &str, order: u64, send: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
+    /// send runs per group at a time. A request that arrives after a later one
+    /// is on screen, or that was already decided, is not sent.
+    fn show(
+        &self,
+        notice: &PairNotification,
+        send: impl FnOnce(u32) -> Option<u32>,
+    ) -> Option<u32> {
         let slot = Arc::clone(
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(group.to_owned())
+            Self::lock(&self.groups)
+                .entry(notice.group.clone())
                 .or_default(),
         );
-        let mut shown = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if order < shown.order {
+        let mut shown = Self::lock(&slot);
+        let withdrawn = Self::lock(&self.live).get(&notice.request_id) == Some(&true);
+        if withdrawn || notice.order < shown.order {
             return None;
         }
         let id = send(shown.id)?;
-        *shown = Shown { order, id };
+        *shown = Shown {
+            order: notice.order,
+            id,
+            request_id: Some(notice.request_id.clone()),
+        };
         Some(id)
+    }
+
+    /// `request_id` was decided or expired. Returns the notification to close,
+    /// which there is only when the screen still shows this request.
+    fn withdraw(&self, request_id: &str) -> Option<u32> {
+        if let Some(withdrawn) = Self::lock(&self.live).get_mut(request_id) {
+            *withdrawn = true;
+        }
+        let slots: Vec<_> = Self::lock(&self.groups).values().cloned().collect();
+        slots.iter().find_map(|slot| {
+            let mut shown = Self::lock(slot);
+            if shown.request_id.as_deref() != Some(request_id) {
+                return None;
+            }
+            shown.request_id = None;
+            Some(shown.id)
+        })
+    }
+
+    /// Nothing more will be sent or waited for on behalf of `request_id`.
+    fn forget(&self, request_id: &str) {
+        Self::lock(&self.live).remove(request_id);
     }
 }
 
@@ -176,65 +231,52 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 fn send_freedesktop_notification(
     notice: &PairNotification,
     on_action: ActionCallback,
-    shown_by_request: &Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    board: &Board,
 ) {
     use futures_lite::future::{block_on, FutureExt};
-
-    static SHOWN: std::sync::OnceLock<Replacements> = std::sync::OnceLock::new();
 
     // Gaming Mode or a headless session has no notification service: every
     // failure here is a quiet no-op.
     let Some((connection, mut signals)) = block_on(listen_for_actions()) else {
         return;
     };
-    let Some(notification_id) =
-        SHOWN
-            .get_or_init(Replacements::default)
-            .show(&notice.group, notice.order, |replaces| {
-                block_on(post_notification(&connection, replaces, notice).or(async {
-                    async_io::Timer::after(SEND_TIMEOUT).await;
-                    None
-                }))
-            })
-    else {
+    let Some(notification_id) = board.show(notice, |replaces| {
+        block_on(post_notification(&connection, replaces, notice).or(async {
+            async_io::Timer::after(SEND_TIMEOUT).await;
+            None
+        }))
+    }) else {
         return;
     };
-    shown_by_request
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(notice.request_id.clone(), notification_id);
 
     // The notification never expires on its own (see `notify_args`), so
     // this thread closes it when the wait ends: an action was taken, the
     // request's lifetime ran out, or no action signal can ever arrive.
     block_on(async {
-        let wait = std::time::Duration::from_secs(125);
         if let Some(ref mut stream) = signals {
-            wait_for_action(stream, notification_id, notice, &on_action, wait).await;
+            wait_for_action(stream, notification_id, notice, &on_action).await;
         } else {
-            async_io::Timer::after(wait).await;
+            async_io::Timer::after(notice.expires_in).await;
         }
-        shown_by_request
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&notice.request_id);
-        close_notification(&connection, notification_id).await;
+        if let Some(id) = board.withdraw(&notice.request_id) {
+            close_notification(&connection, id).await;
+        }
     });
 }
 
-/// Wait for an Approve/Deny click on `notification_id`, at most `wait`.
+/// Wait for an Approve/Deny click on `notification_id` until the request
+/// expires.
 #[cfg(target_os = "linux")]
 async fn wait_for_action(
     stream: &mut zbus::proxy::SignalStream<'static>,
     notification_id: u32,
     notice: &PairNotification,
     on_action: &ActionCallback,
-    wait: std::time::Duration,
 ) {
     use futures_lite::future::FutureExt;
     use futures_lite::StreamExt;
 
-    let deadline = std::time::Instant::now() + wait;
+    let deadline = std::time::Instant::now() + notice.expires_in;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -356,15 +398,20 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    #[test]
-    fn notify_args_ask_to_stay_until_closed_and_name_barged() {
-        let notice = PairNotification {
-            request_id: "request-1".to_string(),
+    fn notice(request_id: &str, group: &str, order: u64) -> PairNotification {
+        PairNotification {
+            request_id: request_id.to_string(),
             client_name: "MacBook".to_string(),
             code: "123456".to_string(),
-            group: "192.0.2.1".to_string(),
-            order: 1,
-        };
+            group: group.to_string(),
+            order,
+            expires_in: std::time::Duration::from_secs(600),
+        }
+    }
+
+    #[test]
+    fn notify_args_ask_to_stay_until_closed_and_name_barged() {
+        let notice = notice("request-1", "192.0.2.1", 1);
         let args = notify_args(&notice);
         assert_eq!(args.app_name, "barged");
         assert_eq!(args.app_icon, "barged");
@@ -381,13 +428,13 @@ mod tests {
 
     #[test]
     fn concurrent_sends_for_a_group_replace_one_another_in_order() {
-        let shown = Replacements::default();
+        let board = Board::default();
         let (entered, first_is_sending) = mpsc::channel();
         let (release, wait) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            let shown = &shown;
+            let board = &board;
             let first = scope.spawn(move || {
-                shown.show("source", 1, |replaces| {
+                board.show(&notice("first", "source", 1), |replaces| {
                     entered.send(()).ok()?;
                     wait.recv().ok()?;
                     (replaces == 0).then_some(10)
@@ -395,7 +442,11 @@ mod tests {
             });
             first_is_sending.recv().unwrap();
             // However far the first has got, this must see its ID.
-            let second = scope.spawn(|| shown.show("source", 2, |replaces| Some(replaces + 1)));
+            let second = scope.spawn(|| {
+                board.show(&notice("second", "source", 2), |replaces| {
+                    Some(replaces + 1)
+                })
+            });
             release.send(()).unwrap();
             assert_eq!(first.join().unwrap(), Some(10));
             assert_eq!(second.join().unwrap(), Some(11));
@@ -404,12 +455,72 @@ mod tests {
 
     #[test]
     fn a_send_that_arrives_after_a_later_request_is_dropped() {
-        let shown = Replacements::default();
-        assert_eq!(shown.show("source", 2, |_| Some(20)), Some(20));
-        assert_eq!(shown.show("source", 1, |_| panic!("sent late")), None);
-        assert_eq!(shown.show("other", 1, Some), Some(0));
+        let board = Board::default();
+        let send = |id, group, order, send: fn(u32) -> Option<u32>| {
+            board.show(&notice(id, group, order), send)
+        };
+        assert_eq!(send("b", "source", 2, |_| Some(20)), Some(20));
+        assert_eq!(send("a", "source", 1, |_| panic!("sent late")), None);
+        assert_eq!(send("x", "other", 1, Some), Some(0));
         // A failed send leaves the one on screen to be replaced.
-        assert_eq!(shown.show("source", 3, |_| None), None);
-        assert_eq!(shown.show("source", 4, Some), Some(20));
+        assert_eq!(send("c", "source", 3, |_| None), None);
+        assert_eq!(send("d", "source", 4, Some), Some(20));
+    }
+
+    #[test]
+    fn only_the_request_on_screen_can_close_its_groups_notification() {
+        let board = Board::default();
+        // Two requests from one address share one notification ID.
+        for (id, order) in [("older", 1), ("newer", 2)] {
+            board.expect(id);
+            assert_eq!(
+                board.show(&notice(id, "source", order), |_| Some(7)),
+                Some(7)
+            );
+        }
+        assert_eq!(
+            board.withdraw("older"),
+            None,
+            "deciding or expiring the older request must leave the newer prompt up"
+        );
+        assert_eq!(board.withdraw("newer"), Some(7));
+        assert_eq!(board.withdraw("newer"), None, "it is closed once");
+        assert_eq!(board.withdraw("unknown"), None);
+    }
+
+    #[test]
+    fn a_request_decided_before_its_notification_is_sent_is_never_shown() {
+        let board = Board::default();
+        board.expect("quick");
+        assert_eq!(board.withdraw("quick"), None, "nothing is on screen yet");
+        assert_eq!(
+            board.show(&notice("quick", "source", 1), |_| panic!("sent")),
+            None
+        );
+        board.forget("quick");
+        assert!(Board::lock(&board.live).is_empty());
+    }
+
+    #[test]
+    fn a_decision_during_a_send_closes_what_the_send_put_up() {
+        let board = Board::default();
+        board.expect("racing");
+        let (entered, sending) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let board = &board;
+            let show = scope.spawn(move || {
+                board.show(&notice("racing", "source", 1), |_| {
+                    entered.send(()).ok()?;
+                    wait.recv().ok()?;
+                    Some(9)
+                })
+            });
+            sending.recv().unwrap();
+            let close = scope.spawn(|| board.withdraw("racing"));
+            release.send(()).unwrap();
+            assert_eq!(show.join().unwrap(), Some(9));
+            assert_eq!(close.join().unwrap(), Some(9));
+        });
     }
 }

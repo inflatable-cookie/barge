@@ -126,22 +126,21 @@ ports such as 9777; on other distributions, open the port, for example with
 `"legacy"` client on first start so previously paired clients keep working.
 
 New clients pair one at a time without printing a key on the server: start
-pairing on the client (for example `barge machine pair pc`), check that the
-six-digit code matches, and approve it either from the desktop notification on
-the PC, the Decky plugin on the PC, another already-paired client, or in a
-terminal with:
+pairing on the client (for example `barge machine pair pc`, or Add in the Mac
+app), check that the six-digit code matches, and approve it within ten minutes
+from the desktop notification on the PC, the Decky plugin on the PC, another
+already-paired client, or in a terminal on the PC with:
 
 ```sh
-~/.local/bin/barged pair --approve
+~/.local/bin/barged pair
 ```
 
-Without `--config` (and without `--socket`), `barged pair` and
-`barged clients` read `~/.config/barged/config.json` first and
-`/etc/barged/config.json` second, and name every path tried when neither
-exists. Pass `--config` to choose explicitly. At the prompt, answer `y` only
-when the code on this machine matches the code on the requesting device;
-typing the code itself also selects the request, an unrecognised answer asks
-again, and empty input cancels.
+It asks about the waiting request, or waits for one, so you can run it before
+or after starting on the client. Answer `y` only when both codes match, `n` to
+deny, or press Enter to decide later. It reads `~/.config/barged/config.json`,
+then `/etc/barged/config.json`; `--config` chooses another.
+[Approval details](knowledge/machines.md#pairing) cover several requests and
+the scripted flags.
 
 Approving on the PC goes through the
 [control socket](knowledge/machines.md#control-socket), which only the daemon's
@@ -327,7 +326,7 @@ sudo journalctl _UID="$(id -u barge)" _SYSTEMD_USER_UNIT=barged.service
 
 If replacing a workstation install, stop the old unit before starting the
 managed one on the same address. Pair again and approve with
-`sudo -Hu barge "$service_home/.local/bin/barged" pair --approve --config "$service_home/.config/barged/config.json"`.
+`sudo -Hu barge "$service_home/.local/bin/barged" pair --config "$service_home/.config/barged/config.json"`.
 Install the [polkit rule](#5-grant-exactly-the-three-power-actions) with
 `USER` set to `barge` so managed runs can take the sleep lock. When the owner
 is logged in at the desktop, logind treats the service account as a second user
@@ -380,7 +379,7 @@ tmpfiles, sudoers) still need the owner's password.
 
 ##### Pairing approval for the desktop owner
 
-`sudo -Hu barge … barged pair --approve` works as installed. For the desktop
+`sudo -Hu barge … barged pair` works as installed. For the desktop
 account to approve without `sudo` (the Decky plugin does), give it the control
 socket. `barged` admits it by uid, which it can only read outside a user
 namespace, so the drop-in turns off the unit's filesystem sandbox. The unit
@@ -527,7 +526,7 @@ sudo tail /var/lib/barge/barged.log
 ```
 
 Pair by address and approve on the target with
-`sudo -Hu barge /usr/local/bin/barged pair --approve --config /var/lib/barge/.config/barged/config.json`.
+`sudo -Hu barge /usr/local/bin/barged pair --config /var/lib/barge/.config/barged/config.json`.
 
 For the desktop account to approve without `sudo`, create the shared `barge`
 group ([presence](#desktop-presence-on-managed-macos), step 1), make the socket
@@ -1064,7 +1063,7 @@ barge machine pair guest          # prints the 6-digit code and waits
 Then, in the guest, approve the request and wait for the host's confirmation:
 
 ```sh
-~/.local/bin/barged pair --approve --config ~/.config/barged/config.json
+~/.local/bin/barged pair
 ```
 
 A guest that the host should start on demand takes `--wake-command` in place of

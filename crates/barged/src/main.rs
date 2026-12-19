@@ -5,18 +5,19 @@
 //! tests can replace each seam (docs/knowledge/machines.md, "Protocol and
 //! trust").
 
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 
-use barge_machine::DaemonClient;
 use barged::{
     run_presence_helper, Clock, Config, Daemon, DaemonState, Error, NetworkLookup, PowerController,
     Result, Serving, SystemClock, SystemNetworkLookup,
 };
+
+mod pair_cli;
 
 /// Cleared by the SIGTERM handler; `serve` returns once it reads false.
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -49,6 +50,7 @@ usage:
   barged [--config PATH]
   barged --version
   barged presence --output PATH
+  barged pair [--config PATH | --socket PATH]
   barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]
   barged clients list [--config PATH]
   barged clients remove <client-id> [--config PATH]";
@@ -75,11 +77,13 @@ fn main() -> ExitCode {
 fn run(arguments: &[String]) -> Result<()> {
     match arguments.first().map(String::as_str) {
         Some("presence") => return run_presence(&arguments[1..]),
-        Some("pair") => return run_pair(&arguments[1..]),
+        Some("pair") => return pair_cli::run(&arguments[1..]),
         Some("clients") => return run_clients(&arguments[1..]),
         Some("--help" | "-h") => {
             println!(
-                "{USAGE}\n\ndefault config: {DEFAULT_CONFIG}\n\
+                "{USAGE}\n\n\
+                 pair asks about waiting pairing requests, and waits for one if there is none\n\
+                 default config: {DEFAULT_CONFIG}\n\
                  local subcommands (pair, clients) without --config try the per-user \
                  config (~/.config/barged/config.json) first, then {DEFAULT_CONFIG}"
             );
@@ -426,273 +430,6 @@ fn resolve_local_config_from(explicit: Option<PathBuf>, candidates: &[PathBuf]) 
     )))
 }
 
-fn run_pair(arguments: &[String]) -> Result<()> {
-    let mut config_path: Option<PathBuf> = None;
-    let mut approve = false;
-    let mut deny = false;
-    let mut yes = false;
-    let mut request_id: Option<String> = None;
-    let mut socket: Option<PathBuf> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "--approve" => approve = true,
-            "--deny" => deny = true,
-            "--yes" => yes = true,
-            "--config" => {
-                index += 1;
-                let path = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--config needs a path"))?;
-                config_path = Some(PathBuf::from(path));
-            }
-            "--request" => {
-                index += 1;
-                let id = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--request needs a request ID"))?;
-                request_id = Some(id.clone());
-            }
-            "--socket" => {
-                index += 1;
-                let path = arguments
-                    .get(index)
-                    .ok_or_else(|| Error::new("--socket needs a path"))?;
-                socket = Some(PathBuf::from(path));
-            }
-            other => {
-                return Err(Error::new(format!(
-                    "unknown pair option {other:?}; usage: barged pair --approve [--config PATH | --socket PATH] [--request ID] [--deny] [--yes]"
-                )));
-            }
-        }
-        index += 1;
-    }
-    if !approve {
-        return Err(Error::new(
-            "pairing no longer prints a key; start pairing from a client and run `barged pair --approve` to approve it",
-        ));
-    }
-    let socket = match socket {
-        Some(socket) => socket,
-        None => {
-            let config_path = resolve_local_config(config_path)?;
-            let config = Config::load(&config_path)?;
-            if config.serving() == Serving::Tailnet {
-                return Err(Error::new(
-                    "pair requires a LAN address: set mode to lan, or add a tailscale block beside a LAN listen",
-                ));
-            }
-            config.control_socket()
-        }
-    };
-    let client = DaemonClient::control(socket);
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
-    run_pair_approve(
-        &client,
-        request_id.as_deref(),
-        deny,
-        yes,
-        &mut stdin,
-        &mut stdout,
-    )
-}
-
-fn run_pair_approve(
-    client: &DaemonClient,
-    request_id: Option<&str>,
-    deny: bool,
-    yes: bool,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<()> {
-    let pending = client
-        .pending_pairs()
-        .map_err(|e| Error::new(e.message()))?;
-    if pending.requests.is_empty() {
-        if let Some(id) = request_id {
-            return Err(Error::new(format!("no pending pairing request {id:?}")));
-        }
-        writeln!(output, "no pending pairing requests")
-            .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-        return Ok(());
-    }
-
-    for (idx, item) in pending.requests.iter().enumerate() {
-        writeln!(
-            output,
-            "[{}] {}  code: {}  id: {}",
-            idx + 1,
-            item.client_name,
-            item.code,
-            item.request_id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    }
-
-    let chosen = if let Some(id) = request_id {
-        pending
-            .requests
-            .iter()
-            .find(|item| item.request_id == id)
-            .ok_or_else(|| Error::new(format!("no pending pairing request {id:?}")))?
-            .clone()
-    } else if yes && pending.requests.len() == 1 {
-        pending.requests[0].clone()
-    } else if pending.requests.len() == 1 {
-        prompt_single(&pending.requests[0], deny, input, output)?
-    } else {
-        prompt_choice(&pending.requests, deny, input, output)?
-    };
-
-    if deny {
-        client
-            .deny_pair(&chosen.request_id)
-            .map_err(|e| Error::new(e.message()))?;
-        writeln!(
-            output,
-            "denied {} ({})",
-            chosen.client_name, chosen.request_id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    } else {
-        let approved = client
-            .approve_pair(&chosen.request_id)
-            .map_err(|e| Error::new(e.message()))?;
-        writeln!(
-            output,
-            "approved {} (client id {})",
-            approved.client.name, approved.client.id
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    }
-    Ok(())
-}
-
-fn cancelled() -> Error {
-    Error::new("pairing approval cancelled")
-}
-
-/// Write `prompt`, flush, and read one trimmed answer line. `Ok(None)` means
-/// the input ended (end of file gives a zero-length read).
-fn read_answer(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    prompt: &str,
-) -> Result<Option<String>> {
-    write!(output, "{prompt}").map_err(|e| Error::new(format!("cannot write prompt: {e}")))?;
-    output
-        .flush()
-        .map_err(|e| Error::new(format!("cannot flush prompt: {e}")))?;
-    let mut line = String::new();
-    let read = input
-        .read_line(&mut line)
-        .map_err(|e| Error::new(format!("cannot read answer: {e}")))?;
-    if read == 0 {
-        return Ok(None);
-    }
-    Ok(Some(line.trim().to_owned()))
-}
-
-/// Parse a yes/no answer: `y`/`yes` and `n`/`no`, case-insensitively.
-fn parse_yes_no(answer: &str) -> Option<bool> {
-    match answer.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Some(true),
-        "n" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// Ask about the one pending request until the operator answers yes or no,
-/// types its code, or cancels (empty answer or end of input). An
-/// unrecognised answer asks again; nothing approves by default.
-fn prompt_single(
-    request: &barge_machine::PendingPairRequest,
-    deny: bool,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<barge_machine::PendingPairRequest> {
-    let prompt = if deny {
-        format!(
-            "Deny pairing with {} (code {})? [y/N]: ",
-            request.client_name, request.code
-        )
-    } else {
-        format!(
-            "Approve pairing with {} (code {}) only if this code matches the code shown on {}? [y/N]: ",
-            request.client_name, request.code, request.client_name
-        )
-    };
-    loop {
-        let Some(answer) = read_answer(input, output, &prompt)? else {
-            return Err(cancelled());
-        };
-        if answer.is_empty() {
-            return Err(cancelled());
-        }
-        match parse_yes_no(&answer) {
-            Some(true) => return Ok(request.clone()),
-            Some(false) => return Err(cancelled()),
-            None => {}
-        }
-        if answer == request.code {
-            return Ok(request.clone());
-        }
-        writeln!(output, "please answer y or n")
-            .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    }
-}
-
-/// Ask which of several pending requests to decide, until the operator
-/// picks one or cancels. An unrecognised answer asks again.
-fn prompt_choice(
-    requests: &[barge_machine::PendingPairRequest],
-    deny: bool,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> Result<barge_machine::PendingPairRequest> {
-    let verb = if deny { "Deny" } else { "Approve" };
-    let prompt = format!(
-        "{verb} request [1-{} or request ID or code, empty to cancel]: ",
-        requests.len()
-    );
-    loop {
-        let Some(answer) = read_answer(input, output, &prompt)? else {
-            return Err(cancelled());
-        };
-        if answer.is_empty() {
-            return Err(cancelled());
-        }
-        if let Some(chosen) = choose_request(requests, &answer) {
-            return Ok(chosen.clone());
-        }
-        writeln!(
-            output,
-            "unrecognised answer {answer:?}; enter a list number, request ID or code"
-        )
-        .map_err(|e| Error::new(format!("cannot write output: {e}")))?;
-    }
-}
-
-/// The request an answer selects: an exact verification-code match first,
-/// then the request ID, then a 1-based list number.
-fn choose_request<'a>(
-    requests: &'a [barge_machine::PendingPairRequest],
-    answer: &str,
-) -> Option<&'a barge_machine::PendingPairRequest> {
-    if !answer.is_empty() {
-        if let Some(request) = requests.iter().find(|item| item.code == answer) {
-            return Some(request);
-        }
-        if let Some(request) = requests.iter().find(|item| item.request_id == answer) {
-            return Some(request);
-        }
-    }
-    let num: usize = answer.parse().ok()?;
-    requests.get(num.checked_sub(1)?)
-}
-
 fn run_clients(arguments: &[String]) -> Result<()> {
     let Some(subcommand) = arguments.first().map(String::as_str) else {
         return Err(Error::new(
@@ -787,9 +524,7 @@ fn platform_lookup(config: &Config) -> barged::TailscaleLookup {
 mod tests {
     use super::*;
     use barged::InterfaceInfo;
-    use std::io::Cursor;
     use std::net::Ipv4Addr;
-    use std::thread;
 
     struct FixedNetworkLookup(InterfaceInfo);
 
@@ -901,46 +636,6 @@ mod tests {
     }
 
     #[test]
-    fn choose_request_accepts_code_id_and_number_only() {
-        let pending = |id: &str, code: &str| barge_machine::PendingPairRequest {
-            request_id: id.to_string(),
-            client_name: "client".to_string(),
-            code: code.to_string(),
-            created_at_unix_ms: 0,
-            expires_at_unix_ms: 0,
-        };
-        let requests = vec![pending("aaa", "111111"), pending("bbb", "222222")];
-        let chosen = |answer: &str| {
-            choose_request(&requests, answer).map(|request| request.request_id.as_str())
-        };
-        assert_eq!(
-            chosen("222222"),
-            Some("bbb"),
-            "an exact code selects its request"
-        );
-        assert_eq!(chosen("aaa"), Some("aaa"), "the request ID selects it");
-        assert_eq!(chosen("2"), Some("bbb"), "the list number selects it");
-        assert_eq!(chosen("999999"), None, "a mismatched code selects nothing");
-        assert_eq!(chosen("3"), None, "an out-of-range number selects nothing");
-        assert_eq!(chosen("0"), None);
-        assert_eq!(chosen("nonsense"), None);
-        assert_eq!(chosen(""), None);
-    }
-
-    #[test]
-    fn yes_no_answers_are_case_insensitive_and_narrow() {
-        for answer in ["y", "Y", "yes", "YES", " Yes "] {
-            assert_eq!(parse_yes_no(answer), Some(true), "{answer:?}");
-        }
-        for answer in ["n", "N", "no", "NO"] {
-            assert_eq!(parse_yes_no(answer), Some(false), "{answer:?}");
-        }
-        for answer in ["", "maybe", "1", "123456"] {
-            assert_eq!(parse_yes_no(answer), None, "{answer:?}");
-        }
-    }
-
-    #[test]
     fn per_user_config_path_uses_xdg_home_then_home_dot_config() {
         let home = std::path::Path::new("/home/alice");
         let xdg = std::path::Path::new("/xdg");
@@ -994,224 +689,6 @@ mod tests {
             resolve_local_config_from(Some(explicit.clone()), &candidates).unwrap(),
             explicit,
             "an explicit --config is used as given, even when it does not exist yet"
-        );
-    }
-
-    /// A daemon on loopback with a control socket, for `run_pair_approve`.
-    struct PairHarness {
-        _temp: barge::testing::TempDir,
-        _alias: barge::testing::ShortAlias,
-        client: DaemonClient,
-        local: DaemonClient,
-        running: Arc<AtomicBool>,
-        server: Option<thread::JoinHandle<()>>,
-    }
-
-    impl PairHarness {
-        fn start() -> Self {
-            let temp = barge::testing::TempDir::new("barged-cli-approve").unwrap();
-            let alias = temp.short_alias().unwrap();
-            let config = Config::parse(
-                format!(
-                    r#"{{"listen":"127.0.0.1:0","mode":"lan","state_dir":{},"control":{{"socket":{}}}}}"#,
-                    serde_json::to_string(temp.path()).unwrap(),
-                    serde_json::to_string(&alias.child("c.sock")).unwrap()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-            let clock = Arc::new(SystemClock);
-            let controller = PowerController::new(Arc::new(platform_power()), clock.clone());
-            let daemon = Arc::new(
-                Daemon::new(
-                    &config,
-                    controller,
-                    Arc::new(barged::TailscaleLookup::new("/nonexistent")),
-                    clock,
-                )
-                .unwrap(),
-            );
-            let listener = daemon.bind().unwrap();
-            let addr = listener.local_addr().unwrap();
-            let running = Arc::new(AtomicBool::new(true));
-            let flag = running.clone();
-            let server = thread::spawn(move || daemon.serve(listener, &flag).unwrap());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !config.control_socket().exists() {
-                assert!(std::time::Instant::now() < deadline, "no control socket");
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Self {
-                client: DaemonClient::at(format!("http://{addr}")),
-                local: DaemonClient::control(config.control_socket()),
-                running,
-                server: Some(server),
-                _temp: temp,
-                _alias: alias,
-            }
-        }
-
-        /// Start a pairing from a fresh client; returns its request ID and
-        /// the code both sides derive.
-        fn start_pair(&self, name: &str) -> (String, String) {
-            let keys = barge_machine::KeyPair::generate().unwrap();
-            let started = self
-                .client
-                .start_pair(name, &keys.public_key_hex())
-                .unwrap();
-            let peer_pub = barge_machine::parse_public_key(&started.public_key).unwrap();
-            let code = keys
-                .derive(&peer_pub, barge_machine::PairRole::Client)
-                .unwrap()
-                .code()
-                .to_string();
-            (started.request_id, code)
-        }
-
-        fn status(&self, request_id: &str) -> barge_machine::PairStatus {
-            self.client.pair_status(request_id).unwrap().status
-        }
-
-        /// Run the approval prompt against `answer` as the typed input.
-        /// (`answer` is the whole input, newlines included.)
-        fn decide(&self, answer: &str, deny: bool) -> (Result<()>, String) {
-            let mut output = Vec::new();
-            let mut input = Cursor::new(answer.as_bytes().to_vec());
-            let result = run_pair_approve(&self.local, None, deny, false, &mut input, &mut output);
-            (result, String::from_utf8(output).unwrap())
-        }
-    }
-
-    impl Drop for PairHarness {
-        fn drop(&mut self) {
-            self.running.store(false, Ordering::SeqCst);
-            if let Some(server) = self.server.take() {
-                let _ = server.join();
-            }
-        }
-    }
-
-    fn wrong_code(code: &str) -> String {
-        if code == "000000" {
-            "111111".to_string()
-        } else {
-            "000000".to_string()
-        }
-    }
-
-    #[test]
-    fn pair_approve_single_request_yes_approves() {
-        let harness = PairHarness::start();
-        let (request_id, code) = harness.start_pair("MacBook");
-
-        let (result, text) = harness.decide("y\n", false);
-        result.unwrap();
-        assert!(text.contains("MacBook"), "{text}");
-        assert!(text.contains(&code), "{text}");
-        assert!(
-            text.contains("only if this code matches the code shown on MacBook"),
-            "{text}"
-        );
-        assert!(text.contains("approved MacBook"), "{text}");
-        assert_eq!(
-            harness.status(&request_id),
-            barge_machine::PairStatus::Approved
-        );
-    }
-
-    #[test]
-    fn pair_approve_single_request_no_empty_and_eof_cancel_without_deciding() {
-        let harness = PairHarness::start();
-        let (request_id, _code) = harness.start_pair("MacBook");
-
-        for answer in ["n\n", "\n", ""] {
-            let (result, _text) = harness.decide(answer, false);
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("cancelled"), "{error}");
-            assert_eq!(
-                harness.status(&request_id),
-                barge_machine::PairStatus::Pending,
-                "answer {answer:?} must not decide the request"
-            );
-        }
-    }
-
-    #[test]
-    fn pair_approve_single_request_garbage_reasks_then_yes_approves() {
-        let harness = PairHarness::start();
-        let (request_id, _code) = harness.start_pair("MacBook");
-
-        let (result, text) = harness.decide("maybe\nyes\n", false);
-        result.unwrap();
-        assert!(text.contains("please answer y or n"), "{text}");
-        assert_eq!(
-            harness.status(&request_id),
-            barge_machine::PairStatus::Approved
-        );
-    }
-
-    #[test]
-    fn pair_approve_single_request_typed_code_approves_but_a_wrong_one_does_not() {
-        let harness = PairHarness::start();
-        let (request_id, code) = harness.start_pair("MacBook");
-
-        let (result, _text) = harness.decide(&format!("{}\n", wrong_code(&code)), false);
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert_eq!(
-            harness.status(&request_id),
-            barge_machine::PairStatus::Pending,
-            "a mismatched code must not approve"
-        );
-
-        let (result, _text) = harness.decide(&format!("{code}\n"), false);
-        result.unwrap();
-        assert_eq!(
-            harness.status(&request_id),
-            barge_machine::PairStatus::Approved
-        );
-    }
-
-    #[test]
-    fn pair_deny_single_request_yes_denies() {
-        let harness = PairHarness::start();
-        let (request_id, _code) = harness.start_pair("MacBook");
-
-        let (result, text) = harness.decide("y\n", true);
-        result.unwrap();
-        assert!(text.contains("denied MacBook"), "{text}");
-        assert_eq!(
-            harness.status(&request_id),
-            barge_machine::PairStatus::Denied
-        );
-    }
-
-    #[test]
-    fn pair_approve_several_requests_code_selects_the_match() {
-        let harness = PairHarness::start();
-        let (first_id, first_code) = harness.start_pair("Alpha");
-        let (second_id, second_code) = harness.start_pair("Beta");
-
-        // Garbage asks again; the typed code then selects its request.
-        let (result, text) = harness.decide(&format!("nonsense\n{second_code}\n"), false);
-        result.unwrap();
-        assert!(text.contains("unrecognised answer"), "{text}");
-        assert_eq!(
-            harness.status(&second_id),
-            barge_machine::PairStatus::Approved
-        );
-        assert_eq!(
-            harness.status(&first_id),
-            barge_machine::PairStatus::Pending,
-            "only the coded request is decided"
-        );
-
-        // The remaining request is now the only one; its typed code approves it.
-        let (result, _text) = harness.decide(&format!("{first_code}\n"), false);
-        result.unwrap();
-        assert_eq!(
-            harness.status(&first_id),
-            barge_machine::PairStatus::Approved
         );
     }
 }

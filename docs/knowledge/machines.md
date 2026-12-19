@@ -1219,7 +1219,7 @@ others. Any existing `key_file` shared key becomes the first entry of the list
    `SHA-256("barge-pair-commit-v2\0" || client_public)`, using the raw
    32-byte public key. The daemon replies `202` (`barge.pair-response/2`)
    with `request_id`, its own ephemeral `public_key` in lowercase hex
-   and `expires_at_unix_ms` (two minutes from creation).
+   and `expires_at_unix_ms` (ten minutes from creation).
 2. After receiving the daemon key, the client sends its lowercase hex
    `public_key` to `POST /v1/pair/<id>/reveal` (`barge.pair-reveal/2`).
    A matching reveal makes the request eligible for approval and returns
@@ -1240,12 +1240,29 @@ others. Any existing `key_file` shared key becomes the first entry of the list
    key from that response in `machines.json`. A valid signature and the
    same pinned identity are required on later state reads.
 
-The daemon holds at most 16 requests awaiting a decision, four from one source
-address. Desktop notifications from one address replace each other, and only
+A request waits ten minutes for a decision (`PAIR_TTL_MS` in
+`barge-machine`; the CLI's default wait, the app's session and the desktop
+notification derive from it). The daemon holds at most 16 requests awaiting a
+decision, four from one source address. What the longer window changes for
+security (it was two minutes):
+
+- A request someone else on the LAN made stays approvable for longer, and can
+  hold one of those places for longer: four addresses can fill all sixteen for
+  ten minutes. Approving still needs a matching code, and each attempt's chance
+  of guessing it is unchanged.
+- Cancelling on the requesting side does not withdraw the request. Older CLI
+  builds also stop waiting after 125 seconds. Approving an abandoned request
+  adds a client whose key nobody holds; remove it with `barged clients remove`.
+
+The wire protocol is unchanged, so older clients pair as before.
+
+Desktop notifications from one address replace each other, and only
 the action on the newest counts; earlier requests can still be approved from the
 other places below. A pairing notification asks to stay until it is closed
 (critical urgency, no auto-expiry), and `barged` closes it when the request is
-approved, denied or expires, whichever place decides it. It carries the
+approved, denied or expires, whichever place decides it. Only the request a
+notification shows can close it, so deciding or expiring an earlier request
+leaves the newer prompt up. It carries the
 `desktop-entry` hint `barged`, so a service that names notifications from the
 sender's desktop entry (quickshell's history view does) shows `barged` instead
 of a blank name; the install guide puts the matching
@@ -1292,22 +1309,29 @@ the PC, not a terminal):
   `barge machine approve <name> [request]` or `barge machine deny <name> [request]`.
   Omit the request ID to see pending requests and their verification codes.
   Check the code against the requesting client before entering its ID.
-- **On the daemon host**, `barged pair --approve` uses the control socket and
-  can approve the first client. Without `--config` or `--socket` it reads the
+- **On the daemon host**, `barged pair` uses the control socket and can approve
+  the first client. It asks about what is pending, and if nothing is yet it
+  says so and waits, so pairing can start on either machine first (keys typed
+  while it waited are discarded). With one request it asks a yes/no question
+  naming the client and code: `y` approves, `n` denies, Enter leaves it
+  pending. With several, typing a request's code approves it, and a list number
+  or request ID asks the yes/no question for that one. A typed code that
+  matches no request asks again. Nothing approves by default.
+  `barged pair --approve` asks only to approve (`--deny`: only to deny) and
+  exits if nothing is pending; `--yes` and `--request` are for scripts.
+  Without `--config` or `--socket`, `pair` and `barged clients` read the
   per-user config (`~/.config/barged/config.json`, or
   `$XDG_CONFIG_HOME/barged/config.json` when that variable is absolute) first
   and `/etc/barged/config.json` second, naming every path tried when neither
-  exists; `barged clients` resolves its config the
-  same way, while the daemon itself still defaults to
-  `/etc/barged/config.json` only. An explicit `--config` is used as given.
-  At the prompt, one pending request is a yes/no question naming the client
-  and its code and telling the operator to approve only when the code matches
-  the other device; several requests take a list number, a request ID or a
-  typed code. A mistyped or mismatched answer asks again, empty input and
-  end-of-input cancel, and nothing approves by default (`--yes`, `--request`
-  and `--deny` keep their scripted meanings). So does
-  `barge machine approve|deny` for an unpaired record that names this machine
-  by any of its names or addresses,
+  exists; the daemon itself still defaults to `/etc/barged/config.json` only.
+  An explicit `--config` is used as given.
+- **On the requesting side**, `barge machine pair` prints the code, says to
+  compare it, names `barged pair` as the fallback to the notification, counts
+  down the minutes left, and says how to try again if the request expires. The
+  app's pairing dialog says the same. Both count down on their own clock and
+  fall back to the whole lifetime if the two machines' clocks disagree.
+- **Also over the control socket:** `barge machine approve|deny` for an
+  unpaired record that names this machine by any of its names or addresses,
   wherever the config puts the socket. The app asks only machines it is paired
   with for pending requests, and signs its decisions.
 - `barge machine clients <name>` (`GET /v1/clients`) and the app's details

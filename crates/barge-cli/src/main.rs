@@ -24,6 +24,7 @@ mod machine;
 mod maintain;
 mod move_resource;
 mod output;
+mod pair_guide;
 mod prune;
 mod root;
 mod run;

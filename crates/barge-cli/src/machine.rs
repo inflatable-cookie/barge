@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use barge::{Barge, Error, ErrorKind, Result};
 use barge_machine::{
-    backfill, follow_addresses, local_hostname, match_registered_with, remember_path,
-    sanitize_machine_name, AssumeYes, Confirmation, DaemonClient, DatagramSender,
+    backfill, follow_addresses, local_hostname, match_registered_with, pair_time_left,
+    remember_path, sanitize_machine_name, AssumeYes, Confirmation, DaemonClient, DatagramSender,
     DiscoveredMachine, Machine, MachineLink, MatchProbe, MdnsBrowser, NetworkProbe, PairStatus,
     Path, PowerActionKind, PowerState, Registry, State, UdpMdnsBrowser, UdpSender, WakeResult,
     DEFAULT_DISCOVER_TIMEOUT, DEFAULT_POWER_DELAY_S, DEFAULT_PRESENCE_ALLOW_TTL_S,
@@ -16,11 +16,13 @@ use serde_json::json;
 use crate::args::{expect_no_positionals, Options};
 use crate::human;
 use crate::output::document;
+use crate::pair_guide::{self, Countdown};
 
 const VERBS: &str = "discover, add, set, list, remove, wake, stop, pair, unpair, clients, revoke, status, hold, release, presence, approve, deny, sleep, restart, shutdown or cancel";
 const IDLE_STOP_ALIAS: (&str, &str) = ("idle-stop-s", "idle-stop");
 const PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_secs(125);
+/// Outlasts the request, so the daemon's `expired` answer is what ends a wait.
+const DEFAULT_PAIR_TIMEOUT: Duration = Duration::from_millis(barge_machine::PAIR_TTL_MS + 5_000);
 
 /// Where a machine verb reaches the outside world: the registry, Wake-on-LAN
 /// sender, and mDNS browser. Tests replace each one.
@@ -823,14 +825,21 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
     let unauth = DaemonClient::for_lan_unauthenticated(&machine);
     let (started, derived) = unauth.begin_pairing(&client_name).map_err(machine_error)?;
 
-    if json {
-        eprintln!("pairing code for {}: {}", machine.name(), derived.code());
-    } else {
-        println!("pairing code for {}: {}", machine.name(), derived.code());
-        let _ = std::io::stdout().flush();
-    }
+    // Stdout carries only the document under `--json`.
+    let say = |line: &str| {
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+            let _ = std::io::stdout().flush();
+        }
+    };
+    let left = pair_time_left(started.expires_at_unix_ms, human::now_unix_ms()).min(timeout);
+    say(&pair_guide::instructions(name, derived.code(), left));
 
-    let deadline = Instant::now() + timeout;
+    let waiting_since = Instant::now();
+    let deadline = waiting_since + timeout;
+    let mut countdown = Countdown::new(left);
     let client_id = loop {
         let status = unauth
             .pair_status(&started.request_id)
@@ -838,10 +847,12 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
         match status.status {
             PairStatus::Pending => {
                 if Instant::now() >= deadline {
-                    return Err(Error::refused(format!(
-                        "pairing request for {} timed out",
-                        machine.name()
-                    )));
+                    return Err(Error::refused(pair_guide::gave_up(name)));
+                }
+                if let Some(line) =
+                    countdown.line((waiting_since + left).saturating_duration_since(Instant::now()))
+                {
+                    say(&line);
                 }
                 std::thread::sleep(env.pair_poll_interval);
             }
@@ -861,10 +872,7 @@ fn pair<S: DatagramSender, B: MdnsBrowser>(
                 )));
             }
             PairStatus::Expired => {
-                return Err(Error::refused(format!(
-                    "pairing request for {} expired",
-                    machine.name()
-                )));
+                return Err(Error::refused(pair_guide::expired(name)));
             }
             PairStatus::Unknown => {
                 return Err(Error::new(

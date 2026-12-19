@@ -109,7 +109,7 @@ const AREAS: &[Area] = &[
             Command::new("machine remove", "<name>", "remove a machine from the registry"),
             Command::new("machine wake", "<name>", "wake a machine"),
             Command::new("machine stop", "<name>", "run the configured host-side stop command"),
-            Command::new("machine pair", "<name> [--client-name N] [--timeout DUR]", "request pairing and wait for approval"),
+            Command::new("machine pair", "<name> [--client-name N] [--timeout DUR]", "show a code and wait up to 10 minutes for the machine to approve it"),
             Command::new("machine approve", "<name> [request]", "approve a pairing request over the LAN"),
             Command::new("machine deny", "<name> [request]", "deny a pairing request over the LAN"),
             Command::new("machine unpair", "<name>", "forget this client's pairing credentials"),

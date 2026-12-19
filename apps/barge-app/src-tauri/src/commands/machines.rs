@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use barge_machine::{
-    local_hostname, sanitize_machine_name, CancelResult, DaemonClient, Machine, MachineLink,
-    PairStatus, Path, PowerActionKind, PresenceResult, Registry, UdpSender, DEFAULT_POWER_DELAY_S,
-    DEFAULT_PRESENCE_ALLOW_TTL_S,
+    local_hostname, pair_time_left, sanitize_machine_name, CancelResult, DaemonClient, Machine,
+    MachineLink, PairStatus, Path, PowerActionKind, PresenceResult, Registry, UdpSender,
+    DEFAULT_POWER_DELAY_S, DEFAULT_PRESENCE_ALLOW_TTL_S,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -36,7 +36,10 @@ pub struct ActivePairSession {
     created_at: std::time::Instant,
 }
 
-const PAIR_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// Longer than a request lives, so the daemon's `expired` answer is still
+/// polled for.
+const PAIR_SESSION_TTL: std::time::Duration =
+    std::time::Duration::from_millis(barge_machine::PAIR_TTL_MS + 60_000);
 
 #[derive(Default)]
 pub struct PairSessionState(pub Arc<Mutex<HashMap<String, ActivePairSession>>>);
@@ -295,7 +298,12 @@ pub fn pair_start_in(
     Ok(PairStartView {
         request_id: started.request_id,
         code: derived.code().to_string(),
-        expires_at_unix_ms: started.expires_at_unix_ms,
+        // On this Mac's clock, which is what the dialog counts down against.
+        expires_at_unix_ms: {
+            let now = now_ms();
+            let left = pair_time_left(started.expires_at_unix_ms, now);
+            now.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
+        },
         machine_name: display_name,
     })
 }
@@ -980,6 +988,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(started.code.len(), 6);
+        // The daemon's expiry is long past by this clock, so the dialog counts
+        // the whole lifetime from now.
+        let left = started.expires_at_unix_ms - now_ms();
+        assert!(
+            left > barge_machine::PAIR_TTL_MS - 60_000 && left <= barge_machine::PAIR_TTL_MS,
+            "{left}"
+        );
 
         let pending =
             pair_poll_in(&registry, &sessions, &observations, &started.request_id).unwrap();

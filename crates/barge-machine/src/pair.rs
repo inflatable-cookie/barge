@@ -6,12 +6,30 @@
 
 use std::ffi::CStr;
 use std::fmt;
+use std::time::Duration;
 
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::{auth, Error, ErrorKind, Result};
+
+/// How long `barged` keeps a pairing request open for a decision. Every
+/// client-side wait derives from this one value.
+pub const PAIR_TTL_MS: u64 = 600_000;
+
+/// How long a new pairing request has left, judged on this machine's clock
+/// from the daemon's `expires_at_unix_ms`. A value that only clock skew could
+/// explain (already past, or longer than [`PAIR_TTL_MS`]) reads as the whole
+/// lifetime; the daemon still decides when the request expires.
+pub fn pair_time_left(expires_at_unix_ms: u64, now_unix_ms: u64) -> Duration {
+    let left = expires_at_unix_ms.saturating_sub(now_unix_ms);
+    Duration::from_millis(if left == 0 || left > PAIR_TTL_MS {
+        PAIR_TTL_MS
+    } else {
+        left
+    })
+}
 
 const HKDF_INFO: &[u8] = b"barge-pair-v1";
 const CODE_PREFIX: &[u8] = b"barge-pair-code-v1\0";
@@ -295,5 +313,15 @@ mod tests {
             "a405a97d11abae39d350ef5611bf08e9b9607f5ec4725cb8f16712852b87bc70"
         );
         assert_eq!(from_client.code(), "249111");
+    }
+
+    #[test]
+    fn pair_time_left_trusts_only_an_expiry_the_lifetime_allows() {
+        let now = 1_000_000;
+        let left = |expires| pair_time_left(expires, now).as_millis();
+        assert_eq!(left(now + 90_000), 90_000);
+        assert_eq!(left(now + PAIR_TTL_MS), u128::from(PAIR_TTL_MS));
+        assert_eq!(left(now), u128::from(PAIR_TTL_MS), "already past");
+        assert_eq!(left(now + PAIR_TTL_MS + 1), u128::from(PAIR_TTL_MS));
     }
 }

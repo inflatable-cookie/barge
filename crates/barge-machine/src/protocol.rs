@@ -538,7 +538,7 @@ pub enum PairStatus {
     Approved,
     /// Denied by an operator or trusted client.
     Denied,
-    /// Timed out after two minutes.
+    /// Not decided within the request's lifetime ([`crate::PAIR_TTL_MS`]).
     Expired,
     /// A status introduced by a newer daemon.
     #[serde(other)]
