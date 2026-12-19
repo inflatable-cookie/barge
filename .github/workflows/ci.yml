@@ -101,10 +101,11 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if systemd-run --user --quiet --collect --wait --pipe /bin/true >/dev/null 2>&1; then
             echo "systemd user manager available; running the native-unit Linux tests"
-            cargo test -p barged --locked native_unit_denies_mirror_writes_while_allowing_reads native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket -- --nocapture
+            cargo test -p barged --locked native_unit_denies_mirror_writes_while_allowing_reads -- --nocapture
+            cargo test -p barged --locked native_unit_allows_phase_credential_socket_and_refuses_other_phase_socket -- --nocapture
           else
             echo "::warning::No systemd user manager on this runner; the native-unit Linux tests skip in the workspace suite (probe-script coverage still runs there). They enforce on a real host such as hadron."
           fi

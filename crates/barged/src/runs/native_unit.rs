@@ -40,6 +40,10 @@ const PROBE_WRITABLE: i32 = 43;
 /// correctly read-only. `true` is an ordinary command, so the failure is
 /// just a nonzero status; `2>/dev/null` comes first to suppress it.
 const PROBE_SCRIPT: &str = r#"if [ -s "$1/secret" ]; then exit 42; fi; if true 2>/dev/null > "$2/probe"; then exit 43; fi; exit 0"#;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Distinct names tried for the probe directory before the probe gives up.
+const PROBE_NAME_ATTEMPTS: u32 = 8;
+
 /// Counter making transient unit names unique within this process, so
 /// parallel tests never collide on `barge-run-prereq-<pid>`-style names.
 static UNIT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -48,9 +52,6 @@ fn unique_unit(prefix: &str) -> String {
     let n = UNIT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{prefix}{}-{}", std::process::id(), n)
 }
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Distinct names tried for the probe directory before the probe gives up.
-const PROBE_NAME_ATTEMPTS: u32 = 8;
 
 /// The barge registry directory a native run must not see. Resolved as the
 /// `barge` CLI does: `BARGE_STATE_DIR`, then `XDG_STATE_HOME/barge`, then
@@ -1138,6 +1139,11 @@ mod tests {
         for (name, args) in [("bash", vec!["--posix".to_string()]), ("dash", Vec::new())] {
             match find_on_path(name) {
                 Some(path) => shells.push((path.display().to_string(), args)),
+                None if name == "bash" && cfg!(target_os = "linux") => {
+                    // A missing bash on Linux must fail loudly, not vanish
+                    // into captured output as a silent skip.
+                    panic!("bash is required on Linux for probe script coverage");
+                }
                 None => eprintln!("probe script coverage: {name} not found, not run"),
             }
         }
@@ -1402,6 +1408,9 @@ mod tests {
         ));
         // The test process stands in for barged, which is non-dumpable from
         // startup (`main.rs` calls `disable_dumping` before anything else).
+        // This test runs unprivileged: as root, CAP_SYS_PTRACE bypasses the
+        // dumpable check, so the plain-after denial below is only asserted
+        // for a non-root user.
         // This row's plain-shell baseline therefore cannot assert `true`
         // like the others: sampled after non-dumpable is set — here, or
         // earlier by `disable_dumping_makes_the_process_non_dumpable` when
@@ -1974,10 +1983,17 @@ mod tests {
                 }
                 "read /proc/<barged>/root" => {
                     assert!(!unit_ok, "{check} must be refused inside the unit");
-                    assert!(
-                        !proc_plain_after,
-                        "{check}: non-dumpable must deny a plain same-uid shell too"
-                    );
+                    // SAFETY: geteuid takes no arguments and only reads this process's ids.
+                    if unsafe { libc::geteuid() } == 0 {
+                        eprintln!(
+                            "{check}: running as root, CAP_SYS_PTRACE bypasses dumpable; plain-after denial not asserted (plain_after={proc_plain_after})"
+                        );
+                    } else {
+                        assert!(
+                            !proc_plain_after,
+                            "{check}: non-dumpable must deny a plain same-uid shell too"
+                        );
+                    }
                     if dumpable_before {
                         assert_eq!(
                             plain_ok,
