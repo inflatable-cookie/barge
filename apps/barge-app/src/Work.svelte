@@ -264,7 +264,9 @@
             ? item.liveness === "undetermined" && !item.held
             : item.ended !== null &&
               !item.held &&
-              item.liveness !== "live" &&
+              (item.liveness !== "live" || item.ended === "hold_released") &&
+              item.liveness === lease.liveness &&
+              item.ended === lease.ended &&
               item.remove_volumes === lease.remove_volumes),
       )
     );
@@ -312,8 +314,11 @@
     } catch (error) {
       next = { id: lease.id, preview: null, error: describeError(error) };
     }
+    if (generation !== detailGeneration) {
+      return;
+    }
     listingStack = null;
-    if (generation !== detailGeneration || selection.item?.kind !== "container" || selection.item.value.id !== lease.id) {
+    if (selection.item?.kind !== "container" || selection.item.value.id !== lease.id) {
       return;
     }
     releasePreview = next;
@@ -563,6 +568,7 @@
   open={selected !== null}
   onClose={() => {
     detailGeneration += 1;
+    listingStack = null;
     void selection.close();
   }}
 >
@@ -707,11 +713,6 @@
         <p class="muted">
           Stop the owning stack before releasing this reservation.
         </p>
-      {:else if lease.liveness === "live"}
-        <p class="muted">
-          Its owner is still running. Stop the owning stack before releasing
-          this reservation.
-        </p>
       {:else if lease.held}
         <p class="muted">A run holds this reservation. Release the hold first.</p>
       {:else if releaseAvailable(lease)}
@@ -755,7 +756,9 @@
   description={confirm?.kind === "stop"
     ? "This stops the running service and closes any active tunnels."
     : confirm?.kind === "release"
-      ? `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project}, ${
+      ? confirm.lease.liveness === "live"
+        ? `Barge will return reservation ${confirm.lease.id} only if the stack has no containers or its profile is gone. It will not remove containers or volumes. If the profile is stopped or the stack cannot be checked, the reservation is kept.`
+        : `This tears down the ended stack for ${confirm.lease.profile} / ${confirm.lease.project}, ${
           confirm.lease.remove_volumes
             ? "including its volumes"
             : "while keeping its volumes"
