@@ -49,3 +49,19 @@ install` unloads the LaunchAgent, bootstraps it from the plist again and
 kickstarts it, which also clears any throttle from earlier failures. If launchd
 refuses the first gateway start after a swap, rerun `barge gateway install`
 once; the second start works.
+
+If the hourly `dev.barge.maintain` housekeeping job is installed on this Mac
+(see [Schedule storage housekeeping](install-maintain.md)), start it once after
+the swap too:
+
+```sh
+launchctl kickstart "gui/$(id -u)/dev.barge.maintain"
+launchctl print "gui/$(id -u)/dev.barge.maintain"
+```
+
+This starts a normal housekeeping run. The job runs the same `barge` binary, so
+its first scheduled start after a swap can be refused with
+`OS_REASON_CODESIGNING` and that hour's run is lost. Check with
+`launchctl print` that the job is running or finished cleanly; if launchd
+refused it, run the kickstart once more. On 2026-12-19 a plain kickstart after
+a refused start worked, with no reload.
